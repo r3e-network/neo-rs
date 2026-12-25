@@ -63,6 +63,12 @@ impl HeaderCache {
         })
     }
 
+    /// Returns the newest cached index without cloning the header's witness.
+    #[inline]
+    pub fn last_index(&self) -> Option<u32> {
+        self.read().back().map(Header::index)
+    }
+
     /// Returns the block index of the oldest cached header, if any.
     #[inline]
     pub fn first_index(&self) -> Option<u32> {
@@ -218,6 +224,32 @@ mod tests {
         let mut header = Header::new();
         header.set_index(index);
         header
+    }
+
+    #[test]
+    fn last_index_matches_the_cached_header_after_changes() {
+        let cache = HeaderCache::new();
+        assert_eq!(cache.last_index(), None);
+        assert!(cache.add(make_header(0)));
+        assert!(cache.add(make_header(1)));
+        assert_eq!(cache.last_index(), Some(1));
+        assert_eq!(cache.remove_up_to(1), 2);
+        assert_eq!(cache.last_index(), None);
+
+        let mut tip = make_header(u32::MAX);
+        tip.witness = neo_protocol::witness::Witness::new_with_scripts(vec![1; 330], vec![2; 252]);
+        cache.reset_to_tip(Some(tip));
+        assert_eq!(cache.last_index(), Some(u32::MAX));
+        assert_eq!(
+            cache.last_index(),
+            cache.last().map(|header| header.index())
+        );
+        cache.reset_to_tip(None);
+        assert_eq!(cache.last_index(), None);
+
+        // FromIterator accepts sparse snapshots. Do not infer the tip from count.
+        let sparse: HeaderCache = [make_header(10), make_header(23)].into_iter().collect();
+        assert_eq!(sparse.last_index(), Some(23));
     }
 
     #[test]

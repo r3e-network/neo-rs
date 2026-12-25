@@ -145,6 +145,16 @@ async fn trusted_import_rejects_unsupported_block_version() {
 // `neo-protocol/tests/normative_data_tests.rs::header_rejects_a_second_witness`.
 
 #[tokio::test(flavor = "multi_thread")]
+async fn verified_import_rejects_unsigned_transaction_in_merkle_valid_block() {
+    let system = new_system();
+    let block = body_consistent_block(1, vec![distinct_transaction(1)]);
+    assert!(block.verify_merkle_root());
+
+    let result = import(&system, vec![block], true).await;
+    assert_rejected_before_execution(&system, &result, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn trusted_import_still_skips_header_verification() {
     let block = body_consistent_block(1, Vec::new());
 

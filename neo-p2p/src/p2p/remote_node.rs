@@ -151,7 +151,7 @@ impl Drop for InboundQueueAccount {
 }
 
 pub(super) fn inbound_message_weight(message: &NetworkMessage) -> usize {
-    let wire_len = message.wire_payload().map_or(0, <[u8]>::len);
+    let wire_len = message.wire_payload_len();
     message.payload.wire_payload_size().max(wire_len).max(256)
 }
 

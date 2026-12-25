@@ -237,25 +237,9 @@ impl TaskManager {
             } else {
                 session.last_block_index
             };
-            let runs: Vec<BlockIndexRequestPlan> =
-                plan_block_index_runs(current_height, scan_height, |index| {
-                    self.global_index_tasks.is_tracked(&index)
-                })
-                .collect();
-
-            if nothing_in_flight {
-                tracing::debug!(
-                    target: "neo::task_manager",
-                    peer = %peer.id(),
-                    start_height = runs
-                        .first()
-                        .map_or(next_height, |run| run.start_height),
-                    limit_height = block_index_window_limit(current_height),
-                    peer_height = session.last_block_index,
-                    current_height = current_height,
-                    "block index request - pipeline empty"
-                );
-            }
+            let runs = plan_block_index_runs(current_height, scan_height, |index| {
+                self.global_index_tasks.is_tracked(&index)
+            });
 
             // Persistence frees one window slot per block. Asking for each slot
             // as it frees makes every block its own round trip; wait until a
@@ -271,12 +255,16 @@ impl TaskManager {
             };
             let mut remaining = pipeline_remaining;
             let mut requests = Vec::new();
+            let mut first_run_start: Option<u32> = None;
             // Peers answer in the order asked, so the next height to persist is
             // always the lowest one requested. Every round hands a peer the
             // lowest free heights it can take, and the heights are marked as
             // taken at once, so consecutive peers of a round get consecutive
             // runs and the frontier advances at their combined speed.
             for run in runs {
+                if first_run_start.is_none() {
+                    first_run_start = Some(run.start_height);
+                }
                 let shields_frontier = run.start_height < span_end;
                 if !shields_frontier && remaining < min_run {
                     break;
@@ -304,6 +292,18 @@ impl TaskManager {
                 if !outside_pipeline {
                     remaining -= count;
                 }
+            }
+
+            if nothing_in_flight {
+                tracing::debug!(
+                    target: "neo::task_manager",
+                    peer = %peer.id(),
+                    start_height = first_run_start.unwrap_or(next_height),
+                    limit_height = block_index_window_limit(current_height),
+                    peer_height = session.last_block_index,
+                    current_height = current_height,
+                    "block index request - pipeline empty"
+                );
             }
 
             let mut sent_requests = 0u32;

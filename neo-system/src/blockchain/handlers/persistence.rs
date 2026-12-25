@@ -1,5 +1,7 @@
 use super::*;
+use crate::blockchain::OverlayAdmissionPort;
 use neo_execution::ledger::PersistenceAdmission;
+use neo_execution::ledger::blockchain::RetainedBlock;
 use rayon::prelude::*;
 
 /// Maximum contiguous blocks coalesced into one write-back transaction during sync.
@@ -412,20 +414,38 @@ impl Blockchain {
 
         let context_for_verify = Arc::clone(context);
         let verify_base = start_index.saturating_add(first_pop_offset as u32);
-        let Ok((popped, verdicts)) = tokio::task::spawn_blocking(move || {
-            let verdicts: Vec<PersistenceAdmission> = popped
-                .par_iter()
-                .enumerate()
-                .map(|(offset, retained)| {
-                    let expected = verify_base.saturating_add(offset as u32);
-                    neo_execution::ledger::admit_contiguous_cached_block(
-                        &retained.block,
-                        expected,
-                        context_for_verify.as_ref(),
-                    )
-                })
-                .collect();
-            (popped, verdicts)
+        let head_for_overlay = head.clone();
+        let Ok((popped, overlay_admission)) = tokio::task::spawn_blocking(move || {
+            let needs_overlay = head_for_overlay
+                .as_ref()
+                .is_some_and(|block| !block.transactions.is_empty())
+                || popped
+                    .iter()
+                    .any(|retained| !retained.block.transactions.is_empty());
+            let overlay_admission = if needs_overlay {
+                admit_cached_run_against_advancing_overlay(
+                    &popped,
+                    verify_base,
+                    head_for_overlay.as_deref(),
+                    context_for_verify.as_ref(),
+                )
+            } else {
+                CachedRunOverlayAdmission::Verdicts(
+                    popped
+                        .par_iter()
+                        .enumerate()
+                        .map(|(offset, retained)| {
+                            let expected = verify_base.saturating_add(offset as u32);
+                            neo_execution::ledger::admit_contiguous_cached_block(
+                                &retained.block,
+                                expected,
+                                context_for_verify.as_ref(),
+                            )
+                        })
+                        .collect(),
+                )
+            };
+            (popped, overlay_admission)
         })
         .await
         else {
@@ -435,6 +455,27 @@ impl Blockchain {
                 "batch pre-verify blocking task failed"
             );
             return None;
+        };
+
+        let verdicts = match overlay_admission {
+            CachedRunOverlayAdmission::Verdicts(verdicts) => verdicts,
+            CachedRunOverlayAdmission::HeadOverlayFailed => {
+                warn!(
+                    target: "neo",
+                    start_index,
+                    count = popped.len(),
+                    "coalesced head overlay apply failed; re-admitting cached successors"
+                );
+                for retained in popped {
+                    self.cache.admit_unverified(
+                        retained.block.clone(),
+                        retained.hash,
+                        Some(retained),
+                        self.ledger.as_ref(),
+                    );
+                }
+                return None;
+            }
         };
 
         let first_invalid = verdicts.iter().position(|v| !v.is_accepted());
@@ -608,4 +649,68 @@ impl Blockchain {
             }
         }
     }
+}
+
+/// Result of admitting a coalesced cached run against a verification overlay.
+enum CachedRunOverlayAdmission {
+    Verdicts(Vec<PersistenceAdmission>),
+    /// Applying the coalesced P2P head onto the overlay failed. Successors
+    /// were not judged and must be returned to the unverified cache.
+    HeadOverlayFailed,
+}
+
+/// Sequentially admits a coalesced run against a snapshot that advances after
+/// each accepted block, matching C# `Block.Verify` (tip = H-1 for height H).
+fn admit_cached_run_against_advancing_overlay(
+    popped: &[RetainedBlock],
+    verify_base: u32,
+    head: Option<&Block>,
+    context: &NeoSystemContext,
+) -> CachedRunOverlayAdmission {
+    let Some(system) = context.neo_system() else {
+        return CachedRunOverlayAdmission::Verdicts(vec![
+            PersistenceAdmission::VerificationFailed;
+            popped.len()
+        ]);
+    };
+    let overlay = system.open_verification_overlay();
+    if let Some(head) = head
+        && system
+            .apply_block_to_verification_overlay(&overlay, head)
+            .is_err()
+    {
+        return CachedRunOverlayAdmission::HeadOverlayFailed;
+    }
+
+    let mut verdicts = Vec::with_capacity(popped.len());
+    let mut failed = false;
+    for (offset, retained) in popped.iter().enumerate() {
+        if failed {
+            verdicts.push(PersistenceAdmission::VerificationFailed);
+            continue;
+        }
+        let expected = verify_base.saturating_add(offset as u32);
+        let port = OverlayAdmissionPort {
+            context,
+            snapshot: overlay.snapshot(),
+        };
+        let verdict =
+            neo_execution::ledger::admit_contiguous_cached_block(&retained.block, expected, &port);
+        if !verdict.is_accepted() {
+            failed = true;
+            verdicts.push(verdict);
+            continue;
+        }
+        if offset + 1 < popped.len()
+            && system
+                .apply_block_to_verification_overlay(&overlay, &retained.block)
+                .is_err()
+        {
+            failed = true;
+            verdicts.push(PersistenceAdmission::VerificationFailed);
+            continue;
+        }
+        verdicts.push(verdict);
+    }
+    CachedRunOverlayAdmission::Verdicts(verdicts)
 }

@@ -129,6 +129,12 @@ pub struct FastGasPlan {
     pub opcode_femto: &'static [u64; 256],
     /// Maximum femtoGAS spendable in the current burst before falling back to host checking.
     pub budget_femto: u64,
+    /// Host execution fee factor (`PolicyContract.ExecFeeFactor` scaled for Huyao dynamic pricing).
+    pub exec_fee_factor: u32,
+    /// Whether `HF_Huyao` dynamic opcode pricing is active.
+    pub use_dynamic_pricing: bool,
+    /// Whether the active execution context is whitelisted from opcode gas charges.
+    pub whitelisted: bool,
 }
 
 /// Host interface used for forwarding interop calls that require external context

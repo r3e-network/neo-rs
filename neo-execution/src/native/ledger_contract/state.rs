@@ -438,8 +438,11 @@ pub(super) fn deserialize_transaction_record(bytes: &[u8]) -> Result<Transaction
                 let mut tx_reader = MemoryReader::new(tx_bytes);
                 let tx = <Transaction as Serializable>::deserialize(&mut tx_reader)
                     .map_err(|e| Error::serialization(e.to_string()))?;
-                let mut state = PersistedTransactionState::new(&tx, block_index);
-                state.set_vm_state(VMState::from_byte(vm_state));
+                let state = PersistedTransactionState::from_owned(
+                    tx,
+                    block_index,
+                    VMState::from_byte(vm_state),
+                );
                 Ok(TransactionStateRecord::Full(state))
             }
             _ => Err(Error::invalid_data(
@@ -468,8 +471,11 @@ pub(super) fn deserialize_transaction_record(bytes: &[u8]) -> Result<Transaction
             let tx = <Transaction as Serializable>::deserialize(&mut tx_reader)
                 .map_err(|e| Error::serialization(e.to_string()))?;
 
-            let mut state = PersistedTransactionState::new(&tx, block_index);
-            state.set_vm_state(VMState::from_byte(vm_state));
+            let state = PersistedTransactionState::from_owned(
+                tx,
+                block_index,
+                VMState::from_byte(vm_state),
+            );
             Ok(TransactionStateRecord::Full(state))
         }
         RECORD_KIND_CONFLICT_STUB => {

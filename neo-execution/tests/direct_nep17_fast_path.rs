@@ -227,7 +227,8 @@ fn successful_gas_transfer_has_exact_receipt_and_storage_parity() {
     assert_eq!(canonical.state, VmState::HALT);
     assert!(canonical.notifications.contains("Transfer"));
     assert_eq!(
-        gas.balance_of_snapshot(snapshot.as_ref(), &from),
+        gas.balance_of_snapshot(snapshot.as_ref(), &from)
+            .expect("from balance"),
         BigInt::from(10_000)
     );
 }
@@ -465,7 +466,8 @@ fn instruction_limit_is_respected_in_direct_dispatch() {
     assert_eq!(exact.execute_direct_nep17_transfer(&params), VmState::HALT);
     assert_eq!(exact.instructions_executed(), required);
     assert_eq!(
-        gas.balance_of_snapshot(snapshot.as_ref(), &to),
+        gas.balance_of_snapshot(snapshot.as_ref(), &to)
+            .expect("to balance"),
         BigInt::from(100)
     );
 

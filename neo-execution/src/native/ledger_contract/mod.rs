@@ -518,4 +518,31 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    #[test]
+    fn current_hash_is_default_on_an_empty_store() {
+        let ledger = LedgerContract::new();
+        let snapshot = PersistenceDataCache::new(false);
+        assert_eq!(
+            ledger.current_hash(&snapshot).expect("empty store"),
+            UInt256::default()
+        );
+    }
+
+    #[test]
+    fn current_hash_fails_closed_when_genesis_exists_without_pointer() {
+        let ledger = LedgerContract::new();
+        let snapshot = PersistenceDataCache::new(false);
+        snapshot.add(
+            block_hash_storage_key(ledger.id, 0),
+            neo_storage::StorageItem::from_bytes(UInt256::zero().to_bytes()),
+        );
+        let err = ledger
+            .current_hash(&snapshot)
+            .expect_err("missing pointer after genesis must fail closed");
+        assert!(
+            err.to_string().contains("current-block pointer"),
+            "unexpected error: {err}"
+        );
+    }
 }

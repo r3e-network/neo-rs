@@ -128,11 +128,23 @@ pub fn verify_block_proposal_policy(block: &Block) -> Result<(), BlockValidation
     validate_block_size(block)
 }
 
-/// Block acceptance: body integrity plus full header verification against
-/// ledger state. Proposal-policy limits are not applied here; see
-/// [`verify_block_proposal_policy`].
+/// Returns true when every transaction in `block` passes
+/// [`verify_block_transactions`] against `store_cache`.
+fn verify_block_transactions_ok(
+    block: &Block,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+) -> bool {
+    verify_block_transactions(&block.transactions, settings, store_cache.data_cache()).is_ok()
+}
+
+/// Block acceptance: body integrity, full header verification against ledger
+/// state, and every transaction (C# `Block.Verify`). Proposal-policy limits
+/// are not applied here; see [`verify_block_proposal_policy`].
 pub fn verify_block(block: &Block, settings: &ProtocolSettings, store_cache: &StoreCache) -> bool {
-    verify_block_integrity(block).is_ok() && verify_header(&block.header, settings, store_cache)
+    verify_block_integrity(block).is_ok()
+        && verify_header(&block.header, settings, store_cache)
+        && verify_block_transactions_ok(block, settings, store_cache)
 }
 
 /// [`verify_block`] with the parent resolved through the header cache.
@@ -144,6 +156,7 @@ pub fn verify_block_with_cache(
 ) -> bool {
     verify_block_integrity(block).is_ok()
         && verify_header_with_cache(&block.header, settings, store_cache, header_cache)
+        && verify_block_transactions_ok(block, settings, store_cache)
 }
 
 /// Verifies all transactions in a block against `snapshot`, running pure
@@ -162,12 +175,14 @@ pub fn verify_block_transactions(
         return Ok(());
     }
 
-    let mut cache = SnapshotValidationCache::new(snapshot, settings);
+    let mut cache = SnapshotValidationCache::try_new(snapshot, settings)
+        .map_err(|_| (0, neo_primitives::VerifyResult::Invalid))?;
     let (ledger_current_index, max_traceable_blocks) = cache.presence_params();
     let parallel = transactions.len() >= PARALLEL_TX_VERIFY_THRESHOLD;
     let independent: Vec<(
         Result<Vec<StandardWitnessVerification>, VerifyResult>,
         Option<TransactionPresence>,
+        Option<VerifyResult>,
     )> = if parallel {
         transactions
             .par_iter()
@@ -178,22 +193,27 @@ pub fn verify_block_transactions(
                 // ordered state-dependent pass. Skip when the independent check
                 // already failed because the result will not be consulted. A hash
                 // failure leaves it unprefetched so the ordered pass reports Invalid.
-                let presence = if independent.is_ok() {
-                    tx.try_hash().ok().map(|tx_hash| {
-                        LedgerContract::new()
-                            .check_transaction_presence_for_signers(
+                // Ledger decode errors fail closed as Invalid (never as Absent).
+                let (presence, presence_err) = if independent.is_ok() {
+                    match tx.try_hash() {
+                        Ok(tx_hash) => {
+                            match LedgerContract::new().check_transaction_presence_for_signers(
                                 snapshot,
                                 &tx_hash,
                                 tx.signers().iter().map(|signer| &signer.account),
                                 ledger_current_index,
                                 max_traceable_blocks,
-                            )
-                            .unwrap_or(TransactionPresence::Absent)
-                    })
+                            ) {
+                                Ok(presence) => (Some(presence), None),
+                                Err(_) => (None, Some(VerifyResult::Invalid)),
+                            }
+                        }
+                        Err(_) => (None, None),
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
-                (independent, presence)
+                (independent, presence, presence_err)
             })
             .collect()
     } else {
@@ -203,13 +223,19 @@ pub fn verify_block_transactions(
                 (
                     verify_transaction_state_independent_classified(tx, settings),
                     None,
+                    None,
                 )
             })
             .collect()
     };
     let mut vctx = TransactionVerificationContext::new();
-    for (index, (tx, (ind, presence))) in transactions.iter().zip(independent).enumerate() {
+    for (index, (tx, (ind, presence, presence_err))) in
+        transactions.iter().zip(independent).enumerate()
+    {
         let classified = ind.map_err(|result| (index, result))?;
+        if let Some(err) = presence_err {
+            return Err((index, err));
+        }
         let prefetched_presence = if parallel { presence } else { None };
         let vr = cache.verify_state_dependent_with_classified(
             tx,
@@ -468,7 +494,10 @@ mod tests {
         let (header_cache, block) = verifiable_block(distinct_transactions(count, 1));
 
         assert_eq!(verify_block_integrity(&block), Ok(()));
-        assert!(verify_with(&header_cache, &block));
+        // Full acceptance also verifies every transaction; these fixtures are
+        // unsigned, so they fail witness checks rather than the proposal-count
+        // policy. Integrity still ignores MaxTransactionsPerBlock.
+        assert!(!verify_with(&header_cache, &block));
         assert_eq!(
             verify_block_proposal_policy(&block),
             Err(BlockValidationError::TooManyTransactions {
@@ -487,7 +516,10 @@ mod tests {
         assert!(size > MAX_BLOCK_SIZE, "block size {size} must exceed 2 MiB");
 
         assert_eq!(verify_block_integrity(&block), Ok(()));
-        assert!(verify_with(&header_cache, &block));
+        // Full acceptance also verifies every transaction; these fixtures are
+        // unsigned, so they fail witness checks rather than the proposal-size
+        // policy. Integrity still ignores MaxBlockSize.
+        assert!(!verify_with(&header_cache, &block));
         assert_eq!(
             verify_block_proposal_policy(&block),
             Err(BlockValidationError::BlockTooLarge {
@@ -564,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_block_with_cache_accepts_transactions_matching_merkle_root() {
+    fn verify_block_with_cache_rejects_unsigned_transactions_matching_merkle_root() {
         let transactions = vec![Transaction::new()];
         let root = merkle_root_of(&transactions);
         let (header_cache, header) = header_with_cached_parent(root);
@@ -573,7 +605,33 @@ mod tests {
             transactions,
         };
 
-        assert!(verify_with(&header_cache, &block));
+        assert_eq!(verify_block_integrity(&block), Ok(()));
+        assert!(!verify_with(&header_cache, &block));
+    }
+
+    #[test]
+    fn verify_block_transactions_rejects_unsigned_transaction() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let store_cache = StoreCache::new_from_store(store, false);
+        let result = verify_block_transactions(
+            &[Transaction::new()],
+            &default_settings(),
+            store_cache.data_cache(),
+        );
+        assert!(
+            result.is_err(),
+            "unsigned Transaction::new() must fail block transaction verification"
+        );
+    }
+
+    #[test]
+    fn verify_block_transactions_accepts_empty_transaction_list() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let store_cache = StoreCache::new_from_store(store, false);
+        assert_eq!(
+            verify_block_transactions(&[], &default_settings(), store_cache.data_cache()),
+            Ok(())
+        );
     }
 
     #[test]

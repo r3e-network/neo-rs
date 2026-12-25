@@ -181,7 +181,10 @@ impl RemoteNode {
                             error = %error,
                             "read loop encountered network error"
                         );
-                        let _ = peer.try_send(RemoteNodeCommand::ConnectionError { error });
+                        tokio::select! {
+                            () = cancellation.cancelled() => {},
+                            _ = peer.send(RemoteNodeCommand::ConnectionError { error }) => {},
+                        }
                         break;
                     }
                 }

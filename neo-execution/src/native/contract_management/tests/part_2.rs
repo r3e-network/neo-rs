@@ -444,7 +444,9 @@ fn inline_gas_on_nep17_payment_succeeds_during_block_account_and_destroy() {
         .expect("destroy on NEO-holding contract must run onNEP17Payment inline before erasing");
     let holder_snapshot = holder_engine.snapshot_cache();
     assert!(
-        gas.balance_of_snapshot(holder_snapshot.as_ref(), &holder.hash) > BigInt::from(0),
+        gas.balance_of_snapshot(holder_snapshot.as_ref(), &holder.hash)
+            .expect("holder gas balance")
+            > BigInt::from(0),
         "holder contract must have received accrued GAS before being blocked/destroyed"
     );
     assert!(

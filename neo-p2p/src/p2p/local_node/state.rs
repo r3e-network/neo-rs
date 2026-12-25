@@ -41,7 +41,7 @@ pub struct LocalNode {
     /// This prevents DoS attacks where checking max_connections_per_address was O(n).
     peers_by_ip: Arc<RwLock<HashMap<IpAddr, HashSet<SocketAddr>>>>,
     /// Remote node sessions keyed by their unique [`PeerId`].
-    remote_nodes: Arc<RwLock<HashMap<PeerId, RemoteActorEntry>>>,
+    remote_nodes: Arc<RwLock<HashMap<PeerId, Arc<RemoteActorEntry>>>>,
     /// History of broadcast operations for diagnostics/testing.
     broadcasts: Arc<RwLock<std::collections::VecDeque<BroadcastEvent>>>,
     /// Seed addresses configured via protocol settings.
@@ -194,7 +194,9 @@ impl LocalNode {
         let mut nodes = self.write_remote_nodes();
         for entry in nodes.values_mut() {
             if entry.snapshot.remote_address == *remote_address {
-                entry.snapshot.touch(last_block_index, timestamp);
+                Arc::make_mut(entry)
+                    .snapshot
+                    .touch(last_block_index, timestamp);
             }
         }
     }
@@ -229,7 +231,7 @@ impl LocalNode {
         self.read_peers().values().cloned().collect()
     }
 
-    pub(super) fn remote_entries(&self) -> Vec<RemoteActorEntry> {
+    pub(super) fn remote_entries(&self) -> Vec<Arc<RemoteActorEntry>> {
         self.remote_nodes.read().values().cloned().collect()
     }
 
@@ -383,7 +385,7 @@ impl LocalNode {
                 continue;
             }
             let ip = Self::normalize_ip_addr(entry.snapshot.remote_address.ip());
-            seen_ips.entry(ip).or_insert(entry);
+            seen_ips.entry(ip).or_insert(entry.as_ref());
         }
 
         let mut rng = thread_rng();
@@ -585,12 +587,12 @@ impl LocalNode {
         let mut nodes = self.write_remote_nodes();
         nodes.insert(
             peer_id,
-            RemoteActorEntry {
+            Arc::new(RemoteActorEntry {
                 peer,
                 snapshot,
                 version,
                 inbound,
-            },
+            }),
         );
     }
 
@@ -604,7 +606,7 @@ impl LocalNode {
         if let Some(entry) = entry {
             self.remove_peer(&entry.snapshot.remote_address);
             self.clear_pending(&entry.snapshot.remote_address);
-            Some(entry.snapshot)
+            Some(entry.snapshot.clone())
         } else {
             None
         }
@@ -626,11 +628,11 @@ impl LocalNode {
         self.peers.write()
     }
 
-    fn read_remote_nodes(&self) -> RwLockReadGuard<'_, HashMap<PeerId, RemoteActorEntry>> {
+    fn read_remote_nodes(&self) -> RwLockReadGuard<'_, HashMap<PeerId, Arc<RemoteActorEntry>>> {
         self.remote_nodes.read()
     }
 
-    fn write_remote_nodes(&self) -> RwLockWriteGuard<'_, HashMap<PeerId, RemoteActorEntry>> {
+    fn write_remote_nodes(&self) -> RwLockWriteGuard<'_, HashMap<PeerId, Arc<RemoteActorEntry>>> {
         self.remote_nodes.write()
     }
 }

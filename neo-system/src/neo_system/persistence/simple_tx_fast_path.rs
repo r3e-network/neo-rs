@@ -1358,16 +1358,16 @@ impl SimpleTxFastState {
         };
 
         let mut tracked_writes = Vec::with_capacity(
-            4 + self.dirty_account_addrs.len()
+            3 + self.dirty_account_addrs.len()
                 + self.dirty_voter_rewards.len()
                 + if raw_ledger {
                     0
                 } else {
-                    3 + block.transactions.len()
+                    4 + block.transactions.len()
                 },
         );
         let mut raw_writes = if raw_ledger {
-            Vec::with_capacity(2 + block.transactions.len())
+            Vec::with_capacity(3 + block.transactions.len())
         } else {
             Vec::new()
         };
@@ -1386,6 +1386,11 @@ impl SimpleTxFastState {
                         .map_err(|error| error.to_string())?,
                 );
             }
+            raw_writes.push(
+                self.ledger
+                    .encode_current_block_raw_entry(block_hash, block.index())
+                    .map_err(|error| error.to_string())?,
+            );
         } else {
             let (hash_entry, block_entry) = self
                 .ledger
@@ -1400,12 +1405,12 @@ impl SimpleTxFastState {
                         .map_err(|error| error.to_string())?,
                 );
             }
+            tracked_writes.push(
+                self.ledger
+                    .encode_current_block_entry(block_hash, block.index())
+                    .map_err(|error| error.to_string())?,
+            );
         }
-        tracked_writes.push(
-            self.ledger
-                .encode_current_block_entry(block_hash, block.index())
-                .map_err(|error| error.to_string())?,
-        );
 
         let mut delete_keys = Vec::new();
         self.collect_dirty_state_writes(&mut delete_keys, &mut tracked_writes);

@@ -6,6 +6,7 @@
 
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 /// Parses anonymous private heap memory from Linux `/proc/self/status`,
 /// preferring `RssAnon:` so kernel-reclaimable MDBX `mmap` file pages (`RssFile:`)
@@ -68,6 +69,26 @@ pub enum MemoryPressureLevel {
 }
 
 impl MemoryPressureLevel {
+    #[inline]
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Elevated => 1,
+            Self::High => 2,
+            Self::Critical => 3,
+        }
+    }
+
+    #[inline]
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Normal,
+            1 => Self::Elevated,
+            2 => Self::High,
+            _ => Self::Critical,
+        }
+    }
+
     /// Classifies `rss_bytes / soft_limit_bytes` into a pressure tier.
     #[must_use]
     pub const fn classify(rss_bytes: u64, soft_limit_bytes: u64) -> Self {
@@ -118,6 +139,9 @@ struct SamplerState {
 pub struct MemoryPressureController {
     soft_limit_bytes: u64,
     sample_interval: Duration,
+    created_at: Instant,
+    cached_level: Arc<AtomicU8>,
+    next_sample_ms: Arc<AtomicU64>,
     reader: RssReader,
     state: Arc<Mutex<SamplerState>>,
 }
@@ -243,6 +267,9 @@ impl MemoryPressureController {
         Self {
             soft_limit_bytes,
             sample_interval,
+            created_at: Instant::now(),
+            cached_level: Arc::new(AtomicU8::new(MemoryPressureLevel::Normal.to_u8())),
+            next_sample_ms: Arc::new(AtomicU64::new(0)),
             reader,
             state: Arc::new(Mutex::new(SamplerState {
                 last_sample: None,
@@ -256,6 +283,14 @@ impl MemoryPressureController {
     #[must_use]
     pub fn current_level(&self) -> MemoryPressureLevel {
         let now = Instant::now();
+        let interval_ms = self.sample_interval.as_millis().min(u128::from(u64::MAX)) as u64;
+        if interval_ms > 0 {
+            let elapsed_ms = now.saturating_duration_since(self.created_at).as_millis() as u64;
+            let next_ms = self.next_sample_ms.load(Ordering::Acquire);
+            if next_ms != 0 && elapsed_ms < next_ms {
+                return MemoryPressureLevel::from_u8(self.cached_level.load(Ordering::Relaxed));
+            }
+        }
         {
             let state = self.state.lock();
             if let Some(last) = state.last_sample
@@ -270,6 +305,14 @@ impl MemoryPressureController {
         state.last_sample = Some(now);
         state.rss_bytes = rss_bytes;
         state.level = level;
+        self.cached_level.store(level.to_u8(), Ordering::Release);
+        if interval_ms > 0 {
+            let elapsed_ms = now.saturating_duration_since(self.created_at).as_millis() as u64;
+            self.next_sample_ms.store(
+                elapsed_ms.saturating_add(interval_ms).max(1),
+                Ordering::Release,
+            );
+        }
         level
     }
 

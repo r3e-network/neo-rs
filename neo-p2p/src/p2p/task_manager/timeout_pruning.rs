@@ -208,7 +208,7 @@ impl TaskManager {
                     session.is_unresponsive(),
                     session.queued_request_count(),
                     session.block_task_timeouts,
-                    session.drain_seconds().round() as u64,
+                    (session.drain_seconds() * 1000.0).round() as u64,
                     session.unreceived_heights(),
                 )
             })
@@ -239,7 +239,7 @@ impl TaskManager {
                 (
                     *peer_id,
                     session.is_unresponsive(),
-                    session.drain_seconds().round() as u64,
+                    (session.drain_seconds() * 1000.0).round() as u64,
                     session.unreceived_heights(),
                     session.block_task_timeouts,
                 )

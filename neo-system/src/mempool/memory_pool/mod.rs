@@ -80,17 +80,17 @@ type AdmissionVerdictCallback = dyn Fn(&Transaction, VerifyResult) + Send + Sync
 fn resolve_time_per_block(
     snapshot: &PersistenceDataCache,
     settings: &ProtocolSettings,
-) -> Duration {
-    let current_index = LedgerContract::new()
-        .current_index(snapshot)
-        .unwrap_or(u32::MAX);
+) -> Option<Duration> {
+    let current_index = LedgerContract::new().current_index(snapshot).ok()?;
     if !settings.is_hardfork_enabled(Hardfork::HfEchidna, current_index) {
-        return settings.time_per_block();
+        return Some(settings.time_per_block());
     }
 
-    PolicyContract::get_milliseconds_per_block_snapshot(snapshot).map_or_else(
-        || settings.time_per_block(),
-        |ms| Duration::from_millis(ms as u64),
+    Some(
+        PolicyContract::get_milliseconds_per_block_snapshot(snapshot).map_or_else(
+            || settings.time_per_block(),
+            |ms| Duration::from_millis(ms as u64),
+        ),
     )
 }
 

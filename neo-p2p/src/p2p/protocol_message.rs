@@ -358,8 +358,10 @@ pub struct NetworkMessage {
     pub flags: MessageFlags,
     /// Strongly typed payload.
     pub payload: ProtocolMessage,
-    /// Raw payload bytes as sent on the wire (compressed when flag is set).
+    /// Raw payload bytes as sent on the wire (populated only when retained explicitly).
     wire_payload: Option<Vec<u8>>,
+    /// Original wire-payload byte length captured on decode without copying the payload.
+    wire_payload_len: usize,
     /// Lazily populated shared wire-frame cache enabled for fanout broadcasts.
     encoded_cache: Option<Arc<EncodedWireCache>>,
 }
@@ -373,6 +375,7 @@ impl NetworkMessage {
             flags: MessageFlags::NONE,
             payload,
             wire_payload: None,
+            wire_payload_len: 0,
             encoded_cache: None,
         }
     }
@@ -397,6 +400,14 @@ impl NetworkMessage {
     /// Returns the original wire-format payload if available.
     pub fn wire_payload(&self) -> Option<&[u8]> {
         self.wire_payload.as_deref()
+    }
+
+    /// Returns the original wire-format payload byte length captured during decode.
+    #[inline]
+    pub fn wire_payload_len(&self) -> usize {
+        self.wire_payload
+            .as_ref()
+            .map_or(self.wire_payload_len, Vec::len)
     }
 
     /// Returns an upper bound, in bytes, for this message as written on the wire.
@@ -586,7 +597,8 @@ impl NetworkMessage {
             header: MessageHeader { command },
             flags,
             payload,
-            wire_payload: Some(wire_slice.to_vec()),
+            wire_payload: None,
+            wire_payload_len: wire_slice.len(),
             encoded_cache: None,
         })
     }

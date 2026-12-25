@@ -59,24 +59,6 @@ pub(crate) fn value_from_stack_item(item: StackItem) -> VmResult<StackValue> {
     }
 }
 
-/// Pops an operand supporting `GetSpan()` semantics (`Boolean`, `Integer`, `ByteString`, `Buffer`)
-/// without recursing into compound items.
-#[inline]
-pub(crate) fn span_value_from_stack_item(item: StackItem) -> VmResult<StackValue> {
-    match item {
-        StackItem::Boolean(value) => Ok(StackValue::Boolean(value)),
-        StackItem::Integer(value) => Ok(match value.to_i64() {
-            Some(v) => StackValue::Integer(v),
-            None => StackValue::BigInteger(value.to_signed_bytes_le()),
-        }),
-        StackItem::ByteString(bytes) => Ok(StackValue::ByteString(bytes.into_vec())),
-        StackItem::Buffer(buffer) => Ok(StackValue::Buffer(buffer.data())),
-        _ => Err(VmError::invalid_type_simple(
-            "Expected GetSpan-compatible operand",
-        )),
-    }
-}
-
 /// Pushes a value the semantics layer produced onto `stack`.
 #[inline]
 pub(crate) fn push_stack_value_to_stack(

@@ -158,13 +158,7 @@ impl GasToken {
         let (account_existed, balance) = match snapshot.try_get(&account_key) {
             None => (false, 0i128),
             Some(item) => {
-                let bytes = item.value_bytes();
-                let decoded = if bytes.is_empty() {
-                    Some(0)
-                } else {
-                    Self::decode_account_balance_i128_fast(bytes.as_ref())
-                };
-                match decoded {
+                match Self::decode_account_balance_i128_fast(item.value_bytes().as_ref()) {
                     Some(value) if value >= 0 => (true, value),
                     _ => return Ok(false),
                 }
@@ -735,7 +729,9 @@ impl NativeContract for GasToken {
                 let burn_amount = BigInt::from(total_fee);
                 if Self::is_watched_account(&sender) {
                     let block_hash = block.header.hash();
-                    let pre_balance = self.balance_of_snapshot(snapshot_ref, &sender);
+                    let pre_balance = self
+                        .balance_of_snapshot(snapshot_ref, &sender)
+                        .unwrap_or_default();
                     let sender_balance_key =
                         StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender)
                             .to_array();
@@ -755,7 +751,9 @@ impl NativeContract for GasToken {
                 }
                 self.burn(engine, &sender, &burn_amount).map_err(|err| {
                     let block_hash = block.header.hash();
-                    let pre_balance = self.balance_of_snapshot(snapshot_ref, &sender);
+                    let pre_balance = self
+                        .balance_of_snapshot(snapshot_ref, &sender)
+                        .unwrap_or_default();
                     if pre_balance < burn_amount {
                         // Diagnostic: dump key state to understand why sender has insufficient GAS
                         let total_supply = self.total_supply_snapshot(snapshot_ref);
@@ -768,8 +766,9 @@ impl NativeContract for GasToken {
                                 crate::native::helpers::NativeHelpers::get_bft_address(&validators)
                             })
                         };
-                        let bft_balance =
-                            bft_account.map(|account| self.balance_of_snapshot(snapshot_ref, &account));
+                        let bft_balance = bft_account.and_then(|account| {
+                            self.balance_of_snapshot(snapshot_ref, &account).ok()
+                        });
                         let ledger = LedgerContract::new();
                         let current_idx = ledger.current_index(snapshot_ref).unwrap_or(999999);
                         tracing::warn!(

@@ -47,7 +47,7 @@ pub use neo_system::{
     TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, TransactionExecutionExceptionCategory,
     TransactionExecutionObservation, TransactionExecutionSink, TransactionExecutionStage,
-    TransactionRouterHandle, TxFootprint, block_stm_execute_block,
+    TransactionRouterHandle, TxFootprint, VerificationOverlay, block_stm_execute_block,
 };
 
 pub use mempool::MemoryPool;

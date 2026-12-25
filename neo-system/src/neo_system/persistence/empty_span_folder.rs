@@ -1375,7 +1375,7 @@ mod tests {
 
             let bft_gas_key = GasToken::account_key(&bft);
             let bft_gas_val = {
-                let (buf, len) = GasToken::encode_i128_signed_le(100_000_000_000);
+                let (buf, len) = GasToken::encode_account_state_i128_fast(100_000_000_000);
                 StorageItem::from_bytes(buf[..len].to_vec())
             };
 

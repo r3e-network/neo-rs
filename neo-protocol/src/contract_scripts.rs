@@ -410,10 +410,16 @@ pub fn parse_multi_sig_contract_full(
 
 const MULTISIG_SCRIPT_CACHE_CAPACITY: usize = 64;
 
+fn empty_uncompressed_keys() -> std::sync::Arc<[[u8; 65]]> {
+    static EMPTY: OnceLock<std::sync::Arc<[[u8; 65]]>> = OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::from([])))
+}
+
 struct CachedMultiSigScript {
     script: Box<[u8]>,
+    script_hash: UInt160,
     parameters: MultiSigContractParameters,
-    uncompressed_keys: Box<[[u8; 65]]>,
+    uncompressed_keys: std::sync::Arc<[[u8; 65]]>,
 }
 
 struct MultiSigScriptCache {
@@ -428,27 +434,41 @@ impl MultiSigScriptCache {
         })
     }
 
-    fn get(&self, script: &[u8]) -> Option<(MultiSigContractParameters, Vec<[u8; 65]>)> {
+    fn get(
+        &self,
+        script: &[u8],
+    ) -> Option<(
+        MultiSigContractParameters,
+        UInt160,
+        std::sync::Arc<[[u8; 65]]>,
+    )> {
         let entries = self.entries.read();
         entries
             .iter()
             .find(|entry| entry.script.as_ref() == script)
-            .map(|entry| (entry.parameters, entry.uncompressed_keys.to_vec()))
+            .map(|entry| {
+                (
+                    entry.parameters,
+                    entry.script_hash,
+                    std::sync::Arc::clone(&entry.uncompressed_keys),
+                )
+            })
     }
 
-    fn get_params(&self, script: &[u8]) -> Option<MultiSigContractParameters> {
+    fn get_params(&self, script: &[u8]) -> Option<(MultiSigContractParameters, UInt160)> {
         let entries = self.entries.read();
         entries
             .iter()
             .find(|entry| entry.script.as_ref() == script)
-            .map(|entry| entry.parameters)
+            .map(|entry| (entry.parameters, entry.script_hash))
     }
 
     fn insert(
         &self,
         script: &[u8],
+        script_hash: UInt160,
         parameters: MultiSigContractParameters,
-        uncompressed_keys: &[[u8; 65]],
+        uncompressed_keys: &std::sync::Arc<[[u8; 65]]>,
     ) {
         let mut entries = self.entries.write();
         if entries.iter().any(|entry| entry.script.as_ref() == script) {
@@ -459,39 +479,56 @@ impl MultiSigScriptCache {
         }
         entries.push(CachedMultiSigScript {
             script: Box::from(script),
+            script_hash,
             parameters,
-            uncompressed_keys: Box::from(uncompressed_keys),
+            uncompressed_keys: std::sync::Arc::clone(uncompressed_keys),
         });
     }
 }
 
 /// Zero-allocation multi-signature contract parser returning validated
-/// 65-byte uncompressed secp256r1 keys (or skipping key collection when
+/// 65-byte uncompressed secp256r1 keys (or an empty shared slice when
 /// `collect_uncompressed` is `false`).
 ///
 /// Validates the exact same grammar and curve membership as
 /// [`parse_multi_sig_contract_full`] while avoiding per-key `Vec<u8>`
-/// allocations and `ECPoint` zeroization.
+/// allocations, `ECPoint` zeroization, and per-hit vector clones.
 #[must_use]
 pub fn parse_multi_sig_contract_uncompressed(
     script: &[u8],
     collect_uncompressed: bool,
-) -> Option<(MultiSigContractParameters, Vec<[u8; 65]>)> {
+) -> Option<(MultiSigContractParameters, std::sync::Arc<[[u8; 65]]>)> {
+    parse_multi_sig_contract_uncompressed_with_hash(script, collect_uncompressed)
+        .map(|(params, _, keys)| (params, keys))
+}
+
+/// Zero-allocation multi-signature contract parser returning `(parameters, script_hash, keys)`.
+///
+/// On cache hits this also avoids recomputing `HASH160(script)`.
+#[must_use]
+pub fn parse_multi_sig_contract_uncompressed_with_hash(
+    script: &[u8],
+    collect_uncompressed: bool,
+) -> Option<(
+    MultiSigContractParameters,
+    UInt160,
+    std::sync::Arc<[[u8; 65]]>,
+)> {
     let max_keys = MAX_PUBLIC_KEYS_PER_MULTISIG;
     if script.len() < 42 {
         return None;
     }
 
     // Validator/committee multisig scripts repeat across millions of headers and
-    // transactions; skip secp256r1 curve decompression on exact script matches.
+    // transactions; skip secp256r1 curve decompression and HASH160 on exact matches.
     let cache = MultiSigScriptCache::global();
     if script.len() <= 2048 {
         if collect_uncompressed {
             if let Some(hit) = cache.get(script) {
                 return Some(hit);
             }
-        } else if let Some(params) = cache.get_params(script) {
-            return Some((params, Vec::new()));
+        } else if let Some((params, hash)) = cache.get_params(script) {
+            return Some((params, hash, empty_uncompressed_keys()));
         }
     }
 
@@ -545,14 +582,22 @@ pub fn parse_multi_sig_contract_uncompressed(
         m_opcode,
         n_opcode,
     };
+    let script_hash = UInt160::from_script(script);
+    let shared_keys: std::sync::Arc<[[u8; 65]]> = if uncompressed_keys.is_empty() {
+        empty_uncompressed_keys()
+    } else {
+        std::sync::Arc::from(uncompressed_keys)
+    };
     if should_cache {
-        cache.insert(script, params, &uncompressed_keys);
+        cache.insert(script, script_hash, params, &shared_keys);
     }
-    if !collect_uncompressed {
-        uncompressed_keys.clear();
-    }
+    let out_keys = if collect_uncompressed {
+        shared_keys
+    } else {
+        empty_uncompressed_keys()
+    };
 
-    Some((params, uncompressed_keys))
+    Some((params, script_hash, out_keys))
 }
 
 /// Validates a multi-signature invocation script without heap allocation.

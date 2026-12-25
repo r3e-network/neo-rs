@@ -26,7 +26,9 @@ use super::state::{
 };
 use super::{HashOrIndex, LedgerContract, PersistedTransactionState};
 use crate::error::{CoreError as Error, CoreResult as Result};
-use crate::native::{policy_contract::PolicyContract, trimmed_block::TrimmedBlock};
+use crate::native::{
+    hash_index_state::HashIndexState, policy_contract::PolicyContract, trimmed_block::TrimmedBlock,
+};
 use neo_cryptography::Hex;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::Hardfork;
@@ -48,7 +50,18 @@ pub enum TransactionPresence {
 }
 
 impl LedgerContract {
+    /// Decode an existing current-block record (canonical or legacy) for readers
+    /// that must distinguish a missing pointer from a persisted genesis block.
+    pub fn decode_current_block_state(bytes: &[u8]) -> Result<HashIndexState> {
+        deserialize_hash_index_state(bytes)
+    }
+
     /// Gets the current block hash from the persisted state.
+    ///
+    /// An empty store has no pointer yet, so the default hash is the pre-genesis
+    /// value. A store that already holds genesis block `0` without
+    /// `PREFIX_CURRENT_BLOCK` is corrupt and fails closed, matching
+    /// [`Self::current_index`].
     pub fn current_hash<S>(&self, snapshot: &S) -> Result<UInt256>
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
@@ -57,6 +70,11 @@ impl LedgerContract {
         if let Some(item) = snapshot.try_get(&key) {
             let state = deserialize_hash_index_state(&item.value_bytes())?;
             return Ok(state.hash);
+        }
+        if self.get_block_hash_by_index(snapshot, 0)?.is_some() {
+            return Err(Error::invalid_data(
+                "Ledger current-block pointer is missing from a store that already contains genesis",
+            ));
         }
         Ok(UInt256::default())
     }
@@ -272,7 +290,7 @@ impl LedgerContract {
         let mut transactions = Vec::with_capacity(trimmed.hashes.len());
         for tx_hash in &trimmed.hashes {
             if let Some(state) = self.try_read_transaction_state(snapshot, tx_hash)? {
-                transactions.push(state.transaction().clone());
+                transactions.push(state.into_transaction());
             } else {
                 return Ok(None);
             }

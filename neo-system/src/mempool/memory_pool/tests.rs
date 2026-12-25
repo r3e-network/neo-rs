@@ -222,3 +222,28 @@ fn verified_revision_bumps_on_insert_remove_and_drain() {
     assert!(index.drain_by_priority().is_empty());
     assert_eq!(index.revision(), r4);
 }
+
+#[test]
+fn resolve_time_per_block_uses_settings_on_empty_store() {
+    let settings = ProtocolSettings::default();
+    let snapshot = PersistenceDataCache::new(false);
+    assert_eq!(
+        super::resolve_time_per_block(&snapshot, &settings),
+        Some(settings.time_per_block())
+    );
+}
+
+#[test]
+fn resolve_time_per_block_fails_closed_when_genesis_exists_without_pointer() {
+    let settings = ProtocolSettings::default();
+    let snapshot = PersistenceDataCache::new(false);
+    snapshot.add(
+        StorageKey::new(-4, {
+            let mut suffix = vec![9u8];
+            suffix.extend_from_slice(&0u32.to_be_bytes());
+            suffix
+        }),
+        StorageItem::from_bytes(UInt256::zero().to_bytes()),
+    );
+    assert_eq!(super::resolve_time_per_block(&snapshot, &settings), None);
+}

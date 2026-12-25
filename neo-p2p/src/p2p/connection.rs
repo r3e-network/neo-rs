@@ -636,10 +636,10 @@ impl PeerReader {
             .read_from_stream(&mut self.reader, &self.frame_config, handshake_complete)
             .await?;
 
-        let message = if message_bytes.len() > 64 * 1024 {
-            let owned = message_bytes.to_vec();
+        let frame_len = message_bytes.len();
+        let message = if frame_len > 64 * 1024 {
             tokio::task::spawn_blocking(move || {
-                NetworkMessage::from_bytes_with_handshake(&owned, handshake_complete)
+                NetworkMessage::from_bytes_with_handshake(&message_bytes, handshake_complete)
             })
             .await
             .map_err(|err| NetworkError::ProtocolError {
@@ -651,7 +651,7 @@ impl PeerReader {
         tracing::debug!(
             "Received message from {}: {} bytes, command: {:?}",
             self.address,
-            message_bytes.len(),
+            frame_len,
             message.command()
         );
         Ok(message)

@@ -35,7 +35,153 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 
 use super::dag_partition::DagPartition;
-use super::mv_memory::{MvMemory, REPLAY_COMPONENT_ID};
+use super::mv_memory::REPLAY_COMPONENT_ID;
+use neo_vm::RwKeyHashBuilder;
+use std::collections::HashMap;
+
+/// Sentinel stored in [`WindowValidationIndex`] when at least two distinct
+/// components (or serial replays) have committed writes to the same key.
+const MULTIPLE_COMPONENTS: usize = usize::MAX - 1;
+
+#[inline]
+fn classify_window_key(bytes: &[u8], native_mask: &mut u32, non_native: &mut bool) {
+    if bytes.len() >= 4 {
+        let cid = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if (-32..=-1).contains(&cid) {
+            *native_mask |= 1u32 << ((-cid - 1) as u32);
+            return;
+        }
+    }
+    *non_native = true;
+}
+
+#[inline]
+fn window_prefix_may_match(pbytes: &[u8], native_mask: u32, non_native: bool) -> bool {
+    if pbytes.len() >= 4 {
+        let cid = i32::from_le_bytes([pbytes[0], pbytes[1], pbytes[2], pbytes[3]]);
+        if (-32..=-1).contains(&cid) {
+            (native_mask & (1u32 << ((-cid - 1) as u32))) != 0
+        } else {
+            non_native
+        }
+    } else {
+        non_native || native_mask != 0
+    }
+}
+
+/// Lock-free single-threaded validation index used inside `BlockStmTransactionLoop::run_window`.
+///
+/// Because validation runs strictly in ascending `local_idx = 0..window_len` order on a
+/// single thread, every entry already present in `writers` was committed by a strictly
+/// earlier transaction (`writer_tx < local_idx`). Tracking either the sole writing component
+/// or `MULTIPLE_COMPONENTS` provides O(1) exact read/write conflict checks without
+/// sharded `RwLock`s, atomics, or per-key version vectors.
+struct WindowValidationIndex {
+    writers: HashMap<RwKey, usize, RwKeyHashBuilder>,
+    committed_native_mask: u32,
+    committed_non_native: bool,
+    committed_writes: Vec<(usize, RwKey)>,
+}
+
+impl WindowValidationIndex {
+    #[inline]
+    fn with_capacity(estimated_keys: usize) -> Self {
+        Self {
+            writers: HashMap::with_capacity_and_hasher(estimated_keys, RwKeyHashBuilder),
+            committed_native_mask: 0,
+            committed_non_native: false,
+            committed_writes: Vec::with_capacity(estimated_keys),
+        }
+    }
+
+    #[inline]
+    fn insert_writer(&mut self, key: RwKey, component_id: usize) {
+        self.writers
+            .entry(key)
+            .and_modify(|existing| {
+                if *existing != component_id {
+                    *existing = MULTIPLE_COMPONENTS;
+                }
+            })
+            .or_insert(component_id);
+    }
+
+    #[inline]
+    fn commit_rw_set(&mut self, component_id: usize, rw_set: &RwSetTracker) {
+        let writes = rw_set.write_set();
+        if writes.is_empty() {
+            return;
+        }
+        self.committed_writes.reserve(writes.len());
+        for key in writes {
+            classify_window_key(
+                key.as_bytes(),
+                &mut self.committed_native_mask,
+                &mut self.committed_non_native,
+            );
+            self.insert_writer(key.clone(), component_id);
+            self.committed_writes.push((component_id, key.clone()));
+        }
+    }
+
+    #[inline]
+    fn commit_single_key(&mut self, component_id: usize, key: RwKey) {
+        classify_window_key(
+            key.as_bytes(),
+            &mut self.committed_native_mask,
+            &mut self.committed_non_native,
+        );
+        self.insert_writer(key.clone(), component_id);
+        self.committed_writes.push((component_id, key));
+    }
+
+    #[inline]
+    fn has_foreign_key_conflict(&self, component_id: usize, key: &RwKey) -> bool {
+        self.writers
+            .get(key)
+            .is_some_and(|&writer_comp| writer_comp != component_id)
+    }
+
+    #[inline]
+    fn has_foreign_conflict(&self, component_id: usize, rw_set: &RwSetTracker) -> bool {
+        if self.committed_native_mask == 0 && !self.committed_non_native {
+            return false;
+        }
+        for key in rw_set.read_set() {
+            if self.has_foreign_key_conflict(component_id, key) {
+                return true;
+            }
+        }
+        for key in rw_set.write_set() {
+            if self.has_foreign_key_conflict(component_id, key) {
+                return true;
+            }
+        }
+        let prefixes = rw_set.read_prefix_set();
+        if !prefixes.is_empty() {
+            let native_mask = self.committed_native_mask;
+            let non_native = self.committed_non_native;
+            let any_active = prefixes
+                .iter()
+                .any(|p| window_prefix_may_match(p.as_bytes(), native_mask, non_native));
+            if any_active {
+                for (writer_comp, written_key) in &self.committed_writes {
+                    if *writer_comp != component_id {
+                        let wbytes = written_key.as_bytes();
+                        if prefixes.iter().any(|p| {
+                            let pb = p.as_bytes();
+                            window_prefix_may_match(pb, native_mask, non_native)
+                                && wbytes.starts_with(pb)
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
 use super::{
     ExecutionStats, MAX_SPECULATION_WINDOW, SPECULATION_GENERATION, SpeculatedTransaction,
     fault_category, flush_pending_window_writes, invalidate_native_caches_if_needed,
@@ -201,7 +347,7 @@ impl BlockStmTransactionLoop {
             }
         }
 
-        let mv = MvMemory::new();
+        let mut validation = WindowValidationIndex::with_capacity(window_len.saturating_mul(4));
         let worker_results: Vec<(
             Vec<(usize, usize, Option<SpeculatedTransaction>)>,
             Vec<NativeCacheHandle>,
@@ -309,7 +455,7 @@ impl BlockStmTransactionLoop {
             let (comp_id, candidate) = slot.take().expect("checked all Some above");
 
             let conflicted = comp_dirty[comp_id]
-                || mv.has_foreign_conflict(local_idx, comp_id, &candidate.execution.rw_set);
+                || validation.has_foreign_conflict(comp_id, &candidate.execution.rw_set);
 
             if conflicted {
                 comp_dirty[comp_id] = true;
@@ -340,7 +486,7 @@ impl BlockStmTransactionLoop {
                     block_hash,
                     block_height,
                 )?;
-                mv.commit_rw_set(local_idx, REPLAY_COMPONENT_ID, &replay_rw);
+                validation.commit_rw_set(REPLAY_COMPONENT_ID, &replay_rw);
                 continue;
             }
 
@@ -372,7 +518,7 @@ impl BlockStmTransactionLoop {
                     if context.detailed {
                         outcome.receipts.push(receipt);
                     }
-                    mv.commit_rw_set(local_idx, comp_id, &execution.rw_set);
+                    validation.commit_rw_set(comp_id, &execution.rw_set);
                     if huyao_enabled {
                         pending_huyao_states.push((tx_hash, receipt_vm_state));
                         let mut suffix = [0u8; 1 + neo_primitives::UINT256_SIZE];
@@ -381,8 +527,7 @@ impl BlockStmTransactionLoop {
                         // Record under `REPLAY_COMPONENT_ID` because `comp_state` never received
                         // `HF_Huyao` tx-VMState writes; any later tx (even in the same component)
                         // reading this record or scanning `PREFIX_TRANSACTION` must replay.
-                        mv.commit_single_key(
-                            local_idx,
+                        validation.commit_single_key(
                             REPLAY_COMPONENT_ID,
                             RwKey::from_contract_and_suffix(LedgerContract::ID, &suffix),
                         );
@@ -415,8 +560,7 @@ impl BlockStmTransactionLoop {
                         let mut suffix = [0u8; 1 + neo_primitives::UINT256_SIZE];
                         suffix[0] = neo_execution::ledger_contract::PREFIX_TRANSACTION;
                         suffix[1..].copy_from_slice(tx_hash.as_ref());
-                        mv.commit_single_key(
-                            local_idx,
+                        validation.commit_single_key(
                             REPLAY_COMPONENT_ID,
                             RwKey::from_contract_and_suffix(LedgerContract::ID, &suffix),
                         );

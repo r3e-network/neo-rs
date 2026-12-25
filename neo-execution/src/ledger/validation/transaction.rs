@@ -62,11 +62,16 @@ pub struct SnapshotValidationCache {
 
 impl SnapshotValidationCache {
     /// Creates a validation cache bound to `snapshot` at the snapshot's current ledger index.
-    pub fn new(snapshot: &PersistenceDataCache, settings: &ProtocolSettings) -> Self {
-        let current_index = LedgerContract::new()
-            .current_index(snapshot)
-            .expect("ledger current-block pointer");
-        Self::for_height_with_ledger_index(snapshot, settings, current_index, current_index)
+    ///
+    /// Returns `Err` when the ledger tip pointer or policy fee integers cannot be
+    /// read — callers must treat that as `VerifyResult::Invalid` rather than
+    /// falling back to genesis / protocol defaults.
+    pub fn try_new(
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+    ) -> CoreResult<Self> {
+        let current_index = LedgerContract::new().current_index(snapshot)?;
+        Self::try_for_height_with_ledger_index(snapshot, settings, current_index, current_index)
     }
 
     /// Returns the `(ledger_current_index, max_traceable_blocks)` pair used by
@@ -76,38 +81,29 @@ impl SnapshotValidationCache {
     }
 
     /// Creates a validation cache bound to `snapshot` evaluated at `height`.
-    pub fn for_height(
+    pub fn try_for_height(
         snapshot: &PersistenceDataCache,
         settings: &ProtocolSettings,
         height: u32,
-    ) -> Self {
-        let ledger_current_index = LedgerContract::new()
-            .current_index(snapshot)
-            .expect("ledger current-block pointer");
-        Self::for_height_with_ledger_index(snapshot, settings, height, ledger_current_index)
+    ) -> CoreResult<Self> {
+        let ledger_current_index = LedgerContract::new().current_index(snapshot)?;
+        Self::try_for_height_with_ledger_index(snapshot, settings, height, ledger_current_index)
     }
 
-    fn for_height_with_ledger_index(
+    fn try_for_height_with_ledger_index(
         snapshot: &PersistenceDataCache,
         settings: &ProtocolSettings,
         height: u32,
         ledger_current_index: u32,
-    ) -> Self {
+    ) -> CoreResult<Self> {
         let policy = PolicyContract::new();
-        let max_valid_until_block_increment = policy
-            .get_max_valid_until_block_increment_snapshot(snapshot, settings)
-            .unwrap_or(settings.max_valid_until_block_increment);
+        let max_valid_until_block_increment =
+            policy.get_max_valid_until_block_increment_snapshot(snapshot, settings)?;
         let max_traceable_blocks = PolicyContract::get_max_traceable_blocks_snapshot(snapshot)
             .unwrap_or(settings.max_traceable_blocks);
-        let fee_per_byte = policy
-            .get_fee_per_byte_snapshot(snapshot)
-            .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64);
-        let exec_fee_factor = policy
-            .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)
-            .unwrap_or(
-                (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
-                    * crate::application_engine::FEE_FACTOR as u32) as i64,
-            );
+        let fee_per_byte = policy.get_fee_per_byte_snapshot(snapshot)?;
+        let exec_fee_factor =
+            policy.get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)?;
         let signature_contract_cost =
             Helper::signature_contract_cost(settings, height.saturating_add(1), exec_fee_factor);
         let echidna_enabled = settings.is_hardfork_enabled(Hardfork::HfEchidna, height);
@@ -118,7 +114,7 @@ impl SnapshotValidationCache {
             height.saturating_add(1),
         );
 
-        Self {
+        Ok(Self {
             height,
             ledger_current_index,
             max_valid_until_block_increment,
@@ -130,7 +126,7 @@ impl SnapshotValidationCache {
             iara_enabled,
             blocked_accounts: HashMap::new(),
             payer_balances: HashMap::new(),
-        }
+        })
     }
 
     /// Runs state-dependent verification using cached snapshot parameters for a
@@ -487,9 +483,10 @@ where
     }
     let max_increment = match batch_cache.as_ref() {
         Some(cache) => cache.max_valid_until_block_increment,
-        None => policy
-            .get_max_valid_until_block_increment_snapshot(snapshot, settings)
-            .unwrap_or(settings.max_valid_until_block_increment),
+        None => match policy.get_max_valid_until_block_increment_snapshot(snapshot, settings) {
+            Ok(value) => value,
+            Err(_) => return VerifyResult::Invalid,
+        },
     };
     if transaction.valid_until_block() <= height {
         return VerifyResult::Expired;
@@ -504,12 +501,18 @@ where
     let ledger_contract = LedgerContract::new();
     let (ledger_current_index, max_traceable_blocks) = match batch_cache.as_ref() {
         Some(cache) => (cache.ledger_current_index, cache.max_traceable_blocks),
-        None => (
-            known_ledger_current_index
-                .unwrap_or_else(|| ledger_contract.current_index(snapshot).unwrap_or(u32::MAX)),
-            PolicyContract::get_max_traceable_blocks_snapshot(snapshot)
-                .unwrap_or(settings.max_traceable_blocks),
-        ),
+        None => {
+            let ledger_current_index = match known_ledger_current_index {
+                Some(index) => index,
+                None => match ledger_contract.current_index(snapshot) {
+                    Ok(index) => index,
+                    Err(_) => return VerifyResult::Invalid,
+                },
+            };
+            let max_traceable_blocks = PolicyContract::get_max_traceable_blocks_snapshot(snapshot)
+                .unwrap_or(settings.max_traceable_blocks);
+            (ledger_current_index, max_traceable_blocks)
+        }
     };
     let presence = match prefetched_presence {
         Some(presence) => presence,
@@ -517,15 +520,16 @@ where
             let Ok(tx_hash) = transaction.try_hash() else {
                 return VerifyResult::Invalid;
             };
-            ledger_contract
-                .check_transaction_presence_for_signers(
-                    snapshot,
-                    &tx_hash,
-                    signers.iter().map(|signer| &signer.account),
-                    ledger_current_index,
-                    max_traceable_blocks,
-                )
-                .unwrap_or(TransactionPresence::Absent)
+            match ledger_contract.check_transaction_presence_for_signers(
+                snapshot,
+                &tx_hash,
+                signers.iter().map(|signer| &signer.account),
+                ledger_current_index,
+                max_traceable_blocks,
+            ) {
+                Ok(presence) => presence,
+                Err(_) => return VerifyResult::Invalid,
+            }
         }
     };
     match presence {
@@ -535,18 +539,20 @@ where
     }
     for signer in signers {
         let blocked = if let Some(cache) = batch_cache.as_deref_mut() {
-            *cache
-                .blocked_accounts
-                .entry(signer.account)
-                .or_insert_with(|| {
-                    policy
-                        .is_blocked_snapshot(snapshot, &signer.account)
-                        .unwrap_or(false)
-                })
+            match cache.blocked_accounts.entry(signer.account) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    match policy.is_blocked_snapshot(snapshot, &signer.account) {
+                        Ok(value) => *entry.insert(value),
+                        Err(_) => return VerifyResult::Invalid,
+                    }
+                }
+            }
         } else {
-            policy
-                .is_blocked_snapshot(snapshot, &signer.account)
-                .unwrap_or(false)
+            match policy.is_blocked_snapshot(snapshot, &signer.account) {
+                Ok(value) => value,
+                Err(_) => return VerifyResult::Invalid,
+            }
         };
         if blocked {
             return VerifyResult::PolicyFail;
@@ -584,9 +590,10 @@ where
     }
     let fee_per_byte = match batch_cache.as_ref() {
         Some(cache) => cache.fee_per_byte,
-        None => policy
-            .get_fee_per_byte_snapshot(snapshot)
-            .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64),
+        None => match policy.get_fee_per_byte_snapshot(snapshot) {
+            Ok(value) => value,
+            Err(_) => return VerifyResult::Invalid,
+        },
     };
     let size_fee = (transaction.size() as i64).saturating_mul(fee_per_byte);
     let mut net_fee_datoshi = transaction
@@ -604,15 +611,11 @@ where
     // the shape-aware cost helpers apply `ApplyExecFeeFactor`.
     let (exec_fee_factor, signature_contract_cost) = match batch_cache.as_ref() {
         Some(cache) => (cache.exec_fee_factor, Some(cache.signature_contract_cost)),
-        None => (
-            policy
-                .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)
-                .unwrap_or(
-                    (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
-                        * crate::application_engine::FEE_FACTOR as u32) as i64,
-                ),
-            None,
-        ),
+        None => match policy.get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)
+        {
+            Ok(value) => (value, None),
+            Err(_) => return VerifyResult::Invalid,
+        },
     };
     let sign_data = if verify_standard_signatures {
         let Some(data) = transaction_sign_data_array_or_invalid(transaction, settings.network)
@@ -779,6 +782,28 @@ mod tests {
         assert_eq!(
             verify_transaction_state_dependent_at_height(&tx, &settings, &snapshot, 1, None, &[]),
             VerifyResult::Invalid,
+        );
+    }
+
+    #[test]
+    fn snapshot_validation_cache_try_new_fails_closed_when_genesis_exists_without_pointer() {
+        use crate::native::ledger_contract::keys::block_hash_storage_key;
+
+        let snapshot = PersistenceDataCache::new(false);
+        snapshot.add(
+            block_hash_storage_key(LedgerContract::ID, 0),
+            neo_storage::StorageItem::from_bytes(
+                neo_primitives::UInt256::zero().to_array().to_vec(),
+            ),
+        );
+        let settings = ProtocolSettings::default_settings();
+        assert!(
+            SnapshotValidationCache::try_new(&snapshot, &settings).is_err(),
+            "cache must not expect()/unwrap a missing current-block pointer after genesis"
+        );
+        assert_eq!(
+            verify_transaction(&Transaction::new(), &settings, &snapshot, None, &[]),
+            VerifyResult::Invalid
         );
     }
 

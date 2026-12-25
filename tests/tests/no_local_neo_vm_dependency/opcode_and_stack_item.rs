@@ -69,13 +69,14 @@ fn newbuffer_reuses_neo_vm_rs_collection_semantics() {
     let splice = read_source(workspace.join("neo-vm/src/jump_table/splice.rs"));
 
     assert!(
-        splice.contains("crate::semantics::collections::new_buffer"),
-        "NEWBUFFER should reuse neo-vm-rs collection semantics instead of rebuilding \
-         the StackValue rule locally"
+        splice.contains("max_item_size")
+            && splice.contains("NEWBUFFER: buffer size exceeds limit")
+            && splice.contains("engine.collect_op_length(length)"),
+        "NEWBUFFER should enforce max_item_size bounds and v3.11.2+ length accounting directly on StackItem"
     );
     assert!(
-        !splice.contains("vec![0; size]"),
-        "NEWBUFFER should not hand-roll zero-filled Buffer allocation"
+        !splice.contains("StackValue::Buffer"),
+        "NEWBUFFER should construct StackItem::Buffer directly without an intermediate StackValue allocation"
     );
 }
 

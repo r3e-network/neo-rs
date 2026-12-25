@@ -167,9 +167,10 @@ impl Blockchain {
     /// Verifies a block immediately before it is persisted.
     ///
     /// The admission policy itself (next-height check, body integrity, the
-    /// cached-header fast path and the choice between cached and store-backed
-    /// header verification) is owned by `neo_execution::ledger::admit_block_for_persistence`;
-    /// the actor only logs the verdict and reports it.
+    /// cached-header fast path, transaction verification, and the choice
+    /// between cached and store-backed header verification) is owned by
+    /// `neo_execution::ledger::admit_block_for_persistence`; the actor only
+    /// logs the verdict and reports it.
     fn verify_block_for_persistence(&self, block: &Block, context: &NeoSystemContext) -> bool {
         let verdict = neo_execution::ledger::admit_block_for_persistence(block, context);
         if verdict.is_accepted() {
@@ -316,6 +317,57 @@ impl Blockchain {
     }
 }
 
+/// Admission port that verifies transactions against a batch overlay.
+///
+/// Header and height checks still read the live context. Transaction expiry,
+/// presence, conflicts and fees read `snapshot`, which already includes earlier
+/// blocks of the same coalesced write-back.
+pub(crate) struct OverlayAdmissionPort<'a> {
+    context: &'a NeoSystemContext,
+    snapshot: &'a neo_storage::persistence::PersistenceDataCache,
+}
+
+impl BlockAdmissionPort for OverlayAdmissionPort<'_> {
+    fn persisted_height(&self) -> u32 {
+        self.context.persisted_height()
+    }
+
+    fn header_at(&self, index: u32) -> Option<Header> {
+        self.context.header_at(index)
+    }
+
+    fn last_header_height(&self) -> Option<u32> {
+        self.context.last_header_height()
+    }
+
+    fn verify_against_cached_headers(&self, block: &PayloadBlock) -> bool {
+        self.context.verify_against_cached_headers(block)
+    }
+
+    fn verify_against_store(&self, block: &PayloadBlock) -> bool {
+        self.context.verify_against_store(block)
+    }
+
+    fn verify_header_witness(&self, block: &PayloadBlock) -> bool {
+        neo_execution::ledger::verify_header_witness_v1(
+            &block.header,
+            self.context.settings().as_ref(),
+            self.snapshot,
+            Some(&self.context.header_cache()),
+            neo_execution::ledger::HEADER_VERIFY_GAS,
+        )
+    }
+
+    fn verify_transactions(&self, block: &PayloadBlock) -> bool {
+        neo_execution::ledger::verify_block_transactions(
+            &block.transactions,
+            self.context.settings().as_ref(),
+            self.snapshot,
+        )
+        .is_ok()
+    }
+}
+
 /// The node's chain state, as the ledger admission policy asks for it.
 ///
 /// The policy decides *whether* a block may be persisted; this only answers
@@ -331,7 +383,7 @@ impl BlockAdmissionPort for NeoSystemContext {
     }
 
     fn last_header_height(&self) -> Option<u32> {
-        self.header_cache().last().map(|header| header.index())
+        self.header_cache().last_index()
     }
 
     fn verify_against_cached_headers(&self, block: &PayloadBlock) -> bool {
@@ -355,6 +407,15 @@ impl BlockAdmissionPort for NeoSystemContext {
             Some(&self.header_cache()),
             neo_execution::ledger::HEADER_VERIFY_GAS,
         )
+    }
+
+    fn verify_transactions(&self, block: &PayloadBlock) -> bool {
+        neo_execution::ledger::verify_block_transactions(
+            &block.transactions,
+            self.settings().as_ref(),
+            self.store_cache().data_cache(),
+        )
+        .is_ok()
     }
 }
 

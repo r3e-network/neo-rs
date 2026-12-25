@@ -1,5 +1,6 @@
 use super::contract_metadata_cache::{
-    contract_metadata_cache, contract_metadata_cache_enabled, initialized_contract_metadata_cache,
+    MetadataScope, contract_metadata_cache, contract_metadata_cache_enabled,
+    initialized_contract_metadata_cache,
 };
 use super::contract_script_cache::cached_contract_script;
 use super::*;
@@ -115,9 +116,20 @@ impl ApplicationEngine {
         }
         Ok(())
     }
+    // Only pinned views have a reusable identity. Memory stores rotate
+    // their identity on reset without opting into the no-read epoch lookup.
+    fn metadata_scope(&self, epoch: Option<(usize, u64)>) -> Option<MetadataScope> {
+        if let Some((store_token, _)) = epoch {
+            return Some(MetadataScope::Store(store_token));
+        }
+        self.snapshot_cache
+            .memory_contract_metadata_id()
+            .map(MetadataScope::Memory)
+    }
+
     /// Returns a deployed contract record from the process-wide metadata cache.
     ///
-    /// The cache is addressed by `(hash, update_counter)`, so an upgrade reads a
+    /// Within each store, a different `update_counter` addresses a
     /// different key while a destroyed-and-redeployed contract is removed by
     /// explicit invalidation from the mutation hooks. Engines that already
     /// mutated contract or policy state may hold uncommitted records and never
@@ -145,7 +157,8 @@ impl ApplicationEngine {
             .contract_id_and_update_counter(self.snapshot_cache.as_ref(), hash)
             .ok()
             .flatten()?;
-        let contract = cache.get(contract_id, hash, update_counter)?;
+        let scope = self.metadata_scope(mvcc_epoch)?;
+        let contract = cache.get_in(scope, contract_id, hash, update_counter)?;
         if let Some((store_token, epoch)) = mvcc_epoch {
             cache.insert_epoch(store_token, epoch, Arc::clone(&contract));
         }
@@ -175,11 +188,15 @@ impl ApplicationEngine {
                 .cache_contract_state(hash, Arc::clone(&contract));
         }
         if contract.id >= 0 && contract_metadata_cache_enabled() {
+            let mvcc_epoch = self.snapshot_cache.contract_metadata_epoch();
+            let Some(scope) = self.metadata_scope(mvcc_epoch) else {
+                return;
+            };
             let cache = contract_metadata_cache();
-            if let Some((store_token, epoch)) = self.snapshot_cache.contract_metadata_epoch() {
+            if let Some((store_token, epoch)) = mvcc_epoch {
                 cache.insert_epoch(store_token, epoch, Arc::clone(&contract));
             }
-            cache.insert(contract);
+            cache.insert_in(scope, contract);
         }
     }
 

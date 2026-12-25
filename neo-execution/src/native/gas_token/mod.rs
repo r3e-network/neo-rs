@@ -236,6 +236,8 @@ impl GasToken {
             let snapshot = engine.snapshot_cache();
             let snapshot_ref = snapshot.as_ref();
             let from_key = Self::account_key(from);
+            // Missing key is zero. Present empty/undecodable bytes are a fast-path
+            // miss so the canonical path can fail closed via `balance_of_snapshot`.
             if let Some((from_balance_i128, true)) = match snapshot_ref
                 .with_value_bytes(&from_key, Self::decode_account_balance_i128_fast)
             {
@@ -304,7 +306,7 @@ impl GasToken {
 
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();
-        let from_balance = self.balance_of_snapshot(snapshot_ref, from);
+        let from_balance = self.balance_of_snapshot(snapshot_ref, from)?;
 
         // Validate balance is sufficient
         if from_balance < *amount {
@@ -324,7 +326,7 @@ impl GasToken {
 
         // Use safe arithmetic for balance updates
         let new_from_balance = SafeArithmetic::safe_sub(&from_balance, amount)?;
-        let to_balance = self.balance_of_snapshot(snapshot_ref, to);
+        let to_balance = self.balance_of_snapshot(snapshot_ref, to)?;
         let new_to_balance = SafeArithmetic::safe_add(&to_balance, amount)?;
 
         if from == to {
@@ -459,13 +461,12 @@ impl GasToken {
         Some(i128::from_le_bytes(ext))
     }
 
-    /// Decodes a canonical `AccountState` balance fitting in signed `i128` without heap allocation.
-    #[inline]
     /// Fast zero-allocation decoder for canonical `AccountState` GAS balances (`i128`).
+    ///
+    /// Present empty or non-canonical bytes return `None`. Callers must distinguish a
+    /// missing storage key (zero balance) from a present empty row (corrupt; fail closed).
+    #[inline]
     pub fn decode_account_balance_i128_fast(bytes: &[u8]) -> Option<i128> {
-        if bytes.is_empty() {
-            return Some(0);
-        }
         if bytes.len() < 4
             || bytes[0] != neo_vm::StackItemType::Struct.to_byte()
             || bytes[1] != 1
@@ -486,11 +487,15 @@ impl GasToken {
     }
 
     /// Reads an account's non-negative GAS balance as `i128` when it fits.
+    ///
+    /// Returns `None` when the balance does not fit, is negative, or the present
+    /// account storage is corrupt (fast paths treat that as unavailable).
     pub fn balance_of_i128_snapshot<S>(&self, snapshot: &S, account: &UInt160) -> Option<i128>
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
         self.balance_of_snapshot(snapshot, account)
+            .ok()?
             .to_i128()
             .filter(|&v| v >= 0)
     }
@@ -586,7 +591,7 @@ impl GasToken {
         }
         let balance = match *cached_balance {
             Some(v) => v,
-            None => match self.balance_of_snapshot(snapshot, account).to_i128() {
+            None => match self.balance_of_snapshot(snapshot, account)?.to_i128() {
                 Some(v) if v >= 0 => v,
                 _ => return Ok(false),
             },
@@ -640,27 +645,31 @@ impl GasToken {
         )))
     }
 
-    fn account_state_from_item(item: &StorageItem) -> AccountState {
+    /// Decodes a present account storage item as C# `GetInteroperable<AccountState>`.
+    ///
+    /// Missing keys are handled by callers as zero balance. Present but empty or
+    /// non-canonical bytes must fail closed — never silent zero / raw bigint.
+    fn account_state_from_item(item: &StorageItem) -> CoreResult<AccountState> {
         let bytes = item.value_bytes();
         if bytes.is_empty() {
-            return AccountState::default();
+            return Err(CoreError::native_contract(
+                "Invalid AccountState storage".to_string(),
+            ));
         }
         if let Some(state) = Self::decode_account_state_fast(bytes.as_ref()) {
-            return state;
+            return Ok(state);
         }
 
-        if let Ok(stack_value @ StackValue::Struct(_)) =
-            BinarySerializer::deserialize_stack_value(bytes.as_ref())
-        {
-            let mut state = AccountState::default();
-            if let Err(e) = state.from_stack_value(stack_value) {
-                tracing::warn!("Failed to deserialize AccountState from stack value: {e}");
-                return AccountState::default();
-            }
-            return state;
-        }
-
-        AccountState::with_balance(item.to_bigint())
+        let stack_value = BinarySerializer::deserialize_stack_value(bytes.as_ref())
+            .map_err(|e| CoreError::native_contract(format!("Invalid AccountState: {e}")))?;
+        let StackValue::Struct(_) = &stack_value else {
+            return Err(CoreError::native_contract(
+                "Invalid AccountState storage".to_string(),
+            ));
+        };
+        let mut state = AccountState::default();
+        state.from_stack_value(stack_value)?;
+        Ok(state)
     }
 
     fn notary_fee_deduction(
@@ -710,7 +719,7 @@ impl GasToken {
         let watched = Self::is_watched_account(account);
         let previous_balance = if watched {
             let snapshot = engine.snapshot_cache();
-            self.balance_of_snapshot(snapshot.as_ref(), account)
+            self.balance_of_snapshot(snapshot.as_ref(), account)?
         } else {
             BigInt::zero()
         };
@@ -796,7 +805,7 @@ impl GasToken {
         let context = engine.get_native_storage_context(&self.hash())?;
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();
-        let balance = self.balance_of_snapshot(snapshot_ref, account);
+        let balance = self.balance_of_snapshot(snapshot_ref, account)?;
         watched_supply_change!(engine, account, amount, balance, "watched GAS mint");
 
         // Use safe arithmetic
@@ -834,7 +843,7 @@ impl GasToken {
 
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();
-        let balance = self.balance_of_snapshot(snapshot_ref, account);
+        let balance = self.balance_of_snapshot(snapshot_ref, account)?;
         watched_supply_change!(engine, account, amount, balance, "watched GAS burn");
 
         // Validate balance is sufficient
@@ -868,14 +877,18 @@ impl GasToken {
     }
 
     /// Reads the balance of `account` from the snapshot.
-    pub fn balance_of_snapshot<S>(&self, snapshot: &S, account: &UInt160) -> BigInt
+    ///
+    /// Missing account keys are zero. Corrupt present storage returns `Err`
+    /// (C# `GetInteroperable` fail-closed).
+    pub fn balance_of_snapshot<S>(&self, snapshot: &S, account: &UInt160) -> CoreResult<BigInt>
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
         let key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, account);
-        snapshot.try_get(&key).map_or_else(BigInt::zero, |item| {
-            Self::account_state_from_item(&item).balance
-        })
+        let Some(item) = snapshot.try_get(&key) else {
+            return Ok(BigInt::zero());
+        };
+        Ok(Self::account_state_from_item(&item)?.balance)
     }
 }
 
@@ -895,7 +908,7 @@ impl FungibleToken for GasToken {
 
     fn ft_balance_of(&self, engine: &ApplicationEngine, account: &UInt160) -> CoreResult<BigInt> {
         let snapshot = engine.snapshot_cache();
-        Ok(self.balance_of_snapshot(snapshot.as_ref(), account))
+        self.balance_of_snapshot(snapshot.as_ref(), account)
     }
 }
 
@@ -988,12 +1001,61 @@ mod tests {
             .expect("direct transfer handled");
         assert_eq!(direct, None);
         assert_eq!(
-            gas.balance_of_snapshot(snapshot.as_ref(), &from),
+            gas.balance_of_snapshot(snapshot.as_ref(), &from)
+                .expect("from balance"),
             BigInt::from(1_000_000)
         );
         assert_eq!(
-            gas.balance_of_snapshot(snapshot.as_ref(), &to),
+            gas.balance_of_snapshot(snapshot.as_ref(), &to)
+                .expect("to balance"),
             BigInt::zero()
+        );
+    }
+
+    #[test]
+    fn corrupt_account_storage_fails_closed_on_mint_burn_and_balance() {
+        let gas = GasToken::new();
+        let snapshot =
+            std::sync::Arc::new(neo_storage::persistence::PersistenceDataCache::new(false));
+        let account = UInt160::from_bytes(&[0x44; 20]).expect("account");
+        let key = StorageKey::create_with_uint160(GasToken::ID, ACCOUNT_PREFIX, &account);
+        // Present but non-canonical bytes (not a Struct AccountState).
+        snapshot.add(key, StorageItem::from_bytes(vec![0x01, 0x02, 0x03]));
+
+        assert!(
+            gas.balance_of_snapshot(snapshot.as_ref(), &account)
+                .is_err(),
+            "corrupt present account bytes must fail closed"
+        );
+
+        let mut engine = ApplicationEngine::new(
+            neo_primitives::TriggerType::Application,
+            None,
+            snapshot,
+            None,
+            neo_protocol::ProtocolSettings::default(),
+            10_0000_0000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .expect("engine");
+
+        let mint_err = gas
+            .mint(&mut engine, &account, &BigInt::from(1), false)
+            .expect_err("mint must fault on corrupt account storage");
+        assert!(
+            mint_err.to_string().contains("AccountState")
+                || mint_err.to_string().contains("Invalid"),
+            "unexpected mint error: {mint_err}"
+        );
+
+        let burn_err = gas
+            .burn(&mut engine, &account, &BigInt::from(1))
+            .expect_err("burn must fault on corrupt account storage");
+        assert!(
+            burn_err.to_string().contains("AccountState")
+                || burn_err.to_string().contains("Invalid"),
+            "unexpected burn error: {burn_err}"
         );
     }
 
@@ -1027,6 +1089,229 @@ mod tests {
         assert!(
             err.to_string().contains("PrimaryIndex"),
             "unexpected error: {err}"
+        );
+    }
+
+    fn test_engine(
+        snapshot: std::sync::Arc<neo_storage::persistence::PersistenceDataCache>,
+    ) -> ApplicationEngine {
+        ApplicationEngine::new(
+            neo_primitives::TriggerType::Application,
+            None,
+            snapshot,
+            None,
+            neo_protocol::ProtocolSettings::default(),
+            10_0000_0000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .expect("engine")
+    }
+
+    #[test]
+    fn i128_fast_decoder_rejects_present_empty_account_bytes() {
+        assert_eq!(GasToken::decode_account_balance_i128_fast(&[]), None);
+        assert_eq!(
+            GasToken::decode_account_balance_i128_fast(&[0x01, 0x02, 0x03]),
+            None
+        );
+
+        let (encoded, len) = GasToken::encode_account_state_i128_fast(50_000_000);
+        assert_eq!(
+            GasToken::decode_account_balance_i128_fast(&encoded[..len]),
+            Some(50_000_000)
+        );
+        let (zero, zero_len) = GasToken::encode_account_state_i128_fast(0);
+        assert_eq!(
+            GasToken::decode_account_balance_i128_fast(&zero[..zero_len]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn missing_account_key_is_zero_present_empty_fails_closed() {
+        let gas = GasToken::new();
+        let snapshot =
+            std::sync::Arc::new(neo_storage::persistence::PersistenceDataCache::new(false));
+        let missing = UInt160::from_bytes(&[0x11; 20]).expect("missing account");
+        let empty = UInt160::from_bytes(&[0x22; 20]).expect("empty account");
+        let valid = UInt160::from_bytes(&[0x33; 20]).expect("valid account");
+
+        snapshot.add(
+            StorageKey::create_with_uint160(GasToken::ID, ACCOUNT_PREFIX, &empty),
+            StorageItem::from_bytes(Vec::new()),
+        );
+        let (encoded, len) = GasToken::encode_account_state_i128_fast(1_234_567);
+        snapshot.add(
+            StorageKey::create_with_uint160(GasToken::ID, ACCOUNT_PREFIX, &valid),
+            StorageItem::from_bytes(encoded[..len].to_vec()),
+        );
+
+        assert_eq!(
+            gas.balance_of_snapshot(snapshot.as_ref(), &missing)
+                .expect("missing key is zero"),
+            BigInt::zero()
+        );
+        assert!(
+            gas.balance_of_snapshot(snapshot.as_ref(), &empty).is_err(),
+            "present empty account bytes must fail closed"
+        );
+        assert_eq!(
+            gas.balance_of_snapshot(snapshot.as_ref(), &valid)
+                .expect("valid i128 balance"),
+            BigInt::from(1_234_567)
+        );
+        assert_eq!(
+            gas.balance_with_presence_i128_snapshot(snapshot.as_ref(), &missing),
+            Some((0, false))
+        );
+        assert_eq!(
+            gas.balance_with_presence_i128_snapshot(snapshot.as_ref(), &empty),
+            None
+        );
+        assert_eq!(
+            gas.balance_with_presence_i128_snapshot(snapshot.as_ref(), &valid),
+            Some((1_234_567, true))
+        );
+    }
+
+    #[test]
+    fn mint_and_fast_mint_do_not_rewrite_present_empty_account() {
+        let gas = GasToken::new();
+        let snapshot =
+            std::sync::Arc::new(neo_storage::persistence::PersistenceDataCache::new(false));
+        let account = UInt160::from_bytes(&[0x55; 20]).expect("account");
+        let key = StorageKey::create_with_uint160(GasToken::ID, ACCOUNT_PREFIX, &account);
+        snapshot.add(key.clone(), StorageItem::from_bytes(Vec::new()));
+
+        let mut engine = test_engine(snapshot.clone());
+        let fast = gas
+            .try_mint_plain_i128(&mut engine, gas.hash(), &account, 100)
+            .expect("fast mint result");
+        assert!(
+            !fast,
+            "present empty account must miss the i128 mint fast path"
+        );
+        assert_eq!(
+            snapshot
+                .try_get(&key)
+                .expect("corrupt row remains")
+                .value_bytes()
+                .as_ref(),
+            &[] as &[u8]
+        );
+
+        let mint_err = gas
+            .mint(&mut engine, &account, &BigInt::from(100), false)
+            .expect_err("mint must fault on present empty account storage");
+        assert!(
+            mint_err.to_string().contains("AccountState")
+                || mint_err.to_string().contains("Invalid"),
+            "unexpected mint error: {mint_err}"
+        );
+        assert_eq!(
+            snapshot
+                .try_get(&key)
+                .expect("corrupt row remains after mint fault")
+                .value_bytes()
+                .as_ref(),
+            &[] as &[u8]
+        );
+    }
+
+    #[test]
+    fn transfer_present_empty_from_faults_instead_of_zero_balance() {
+        let gas = GasToken::new();
+        let snapshot =
+            std::sync::Arc::new(neo_storage::persistence::PersistenceDataCache::new(false));
+        let from = UInt160::from_bytes(&[0x66; 20]).expect("from");
+        let to = UInt160::from_bytes(&[0x77; 20]).expect("to");
+        let from_key = StorageKey::create_with_uint160(GasToken::ID, ACCOUNT_PREFIX, &from);
+        snapshot.add(from_key.clone(), StorageItem::from_bytes(Vec::new()));
+
+        let mut engine = test_engine(snapshot.clone());
+        let err = gas
+            .transfer_internal(
+                &mut engine,
+                &from,
+                &to,
+                &BigInt::from(1),
+                StackItem::null(),
+                false,
+            )
+            .expect_err("present empty from must fault, not return insufficient-balance false");
+        assert!(
+            err.to_string().contains("AccountState") || err.to_string().contains("Invalid"),
+            "unexpected transfer error: {err}"
+        );
+        assert_eq!(
+            snapshot
+                .try_get(&from_key)
+                .expect("corrupt from row remains")
+                .value_bytes()
+                .as_ref(),
+            &[] as &[u8]
+        );
+        assert!(
+            snapshot
+                .try_get(&StorageKey::create_with_uint160(
+                    GasToken::ID,
+                    ACCOUNT_PREFIX,
+                    &to
+                ))
+                .is_none(),
+            "transfer must not credit `to` from a corrupt empty `from`"
+        );
+    }
+
+    #[test]
+    fn transfer_missing_from_is_insufficient_balance_and_valid_i128_still_works() {
+        let gas = GasToken::new();
+        let snapshot =
+            std::sync::Arc::new(neo_storage::persistence::PersistenceDataCache::new(false));
+        let missing_from = UInt160::from_bytes(&[0x88; 20]).expect("missing from");
+        let funded_from = UInt160::from_bytes(&[0x99; 20]).expect("funded from");
+        let to = UInt160::from_bytes(&[0xaa; 20]).expect("to");
+        let (encoded, len) = GasToken::encode_account_state_i128_fast(1_000);
+        snapshot.add(
+            StorageKey::create_with_uint160(GasToken::ID, ACCOUNT_PREFIX, &funded_from),
+            StorageItem::from_bytes(encoded[..len].to_vec()),
+        );
+
+        let mut engine = test_engine(snapshot.clone());
+        assert!(
+            !gas.transfer_internal(
+                &mut engine,
+                &missing_from,
+                &to,
+                &BigInt::from(1),
+                StackItem::null(),
+                false,
+            )
+            .expect("missing from is zero balance"),
+            "missing from key must be treated as insufficient balance"
+        );
+
+        assert!(
+            gas.transfer_internal(
+                &mut engine,
+                &funded_from,
+                &to,
+                &BigInt::from(250),
+                StackItem::null(),
+                false,
+            )
+            .expect("valid i128 transfer")
+        );
+        assert_eq!(
+            gas.balance_of_snapshot(snapshot.as_ref(), &funded_from)
+                .expect("from balance"),
+            BigInt::from(750)
+        );
+        assert_eq!(
+            gas.balance_of_snapshot(snapshot.as_ref(), &to)
+                .expect("to balance"),
+            BigInt::from(250)
         );
     }
 }

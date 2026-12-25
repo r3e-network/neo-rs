@@ -110,11 +110,14 @@ pub(super) fn new_map(engine: &mut ExecutionEngine, _instruction: &Instruction) 
 /// Pops the element count a collection instruction reads; `kind` names the
 /// collection in its fault.
 fn pop_count(engine: &mut ExecutionEngine, kind: &str) -> VmResult<i64> {
-    engine
-        .pop()?
-        .into_int()?
-        .to_i64()
-        .ok_or_else(|| VmError::invalid_operation_msg(format!("Invalid {kind} size")))
+    let item = engine.pop()?;
+    match item.try_to_i64() {
+        Some(v) => Ok(v),
+        None => item
+            .into_int()?
+            .to_i64()
+            .ok_or_else(|| VmError::invalid_operation_msg(format!("Invalid {kind} size"))),
+    }
 }
 
 /// Pops the element count of the PACK family, where an element takes `per_item`

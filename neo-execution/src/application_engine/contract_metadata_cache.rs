@@ -5,8 +5,8 @@
 //! script) and the manifest. `ApplicationEngine::fetch_contract` performs that
 //! work for every `LoadContract`, even though the bytes behind it rarely change.
 //!
-//! This cache stores the *deserialized* record and is keyed by contract hash
-//! plus `update_counter`. ContractManagement increments the counter on every
+//! The engine keys deserialized records by store, contract id, hash, and
+//! `update_counter`. ContractManagement increments the counter on every
 //! `update`, so an upgrade automatically addresses a different key, while a
 //! destroyed-and-redeployed contract is additionally removed by explicit
 //! invalidation from the engine's mutation hooks.
@@ -85,10 +85,22 @@ impl ContractMetadataCacheStatsSnapshot {
     }
 }
 
+// Independently upgraded copies of one deployment can share all three
+// ContractMetadataKey fields. Keep engine entries separate from public
+// single-cache callers, even if a store identifier equals a memory id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum MetadataScope {
+    Standalone,
+    Store(usize),
+    Memory(usize),
+}
+
+type ScopedMetadataKey = (MetadataScope, ContractMetadataKey);
+
 /// Bounded concurrent map of deserialized contract records.
 #[derive(Debug)]
 pub struct ContractMetadataCache {
-    entries: DashMap<ContractMetadataKey, Arc<ContractState>>,
+    entries: DashMap<ScopedMetadataKey, Arc<ContractState>>,
     epoch_entries: DashMap<(usize, u64, UInt160), Arc<ContractState>>,
     stats: ContractMetadataCacheStats,
     capacity: usize,
@@ -153,10 +165,20 @@ impl ContractMetadataCache {
 
     /// Looks up a record by contract ID, hash, and update counter.
     pub fn get(&self, id: i32, hash: &UInt160, update_counter: u16) -> Option<Arc<ContractState>> {
+        self.get_in(MetadataScope::Standalone, id, hash, update_counter)
+    }
+
+    pub(super) fn get_in(
+        &self,
+        scope: MetadataScope,
+        id: i32,
+        hash: &UInt160,
+        update_counter: u16,
+    ) -> Option<Arc<ContractState>> {
         if id < 0 {
             return None;
         }
-        let key = ContractMetadataKey::new(id, *hash, update_counter);
+        let key = (scope, ContractMetadataKey::new(id, *hash, update_counter));
         match self.entries.get(&key) {
             Some(cached) => {
                 let contract = Arc::clone(cached.value());
@@ -171,15 +193,19 @@ impl ContractMetadataCache {
         }
     }
 
-    /// Publishes a non-native record that was read from committed state.
-    ///
-    /// The key comes from the record itself (`id`, `hash`, `update_counter`), so a
-    /// caller cannot collide across destroy + redeploy or per-network native configs.
+    /// Publishes a non-native record in this standalone cache.
     pub fn insert(&self, contract: Arc<ContractState>) {
+        self.insert_in(MetadataScope::Standalone, contract);
+    }
+
+    pub(super) fn insert_in(&self, scope: MetadataScope, contract: Arc<ContractState>) {
         if contract.id < 0 {
             return;
         }
-        let key = ContractMetadataKey::new(contract.id, contract.hash, contract.update_counter);
+        let key = (
+            scope,
+            ContractMetadataKey::new(contract.id, contract.hash, contract.update_counter),
+        );
         if self.entries.contains_key(&key) {
             return;
         }
@@ -205,10 +231,10 @@ impl ContractMetadataCache {
         for key in stale_epochs {
             let _ = self.epoch_entries.remove(&key);
         }
-        let stale: Vec<ContractMetadataKey> = self
+        let stale: Vec<ScopedMetadataKey> = self
             .entries
             .iter()
-            .filter(|entry| entry.key().hash == *hash)
+            .filter(|entry| entry.key().1.hash == *hash)
             .map(|entry| *entry.key())
             .collect();
         if stale.is_empty() {
@@ -256,7 +282,7 @@ impl ContractMetadataCache {
     /// Eviction is arbitrary rather than ordered: the key already partitions
     /// entries by update counter, so old counters are the natural cold set and
     /// an exact order bookkeeping structure is not worth a second lock.
-    fn evict_one(&self, incoming: &ContractMetadataKey) {
+    fn evict_one(&self, incoming: &ScopedMetadataKey) {
         let victim = self
             .entries
             .iter()
@@ -356,6 +382,30 @@ mod tests {
             snapshot.counters.misses, 1,
             "only the upgraded record missed"
         );
+    }
+
+    #[test]
+    fn independent_upgrades_with_identical_keys_never_cross_scopes() {
+        let cache = ContractMetadataCache::new(8);
+        let target = hash(7);
+        let variants = [
+            (MetadataScope::Store(1), "main"),
+            (MetadataScope::Store(2), "test"),
+            (MetadataScope::Memory(1), "ram"),
+            (MetadataScope::Memory(2), "other"),
+        ];
+        for (scope, name) in variants {
+            assert!(cache.get_in(scope, 1, &target, 1).is_none());
+            cache.insert_in(scope, contract(target, 1, name));
+        }
+        assert!(cache.get(1, &target, 1).is_none());
+        for (scope, name) in variants {
+            let record = cache.get_in(scope, 1, &target, 1).unwrap();
+            assert_eq!(record.manifest.name, name);
+        }
+        cache.invalidate(&target);
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats_snapshot().invalidations, variants.len() as u64);
     }
 
     #[test]

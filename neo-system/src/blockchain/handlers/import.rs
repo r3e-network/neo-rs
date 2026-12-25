@@ -1,5 +1,4 @@
 use super::*;
-use rayon::prelude::*;
 
 impl Blockchain {
     pub(in crate::blockchain) async fn handle_headers(&self, headers: Vec<Arc<Block>>) {
@@ -63,93 +62,30 @@ impl Blockchain {
             );
         }
         let header_cache_for_verify = Arc::clone(&header_cache);
-        let has_non_v0 = run.iter().any(|header| header.version() != 0);
-        if has_non_v0 {
-            // Version-1 headers omit their verification script on steady-state
-            // blocks and resolve `prev_prev` (NextConsensus transitions) plus
-            // the script-carrying ancestor via `HeaderCache`. Verify in order
-            // and insert each verified header immediately so subsequent v1
-            // headers in the same batch can resolve their cached ancestors.
-            let verify_result = tokio::task::spawn_blocking(move || {
-                let settings_ref = settings.as_ref();
-                let (fee_height, exec_fee_factor) =
-                    neo_execution::ledger::header_witness_fee_params(
-                        store_cache.data_cache(),
-                        settings_ref,
-                    );
-                let mut prev = cached_prev;
-                for header in run {
-                    let ok = match &prev {
-                        Some(previous) => {
-                            neo_execution::ledger::verify_header_after_with_fee_and_cache(
-                                previous,
-                                &header,
-                                settings_ref,
-                                &store_cache,
-                                Some(header_cache_for_verify.as_ref()),
-                                fee_height,
-                                exec_fee_factor,
-                            )
-                        }
-                        None => neo_execution::ledger::verify_header(
-                            &header,
-                            settings_ref,
-                            &store_cache,
-                        ),
-                    };
-                    if !ok || !header_cache_for_verify.add(header.clone()) {
-                        break;
-                    }
-                    prev = Some(header);
-                }
-            })
-            .await;
-            if let Err(error) = verify_result {
-                tracing::warn!(target: "neo", %error, "header verification task failed");
-                return;
-            }
-            self.pipeline_perf.headers(started.elapsed());
-            return;
-        }
         let (run, verified) = match tokio::task::spawn_blocking(move || {
             let settings_ref = settings.as_ref();
-            let (fee_height, exec_fee_factor) = neo_execution::ledger::header_witness_fee_params(
-                store_cache.data_cache(),
+            let Ok((fee_height, exec_fee_factor)) =
+                neo_execution::ledger::header_witness_fee_params(
+                    store_cache.data_cache(),
+                    settings_ref,
+                )
+            else {
+                tracing::warn!(
+                    target: "neo",
+                    "header witness fee params unreadable; refusing header run"
+                );
+                let refused = vec![false; run.len()];
+                return (run, refused);
+            };
+            let verified = neo_execution::ledger::verify_header_batch_parallel(
+                cached_prev.as_ref(),
+                &run,
                 settings_ref,
+                &store_cache,
+                Some(header_cache_for_verify.as_ref()),
+                fee_height,
+                exec_fee_factor,
             );
-            let verified: Vec<bool> = run
-                .par_iter()
-                .enumerate()
-                .map(|(position, header)| match position.checked_sub(1) {
-                    Some(previous) => {
-                        neo_execution::ledger::verify_header_after_with_fee_and_cache(
-                            &run[previous],
-                            header,
-                            settings_ref,
-                            &store_cache,
-                            Some(header_cache_for_verify.as_ref()),
-                            fee_height,
-                            exec_fee_factor,
-                        )
-                    }
-                    None => match &cached_prev {
-                        Some(previous) => {
-                            neo_execution::ledger::verify_header_after_with_fee_and_cache(
-                                previous,
-                                header,
-                                settings_ref,
-                                &store_cache,
-                                Some(header_cache_for_verify.as_ref()),
-                                fee_height,
-                                exec_fee_factor,
-                            )
-                        }
-                        None => {
-                            neo_execution::ledger::verify_header(header, settings_ref, &store_cache)
-                        }
-                    },
-                })
-                .collect();
             (run, verified)
         })
         .await
@@ -219,8 +155,10 @@ impl Blockchain {
                 ImportDisposition::NextExpected => {}
             }
 
-            // Body integrity and optional full verification are CPU/store-heavy;
-            // offload onto Tokio's blocking pool so the actor scheduler stays live.
+            // Body integrity and optional full verification (header + every
+            // transaction) are CPU/store-heavy; offload onto Tokio's blocking
+            // pool so the actor scheduler stays live. Trusted `verify == false`
+            // matches C# `OnImport` and skips header and transaction checks.
             let verify_block = verify;
             let block_for_verify = Arc::clone(&block);
             let settings_for_verify = Arc::clone(&settings);

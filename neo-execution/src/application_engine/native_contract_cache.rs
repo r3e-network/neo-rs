@@ -56,6 +56,28 @@ pub(super) struct CachedPolicyFees {
 }
 
 impl NativeContractsCache {
+    /// Seed a fresh RPC engine with a native deployment already decoded from
+    /// its own read snapshot. The engine's registered contracts still take
+    /// priority. Never share this cache across snapshots or with persistence.
+    #[must_use]
+    pub fn for_rpc_native_contract(contract: Arc<ContractState>) -> Self {
+        Self::try_for_rpc_native_contract(contract).unwrap_or_default()
+    }
+
+    /// Like [`Self::for_rpc_native_contract`], returning `None` when the contract
+    /// state cache is disabled or `contract` is non-native so callers avoid
+    /// allocating an unused cache wrapper.
+    #[must_use]
+    pub fn try_for_rpc_native_contract(contract: Arc<ContractState>) -> Option<Self> {
+        if contract.id < 0 && crate::env_flags::contract_state_cache_enabled() {
+            let mut cache = Self::default();
+            cache.cache_contract_state(contract.hash, contract);
+            Some(cache)
+        } else {
+            None
+        }
+    }
+
     /// Clones only the immutable compiled native method descriptors while
     /// leaving all storage-backed caches empty so speculative workers still
     /// record every storage read in `RwSetTracker`.

@@ -58,6 +58,8 @@ const fn scalar_dynamic_coefficient(byte: u8) -> Option<i64> {
         }
         b if b == OpCode::DROP.byte() || b == OpCode::NIP.byte() => Some(99 + 1486),
         b if b == OpCode::ISNULL.byte() => Some(1236),
+        b if b == OpCode::ISTYPE.byte() => Some(1154),
+        b if b == OpCode::SIZE.byte() => Some(2693),
         b if b == OpCode::ASSERT.byte() => Some(99 + 1847),
         b if b == OpCode::ROT.byte() => Some(5 * 2 + 1910),
         b if b == OpCode::REVERSE3.byte() => Some(19 * 3 + 1702),
@@ -249,6 +251,8 @@ mod tests {
             check(op, &s_ref1);
         }
         check(OpCode::ISNULL, &s_ref0);
+        check(OpCode::ISTYPE, &s_ref0);
+        check(OpCode::SIZE, &s_ref0);
         check(OpCode::ROT, &s_len2);
         check(OpCode::REVERSE3, &s_len3);
         check(OpCode::REVERSE4, &s_len4);
@@ -398,6 +402,57 @@ mod tests {
                 ],
                 10,
             ),
+            (
+                "huyao_initslot_istype_size_cat_pack_parity",
+                {
+                    let mut sb = neo_vm::ScriptBuilder::new();
+                    sb.emit_push_int(42);
+                    sb.emit_push_bytes(&[0xAAu8; 20]);
+                    sb.emit_instruction(OpCode::INITSLOT, &[2, 2]);
+                    sb.emit_opcode(OpCode::LDARG0);
+                    sb.emit_instruction(
+                        OpCode::ISTYPE,
+                        &[neo_vm::StackItemType::ByteString.to_byte()],
+                    );
+                    sb.emit_opcode(OpCode::ASSERT);
+                    sb.emit_opcode(OpCode::LDARG0);
+                    sb.emit_opcode(OpCode::SIZE);
+                    sb.emit_push_bytes(&[0x11u8; 6]);
+                    sb.emit_push_bytes(&[0x22u8; 9]);
+                    sb.emit_opcode(OpCode::CAT);
+                    sb.emit_opcode(OpCode::SIZE);
+                    sb.emit_opcode(OpCode::ADD);
+                    sb.emit_opcode(OpCode::LDARG1);
+                    sb.emit_opcode(OpCode::ADD);
+                    sb.emit_opcode(OpCode::STLOC0);
+                    sb.emit_opcode(OpCode::LDLOC0);
+                    sb.emit_opcode(OpCode::PUSH5);
+                    sb.emit_opcode(OpCode::PUSH2);
+                    sb.emit_opcode(OpCode::PACK);
+                    sb.emit_opcode(OpCode::DROP);
+                    sb.emit_opcode(OpCode::PUSHT);
+                    sb.emit_opcode(OpCode::SIZE);
+                    sb.emit_opcode(OpCode::LDLOC0);
+                    sb.emit_opcode(OpCode::ADD);
+                    sb.emit_opcode(OpCode::RET);
+                    sb.to_array()
+                },
+                100_000_000,
+            ),
+            (
+                "huyao_dynamic_out_of_gas_parity",
+                {
+                    let mut sb = neo_vm::ScriptBuilder::new();
+                    sb.emit_push_int(1);
+                    sb.emit_instruction(OpCode::INITSLOT, &[2, 1]);
+                    sb.emit_push_bytes(&[0x11u8; 16]);
+                    sb.emit_push_bytes(&[0x22u8; 16]);
+                    sb.emit_opcode(OpCode::CAT);
+                    sb.emit_opcode(OpCode::RET);
+                    sb.to_array()
+                },
+                300,
+            ),
         ];
 
         for (label, script, gas_limit) in scripts {
@@ -408,6 +463,11 @@ mod tests {
                     fast.state(),
                     canon.state(),
                     "state mismatch on {label}/{hf_name}"
+                );
+                assert_eq!(
+                    fast.fee_consumed_femto(),
+                    canon.fee_consumed_femto(),
+                    "femto gas mismatch on {label}/{hf_name}"
                 );
                 assert_eq!(
                     fast.gas_consumed(),

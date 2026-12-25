@@ -5,10 +5,67 @@
 // Old wrapper types removed - StackValue compounds are flat Vecs now
 use crate::StackItem;
 use crate::StackItemType;
+use crate::stack_item::VmBytes;
 use num_bigint::BigInt;
-use num_traits::{FromPrimitive, ToPrimitive};
+use num_traits::FromPrimitive;
 use rustc_hash::FxHashSet;
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Lookup table marking ASCII bytes that `.NET JavaScriptEncoder.Default` emits verbatim (`1`)
+/// versus bytes that require escaping or UTF-8 decoding (`0`).
+const CSHARP_JSON_SAFE_ASCII: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0x20usize;
+    while b <= 0x7E {
+        table[b] = 1;
+        b += 1;
+    }
+    table[b'"' as usize] = 0;
+    table[b'\\' as usize] = 0;
+    table[b'<' as usize] = 0;
+    table[b'>' as usize] = 0;
+    table[b'&' as usize] = 0;
+    table[b'\'' as usize] = 0;
+    table[b'+' as usize] = 0;
+    table[b'`' as usize] = 0;
+    table
+};
+
+#[inline]
+fn write_u16_hex_escape(code_unit: u16, out: &mut Vec<u8>) {
+    let buf = [
+        b'\\',
+        b'u',
+        HEX_UPPER[((code_unit >> 12) & 0xF) as usize],
+        HEX_UPPER[((code_unit >> 8) & 0xF) as usize],
+        HEX_UPPER[((code_unit >> 4) & 0xF) as usize],
+        HEX_UPPER[(code_unit & 0xF) as usize],
+    ];
+    out.extend_from_slice(&buf);
+}
+
+#[inline]
+fn write_i64_decimal(value: i64, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    let mut n = value.unsigned_abs();
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if value < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
 
 mod deserialize;
 /// JSON serialization utilities for VM stack items.
@@ -36,15 +93,20 @@ impl JsonSerializer {
         enum WriteTask {
             Item(StackItem),
             Leave((usize, StackItemType)),
-            Key(String),
+            Key(VmBytes),
             Literal(&'static [u8]),
         }
 
-        let mut tasks = vec![WriteTask::Item(item.clone())];
+        let mut tasks = Vec::with_capacity(16);
+        tasks.push(WriteTask::Item(item.clone()));
         while let Some(task) = tasks.pop() {
             match task {
                 WriteTask::Literal(bytes) => out.extend_from_slice(bytes),
-                WriteTask::Key(key) => Self::write_json_string(&key, &mut out),
+                WriteTask::Key(key) => {
+                    let text = std::str::from_utf8(key.as_slice())
+                        .map_err(|_| "Invalid UTF-8 in map key".to_string())?;
+                    Self::write_json_string(text, &mut out);
+                }
                 WriteTask::Leave(identity) => {
                     seen.remove(&identity);
                 }
@@ -54,13 +116,12 @@ impl JsonSerializer {
                     StackItem::Boolean(false) => out.extend_from_slice(b"false"),
                     StackItem::Integer(integer) => {
                         let int_value = integer
-                            .to_bigint()
                             .to_i64()
                             .ok_or_else(|| "Integer out of safe JSON range".to_string())?;
                         if !(Self::MIN_SAFE_INTEGER..=Self::MAX_SAFE_INTEGER).contains(&int_value) {
                             return Err("Integer out of safe JSON range".to_string());
                         }
-                        let _ = std::io::Write::write_fmt(&mut out, format_args!("{int_value}"));
+                        write_i64_decimal(int_value, &mut out);
                     }
                     StackItem::ByteString(bytes) => {
                         let text = std::str::from_utf8(&bytes)
@@ -90,15 +151,22 @@ impl JsonSerializer {
                         out.push(b'[');
                         tasks.push(WriteTask::Leave(identity));
                         tasks.push(WriteTask::Literal(b"]"));
-                        let items = array.items();
-                        if !items.is_empty() && out.len().saturating_add(items.len()) > max_len {
-                            return Err("JSON output too large".to_string());
-                        }
-                        for (index, elem) in items.into_iter().enumerate().rev() {
-                            tasks.push(WriteTask::Item(elem));
-                            if index > 0 {
-                                tasks.push(WriteTask::Literal(b","));
+                        let too_large = array.with_items(|items| {
+                            if !items.is_empty() && out.len().saturating_add(items.len()) > max_len
+                            {
+                                return true;
                             }
+                            tasks.reserve(items.len().saturating_mul(2));
+                            for (index, elem) in items.iter().enumerate().rev() {
+                                tasks.push(WriteTask::Item(elem.clone()));
+                                if index > 0 {
+                                    tasks.push(WriteTask::Literal(b","));
+                                }
+                            }
+                            false
+                        });
+                        if too_large {
+                            return Err("JSON output too large".to_string());
                         }
                     }
                     StackItem::Struct(structure) => {
@@ -110,15 +178,22 @@ impl JsonSerializer {
                         out.push(b'[');
                         tasks.push(WriteTask::Leave(identity));
                         tasks.push(WriteTask::Literal(b"]"));
-                        let items = structure.items();
-                        if !items.is_empty() && out.len().saturating_add(items.len()) > max_len {
-                            return Err("JSON output too large".to_string());
-                        }
-                        for (index, elem) in items.into_iter().enumerate().rev() {
-                            tasks.push(WriteTask::Item(elem));
-                            if index > 0 {
-                                tasks.push(WriteTask::Literal(b","));
+                        let too_large = structure.with_items(|items| {
+                            if !items.is_empty() && out.len().saturating_add(items.len()) > max_len
+                            {
+                                return true;
                             }
+                            tasks.reserve(items.len().saturating_mul(2));
+                            for (index, elem) in items.iter().enumerate().rev() {
+                                tasks.push(WriteTask::Item(elem.clone()));
+                                if index > 0 {
+                                    tasks.push(WriteTask::Literal(b","));
+                                }
+                            }
+                            false
+                        });
+                        if too_large {
+                            return Err("JSON output too large".to_string());
                         }
                     }
                     StackItem::Map(map) => {
@@ -130,29 +205,35 @@ impl JsonSerializer {
                         out.push(b'{');
                         tasks.push(WriteTask::Leave(identity));
                         tasks.push(WriteTask::Literal(b"}"));
-                        let entries = map.iter();
-                        if entries.len() > 0
-                            && out.len().saturating_add(entries.len().saturating_mul(3)) > max_len
-                        {
-                            return Err("JSON output too large".to_string());
-                        }
-                        let mut encoded_entries = Vec::with_capacity(entries.len());
-                        for (k, v) in entries {
-                            let StackItem::ByteString(key_bytes) = k else {
-                                return Err("Map key must be a byte string".to_string());
-                            };
-                            let key_str = String::from_utf8(key_bytes.into_vec())
-                                .map_err(|_| "Invalid UTF-8 in map key".to_string())?;
-                            encoded_entries.push((key_str, v));
-                        }
-                        for (index, (k, v)) in encoded_entries.into_iter().enumerate().rev() {
-                            tasks.push(WriteTask::Item(v));
-                            tasks.push(WriteTask::Literal(b":"));
-                            tasks.push(WriteTask::Key(k));
-                            if index > 0 {
-                                tasks.push(WriteTask::Literal(b","));
+                        map.with_items(|entries| -> Result<(), String> {
+                            if !entries.is_empty()
+                                && out.len().saturating_add(entries.len().saturating_mul(3))
+                                    > max_len
+                            {
+                                return Err("JSON output too large".to_string());
                             }
-                        }
+                            for (k, _) in entries.iter() {
+                                let StackItem::ByteString(key_bytes) = k else {
+                                    return Err("Map key must be a byte string".to_string());
+                                };
+                                if std::str::from_utf8(key_bytes.as_slice()).is_err() {
+                                    return Err("Invalid UTF-8 in map key".to_string());
+                                }
+                            }
+                            tasks.reserve(entries.len().saturating_mul(4));
+                            for (index, (k, v)) in entries.iter().enumerate().rev() {
+                                let StackItem::ByteString(key_bytes) = k else {
+                                    unreachable!("validated above");
+                                };
+                                tasks.push(WriteTask::Item(v.clone()));
+                                tasks.push(WriteTask::Literal(b":"));
+                                tasks.push(WriteTask::Key(key_bytes.clone()));
+                                if index > 0 {
+                                    tasks.push(WriteTask::Literal(b","));
+                                }
+                            }
+                            Ok(())
+                        })?;
                     }
                 },
             }
@@ -233,38 +314,48 @@ impl JsonSerializer {
     /// Escapes: `"`, `\`, control chars (<0x20), DEL (0x7F), all non-ASCII (≥0x80),
     /// plus `<` `>` `&` `'` `+` `` ` `` (the JS-safe additional set).
     fn write_json_string(s: &str, out: &mut Vec<u8>) {
+        let bytes = s.as_bytes();
+        out.reserve(bytes.len() + 2);
         out.push(b'"');
-        for c in s.chars() {
-            match c {
-                '"' => out.extend_from_slice(b"\\u0022"),
-                '\\' => out.extend_from_slice(b"\\\\"),
-                '\u{0008}' => out.extend_from_slice(b"\\b"),
-                '\u{000C}' => out.extend_from_slice(b"\\f"),
-                '\n' => out.extend_from_slice(b"\\n"),
-                '\r' => out.extend_from_slice(b"\\r"),
-                '\t' => out.extend_from_slice(b"\\t"),
-                c if (c as u32) < 0x20
-                    || (c as u32) == 0x7F
-                    || (c as u32) > 0x7F
-                    || matches!(c, '<' | '>' | '&' | '\'' | '+' | '`') =>
-                {
-                    let cp = c as u32;
-                    if cp <= 0xFFFF {
-                        let _ = std::io::Write::write_fmt(out, format_args!("\\u{cp:04X}"));
-                    } else {
-                        // Encode supplementary chars as UTF-16 surrogate pair.
-                        let v = cp - 0x10000;
-                        let hi = 0xD800 + (v >> 10);
-                        let lo = 0xDC00 + (v & 0x3FF);
-                        let _ =
-                            std::io::Write::write_fmt(out, format_args!("\\u{hi:04X}\\u{lo:04X}"));
-                    }
-                }
-                c => {
-                    // ASCII-safe printable char.
-                    out.push(c as u8);
-                }
+        let mut i = 0usize;
+        let mut run_start = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if CSHARP_JSON_SAFE_ASCII[b as usize] != 0 {
+                i += 1;
+                continue;
             }
+            if i > run_start {
+                out.extend_from_slice(&bytes[run_start..i]);
+            }
+            if b < 0x80 {
+                match b {
+                    b'"' => out.extend_from_slice(b"\\u0022"),
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    0x08 => out.extend_from_slice(b"\\b"),
+                    0x0C => out.extend_from_slice(b"\\f"),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\r' => out.extend_from_slice(b"\\r"),
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    _ => write_u16_hex_escape(u16::from(b), out),
+                }
+                i += 1;
+            } else {
+                let c = s[i..].chars().next().expect("valid UTF-8 char boundary");
+                let cp = c as u32;
+                if cp <= 0xFFFF {
+                    write_u16_hex_escape(cp as u16, out);
+                } else {
+                    let v = cp - 0x10000;
+                    write_u16_hex_escape((0xD800 + (v >> 10)) as u16, out);
+                    write_u16_hex_escape((0xDC00 + (v & 0x3FF)) as u16, out);
+                }
+                i += c.len_utf8();
+            }
+            run_start = i;
+        }
+        if run_start < bytes.len() {
+            out.extend_from_slice(&bytes[run_start..]);
         }
         out.push(b'"');
     }
@@ -310,7 +401,6 @@ impl JsonSerializer {
                 StackItem::Boolean(value) => Ok(Some(JsonValue::Bool(*value))),
                 StackItem::Integer(integer) => {
                     let int_value = integer
-                        .to_bigint()
                         .to_i64()
                         .ok_or_else(|| "Integer out of safe JSON range".to_string())?;
                     if !(JsonSerializer::MIN_SAFE_INTEGER..=JsonSerializer::MAX_SAFE_INTEGER)

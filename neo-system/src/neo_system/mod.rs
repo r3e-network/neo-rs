@@ -61,7 +61,7 @@ pub use parallel_execution::{
 pub use persistence::{
     EmptyBlockProfileSnapshot, ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot,
     NcspBatchItem, NonStateHandlersSuspendGuard, PERSISTENCE_STAGE_NESTING,
-    ParallelExecutionSnapshot,
+    ParallelExecutionSnapshot, VerificationOverlay,
 };
 pub use system::ReadinessStatus;
 

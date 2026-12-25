@@ -46,7 +46,32 @@ pub fn verify_standard_witness_uncached(
     witness: &Witness,
     sign_data: &[u8],
 ) -> Result<StandardWitnessVerification, VerifyResult> {
-    evaluate_standard_witness(hash, witness, Some(sign_data), false)
+    evaluate_standard_witness_slices(
+        hash,
+        witness.invocation_script(),
+        witness.verification_script(),
+        Some(witness),
+        Some(sign_data),
+        false,
+    )
+}
+
+/// Slice-based variant of [`verify_standard_witness_uncached`] that avoids
+/// allocating a synthetic [`Witness`] for scriptless version-1 headers.
+pub fn verify_standard_witness_slices_uncached(
+    hash: &UInt160,
+    invocation_script: &[u8],
+    verification_script: &[u8],
+    sign_data: &[u8],
+) -> Result<StandardWitnessVerification, VerifyResult> {
+    evaluate_standard_witness_slices(
+        hash,
+        invocation_script,
+        verification_script,
+        None,
+        Some(sign_data),
+        false,
+    )
 }
 
 /// Classifies a witness as single-signature, multi-signature, or non-standard without
@@ -57,12 +82,37 @@ pub fn classify_standard_witness(
     hash: &UInt160,
     witness: &Witness,
 ) -> Result<StandardWitnessVerification, VerifyResult> {
-    evaluate_standard_witness(hash, witness, None, false)
+    evaluate_standard_witness_slices(
+        hash,
+        witness.invocation_script(),
+        witness.verification_script(),
+        Some(witness),
+        None,
+        false,
+    )
 }
 
 fn evaluate_standard_witness(
     hash: &UInt160,
     witness: &Witness,
+    sign_data: Option<&[u8]>,
+    use_witness_cache: bool,
+) -> Result<StandardWitnessVerification, VerifyResult> {
+    evaluate_standard_witness_slices(
+        hash,
+        witness.invocation_script(),
+        witness.verification_script(),
+        Some(witness),
+        sign_data,
+        use_witness_cache,
+    )
+}
+
+fn evaluate_standard_witness_slices(
+    hash: &UInt160,
+    invocation: &[u8],
+    verification: &[u8],
+    witness_for_hash: Option<&Witness>,
     sign_data: Option<&[u8]>,
     use_witness_cache: bool,
 ) -> Result<StandardWitnessVerification, VerifyResult> {
@@ -73,12 +123,14 @@ fn evaluate_standard_witness(
     // state-dependent VM path (`verify_transaction_witness` -> hash mismatch -> false).
     // Rejecting such witnesses here would surface `Invalid` where C# reports an
     // earlier state-dependent result (`Expired`, `PolicyFail`, `InsufficientFunds`, ...).
-    if let Some(public_key) = parse_single_signature_contract(witness.verification_script()) {
-        let Some(signature) = parse_single_signature_invocation(witness.invocation_script()) else {
+    if let Some(public_key) = parse_single_signature_contract(verification) {
+        let Some(signature) = parse_single_signature_invocation(invocation) else {
             // R04: a standard contract with a non-quick-format invocation must use the VM path.
             return Ok(StandardWitnessVerification::NonStandard);
         };
-        if witness.script_hash() != *hash {
+        let actual_hash = witness_for_hash
+            .map_or_else(|| UInt160::from_script(verification), Witness::script_hash);
+        if actual_hash != *hash {
             return Err(VerifyResult::Invalid);
         }
         if let Some(sign_data) = sign_data {
@@ -86,8 +138,8 @@ fn evaluate_standard_witness(
                 neo_protocol::contract_scripts::standard_witness_cache_key(
                     sign_data,
                     hash,
-                    witness.invocation_script(),
-                    witness.verification_script(),
+                    invocation,
+                    verification,
                 )
             });
             if let Some(key) = cache_key.as_ref()
@@ -114,19 +166,17 @@ fn evaluate_standard_witness(
         }
         return Ok(StandardWitnessVerification::Signature);
     }
-    let Some((parameters, uncompressed_keys)) = Helper::parse_multi_sig_contract_uncompressed(
-        witness.verification_script(),
-        sign_data.is_some(),
-    ) else {
+    let Some((parameters, cached_script_hash, uncompressed_keys)) =
+        Helper::parse_multi_sig_contract_uncompressed_with_hash(verification, sign_data.is_some())
+    else {
         return Ok(StandardWitnessVerification::NonStandard);
     };
     let m = parameters.m as usize;
-    let invocation = witness.invocation_script();
     if !Helper::is_valid_multi_sig_invocation(invocation, m) {
         // R04: invocation formats outside the quick checker defer to full VM execution.
         return Ok(StandardWitnessVerification::NonStandard);
     }
-    if witness.script_hash() != *hash {
+    if cached_script_hash != *hash {
         return Err(VerifyResult::Invalid);
     }
     if let Some(sign_data) = sign_data {
@@ -135,7 +185,7 @@ fn evaluate_standard_witness(
                 sign_data,
                 hash,
                 invocation,
-                witness.verification_script(),
+                verification,
             )
         });
         if let Some(key) = cache_key.as_ref()

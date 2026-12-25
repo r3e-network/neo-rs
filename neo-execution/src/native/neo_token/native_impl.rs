@@ -159,6 +159,31 @@ impl NativeContract for NeoToken {
                         .map(StackItem::Boolean),
                 );
             }
+            "getCandidates" if args.is_empty() => {
+                let snapshot = engine.snapshot_cache();
+                return match self.get_candidates_snapshot(snapshot.as_ref()) {
+                    Ok(limited) => {
+                        // Preserve BinarySerializer limits: total deserialized items
+                        // within max_stack_size and every vote fits in 32 signed LE bytes.
+                        if 1 + limited.len() * 3 > vm.limits().max_stack_size as usize
+                            || limited.iter().any(|(_, votes)| {
+                                votes.bits() > 255 && votes.to_signed_bytes_le().len() > 32
+                            })
+                        {
+                            return None;
+                        }
+                        let mut items = Vec::with_capacity(limited.len());
+                        for (pk, votes) in limited {
+                            items.push(StackItem::from_struct(vec![
+                                StackItem::from_byte_string(pk.as_bytes().to_vec()),
+                                StackItem::from_int(votes),
+                            ]));
+                        }
+                        Some(Ok(StackItem::from_array(items)))
+                    }
+                    Err(err) => Some(Err(err)),
+                };
+            }
             _ => {}
         }
         self.try_invoke_stack_items(engine, method, args, huyao_enabled)

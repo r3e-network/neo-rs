@@ -238,6 +238,8 @@ fn default_balance_provider()
 -> impl Fn(&PersistenceDataCache, &UInt160) -> BigInt + Send + Sync + 'static {
     let gas = GasToken::new();
     move |snapshot: &PersistenceDataCache, account: &UInt160| {
+        // Corrupt present GAS account storage fails closed as zero for fee checks.
         gas.balance_of_snapshot(snapshot, account)
+            .unwrap_or_else(|_| BigInt::zero())
     }
 }

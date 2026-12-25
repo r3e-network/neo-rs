@@ -7,6 +7,7 @@ use super::rules::{
 use super::transaction_witness::StandardWitnessVerification;
 use super::witness::load_contract_verification;
 use crate::application_engine::ApplicationEngine;
+use crate::error::CoreResult;
 use crate::helper::Helper;
 use crate::{LedgerContract, PolicyContract, composition::standard_native_services};
 use neo_cryptography::Crypto;
@@ -18,6 +19,7 @@ use neo_protocol::signing_data;
 use neo_protocol::witness::Witness;
 use neo_storage::persistence::{PersistenceDataCache, StoreCache};
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use std::sync::Arc;
 use tracing::debug;
 
@@ -26,7 +28,7 @@ pub const HEADER_VERIFY_GAS: i64 = 300_000_000;
 
 /// Process-wide single-entry cache for the verification script of the latest
 /// version-1 header committee (matches C# `Header.s_script` / `s_scriptLock`).
-static LAST_V1_SCRIPT_CACHE: Mutex<Option<(UInt160, Vec<u8>)>> = Mutex::new(None);
+static LAST_V1_SCRIPT_CACHE: Mutex<Option<(UInt160, Arc<[u8]>)>> = Mutex::new(None);
 
 #[derive(Debug)]
 enum HeaderSelfValidationFailure {
@@ -150,13 +152,13 @@ fn log_self_validation_failure(
 ///
 /// C# `Header.Verify` delegates to `VerifyWitnesses` -> `ApplicationEngine.Create(Verification)`,
 /// which reads `Policy.GetExecPicoFeeFactor` at `persistingIndex = CurrentIndex + 1`.
+/// A missing or corrupt current-block pointer fails closed instead of substituting
+/// a synthetic height that would flip Faun/Echidna fee gates.
 pub fn header_witness_fee_params(
     snapshot: &PersistenceDataCache,
     settings: &ProtocolSettings,
-) -> (u32, i64) {
-    let height = LedgerContract::new()
-        .current_index(snapshot)
-        .unwrap_or(u32::MAX);
+) -> CoreResult<(u32, i64)> {
+    let height = LedgerContract::new().current_index(snapshot)?;
     let verify_height = height.saturating_add(1);
     let exec_fee_factor = PolicyContract::new()
         .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, verify_height)
@@ -164,7 +166,18 @@ pub fn header_witness_fee_params(
             (PolicyContract::DEFAULT_EXEC_FEE_FACTOR * crate::application_engine::FEE_FACTOR as u32)
                 as i64,
         );
-    (height, exec_fee_factor)
+    Ok((height, exec_fee_factor))
+}
+
+fn resolve_header_witness_fee_params(
+    fee_params: Option<(u32, i64)>,
+    snapshot: &PersistenceDataCache,
+    settings: &ProtocolSettings,
+) -> Option<(u32, i64)> {
+    match fee_params {
+        Some(params) => Some(params),
+        None => header_witness_fee_params(snapshot, settings).ok(),
+    }
 }
 
 /// Verifies a header's witness against `script_hash` using the VM verification trigger and `gas_limit`.
@@ -214,16 +227,22 @@ fn verify_header_witness_against_hash_with_fee(
         );
         match sw {
             Ok(StandardWitnessVerification::Signature) => {
-                let (height, exec_fee_factor) =
-                    fee_params.unwrap_or_else(|| header_witness_fee_params(snapshot, settings));
+                let Some((height, exec_fee_factor)) =
+                    resolve_header_witness_fee_params(fee_params, snapshot, settings)
+                else {
+                    return false;
+                };
                 let verify_height = height.saturating_add(1);
                 let cost =
                     Helper::signature_contract_cost(settings, verify_height, exec_fee_factor);
                 return cost <= verification_gas;
             }
             Ok(StandardWitnessVerification::MultiSignature(parameters)) => {
-                let (height, exec_fee_factor) =
-                    fee_params.unwrap_or_else(|| header_witness_fee_params(snapshot, settings));
+                let Some((height, exec_fee_factor)) =
+                    resolve_header_witness_fee_params(fee_params, snapshot, settings)
+                else {
+                    return false;
+                };
                 let verify_height = height.saturating_add(1);
                 let cost = Helper::multi_signature_contract_cost(
                     settings,
@@ -332,15 +351,15 @@ fn verify_header_witness_against_hash_with_fee(
 
 /// Resolves the verification script carried by `header` when its hash matches `script_hash`
 /// and remembers it for subsequent scriptless version-1 headers (`Header.ScriptFor`).
-fn script_for_v1_header(header: &Header, script_hash: &UInt160) -> Option<Vec<u8>> {
+fn script_for_v1_header(header: &Header, script_hash: &UInt160) -> Option<Arc<[u8]>> {
     let script = header.witness.verification_script();
     let hash = UInt160::from_bytes(&Crypto::hash160(script)).ok()?;
     if hash != *script_hash {
         return None;
     }
-    let owned = script.to_vec();
-    *LAST_V1_SCRIPT_CACHE.lock() = Some((*script_hash, owned.clone()));
-    Some(owned)
+    let shared: Arc<[u8]> = Arc::from(script);
+    *LAST_V1_SCRIPT_CACHE.lock() = Some((*script_hash, Arc::clone(&shared)));
+    Some(shared)
 }
 
 /// Walks persisted headers backward from `start_hash` to find the verification script
@@ -349,7 +368,7 @@ fn find_persisted_v1_verification_script(
     snapshot: &PersistenceDataCache,
     start_hash: &UInt256,
     script_hash: &UInt160,
-) -> Option<Vec<u8>> {
+) -> Option<Arc<[u8]>> {
     let ledger = LedgerContract::new();
     let mut next_hash = *start_hash;
     while let Some(trimmed) = ledger
@@ -375,12 +394,12 @@ fn find_v1_verification_script(
     snapshot: &PersistenceDataCache,
     header_cache: Option<&HeaderCache>,
     prev: &Header,
-) -> Option<Vec<u8>> {
+) -> Option<Arc<[u8]>> {
     let target_hash = *prev.next_consensus();
     if let Some((cached_hash, cached_script)) = LAST_V1_SCRIPT_CACHE.lock().as_ref()
         && *cached_hash == target_hash
     {
-        return Some(cached_script.clone());
+        return Some(Arc::clone(cached_script));
     }
     let ledger = LedgerContract::new();
     let mut current = prev.clone();
@@ -405,6 +424,54 @@ fn find_v1_verification_script(
             return script_for_v1_header(&rec, &target_hash);
         }
         return find_persisted_v1_verification_script(snapshot, current.prev_hash(), &target_hash);
+    }
+}
+
+/// Fast slice-based standard witness verification for headers; returns `Some(ok)` for
+/// standard single-/multi-sig witnesses and `None` when VM fallback is required.
+#[inline]
+fn try_verify_header_standard_slices(
+    header: &Header,
+    settings: &ProtocolSettings,
+    script_hash: &UInt160,
+    invocation: &[u8],
+    verification: &[u8],
+    gas_limit: i64,
+    fee_height: u32,
+    exec_fee_factor: i64,
+) -> Option<bool> {
+    if gas_limit < 0 {
+        return Some(false);
+    }
+    let Ok(sign_data) = signing_data::get_sign_data(header, settings.network) else {
+        return None;
+    };
+    match super::transaction_witness::verify_standard_witness_slices_uncached(
+        script_hash,
+        invocation,
+        verification,
+        &sign_data,
+    ) {
+        Ok(StandardWitnessVerification::Signature) => {
+            let verify_height = fee_height.saturating_add(1);
+            Some(
+                Helper::signature_contract_cost(settings, verify_height, exec_fee_factor)
+                    <= gas_limit,
+            )
+        }
+        Ok(StandardWitnessVerification::MultiSignature(parameters)) => {
+            let verify_height = fee_height.saturating_add(1);
+            Some(
+                Helper::multi_signature_contract_cost(
+                    settings,
+                    verify_height,
+                    exec_fee_factor,
+                    &parameters,
+                ) <= gas_limit,
+            )
+        }
+        Ok(StandardWitnessVerification::NonStandard) => None,
+        Err(_) => Some(false),
     }
 }
 
@@ -477,7 +544,23 @@ fn verify_header_witness_for_prev(
     let Some(script) = find_v1_verification_script(snapshot, header_cache, prev) else {
         return false;
     };
-    let synthetic = Witness::new_with_scripts(header.witness.invocation_script().to_vec(), script);
+    if let Some((fee_height, exec_fee_factor)) =
+        resolve_header_witness_fee_params(fee_params, snapshot, settings)
+        && let Some(ok) = try_verify_header_standard_slices(
+            header,
+            settings,
+            script_hash,
+            header.witness.invocation_script(),
+            &script,
+            gas_limit,
+            fee_height,
+            exec_fee_factor,
+        )
+    {
+        return ok;
+    }
+    let synthetic =
+        Witness::new_with_scripts(header.witness.invocation_script().to_vec(), script.to_vec());
     verify_header_witness_against_hash_with_fee(
         header,
         settings,
@@ -487,6 +570,291 @@ fn verify_header_witness_for_prev(
         gas_limit,
         fee_params,
     )
+}
+
+/// Verifies a contiguous batch of headers (including version-1 script-omitting headers)
+/// using a two-phase pipeline:
+/// 1. Sequential structural validation and version-1 verification-script resolution
+///    (zero ECDSA work, O(N) over the batch).
+/// 2. Parallel Rayon ECDSA witness verification for standard single-/multi-sig
+///    witnesses, falling back cleanly to canonical serial verification for any
+///    non-standard or cold-cache header.
+///
+/// Returns per-header verification results matching sequential prefix semantics:
+/// once any header fails, callers insert only the leading `true` prefix.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_header_batch_parallel(
+    cached_prev: Option<&Header>,
+    run: &[Header],
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+    header_cache: Option<&HeaderCache>,
+    fee_height: u32,
+    exec_fee_factor: i64,
+) -> Vec<bool> {
+    if run.is_empty() {
+        return Vec::new();
+    }
+    let snapshot = store_cache.data_cache();
+
+    enum HeaderPlan {
+        Fail,
+        Serial,
+        Standard {
+            script_hash: UInt160,
+            inherited_script: Option<Arc<[u8]>>,
+        },
+    }
+
+    // Resolve the verification script for a scriptless v1 header at `pos` inside `run`.
+    let resolve_v1_script_for_batch = |pos: usize,
+                                       prev: &Header,
+                                       active_script: &Option<(UInt160, Arc<[u8]>)>|
+     -> Option<Arc<[u8]>> {
+        let target_hash = *prev.next_consensus();
+        if let Some((h, s)) = active_script
+            && *h == target_hash
+        {
+            return Some(Arc::clone(s));
+        }
+        // Walk backward inside `run[..pos]` before consulting HeaderCache / store.
+        let mut idx = pos;
+        while idx > 0 {
+            idx -= 1;
+            let h = &run[idx];
+            if !h.witness.verification_script().is_empty() {
+                let vscript = h.witness.verification_script();
+                let hash = UInt160::from_bytes(&Crypto::hash160(vscript)).ok()?;
+                return (hash == target_hash).then(|| Arc::from(vscript));
+            }
+        }
+        let prev_for_lookup = cached_prev.unwrap_or(prev);
+        find_v1_verification_script(snapshot, header_cache, prev_for_lookup)
+    };
+
+    let mut plans = Vec::with_capacity(run.len());
+    let mut active_script: Option<(UInt160, Arc<[u8]>)> = LAST_V1_SCRIPT_CACHE.lock().clone();
+    let mut learned_scripts: Vec<(usize, UInt160, Arc<[u8]>)> = Vec::new();
+
+    for (pos, header) in run.iter().enumerate() {
+        let prev = if pos > 0 {
+            Some(&run[pos - 1])
+        } else {
+            cached_prev
+        };
+        let Some(prev) = prev else {
+            // Cold header_cache on the first header: delegate to full `verify_header`
+            // (which resolves predecessor from store_cache).
+            plans.push(HeaderPlan::Serial);
+            // If `run[0]` carries a v1 verification script, keep `active_script` in sync
+            // only if its hash matches `prev` (unknown here, so leave lookup to batch walk).
+            continue;
+        };
+
+        if let Err(error) = validate_self(header, settings) {
+            log_self_validation_failure(header, settings, &error, true);
+            plans.push(HeaderPlan::Fail);
+            break;
+        }
+        let Ok(prev_hash) = prev.try_hash() else {
+            plans.push(HeaderPlan::Fail);
+            break;
+        };
+        if validate_header_against_previous_versioned(
+            header,
+            settings,
+            prev.version(),
+            prev.index(),
+            &prev_hash,
+            prev.timestamp(),
+        )
+        .is_err()
+        {
+            plans.push(HeaderPlan::Fail);
+            break;
+        }
+
+        let script_hash = *prev.next_consensus();
+        if header.version() == 0 {
+            plans.push(HeaderPlan::Standard {
+                script_hash,
+                inherited_script: None,
+            });
+            continue;
+        }
+
+        // Version-1 header script omission rules (Neo v3.11.6 PR #4874).
+        let prev_prev_owned: Option<Header>;
+        let prev_prev: Option<&Header> = if pos >= 2 {
+            Some(&run[pos - 2])
+        } else if pos == 1 {
+            cached_prev
+        } else if header.index() >= 2 {
+            prev_prev_owned = header_cache
+                .and_then(|c| c.get(header.index() - 2))
+                .filter(|h| h.try_hash().ok().as_ref() == Some(prev.prev_hash()))
+                .or_else(|| {
+                    LedgerContract::new()
+                        .get_trimmed_block(snapshot, prev.prev_hash())
+                        .ok()
+                        .flatten()
+                        .map(|tb| tb.header)
+                });
+            prev_prev_owned.as_ref()
+        } else {
+            prev_prev_owned = LedgerContract::new()
+                .get_trimmed_block(snapshot, prev.prev_hash())
+                .ok()
+                .flatten()
+                .map(|tb| tb.header);
+            prev_prev_owned.as_ref()
+        };
+
+        let carries_the_script = prev.version() == 0
+            || prev_prev.is_some_and(|pp| pp.next_consensus() != prev.next_consensus());
+        if carries_the_script {
+            let vscript = header.witness.verification_script();
+            if vscript.is_empty() {
+                plans.push(HeaderPlan::Fail);
+                break;
+            }
+            if let Ok(h) = UInt160::from_bytes(&Crypto::hash160(vscript))
+                && h == script_hash
+            {
+                let shared: Arc<[u8]> = Arc::from(vscript);
+                active_script = Some((script_hash, Arc::clone(&shared)));
+                learned_scripts.push((pos, script_hash, shared));
+            }
+            plans.push(HeaderPlan::Standard {
+                script_hash,
+                inherited_script: None,
+            });
+        } else {
+            if !header.witness.verification_script().is_empty() {
+                plans.push(HeaderPlan::Fail);
+                break;
+            }
+            let Some(script) = resolve_v1_script_for_batch(pos, prev, &active_script) else {
+                plans.push(HeaderPlan::Fail);
+                break;
+            };
+            active_script = Some((script_hash, Arc::clone(&script)));
+            plans.push(HeaderPlan::Standard {
+                script_hash,
+                inherited_script: Some(script),
+            });
+        }
+    }
+
+    // Phase 2: Parallel Rayon ECDSA witness verification over all structurally valid entries.
+    let plan_count = plans.len();
+    let parallel_results: Vec<Option<bool>> = plans
+        .par_iter()
+        .enumerate()
+        .map(|(pos, plan)| match plan {
+            HeaderPlan::Fail => Some(false),
+            HeaderPlan::Serial => None,
+            HeaderPlan::Standard {
+                script_hash,
+                inherited_script,
+            } => {
+                let header = &run[pos];
+                let vscript: &[u8] = inherited_script
+                    .as_deref()
+                    .unwrap_or_else(|| header.witness.verification_script());
+                try_verify_header_standard_slices(
+                    header,
+                    settings,
+                    script_hash,
+                    header.witness.invocation_script(),
+                    vscript,
+                    HEADER_VERIFY_GAS,
+                    fee_height,
+                    exec_fee_factor,
+                )
+            }
+        })
+        .collect();
+
+    // Phase 3: Materialize final results, falling back serially only on `None`
+    // (cold-cache first header or non-standard VM witness), stopping at first failure.
+    let mut verified = vec![false; run.len()];
+    let mut last_ok_pos: Option<usize> = None;
+    for pos in 0..plan_count {
+        let ok = match parallel_results[pos] {
+            Some(res) => res,
+            None => {
+                let prev = if pos > 0 {
+                    Some(&run[pos - 1])
+                } else {
+                    cached_prev
+                };
+                match prev {
+                    Some(previous) => {
+                        if run[pos].version() == 1 {
+                            if let HeaderPlan::Standard {
+                                script_hash,
+                                inherited_script: Some(ref script),
+                            } = plans[pos]
+                            {
+                                let synthetic = Witness::new_with_scripts(
+                                    run[pos].witness.invocation_script().to_vec(),
+                                    script.to_vec(),
+                                );
+                                verify_header_witness_against_hash_with_fee(
+                                    &run[pos],
+                                    settings,
+                                    snapshot,
+                                    &script_hash,
+                                    &synthetic,
+                                    HEADER_VERIFY_GAS,
+                                    Some((fee_height, exec_fee_factor)),
+                                )
+                            } else {
+                                verify_header_after_with_fee_and_cache(
+                                    previous,
+                                    &run[pos],
+                                    settings,
+                                    store_cache,
+                                    header_cache,
+                                    fee_height,
+                                    exec_fee_factor,
+                                )
+                            }
+                        } else {
+                            verify_header_after_with_fee_and_cache(
+                                previous,
+                                &run[pos],
+                                settings,
+                                store_cache,
+                                header_cache,
+                                fee_height,
+                                exec_fee_factor,
+                            )
+                        }
+                    }
+                    None => verify_header(&run[pos], settings, store_cache),
+                }
+            }
+        };
+        if !ok {
+            break;
+        }
+        verified[pos] = true;
+        last_ok_pos = Some(pos);
+    }
+
+    // Only publish verified v1 scripts into the global cache.
+    if let Some(max_ok) = last_ok_pos
+        && let Some((_, hash, script)) = learned_scripts
+            .into_iter()
+            .rev()
+            .find(|(pos, _, _)| *pos <= max_ok)
+    {
+        *LAST_V1_SCRIPT_CACHE.lock() = Some((hash, script));
+    }
+
+    verified
 }
 
 /// Verifies a version-1 header's witness by resolving its predecessor from `header_cache` or `snapshot`

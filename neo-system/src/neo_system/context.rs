@@ -452,7 +452,7 @@ impl P2PContext for NeoSystemContext {
     }
 
     fn header_tip_index(&self) -> Option<u32> {
-        self.header_cache.last().map(|header| header.index())
+        self.header_cache.last_index()
     }
 
     fn can_accept_header_batch(&self) -> bool {

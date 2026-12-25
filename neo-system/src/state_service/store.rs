@@ -304,7 +304,10 @@ impl StateRootStore {
             let snapshot = lightweight_store_cache(self.store.clone(), true)
                 .data_cache()
                 .clone_cache();
-            let current_ledger_index = LedgerContract::new().current_index(&snapshot).unwrap_or(0);
+            let Ok(current_ledger_index) = LedgerContract::new().current_index(&snapshot) else {
+                // Corrupt tip must not look like genesis height 0 for root admission.
+                return (false, false);
+            };
             let verified = state_root.index <= current_ledger_index.saturating_add(1);
             if verified && !state_root.verify(&self.settings, &snapshot) {
                 return (false, false);

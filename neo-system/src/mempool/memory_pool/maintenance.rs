@@ -291,12 +291,16 @@ impl MemoryPool {
             Vec::new()
         };
 
-        let mut validation_cache = SnapshotValidationCache::new(snapshot, settings);
+        let Ok(mut validation_cache) = SnapshotValidationCache::try_new(snapshot, settings) else {
+            // Corrupt ledger tip / policy integers: cannot reverify safely.
+            // Leave candidates in unverified until the store is healthy.
+            return !self.unverified.is_empty();
+        };
         let required_fee_per_byte = if self.ai_fee_floor_bps > 10_000 {
-            let base_fee = PolicyContract::new()
-                .get_fee_per_byte_snapshot(snapshot)
-                .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64)
-                .max(0) as u128;
+            let Ok(base_fee) = PolicyContract::new().get_fee_per_byte_snapshot(snapshot) else {
+                return !self.unverified.is_empty();
+            };
+            let base_fee = base_fee.max(0) as u128;
             Some((base_fee * u128::from(self.ai_fee_floor_bps)).div_ceil(10_000))
         } else {
             None
@@ -412,22 +416,23 @@ impl MemoryPool {
                 blocks_till_rebroadcast = scaled.clamp(1, i32::MAX as i64) as i32;
             }
 
-            let time_per_block = resolve_time_per_block(snapshot, settings);
-            let rebroadcast_duration = time_per_block
-                .checked_mul(blocks_till_rebroadcast as u32)
-                .unwrap_or_else(|| Duration::from_secs(0));
-            let rebroadcast_cutoff = now
-                .checked_sub(rebroadcast_duration)
-                .unwrap_or(SystemTime::UNIX_EPOCH);
+            if let Some(time_per_block) = resolve_time_per_block(snapshot, settings) {
+                let rebroadcast_duration = time_per_block
+                    .checked_mul(blocks_till_rebroadcast as u32)
+                    .unwrap_or_else(|| Duration::from_secs(0));
+                let rebroadcast_cutoff = now
+                    .checked_sub(rebroadcast_duration)
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
 
-            for hash in &reverified_hashes {
-                if let Some(stored) = self.verified.get_mut(hash)
-                    && stored.last_broadcast_timestamp < rebroadcast_cutoff
-                {
-                    if let Some(relay) = &self.transaction_relay {
-                        relay(&stored.transaction);
+                for hash in &reverified_hashes {
+                    if let Some(stored) = self.verified.get_mut(hash)
+                        && stored.last_broadcast_timestamp < rebroadcast_cutoff
+                    {
+                        if let Some(relay) = &self.transaction_relay {
+                            relay(&stored.transaction);
+                        }
+                        stored.last_broadcast_timestamp = now;
                     }
-                    stored.last_broadcast_timestamp = now;
                 }
             }
         }

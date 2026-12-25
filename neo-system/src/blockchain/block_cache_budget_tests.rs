@@ -5,13 +5,26 @@
 
 use super::*;
 use crate::NeoSystem;
+use neo_execution::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
+use neo_execution::gas_token::GasToken;
 use neo_execution::ledger::{
     BlockCacheBudget, BlockCacheReservation, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
     MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, RetainedBlock, execution_block_cache_cost,
 };
+use neo_execution::{AccountState, NativeContract};
+use neo_p2p::p2p::get_sign_data_vec;
 use neo_p2p::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
+use neo_primitives::WitnessScope;
+use neo_protocol::payloads::signer::Signer;
+use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
+use neo_storage::persistence::StoreCache;
+use neo_storage::{StorageItem, StorageKey};
+use neo_vm::BinarySerializer;
+use neo_vm::ExecutionEngineLimits;
 use neo_vm::OpCode;
+use neo_wallets::KeyPair;
+use num_bigint::BigInt;
 use std::collections::{BTreeMap, HashSet};
 
 /// Script length that makes a [`sized_block`] several times the cost of an
@@ -288,13 +301,80 @@ fn actor_with_every_tier_occupied() -> (Blockchain, usize) {
     (blockchain, block_cost)
 }
 
+fn seed_gas_balance(store: &mut StoreCache, account: neo_primitives::UInt160, amount: i64) {
+    let key = StorageKey::create_with_uint160(GasToken::new().id(), PREFIX_ACCOUNT, &account);
+    let state = AccountState::with_balance(BigInt::from(amount));
+    let bytes = BinarySerializer::serialize_stack_value(
+        &state.to_stack_value(),
+        &ExecutionEngineLimits::default(),
+    )
+    .expect("serialize account state");
+    store
+        .data_cache()
+        .update(key, StorageItem::from_bytes(bytes));
+    store.commit();
+}
+
+fn seed_gas_total_supply(store: &mut StoreCache, amount: u64) {
+    let key = StorageKey::create(GasToken::new().id(), PREFIX_TOTAL_SUPPLY);
+    let bytes = BigInt::from(amount).to_signed_bytes_le();
+    store
+        .data_cache()
+        .update(key, StorageItem::from_bytes(bytes));
+    store.commit();
+}
+
+/// Signed transaction whose script is `script_len` NOP bytes, large enough to
+/// make a verified block expensive for the cache budget.
+fn signed_large_transaction(
+    settings: &ProtocolSettings,
+    keypair: &KeyPair,
+    script_len: usize,
+) -> Transaction {
+    let mut tx = Transaction::new();
+    tx.set_network_fee(1_0000_0000);
+    tx.set_system_fee(50_000_000);
+    tx.set_valid_until_block(10);
+    tx.set_script(vec![OpCode::NOP.byte(); script_len]);
+    tx.set_signers(vec![Signer::new(
+        keypair.get_script_hash(),
+        WitnessScope::GLOBAL,
+    )]);
+    let sign_data = get_sign_data_vec(&tx, settings.network).expect("sign data");
+    let signature = keypair.sign(&sign_data).expect("sign");
+    let mut invocation = Vec::with_capacity(signature.len() + 2);
+    invocation.push(OpCode::PUSHDATA1.byte());
+    invocation.push(signature.len() as u8);
+    invocation.extend_from_slice(&signature);
+    tx.set_witnesses(vec![Witness::new_with_scripts(
+        invocation,
+        keypair.get_verification_script(),
+    )]);
+    tx
+}
+
 /// Blocks 1 to 3 of a chain whose second block costs as much as a
-/// [`far_block`]. The second and third are only ever cached, not persisted.
-fn chain_with_large_second_block() -> Vec<Arc<Block>> {
+/// [`far_block`]. The second block carries a signed transaction so P2P
+/// verification accepts it; the second and third are only cached, not persisted.
+fn chain_with_large_second_block(system: &NeoSystem) -> Vec<Arc<Block>> {
+    let settings = ProtocolSettings::default();
+    let keypair = KeyPair::generate().expect("keypair");
+    let mut store_cache = StoreCache::new_from_store(system.store(), false);
+    seed_gas_balance(&mut store_cache, keypair.get_script_hash(), 50_0000_0000);
+    seed_gas_total_supply(&mut store_cache, settings.initial_gas_distribution);
+
     let first = chain(1).remove(0);
 
-    let mut second = sized_payload(2, FAR_SCRIPT_LEN);
+    let mut second = PayloadBlock::new();
+    second.header.set_index(2);
+    second.header.witness = Witness::new();
     second.header.set_prev_hash(first.hash());
+    second.transactions = vec![signed_large_transaction(
+        &settings,
+        &keypair,
+        FAR_SCRIPT_LEN,
+    )];
+    second.rebuild_merkle_root();
     let second = Arc::new(second);
 
     let mut third = Block::new();

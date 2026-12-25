@@ -81,7 +81,13 @@ impl Blockchain {
         // binding must stay mutable: staging alone leaves the store untouched.
         let mut store_cache = context.store_cache();
         let ledger_contract = LedgerContract::new();
-        let persisted_index = ledger_contract.current_index(&store_cache).unwrap_or(0);
+        let Ok(persisted_index) = ledger_contract.current_index(&store_cache) else {
+            tracing::warn!(
+                target: "neo",
+                "ledger current-block pointer unreadable during blockchain initialize; skipping tip repair"
+            );
+            return;
+        };
         let persisted_hash = ledger_contract
             .current_hash(&store_cache)
             .unwrap_or_else(|_| UInt256::zero());

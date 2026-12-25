@@ -181,8 +181,9 @@ pub trait ApplicationEngineProfiler: Send + Sync {
     }
 }
 
-/// Maximum GAS (in datoshi) available to an engine created for testing/invoke (C# `TestModeGas`).
-pub const TEST_MODE_GAS: i64 = 20_000_000_000;
+/// Maximum GAS (in datoshi) available to an engine created for testing/invoke
+/// (C# `ApplicationEngine.TestModeGas = 20_00000000` = 20 GAS).
+pub const TEST_MODE_GAS: i64 = 2_000_000_000;
 /// Largest datoshi budget whose femtoGAS value fits in a `u64`:
 /// `1,844,674,407,370` datoshi (`18,446.74407370 GAS`, C# `ApplicationEngine.MaxGas`, PR #4915).
 pub const MAX_GAS: i64 = (u64::MAX / (10_000u64 * 1_000u64)) as i64;

@@ -118,6 +118,23 @@ impl MptStoreSnapshot for SnapshotMptWriter<'_> {
             .map_err(|e| MptError::storage(e.to_string()))
     }
 
+    fn put_path_nodes_encoded(&self, nodes: &neo_mpt::MptEncodedPathNodes) -> MptResult<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let id_bytes = STATE_ROOT_STORAGE_ID.to_le_bytes();
+        let key_prefix = [
+            id_bytes[0],
+            id_bytes[1],
+            id_bytes[2],
+            id_bytes[3],
+            PREFIX_TRIE_NODE,
+        ];
+        self.snapshot
+            .stage_bulk_raw_prefixed_nodes(&key_prefix, nodes.total_bytes(), nodes.iter())
+            .map_err(|e| MptError::storage(e.to_string()))
+    }
+
     fn delete(&self, key: Vec<u8>) -> MptResult<()> {
         let sk = TrieNodeStore::namespaced_key(&key);
         if self.snapshot.try_get_uncached(&sk).is_some() {
@@ -174,6 +191,22 @@ pub fn rebuild_mpt_from_plain_state(
     tip_height: u32,
     full_state: bool,
 ) -> Result<(StateRoot, BottomUpBuildStats), StateServiceError> {
+    let entries = {
+        let cache = StoreCache::new_from_snapshot(store.snapshot());
+        cache.data_cache().scan_plain_contract_state()
+    };
+    rebuild_mpt_from_sorted_entries(store, tip_height, full_state, &entries)
+}
+
+/// Rebuilds the canonical MPT directly from an already-sorted slice of plain
+/// contract state entries (e.g. freshly decoded from an `NCSP v2/v3` package),
+/// skipping a redundant full-store scan of `State` right after bulk write.
+pub fn rebuild_mpt_from_sorted_entries(
+    store: &Arc<dyn Store>,
+    tip_height: u32,
+    full_state: bool,
+    entries: &[(Vec<u8>, Vec<u8>)],
+) -> Result<(StateRoot, BottomUpBuildStats), StateServiceError> {
     let mut cache = StoreCache::new_from_snapshot(store.snapshot());
     let snapshot = cache.data_cache();
 
@@ -192,9 +225,6 @@ pub fn rebuild_mpt_from_plain_state(
             )));
         }
     }
-
-    // Stream live contract storage excluding LedgerContract (-4) and StateService (i32::MIN).
-    let entries = snapshot.scan_plain_contract_state();
 
     // In pruned path-based mode, remove any stale `0xf1` path-trie nodes first
     // so deleted keys (or an empty live state) never leave orphaned subtrees or
@@ -219,9 +249,9 @@ pub fn rebuild_mpt_from_plain_state(
     let empty_hash = Trie::<SnapshotMptWriter<'_>>::empty_root_hash();
     let writer = SnapshotMptWriter { snapshot };
     let stats = if full_state {
-        build_hash_trie_bottom_up(&writer, &entries)
+        build_hash_trie_bottom_up(&writer, entries)
     } else {
-        build_path_trie_bottom_up(&writer, &entries)
+        build_path_trie_bottom_up(&writer, entries)
     }
     .map_err(|e| StateServiceError::new(format!("bottom-up MPT rebuild failed: {e}")))?;
 

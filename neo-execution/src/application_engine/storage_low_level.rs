@@ -47,7 +47,10 @@ impl ApplicationEngine {
         {
             let item = self.snapshot_cache.get(storage_key);
             if item.is_some() {
-                self.read_keys_before_find.lock().push(storage_key.clone());
+                let mut guard = self.read_keys_before_find.lock();
+                if !guard.iter().rev().take(4).any(|k| k == storage_key) {
+                    guard.push(storage_key.clone());
+                }
             }
             return item;
         }

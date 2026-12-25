@@ -527,15 +527,16 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
         if nodes.is_empty() {
             return Ok(());
         }
-        let mut batch = Vec::with_capacity(nodes.len());
-        for (key, value) in nodes.iter() {
-            batch.push((
-                TrieNodeStore::namespaced_key(key),
-                StorageItem::from_bytes(value.to_vec()),
-            ));
-        }
+        let id_bytes = STATE_ROOT_STORAGE_ID.to_le_bytes();
+        let key_prefix = [
+            id_bytes[0],
+            id_bytes[1],
+            id_bytes[2],
+            id_bytes[3],
+            PREFIX_TRIE_NODE,
+        ];
         self.snapshot
-            .try_update_batch_uncached(batch)
+            .stage_bulk_raw_prefixed_nodes(&key_prefix, nodes.total_bytes(), nodes.iter())
             .map_err(|e| neo_mpt::MptError::storage(format!("failed to stage path MPT nodes: {e}")))
     }
 

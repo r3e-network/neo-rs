@@ -2,6 +2,39 @@
 
 use super::*;
 
+// Runtime accessors keep their activation check and read only the requested setting.
+struct PolicyView<'a> {
+    settings: &'a ProtocolSettings,
+    overrides: Option<&'a StoreCache>,
+}
+
+impl PolicyView<'_> {
+    fn time_per_block(&self) -> Duration {
+        self.overrides
+            .and_then(PolicyContract::get_milliseconds_per_block_snapshot)
+            .map_or_else(
+                || self.settings.time_per_block(),
+                |ms| Duration::from_millis(u64::from(ms)),
+            )
+    }
+
+    fn max_valid_until_block_increment(&self) -> u32 {
+        self.overrides
+            .and_then(|cache| {
+                PolicyContract::new()
+                    .get_max_valid_until_block_increment_snapshot(cache, self.settings)
+                    .ok()
+            })
+            .unwrap_or(self.settings.max_valid_until_block_increment)
+    }
+
+    fn max_traceable_blocks(&self) -> u32 {
+        self.overrides
+            .and_then(PolicyContract::get_max_traceable_blocks_snapshot)
+            .unwrap_or(self.settings.max_traceable_blocks)
+    }
+}
+
 impl NeoSystem {
     /// Accessor for the typed broadcast event bus.
     pub fn event_bus(&self) -> &SystemEventBus {
@@ -52,55 +85,68 @@ impl NeoSystem {
         self.context.state_store_typed()
     }
 
+    fn policy_view<'a>(&'a self, cache: &'a StoreCache) -> CoreResult<PolicyView<'a>> {
+        let index = LedgerContract::new().current_index(cache)?;
+        let active = self
+            .settings
+            .is_hardfork_enabled(Hardfork::HfEchidna, index);
+        Ok(PolicyView {
+            settings: &self.settings,
+            overrides: active.then_some(cache),
+        })
+    }
+
+    /// Pins a short-lived, fallible store view for related RPC reads. A
+    /// private hot-key cache has no reuse across requests and sharing the live
+    /// cache here could mix entries from another commit with this snapshot.
+    pub fn try_read_snapshot(&self) -> CoreResult<StoreCache> {
+        let snapshot = self.store().try_snapshot()?;
+        Ok(StoreCache::new_from_snapshot_with_config(
+            snapshot,
+            DataCacheConfig {
+                enable_hot_key_cache: false,
+                track_reads_in_write_cache: false,
+                ..DataCacheConfig::default()
+            },
+        ))
+    }
+
+    /// Reads the block interval, maximum traceable blocks and valid-until
+    /// increment for one RPC version response, using one fallible snapshot.
+    pub fn version_parameters(&self) -> CoreResult<(Duration, u32, u32)> {
+        let snapshot = self.store().try_snapshot()?;
+        let (ms, traceable, valid_until) =
+            PolicyContract::rpc_version_parameters_snapshot(snapshot.as_ref(), &self.settings)?;
+        Ok((Duration::from_millis(u64::from(ms)), traceable, valid_until))
+    }
+
     /// Convenience wrapper returning `Duration` between blocks.
-    pub fn time_per_block(&self) -> Duration {
-        let settings = &self.settings;
+    ///
+    /// A missing or corrupt current-block pointer fails closed instead of
+    /// treating the tip as height `0` and flipping the Echidna fee/time gate.
+    pub fn time_per_block(&self) -> CoreResult<Duration> {
         let store_cache = StoreCache::new_from_snapshot(self.store().snapshot());
-        let index = LedgerContract::new()
-            .current_index(&store_cache)
-            .unwrap_or(0);
-
-        if !settings.is_hardfork_enabled(Hardfork::HfEchidna, index) {
-            return settings.time_per_block();
-        }
-
-        PolicyContract::get_milliseconds_per_block_snapshot(&store_cache).map_or_else(
-            || settings.time_per_block(),
-            |ms| Duration::from_millis(ms as u64),
-        )
+        Ok(self.policy_view(&store_cache)?.time_per_block())
     }
 
     /// Returns the max valid-until-block increment with Policy overrides after HF_Echidna.
-    pub fn max_valid_until_block_increment(&self) -> u32 {
-        let settings = &self.settings;
+    ///
+    /// A missing or corrupt current-block pointer fails closed instead of
+    /// treating the tip as height `0`.
+    pub fn max_valid_until_block_increment(&self) -> CoreResult<u32> {
         let store_cache = StoreCache::new_from_snapshot(self.store().snapshot());
-        let index = LedgerContract::new()
-            .current_index(&store_cache)
-            .unwrap_or(0);
-
-        if !settings.is_hardfork_enabled(Hardfork::HfEchidna, index) {
-            return settings.max_valid_until_block_increment;
-        }
-
-        PolicyContract::new()
-            .get_max_valid_until_block_increment_snapshot(&store_cache, settings)
-            .unwrap_or(settings.max_valid_until_block_increment)
+        Ok(self
+            .policy_view(&store_cache)?
+            .max_valid_until_block_increment())
     }
 
     /// Returns the max traceable blocks with Policy overrides after HF_Echidna.
-    pub fn max_traceable_blocks(&self) -> u32 {
-        let settings = &self.settings;
+    ///
+    /// A missing or corrupt current-block pointer fails closed instead of
+    /// treating the tip as height `0`.
+    pub fn max_traceable_blocks(&self) -> CoreResult<u32> {
         let store_cache = StoreCache::new_from_snapshot(self.store().snapshot());
-        let index = LedgerContract::new()
-            .current_index(&store_cache)
-            .unwrap_or(0);
-
-        if !settings.is_hardfork_enabled(Hardfork::HfEchidna, index) {
-            return settings.max_traceable_blocks;
-        }
-
-        PolicyContract::get_max_traceable_blocks_snapshot(&store_cache)
-            .unwrap_or(settings.max_traceable_blocks)
+        Ok(self.policy_view(&store_cache)?.max_traceable_blocks())
     }
 
     /// Typed command handle for the blockchain loop.

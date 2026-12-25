@@ -199,8 +199,24 @@ impl Helper {
     pub fn parse_multi_sig_contract_uncompressed(
         script: &[u8],
         collect_uncompressed: bool,
-    ) -> Option<(MultiSigContractParameters, Vec<[u8; 65]>)> {
+    ) -> Option<(MultiSigContractParameters, std::sync::Arc<[[u8; 65]]>)> {
         neo_protocol::contract_scripts::parse_multi_sig_contract_uncompressed(
+            script,
+            collect_uncompressed,
+        )
+    }
+
+    /// Zero-allocation multi-signature contract parser returning `(parameters, script_hash, keys)`.
+    #[inline]
+    pub fn parse_multi_sig_contract_uncompressed_with_hash(
+        script: &[u8],
+        collect_uncompressed: bool,
+    ) -> Option<(
+        MultiSigContractParameters,
+        UInt160,
+        std::sync::Arc<[[u8; 65]]>,
+    )> {
+        neo_protocol::contract_scripts::parse_multi_sig_contract_uncompressed_with_hash(
             script,
             collect_uncompressed,
         )

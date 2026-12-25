@@ -188,6 +188,24 @@ impl Blockchain {
                     );
                     return VerifyResult::Invalid;
                 }
+
+                // Header sync verified the header only. A matching cached
+                // header hash does not prove the transactions are valid.
+                if let Err((tx_index, result)) = neo_execution::ledger::verify_block_transactions(
+                    &payload_block.transactions,
+                    settings.as_ref(),
+                    store_cache.data_cache(),
+                ) {
+                    tracing::warn!(
+                        target: "neo",
+                        index = block_index,
+                        %hash,
+                        tx_index,
+                        ?result,
+                        "block transaction verification failed against cached header"
+                    );
+                    return VerifyResult::Invalid;
+                }
             }
         }
 
@@ -695,8 +713,11 @@ impl Blockchain {
         use neo_execution::helpers::NativeHelpers;
         use neo_execution::{NeoToken, Role, RoleManagement};
 
-        let current_height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
         let mut whitelist = std::collections::HashSet::new();
+        let Ok(current_height) = LedgerContract::new().current_index(snapshot) else {
+            // Corrupt tip pointer: do not build a genesis-height whitelist.
+            return whitelist;
+        };
 
         // Committee address (multi-sig).
         whitelist.insert(NativeHelpers::committee_address(settings, Some(snapshot)));

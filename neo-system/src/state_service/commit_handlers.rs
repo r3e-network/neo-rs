@@ -35,7 +35,7 @@
 use super::context::StateCommitContext;
 use super::state_root::CURRENT_VERSION;
 use super::{PostPersistCommit, StateRoot, ValidatedRootPersisted};
-use crate::state_service::store::PREFIX_LOCAL_ROOT_INDEX;
+use crate::state_service::store::{PREFIX_LOCAL_ROOT_INDEX, PREFIX_VALIDATED_ROOT_INDEX};
 use neo_mpt::{
     GlobalNodeCache, MptError, MptProfile, MptProfileSnapshot, MptResult, MptScratch,
     MptStoreSnapshot, PathTrie, Trie, node_key,
@@ -203,6 +203,38 @@ pub(crate) fn state_root_record_raw_key(index: u32) -> [u8; 9] {
     key
 }
 
+/// Reads the validated (or fallback local) [`StateRoot`] at `index` directly
+/// from a raw [`neo_storage::persistence::StoreSnapshot`] without constructing
+/// a `StoreCache` or copying value bytes.
+pub fn read_state_root_from_snapshot(
+    snapshot: &dyn neo_storage::persistence::StoreSnapshot,
+    index: u32,
+) -> Result<Option<StateRoot>, StateServiceError> {
+    let mut key = state_root_record_raw_key(index);
+    key[4] = PREFIX_VALIDATED_STATE_ROOT;
+    let mut decoded: Option<Result<StateRoot, StateServiceError>> = None;
+    let found_validated = snapshot.with_raw_value_bytes(&key, &mut |raw| {
+        decoded = Some(deserialize_state_root_record(index, raw).ok_or_else(|| {
+            StateServiceError::new(format!(
+                "malformed validated state root record at height {index}"
+            ))
+        }));
+    });
+    if found_validated {
+        return decoded.transpose();
+    }
+    key[4] = PREFIX_STATE_ROOT;
+    let found_local = snapshot.with_raw_value_bytes(&key, &mut |raw| {
+        decoded = Some(deserialize_state_root_record(index, raw).ok_or_else(|| {
+            StateServiceError::new(format!("malformed state root record at height {index}"))
+        }));
+    });
+    if found_local {
+        return decoded.transpose();
+    }
+    Ok(None)
+}
+
 /// Serializes a state-root record for storage.
 ///
 /// Layout: `root_hash (32 bytes) + version (1 byte) + witness flag (1 byte)`
@@ -294,6 +326,37 @@ pub fn read_validated_state_root_record(
         .filter(|root| root.witness.is_some())
         .map(Some)
         .ok_or_else(|| format!("malformed persisted validated state-root record at height {index}"))
+}
+
+/// Stages a verified validator-signed `StateRoot` record under
+/// `PREFIX_VALIDATED_STATE_ROOT` and advances `PREFIX_VALIDATED_ROOT_INDEX`
+/// when `root.index` exceeds the current persisted cursor.
+pub fn stage_validated_state_root_record(
+    store_cache: &StoreCache,
+    root: &StateRoot,
+) -> Result<(), String> {
+    if root.witness.is_none() {
+        return Err(format!(
+            "cannot persist validated state root at height {} without witness",
+            root.index
+        ));
+    }
+    let validated_key = validated_state_root_record_key(root.index);
+    let item = StorageItem::from_bytes(serialize_state_root_record(root));
+    store_cache.data_cache().update(validated_key, item);
+
+    let cursor_key = StorageKey::create(STATE_ROOT_STORAGE_ID, PREFIX_VALIDATED_ROOT_INDEX);
+    let current = store_cache
+        .get(&cursor_key)
+        .and_then(|existing| <[u8; 8]>::try_from(existing.value()).ok())
+        .map(u64::from_be_bytes);
+    if current.is_none_or(|prev| prev < u64::from(root.index)) {
+        store_cache.data_cache().update(
+            cursor_key,
+            StorageItem::from_bytes(u64::from(root.index).to_be_bytes().to_vec()),
+        );
+    }
+    Ok(())
 }
 
 /// Reads the durable local-commit cursor (`PREFIX_LOCAL_ROOT_INDEX`).

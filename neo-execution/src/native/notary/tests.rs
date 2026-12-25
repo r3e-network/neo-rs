@@ -209,7 +209,8 @@ fn withdraw_bills_gas_transfer_via_native_contract_call() {
         "Notary::withdraw must bill CallFromNativeContractAsync GAS.transfer fees: {fee_delta}"
     );
     assert_eq!(
-        gas.balance_of_snapshot(engine.snapshot_cache().as_ref(), &account),
+        gas.balance_of_snapshot(engine.snapshot_cache().as_ref(), &account)
+            .expect("account balance"),
         BigInt::from(500)
     );
 }

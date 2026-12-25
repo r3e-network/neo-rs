@@ -518,6 +518,112 @@ fn contract_call_native_handler(
     })();
     interop_service_result("System.Contract.CallNative", result)
 }
+
+/// Run the two read-only token tracker calls in a disposable RPC engine.
+/// No caller-supplied script or handler can be installed. The deployed ID and
+/// ABI still govern System.Contract.Call (including the Huyao disk-read fee).
+pub fn run_rpc_native_token_metadata(
+    snapshot: &PersistenceDataCache,
+    block: &Block,
+    settings: &ProtocolSettings,
+    asset: UInt160,
+    gas: i64,
+    timeout: Duration,
+) -> Result<(i64, Option<Vec<StackItem>>)> {
+    use crate::native::{GasToken, NeoToken};
+
+    struct ActiveToken(ContractState);
+
+    fn call_native(app: &mut ApplicationEngine, vm: &mut ExecutionEngine) -> VmResult<()> {
+        // Neo v3.11.6 NativeContract.Invoke dispatches by the active script's
+        // syscall IP, just after PUSH0. Never infer a method from an arbitrary
+        // script, a nested call or a name supplied by the stored manifest.
+        if let [_, context] = vm.invocation_stack()
+            && let Some(ActiveToken(token)) = app.get_state::<ActiveToken>()
+            && context.script().as_bytes() == token.nef.script
+            && let Some(method) = token.manifest.abi.methods.iter().find(|method| {
+                method.parameters.is_empty()
+                    && matches!(method.name.as_str(), "decimals" | "symbol")
+                    && usize::try_from(method.offset)
+                        .ok()
+                        .and_then(|i| i.checked_add(1))
+                        == Some(context.instruction_pointer())
+            })
+        {
+            let shared = context
+                .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
+            let mut state = shared.lock();
+            if state.is_dynamic_call
+                && state.argument_count == 0
+                && state.script_hash == Some(token.hash)
+                && state
+                    .contract
+                    .as_ref()
+                    .is_some_and(|deployed| deployed.hash == token.hash)
+            {
+                state.native_method_index = None;
+                state.method_name = Some(method.name.clone());
+            }
+        }
+        contract_call_native_handler(app, vm)
+    }
+
+    if asset != NeoToken::contract_hash() && asset != GasToken::contract_hash() {
+        return Err(Error::invalid_operation(
+            "Unsupported native metadata target",
+        ));
+    }
+    let mut app = ApplicationEngine::new(
+        TriggerType::Application,
+        None,
+        Arc::new(snapshot.clone()),
+        Some(block.clone()),
+        settings.clone(),
+        gas,
+        None,
+        crate::default_native_services(),
+    )?;
+    let active = app
+        .native_registry
+        .get(&asset)
+        .and_then(|token| {
+            token.contract_state_with(&|hf, h| app.is_hardfork_enabled_at(hf, h), block.index())
+        })
+        .ok_or_else(|| Error::invalid_operation("Inactive native metadata target"))?;
+    app.set_state(ActiveToken(active));
+    // Only this engine gets a private table. Keep both original syscall prices
+    // and the required flags, and let the normal handler validate and charge.
+    let syscall = neo_vm::interop_hash("System.Contract.CallNative");
+    let entry = app
+        .interop_handlers
+        .get(syscall)
+        .ok_or_else(|| Error::invalid_operation("Missing CallNative interop"))?;
+    app.interop_handlers.to_mut().insert(
+        syscall,
+        HostInteropHandler {
+            handler: call_native,
+            ..entry
+        },
+    );
+
+    let mut script = neo_vm::ScriptBuilder::new();
+    for method in ["decimals", "symbol"] {
+        script
+            .emit_opcode(OpCode::NEWARRAY0)
+            .emit_push_int(i64::from(CallFlags::ALL.bits()))
+            .emit_push(method.as_bytes())
+            .emit_push(asset.as_byte_slice())
+            .emit_syscall_hash(neo_vm::interop_hash("System.Contract.Call"));
+    }
+    app.load_script(script.into_array(), CallFlags::ALL, None)?;
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| Error::invalid_operation("Invalid metadata timeout"))?;
+    app.set_execution_deadline(Some(deadline));
+    let stack = (app.execute_allow_fault() == VMState::HALT).then(|| app.take_result_stack());
+    Ok((app.fee_consumed(), stack))
+}
+
 fn is_native_param_nullable(
     contract_name: &str,
     method: &str,

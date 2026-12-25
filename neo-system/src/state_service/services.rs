@@ -80,6 +80,16 @@ pub trait StateStoreService: Send + Sync {
         Some(u32::try_from(self.validated_root_index()).unwrap_or(u32::MAX))
     }
 
+    /// Observe (local, validated) root indices for diagnostics.
+    ///
+    /// StateRootStore advances local progress before promoting a validated root.
+    /// Read validated first so a concurrent promotion cannot pair new validation
+    /// with an older local height. These two reads are not an atomic snapshot.
+    fn root_indices(&self) -> (Option<u32>, Option<u32>) {
+        let validated = self.validated_root_index_opt();
+        (self.local_root_index_opt(), validated)
+    }
+
     /// Set a fetcher for reference state roots
     fn set_reference_root_fetcher(
         &self,
@@ -88,4 +98,72 @@ pub trait StateStoreService: Send + Sync {
 
     /// Flush pending state changes to storage
     fn flush(&self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ObservedRoots {
+        local: Option<u32>,
+        validated: Option<u32>,
+        reads: AtomicUsize,
+    }
+
+    impl StateStoreService for ObservedRoots {
+        fn validated_root_index_opt(&self) -> Option<u32> {
+            assert_eq!(self.reads.fetch_add(1, Ordering::Relaxed) % 2, 0);
+            self.validated
+        }
+
+        fn local_root_index_opt(&self) -> Option<u32> {
+            assert_eq!(self.reads.fetch_add(1, Ordering::Relaxed) % 2, 1);
+            self.local
+        }
+
+        fn local_root_index(&self) -> u64 {
+            unreachable!()
+        }
+        fn validated_root_index(&self) -> u64 {
+            unreachable!()
+        }
+        fn on_new_state_root(&self, _: StateRoot) -> bool {
+            unreachable!()
+        }
+        fn stage_local_root(
+            &self,
+            _: &StateRoot,
+            _: &neo_storage::persistence::PersistenceDataCache,
+        ) -> bool {
+            unreachable!()
+        }
+        fn on_local_root_committed(&self, _: &StateRoot) -> bool {
+            unreachable!()
+        }
+        fn discard_staged_local_root(&self, _: u32) {}
+        fn set_reference_root_fetcher(&self, _: Arc<dyn Fn(u32) -> Option<UInt256> + Send + Sync>) {
+        }
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn root_indices_read_validation_first_and_preserve_both_observations() {
+        for (local, validated) in [
+            (None, None),
+            (Some(0), None),
+            (None, Some(0)),
+            (Some(97), Some(99)),
+            (Some(u32::MAX), Some(u32::MAX)),
+        ] {
+            let roots = ObservedRoots {
+                local,
+                validated,
+                reads: AtomicUsize::new(0),
+            };
+            assert_eq!(roots.root_indices(), (local, validated));
+            assert_eq!(roots.root_indices(), (local, validated));
+            assert_eq!(roots.reads.load(Ordering::Relaxed), 4);
+        }
+    }
 }

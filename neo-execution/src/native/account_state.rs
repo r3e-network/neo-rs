@@ -62,14 +62,27 @@ impl AccountState {
     }
 
     /// Updates this account state from a neo-vm-rs stack value.
+    ///
+    /// Matches C# `AccountState` / `IInteroperable.FromStackItem`: the value must
+    /// be a struct whose first field is an integer balance. Corrupt layouts fault
+    /// instead of leaving the previous balance unchanged.
     pub fn from_stack_value(&mut self, stack_value: StackValue) -> Result<(), CoreError> {
-        if let StackValue::Struct(items) = stack_value
-            && let Some(first) = items.first()
-            && let Some(balance) = first.to_bigint()
-        {
-            self.balance = balance;
-        }
-
+        let StackValue::Struct(items) = stack_value else {
+            return Err(CoreError::native_contract(
+                "AccountState expects a struct".to_string(),
+            ));
+        };
+        let Some(first) = items.first() else {
+            return Err(CoreError::native_contract(
+                "AccountState struct missing balance".to_string(),
+            ));
+        };
+        let Some(balance) = first.to_bigint() else {
+            return Err(CoreError::native_contract(
+                "AccountState balance is not an integer".to_string(),
+            ));
+        };
+        self.balance = balance;
         Ok(())
     }
 }
@@ -103,5 +116,18 @@ mod tests {
             .unwrap();
 
         assert_eq!(state.balance, balance);
+    }
+
+    #[test]
+    fn account_state_rejects_non_integer_balance_field() {
+        let mut state = AccountState::with_balance(BigInt::from(42));
+        let err = state
+            .from_stack_value(StackValue::Struct(vec![StackValue::Null]))
+            .expect_err("non-integer field 0 must fault");
+        assert!(
+            err.to_string().contains("not an integer"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.balance, BigInt::from(42));
     }
 }

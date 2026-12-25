@@ -109,6 +109,9 @@ mod op {
     pub(super) const WITHIN: u8 = OpCode::WITHIN.byte();
     pub(super) const INVERT: u8 = OpCode::INVERT.byte();
     pub(super) const ISNULL: u8 = OpCode::ISNULL.byte();
+    pub(super) const ISTYPE: u8 = OpCode::ISTYPE.byte();
+    pub(super) const SIZE: u8 = OpCode::SIZE.byte();
+    pub(super) const CAT: u8 = OpCode::CAT.byte();
     pub(super) const INITSLOT: u8 = OpCode::INITSLOT.byte();
     pub(super) const PACK: u8 = OpCode::PACK.byte();
 }
@@ -265,6 +268,31 @@ fn packed_push_int_value(insn: PackedInsn) -> Option<i64> {
         op::PUSHINT16 if insn.size == 3 => Some(i64::from(insn.imm)),
         op::PUSHINT32 if insn.size == 5 => Some(i64::from(insn.imm)),
         _ => None,
+    }
+}
+
+#[inline(always)]
+fn dynamic_opcode_cost(
+    plan: Option<FastGasPlan>,
+    static_cost: u64,
+    coeff: u64,
+    remaining: u64,
+) -> Option<u64> {
+    match plan {
+        None => Some(0),
+        Some(p) if !p.use_dynamic_pricing => {
+            if static_cost == FAST_GAS_SLOW_OPCODE || static_cost > remaining {
+                None
+            } else {
+                Some(static_cost)
+            }
+        }
+        Some(p) if p.whitelisted => Some(0),
+        Some(p) => {
+            let femto = u128::from(p.exec_fee_factor).checked_mul(u128::from(coeff))?;
+            let femto_u64 = u64::try_from(femto).ok()?;
+            (femto_u64 < FAST_GAS_SLOW_OPCODE && femto_u64 <= remaining).then_some(femto_u64)
+        }
     }
 }
 
@@ -541,14 +569,19 @@ impl ExecutionEngine {
                     Some(p) => p.budget_femto - spent_femto,
                     None => u64::MAX,
                 };
-                let cost = if let Some(p) = plan {
-                    let c = p.opcode_femto[op as usize];
-                    if c == FAST_GAS_SLOW_OPCODE || c > remaining_budget {
-                        break;
-                    }
-                    c
+                let static_cost = if let Some(p) = plan {
+                    p.opcode_femto[op as usize]
                 } else {
                     0
+                };
+                let is_inline_dynamic = matches!(op, op::INITSLOT | op::PACK | op::CAT)
+                    && plan.is_some_and(|p| p.use_dynamic_pricing);
+                let mut cost = if is_inline_dynamic {
+                    0
+                } else if static_cost == FAST_GAS_SLOW_OPCODE || static_cost > remaining_budget {
+                    break;
+                } else {
+                    static_cost
                 };
 
                 match op {
@@ -1670,9 +1703,87 @@ impl ExecutionEngine {
                         *top = StackItem::Boolean(matches!(top, StackItem::Null));
                         ip += step;
                     }
+                    op::ISTYPE => {
+                        if step != 2 || ip + 1 >= script_bytes.len() {
+                            break;
+                        }
+                        let type_byte = script_bytes[ip + 1];
+                        let Some(target_type) = crate::StackItemType::from_byte(type_byte) else {
+                            break;
+                        };
+                        if target_type == crate::StackItemType::Any {
+                            break;
+                        }
+                        let Some(top) = items.last_mut() else {
+                            break;
+                        };
+                        if is_compound(top) {
+                            break;
+                        }
+                        *top = StackItem::Boolean(top.stack_item_type() == target_type);
+                        ip += step;
+                    }
+                    op::SIZE => {
+                        let Some(top) = items.last_mut() else {
+                            break;
+                        };
+                        let sz = match top {
+                            StackItem::ByteString(data) => data.len(),
+                            StackItem::Buffer(data) => data.len(),
+                            StackItem::Boolean(_) => 1,
+                            _ => break,
+                        };
+                        let Ok(sz_i64) = i64::try_from(sz) else {
+                            break;
+                        };
+                        *top = StackItem::Integer(VmInteger::small(sz_i64));
+                        ip += step;
+                    }
+                    op::CAT => {
+                        let len = items.len();
+                        if len < 2 {
+                            break;
+                        }
+                        let (l1, l2) = match (&items[len - 2], &items[len - 1]) {
+                            (StackItem::ByteString(a), StackItem::ByteString(b)) => {
+                                (a.len(), b.len())
+                            }
+                            (StackItem::ByteString(a), StackItem::Buffer(b)) => (a.len(), b.len()),
+                            (StackItem::Buffer(a), StackItem::ByteString(b)) => (a.len(), b.len()),
+                            (StackItem::Buffer(a), StackItem::Buffer(b)) => (a.len(), b.len()),
+                            _ => break,
+                        };
+                        let Some(total_len) = l1.checked_add(l2) else {
+                            break;
+                        };
+                        if total_len > max_item_size {
+                            break;
+                        }
+                        let coeff = 8u64 * (total_len as u64) + 2706u64;
+                        let Some(dyn_cost) =
+                            dynamic_opcode_cost(plan, static_cost, coeff, remaining_budget)
+                        else {
+                            break;
+                        };
+                        let mut out = Vec::with_capacity(total_len);
+                        match &items[len - 2] {
+                            StackItem::ByteString(a) => out.extend_from_slice(a.as_slice()),
+                            StackItem::Buffer(a) => a.with_data(|b| out.extend_from_slice(b)),
+                            _ => unreachable!(),
+                        }
+                        match &items[len - 1] {
+                            StackItem::ByteString(b) => out.extend_from_slice(b.as_slice()),
+                            StackItem::Buffer(b) => b.with_data(|s| out.extend_from_slice(s)),
+                            _ => unreachable!(),
+                        }
+                        items.pop();
+                        items[len - 2] = StackItem::from_buffer(out);
+                        ref_count -= 1;
+                        cost = dyn_cost;
+                        ip += step;
+                    }
                     op::INITSLOT => {
-                        if plan.is_some()
-                            || step != 3
+                        if step != 3
                             || locals.is_some()
                             || arguments.is_some()
                             || ip + 2 >= script_bytes.len()
@@ -1689,6 +1800,14 @@ impl ExecutionEngine {
                         if new_rc > max_stack {
                             break;
                         }
+                        let coeff = 67u64 * (local_count as u64)
+                            + 160u64 * (argument_count as u64)
+                            + 1702u64;
+                        let Some(dyn_cost) =
+                            dynamic_opcode_cost(plan, static_cost, coeff, remaining_budget)
+                        else {
+                            break;
+                        };
                         if local_count > 0 {
                             *locals = Some(crate::slot::Slot::new(local_count, engine_rc.clone()));
                             // `Slot::new` already updated `self.reference_counter` directly.
@@ -1705,6 +1824,7 @@ impl ExecutionEngine {
                                 engine_rc.clone(),
                             ));
                         }
+                        cost = dyn_cost;
                         ip += step;
                     }
                     op::EQUAL | op::NOTEQUAL => {
@@ -1947,6 +2067,12 @@ impl ExecutionEngine {
                         if items.len() <= count || ref_count > max_stack {
                             break;
                         }
+                        let coeff = 173u64 * (count as u64) + 2649u64;
+                        let Some(dyn_cost) =
+                            dynamic_opcode_cost(plan, static_cost, coeff, remaining_budget)
+                        else {
+                            break;
+                        };
                         items.pop();
                         let split = items.len() - count;
                         let mut packed = Vec::with_capacity(count);
@@ -1956,6 +2082,7 @@ impl ExecutionEngine {
                         let arr = crate::stack_item::Array::new(packed);
                         arr.increment_stack_references(1);
                         items.push(StackItem::Array(arr));
+                        cost = dyn_cost;
                         ip += step;
                     }
                     _ => break,

@@ -25,6 +25,20 @@ impl PersistedTransactionState {
         }
     }
 
+    /// Creates a persisted state taking ownership of `transaction` without cloning.
+    pub fn from_owned(transaction: Transaction, block_index: u32, vm_state: VMState) -> Self {
+        Self {
+            block_index,
+            vm_state: vm_state.to_byte(),
+            transaction,
+        }
+    }
+
+    /// Consumes this persisted state and returns the owned transaction without cloning.
+    pub fn into_transaction(self) -> Transaction {
+        self.transaction
+    }
+
     /// Returns the index of the block containing the transaction.
     pub fn block_index(&self) -> u32 {
         self.block_index

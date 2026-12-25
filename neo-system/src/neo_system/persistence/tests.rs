@@ -221,18 +221,25 @@ async fn block_level_transfer_modes_match_and_faults_roll_back() {
     ] {
         let system = NeoSystem::new(settings.clone(), None, None).expect("system");
         let block = transfer_block(&system, sender, recipient, 1_000, sender);
-        let before = GasToken::new().balance_of_snapshot(&system.store_cache(), &sender);
+        let before = GasToken::new()
+            .balance_of_snapshot(&system.store_cache(), &sender)
+            .expect("sender balance");
         let executions = system
             .persist_block_with_receipts_and_execution_mode((block).clone(), mode)
             .expect("successful transfer");
         let success = execution_observation(&executions);
         assert_eq!(executions[1].vm_state, VmState::HALT);
         assert_eq!(
-            GasToken::new().balance_of_snapshot(&system.store_cache(), &recipient),
+            GasToken::new()
+                .balance_of_snapshot(&system.store_cache(), &recipient)
+                .expect("recipient balance"),
             BigInt::from(1_000)
         );
         assert_eq!(
-            before - GasToken::new().balance_of_snapshot(&system.store_cache(), &sender),
+            before
+                - GasToken::new()
+                    .balance_of_snapshot(&system.store_cache(), &sender)
+                    .expect("sender balance after"),
             BigInt::from(TEST_MODE_GAS + 1_000)
         );
         if let Some(expected) = &expected_success {
@@ -255,8 +262,9 @@ async fn block_level_transfer_modes_match_and_faults_roll_back() {
             ),
         }
 
-        let sender_after_success =
-            GasToken::new().balance_of_snapshot(&system.store_cache(), &sender);
+        let sender_after_success = GasToken::new()
+            .balance_of_snapshot(&system.store_cache(), &sender)
+            .expect("sender after success");
         let mut fault_observations = Vec::new();
         let mut previous_hash = block.try_hash().expect("block hash");
         for (offset, (from, amount)) in [(sender, i64::MAX), (stranger, 1)].into_iter().enumerate()
@@ -277,11 +285,15 @@ async fn block_level_transfer_modes_match_and_faults_roll_back() {
         // Fault rolls back token movements, not the canonical block fee burn.
         assert_eq!(
             sender_after_success
-                - GasToken::new().balance_of_snapshot(&system.store_cache(), &sender),
+                - GasToken::new()
+                    .balance_of_snapshot(&system.store_cache(), &sender)
+                    .expect("sender after faults"),
             BigInt::from(2 * TEST_MODE_GAS)
         );
         assert_eq!(
-            GasToken::new().balance_of_snapshot(&system.store_cache(), &recipient),
+            GasToken::new()
+                .balance_of_snapshot(&system.store_cache(), &recipient)
+                .expect("recipient after faults"),
             BigInt::from(1_000)
         );
         if let Some(expected) = &expected_faults {
@@ -1458,7 +1470,9 @@ async fn fast_caches_invalidate_when_store_mutated_externally() {
     let hash5 = block5.hash();
     system.persist_block(block5).expect("persist tx block 5");
 
-    let recipient_after_5 = gas.balance_of_snapshot(system.store_cache().data_cache(), &recipient);
+    let recipient_after_5 = gas
+        .balance_of_snapshot(system.store_cache().data_cache(), &recipient)
+        .expect("recipient after 5");
     assert_eq!(recipient_after_5, BigInt::from(1_000_000u64));
 
     let extra_recipient: i128 = 777_000;
@@ -1474,7 +1488,9 @@ async fn fast_caches_invalidate_when_store_mutated_externally() {
     let block6 = (tx_payload6).clone();
     system.persist_block(block6).expect("persist tx block 6");
 
-    let recipient_after_6 = gas.balance_of_snapshot(system.store_cache().data_cache(), &recipient);
+    let recipient_after_6 = gas
+        .balance_of_snapshot(system.store_cache().data_cache(), &recipient)
+        .expect("recipient after 6");
     assert_eq!(
         recipient_after_6,
         BigInt::from(1_000_000 + extra_recipient + 500_000),
@@ -1600,9 +1616,12 @@ async fn hybrid_block_fast_op_matches_canonical_in_mixed_blocks_serial_and_paral
             let gas = GasToken::new();
             let cache = system.store_cache();
             let balances = (
-                gas.balance_of_snapshot(cache.data_cache(), &alice),
-                gas.balance_of_snapshot(cache.data_cache(), &bob),
-                gas.balance_of_snapshot(cache.data_cache(), &carol),
+                gas.balance_of_snapshot(cache.data_cache(), &alice)
+                    .expect("alice"),
+                gas.balance_of_snapshot(cache.data_cache(), &bob)
+                    .expect("bob"),
+                gas.balance_of_snapshot(cache.data_cache(), &carol)
+                    .expect("carol"),
             );
             let fast_stats = system.execution_stats.fast_path_snapshot();
             let summary: Vec<(TriggerType, VmState, i64, usize)> = receipts

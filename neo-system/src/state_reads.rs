@@ -78,6 +78,10 @@ struct StateReadsInner {
     /// been committed to the persistent feature store. Heights covered here
     /// without a `b'S' || height_be` record serve an explicit empty read-set.
     completed_ranges: BTreeMap<u32, u32>,
+    /// Successful feature-store publications, including same-height replacements.
+    disk_revision: u64,
+    /// Online batches already visible in RAM but still waiting for the disk writer.
+    waiting_writers: usize,
 }
 
 /// Node-wide state-reads registry shared by persistence and the RPC handler.
@@ -168,6 +172,7 @@ impl StateReadsService {
         };
         if self.disk_store.set(store).is_ok() && !loaded_ranges.is_empty() {
             let mut inner = self.inner.lock();
+            inner.disk_revision = inner.disk_revision.wrapping_add(1);
             for (start, end) in loaded_ranges {
                 merge_range(&mut inner.completed_ranges, start, end);
             }
@@ -267,7 +272,7 @@ impl StateReadsService {
         let config = *self.config.read();
         let mut disk_non_empty: Vec<(u32, Arc<BlockStateReadsEntry>)> = Vec::new();
         let mut all_heights: Vec<u32> = Vec::new();
-        {
+        let store = {
             let mut inner = self.inner.lock();
             for height in read_heights {
                 if let Some(collector) = inner.pending.remove(&height) {
@@ -298,13 +303,20 @@ impl StateReadsService {
                 all_heights.push(height);
             }
             Self::evict_locked(&mut inner, &config);
-        }
+            let store = self.disk_store.get().filter(|_| !all_heights.is_empty());
+            if store.is_some() {
+                inner.waiting_writers += 1;
+            }
+            store
+        };
 
-        if let Some(store) = self.disk_store.get()
-            && !all_heights.is_empty()
-        {
+        if let Some(store) = store {
             let _disk_guard = self.disk_write_lock.lock();
-            let mut next_ranges = self.inner.lock().completed_ranges.clone();
+            let mut next_ranges = {
+                let mut inner = self.inner.lock();
+                inner.waiting_writers -= 1;
+                inner.completed_ranges.clone()
+            };
             merge_heights(&mut next_ranges, &mut all_heights);
             let prune_cutoff = config
                 .retention_blocks
@@ -322,6 +334,7 @@ impl StateReadsService {
             match persist_entries_and_ranges(store, &disk_non_empty, &next_ranges, prune_cutoff) {
                 Ok(()) => {
                     let mut inner = self.inner.lock();
+                    inner.disk_revision = inner.disk_revision.wrapping_add(1);
                     inner.completed_ranges = next_ranges;
                     if let Some(cutoff) = prune_cutoff {
                         evict_memory_through(&mut inner, cutoff);
@@ -401,6 +414,7 @@ impl StateReadsService {
             // Keep in-memory cache coherent with disk without bloating RAM on
             // historical offline ranges.
             let mut inner = self.inner.lock();
+            inner.disk_revision = inner.disk_revision.wrapping_add(1);
             inner.completed_ranges = next_ranges;
             inner
                 .pending
@@ -465,17 +479,39 @@ impl StateReadsService {
     /// outside the retention window and feature store). Never fabricates `[]`
     /// for an unknown height.
     pub fn get_block(&self, height: u32) -> Option<Arc<BlockStateReadsEntry>> {
-        {
+        self.get_block_with(height, |store| Some(store.snapshot()))
+    }
+
+    /// For read-only RPC queries, treat an unavailable snapshot as a missing
+    /// observation. Never infer an empty read-set if opening the store failed.
+    pub fn try_get_block(&self, height: u32) -> Option<Arc<BlockStateReadsEntry>> {
+        self.get_block_with(height, |store| store.try_snapshot().ok())
+    }
+
+    // Called with the cache locked. Never wait for the writer, which takes
+    // the locks in the opposite order when publishing a committed range.
+    fn matches_disk_view(&self, inner: &StateReadsInner, revision: u64) -> bool {
+        inner.disk_revision == revision
+            && inner.waiting_writers == 0
+            && self.disk_write_lock.try_lock().is_some()
+    }
+
+    fn get_block_with(
+        &self,
+        height: u32,
+        open_snapshot: impl FnOnce(&dyn Store) -> Option<Arc<dyn StoreSnapshot>>,
+    ) -> Option<Arc<BlockStateReadsEntry>> {
+        let revision = {
             let inner = self.inner.lock();
             if let Some(entry) = inner.committed.get(&height) {
                 return Some(Arc::clone(entry));
             }
-        }
+            inner.disk_revision
+        };
         let store = self.disk_store.get()?;
-        let snapshot = store.snapshot();
-        if let Some(raw) =
-            ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::try_get(snapshot.as_ref(), &disk_key(height))
-        {
+        let snapshot = open_snapshot(store.as_ref())?;
+        if let Some(raw) = snapshot.try_get(&disk_key(height)) {
+            drop(snapshot);
             return decode_entry_bytes(&raw).ok().map(|pairs| {
                 let entry = if pairs.is_empty() {
                     Arc::clone(&self.empty_entry)
@@ -484,7 +520,9 @@ impl StateReadsService {
                 };
                 // Best-effort warm into bounded memory cache.
                 let mut inner = self.inner.lock();
-                if !inner.committed.contains_key(&height) {
+                if !inner.committed.contains_key(&height)
+                    && self.matches_disk_view(&inner, revision)
+                {
                     inner.committed_bytes = inner.committed_bytes.saturating_add(entry.size_bytes);
                     inner.committed.insert(height, Arc::clone(&entry));
                     let config = *self.config.read();
@@ -493,7 +531,20 @@ impl StateReadsService {
                 Arc::clone(inner.committed.get(&height).unwrap_or(&entry))
             });
         }
-        let covered = ranges_contain(&self.inner.lock().completed_ranges, height);
+        {
+            let inner = self.inner.lock();
+            if self.matches_disk_view(&inner, revision) {
+                return ranges_contain(&inner.completed_ranges, height)
+                    .then(|| Arc::clone(&self.empty_entry));
+            }
+        }
+        // A publisher overlapped this miss. Only the same snapshot can tell
+        // whether the missing record represented a completed empty block.
+        let ranges = snapshot.try_get_bytes(DISK_RANGES_KEY)?;
+        drop(snapshot);
+        let covered = completed_range_pairs(&ranges)
+            .ok()?
+            .any(|(start, end)| start <= height && height <= end);
         covered.then(|| Arc::clone(&self.empty_entry))
     }
 }
@@ -570,6 +621,15 @@ fn encode_completed_ranges(ranges: &BTreeMap<u32, u32>) -> Vec<u8> {
 }
 
 fn decode_completed_ranges(raw: &[u8]) -> Result<Vec<(u32, u32)>, String> {
+    let pairs = completed_range_pairs(raw)?;
+    let mut ranges = Vec::with_capacity(pairs.len());
+    ranges.extend(pairs.filter(|(start, end)| start <= end));
+    Ok(ranges)
+}
+
+fn completed_range_pairs(
+    raw: &[u8],
+) -> Result<impl ExactSizeIterator<Item = (u32, u32)> + '_, String> {
     if raw.first().copied() != Some(DISK_RANGES_VERSION) || raw.len() < 5 {
         return Err("invalid state-reads completed ranges header".to_string());
     }
@@ -580,27 +640,13 @@ fn decode_completed_ranges(raw: &[u8]) -> Result<Vec<(u32, u32)>, String> {
     if raw.len() != expected_len {
         return Err("truncated state-reads completed ranges record".to_string());
     }
-    let mut out = Vec::with_capacity(count);
-    let mut cursor = 5usize;
-    for _ in 0..count {
-        let start = u32::from_le_bytes([
-            raw[cursor],
-            raw[cursor + 1],
-            raw[cursor + 2],
-            raw[cursor + 3],
-        ]);
-        let end = u32::from_le_bytes([
-            raw[cursor + 4],
-            raw[cursor + 5],
-            raw[cursor + 6],
-            raw[cursor + 7],
-        ]);
-        cursor += 8;
-        if start <= end {
-            out.push((start, end));
-        }
-    }
-    Ok(out)
+    let (pairs, remainder) = raw[5..].as_chunks::<8>();
+    debug_assert!(remainder.is_empty());
+    Ok(pairs.iter().map(|pair| {
+        let start = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]);
+        let end = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
+        (start, end)
+    }))
 }
 
 fn trim_ranges_through(ranges: &mut BTreeMap<u32, u32>, cutoff: u32) {
@@ -709,7 +755,10 @@ fn decode_entry_bytes_v1(raw: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> 
     }
     let count = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
     let mut cursor = 5usize;
-    let mut out = Vec::with_capacity(count);
+    // Each pair needs two u32 lengths, even for an empty key and value.
+    // Bound only the reservation so the first malformed pair still determines the error.
+    let max_pairs = (raw.len() - cursor) / 8;
+    let mut out = Vec::with_capacity(count.min(max_pairs));
     for _ in 0..count {
         if cursor + 8 > raw.len() {
             return Err("truncated state-reads record".to_string());
@@ -847,6 +896,81 @@ mod tests {
         let bytes = encode_entry_bytes(&pairs);
         assert_eq!(decode_entry_bytes(&bytes).expect("decode pairs"), pairs);
         assert!(decode_entry_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn state_read_record_lengths_keep_error_priority_with_inconsistent_counts() {
+        let pairs = vec![(vec![], vec![])];
+        let mut raw = encode_entry_bytes_v1(&pairs);
+        raw.push(0); // Trailing bytes are ignored after the declared entries.
+        assert_eq!(decode_entry_bytes(&raw).unwrap(), pairs);
+        raw[1..5].copy_from_slice(&4096u32.to_le_bytes());
+        assert_eq!(
+            decode_entry_bytes(&raw).unwrap_err(),
+            "truncated state-reads record"
+        );
+
+        // The first key claims two bytes but only one is available.
+        raw[5..9].copy_from_slice(&2u32.to_le_bytes());
+        let mut compressed = vec![DISK_VALUE_VERSION_ZSTD];
+        compressed
+            .extend(neo_primitives::codec::compression::compress_zstd_level(&raw, 3).unwrap());
+        for bytes in [raw, compressed] {
+            assert_eq!(
+                decode_entry_bytes(&bytes).unwrap_err(),
+                "state-reads record length overflow"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_ranges_validate_the_full_length_and_ignore_inverted_pairs() {
+        let mut raw = encode_completed_ranges(&BTreeMap::from([(0, 0), (9, 8), (10, u32::MAX)]));
+        let decoded = decode_completed_ranges(&raw).unwrap();
+        assert_eq!(decoded, [(0, 0), (10, u32::MAX)]);
+        assert!(decoded.capacity() >= 3);
+        assert!(
+            !completed_range_pairs(&raw)
+                .unwrap()
+                .any(|(start, end)| start <= 8 && 8 <= end)
+        );
+        assert!(completed_range_pairs(&raw[..raw.len() - 1]).is_err());
+        raw.push(1);
+        assert!(completed_range_pairs(&raw).is_err());
+    }
+
+    #[test]
+    fn concurrent_publication_cannot_rewarm_a_replaced_block_or_invent_an_empty_one() {
+        for existing in [false, true] {
+            let store = Arc::new(MemoryStore::new());
+            let service = Arc::new(StateReadsService::default());
+            service.set_persistent_store(store.clone());
+            if existing {
+                service
+                    .commit_range_batch(7, 7, vec![(7, vec![(vec![1], vec![2])])])
+                    .unwrap();
+            }
+            let weak = Arc::downgrade(&service);
+            let once = AtomicBool::new(false);
+            store.on_new_snapshot(Box::new(move |_, _| {
+                if !once.swap(true, Ordering::Relaxed) {
+                    weak.upgrade()
+                        .unwrap()
+                        .commit_range_batch(7, 7, vec![(7, vec![(vec![1], vec![3])])])
+                        .unwrap();
+                }
+            }));
+            let original = service.try_get_block(7);
+            if existing {
+                assert_eq!(original.unwrap().reads, vec![(vec![1], vec![2])]);
+            } else {
+                assert!(original.is_none());
+            }
+            assert_eq!(
+                service.get_block(7).unwrap().reads,
+                vec![(vec![1], vec![3])]
+            );
+        }
     }
 
     #[test]

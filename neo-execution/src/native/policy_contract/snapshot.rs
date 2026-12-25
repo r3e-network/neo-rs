@@ -10,8 +10,83 @@
 //! - `crate::smart_contract::native::ContractManagement` → `crate::native::ContractManagement`
 
 use super::*;
+use neo_storage::persistence::StoreSnapshot;
 
 impl PolicyContract {
+    fn rpc_policy_u32(
+        snapshot: &dyn StoreSnapshot,
+        key: StorageKey,
+        default: u32,
+        method: &str,
+    ) -> Result<u32> {
+        let value = key.with_serialized_bytes(|raw| {
+            snapshot.with_raw_value(raw, super::helpers::decode_signed_le_u32)
+        });
+        match value {
+            None => Ok(default),
+            Some(Some(n)) => Ok(n),
+            Some(None) => Err(Error::native_contract(format!(
+                "Invalid Policy value for {method}"
+            ))),
+        }
+    }
+
+    /// The token tracker and its RPC queries need the pending view's interval.
+    /// A missing record uses the configured default. A malformed record returns None.
+    pub fn rpc_milliseconds_per_block_cache(
+        snapshot: &neo_storage::persistence::PersistenceDataCache,
+        settings: &ProtocolSettings,
+    ) -> Option<u32> {
+        snapshot
+            .with_value_bytes(
+                &Self::milliseconds_per_block_key(),
+                super::helpers::decode_signed_le_u32,
+            )
+            .unwrap_or(Some(settings.milliseconds_per_block))
+    }
+
+    /// RPC simulation needs only the temporary transaction's validity increment
+    /// and the dummy block interval. An unrelated traceability row is irrelevant.
+    pub fn rpc_invocation_parameters_snapshot(
+        snapshot: &dyn StoreSnapshot,
+        settings: &ProtocolSettings,
+    ) -> Result<(u32, u32)> {
+        let read = |key, default| Self::rpc_policy_u32(snapshot, key, default, "invoke");
+        Ok((
+            read(
+                Self::max_valid_until_block_increment_key(),
+                settings.max_valid_until_block_increment,
+            )?,
+            read(
+                Self::milliseconds_per_block_key(),
+                settings.milliseconds_per_block,
+            )?,
+        ))
+    }
+
+    /// RPC-only projection for getversion. Like Neo v3.11.6 (#4815), read each
+    /// value directly and use its configured default only when the row is absent.
+    pub fn rpc_version_parameters_snapshot(
+        snapshot: &dyn StoreSnapshot,
+        settings: &ProtocolSettings,
+    ) -> Result<(u32, u32, u32)> {
+        let read = |key, default| Self::rpc_policy_u32(snapshot, key, default, "getversion");
+        Ok((
+            read(
+                Self::milliseconds_per_block_key(),
+                settings.milliseconds_per_block,
+            )?,
+            read(
+                Self::max_traceable_blocks_key(),
+                settings.max_traceable_blocks,
+            )?,
+            read(
+                Self::max_valid_until_block_increment_key(),
+                settings.max_valid_until_block_increment,
+            )?,
+        ))
+    }
+
     /// Reads the MaxTraceableBlocks value directly from storage.
     pub fn get_max_traceable_blocks_snapshot<S>(snapshot: &S) -> Option<u32>
     where

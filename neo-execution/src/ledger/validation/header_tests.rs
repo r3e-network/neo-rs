@@ -543,9 +543,37 @@ fn header_witness_fee_params_uses_verify_height_at_faun_boundary() {
     let exec_fee_key = StorageKey::new(PolicyContract::new().id(), vec![18u8]);
     store_cache.add(exec_fee_key, StorageItem::from_bytes(vec![30u8]));
 
-    let (height, exec_fee_factor) = header_witness_fee_params(store_cache.data_cache(), &settings);
+    let (height, exec_fee_factor) =
+        header_witness_fee_params(store_cache.data_cache(), &settings).expect("fee params");
     assert_eq!(height, 9);
     assert_eq!(exec_fee_factor, 30);
+}
+
+#[test]
+fn header_witness_fee_params_fails_closed_when_genesis_exists_without_pointer() {
+    use crate::LedgerContract;
+    use crate::ledger::header_witness_fee_params;
+    use neo_storage::{StorageItem, StorageKey};
+
+    let settings = ProtocolSettings::default();
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut store_cache = StoreCache::new_from_store(store, false);
+    let genesis_hash_key = StorageKey::new(LedgerContract::ID, {
+        let mut suffix = vec![9u8];
+        suffix.extend_from_slice(&0u32.to_be_bytes());
+        suffix
+    });
+    store_cache.add(
+        genesis_hash_key,
+        StorageItem::from_bytes(UInt256::zero().to_bytes()),
+    );
+
+    let err = header_witness_fee_params(store_cache.data_cache(), &settings)
+        .expect_err("missing pointer after genesis must fail closed");
+    assert!(
+        err.to_string().contains("current-block pointer"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -576,7 +604,7 @@ fn verify_header_after_with_cache_validates_v1_headers_after_next_consensus_chan
     // Empty store: none of the headers are persisted yet (headers-first sync).
     let store_cache = empty_store_cache();
     let (fee_height, exec_fee_factor) =
-        header_witness_fee_params(store_cache.data_cache(), &settings);
+        header_witness_fee_params(store_cache.data_cache(), &settings).expect("fee params");
 
     // h40 (v0) announces committee1.
     let mut h40 = Header::new();
@@ -629,7 +657,7 @@ fn verify_header_after_with_cache_validates_v1_headers_after_next_consensus_chan
     h44.witness = Witness::new_with_scripts(Vec::new(), Vec::new());
 
     let cache = HeaderCache::new();
-    assert!(cache.add(h40));
+    assert!(cache.add(h40.clone()));
     assert!(cache.add(h41.clone()));
 
     // Without HeaderCache, verifying h42 cannot see h40 (prev_prev) to detect the NextConsensus
@@ -653,7 +681,7 @@ fn verify_header_after_with_cache_validates_v1_headers_after_next_consensus_chan
     ));
 
     // Add h42 (script-carrying) and h43 (scriptless) to HeaderCache only (still unpersisted).
-    assert!(cache.add(h42));
+    assert!(cache.add(h42.clone()));
     assert!(cache.add(h43.clone()));
 
     // Without HeaderCache, verifying h44 cannot walk back from scriptless h43 to h42.
@@ -674,4 +702,34 @@ fn verify_header_after_with_cache_validates_v1_headers_after_next_consensus_chan
         fee_height,
         exec_fee_factor,
     ));
+
+    // Verify all four v1 headers (h41..=h44) in one parallel batch with only h40 in cache.
+    let fresh_cache = HeaderCache::new();
+    assert!(fresh_cache.add(h40.clone()));
+    let batch = vec![h41.clone(), h42.clone(), h43.clone(), h44.clone()];
+    let results = super::verify_header_batch_parallel(
+        Some(&h40),
+        &batch,
+        &settings,
+        &store_cache,
+        Some(&fresh_cache),
+        fee_height,
+        exec_fee_factor,
+    );
+    assert_eq!(results, vec![true, true, true, true]);
+
+    // A tampered h43 (unexpected non-empty verification script) must stop the batch at index 2.
+    let mut bad_h43 = h43.clone();
+    bad_h43.witness = Witness::new_with_scripts(Vec::new(), vec![0x11]);
+    let bad_batch = vec![h41, h42, bad_h43, h44];
+    let bad_results = super::verify_header_batch_parallel(
+        Some(&h40),
+        &bad_batch,
+        &settings,
+        &store_cache,
+        Some(&fresh_cache),
+        fee_height,
+        exec_fee_factor,
+    );
+    assert_eq!(bad_results, vec![true, true, false, false]);
 }

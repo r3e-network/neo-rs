@@ -8,11 +8,48 @@ use crate::StackItem;
 use crate::StackItemType;
 use crate::StackValue;
 use crate::reference_counter::ReferenceCounter;
+use crate::stack_item::{VmBytes, VmInteger};
 use neo_primitives::codec::var_int;
 use neo_primitives::codec::{IoError, MemoryReader};
 use num_bigint::BigInt;
 use rustc_hash::FxHashSet;
-use std::collections::VecDeque;
+
+#[inline]
+fn encode_signed_i128_le(value: i128) -> ([u8; 16], usize) {
+    if value == 0 {
+        return ([0u8; 16], 0);
+    }
+    let raw = value.to_le_bytes();
+    let mut len = 16usize;
+    while len > 1 {
+        let msb = raw[len - 1];
+        let next = raw[len - 2];
+        if (msb == 0x00 && (next & 0x80) == 0) || (msb == 0xFF && (next & 0x80) != 0) {
+            len -= 1;
+        } else {
+            break;
+        }
+    }
+    (raw, len)
+}
+
+#[inline]
+fn decode_signed_int_le(bytes: &[u8]) -> VmInteger {
+    if bytes.is_empty() {
+        return VmInteger::small(0);
+    }
+    if bytes.len() <= 16 {
+        let fill = if (bytes[bytes.len() - 1] & 0x80) != 0 {
+            0xFF
+        } else {
+            0x00
+        };
+        let mut buf = [fill; 16];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        return VmInteger::from_i128(i128::from_le_bytes(buf));
+    }
+    VmInteger::from_bigint(BigInt::from_signed_bytes_le(bytes))
+}
 
 /// Binary serializer helpers for VM stack items.
 #[derive(Debug, Clone, Copy)]
@@ -120,29 +157,37 @@ impl BinarySerializer {
                     pending.push(PendingItem::Value(StackItem::from_bool(value)));
                 }
                 StackItemType::Integer => {
+                    let len = reader
+                        .read_var_int(Self::MAX_INTEGER_SIZE as u64)
+                        .map_err(Self::io_error_to_string)? as usize;
                     let bytes = reader
-                        .read_var_bytes(Self::MAX_INTEGER_SIZE)
+                        .read_bytes_ref(len)
                         .map_err(Self::io_error_to_string)?;
-                    let value = if bytes.is_empty() {
-                        BigInt::from(0)
-                    } else {
-                        BigInt::from_signed_bytes_le(&bytes)
-                    };
-                    pending.push(PendingItem::Value(StackItem::from_int(value)));
+                    pending.push(PendingItem::Value(StackItem::Integer(
+                        decode_signed_int_le(bytes),
+                    )));
                 }
                 StackItemType::ByteString => {
+                    let len = reader
+                        .read_var_int(max_size as u64)
+                        .map_err(Self::io_error_to_string)? as usize;
                     let bytes = reader
-                        .read_var_bytes(max_size as usize)
+                        .read_bytes_ref(len)
                         .map_err(Self::io_error_to_string)?;
                     bytes_read = bytes_read.saturating_add(bytes.len());
-                    pending.push(PendingItem::Value(StackItem::from_byte_string(bytes)));
+                    pending.push(PendingItem::Value(StackItem::ByteString(
+                        VmBytes::from_slice(bytes),
+                    )));
                 }
                 StackItemType::Buffer => {
+                    let len = reader
+                        .read_var_int(max_size as u64)
+                        .map_err(Self::io_error_to_string)? as usize;
                     let bytes = reader
-                        .read_var_bytes(max_size as usize)
+                        .read_bytes_ref(len)
                         .map_err(Self::io_error_to_string)?;
                     bytes_read = bytes_read.saturating_add(bytes.len());
-                    pending.push(PendingItem::Value(StackItem::from_buffer(bytes)));
+                    pending.push(PendingItem::Value(StackItem::from_buffer(bytes.to_vec())));
                 }
                 StackItemType::Array | StackItemType::Struct => {
                     let count = reader
@@ -433,11 +478,11 @@ impl BinarySerializer {
         max_items: usize,
     ) -> Result<(), String> {
         let mut processed: FxHashSet<(usize, StackItemType)> = FxHashSet::default();
-        let mut queue: VecDeque<StackItem> = VecDeque::new();
-        queue.push_back(item.clone());
+        let mut stack: Vec<StackItem> = Vec::with_capacity(16);
+        stack.push(item.clone());
         let mut remaining = max_items as isize;
 
-        while let Some(current) = queue.pop_back() {
+        while let Some(current) = stack.pop() {
             remaining -= 1;
             if remaining < 0 {
                 return Err("Too many items".to_string());
@@ -453,12 +498,13 @@ impl BinarySerializer {
                 }
                 StackItem::Integer(integer) => {
                     writer.push(StackItemType::Integer.to_byte());
-                    let bytes = if integer.is_zero() {
-                        Vec::new()
+                    if let Some(v) = integer.to_i128() {
+                        let (buf, len) = encode_signed_i128_le(v);
+                        var_int::write_var_bytes(&buf[..len], writer);
                     } else {
-                        integer.to_signed_bytes_le()
-                    };
-                    var_int::write_var_bytes(&bytes, writer);
+                        let bytes = integer.to_signed_bytes_le();
+                        var_int::write_var_bytes(&bytes, writer);
+                    }
                 }
                 StackItem::ByteString(bytes) => {
                     writer.push(StackItemType::ByteString.to_byte());
@@ -476,10 +522,13 @@ impl BinarySerializer {
                             "Circular reference detected while serializing array".to_string()
                         );
                     }
-                    var_int::write_var_int(array.len() as u64, writer);
-                    for element in array.iter().rev() {
-                        queue.push_back(element.clone());
-                    }
+                    array.with_items(|items| {
+                        var_int::write_var_int(items.len() as u64, writer);
+                        stack.reserve(items.len());
+                        for element in items.iter().rev() {
+                            stack.push(element.clone());
+                        }
+                    });
                 }
                 StackItem::Struct(struct_item) => {
                     writer.push(StackItemType::Struct.to_byte());
@@ -489,10 +538,13 @@ impl BinarySerializer {
                             "Circular reference detected while serializing struct".to_string()
                         );
                     }
-                    var_int::write_var_int(struct_item.len() as u64, writer);
-                    for element in struct_item.iter().rev() {
-                        queue.push_back(element.clone());
-                    }
+                    struct_item.with_items(|items| {
+                        var_int::write_var_int(items.len() as u64, writer);
+                        stack.reserve(items.len());
+                        for element in items.iter().rev() {
+                            stack.push(element.clone());
+                        }
+                    });
                 }
                 StackItem::Map(map) => {
                     writer.push(StackItemType::Map.to_byte());
@@ -500,11 +552,14 @@ impl BinarySerializer {
                     if !processed.insert(identity) {
                         return Err("Circular reference detected while serializing map".to_string());
                     }
-                    var_int::write_var_int(map.len() as u64, writer);
-                    for (key, value) in map.iter().rev() {
-                        queue.push_back(value.clone());
-                        queue.push_back(key.clone());
-                    }
+                    map.with_items(|items| {
+                        var_int::write_var_int(items.len() as u64, writer);
+                        stack.reserve(items.len().saturating_mul(2));
+                        for (key, value) in items.iter().rev() {
+                            stack.push(value.clone());
+                            stack.push(key.clone());
+                        }
+                    });
                 }
                 _ => return Err("Unsupported stack item type".to_string()),
             }
@@ -770,5 +825,44 @@ mod tests {
             cur = &items[0];
         }
         assert!(matches!(cur, StackValue::BigInteger(b) if b == &[42]));
+    }
+
+    #[test]
+    fn signed_i128_codec_matches_bigint_across_boundaries() {
+        let boundaries: [i128; 16] = [
+            0,
+            1,
+            -1,
+            127,
+            128,
+            -128,
+            -129,
+            255,
+            256,
+            -256,
+            i64::MIN as i128,
+            i64::MAX as i128,
+            (i64::MIN as i128) - 1,
+            (i64::MAX as i128) + 1,
+            i128::MIN,
+            i128::MAX,
+        ];
+        let limits = ExecutionEngineLimits::default();
+        for v in boundaries {
+            let (buf, len) = encode_signed_i128_le(v);
+            let expected = if v == 0 {
+                Vec::new()
+            } else {
+                BigInt::from(v).to_signed_bytes_le()
+            };
+            assert_eq!(&buf[..len], expected.as_slice(), "encode mismatch for {v}");
+            assert_eq!(decode_signed_int_le(&expected).to_i128(), Some(v));
+
+            let item = StackItem::Integer(VmInteger::from_i128(v));
+            let serialized = BinarySerializer::serialize(&item, &limits).expect("serialize");
+            let decoded =
+                BinarySerializer::deserialize(&serialized, &limits, None).expect("deserialize");
+            assert_eq!(decoded, item, "roundtrip mismatch for {v}");
+        }
     }
 }

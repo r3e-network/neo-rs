@@ -450,9 +450,11 @@ async fn pre_persist_verification_rejects_substituted_body_under_verified_cached
     payload_block.rebuild_merkle_root();
     assert!(context.header_cache().add(payload_block.header.clone()));
 
-    // The genuine body under the verified cached header takes the fast path.
+    // The genuine body under the verified cached header still has to pass
+    // transaction verification. These fixtures are unsigned, so admission
+    // rejects them even though the merkle root matches.
     let genuine = payload_block.clone();
-    assert!(blockchain.verify_block_for_persistence(&genuine, &context));
+    assert!(!blockchain.verify_block_for_persistence(&genuine, &context));
 
     // Same header, so the same block hash as the verified cached header,
     // but a body the merkle root does not commit to. A header hash match
@@ -485,6 +487,172 @@ async fn pre_persist_verification_accepts_block_matching_cached_header() {
     payload_block.header = header;
     let block = payload_block.clone();
     assert!(blockchain.verify_block_for_persistence(&block, &context));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn p2p_rejects_unsigned_transaction_in_merkle_valid_block() {
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings, None, None).expect("neo system");
+    let context = system.context();
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+
+    let tx = distinct_transactions(1, 1).remove(0);
+    let mut payload_block = PayloadBlock::new();
+    payload_block.header.set_index(1);
+    payload_block
+        .header
+        .set_prev_hash(system.genesis_block().hash());
+    payload_block.header.witness = Witness::new();
+    payload_block.transactions = vec![tx];
+    payload_block.rebuild_merkle_root();
+    assert!(neo_execution::ledger::verify_block_integrity(&payload_block).is_ok());
+    assert!(context.header_cache().add(payload_block.header.clone()));
+
+    assert_eq!(
+        blockchain.on_new_block(Arc::new(payload_block), true).await,
+        VerifyResult::Invalid
+    );
+    assert_eq!(system.ledger_context().current_height(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_admission_rejects_unsigned_transaction_under_cached_header() {
+    let settings = ProtocolSettings::mainnet();
+    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
+    let context = system.context();
+    let blockchain = Blockchain::new(system.ledger_context());
+
+    let tx = distinct_transactions(1, 1).remove(0);
+    let mut payload_block = PayloadBlock::new();
+    payload_block.header.set_index(1);
+    payload_block
+        .header
+        .set_prev_hash(system.genesis_block().hash());
+    payload_block.header.witness = Witness::new();
+    payload_block.transactions = vec![tx];
+    payload_block.rebuild_merkle_root();
+    assert!(context.header_cache().add(payload_block.header.clone()));
+
+    assert!(!blockchain.verify_block_for_persistence(&payload_block, &context));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn p2p_accepts_signed_funded_transaction_block() {
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let keypair = KeyPair::generate().expect("keypair");
+    let mut store_cache = StoreCache::new_from_store(system.store(), false);
+    seed_gas_balance(&mut store_cache, keypair.get_script_hash(), 50_0000_0000);
+    seed_gas_total_supply(&mut store_cache, settings.initial_gas_distribution);
+
+    let tx = build_signed_transaction(&settings, &keypair);
+    let mut payload_block = PayloadBlock::new();
+    payload_block.header.set_index(1);
+    payload_block
+        .header
+        .set_prev_hash(system.genesis_block().hash());
+    payload_block.header.witness = Witness::new();
+    payload_block.transactions = vec![tx];
+    payload_block.rebuild_merkle_root();
+
+    let context = system.context();
+    assert!(context.header_cache().add(payload_block.header.clone()));
+    let blockchain = Blockchain::new(system.ledger_context());
+    assert!(blockchain.verify_block_for_persistence(&payload_block, &context));
+
+    let mut blockchain = blockchain;
+    blockchain.system_context = Some(Arc::clone(&context));
+    assert_eq!(
+        blockchain.on_new_block(Arc::new(payload_block), true).await,
+        VerifyResult::Succeed
+    );
+    assert_eq!(system.ledger_context().current_height(), 1);
+}
+
+/// Coalesced P2P write-back must not admit the same transaction hash in two
+/// consecutive blocks of one run. The second block is checked against the
+/// overlay that already includes the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn coalesced_persist_rejects_duplicate_transaction_in_the_next_block() {
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let keypair = KeyPair::generate().expect("keypair");
+    let mut store_cache = StoreCache::new_from_store(system.store(), false);
+    seed_gas_balance(&mut store_cache, keypair.get_script_hash(), 50_0000_0000);
+    seed_gas_total_supply(&mut store_cache, settings.initial_gas_distribution);
+
+    let tx = build_signed_transaction_with_attrs(&settings, &keypair, 10, Vec::new());
+    let mut block1 = PayloadBlock::new();
+    block1.header.set_index(1);
+    block1.header.set_prev_hash(system.genesis_block().hash());
+    block1.header.witness = Witness::new();
+    block1.transactions = vec![tx.clone()];
+    block1.rebuild_merkle_root();
+
+    let mut block2 = PayloadBlock::new();
+    block2.header.set_index(2);
+    block2.header.set_prev_hash(block1.hash());
+    block2.header.witness = Witness::new();
+    block2.transactions = vec![tx];
+    block2.rebuild_merkle_root();
+
+    let context = system.context();
+    assert!(context.header_cache().add(block1.header.clone()));
+    assert!(context.header_cache().add(block2.header.clone()));
+
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+    blockchain.add_unverified_block(Arc::new(block2));
+    let _ = blockchain.on_new_block(Arc::new(block1), true).await;
+
+    assert_eq!(
+        system.ledger_context().current_height(),
+        1,
+        "the duplicate transaction in block 2 must not advance the chain past block 1"
+    );
+}
+
+/// Overlay apply of a coalesced P2P head can fail after successors were popped.
+/// Those successors must return to the unverified cache instead of being dropped
+/// as if they had failed admission.
+#[tokio::test(flavor = "multi_thread")]
+async fn coalesced_head_overlay_failure_readmits_cached_successors() {
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let keypair = KeyPair::generate().expect("keypair");
+    let tx = build_signed_transaction(&settings, &keypair);
+
+    let mut block1 = PayloadBlock::new();
+    block1.header.set_index(1);
+    block1.header.set_prev_hash(system.genesis_block().hash());
+    block1.header.witness = Witness::new();
+    block1.transactions = vec![tx];
+    block1.rebuild_merkle_root();
+
+    let mut block2 = PayloadBlock::new();
+    block2.header.set_index(2);
+    block2.header.set_prev_hash(block1.hash());
+    block2.header.witness = Witness::new();
+    block2.rebuild_merkle_root();
+
+    let context = system.context();
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+    blockchain.add_unverified_block(Arc::new(block2));
+    assert!(blockchain.cache.contains_unverified_height(2));
+
+    let persisted = blockchain
+        .try_persist_cached_batch_with_head(Arc::new(block1), 8, &context, 2)
+        .await;
+    assert!(
+        persisted.is_none(),
+        "unfunded coalesced head must not persist the batch"
+    );
+    assert!(
+        blockchain.cache.contains_unverified_height(2),
+        "cached successor must be re-admitted after coalesced head overlay apply fails"
+    );
 }
 
 #[tokio::test]

@@ -32,6 +32,17 @@ pub fn is_ssrf_blocked_error(mut err: &(dyn Error + 'static)) -> bool {
     }
 }
 
+/// Returns `true` if `host` is a well-known cloud metadata hostname.
+#[must_use]
+pub fn is_cloud_metadata_hostname(host: &str) -> bool {
+    let host_lower = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    host_lower == "metadata.google.internal"
+}
+
 /// Returns `true` if `host` is a loopback, link-local, or cloud-metadata hostname.
 #[must_use]
 pub fn is_localhost_name(host: &str) -> bool {
@@ -40,18 +51,127 @@ pub fn is_localhost_name(host: &str) -> bool {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    matches!(
-        host_lower.as_str(),
-        "localhost"
-            | "localhost.localdomain"
-            | "ip6-localhost"
-            | "ip6-loopback"
-            | "metadata.google.internal"
-            | "*.local"
-            | "*.internal"
-    ) || host_lower.ends_with(".localhost")
+    is_cloud_metadata_hostname(&host_lower)
+        || matches!(
+            host_lower.as_str(),
+            "localhost"
+                | "localhost.localdomain"
+                | "ip6-localhost"
+                | "ip6-loopback"
+                | "*.local"
+                | "*.internal"
+        )
+        || host_lower.ends_with(".localhost")
         || host_lower.ends_with(".local")
         || host_lower.ends_with(".internal")
+}
+
+/// Returns `true` when `ip` is IPv4/IPv6 link-local (includes cloud metadata
+/// `169.254.169.254` and `fe80::/10`), including common embedding forms.
+#[must_use]
+pub fn is_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            octets[0] == 169 && octets[1] == 254
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            if (segments[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
+                let embedded = Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    segments[6] as u8,
+                    (segments[7] >> 8) as u8,
+                    segments[7] as u8,
+                );
+                return is_link_local_ip(IpAddr::V4(embedded));
+            }
+            if segments[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    segments[1] as u8,
+                    (segments[2] >> 8) as u8,
+                    segments[2] as u8,
+                );
+                return is_link_local_ip(IpAddr::V4(embedded));
+            }
+            if let Some(ipv4) = ip.to_ipv4_mapped() {
+                return is_link_local_ip(IpAddr::V4(ipv4));
+            }
+            false
+        }
+    }
+}
+
+/// Returns `true` for destinations that remain reachable when private hosts are
+/// explicitly allowed: loopback, RFC1918 private, and IPv6 ULA — never
+/// link-local / cloud-metadata ranges.
+#[must_use]
+pub fn is_permitted_private_destination(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            if ip.is_loopback() {
+                return true;
+            }
+            let octets = ip.octets();
+            match octets[0] {
+                10 => true,
+                172 if (16..32).contains(&octets[1]) => true,
+                192 if octets[1] == 168 => true,
+                _ => false,
+            }
+        }
+        IpAddr::V6(ip) => {
+            if ip.is_loopback() {
+                return true;
+            }
+            let segments = ip.segments();
+            if (segments[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
+                let embedded = Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    segments[6] as u8,
+                    (segments[7] >> 8) as u8,
+                    segments[7] as u8,
+                );
+                return is_permitted_private_destination(IpAddr::V4(embedded));
+            }
+            if segments[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    segments[1] as u8,
+                    (segments[2] >> 8) as u8,
+                    segments[2] as u8,
+                );
+                return is_permitted_private_destination(IpAddr::V4(embedded));
+            }
+            if let Some(ipv4) = ip.to_ipv4_mapped() {
+                return is_permitted_private_destination(IpAddr::V4(ipv4));
+            }
+            false
+        }
+    }
+}
+
+/// Returns `true` when `ip` should be blocked under the given private-host policy.
+///
+/// When `allow_private` is `false`, every [`is_internal_ip`] destination is
+/// blocked. When `true`, loopback/RFC1918/ULA are permitted, but link-local
+/// (cloud metadata) and other non-permitted internal ranges stay blocked.
+#[must_use]
+pub fn is_blocked_by_ssrf_policy(ip: IpAddr, allow_private: bool) -> bool {
+    if !is_internal_ip(ip) {
+        return false;
+    }
+    if allow_private && is_permitted_private_destination(ip) {
+        return false;
+    }
+    true
 }
 
 /// Returns `true` if `ip` belongs to any private, loopback, link-local (incl.
@@ -206,8 +326,10 @@ mod tests {
         assert!(is_localhost_name("LOCALHOST."));
         assert!(is_localhost_name("foo.localhost"));
         assert!(is_localhost_name("metadata.google.internal."));
+        assert!(is_cloud_metadata_hostname("metadata.google.internal."));
         assert!(is_localhost_name("svc.local."));
         assert!(!is_localhost_name("example.com"));
+        assert!(!is_cloud_metadata_hostname("localhost"));
 
         #[derive(Debug)]
         struct Wrapper(SsrfBlockedError);
@@ -224,5 +346,49 @@ mod tests {
         let wrapped = Wrapper(SsrfBlockedError("blocked".to_string()));
         assert!(is_ssrf_blocked_error(&wrapped));
         assert!(!is_ssrf_blocked_error(&std::io::Error::other("timeout")));
+    }
+
+    #[test]
+    fn allow_private_policy_permits_rfc1918_but_not_link_local() {
+        for allowed in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "::1",
+            "fc00::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                is_permitted_private_destination(ip),
+                "expected permitted private: {allowed}"
+            );
+            assert!(
+                !is_blocked_by_ssrf_policy(ip, true),
+                "allow_private should permit {allowed}"
+            );
+            assert!(
+                is_blocked_by_ssrf_policy(ip, false),
+                "strict policy should block {allowed}"
+            );
+        }
+        for blocked in [
+            "169.254.169.254",
+            "fe80::1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::ffff:169.254.169.254",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_blocked_by_ssrf_policy(ip, true),
+                "allow_private must still block {blocked}"
+            );
+            assert!(is_link_local_ip(ip) || is_internal_ip(ip));
+        }
+        assert!(!is_blocked_by_ssrf_policy(
+            "8.8.8.8".parse().unwrap(),
+            false
+        ));
     }
 }

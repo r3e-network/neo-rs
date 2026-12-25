@@ -164,7 +164,7 @@ async fn verified_block_is_refused_before_anything_is_given_up_for_it() {
     let ledger = system.ledger_context();
     let budget = ledger.block_cache_budget();
 
-    let chain = chain_with_large_second_block();
+    let chain = chain_with_large_second_block(&system);
     announce_headers(&system.context(), &chain);
     let (second, third) = (Arc::clone(&chain[1]), Arc::clone(&chain[2]));
 

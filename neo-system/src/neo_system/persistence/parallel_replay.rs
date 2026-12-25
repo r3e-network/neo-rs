@@ -3,9 +3,11 @@
 
 use super::empty_fast_path::EmptyBatchFastState;
 use super::engine_port::{NativeEnginePool, SystemEngineFactory, TxOverlayPool};
+use super::simple_tx_fast_path::SimpleTxFastState;
 use super::snapshot_store::SystemSnapshotStore;
 use super::*;
 use crate::events::handlers::{CommittedHandler, CommittingHandler};
+use neo_execution::ledger::TransactionLoopStrategy;
 use neo_storage::persistence::{RangeOverlayStore, StoreSnapshot};
 
 /// RAII guard that temporarily suspends all non-`StateService` committing and
@@ -199,6 +201,9 @@ impl NeoSystem {
         let runtime_cache = NoopRuntimeCache;
         let evidence = NoopEvidenceSink;
         let mut empty_fast_state: Option<EmptyBatchFastState> = None;
+        let mut simple_fast_state: Option<SimpleTxFastState> = None;
+        let mut simple_ran_since_empty = false;
+        let mut empty_ran_since_simple = false;
 
         for block in blocks {
             if block.index() > 0 && block.transactions.is_empty() {
@@ -210,6 +215,18 @@ impl NeoSystem {
                         ..Default::default()
                     },
                 );
+                if simple_ran_since_empty {
+                    if let Some(st) = empty_fast_state.as_mut() {
+                        if st.is_clean_for_reuse()
+                            && st.can_reuse_for_range(block.index(), max_height)
+                        {
+                            st.invalidate_cached_gas_and_voter_state();
+                        } else {
+                            empty_fast_state = None;
+                        }
+                    }
+                    simple_ran_since_empty = false;
+                }
                 if empty_fast_state.is_none() {
                     empty_fast_state = EmptyBatchFastState::try_init(
                         tx.cache().data_cache(),
@@ -232,14 +249,69 @@ impl NeoSystem {
                     )? {
                         on_block(block.as_ref(), tx.cache().data_cache(), &receipts, None)?;
                         tx.commit().map_err(|error| error.to_string())?;
+                        empty_ran_since_simple = true;
                         continue;
                     }
                 }
                 // Decline or ineligible empty block: discard uncommitted tx and
                 // fall through to canonical execution.
                 empty_fast_state = None;
+                simple_fast_state = None;
+            } else if !collect_state_reads
+                && block.index() > 0
+                && !block.transactions.is_empty()
+                && SimpleTxFastState::is_block_script_candidate(block)
+            {
+                let tx = StoreTransaction::from_snapshot_with_config(
+                    overlay_store.snapshot(),
+                    DataCacheConfig {
+                        track_reads_in_write_cache: false,
+                        enable_hot_key_cache: false,
+                        ..Default::default()
+                    },
+                );
+                if empty_ran_since_simple {
+                    if let Some(st) = simple_fast_state.as_mut() {
+                        let reusable = st.can_reuse_at_height(block.index())
+                            && st.invalidate_cached_gas_and_voter_state(tx.cache().data_cache());
+                        if !reusable {
+                            simple_fast_state = None;
+                        }
+                    }
+                    empty_ran_since_simple = false;
+                }
+                if simple_fast_state.is_none() {
+                    simple_fast_state = SimpleTxFastState::try_init(
+                        tx.cache().data_cache(),
+                        &context.settings(),
+                        &self.native_services,
+                        &native_method_cache,
+                        block.index(),
+                    )?;
+                }
+                if let Some(state) = simple_fast_state.as_mut() {
+                    let block_hash = block.hash();
+                    if let Some(receipts) = state.apply_block_writes_with_receipts(
+                        tx.cache().data_cache(),
+                        &self.native_services,
+                        block,
+                        &block_hash,
+                        capture_receipts,
+                        false,
+                        stats.as_ref(),
+                        None,
+                    )? {
+                        on_block(block.as_ref(), tx.cache().data_cache(), &receipts, None)?;
+                        tx.commit().map_err(|error| error.to_string())?;
+                        simple_ran_since_empty = true;
+                        continue;
+                    }
+                }
+                empty_fast_state = None;
+                simple_fast_state = None;
             } else {
                 empty_fast_state = None;
+                simple_fast_state = None;
             }
 
             let block_tracks_reads =
@@ -255,6 +327,11 @@ impl NeoSystem {
 
             let store =
                 SystemSnapshotStore::new(Arc::clone(&overlay_store) as Arc<dyn Store>, None);
+            let execution_mode = if collect_state_reads {
+                ExecutionMode::Canonical
+            } else {
+                ExecutionMode::Auto
+            };
             let engines = SystemEngineFactory {
                 settings: context.settings(),
                 native_services: self.native_services.clone(),
@@ -262,7 +339,7 @@ impl NeoSystem {
                 native_engine_pool: Some(Arc::clone(&native_engine_pool)),
                 tx_overlay_pool: Some(Arc::clone(&tx_overlay_pool)),
                 recorder: Arc::clone(&recorder),
-                execution_mode: ExecutionMode::Canonical,
+                execution_mode,
                 stats: Arc::clone(&stats),
                 hybrid_fast_ctx: std::sync::OnceLock::new(),
                 state_reads_collector: collector.clone(),
@@ -272,6 +349,11 @@ impl NeoSystem {
                 update_runtime_cache: false,
                 capture_receipts: Some(capture_receipts),
             };
+            let block_stm_loop = (!collect_state_reads && block.transactions.len() >= 2)
+                .then(|| super::super::BlockStmTransactionLoop::new(Arc::clone(&stats)));
+            let loop_strategy: Option<&dyn TransactionLoopStrategy> = block_stm_loop
+                .as_ref()
+                .map(|s| s as &dyn TransactionLoopStrategy);
 
             neo_execution::ledger::persist_block_with_loop_strategy_arc(
                 Arc::clone(block),
@@ -282,7 +364,7 @@ impl NeoSystem {
                 &[],
                 &options,
                 None,
-                None,
+                loop_strategy,
             )
             .map_err(|error| error.to_string())?;
 

@@ -25,10 +25,8 @@ fn nep11_token_ordering_does_not_use_local_bytestring_wrapper() {
     assert!(
         !balance_key.contains("ByteString::new")
             && !transfer_key.contains("ByteString::new")
-            && balance_key.contains("token_id_integer")
-            && transfer_key.contains("token_id_integer")
-            && nep11_module.contains("BigInt::from_signed_bytes_le"),
-        "NEP-11 token ordering should use direct signed little-endian token decoding"
+            && nep11_module.contains("assert_opaque_token_order"),
+        "NEP-11 token ordering should use opaque byte ordering without a local ByteString wrapper"
     );
 }
 
@@ -475,7 +473,7 @@ fn p2p_context_exposes_narrow_chain_queries_only() {
         "impl P2PContext for NeoSystemContext",
         "LedgerContract::new().contains_block(&self.store_cache(), hash)",
         "self.ledger.highest_header_index()",
-        "self.header_cache.last().map(|header| header.index())",
+        "self.header_cache.last_index()",
     ] {
         assert!(
             adapter.contains(implemented),

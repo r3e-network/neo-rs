@@ -728,3 +728,118 @@ fn lazy_storage_find_promotes_prior_reads_for_live_cell_aliasing() {
         StackItem::from_byte_string(b"v2_updated".as_slice())
     );
 }
+
+#[test]
+fn callt_fault_messages_match_csharp_shapes() {
+    use crate::manifest::{ContractAbi, ContractManifest, ContractMethodDescriptor};
+    use crate::method_token::MethodToken;
+    use crate::{ContractState, NefFile};
+    use neo_vm::interop_service::InteropHost;
+
+    let target_hash = UInt160::from_bytes(&[0x71; 20]).unwrap();
+    let target_method = ContractMethodDescriptor {
+        name: "doWork".to_string(),
+        parameters: Vec::new(),
+        return_type: ContractParameterType::Void,
+        offset: 0,
+        safe: true,
+    };
+    let mut target_manifest = ContractManifest::new("Target".to_string());
+    target_manifest.abi = ContractAbi::new(vec![target_method], Vec::new());
+    let missing_token =
+        MethodToken::new(target_hash, "missing".to_string(), 0, false, CallFlags::ALL)
+            .expect("token");
+    let mut caller_nef = NefFile::new("test".to_string(), vec![OpCode::RET.byte()]);
+    caller_nef.tokens = vec![missing_token];
+    let caller_hash = UInt160::from_bytes(&[0x70; 20]).unwrap();
+    let caller = Arc::new(ContractState {
+        id: 1,
+        update_counter: 0,
+        hash: caller_hash,
+        nef: caller_nef,
+        manifest: ContractManifest::new("Caller".to_string()),
+    });
+
+    // Empty InvalidOperationException for out-of-range token (C# OnCallT).
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        None,
+        Arc::new(PersistenceDataCache::new(false)),
+        None,
+        ProtocolSettings::default(),
+        TEST_MODE_GAS,
+        None,
+        test_services(),
+    )
+    .expect("engine");
+    let caller_for_empty = Arc::clone(&caller);
+    engine
+        .load_script_with_state(vec![OpCode::RET.byte()], -1, 0, move |state| {
+            state.call_flags = CallFlags::ALL;
+            state.script_hash = Some(caller_for_empty.hash);
+            state.contract = Some(caller_for_empty);
+        })
+        .expect("load for empty-token case");
+    {
+        let mut vm = engine.vm_engine.take();
+        let err = engine.on_callt(&mut vm, 99).expect_err("bad token");
+        engine.vm_engine.restore(vm);
+        match err {
+            neo_vm::VmError::CatchableException { message } => {
+                assert_eq!(message, "", "C# empty InvalidOperationException");
+            }
+            other => panic!("expected empty catchable exception, got {other}"),
+        }
+    }
+
+    // Missing method: fault exception / CATCH bytes observe C# Method "…" text.
+    let mut script = ScriptBuilder::new();
+    script.emit_instruction(OpCode::CALLT, &0u16.to_le_bytes());
+    script.emit_opcode(OpCode::RET);
+    let script_bytes = script.to_array();
+
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        None,
+        Arc::new(PersistenceDataCache::new(false)),
+        None,
+        ProtocolSettings::default(),
+        TEST_MODE_GAS,
+        None,
+        test_services(),
+    )
+    .expect("engine");
+    engine.put_contract_cache(
+        target_hash,
+        ContractState {
+            id: 2,
+            update_counter: 0,
+            hash: target_hash,
+            nef: NefFile::new("test".to_string(), vec![OpCode::RET.byte()]),
+            manifest: target_manifest,
+        },
+    );
+    let caller_for_state = Arc::clone(&caller);
+    engine
+        .load_script_with_state(script_bytes, -1, 0, move |state| {
+            state.call_flags = CallFlags::ALL;
+            state.script_hash = Some(caller_for_state.hash);
+            state.contract = Some(caller_for_state);
+        })
+        .expect("load");
+
+    let state = engine.execute_allow_fault();
+    let expected = format!(
+        "Method \"missing\" with 0 parameter(s) doesn't exist in the contract {target_hash}."
+    );
+    assert_eq!(state, VmState::FAULT);
+    let fault = engine.fault_exception().expect("fault exception");
+    assert!(
+        fault == expected || fault.starts_with(&expected),
+        "expected C# missing-method text, got: {fault}"
+    );
+    assert!(
+        !fault.contains("CALLT failed:"),
+        "must not wrap with CALLT failed: — got: {fault}"
+    );
+}

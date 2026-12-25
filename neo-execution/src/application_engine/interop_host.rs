@@ -138,6 +138,9 @@ impl InteropHost for ApplicationEngine {
         Some(neo_vm::FastGasPlan {
             opcode_femto,
             budget_femto,
+            exec_fee_factor: self.exec_fee_factor,
+            use_dynamic_pricing: self.use_dynamic_pricing,
+            whitelisted: self.whitelisted,
         })
     }
 
@@ -364,103 +367,88 @@ impl InteropHost for ApplicationEngine {
     }
     /// Handles CALLT opcode - calls a contract method via method token.
     ///
-    /// This implements the C# ApplicationEngine.OnCallT logic:
-    /// 1. Validates call flags (ReadStates | AllowCall)
-    /// 2. Gets the current contract's NEF tokens
-    /// 3. Looks up the method token by index
-    /// 4. Pops the required arguments from the stack
-    /// 5. Performs the cross-contract call
+    /// Matches C# `ApplicationEngine.OnCallT` / `CallContractInternal(hash, …)`
+    /// exception text so CATCH / fault bytes stay protocol-compatible.
     fn on_callt(&mut self, engine: &mut ExecutionEngine, token_id: u16) -> VmResult<()> {
-        // 1. Validate call flags - need ReadStates | AllowCall
+        // C# ValidateCallFlags(ReadStates | AllowCall): message uses *current* flags.
         let required_flags = CallFlags::READ_STATES | CallFlags::ALLOW_CALL;
-        let current_flags = self.get_current_call_flags().map_err(|e| {
-            VmError::invalid_operation_msg(format!("Failed to get call flags: {e}"))
-        })?;
+        let current_flags = self.get_current_call_flags()?;
         if !current_flags.contains(required_flags) {
-            return Err(VmError::invalid_operation_msg(format!(
-                "CALLT requires {required_flags:?} but current context has {current_flags:?}"
+            return Err(VmError::catchable_exception_msg(format!(
+                "Cannot call this SYSCALL with the flag {current_flags:?}."
             )));
         }
-        // 2. Get the current execution context and contract state
         let context = engine
             .current_context()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current execution context"))?;
+            .ok_or_else(|| VmError::catchable_exception_msg(""))?;
         let state_arc =
             context.get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
         let contract = {
             let state = state_arc.lock();
-            state.contract.clone().ok_or_else(|| {
-                VmError::invalid_operation_msg("No contract in current execution context")
-            })?
+            state.contract.clone()
         };
-        // 3. Validate token index and get the method token
+        // C#: contract null OR tokenId >= Tokens.Length → empty InvalidOperationException.
+        let Some(contract) = contract else {
+            return Err(VmError::catchable_exception_msg(""));
+        };
         let token_idx = token_id as usize;
         if token_idx >= contract.nef.tokens.len() {
-            return Err(VmError::invalid_operation_msg(format!(
-                "Token index {token_idx} out of range (max: {})",
-                contract.nef.tokens.len()
-            )));
+            return Err(VmError::catchable_exception_msg(""));
         }
         let token = &contract.nef.tokens[token_idx];
-        // 4. Validate stack has enough parameters
         let stack_count = context.evaluation_stack().len();
         if (token.parameters_count as usize) > stack_count {
-            return Err(VmError::invalid_operation_msg(format!(
-                "CALLT token requires {} parameters but stack has {stack_count}",
-                token.parameters_count
-            )));
+            return Err(VmError::catchable_exception_msg(""));
         }
-        // 5. Pop arguments from the stack (in reverse order)
-        let mut args = Vec::with_capacity(token.parameters_count as usize);
-        for _ in 0..token.parameters_count {
+        let token_hash = token.hash;
+        let token_method = token.method.clone();
+        let token_parameters_count = token.parameters_count;
+        let token_call_flags = token.call_flags;
+        let token_has_return_value = token.has_return_value;
+        let mut args = Vec::with_capacity(token_parameters_count as usize);
+        for _ in 0..token_parameters_count {
             args.push(engine.pop()?);
         }
-        // 6. Look up the target contract
-        let target_contract = match self.fetch_contract(&token.hash) {
+        // C# CallContractInternal(UInt160, …): missing contract / method messages.
+        let target_contract = match self.fetch_contract(&token_hash) {
             Ok(contract) => contract,
-            Err(err @ Error::NotFound { .. }) => {
-                // C# v3.11.2 `CallContractInternal(chargeCallFee: true)`: the
-                // disk-read fee is charged before the existence error is raised.
+            Err(Error::NotFound { .. }) => {
+                // C# v3.11.2: disk-read fee is charged before the existence error.
                 self.add_contract_call_fee(None)
                     .map_err(map_core_error_to_vm_error)?;
-                return Err(VmError::invalid_operation_msg(format!(
-                    "Failed to fetch contract {}: {err}",
-                    token.hash
+                return Err(VmError::catchable_exception_msg(format!(
+                    "Called Contract Does Not Exist: {token_hash}"
                 )));
             }
             Err(err) => {
-                return Err(VmError::invalid_operation_msg(format!(
-                    "Failed to fetch contract {}: {err}",
-                    token.hash
-                )));
+                return Err(VmError::catchable_exception_msg(err.to_string()));
             }
         };
-        // C# v3.11.2: deployed (non-native) contracts pay the disk-read fee.
         self.add_contract_call_fee(Some(&target_contract))
             .map_err(map_core_error_to_vm_error)?;
-        // 7. Find the method descriptor in the target contract's ABI
         let method = target_contract
             .manifest
             .abi
-            .get_method_ref(&token.method, token.parameters_count as usize)
+            .get_method_ref(&token_method, token_parameters_count as usize)
             .ok_or_else(|| {
-                VmError::invalid_operation_msg(format!(
-                    "Method '{}' with {} parameters not found in contract {}",
-                    token.method, token.parameters_count, token.hash
+                VmError::catchable_exception_msg(format!(
+                    "Method \"{token_method}\" with {token_parameters_count} parameter(s) doesn't exist in the contract {token_hash}."
                 ))
             })?;
-        // 8. Execute the cross-contract call
         self.call_contract_internal_with_vm(
             engine,
             &target_contract,
             method,
-            token.call_flags,
-            token.has_return_value,
+            token_call_flags,
+            token_has_return_value,
             args,
             None,
             false,
         )
-        .map_err(|e| VmError::invalid_operation_msg(format!("CALLT failed: {e}")))?;
+        .map_err(|e| match e {
+            Error::InvalidOperation { message } => VmError::catchable_exception_msg(message),
+            other => VmError::catchable_exception_msg(other.to_string()),
+        })?;
         Ok(())
     }
 }

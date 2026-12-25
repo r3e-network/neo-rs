@@ -185,12 +185,13 @@ fn memcpy_source_reuses_neo_vm_rs_byte_sequence_semantics() {
     let splice = read_source(workspace.join("neo-vm/src/jump_table/splice.rs"));
 
     assert!(
-        splice.contains("splice_rules::memcpy_bytes"),
-        "MEMCPY source classification and bounds should reuse neo-vm-rs splice semantics"
+        splice.contains("fn with_span_bytes")
+            && splice.contains("dst_data.copy_within(src_u..src_end, dst_u)"),
+        "MEMCPY should borrow source spans directly via with_span_bytes and handle same-buffer overlap via copy_within"
     );
     assert!(
         !splice.contains("StackItem::ByteString(data) => std::borrow::Cow::Borrowed"),
-        "MEMCPY should not keep a local ByteString/Buffer source-type table"
+        "MEMCPY should not keep a local ByteString/Buffer Cow adapter"
     );
 }
 
@@ -200,26 +201,14 @@ fn splice_byte_sequence_ops_reuse_neo_vm_rs_helpers() {
     let splice = read_source(workspace.join("neo-vm/src/jump_table/splice.rs"));
 
     assert!(
-        splice.contains("splice_rules::cat_values"),
-        "CAT should reuse neo-vm-rs opcode-level splice concatenation"
+        splice.contains("span_bytes_len(&x1)")
+            && splice.contains("span_bytes_len(&x2)")
+            && splice.contains("with_span_bytes(&value"),
+        "CAT, SUBSTR, LEFT, and RIGHT should share zero-copy span_bytes_len/with_span_bytes helpers"
     );
     assert!(
-        splice.contains("splice_rules::substr_value")
-            && splice.contains("splice_rules::left_value")
-            && splice.contains("splice_rules::right_value"),
-        "SUBSTR, LEFT, and RIGHT should reuse neo-vm-rs opcode-level splice slicing"
-    );
-    assert!(
-        !splice.contains("result.extend_from_slice(&x1);")
-            && !splice.contains("result.extend_from_slice(&x2);"),
-        "CAT should not hand-roll byte concatenation after adapting operands to neo-vm-rs"
-    );
-    assert!(
-        !splice.contains("data[offset..offset + count].to_vec()")
-            && !splice.contains("data[..count].to_vec()")
-            && !splice.contains("data[data.len() - count..].to_vec()"),
-        "SUBSTR, LEFT, and RIGHT should not hand-roll byte slicing after adapting operands \
-         to neo-vm-rs"
+        !splice.contains("StackValue::"),
+        "splice ops should avoid intermediate StackValue allocations"
     );
 
     let mut cat = ScriptBuilder::new();

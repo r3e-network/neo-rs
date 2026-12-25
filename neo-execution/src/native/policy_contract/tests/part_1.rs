@@ -435,7 +435,8 @@ fn check_recover_funds_complete_flow() {
     .expect("serialize account state");
     snapshot.add(gas_key, neo_storage::StorageItem::from_bytes(gas_bytes));
     assert_eq!(
-        gas.balance_of_snapshot(snapshot.as_ref(), &blocked_account),
+        gas.balance_of_snapshot(snapshot.as_ref(), &blocked_account)
+            .expect("blocked balance"),
         gas_balance
     );
 
@@ -459,10 +460,12 @@ fn check_recover_funds_complete_flow() {
     let engine_snapshot = engine.snapshot_cache();
     assert!(
         gas.balance_of_snapshot(engine_snapshot.as_ref(), &blocked_account)
+            .expect("blocked balance after recover")
             .is_zero()
     );
-    let treasury_balance =
-        gas.balance_of_snapshot(engine_snapshot.as_ref(), &TreasuryContract::new().hash());
+    let treasury_balance = gas
+        .balance_of_snapshot(engine_snapshot.as_ref(), &TreasuryContract::new().hash())
+        .expect("treasury balance");
     assert!(treasury_balance >= gas_balance);
 }
 

@@ -881,7 +881,9 @@ fn post_persist_uses_persisting_block_index_when_current_block_pointer_is_missin
     let reward_account =
         Contract::create_signature_contract(settings.standby_committee[reward_index].clone())
             .script_hash();
-    let minted = GasToken::new().balance_of_snapshot(snapshot.as_ref(), &reward_account);
+    let minted = GasToken::new()
+        .balance_of_snapshot(snapshot.as_ref(), &reward_account)
+        .expect("reward balance");
     assert_eq!(
         minted,
         BigInt::from(NeoToken::DATOSHI_FACTOR / 10),
@@ -963,7 +965,9 @@ fn post_persist_applies_same_block_set_gas_per_block() {
     let reward_account =
         Contract::create_signature_contract(settings.standby_committee[reward_index].clone())
             .script_hash();
-    let minted = GasToken::new().balance_of_snapshot(snapshot.as_ref(), &reward_account);
+    let minted = GasToken::new()
+        .balance_of_snapshot(snapshot.as_ref(), &reward_account)
+        .expect("reward balance");
     assert_eq!(
         minted,
         BigInt::from(2i64 * NeoToken::DATOSHI_FACTOR / 10),

@@ -61,6 +61,7 @@ pub mod stateless;
 #[cfg(test)]
 mod tests;
 mod transaction;
+mod verification_overlay;
 mod write_back;
 
 pub(crate) use block_flow::install_state_root_profile_sink;
@@ -72,6 +73,7 @@ pub use profile::{
     ParallelExecutionSnapshot,
 };
 pub(crate) use simple_tx_fast_path::SingleSimpleTxFastCache;
+pub use verification_overlay::VerificationOverlay;
 
 /// Resolves a hardfork's effective activation height from precomputed config and
 /// policy height tables (shared across fast paths so activation semantics live

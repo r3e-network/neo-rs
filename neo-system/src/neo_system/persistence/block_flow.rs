@@ -196,12 +196,16 @@ impl NeoSystem {
     /// came from is only as trustworthy as the channel that delivered it. It
     /// therefore gets the acceptance check of a peer-sent block
     /// (`neo_execution::ledger::verify_block`): body integrity, then the header against its
-    /// predecessor, including the validator signature. C# runs the same check
-    /// when it loads block archives.
+    /// predecessor, including the validator signature, then every transaction.
+    /// C# runs the same check when it loads block archives.
     ///
     /// `parent` is the verified header of the predecessor when that block is not
     /// in the store yet, which is the case for every block of a write-back run
     /// after the first; `None` resolves the predecessor from the store.
+    ///
+    /// `run_headers` is the run-local header view for batched import. Version-1
+    /// witnesses need `prev_prev` and earlier script-carrying headers that may
+    /// still be unpersisted; `None` falls back to the live `header_cache`.
     ///
     /// # Errors
     ///
@@ -211,6 +215,35 @@ impl NeoSystem {
         &self,
         parent: Option<&neo_protocol::payloads::Header>,
         block: &neo_protocol::payloads::Block,
+        run_headers: Option<&neo_execution::ledger::HeaderCache>,
+    ) -> Result<(), String> {
+        self.verify_imported_block_header(parent, block, run_headers)?;
+        self.verify_imported_block_transactions(block)
+    }
+
+    /// [`Self::verify_imported_block`] with transaction checks against `snapshot`.
+    ///
+    /// Header verification reads `run_headers` when the caller supplies the
+    /// unpersisted run view, otherwise the live `header_cache`, and falls back
+    /// to the committed store. Transaction expiry, presence, conflicts and fees
+    /// must see the snapshot that already includes earlier blocks of the same
+    /// write-back run (tip = H-1 for block H).
+    pub fn verify_imported_block_against(
+        &self,
+        parent: Option<&neo_protocol::payloads::Header>,
+        block: &neo_protocol::payloads::Block,
+        snapshot: &neo_storage::persistence::PersistenceDataCache,
+        run_headers: Option<&neo_execution::ledger::HeaderCache>,
+    ) -> Result<(), String> {
+        self.verify_imported_block_header(parent, block, run_headers)?;
+        self.verify_imported_block_transactions_against(block, snapshot)
+    }
+
+    fn verify_imported_block_header(
+        &self,
+        parent: Option<&neo_protocol::payloads::Header>,
+        block: &neo_protocol::payloads::Block,
+        run_headers: Option<&neo_execution::ledger::HeaderCache>,
     ) -> Result<(), String> {
         let index = block.index();
         neo_execution::ledger::verify_block_integrity(block).map_err(|error| {
@@ -218,24 +251,63 @@ impl NeoSystem {
         })?;
         let store_cache = self.store_cache();
         let settings = self.settings();
-        let header_cache = self.context().header_cache();
+        let live_headers = self.context().header_cache();
+        let header_cache = run_headers.unwrap_or(live_headers.as_ref());
         let verified = match parent {
             Some(parent) => neo_execution::ledger::verify_header_after_with_cache(
                 parent,
                 &block.header,
                 settings,
                 &store_cache,
-                Some(header_cache.as_ref()),
+                Some(header_cache),
             ),
             None => neo_execution::ledger::verify_header(&block.header, settings, &store_cache),
         };
-        if verified {
-            Ok(())
-        } else {
-            Err(format!(
+        if !verified {
+            return Err(format!(
                 "imported block {index} failed header verification: it is not signed by the validators of the chain"
-            ))
+            ));
         }
+        Ok(())
+    }
+
+    /// Verifies the transactions of an imported block whose body integrity and
+    /// header were already checked.
+    ///
+    /// Offline import may skip a redundant header check after a producer-thread
+    /// preverify, but transaction witnesses, expiry, fees, conflicts and policy
+    /// still have to run before persist. Empty bodies succeed immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failing rule if any transaction does not verify. Nothing is
+    /// persisted or poisoned either way.
+    pub fn verify_imported_block_transactions(
+        &self,
+        block: &neo_protocol::payloads::Block,
+    ) -> Result<(), String> {
+        let store_cache = self.store_cache();
+        self.verify_imported_block_transactions_against(block, store_cache.data_cache())
+    }
+
+    /// [`Self::verify_imported_block_transactions`] against an explicit snapshot.
+    ///
+    /// Batched import uses the overlay that already includes prior blocks of
+    /// the same run, matching C# `Block.Verify` (tip = H-1 for block H).
+    pub fn verify_imported_block_transactions_against(
+        &self,
+        block: &neo_protocol::payloads::Block,
+        snapshot: &neo_storage::persistence::PersistenceDataCache,
+    ) -> Result<(), String> {
+        let index = block.index();
+        let settings = self.settings();
+        neo_execution::ledger::verify_block_transactions(&block.transactions, settings, snapshot)
+            .map_err(|(tx_index, result)| {
+                format!(
+                    "imported block {index} failed transaction verification at index {tx_index}: {result:?}"
+                )
+            })?;
+        Ok(())
     }
 
     /// Persists an imported block without retaining it in online runtime caches.
@@ -243,7 +315,8 @@ impl NeoSystem {
     /// The block is persisted as given: nothing is verified here, which is what
     /// a validator needs for a block it is about to sign back. A block that came
     /// from an untrusted source must go through [`Self::verify_imported_block`]
-    /// first.
+    /// first, or at least [`Self::verify_imported_block_transactions`] after a
+    /// header preverify.
     pub fn persist_block_without_runtime_cache(
         &self,
         block: neo_protocol::payloads::Block,
@@ -1734,6 +1807,9 @@ impl NeoSystem {
         capture_receipts: bool,
         collect_state_reads: bool,
     ) -> Result<Result<Vec<ApplicationExecuted>, Block>, String> {
+        if !SimpleTxFastState::is_block_script_candidate(&block) {
+            return Ok(Err(block));
+        }
         let parallel_enabled =
             self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled();
         let parallel_started = parallel_enabled.then(std::time::Instant::now);
