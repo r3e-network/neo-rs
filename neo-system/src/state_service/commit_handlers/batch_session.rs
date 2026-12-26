@@ -85,7 +85,7 @@ pub struct StateRootBatchSession<'h, 's> {
     local_root_staged: bool,
     finalized: bool,
     /// Tracks the latest pre-block value for each key mutated within this pruned batch.
-    batch_prev_values: Option<hashbrown::HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    batch_prev_values: Option<rustc_hash::FxHashMap<Vec<u8>, Option<Vec<u8>>>>,
     /// Reverse deltas accumulated per block until physical batch commit succeeds.
     pending_undo_blocks: Vec<PendingUndoBlock>,
 }
@@ -300,7 +300,7 @@ impl StateServiceCommitHandlers {
             crossed_dehydration_boundary: false,
             local_root_staged: false,
             finalized: false,
-            batch_prev_values: (!self.full_state).then(hashbrown::HashMap::new),
+            batch_prev_values: (!self.full_state).then(rustc_hash::FxHashMap::default),
             pending_undo_blocks: Vec::new(),
         })
     }

@@ -188,7 +188,7 @@ impl SingleSimpleTxFastCache {
         execution_stats: &ExecutionStats,
     ) -> Result<Option<Vec<ApplicationExecuted>>, String> {
         if !store.supports_direct_commit()
-            || !store.supports_owned_entry_commit()
+            || !store.supports_raw_arena_commit()
             || !self.matches(block, store.state_generation())
         {
             return Ok(None);
@@ -267,6 +267,8 @@ pub(super) struct SimpleTxFastState {
     scratch_tx_hash_set: HashSet<UInt256>,
     scratch_voter_deltas: Vec<(StorageKey, i128)>,
     scratch_written_accounts: Vec<bool>,
+    scratch_direct_puts: neo_storage::persistence::data_cache::RawWriteArena,
+    scratch_direct_deletes: Vec<Vec<u8>>,
     last_block_parallel_conflicts: u64,
 }
 
@@ -502,6 +504,8 @@ impl SimpleTxFastState {
             scratch_tx_hash_set: HashSet::with_capacity(32),
             scratch_voter_deltas: Vec::with_capacity(committee_count),
             scratch_written_accounts: Vec::with_capacity(64),
+            scratch_direct_puts: neo_storage::persistence::data_cache::RawWriteArena::new(),
+            scratch_direct_deletes: Vec::new(),
             last_block_parallel_conflicts: 0,
         }))
     }
@@ -1710,15 +1714,16 @@ impl SimpleTxFastState {
             reverse_changes.reverse();
         }
 
-        let mut raw_entries: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-            Vec::with_capacity(3 + block.transactions.len() + contract_entries.len() + 32);
+        self.scratch_direct_puts.clear();
+        self.scratch_direct_deletes.clear();
         let Some(direct_commit) = handlers
             .stage_direct_pruned_block(
                 block_index,
                 &contract_mutations,
                 reverse_changes,
                 state_store,
-                &mut raw_entries,
+                &mut self.scratch_direct_puts,
+                &mut self.scratch_direct_deletes,
             )
             .map_err(|error| error.to_string())?
         else {
@@ -1734,26 +1739,32 @@ impl SimpleTxFastState {
             .ledger
             .encode_block_raw_entries(&block.header, block_hash, &self.scratch_tx_hashes)
             .map_err(|error| error.to_string())?;
-        raw_entries.push((hash_key, Some(hash_val)));
-        raw_entries.push((block_key, Some(block_val)));
+        self.scratch_direct_puts.push(&hash_key, &hash_val);
+        self.scratch_direct_puts.push(&block_key, &block_val);
         for (tx, &tx_hash) in block.transactions.iter().zip(self.scratch_tx_hashes.iter()) {
             let (tx_key, tx_val) = self
                 .ledger
                 .encode_transaction_raw_entry(tx, &tx_hash, block_index, tx_vm_state)
                 .map_err(|error| error.to_string())?;
-            raw_entries.push((tx_key, Some(tx_val)));
+            self.scratch_direct_puts.push(&tx_key, &tx_val);
         }
         let (cur_key, cur_val) = self
             .ledger
             .encode_current_block_raw_entry(block_hash, block_index)
             .map_err(|error| error.to_string())?;
-        raw_entries.push((cur_key, Some(cur_val)));
+        self.scratch_direct_puts.push(&cur_key, &cur_val);
         for (key, new_val, _) in contract_entries {
-            raw_entries.push((key, new_val));
+            match new_val {
+                Some(val) => self.scratch_direct_puts.push(&key, &val),
+                None => self.scratch_direct_deletes.push(key),
+            }
         }
 
-        let Some(commit_result) = store.commit_owned_entry_changes(raw_entries, Vec::new(), None)
-        else {
+        let Some(commit_result) = store.commit_raw_arena_and_deletes(
+            &self.scratch_direct_puts,
+            &self.scratch_direct_deletes,
+            None,
+        ) else {
             return Ok(None);
         };
         commit_result.map_err(|error| error.to_string())?;

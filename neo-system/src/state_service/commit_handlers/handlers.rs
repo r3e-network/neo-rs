@@ -1361,7 +1361,8 @@ impl StateServiceCommitHandlers {
         contract_mutations: &[(&[u8], Option<&[u8]>)],
         reverse_changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
         state_store: Option<Arc<dyn crate::state_service::StateStoreService>>,
-        raw_entries_out: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        puts_out: &mut neo_storage::persistence::data_cache::RawWriteArena,
+        deletes_out: &mut Vec<Vec<u8>>,
     ) -> Result<Option<DirectPrunedStateRootCommit<'h>>, StateServiceError> {
         if height == 0
             || !self.is_state_root_enabled()
@@ -1415,7 +1416,8 @@ impl StateServiceCommitHandlers {
             )
         };
 
-        let initial_raw_len = raw_entries_out.len();
+        let initial_puts_len = puts_out.len();
+        let initial_deletes_len = deletes_out.len();
         let mut trie = PathTrie::from_root_node_and_scratch(
             Arc::clone(&self.node_store),
             root_node,
@@ -1447,7 +1449,10 @@ impl StateServiceCommitHandlers {
                 PREFIX_TRIE_NODE,
             ];
             let hash = trie
-                .flush_dirty_into_raw_entries(&key_prefix, raw_entries_out)
+                .flush_dirty_with(&key_prefix, |k, v| match v {
+                    Some(bytes) => puts_out.push(k, bytes),
+                    None => deletes_out.push(k.to_vec()),
+                })
                 .map_err(|e| StateServiceError::new(format!("direct path MPT flush: {e}")))?;
             Ok(if hash.is_zero() { empty_hash } else { hash })
         })();
@@ -1455,6 +1460,8 @@ impl StateServiceCommitHandlers {
         let root_hash = match apply_res {
             Ok(h) => h,
             Err(err) => {
+                puts_out.truncate(initial_puts_len);
+                deletes_out.truncate(initial_deletes_len);
                 let _ = trie.into_root_and_scratch(&mut scratch);
                 self.trie_state.lock().scratch = scratch;
                 return Err(err);
@@ -1467,7 +1474,7 @@ impl StateServiceCommitHandlers {
         if let Some(ref store) = state_store {
             match store.stage_local_root_raw(&state_root) {
                 Some(Some((cursor_key, cursor_val))) => {
-                    raw_entries_out.push((cursor_key, Some(cursor_val)));
+                    puts_out.push(&cursor_key, &cursor_val);
                     local_root_staged = true;
                 }
                 Some(None) => {
@@ -1477,18 +1484,20 @@ impl StateServiceCommitHandlers {
                     // Backend doesn't support direct local-root staging: restore scratch cleanly
                     // and truncate staged raw entries (drop mutated `next_root_node` so fallback
                     // reloads from `prev_root`).
-                    raw_entries_out.truncate(initial_raw_len);
+                    puts_out.truncate(initial_puts_len);
+                    deletes_out.truncate(initial_deletes_len);
                     self.trie_state.lock().scratch = scratch;
                     return Ok(None);
                 }
             }
         }
 
-        let mut root_val = Vec::with_capacity(34);
-        root_val.extend_from_slice(state_root.root_hash.as_ref());
-        root_val.push(state_root.version);
-        root_val.push(0);
-        raw_entries_out.push((state_root_record_raw_key(height).to_vec(), Some(root_val)));
+        let mut root_val = [0u8; 34];
+        root_val[..32].copy_from_slice(state_root.root_hash.as_ref());
+        root_val[32] = state_root.version;
+        root_val[33] = 0;
+        let root_key = state_root_record_raw_key(height);
+        puts_out.push(&root_key, &root_val);
 
         Ok(Some(DirectPrunedStateRootCommit {
             handlers: self,

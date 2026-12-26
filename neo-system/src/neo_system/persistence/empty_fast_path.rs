@@ -70,6 +70,8 @@ pub(crate) struct SingleEmptyFastCache {
     expected_prev_hash: UInt256,
     store_generation: u64,
     state: EmptyBatchFastState,
+    scratch_puts: RawWriteArena,
+    scratch_deletes: Vec<Vec<u8>>,
 }
 
 impl SingleEmptyFastCache {
@@ -84,6 +86,8 @@ impl SingleEmptyFastCache {
             expected_prev_hash: last_hash,
             store_generation,
             state,
+            scratch_puts: RawWriteArena::new(),
+            scratch_deletes: Vec::new(),
         }
     }
 
@@ -136,6 +140,8 @@ impl SingleEmptyFastCache {
             expected_prev_hash: *block.header.prev_hash(),
             store_generation: 0,
             state,
+            scratch_puts: RawWriteArena::new(),
+            scratch_deletes: Vec::new(),
         })
     }
 
@@ -196,7 +202,7 @@ impl SingleEmptyFastCache {
         capture_receipts: bool,
     ) -> Result<Option<Vec<ApplicationExecuted>>, String> {
         if !store.supports_direct_commit()
-            || !store.supports_owned_entry_commit()
+            || !store.supports_raw_arena_commit()
             || !self.matches(block, store.state_generation())
         {
             return Ok(None);
@@ -294,15 +300,16 @@ impl SingleEmptyFastCache {
             reverse_changes.reverse();
         }
 
-        let mut raw_entries: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-            Vec::with_capacity(3 + contract_entries.len() + 16);
+        self.scratch_puts.clear();
+        self.scratch_deletes.clear();
         let Some(direct_commit) = handlers
             .stage_direct_pruned_block(
                 block.index(),
                 &contract_mutations,
                 reverse_changes,
                 state_store,
-                &mut raw_entries,
+                &mut self.scratch_puts,
+                &mut self.scratch_deletes,
             )
             .map_err(|error| error.to_string())?
         else {
@@ -319,14 +326,15 @@ impl SingleEmptyFastCache {
             .ledger
             .encode_current_block_raw_entry(block_hash, block.index())
             .map_err(|error| error.to_string())?;
-        raw_entries.push((raw_hash_key, Some(raw_hash_val)));
-        raw_entries.push((raw_block_key, Some(raw_block_val)));
-        raw_entries.push((raw_cur_key, Some(raw_cur_val)));
+        self.scratch_puts.push(&raw_hash_key, &raw_hash_val);
+        self.scratch_puts.push(&raw_block_key, &raw_block_val);
+        self.scratch_puts.push(&raw_cur_key, &raw_cur_val);
         for (key, new_val, _) in contract_entries {
-            raw_entries.push((key, Some(new_val)));
+            self.scratch_puts.push(&key, &new_val);
         }
 
-        let Some(commit_result) = store.commit_owned_entry_changes(raw_entries, Vec::new(), None)
+        let Some(commit_result) =
+            store.commit_raw_arena_and_deletes(&self.scratch_puts, &self.scratch_deletes, None)
         else {
             return Ok(None);
         };

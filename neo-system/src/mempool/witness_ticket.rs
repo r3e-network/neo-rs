@@ -11,10 +11,12 @@
 //! Advancing `policy_epoch` (e.g., after any `PolicyContract` or committee
 //! mutation) immediately invalidates all stale tickets in O(1).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use neo_primitives::UInt256;
 use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 
 /// Default maximum tickets held in memory.
 pub const DEFAULT_WITNESS_TICKET_CAPACITY: usize = 50_000;
@@ -36,7 +38,7 @@ pub struct VerifiedWitnessTicket {
 struct TicketCacheInner {
     current_epoch: u64,
     next_seq: u64,
-    entries: HashMap<UInt256, (u64, VerifiedWitnessTicket)>,
+    entries: FxHashMap<UInt256, (u64, VerifiedWitnessTicket)>,
     order: VecDeque<(u64, UInt256)>,
 }
 
@@ -44,6 +46,7 @@ struct TicketCacheInner {
 #[derive(Debug)]
 pub struct WitnessTicketCache {
     capacity: usize,
+    current_epoch: AtomicU64,
     inner: RwLock<TicketCacheInner>,
 }
 
@@ -59,19 +62,21 @@ impl WitnessTicketCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            current_epoch: AtomicU64::new(0),
             inner: RwLock::new(TicketCacheInner {
                 current_epoch: 0,
                 next_seq: 0,
-                entries: HashMap::new(),
+                entries: FxHashMap::default(),
                 order: VecDeque::new(),
             }),
         }
     }
 
     /// Returns the active policy epoch.
+    #[inline]
     #[must_use]
     pub fn current_epoch(&self) -> u64 {
-        self.inner.read().current_epoch
+        self.current_epoch.load(Ordering::Acquire)
     }
 
     /// Advances the active policy epoch, invalidating all prior tickets in O(1).
@@ -79,20 +84,13 @@ impl WitnessTicketCache {
         let mut inner = self.inner.write();
         if new_epoch > inner.current_epoch {
             inner.current_epoch = new_epoch;
+            self.current_epoch.store(new_epoch, Ordering::Release);
             inner.entries.clear();
             inner.order.clear();
         }
     }
 
-    /// Inserts a verified ticket only if it matches the active `current_epoch`.
-    pub fn insert(&self, ticket: VerifiedWitnessTicket) {
-        if self.capacity == 0 {
-            return;
-        }
-        let mut inner = self.inner.write();
-        if ticket.policy_epoch != inner.current_epoch {
-            return;
-        }
+    fn insert_locked(&self, inner: &mut TicketCacheInner, ticket: VerifiedWitnessTicket) {
         let hash = ticket.tx_hash;
         if !inner.entries.contains_key(&hash) {
             // Skip stale entries left behind by `remove()` so we neither exceed
@@ -123,6 +121,36 @@ impl WitnessTicketCache {
                 .retain(|(s, h)| entries.get(h).is_some_and(|(cur_s, _)| *cur_s == *s));
             inner.entries = entries;
         }
+    }
+
+    /// Inserts a verified ticket bound to the active policy epoch under a single lock.
+    pub fn insert_for_current_epoch(&self, tx_hash: UInt256, valid_until_block: u32) {
+        if self.capacity == 0 {
+            return;
+        }
+        let mut inner = self.inner.write();
+        let policy_epoch = inner.current_epoch;
+        self.insert_locked(
+            &mut inner,
+            VerifiedWitnessTicket {
+                tx_hash,
+                policy_epoch,
+                valid_until_block,
+                predicted_contracts: Vec::new(),
+            },
+        );
+    }
+
+    /// Inserts a verified ticket only if it matches the active `current_epoch`.
+    pub fn insert(&self, ticket: VerifiedWitnessTicket) {
+        if self.capacity == 0 {
+            return;
+        }
+        let mut inner = self.inner.write();
+        if ticket.policy_epoch != inner.current_epoch {
+            return;
+        }
+        self.insert_locked(&mut inner, ticket);
     }
 
     /// Looks up a still-valid ticket for `(tx_hash, current_epoch, current_height)`.

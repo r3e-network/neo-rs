@@ -33,7 +33,6 @@ use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::PersistenceDataCache;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::HashMap;
 #[cfg(feature = "quarantine")]
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -130,7 +129,7 @@ pub struct MemoryPool {
     unverified: PoolIndex,
     pub(crate) conflicts: FxHashMap<UInt256, FxHashSet<UInt256>>,
     unverified_conflicts: FxHashMap<UInt256, FxHashSet<UInt256>>,
-    sender_counts: HashMap<UInt160, usize>,
+    sender_counts: FxHashMap<UInt160, usize>,
 
     pub(crate) verification_context: TransactionVerificationContext,
     #[cfg(feature = "quarantine")]
@@ -242,7 +241,10 @@ impl MemoryPool {
                 (capacity / 8).min(64),
                 Default::default(),
             ),
-            sender_counts: HashMap::with_capacity((capacity / 2).min(128)),
+            sender_counts: FxHashMap::with_capacity_and_hasher(
+                (capacity / 2).min(128),
+                Default::default(),
+            ),
             verification_context: TransactionVerificationContext::new(),
             #[cfg(feature = "quarantine")]
             quarantine: FxHashMap::default(),
@@ -302,14 +304,8 @@ impl MemoryPool {
 
     #[inline]
     fn record_verified_witness_ticket_parts(&self, tx_hash: UInt256, valid_until_block: u32) {
-        let epoch = self.witness_tickets.current_epoch();
         self.witness_tickets
-            .insert(crate::mempool::witness_ticket::VerifiedWitnessTicket {
-                tx_hash,
-                policy_epoch: epoch,
-                valid_until_block,
-                predicted_contracts: Vec::new(),
-            });
+            .insert_for_current_epoch(tx_hash, valid_until_block);
     }
 
     /// Sets an optional per-sender transaction limit.
@@ -738,7 +734,7 @@ impl MemoryPool {
         }
 
         let classified = if !preverified {
-            match neo_execution::ledger::verify_transaction_state_independent_classified(
+            match neo_execution::ledger::verify_transaction_state_independent_classified_inline(
                 &tx, settings,
             ) {
                 Ok(classified) => Some(classified),
@@ -814,7 +810,10 @@ impl MemoryPool {
         // Standard-witness ECDSA signatures were already verified (either by
         // `verify_transaction_state_independent_classified` above or by `TransactionRouter`).
         // Enforce a local wall-clock ceiling only when a non-standard witness may enter the VM.
-        let needs_vm_deadline = classified.as_deref().is_none_or(|list| {
+        let classified_slice = classified
+            .as_ref()
+            .map(neo_execution::ledger::ClassifiedWitnesses::as_slice);
+        let needs_vm_deadline = classified_slice.is_none_or(|list| {
             list.iter().any(|kind| {
                 matches!(
                     kind,
@@ -839,7 +838,7 @@ impl MemoryPool {
                 &tx,
                 settings,
                 snapshot,
-                classified.as_deref(),
+                classified_slice,
                 prefetched_presence,
                 Some(&self.verification_context),
                 &conflict_transactions,
@@ -852,7 +851,7 @@ impl MemoryPool {
                 settings,
                 snapshot,
                 current_height,
-                classified.as_deref(),
+                classified_slice,
                 prefetched_presence,
                 Some(&self.verification_context),
                 &conflict_transactions,

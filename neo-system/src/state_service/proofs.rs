@@ -137,6 +137,36 @@ pub fn try_direct_get_proof_from_consistent_reader(
     try_direct_raw_query_with_reader(&reader, root_hash, script_hash, key, tip_root, true)
 }
 
+/// Fast zero-`StoreCache` direct state value lookup over a pinned
+/// [`neo_storage::persistence::StoreSnapshot`].
+///
+/// Returns `Ok(Some(value_bytes))` when `root_hash` is directly stored in the
+/// snapshot's `[0xf1]` path trie or `[0xf0]` archive trie, or `Ok(None)` when
+/// historical undo-ring / flat-history replay is required.
+pub fn try_direct_get_state_from_snapshot(
+    snapshot: &dyn neo_storage::persistence::StoreSnapshot,
+    root_hash: UInt256,
+    script_hash: &UInt160,
+    key: &[u8],
+    tip_root: Option<UInt256>,
+) -> Result<Option<Vec<u8>>, StateProofError> {
+    let reader = DirectSnapshotNodeReader::new(snapshot);
+    try_direct_raw_query_with_reader(&reader, root_hash, script_hash, key, tip_root, false)
+}
+
+/// Fast zero-snapshot direct state value lookup over a
+/// [`neo_storage::persistence::ConsistentRawReader`].
+pub fn try_direct_get_state_from_consistent_reader(
+    raw_reader: &dyn neo_storage::persistence::ConsistentRawReader,
+    root_hash: UInt256,
+    script_hash: &UInt160,
+    key: &[u8],
+    tip_root: Option<UInt256>,
+) -> Result<Option<Vec<u8>>, StateProofError> {
+    let reader = DirectConsistentNodeReader::new(raw_reader);
+    try_direct_raw_query_with_reader(&reader, root_hash, script_hash, key, tip_root, false)
+}
+
 fn try_direct_raw_query_with_reader<R: MptStoreSnapshot>(
     reader: &R,
     root_hash: UInt256,

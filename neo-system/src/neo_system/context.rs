@@ -175,6 +175,20 @@ impl NeoSystemContext {
         )
     }
 
+    /// Opens a lightweight read-only snapshot cache for short-lived verification
+    /// and query paths (skips hot-key cache allocation and write-cache read mirroring).
+    pub fn read_snapshot_cache(&self) -> StoreCache {
+        let snapshot = self.store.snapshot();
+        StoreCache::new_from_snapshot_with_config(
+            snapshot,
+            DataCacheConfig {
+                enable_hot_key_cache: false,
+                track_reads_in_write_cache: false,
+                ..DataCacheConfig::default()
+            },
+        )
+    }
+
     /// Returns the canonical genesis block.
     pub fn genesis_block(&self) -> Arc<neo_protocol::payloads::Block> {
         self.genesis_block.clone()

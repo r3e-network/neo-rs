@@ -274,6 +274,10 @@ impl MptStoreSnapshot for DirectSnapshotNodeReader<'_> {
             "the state proof node reader is read-only",
         ))
     }
+
+    fn verify_path_node_hash_on_load(&self) -> bool {
+        false
+    }
 }
 
 /// Zero-overhead read-only MPT node reader directly backed by a
@@ -354,6 +358,10 @@ impl MptStoreSnapshot for DirectConsistentNodeReader<'_> {
         Err(MptError::storage(
             "the state proof node reader is read-only",
         ))
+    }
+
+    fn verify_path_node_hash_on_load(&self) -> bool {
+        false
     }
 }
 
