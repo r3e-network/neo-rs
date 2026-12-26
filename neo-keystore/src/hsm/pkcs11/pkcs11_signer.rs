@@ -43,12 +43,10 @@ unsafe impl Sync for ThreadSafePkcs11 {}
 /// PKCS#11 call made through it, and the underlying PKCS#11 library is
 /// initialized with `CKF_OS_LOCKING_OK` (see [`ThreadSafePkcs11`]).
 struct ThreadSafeSession(Session);
-// SAFETY: The session is only accessed while holding `Pkcs11Inner`'s `Mutex`,
-// and the underlying PKCS#11 library is initialized with `CKF_OS_LOCKING_OK`.
+// SAFETY: The session is only moved across threads while exclusively owned
+// inside `Pkcs11Inner`'s `Mutex` (which provides `Sync` without claiming
+// concurrent `&ThreadSafeSession` access is safe).
 unsafe impl Send for ThreadSafeSession {}
-// SAFETY: The session is only accessed while holding `Pkcs11Inner`'s `Mutex`,
-// and the underlying PKCS#11 library is initialized with `CKF_OS_LOCKING_OK`.
-unsafe impl Sync for ThreadSafeSession {}
 
 /// PKCS#11 HSM signer
 pub struct Pkcs11Signer {

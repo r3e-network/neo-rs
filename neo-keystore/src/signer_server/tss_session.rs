@@ -314,6 +314,8 @@ struct ActiveTssSession {
 
 struct SessionsState {
     active: BTreeMap<Vec<u8>, ActiveTssSession>,
+    /// Number of phase-1 requests currently reserving a slot across durable watermark I/O.
+    reserved: usize,
     used_set: BTreeSet<Vec<u8>>,
     used_order: VecDeque<(u64, Vec<u8>)>,
 }
@@ -406,6 +408,7 @@ impl TssPartyService {
             watermark,
             sessions: Arc::new(Mutex::new(SessionsState {
                 active: BTreeMap::new(),
+                reserved: 0,
                 used_set: BTreeSet::new(),
                 used_order: VecDeque::new(),
             })),
@@ -496,13 +499,15 @@ impl TssPartyService {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(4);
         let (init_tx, init_rx) = oneshot::channel::<Result<Vec<TransmitPhase1to2>, String>>();
         // Reserve capacity and `sign_id` replay slot BEFORE mutating the durable
-        // watermark so over-capacity or replayed requests never advance it.
+        // watermark so concurrent requests cannot overshoot `MAX_TSS_SESSIONS`
+        // across disk `fsync` or advance the watermark when over-capacity.
         {
             let mut state = self.sessions.lock();
-            if state.active.len() >= MAX_TSS_SESSIONS {
+            if state.active.len().saturating_add(state.reserved) >= MAX_TSS_SESSIONS {
                 return Err("TSS party session capacity exceeded".to_string());
             }
             state.record_used(epoch_ms, req.sign_id.clone())?;
+            state.reserved = state.reserved.saturating_add(1);
         }
 
         // Enforce durable local anti-equivocation on every party machine before
@@ -510,17 +515,23 @@ impl TssPartyService {
         if let Some(slot) = watermark_slot
             && let Err(err) = self.watermark.check_and_record(slot, message_hash)
         {
-            self.sessions.lock().unrecord_used(&req.sign_id);
+            let mut state = self.sessions.lock();
+            state.reserved = state.reserved.saturating_sub(1);
+            state.unrecord_used(&req.sign_id);
             return Err(err.to_string());
         }
 
-        self.sessions.lock().active.insert(
-            req.sign_id.clone(),
-            ActiveTssSession {
-                sender: cmd_tx,
-                owner_cn,
-            },
-        );
+        {
+            let mut state = self.sessions.lock();
+            state.reserved = state.reserved.saturating_sub(1);
+            state.active.insert(
+                req.sign_id.clone(),
+                ActiveTssSession {
+                    sender: cmd_tx,
+                    owner_cn,
+                },
+            );
+        }
 
         let party = Arc::clone(&self.party);
         let sessions_ref = Arc::clone(&self.sessions);

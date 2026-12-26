@@ -67,6 +67,12 @@ pub struct HeaderChain {
     anchor: Anchor,
     tip: Anchor,
     tip_timestamp: u64,
+    /// Header version of the current tip (`0` or `1`; transitions `0 -> 1` are one-way).
+    tip_version: u32,
+    /// `next_consensus` of the header immediately preceding `tip` (`prev_prev`), when known.
+    prev_next_consensus: Option<UInt160>,
+    /// Most recently verified version-1 committee verification script, keyed by its script hash.
+    cached_v1_verification_script: Option<(UInt160, Vec<u8>)>,
     /// Verified headers above the anchor, ordered by index.
     headers: Vec<Header>,
     /// Maximum headers retained in memory before advancing `anchor`.
@@ -94,17 +100,61 @@ impl HeaderChain {
     ///
     /// Returns [`ChainError::Io`] when the anchor header cannot be hashed.
     pub fn new(anchor: Header, settings: ProtocolSettings) -> Result<Self, ChainError> {
+        if anchor.version() > 1 {
+            return Err(ChainError::UnsupportedVersion {
+                actual: anchor.version(),
+            });
+        }
         let tip = Anchor::from_header(&anchor)?;
         let tip_timestamp = anchor.timestamp();
+        let tip_version = anchor.version();
+        let cached_v1_verification_script =
+            if tip_version == 1 && !anchor.witness.verification_script().is_empty() {
+                let script = anchor.witness.verification_script();
+                (anchor.witness.script_hash() == tip.next_consensus)
+                    .then(|| (tip.next_consensus, script.to_vec()))
+            } else {
+                None
+            };
         Ok(Self {
             settings,
             anchor: tip.clone(),
             tip,
             tip_timestamp,
+            tip_version,
+            prev_next_consensus: None,
+            cached_v1_verification_script,
             headers: Vec::new(),
             max_headers: DEFAULT_MAX_HEADERS,
             state_validator_account: None,
         })
+    }
+
+    /// Starts the chain at a trusted version-1 checkpoint `anchor` together with
+    /// the committee's multi-signature `verification_script` matching
+    /// `anchor.next_consensus`.
+    ///
+    /// Required for post-Iara v1 checkpoints whose own witness omits
+    /// `verification_script` (Neo v3.11.6 PR #4874), so subsequent headers with
+    /// omitted verification scripts can be verified cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChainError::UnsupportedWitness`] when `verification_script` is
+    /// empty or its script hash does not equal `anchor.next_consensus`.
+    pub fn with_committee_script(
+        anchor: Header,
+        settings: ProtocolSettings,
+        verification_script: Vec<u8>,
+    ) -> Result<Self, ChainError> {
+        let mut chain = Self::new(anchor, settings)?;
+        if verification_script.is_empty()
+            || UInt160::from_script(&verification_script) != chain.tip.next_consensus
+        {
+            return Err(ChainError::UnsupportedWitness);
+        }
+        chain.cached_v1_verification_script = Some((chain.tip.next_consensus, verification_script));
+        Ok(chain)
     }
 
     /// Sets the maximum number of verified headers retained in memory.
@@ -122,7 +172,7 @@ impl HeaderChain {
     /// Returns [`ChainError::Io`] if hashing the new anchor fails.
     pub fn prune_below(&mut self, height: u32) -> Result<(), ChainError> {
         let drop_count = height
-            .saturating_sub(self.anchor.index)
+            .saturating_sub(self.anchor.index.saturating_add(1))
             .min(self.headers.len() as u32) as usize;
         if drop_count > 0 {
             let new_anchor = Anchor::from_header(&self.headers[drop_count - 1])?;
@@ -176,7 +226,16 @@ impl HeaderChain {
     /// left unchanged.
     pub fn add_header(&mut self, header: Header) -> Result<(), ChainError> {
         self.verify_after_tip(&header)?;
+        let old_tip_next_consensus = self.tip.next_consensus;
         let tip = Anchor::from_header(&header)?;
+        if header.version() == 1 && !header.witness.verification_script().is_empty() {
+            self.cached_v1_verification_script = Some((
+                old_tip_next_consensus,
+                header.witness.verification_script().to_vec(),
+            ));
+        }
+        self.prev_next_consensus = Some(old_tip_next_consensus);
+        self.tip_version = header.version();
         self.tip_timestamp = header.timestamp();
         self.tip = tip;
         self.headers.push(header);
@@ -245,6 +304,17 @@ impl HeaderChain {
     }
 
     fn verify_after_tip(&self, header: &Header) -> Result<(), ChainError> {
+        if header.version() > 1 {
+            return Err(ChainError::UnsupportedVersion {
+                actual: header.version(),
+            });
+        }
+        if header.version() < self.tip_version {
+            return Err(ChainError::VersionDowngrade {
+                tip: self.tip_version,
+                actual: header.version(),
+            });
+        }
         let tip = &self.tip;
         if header.primary_index() as i32 >= self.settings.validators_count {
             return Err(ChainError::InvalidPrimaryIndex {
@@ -268,7 +338,40 @@ impl HeaderChain {
             });
         }
         let sign_data = get_sign_data_vec(header, self.settings.network)?;
-        verify_witness(&header.witness, &tip.next_consensus, &sign_data)
+        if header.version() == 0 {
+            return verify_witness(&header.witness, &tip.next_consensus, &sign_data);
+        }
+
+        // Neo v3.11.6 (`Header.VerifyWitness`, PR #4874): version-1 headers carry the
+        // verification script on the 0 -> 1 transition and whenever `next_consensus` changed
+        // at the predecessor, and must omit it otherwise.
+        let carries_the_script = if self.tip_version == 0 {
+            Some(true)
+        } else {
+            self.prev_next_consensus
+                .map(|prev_prev| prev_prev != tip.next_consensus)
+        };
+        let is_empty_script = header.witness.verification_script().is_empty();
+        match (carries_the_script, is_empty_script) {
+            (Some(true), true) | (Some(false), false) => Err(ChainError::UnsupportedWitness),
+            (Some(true) | None, false) => {
+                verify_witness(&header.witness, &tip.next_consensus, &sign_data)
+            }
+            (Some(false) | None, true) => {
+                let Some((cached_hash, script)) = self.cached_v1_verification_script.as_ref()
+                else {
+                    return Err(ChainError::UnsupportedWitness);
+                };
+                if *cached_hash != tip.next_consensus {
+                    return Err(ChainError::UnsupportedWitness);
+                }
+                let synthetic = Witness::new_with_scripts(
+                    header.witness.invocation_script().to_vec(),
+                    script.clone(),
+                );
+                verify_witness(&synthetic, &tip.next_consensus, &sign_data)
+            }
+        }
     }
 }
 

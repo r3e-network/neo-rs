@@ -30,10 +30,8 @@ pub const NEP2_STRING_SIZE: usize = 58;
 const NEP2_PREFIX: [u8; 2] = [0x01, 0x42];
 /// NEP-2 flag byte.
 const NEP2_FLAG: u8 = 0xe0;
-/// Largest scrypt scratch space accepted (1 GiB). The parameters come from wallet
-/// files; the NEP-6 default needs 16 MiB.
-/// Upper bound on scrypt scratch memory (`128 * N * r` bytes) to prevent OOM DoS
-/// while allowing 4x standard NEP-2 (`16 MiB`).
+/// Upper bound on scrypt scratch memory (`128 * N * r` bytes, 64 MiB) to prevent
+/// OOM DoS while allowing 4x standard NEP-2 (`16 MiB`).
 const MAX_SCRYPT_SCRATCH_BYTES: u64 = 1 << 26;
 /// Upper bound on scrypt parallelization parameter `p` to prevent CPU exhaustion.
 const MAX_SCRYPT_P: u32 = 16;
@@ -65,6 +63,21 @@ impl ScryptParameters {
             r: 8,
             p: 8,
         }
+    }
+
+    /// Validates that these parameters satisfy safety bounds (power-of-two `N`,
+    /// bounded scratch memory and work factor, and fit inside SQLite `i32`).
+    pub fn validate(self) -> WalletResult<()> {
+        let _ = self.to_scrypt_params()?;
+        if i32::try_from(self.n).is_err()
+            || i32::try_from(self.r).is_err()
+            || i32::try_from(self.p).is_err()
+        {
+            return Err(WalletError::Scrypt(
+                "scrypt parameters exceed i32 range".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Builds the `scrypt::Params` for these settings with a 64-byte output.

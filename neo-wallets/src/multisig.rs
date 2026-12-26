@@ -454,12 +454,11 @@ impl ContractSignatureContext {
                 Ok(SignatureAddOutcome::Added)
             }
             SigningKind::Parameters(slots) => {
-                if let Some((_, existing)) = slots
+                if slots
                     .signatures
-                    .iter_mut()
-                    .find(|(key, _)| key.as_slice() == public_key)
+                    .iter()
+                    .any(|(key, _)| key.as_slice() == public_key)
                 {
-                    *existing = signature;
                     return Ok(SignatureAddOutcome::Duplicate);
                 }
                 slots.signatures.push((public_key.to_vec(), signature));

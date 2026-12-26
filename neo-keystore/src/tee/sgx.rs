@@ -63,10 +63,19 @@ pub(crate) struct DcapVerificationOutcome {
     pub quote_verification_result: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct VerifiedSgxRuntimeMaterial {
     pub evidence: VerifiedSgxEvidence,
-    pub sealing_key: [u8; 32],
+    pub sealing_key: zeroize::Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for VerifiedSgxRuntimeMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedSgxRuntimeMaterial")
+            .field("evidence", &self.evidence)
+            .field("sealing_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 type SgxQvVerifyQuote = unsafe extern "C" fn(
@@ -117,7 +126,7 @@ pub(crate) fn verify_runtime_evidence(
 
     Ok(VerifiedSgxRuntimeMaterial {
         evidence,
-        sealing_key,
+        sealing_key: zeroize::Zeroizing::new(sealing_key),
     })
 }
 
@@ -296,7 +305,7 @@ fn load_sealing_key(sealed_data_path: &Path) -> TeeResult<[u8; 32]> {
     let key_path = sgx_cfg
         .sealing_key_path
         .unwrap_or_else(|| sealed_data_path.join("sgx.sealing_key"));
-    let raw = fs::read(&key_path).map_err(|e| {
+    let raw = zeroize::Zeroizing::new(fs::read(&key_path).map_err(|e| {
         TeeError::enclave_init_error(
             EnclaveInitError::HardwareUnavailable,
             format!(
@@ -304,7 +313,7 @@ fn load_sealing_key(sealed_data_path: &Path) -> TeeResult<[u8; 32]> {
                 key_path.display()
             ),
         )
-    })?;
+    })?);
 
     parse_key_file_contents(&raw).ok_or_else(|| {
         TeeError::enclave_init_error(
@@ -330,7 +339,7 @@ fn parse_key_file_contents(data: &[u8]) -> Option<[u8; 32]> {
 
 fn decode_sealing_key_from_hex(input: &str) -> Result<[u8; 32], String> {
     let normalized = normalize_hex_input(input);
-    let bytes = Hex::try_decode(normalized).map_err(|e| e.to_string())?;
+    let bytes = zeroize::Zeroizing::new(Hex::try_decode(normalized).map_err(|e| e.to_string())?);
     if bytes.len() != 32 {
         return Err(format!("expected 32 bytes, got {}", bytes.len()));
     }
@@ -361,16 +370,7 @@ fn verify_quote_with_dcap(quote: &[u8]) -> TeeResult<DcapVerificationOutcome> {
         ));
     }
 
-    let lib = load_quoteverify_library()?;
-    // SAFETY: symbol name and signature are matched against Intel DCAP API.
-    let verify_quote: Symbol<SgxQvVerifyQuote> = unsafe {
-        lib.get(b"sgx_qv_verify_quote\0").map_err(|e| {
-            TeeError::enclave_init_error(
-                EnclaveInitError::HardwareUnavailable,
-                format!("failed to resolve sgx_qv_verify_quote symbol: {e}"),
-            )
-        })?
-    };
+    let verify_quote = cached_dcap_verify_quote()?;
 
     let now = unix_secs();
     let expiration_check_date = now.try_into().unwrap_or(c_long::MAX);
@@ -407,6 +407,43 @@ fn verify_quote_with_dcap(quote: &[u8]) -> TeeResult<DcapVerificationOutcome> {
         collateral_expiration_status,
         quote_verification_result,
     })
+}
+
+struct CachedDcapLibrary {
+    _lib: Library,
+    verify_quote: SgxQvVerifyQuote,
+}
+
+// SAFETY: `Library` keeps the loaded shared object pinned for process lifetime,
+// and `SgxQvVerifyQuote` is a thread-safe C function pointer into that object.
+unsafe impl Send for CachedDcapLibrary {}
+// SAFETY: `CachedDcapLibrary` holds no interior mutability; `verify_quote` is a
+// stateless C function pointer safe for concurrent invocations across threads.
+unsafe impl Sync for CachedDcapLibrary {}
+
+fn cached_dcap_verify_quote() -> TeeResult<SgxQvVerifyQuote> {
+    static CACHED: std::sync::OnceLock<CachedDcapLibrary> = std::sync::OnceLock::new();
+    if let Some(entry) = CACHED.get() {
+        return Ok(entry.verify_quote);
+    }
+    let lib = load_quoteverify_library()?;
+    // SAFETY: symbol name and signature are matched against Intel DCAP API;
+    // the function pointer stays valid because `lib` is stored inside `CACHED`
+    // for the rest of the process lifetime (avoiding repeated `dlopen`/`dlclose`).
+    let verify_quote = unsafe {
+        let sym: Symbol<'_, SgxQvVerifyQuote> = lib.get(b"sgx_qv_verify_quote\0").map_err(|e| {
+            TeeError::enclave_init_error(
+                EnclaveInitError::HardwareUnavailable,
+                format!("failed to resolve sgx_qv_verify_quote symbol: {e}"),
+            )
+        })?;
+        *sym
+    };
+    let entry = CACHED.get_or_init(|| CachedDcapLibrary {
+        _lib: lib,
+        verify_quote,
+    });
+    Ok(entry.verify_quote)
 }
 
 fn load_quoteverify_library() -> TeeResult<Library> {

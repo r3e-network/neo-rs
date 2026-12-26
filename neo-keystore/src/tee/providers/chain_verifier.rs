@@ -1143,11 +1143,12 @@ impl ChainVerifier for IntelSgxDcapVerifier {
                 .unwrap(),
         ) as usize;
         let sig_start = SGX_SIGNED_PREFIX_LEN + 4;
-        let sig_data = raw_evidence
-            .get(sig_start..sig_start + sig_len)
-            .ok_or_else(|| {
-                TeeError::AttestationFailed("truncated SGX Quote v3 signature_data".to_string())
-            })?;
+        let sig_end = sig_start.checked_add(sig_len).ok_or_else(|| {
+            TeeError::AttestationFailed("SGX Quote v3 signature_data length overflow".to_string())
+        })?;
+        let sig_data = raw_evidence.get(sig_start..sig_end).ok_or_else(|| {
+            TeeError::AttestationFailed("truncated SGX Quote v3 signature_data".to_string())
+        })?;
         verify_dcap_qecd_p256(
             &self.pinned_intel_root_ca_der,
             &raw_evidence[0..SGX_SIGNED_PREFIX_LEN],
@@ -1197,11 +1198,16 @@ impl ChainVerifier for IntelTdxDcapVerifier {
             )));
         }
         let sig_start = TDX_SIGNED_PREFIX_LEN + 4;
-        let sig_data = raw_evidence
-            .get(sig_start..sig_start + parsed.signature_data_len as usize)
+        let sig_end = sig_start
+            .checked_add(parsed.signature_data_len as usize)
             .ok_or_else(|| {
-                TeeError::AttestationFailed("truncated TDX Quote v4 signature_data".to_string())
+                TeeError::AttestationFailed(
+                    "TDX Quote v4 signature_data length overflow".to_string(),
+                )
             })?;
+        let sig_data = raw_evidence.get(sig_start..sig_end).ok_or_else(|| {
+            TeeError::AttestationFailed("truncated TDX Quote v4 signature_data".to_string())
+        })?;
         verify_dcap_qecd_p256(
             &self.pinned_intel_root_ca_der,
             &raw_evidence[0..TDX_SIGNED_PREFIX_LEN],

@@ -92,7 +92,7 @@ impl TeeProvider for IntelSgxProvider {
         {
             let material =
                 crate::tee::sgx::verify_runtime_evidence(sealed_data_path, None, None, 1, false)?;
-            Ok(Zeroizing::new(material.sealing_key))
+            Ok(material.sealing_key)
         }
         #[cfg(not(feature = "tee-sgx"))]
         {

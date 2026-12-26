@@ -237,6 +237,7 @@ async fn main() -> Result<()> {
         })?;
         let allow_consensus = cfg.is_purpose_authorized(&SignPurpose::Consensus);
         let allow_stateroot = cfg.is_purpose_authorized(&SignPurpose::StateRoot);
+        let shared_double_sign_guard = service_ref.double_sign_guard();
         let backend =
             neo_keystore::signer_server::signclient_grpc::SealedKeySignClientBackend::new(
                 service_ref.sealed_key(),
@@ -244,17 +245,25 @@ async fn main() -> Result<()> {
             )
             .with_block_guard(&cfg.sealed_data_dir)
             .context("failed to initialize SignClient gRPC anti-double-sign journal")?
+            .with_double_sign_guard(std::sync::Arc::clone(&shared_double_sign_guard))
             .with_split_purpose_flags(
                 allow_consensus,
                 allow_consensus,
                 allow_stateroot,
             );
-        let grpc_service =
+        let mut grpc_service =
             neo_keystore::signer_server::signclient_grpc::SignClientGrpcService::new(
                 std::sync::Arc::new(backend),
             )
             .with_extensible_guard(&cfg.sealed_data_dir)
-            .context("failed to initialize SignClient extensible anti-double-sign journal")?;
+            .context("failed to initialize SignClient extensible anti-double-sign journal")?
+            .with_double_sign_guard(shared_double_sign_guard);
+        if tls_config.is_some() {
+            grpc_service = grpc_service.with_client_authorization(
+                service_ref.client_authorization().clone(),
+                cfg.key_ref.clone(),
+            );
+        }
         let scheme = if tls_config.is_some() {
             "https"
         } else {

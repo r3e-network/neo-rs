@@ -65,7 +65,7 @@ pub fn get_mnemonic_code_with_language(
 pub fn parse_mnemonic(phrase: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     use unicode_normalization::UnicodeNormalization;
 
-    let normalized: String = phrase.nfkd().collect();
+    let normalized = Zeroizing::new(phrase.nfkd().collect::<String>());
     let words: Vec<&str> = normalized.split_whitespace().collect();
     mnemonic_to_entropy(&words)
 }
@@ -82,16 +82,18 @@ pub fn mnemonic_to_entropy(mnemonic: &[&str]) -> Result<Zeroizing<Vec<u8>>, Stri
     if !(12..=24).contains(&word_count) || !word_count.is_multiple_of(3) {
         return Err("The number of words should be 12, 15, 18, 21 or 24.".to_string());
     }
-    let mut normalized_words = Vec::with_capacity(word_count);
-    for word in mnemonic {
-        let norm: String = word.nfkd().collect();
-        if norm.trim() != norm || norm.split_whitespace().count() != 1 {
+    let mut phrase = Zeroizing::new(String::with_capacity(word_count.saturating_mul(8)));
+    for (idx, word) in mnemonic.iter().enumerate() {
+        let norm = Zeroizing::new(word.nfkd().collect::<String>());
+        if norm.trim() != norm.as_str() || norm.split_whitespace().count() != 1 {
             return Err(unknown_word_error(word));
         }
-        normalized_words.push(norm);
+        if idx > 0 {
+            phrase.push(' ');
+        }
+        phrase.push_str(&norm);
     }
 
-    let phrase = normalized_words.join(" ");
     let parsed = parse_mnemonic_phrase(&phrase)?;
 
     Ok(Zeroizing::new(parsed.to_entropy()))

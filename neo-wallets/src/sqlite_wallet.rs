@@ -34,7 +34,7 @@ use neo_primitives::{ContractParameterType, UInt160};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::contract_scripts as ContractHelper;
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -407,8 +407,14 @@ impl WalletAccount for SqliteWalletAccount {
         if !self.verify_password(password)? {
             return Ok(false);
         }
+        let was_unlocked = self.unlock_state.is_unlocked();
         self.unlock_state.set_unlocked(true);
-        Ok(self.resolve_key().is_ok())
+        if self.resolve_key().is_ok() {
+            Ok(true)
+        } else {
+            self.unlock_state.set_unlocked(was_unlocked);
+            Ok(false)
+        }
     }
 
     fn lock(&mut self) {
@@ -498,8 +504,18 @@ impl SqliteWallet {
         settings: Arc<ProtocolSettings>,
         scrypt: ScryptParameters,
     ) -> WalletResult<Self> {
+        scrypt.validate()?;
         if Path::new(path).exists() {
             std::fs::remove_file(path)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
         }
         let conn = Connection::open(path).map_err(sqlite_err)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
@@ -557,7 +573,11 @@ impl SqliteWallet {
         if !Path::new(path).exists() {
             return Err(WalletError::WalletFileNotFound(path.to_string()));
         }
-        let conn = Connection::open(path).map_err(sqlite_err)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(sqlite_err)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(sqlite_err)?;
 
@@ -593,6 +613,7 @@ impl SqliteWallet {
             p: u32::try_from(read_i32_le_key(&conn, KEY_NAME_SCRYPT_P)?)
                 .map_err(|_| WalletError::InvalidWalletFormat)?,
         };
+        scrypt.validate()?;
         let version = parse_version(&conn);
         let name = match load_key_value(&conn, KEY_NAME_WALLET_NAME)? {
             Some(bytes) if !bytes.is_empty() => {
@@ -659,6 +680,9 @@ impl SqliteWallet {
                 let script_hash =
                     UInt160::from_bytes(&raw_hash).map_err(|_| WalletError::InvalidWalletFormat)?;
                 let contract = decode_verification_contract(&raw_contract)?;
+                if contract.script_hash() != script_hash {
+                    return Err(WalletError::InvalidWalletFormat);
+                }
                 let entry = accounts.entry(script_hash).or_insert_with(|| {
                     SqliteWalletAccount::new(
                         script_hash,
@@ -915,7 +939,14 @@ impl Wallet for SqliteWallet {
 
     fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
         let default = *self.default_account.read();
-        default.and_then(|hash| self.get_account(&hash))
+        if let Some(account) = default.and_then(|hash| self.get_account(&hash)) {
+            return Some(account);
+        }
+        let accounts = self.accounts.read();
+        accounts
+            .values()
+            .next()
+            .map(|acc| Arc::new(acc.clone_handle()) as Arc<dyn WalletAccount>)
     }
 
     fn set_default_account(&self, script_hash: &UInt160) -> WalletResult<()> {
@@ -932,12 +963,18 @@ impl Wallet for SqliteWallet {
     }
 
     fn import_nep2(&self, nep2_key: &str, password: &str) -> WalletResult<Arc<dyn WalletAccount>> {
-        let key = KeyPair::from_nep2_string_with_params(
-            nep2_key,
-            password,
-            self.protocol_settings.address_version,
-            &self.scrypt,
-        )?;
+        // Neo v3.11.6 (PR #4872): try standard default Scrypt parameters first
+        // when the wallet uses custom parameters, falling back to `self.scrypt`.
+        let version = self.protocol_settings.address_version;
+        let default_scrypt = ScryptParameters::default();
+        let key = if self.scrypt == default_scrypt {
+            KeyPair::from_nep2_string_with_params(nep2_key, password, version, &self.scrypt)?
+        } else {
+            KeyPair::from_nep2_string_with_params(nep2_key, password, version, &default_scrypt)
+                .or_else(|_| {
+                    KeyPair::from_nep2_string_with_params(nep2_key, password, version, &self.scrypt)
+                })?
+        };
         self.create_account(key.private_key())
     }
 

@@ -295,14 +295,17 @@ fn json_round_trip_stays_locked_until_unlocked() {
     assert!(wallet.path().is_none());
     let handle = wallet.get_account(&key.get_script_hash()).unwrap();
     assert!(handle.is_default());
-    // Locked: the key is not decrypted and no secret can be exported, but
-    // the stored NEP-2 payload is handed out by `export_nep2`.
+    // Locked: the key is not decrypted, so neither WIF nor password-bound NEP-2
+    // re-encryption can proceed, while `to_json` still preserves the stored NEP-2 payload.
     assert!(handle.get_key().is_none());
     assert!(matches!(
         handle.export_wif(),
         Err(WalletError::WalletLocked)
     ));
-    assert_eq!(handle.export_nep2("unused").unwrap(), nep2);
+    assert!(matches!(
+        handle.export_nep2("unused"),
+        Err(WalletError::WalletLocked)
+    ));
     // The document is written back as it was read.
     let document: Nep6WalletFile = serde_json::from_str(&wallet.to_json("").unwrap()).unwrap();
     assert!(!document.accounts[0].lock);
@@ -315,6 +318,15 @@ fn json_round_trip_stays_locked_until_unlocked() {
     assert!(!wallet.unlock("wrong").unwrap());
     assert!(wallet.unlock("pw").unwrap());
     assert_eq!(handle.export_wif().unwrap(), key.to_wif());
+    // Unlocked: export_nep2 encrypts with the caller-supplied password (not stale ciphertext).
+    let re_encrypted = handle.export_nep2("backup-pw").unwrap();
+    assert_eq!(
+        KeyPair::from_nep2_string(&re_encrypted, "backup-pw", version)
+            .unwrap()
+            .private_key(),
+        key.private_key()
+    );
+    assert!(KeyPair::from_nep2_string(&re_encrypted, "pw", version).is_err());
     // The password used to unlock is kept for later writes.
     wallet.lock();
     let reopened = Nep6Wallet::from_json(&wallet.to_json("").unwrap(), settings()).unwrap();

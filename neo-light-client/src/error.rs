@@ -33,6 +33,20 @@ pub enum ChainError {
         /// Expected validator committee size.
         validators: i32,
     },
+    /// The header carries an unsupported version number (`> 1`).
+    #[error("unsupported header version {actual}")]
+    UnsupportedVersion {
+        /// Rejected header version.
+        actual: u32,
+    },
+    /// The header version moved backward (e.g. version 1 back to version 0).
+    #[error("header version {actual} is below tip version {tip}")]
+    VersionDowngrade {
+        /// Current tip header version.
+        tip: u32,
+        /// Rejected header version.
+        actual: u32,
+    },
     /// The witness is not for the account that has to sign: the `next_consensus`
     /// account of a header's predecessor, or the state validators for a state root.
     #[error("witness does not belong to the signing account")]

@@ -39,17 +39,36 @@ pub enum WatermarkSlot {
         /// Block index the state root commits to.
         root_index: u32,
     },
+    /// StateService `Vote` (`0x00`) slot (shares the `state_root_floor` domain,
+    /// distinct from `StateRoot` so a validator can sign both a vote and a root
+    /// at the same index without colliding with `consensus_floor`).
+    StateRootVote {
+        /// Neo network magic.
+        network_id: u32,
+        /// Block index the state-root vote covers.
+        root_index: u32,
+    },
 }
 
 impl WatermarkSlot {
     /// Creates a normalized lowercase consensus slot.
+    ///
+    /// In dBFT 2.0, committing two different blocks at the same height across
+    /// distinct views is equivocation (safety violation), so `commit` /
+    /// `dbft-commit` / `block` slots are height-only (`view_number = 0`).
     #[must_use]
     pub fn consensus(network_id: u32, block_height: u32, view_number: u8, phase: &str) -> Self {
+        let phase = phase.to_ascii_lowercase();
+        let view_number = if matches!(phase.as_str(), "commit" | "dbft-commit" | "block") {
+            0
+        } else {
+            view_number
+        };
         Self::Consensus {
             network_id,
             block_height,
             view_number,
-            phase: phase.to_ascii_lowercase(),
+            phase,
         }
     }
 
@@ -57,6 +76,15 @@ impl WatermarkSlot {
     #[must_use]
     pub const fn state_root(network_id: u32, root_index: u32) -> Self {
         Self::StateRoot {
+            network_id,
+            root_index,
+        }
+    }
+
+    /// Creates a `StateService` `Vote` slot under the `state_root_floor` domain.
+    #[must_use]
+    pub const fn state_root_vote(network_id: u32, root_index: u32) -> Self {
+        Self::StateRootVote {
             network_id,
             root_index,
         }
@@ -78,6 +106,10 @@ impl WatermarkSlot {
                 network_id,
                 root_index,
             } => format!("state_root(network={network_id}, index={root_index})"),
+            Self::StateRootVote {
+                network_id,
+                root_index,
+            } => format!("state_root_vote(network={network_id}, index={root_index})"),
         }
     }
 }
@@ -225,6 +257,10 @@ impl GuardState {
             WatermarkSlot::StateRoot {
                 network_id,
                 root_index,
+            }
+            | WatermarkSlot::StateRootVote {
+                network_id,
+                root_index,
             } => {
                 if let Some(&floor) = self.state_root_floor.get(network_id)
                     && is_height_blocked_by_floor(*root_index, floor)
@@ -264,6 +300,10 @@ impl GuardState {
             let effective_floor = *floor_entry;
             self.slots.retain(|slot, _| match slot {
                 WatermarkSlot::StateRoot {
+                    network_id: net,
+                    root_index,
+                }
+                | WatermarkSlot::StateRootVote {
                     network_id: net,
                     root_index,
                 } if *net == network_id => *root_index > effective_floor,
@@ -334,6 +374,10 @@ impl GuardState {
                 *network_id
             }
             WatermarkSlot::StateRoot {
+                network_id,
+                root_index,
+            }
+            | WatermarkSlot::StateRootVote {
                 network_id,
                 root_index,
             } => {
@@ -528,7 +572,11 @@ impl DoubleSignGuard {
     /// Never regresses below an already-anchored floor. Once set, consensus
     /// signing requests at or below `anchored_height` fail closed with
     /// [`DoubleSignError::BelowAnchoredFloor`].
-    pub fn advance_consensus_floor(&self, network_id: u32, anchored_height: u32) {
+    pub fn advance_consensus_floor(
+        &self,
+        network_id: u32,
+        anchored_height: u32,
+    ) -> Result<(), DoubleSignError> {
         let mut guard = self.inner.lock();
         let (journal, state) = &mut *guard;
         let rec = FloorRecord {
@@ -538,8 +586,11 @@ impl DoubleSignGuard {
             highest_consensus_height: None,
             highest_state_root_index: None,
         };
-        let _ = journal.append(&JournalLine::Floor(rec.clone()));
+        journal
+            .append(&JournalLine::Floor(rec.clone()))
+            .map_err(|err| DoubleSignError::Journal(err.to_string()))?;
         state.apply_floor(rec);
+        Ok(())
     }
 
     /// Returns the currently active quorum-anchored consensus floor for `network_id`.
@@ -600,7 +651,7 @@ pub fn anchor_consensus_floor_with_quorum_signatures(
             "insufficient valid committee signatures: {valid_count}/{quorum} required (n={n})"
         )));
     }
-    guard.advance_consensus_floor(network_id, header_index);
+    guard.advance_consensus_floor(network_id, header_index)?;
     Ok(header_index)
 }
 
@@ -808,6 +859,57 @@ mod tests {
         ));
         assert!(matches!(
             reopened.check_and_record(WatermarkSlot::consensus(net, 60, 0, "commit"), [0xAA; 32]),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+    }
+
+    #[test]
+    fn block_and_dbft_commit_coexist_while_blocking_equivocation_and_state_vote_uses_state_floor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r46_watermark.jsonl");
+        let guard = DoubleSignGuard::open(&path).expect("open");
+        let net = 860_833_102;
+
+        // 1. Block header signature and dBFT Commit envelope at the same height H
+        //    have distinct digests and MUST coexist without false equivocation.
+        guard
+            .check_and_record(WatermarkSlot::consensus(net, 100, 0, "block"), [0x11; 32])
+            .expect("block sign succeeds");
+        guard
+            .check_and_record(
+                WatermarkSlot::consensus(net, 100, 0, "dbft-commit"),
+                [0x22; 32],
+            )
+            .expect("dbft-commit envelope at same height succeeds");
+        // Equivocating either across views is still rejected.
+        assert!(matches!(
+            guard.check_and_record(WatermarkSlot::consensus(net, 100, 2, "block"), [0x33; 32]),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+        assert!(matches!(
+            guard.check_and_record(
+                WatermarkSlot::consensus(net, 100, 3, "dbft-commit"),
+                [0x44; 32]
+            ),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+
+        // 2. StateService Vote uses the state_root_floor domain, so anchoring
+        //    consensus_floor at 2000 must NOT block lagging StateRootVote(100),
+        //    and signing StateRootVote(5000) must NOT mutate consensus height/floor.
+        guard
+            .advance_consensus_floor(net, 2000)
+            .expect("advance consensus floor");
+        guard
+            .check_and_record(WatermarkSlot::state_root_vote(net, 100), [0x55; 32])
+            .expect("lagging state-root vote allowed despite higher consensus_floor");
+        guard
+            .check_and_record(WatermarkSlot::state_root_vote(net, 5000), [0x66; 32])
+            .expect("state-root vote at 5000 succeeds");
+        assert_eq!(guard.consensus_floor(net), Some(2000));
+        assert_eq!(guard.highest_consensus_height(net), Some(100));
+        assert!(matches!(
+            guard.check_and_record(WatermarkSlot::state_root_vote(net, 5000), [0x77; 32]),
             Err(DoubleSignError::Equivocation { .. })
         ));
     }

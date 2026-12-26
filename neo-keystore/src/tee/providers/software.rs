@@ -125,11 +125,14 @@ impl SoftwareTeeProvider {
         }
 
         let generated = LockedSecret::new(neo_primitives::random::random_array::<32>());
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&key_path)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&key_path) {
             Ok(mut file) => {
                 file.write_all(generated.as_bytes())?;
                 file.sync_all()?;

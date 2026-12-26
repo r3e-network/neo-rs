@@ -86,13 +86,18 @@ pub struct ConsensusSlot {
 
 impl ConsensusSlot {
     /// Builds a slot explicitly.
+    ///
+    /// `commit` slots are height-only (`view_number = 0`) because dBFT 2.0
+    /// forbids committing conflicting blocks at the same height in any view.
     #[must_use]
     pub fn new(network_id: u32, block_height: u32, view_number: u8, phase: &str) -> Self {
+        let phase = phase.to_ascii_lowercase();
+        let view_number = if phase == "commit" { 0 } else { view_number };
         Self {
             network_id,
             block_height,
             view_number,
-            phase: phase.to_ascii_lowercase(),
+            phase,
         }
     }
 
@@ -113,10 +118,11 @@ impl ConsensusSlot {
                     return None;
                 }
                 let block_height = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let view_number = if phase == "commit" { 0 } else { bytes[4] };
                 Some(Self {
                     network_id: request.network,
                     block_height,
-                    view_number: bytes[4],
+                    view_number,
                     phase,
                 })
             }
@@ -356,6 +362,15 @@ impl Journal {
         slot: Option<&ConsensusSlot>,
         client_common_name: Option<&str>,
     ) -> Result<()> {
+        if let Some(slot) = slot
+            && let Some(owner) = self.slot_owner(slot)
+            && owner != request.request_id
+        {
+            anyhow::bail!(
+                "signing slot ({}) is already reserved by request '{owner}'",
+                slot.describe()
+            );
+        }
         self.append(JournalRecord::InFlight {
             request_id: request.request_id.clone(),
             request_digest: request.request_digest,
@@ -568,12 +583,23 @@ mod tests {
         let slot = ConsensusSlot::from_request(&request).expect("slot");
         assert_eq!(slot.network_id, 860_833_102);
         assert_eq!(slot.block_height, 7);
-        assert_eq!(slot.view_number, 3);
+        // `commit` slots are height-only (view pinned to 0) to prevent cross-view equivocation.
+        assert_eq!(slot.view_number, 0);
         assert_eq!(slot.phase, "commit");
         assert_eq!(
             slot.describe(),
-            "network 860833102 height 7 view 3 phase 'commit'"
+            "network 860833102 height 7 view 0 phase 'commit'"
         );
+
+        let prep_req = slot_request(
+            "req-prep",
+            "neo-consensus/v1/prepare_request",
+            &[0, 0, 0, 7, 3, 0xAA],
+        );
+        let prep_slot = ConsensusSlot::from_request(&prep_req).expect("prep slot");
+        assert_eq!(prep_slot.block_height, 7);
+        assert_eq!(prep_slot.view_number, 3);
+        assert_eq!(prep_slot.phase, "prepare_request");
 
         let mut sr_req = slot_request("req-sr", "neo-state-root/v1", &[0, 0, 0, 42, 0xBB]);
         sr_req.purpose = SignPurpose::StateRoot;

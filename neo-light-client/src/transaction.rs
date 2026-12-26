@@ -63,20 +63,22 @@ pub fn sign(tx: &mut Transaction, key: &KeyPair, network: u32) -> Result<(), Tra
     Ok(())
 }
 
-/// Installs the witness of `key` with a placeholder signature.
+/// Installs the witness of `key` with a 64-byte placeholder signature.
 ///
 /// An RPC peer prices a transaction (`calculatenetworkfee`) only in its signed
 /// form, with a witness per signer, and charges by the size the signature
-/// takes, not by what it signs. The placeholder is a real signature of the
-/// key over an empty message: well-formed, of the same length, and for
-/// nothing. [`sign`] replaces it with the signature of the transaction.
+/// takes, not by what it signs. Using a fixed syntactically valid low-S
+/// `(r, s)` placeholder (`[0x01; 64]`, strictly in `1..n/2`) avoids signing an
+/// empty message with the user's private key while keeping the signature
+/// well-formed and preserving exact invocation script length. [`sign`] replaces
+/// it with the real signature of the transaction.
 ///
 /// # Errors
 ///
-/// Returns [`TransactionError::Script`] when the key fails to sign or the
-/// witness script cannot be built.
+/// Returns [`TransactionError::Script`] when the witness script cannot be
+/// built.
 pub fn stamp(tx: &mut Transaction, key: &KeyPair) -> Result<(), TransactionError> {
-    let placeholder = key.sign(&[])?;
+    let placeholder = [0x01u8; 64];
     let witness = witness_from_signature(&placeholder, &key.get_verification_script())?;
     tx.set_witnesses(vec![witness]);
     Ok(())

@@ -106,6 +106,9 @@ impl WalletAccount for Nep6Account {
         self.inner.export_wif()
     }
     fn export_nep2(&self, password: &str) -> WalletResult<String> {
+        if self.lock {
+            return Err(WalletError::AccountLocked);
+        }
         self.inner.export_nep2(password)
     }
     fn create_witness(&self, sign_data: &[u8]) -> WalletResult<crate::account::Witness> {

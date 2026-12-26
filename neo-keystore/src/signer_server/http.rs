@@ -478,12 +478,14 @@ pub(crate) fn build_tls_server_config(paths: &TlsPaths) -> Result<rustls::Server
             paths.server_certificate_path.display()
         )
     })?;
-    let server_key_pem = std::fs::read(&paths.server_private_key_path).with_context(|| {
-        format!(
-            "failed to read the server private key {}",
-            paths.server_private_key_path.display()
-        )
-    })?;
+    let server_key_pem = zeroize::Zeroizing::new(
+        std::fs::read(&paths.server_private_key_path).with_context(|| {
+            format!(
+                "failed to read the server private key {}",
+                paths.server_private_key_path.display()
+            )
+        })?,
+    );
     let ca_pem = std::fs::read(&paths.ca_certificate_path).with_context(|| {
         format!(
             "failed to read the client CA certificate {}",

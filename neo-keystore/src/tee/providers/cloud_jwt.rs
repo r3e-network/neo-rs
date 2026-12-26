@@ -208,8 +208,25 @@ impl AzureConfidentialProvider {
         let Some(rest) = iss.strip_prefix("https://") else {
             return false;
         };
-        let host = rest.split('/').next().unwrap_or("");
-        !host.is_empty() && host.ends_with(".attest.azure.net")
+        if rest.contains(['@', '?', '#', '\\', ':']) || rest.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let host = rest.strip_suffix('/').unwrap_or(rest);
+        if host.contains('/') {
+            return false;
+        }
+        let Some(subdomain) = host.strip_suffix(".attest.azure.net") else {
+            return false;
+        };
+        !subdomain.is_empty()
+            && subdomain.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
     }
 }
 
@@ -285,16 +302,25 @@ impl TeeProvider for AzureConfidentialProvider {
         };
 
         let p = &claims.payload;
-        let debug = p
-            .get("x-ms-sevsnpvm-is-debuggable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || p.get("x-ms-sgx-is-debuggable")
+        // Fail closed when the attestation type's own debug claim is absent or
+        // non-boolean (only explicit `false` clears debug mode), while still
+        // flagging `debug = true` if any other platform debug claim is `true`.
+        let type_specific_debug = match att_type.as_str() {
+            "sevsnpvm" => {
+                p.get("x-ms-sevsnpvm-is-debuggable")
+                    .and_then(Value::as_bool)
+                    != Some(false)
+            }
+            "sgx" => p.get("x-ms-sgx-is-debuggable").and_then(Value::as_bool) != Some(false),
+            "tdxvm" => p.get("x-ms-tdx-debug").and_then(Value::as_bool) != Some(false),
+            _ => true,
+        };
+        let debug = type_specific_debug
+            || p.get("x-ms-sevsnpvm-is-debuggable")
                 .and_then(Value::as_bool)
-                .unwrap_or(false)
-            || p.get("x-ms-tdx-debug")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+                == Some(true)
+            || p.get("x-ms-sgx-is-debuggable").and_then(Value::as_bool) == Some(true)
+            || p.get("x-ms-tdx-debug").and_then(Value::as_bool) == Some(true);
 
         let primary_measurement = match att_type.as_str() {
             "sevsnpvm" => decode_hex_claim(p.get("x-ms-sevsnpvm-launchmeasurement")),

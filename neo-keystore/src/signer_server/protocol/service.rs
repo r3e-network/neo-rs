@@ -32,6 +32,12 @@ impl SignerService {
         let attestation = AttestationService::with_config(enclave, attestation_config)?;
         let journal = Journal::open(&config.sealed_data_dir)
             .context("failed to open the durable operation journal")?;
+        let double_sign_guard = std::sync::Arc::new(
+            crate::signing::DoubleSignGuard::open(
+                &config.sealed_data_dir.join("double-sign-watermark.jsonl"),
+            )
+            .context("failed to open the shared anti-double-sign watermark guard")?,
+        );
         Ok(Self {
             config,
             key,
@@ -41,6 +47,7 @@ impl SignerService {
             used_challenges: Mutex::new(BTreeMap::new()),
             in_flight_signing: Mutex::new(HashSet::new()),
             journal: Mutex::new(journal),
+            double_sign_guard,
             signatures_issued: AtomicUsize::new(0),
             attestation_sessions_issued: AtomicUsize::new(0),
         })
@@ -62,6 +69,13 @@ impl SignerService {
     #[must_use]
     pub fn sealed_key(&self) -> std::sync::Arc<SealedSigningKey> {
         std::sync::Arc::clone(&self.key)
+    }
+
+    /// Shared durable anti-double-sign watermark guard used across both HTTPS
+    /// and optional SignClient gRPC listeners.
+    #[must_use]
+    pub fn double_sign_guard(&self) -> std::sync::Arc<crate::signing::DoubleSignGuard> {
+        std::sync::Arc::clone(&self.double_sign_guard)
     }
 
     /// Number of operations currently journaled (recovered on boot included).
@@ -458,16 +472,21 @@ impl SignerService {
             }
         }
 
-        // Test fault: record the dispatch, do not sign, answer ambiguously.
+        // Atomically reserve the slot on disk BEFORE releasing `self.journal`
+        // so two concurrent requests with different `request_id`s targeting the
+        // same consensus or state-root slot can never both pass `permanent_denial`
+        // and equivocate.
+        if let Err(error) =
+            journal.record_in_flight(request, slot.as_ref(), Some(identity.common_name()))
+        {
+            return SignOutcome::Ambiguous(format!(
+                "failed to record the dispatch durably: {error}"
+            ));
+        }
+
+        // Test fault: dispatch is already durable; do not sign, answer ambiguously.
         // The first query performs the deferred signing and reports Pending.
         if self.config.faults.hold_dispatch {
-            if let Err(error) =
-                journal.record_in_flight(request, slot.as_ref(), Some(identity.common_name()))
-            {
-                return SignOutcome::Ambiguous(format!(
-                    "failed to record the dispatch durably: {error}"
-                ));
-            }
             return SignOutcome::Ambiguous(
                 "dispatch recorded; processing deferred (fault injection)".to_string(),
             );
@@ -537,19 +556,53 @@ impl SignerService {
                 "query digest does not match the recorded request",
             ));
         }
+        let query_session = self.valid_session_by_id(
+            query.attestation_session_id.as_deref(),
+            &query.key_ref,
+            identity,
+        );
         match &entry.state {
-            JournalState::Succeeded(response) => Ok(RemoteOperationStatus::Succeeded {
-                response: response.clone(),
-            }),
-            JournalState::Failed(rejection) => Ok(RemoteOperationStatus::Failed {
-                rejection: rejection.clone(),
-            }),
+            JournalState::Succeeded(response) => {
+                let mut response = response.clone();
+                if let Some(session) = query_session.as_ref()
+                    && response.attestation_session_id.as_deref()
+                        != Some(session.session_id.as_str())
+                {
+                    response.attestation_session_id = Some(session.session_id.clone());
+                    response.session_signature = None;
+                    let auth_digest = response.auth_digest()?;
+                    response.session_signature = Some(sign_session_authentication(
+                        session,
+                        &auth_digest,
+                        "response",
+                    )?);
+                }
+                Ok(RemoteOperationStatus::Succeeded { response })
+            }
+            JournalState::Failed(rejection) => {
+                let mut rejection = rejection.clone();
+                if let Some(session) = query_session.as_ref()
+                    && rejection.attestation_session_id.as_deref()
+                        != Some(session.session_id.as_str())
+                {
+                    rejection.attestation_session_id = Some(session.session_id.clone());
+                    rejection.session_signature = None;
+                    let auth_digest = rejection.auth_digest()?;
+                    rejection.session_signature = Some(sign_session_authentication(
+                        session,
+                        &auth_digest,
+                        "rejection",
+                    )?);
+                }
+                Ok(RemoteOperationStatus::Failed { rejection })
+            }
             JournalState::InFlight { request } => {
                 let request = request.clone();
                 drop(journal);
                 if let Some(_guard) =
                     SigningInFlightGuard::try_acquire(&self.in_flight_signing, &request.request_id)
-                    && let Some(session) = self.valid_session(&request, identity)
+                    && let Some(session) =
+                        query_session.or_else(|| self.valid_session(&request, identity))
                 {
                     // Deferred completion: perform the signing now. This
                     // query still reports Pending because the operation had
@@ -573,6 +626,22 @@ impl SignerService {
         }
     }
 
+    /// Looks up a live attested session by explicit `session_id`, requiring
+    /// that it is valid, bound to `key_ref`, and owned by `identity`.
+    fn valid_session_by_id(
+        &self,
+        session_id: Option<&str>,
+        key_ref: &KeyRef,
+        identity: &ClientIdentity,
+    ) -> Option<SessionRecord> {
+        let session_id = session_id?;
+        let session = self.sessions.lock().get(session_id).cloned()?;
+        if !session.is_valid_at(now_unix_ms(), key_ref, identity) {
+            return None;
+        }
+        Some(session)
+    }
+
     /// Looks up the session named by the request, requiring that it is live,
     /// bound to the requested key and owned by the calling identity.
     fn valid_session(
@@ -580,12 +649,11 @@ impl SignerService {
         request: &RemoteSignRequest,
         identity: &ClientIdentity,
     ) -> Option<SessionRecord> {
-        let session_id = request.attestation_session_id.as_deref()?;
-        let session = self.sessions.lock().get(session_id).cloned()?;
-        if !session.is_valid_at(now_unix_ms(), &request.key_ref, identity) {
-            return None;
-        }
-        Some(session)
+        self.valid_session_by_id(
+            request.attestation_session_id.as_deref(),
+            &request.key_ref,
+            identity,
+        )
     }
 
     /// Permanent policy denials for an otherwise well-bound request. Returns
@@ -614,26 +682,33 @@ impl SignerService {
                 ),
             ));
         }
-        // Fail closed for consensus signing: every consensus request must bind
-        // to an explicit canonical slot before it can reach the sealed key.
-        if request.purpose == SignPurpose::Consensus {
+        // Fail closed for consensus and state-root signing: every request must
+        // bind to an explicit canonical slot before it can reach the sealed key.
+        if matches!(
+            request.purpose,
+            SignPurpose::Consensus | SignPurpose::StateRoot
+        ) {
             let Some(slot) = ConsensusSlot::from_request(request) else {
                 return Some((
                     "policy_permanent_denial",
-                    "consensus signing requires a canonical neo-consensus/v1/<phase> slot payload"
-                        .to_string(),
+                    "consensus and state-root signing require a canonical slot payload".to_string(),
                 ));
             };
-            // Anti-equivocation: a consensus slot that is already reserved by a
-            // different request must never receive a second signature - not now,
-            // and not after a restart (the reservation is journaled on disk).
+            // Anti-equivocation: a slot that is already reserved by a different
+            // request must never receive a second signature - not now, and not
+            // after a restart (the reservation is journaled on disk).
             if let Some(owner) = journal.slot_owner(&slot)
                 && owner != request.request_id
             {
+                let slot_label = match request.purpose {
+                    SignPurpose::Consensus => "consensus slot",
+                    SignPurpose::StateRoot => "state-root slot",
+                    _ => "signing slot",
+                };
                 return Some((
                     "policy_permanent_denial",
                     format!(
-                        "consensus slot ({}) is already reserved by request '{owner}'; \
+                        "{slot_label} ({}) is already reserved by request '{owner}'; \
                          signing a different payload for the same slot would equivocate",
                         slot.describe()
                     ),
@@ -659,7 +734,7 @@ impl SignerService {
     ) -> SignResult<RemoteSignResponse> {
         {
             let mut journal = self.journal.lock();
-            if let Some(existing) = journal.get(&request.request_id) {
+            let already_in_flight = if let Some(existing) = journal.get(&request.request_id) {
                 match &existing.state {
                     JournalState::Succeeded(response) => return Ok(response.clone()),
                     JournalState::Failed(rejection) => {
@@ -668,20 +743,72 @@ impl SignerService {
                             rejection.message.clone(),
                         ));
                     }
-                    JournalState::InFlight { .. } => {}
+                    JournalState::InFlight { .. } => true,
                 }
+            } else {
+                false
+            };
+            if !already_in_flight {
+                journal
+                    .record_in_flight(request, slot, client_common_name)
+                    .map_err(|error| {
+                        SignError::new(
+                            SignErrorCode::StorageFailure,
+                            format!("failed to journal the dispatch durably: {error}"),
+                        )
+                    })?;
             }
-            journal
-                .record_in_flight(request, slot, client_common_name)
-                .map_err(|error| {
-                    SignError::new(
-                        SignErrorCode::StorageFailure,
-                        format!("failed to journal the dispatch durably: {error}"),
-                    )
-                })?;
         }
 
         let payload_digest = request.payload.signing_digest();
+        // Enforce cross-protocol anti-double-sign watermark BEFORE unsealing
+        // the key so conflicting payloads across HTTPS and gRPC cannot equivocate.
+        if let Some(slot) = slot {
+            let wm_slot = if slot.phase == "state-root" {
+                crate::signing::WatermarkSlot::state_root(slot.network_id, slot.block_height)
+            } else if matches!(slot.phase.as_str(), "vote" | "state-vote") {
+                crate::signing::WatermarkSlot::state_root_vote(slot.network_id, slot.block_height)
+            } else {
+                crate::signing::WatermarkSlot::consensus(
+                    slot.network_id,
+                    slot.block_height,
+                    slot.view_number,
+                    &slot.phase,
+                )
+            };
+            if let Err(error) = self
+                .double_sign_guard
+                .check_and_record(wm_slot, payload_digest)
+            {
+                let message = format!("anti-double-sign guard refused request: {error}");
+                return match error {
+                    crate::signing::DoubleSignError::Equivocation { .. }
+                    | crate::signing::DoubleSignError::BelowAnchoredFloor { .. } => {
+                        // Permanent anti-equivocation refusal: journal as terminal Failed
+                        // so subsequent `/v1/signer/query` polls return `Failed` cleanly.
+                        if let Ok(rejection) = self.authenticated_rejection(
+                            request,
+                            session,
+                            "policy_permanent_denial",
+                            message.clone(),
+                        ) {
+                            let _ = self.journal.lock().record_failed(
+                                request,
+                                &rejection,
+                                Some(slot),
+                                client_common_name,
+                            );
+                        }
+                        Err(SignError::new(SignErrorCode::PolicyDenied, message))
+                    }
+                    crate::signing::DoubleSignError::Journal(_)
+                    | crate::signing::DoubleSignError::InvalidQuorumAnchor { .. } => {
+                        // Transient journal/I/O error: keep journal `InFlight` for recovery.
+                        Err(SignError::new(SignErrorCode::StorageFailure, message))
+                    }
+                };
+            }
+        }
         let signature = self.key.sign_prehash(&payload_digest).map_err(|error| {
             SignError::new(
                 SignErrorCode::ProviderFailure,

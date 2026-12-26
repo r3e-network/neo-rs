@@ -174,7 +174,9 @@ impl Wallet for Nep6Wallet {
                 ),
             }
         };
-        let stored_nep2 = if decrypted_with_wallet_scrypt && wallet_password.as_str() == password {
+        let stored_nep2 = if decrypted_with_wallet_scrypt
+            && neo_cryptography::ct_hash_slice_eq(wallet_password.as_bytes(), password.as_bytes())
+        {
             nep2_key.to_string()
         } else {
             key_pair
@@ -260,7 +262,7 @@ impl Wallet for Nep6Wallet {
 
     fn unlock(&self, password: &str) -> WalletResult<bool> {
         if let Some(expected) = self.stored_password()
-            && expected.as_str() != password
+            && !neo_cryptography::ct_hash_slice_eq(expected.as_bytes(), password.as_bytes())
         {
             return Ok(false);
         }
@@ -315,7 +317,7 @@ impl Wallet for Nep6Wallet {
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
         if let Some(expected) = self.stored_password()
-            && expected.as_str() != password
+            && !neo_cryptography::ct_hash_slice_eq(expected.as_bytes(), password.as_bytes())
         {
             return Ok(false);
         }

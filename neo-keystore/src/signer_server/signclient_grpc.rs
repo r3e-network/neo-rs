@@ -5,9 +5,12 @@
 //! and the generated `SecureSignClient` client so Rust and C# nodes/signers can
 //! interoperate bidirectionally.
 
+use crate::signer_server::config::ClientAuthorizationPolicy;
 use crate::signer_server::keys::SealedSigningKey;
+use crate::signing::{DoubleSignGuard, KeyRef, SignPurpose, WatermarkSlot};
 use anyhow::{Context, Result as AnyhowResult};
-use neo_cryptography::{Crypto, Hex, ct_hash_eq};
+use neo_cryptography::{Crypto, Hex, MerkleTree, ct_hash_eq};
+use neo_primitives::UInt256;
 use neo_primitives::durable_fs::{JsonlJournal, OpenError, TailRepair};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -88,41 +91,107 @@ pub const SIGNCLIENT_EXTENSIBLE_JOURNAL_FILE: &str = "signclient-extensible-jour
 /// Maximum exact `(network, block_index)` replay entries held in memory.
 const MAX_BLOCK_REPLAY_ENTRIES: usize = 65_536;
 
+/// Classification of an `ExtensiblePayload` for fail-closed anti-double-sign enforcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensibleSlotClassification {
+    /// Equivocation-critical single-shot message guarded by `(kind, height, view)`.
+    SingleShot {
+        /// Canonical slot kind (`"vote"`, `"state-root"`, `"dbft-prepare-request"`,
+        /// `"dbft-prepare-response"`, or `"dbft-commit"`).
+        kind: &'static str,
+        /// Block or state-root height.
+        height: u32,
+        /// Consensus view number (pinned to `0` for height-only slots such as
+        /// `"dbft-commit"`, `"vote"`, and `"state-root"`).
+        view_number: u8,
+    },
+    /// Known non-single-shot consensus liveness message (`ChangeView = 0x00`,
+    /// `RecoveryRequest = 0x40`, `RecoveryMessage = 0x41`).
+    ExemptLiveness,
+    /// Malformed, truncated, or unknown payload type — MUST fail closed!
+    Malformed(&'static str),
+}
+
+/// Classifies an official Neo N3 `StateService` or `dBFT` `ExtensiblePayload`
+/// failing closed on truncated or unknown message types so malformed bytes can
+/// never silently bypass anti-double-sign enforcement.
+#[must_use]
+pub fn classify_extensible_slot(category: &str, data: &[u8]) -> ExtensibleSlotClassification {
+    match category {
+        "StateService" => match data.first().copied() {
+            // Vote: [tag=0][ValidatorIndex: i32 LE][RootIndex: u32 LE]...
+            Some(0x00) if data.len() >= 9 => {
+                let root_index = u32::from_le_bytes([data[5], data[6], data[7], data[8]]);
+                ExtensibleSlotClassification::SingleShot {
+                    kind: "vote",
+                    height: root_index,
+                    view_number: 0,
+                }
+            }
+            // StateRoot: [tag=1][Version: u8][Index: u32 LE]...
+            Some(0x01) if data.len() >= 6 => {
+                let root_index = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+                ExtensibleSlotClassification::SingleShot {
+                    kind: "state-root",
+                    height: root_index,
+                    view_number: 0,
+                }
+            }
+            Some(0x00 | 0x01) => {
+                ExtensibleSlotClassification::Malformed("truncated StateService payload")
+            }
+            _ => ExtensibleSlotClassification::Malformed("unknown or empty StateService payload"),
+        },
+        "dBFT" => {
+            if data.len() < 7 {
+                return ExtensibleSlotClassification::Malformed("truncated dBFT payload");
+            }
+            // ConsensusMessage: [Type: u8][BlockIndex: u32 LE][ValidatorIndex: u8][ViewNumber: u8]...
+            let block_index = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+            let view_number = data[6];
+            match data[0] {
+                0x20 => ExtensibleSlotClassification::SingleShot {
+                    kind: "dbft-prepare-request",
+                    height: block_index,
+                    view_number,
+                },
+                0x21 => ExtensibleSlotClassification::SingleShot {
+                    kind: "dbft-prepare-response",
+                    height: block_index,
+                    view_number,
+                },
+                // dBFT 2.0 forbids committing two different blocks at the same
+                // height across views, so `dbft-commit` is strictly height-only.
+                0x30 => ExtensibleSlotClassification::SingleShot {
+                    kind: "dbft-commit",
+                    height: block_index,
+                    view_number: 0,
+                },
+                // ChangeView (0x00), RecoveryRequest (0x40), RecoveryMessage (0x41)
+                // are exempt from single-shot locking for restart/recovery liveness.
+                0x00 | 0x40 | 0x41 => ExtensibleSlotClassification::ExemptLiveness,
+                _ => ExtensibleSlotClassification::Malformed("unknown dBFT consensus message type"),
+            }
+        }
+        _ => ExtensibleSlotClassification::Malformed("unsupported extensible payload category"),
+    }
+}
+
 /// Extracts `(slot_kind, height, view)` from an official Neo N3 `StateService`
 /// or `dBFT` `ExtensiblePayload` for equivocation-critical single-shot messages:
 /// - `StateService`: `Vote` (`0x00`), `StateRoot` (`0x01`)
-/// - `dBFT`: `PrepareRequest` (`0x20`), `PrepareResponse` (`0x21`), `Commit` (`0x30`)
-///   (`ChangeView`, `RecoveryRequest`, and `RecoveryMessage` are excluded so
-///   legitimate restart/recovery retries never stall consensus liveness).
+/// - `dBFT`: `PrepareRequest` (`0x20`), `PrepareResponse` (`0x21`), `Commit` (`0x30`, height-only)
+///   (`ChangeView`, `RecoveryRequest`, and `RecoveryMessage` return `None`).
 #[must_use]
 pub fn extract_extensible_slot(category: &str, data: &[u8]) -> Option<(&'static str, u32, u8)> {
-    match category {
-        "StateService" => match data.first().copied()? {
-            // Vote: [tag=0][ValidatorIndex: i32 LE][RootIndex: u32 LE]...
-            0x00 if data.len() >= 9 => {
-                let root_index = u32::from_le_bytes([data[5], data[6], data[7], data[8]]);
-                Some(("vote", root_index, 0))
-            }
-            // StateRoot: [tag=1][Version: u8][Index: u32 LE]...
-            0x01 if data.len() >= 6 => {
-                let root_index = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
-                Some(("state-root", root_index, 0))
-            }
-            _ => None,
-        },
-        "dBFT" if data.len() >= 7 => {
-            // ConsensusMessage: [Type: u8][BlockIndex: u32 LE][ValidatorIndex: u8][ViewNumber: u8]...
-            let kind = match data[0] {
-                0x20 => "dbft-prepare-request",
-                0x21 => "dbft-prepare-response",
-                0x30 => "dbft-commit",
-                _ => return None,
-            };
-            let block_index = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
-            let view_number = data[6];
-            Some((kind, block_index, view_number))
-        }
-        _ => None,
+    match classify_extensible_slot(category, data) {
+        ExtensibleSlotClassification::SingleShot {
+            kind,
+            height,
+            view_number,
+        } => Some((kind, height, view_number)),
+        ExtensibleSlotClassification::ExemptLiveness
+        | ExtensibleSlotClassification::Malformed(_) => None,
     }
 }
 
@@ -453,6 +522,7 @@ pub struct SealedKeySignClientBackend {
     script: Vec<u8>,
     script_hash: [u8; 20],
     block_guard: Option<Arc<Mutex<BlockSignGuard>>>,
+    double_sign_guard: Option<Arc<DoubleSignGuard>>,
     allow_block_sign: bool,
     allow_consensus_extensible: bool,
     allow_stateroot_extensible: bool,
@@ -470,6 +540,7 @@ impl SealedKeySignClientBackend {
             script,
             script_hash,
             block_guard: None,
+            double_sign_guard: None,
             allow_block_sign: true,
             allow_consensus_extensible: true,
             allow_stateroot_extensible: true,
@@ -481,6 +552,14 @@ impl SealedKeySignClientBackend {
         let guard = BlockSignGuard::open(sealed_data_dir)?;
         self.block_guard = Some(Arc::new(Mutex::new(guard)));
         Ok(self)
+    }
+
+    /// Attaches a shared [`DoubleSignGuard`] synchronized with the HTTPS signer
+    /// service so block signing and consensus commits share one durable ledger.
+    #[must_use]
+    pub fn with_double_sign_guard(mut self, guard: Arc<DoubleSignGuard>) -> Self {
+        self.double_sign_guard = Some(guard);
+        self
     }
 
     /// Restricts which RPC signing operations this backend permits.
@@ -552,6 +631,15 @@ impl SignClientBackend for SealedKeySignClientBackend {
         if public_key != self.key.public_key() {
             return Err(Status::not_found("unknown signing public key"));
         }
+        let digest = Crypto::sha256(&sign_data);
+        if let Some(shared_guard) = &self.double_sign_guard {
+            shared_guard
+                .check_and_record(
+                    WatermarkSlot::consensus(network, block_index, 0, "block"),
+                    digest,
+                )
+                .map_err(|err| Status::failed_precondition(err.to_string()))?;
+        }
         if let Some(guard_arc) = &self.block_guard {
             let mut guard = guard_arc.lock();
             if let Some(cached_sig) = guard
@@ -560,7 +648,6 @@ impl SignClientBackend for SealedKeySignClientBackend {
             {
                 return Ok(cached_sig);
             }
-            let digest = Crypto::sha256(&sign_data);
             let sig = self
                 .key
                 .sign_prehash(&digest)
@@ -570,7 +657,6 @@ impl SignClientBackend for SealedKeySignClientBackend {
                 .map_err(Status::internal)?;
             return Ok(sig);
         }
-        let digest = Crypto::sha256(&sign_data);
         self.key
             .sign_prehash(&digest)
             .map_err(|err| Status::internal(format!("signing failed: {err}")))
@@ -642,7 +728,10 @@ impl SignClientBackend for SealedKeySignClientBackend {
                     }],
                     contract: Some(AccountContract {
                         script: self.script.clone(),
-                        parameters: vec![0x00], // Signature parameter type
+                        // Neo C# ContractParameterType.Signature == 0x17
+                        parameters: vec![u32::from(
+                            neo_primitives::ContractParameterType::Signature as u8,
+                        )],
                         deployed: false,
                     }),
                     status: AccountStatus::Single as i32,
@@ -670,12 +759,14 @@ pub fn build_signclient_tls_config(
             tls.server_certificate_path.display()
         )
     })?;
-    let key_pem = std::fs::read(&tls.server_private_key_path).with_context(|| {
-        format!(
-            "failed to read SignClient server private key '{}'",
-            tls.server_private_key_path.display()
-        )
-    })?;
+    let key_pem = zeroize::Zeroizing::new(
+        std::fs::read(&tls.server_private_key_path).with_context(|| {
+            format!(
+                "failed to read SignClient server private key '{}'",
+                tls.server_private_key_path.display()
+            )
+        })?,
+    );
     let ca_pem = std::fs::read(&tls.ca_certificate_path).with_context(|| {
         format!(
             "failed to read SignClient client CA certificate '{}'",
@@ -685,7 +776,7 @@ pub fn build_signclient_tls_config(
     if cert_pem.is_empty() || key_pem.is_empty() || ca_pem.is_empty() {
         anyhow::bail!("SignClient mTLS certificate, key, and CA PEM files must be non-empty");
     }
-    let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
+    let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem.as_slice());
     let client_ca = tonic::transport::Certificate::from_pem(ca_pem);
     Ok(tonic::transport::ServerTlsConfig::new()
         .identity(identity)
@@ -876,13 +967,19 @@ impl SignClientGrpcClient {
 pub struct SignClientGrpcService<B> {
     backend: Arc<B>,
     extensible_guard: Option<Arc<Mutex<ExtensibleSignGuard>>>,
+    double_sign_guard: Option<Arc<DoubleSignGuard>>,
     allowed_client_cns: Option<Arc<std::collections::BTreeSet<String>>>,
+    client_authorization: Option<Arc<(ClientAuthorizationPolicy, KeyRef)>>,
 }
 
 impl<B> std::fmt::Debug for SignClientGrpcService<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SignClientGrpcService")
             .field("mtls_cn_restricted", &self.allowed_client_cns.is_some())
+            .field(
+                "client_authorization_enforced",
+                &self.client_authorization.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -894,7 +991,9 @@ impl<B: SignClientBackend> SignClientGrpcService<B> {
         Self {
             backend,
             extensible_guard: None,
+            double_sign_guard: None,
             allowed_client_cns: None,
+            client_authorization: None,
         }
     }
 
@@ -906,6 +1005,15 @@ impl<B: SignClientBackend> SignClientGrpcService<B> {
         Ok(self)
     }
 
+    /// Attaches a shared [`DoubleSignGuard`] synchronized with the HTTPS signer
+    /// service so conflicting dBFT or StateService payloads across protocols
+    /// cannot equivocate.
+    #[must_use]
+    pub fn with_double_sign_guard(mut self, guard: Arc<DoubleSignGuard>) -> Self {
+        self.double_sign_guard = Some(guard);
+        self
+    }
+
     /// Restricts gRPC RPCs to mTLS clients whose leaf certificate CN is in `allowed`.
     #[must_use]
     pub fn with_allowed_client_cns(mut self, allowed: std::collections::BTreeSet<String>) -> Self {
@@ -913,11 +1021,27 @@ impl<B: SignClientBackend> SignClientGrpcService<B> {
         self
     }
 
+    /// Enforces [`ClientAuthorizationPolicy`] per mTLS client CN, key, and RPC
+    /// signing purpose (mirroring the HTTPS signer listener).
+    #[must_use]
+    pub fn with_client_authorization(
+        mut self,
+        policy: ClientAuthorizationPolicy,
+        key_ref: KeyRef,
+    ) -> Self {
+        self.client_authorization = Some(Arc::new((policy, key_ref)));
+        self
+    }
+
     #[allow(clippy::result_large_err)]
-    fn check_peer_cert_auth<T>(&self, request: &Request<T>) -> Result<(), Status> {
-        let Some(ref allowed) = self.allowed_client_cns else {
+    fn check_peer_cert_auth<T>(
+        &self,
+        request: &Request<T>,
+        purpose: Option<&SignPurpose>,
+    ) -> Result<(), Status> {
+        if self.allowed_client_cns.is_none() && self.client_authorization.is_none() {
             return Ok(());
-        };
+        }
         let Some(certs) = request.peer_certs() else {
             return Err(Status::unauthenticated(
                 "mTLS client certificate is required for SignClient gRPC",
@@ -930,11 +1054,24 @@ impl<B: SignClientBackend> SignClientGrpcService<B> {
         };
         let identity = super::identity::ClientIdentity::from_certificate_der(leaf.as_ref())
             .ok_or_else(|| Status::unauthenticated("invalid client certificate DER"))?;
-        if !allowed.contains(identity.common_name()) {
+        if let Some(ref allowed) = self.allowed_client_cns
+            && !allowed.contains(identity.common_name())
+        {
             return Err(Status::permission_denied(format!(
                 "client '{}' is not authorized for SignClient gRPC",
                 identity.common_name()
             )));
+        }
+        if let Some(ref authz) = self.client_authorization {
+            let (policy, key_ref) = authz.as_ref();
+            if !policy.is_authorized(identity.common_name(), key_ref, purpose) {
+                return Err(Status::permission_denied(format!(
+                    "client '{}' is not authorized for key '{}:{}' on SignClient gRPC",
+                    identity.common_name(),
+                    key_ref.provider,
+                    key_ref.key_id
+                )));
+            }
         }
         Ok(())
     }
@@ -952,7 +1089,27 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
         &self,
         request: Request<SignExtensiblePayloadRequest>,
     ) -> Result<Response<SignExtensiblePayloadResponse>, Status> {
-        self.check_peer_cert_auth(&request)?;
+        let purpose = match request
+            .get_ref()
+            .payload
+            .as_ref()
+            .map(|p| p.category.as_str())
+        {
+            Some("dBFT") => Some(SignPurpose::Consensus),
+            Some("StateService") => Some(SignPurpose::StateRoot),
+            Some(other) => {
+                // Still require authenticated mTLS identity before returning category errors.
+                self.check_peer_cert_auth(&request, None)?;
+                return Err(Status::permission_denied(format!(
+                    "extensible payload category '{other}' is not authorized"
+                )));
+            }
+            None => {
+                self.check_peer_cert_auth(&request, None)?;
+                return Err(Status::invalid_argument("missing ExtensiblePayload"));
+            }
+        };
+        self.check_peer_cert_auth(&request, purpose.as_ref())?;
         let req = request.into_inner();
         let payload = req
             .payload
@@ -971,18 +1128,55 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
         self.backend
             .validate_extensible_request(&payload.category, &script_hashes, req.network)?;
 
+        let slot_class = classify_extensible_slot(&payload.category, &payload.data);
+        let single_shot_slot = match slot_class {
+            ExtensibleSlotClassification::SingleShot {
+                kind,
+                height,
+                view_number,
+            } => Some((kind, height, view_number)),
+            ExtensibleSlotClassification::ExemptLiveness => None,
+            ExtensibleSlotClassification::Malformed(reason) => {
+                return Err(Status::invalid_argument(reason));
+            }
+        };
+
         let unsigned =
             encode_unsigned_extensible_payload(&payload).map_err(Status::invalid_argument)?;
         let sign_data = neo_sign_data(req.network, &unsigned);
 
-        if let (Some(guard_arc), Some((kind, root_index, view_number))) = (
-            &self.extensible_guard,
-            extract_extensible_slot(&payload.category, &payload.data),
-        ) {
-            guard_arc
-                .lock()
-                .check_and_record(req.network, kind, root_index, view_number, sign_data)
-                .map_err(Status::failed_precondition)?;
+        if let Some((kind, root_index, view_number)) = single_shot_slot {
+            if let Some(shared_guard) = &self.double_sign_guard {
+                let wm_slot = match kind {
+                    "state-root" => WatermarkSlot::state_root(req.network, root_index),
+                    "vote" => WatermarkSlot::state_root_vote(req.network, root_index),
+                    "dbft-prepare-request" => WatermarkSlot::consensus(
+                        req.network,
+                        root_index,
+                        view_number,
+                        "prepare_request",
+                    ),
+                    "dbft-prepare-response" => WatermarkSlot::consensus(
+                        req.network,
+                        root_index,
+                        view_number,
+                        "prepare_response",
+                    ),
+                    "dbft-commit" => {
+                        WatermarkSlot::consensus(req.network, root_index, 0, "dbft-commit")
+                    }
+                    other => WatermarkSlot::consensus(req.network, root_index, view_number, other),
+                };
+                shared_guard
+                    .check_and_record(wm_slot, Crypto::sha256(&sign_data))
+                    .map_err(|err| Status::failed_precondition(err.to_string()))?;
+            }
+            if let Some(guard_arc) = &self.extensible_guard {
+                guard_arc
+                    .lock()
+                    .check_and_record(req.network, kind, root_index, view_number, sign_data)
+                    .map_err(Status::failed_precondition)?;
+            }
         }
 
         let signs = self
@@ -996,7 +1190,7 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
         &self,
         request: Request<SignBlockRequest>,
     ) -> Result<Response<SignBlockResponse>, Status> {
-        self.check_peer_cert_auth(&request)?;
+        self.check_peer_cert_auth(&request, Some(&SignPurpose::Consensus))?;
         let req = request.into_inner();
         let block = req
             .block
@@ -1017,6 +1211,7 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
         &self,
         request: Request<GetAccountStatusRequest>,
     ) -> Result<Response<GetAccountStatusResponse>, Status> {
+        self.check_peer_cert_auth(&request, None)?;
         let req = request.into_inner();
         let status = self.backend.account_status(&req.public_key).await?;
         Ok(Response::new(GetAccountStatusResponse {
@@ -1025,10 +1220,10 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
     }
 }
 
-/// Computes Neo N3 `IVerifiable.GetSignData(network)`: `network_le || hash256(unsigned)`.
+/// Computes Neo N3 `IVerifiable.GetSignData(network)`: `network_le || sha256(unsigned)`.
 #[must_use]
 pub fn neo_sign_data(network: u32, unsigned_bytes: &[u8]) -> [u8; 36] {
-    let hash = Crypto::hash256(unsigned_bytes);
+    let hash = Crypto::sha256(unsigned_bytes);
     let mut out = [0u8; 36];
     out[..4].copy_from_slice(&network.to_le_bytes());
     out[4..].copy_from_slice(&hash);
@@ -1106,13 +1301,22 @@ pub fn encode_unsigned_trimmed_block(
     if block.tx_hashes.len() > MAX_BLOCK_TX_HASHES {
         return Err("too many tx_hashes");
     }
+    let mut parsed_tx_hashes = Vec::with_capacity(block.tx_hashes.len());
     for tx_hash in &block.tx_hashes {
-        if tx_hash.len() != 32 {
-            return Err("tx_hash must be 32 bytes");
-        }
+        let parsed = UInt256::from_bytes(tx_hash).map_err(|_| "tx_hash must be 32 bytes")?;
+        parsed_tx_hashes.push(parsed);
+    }
+    let expected_merkle_root =
+        MerkleTree::compute_root(&parsed_tx_hashes).unwrap_or_else(UInt256::zero);
+    if header.merkle_root.as_slice() != expected_merkle_root.as_bytes() {
+        return Err("header merkle_root does not match tx_hashes");
     }
 
-    let mut buf = Vec::with_capacity(4 + 32 + 32 + 8 + 8 + 4 + 1 + 20);
+    if header.state_root_enabled && header.prev_state_root.len() != 32 {
+        return Err("prev_state_root must be 32 bytes when state_root_enabled is true");
+    }
+
+    let mut buf = Vec::with_capacity(if header.state_root_enabled { 141 } else { 109 });
     buf.extend_from_slice(&header.version.to_le_bytes());
     buf.extend_from_slice(&header.prev_hash);
     buf.extend_from_slice(&header.merkle_root);
@@ -1121,6 +1325,9 @@ pub fn encode_unsigned_trimmed_block(
     buf.extend_from_slice(&header.index.to_le_bytes());
     buf.push(primary_index);
     buf.extend_from_slice(&header.next_consensus);
+    if header.state_root_enabled {
+        buf.extend_from_slice(&header.prev_state_root);
+    }
     Ok((header.index, buf))
 }
 
@@ -1207,7 +1414,7 @@ mod tests {
             header: Some(BlockHeader {
                 version: 0,
                 prev_hash: vec![0x11; 32],
-                merkle_root: vec![0x22; 32],
+                merkle_root: vec![0x44; 32],
                 timestamp: 1_700_000_000_000,
                 nonce: 42,
                 index: 99,
@@ -1233,13 +1440,13 @@ mod tests {
         let block_sig_arr: [u8; 64] = block_sig.try_into().expect("64-byte sig");
         assert!(Secp256r1Crypto::verify(&block_sign_data, &block_sig_arr, &pubkey).unwrap());
 
-        // 3) SignExtensiblePayload
+        // 3) SignExtensiblePayload (valid StateRoot payload)
         let payload = ExtensiblePayload {
             category: "StateService".to_string(),
             valid_block_start: 10,
             valid_block_end: 20,
             sender: sender.clone(),
-            data: vec![0xaa, 0xbb, 0xcc],
+            data: vec![0x01, 0x00, 0x0a, 0x00, 0x00, 0x00],
         };
         let ext_resp = client
             .sign_extensible_payload(SignExtensiblePayloadRequest {
@@ -1263,6 +1470,11 @@ mod tests {
             .expect("64-byte sig");
         let unsigned_ext = encode_unsigned_extensible_payload(&payload).expect("encode ext");
         let ext_sign_data = neo_sign_data(NETWORK, &unsigned_ext);
+        assert_eq!(
+            ext_sign_data,
+            crate::securesign::extensible_sign_data(NETWORK, &unsigned_ext),
+            "SignClient gRPC sign_data must use Neo N3 single-SHA256"
+        );
         assert!(Secp256r1Crypto::verify(&ext_sign_data, &ext_sig, &pubkey).unwrap());
 
         // 4) Wrong network fails closed with PermissionDenied
@@ -1436,7 +1648,7 @@ mod tests {
             header: Some(BlockHeader {
                 version: 0,
                 prev_hash: vec![0x11; 32],
-                merkle_root: vec![0x22; 32],
+                merkle_root: vec![0x00; 32],
                 timestamp: 1_700_000_000_000,
                 nonce: 7,
                 index: 101,
@@ -1514,22 +1726,46 @@ mod tests {
         assert_eq!(extract_stateservice_slot("dBFT", &vote), None);
         assert_eq!(extract_stateservice_slot("StateService", &[0x00, 1]), None);
 
-        // dBFT Commit (0x30) and PrepareRequest (0x20) are guarded by (height, view);
-        // ChangeView (0x00) and Recovery* (0x40/0x41) stay exempt for liveness.
+        // dBFT Commit (0x30) is strictly height-only (view pinned to 0) to
+        // prevent cross-view commit equivocation; PrepareRequest/PrepareResponse
+        // keep `(height, view)`; ChangeView (0x00) and Recovery* (0x40/0x41) stay exempt.
         let mut commit = vec![0x30];
         commit.extend_from_slice(&789u32.to_le_bytes());
         commit.push(1); // validator_index
         commit.push(2); // view_number
         assert_eq!(
             extract_extensible_slot("dBFT", &commit),
-            Some(("dbft-commit", 789, 2))
+            Some(("dbft-commit", 789, 0))
+        );
+        let mut prep_req = commit.clone();
+        prep_req[0] = 0x20;
+        assert_eq!(
+            extract_extensible_slot("dBFT", &prep_req),
+            Some(("dbft-prepare-request", 789, 2))
         );
         let mut change_view = commit.clone();
         change_view[0] = 0x00;
+        assert_eq!(
+            classify_extensible_slot("dBFT", &change_view),
+            ExtensibleSlotClassification::ExemptLiveness
+        );
         assert_eq!(extract_extensible_slot("dBFT", &change_view), None);
         let mut recovery = commit.clone();
         recovery[0] = 0x41;
+        assert_eq!(
+            classify_extensible_slot("dBFT", &recovery),
+            ExtensibleSlotClassification::ExemptLiveness
+        );
         assert_eq!(extract_extensible_slot("dBFT", &recovery), None);
+        // Malformed/unknown tags must fail closed instead of being silently exempted.
+        assert!(matches!(
+            classify_extensible_slot("StateService", &[0xaa, 0xbb, 0xcc]),
+            ExtensibleSlotClassification::Malformed(_)
+        ));
+        assert!(matches!(
+            classify_extensible_slot("dBFT", &[0x99, 1, 0, 0, 0, 0, 0]),
+            ExtensibleSlotClassification::Malformed(_)
+        ));
 
         let dir = tempfile::tempdir().expect("tempdir");
         let sd_a = [0xAA; 36];
@@ -1547,12 +1783,21 @@ mod tests {
                 .is_err()
         );
         guard
-            .check_and_record(860_833_102, "dbft-commit", 789, 2, sd_a)
-            .expect("first commit v2");
-        // Different view number is a distinct consensus slot.
+            .check_and_record(860_833_102, "dbft-commit", 789, 0, sd_a)
+            .expect("first commit");
+        // Conflicting commit at same height is refused (height-only slot).
+        assert!(
+            guard
+                .check_and_record(860_833_102, "dbft-commit", 789, 0, sd_b)
+                .is_err()
+        );
+        // PrepareRequest allows distinct views at the same height for view-change liveness.
         guard
-            .check_and_record(860_833_102, "dbft-commit", 789, 3, sd_b)
-            .expect("commit v3");
+            .check_and_record(860_833_102, "dbft-prepare-request", 789, 2, sd_a)
+            .expect("first prep v2");
+        guard
+            .check_and_record(860_833_102, "dbft-prepare-request", 789, 3, sd_b)
+            .expect("prep v3");
         drop(guard);
 
         let mut reopened = ExtensibleSignGuard::open(dir.path()).expect("reopen guard");
@@ -1568,7 +1813,7 @@ mod tests {
         );
         assert!(
             reopened
-                .check_and_record(860_833_102, "dbft-commit", 789, 2, sd_b)
+                .check_and_record(860_833_102, "dbft-commit", 789, 0, sd_b)
                 .is_err()
         );
         assert!(
@@ -1588,10 +1833,10 @@ mod tests {
                 .check_and_record(860_833_102, "dbft-commit", 788, 0, sd_b)
                 .is_err()
         );
-        // Distinct views at the current watermark height stay permitted for liveness.
+        // Distinct views at the current watermark height stay permitted for PrepareRequest.
         assert!(
             reopened
-                .check_and_record(860_833_102, "dbft-commit", 789, 4, sd_b)
+                .check_and_record(860_833_102, "dbft-prepare-request", 789, 4, sd_b)
                 .is_ok()
         );
     }
@@ -1682,5 +1927,44 @@ mod tests {
             .expect("valid vote at height 10 must succeed")
             .into_inner();
         assert_eq!(resp.signs.len(), 1);
+
+        // Malformed StateService payload must fail closed with InvalidArgument.
+        let malformed_req = SignExtensiblePayloadRequest {
+            payload: Some(ExtensiblePayload {
+                category: "StateService".to_string(),
+                valid_block_start: 0,
+                valid_block_end: 100,
+                sender: vec![0x11; 20],
+                data: vec![0xaa, 0xbb, 0xcc],
+            }),
+            script_hashes: vec![backend.script_hash().to_vec()],
+            network: 860_833_102,
+        };
+        let err = svc
+            .sign_extensible_payload(Request::new(malformed_req))
+            .await
+            .expect_err("malformed StateService payload must fail closed");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // Mismatched TrimmedBlock merkle_root must fail closed.
+        let bad_merkle_block = TrimmedBlock {
+            header: Some(BlockHeader {
+                version: 0,
+                prev_hash: vec![0x11; 32],
+                merkle_root: vec![0x22; 32],
+                timestamp: 1_700_000_000_000,
+                nonce: 1,
+                index: 1,
+                primary_index: 0,
+                next_consensus: vec![0x33; 20],
+                prev_state_root: Vec::new(),
+                state_root_enabled: false,
+            }),
+            tx_hashes: vec![vec![0x44; 32]],
+        };
+        assert_eq!(
+            encode_unsigned_trimmed_block(&bad_merkle_block),
+            Err("header merkle_root does not match tx_hashes")
+        );
     }
 }

@@ -116,6 +116,10 @@ pub struct SignerService {
     /// restart can neither forget a completed operation nor forget a reserved
     /// consensus slot.
     journal: Mutex<Journal>,
+    /// Shared durable anti-double-sign watermark guard enforcing cross-protocol
+    /// equivocation protection across both HTTPS `/v1/signer/sign` and gRPC
+    /// `SignClient` endpoints.
+    double_sign_guard: std::sync::Arc<crate::signing::DoubleSignGuard>,
     signatures_issued: AtomicUsize,
     attestation_sessions_issued: AtomicUsize,
 }

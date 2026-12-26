@@ -372,7 +372,10 @@ impl WorkloadIdentity {
     ) -> Result<Self, SecureSignError> {
         let env_token = env::var(ENV_WORKLOAD_TOKEN)
             .ok()
-            .map(|v| v.trim().to_string())
+            .map(|v| {
+                let raw = Zeroizing::new(v);
+                Zeroizing::new(raw.trim().to_string())
+            })
             .filter(|v| !v.is_empty());
 
         let resolved_file = token_file.map(Path::to_path_buf).or_else(|| {
@@ -384,10 +387,12 @@ impl WorkloadIdentity {
 
         let file_token = match resolved_file.as_deref() {
             Some(path) => {
-                let raw = std::fs::read_to_string(path)
-                    .map_err(|e| SecureSignError::TokenFile(e.to_string()))?;
                 check_token_file_permissions(path)?;
-                let trimmed = raw.trim().to_string();
+                let raw = Zeroizing::new(
+                    std::fs::read_to_string(path)
+                        .map_err(|e| SecureSignError::TokenFile(e.to_string()))?,
+                );
+                let trimmed = Zeroizing::new(raw.trim().to_string());
                 if trimmed.is_empty() {
                     None
                 } else {
@@ -397,15 +402,15 @@ impl WorkloadIdentity {
             None => None,
         };
 
-        let chosen = match (env_token.as_deref(), file_token.as_deref()) {
+        let chosen: &str = match (env_token.as_ref(), file_token.as_ref()) {
             (Some(env_val), Some(file_val)) => {
                 if !env_val.eq_ignore_ascii_case(file_val) {
                     return Err(SecureSignError::TokenSourceConflict);
                 }
-                env_val
+                env_val.as_str()
             }
-            (Some(env_val), None) => env_val,
-            (None, Some(file_val)) => file_val,
+            (Some(env_val), None) => env_val.as_str(),
+            (None, Some(file_val)) => file_val.as_str(),
             (None, None) => return Err(SecureSignError::MissingIdentity),
         };
 

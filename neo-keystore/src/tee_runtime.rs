@@ -166,13 +166,13 @@ fn load_or_create_sealed_ml_kem_768(
                 "",
                 "load",
             )?;
-            let seed: [u8; neo_cryptography::pqc::ML_KEM_768_SEED_LEN] =
-                unsealed.as_slice().try_into().map_err(|_| {
+            let seed: zeroize::Zeroizing<[u8; neo_cryptography::pqc::ML_KEM_768_SEED_LEN]> =
+                zeroize::Zeroizing::new(unsealed.as_slice().try_into().map_err(|_| {
                     crate::tee::TeeError::UnsealingFailed(
                         "sealed ML-KEM-768 seed has unexpected length".to_string(),
                     )
-                })?;
-            return MlKem768KemKey::from_seed(epoch_id, seed);
+                })?);
+            return MlKem768KemKey::from_seed(epoch_id, *seed);
         }
         info!(
             target: "neo::tee",
@@ -186,9 +186,16 @@ fn load_or_create_sealed_ml_kem_768(
     let sealed =
         enclave.seal_with_rollback_floor(&*seed, &expected_aad, ML_KEM_768_SEAL_CONTEXT)?;
     let bytes = sealed.to_bytes()?;
-    let tmp_path = data_path.join(format!("{ML_KEM_768_SEED_FILE}.tmp"));
-    std::fs::write(&tmp_path, &bytes)?;
-    std::fs::rename(&tmp_path, &seed_path)?;
+    neo_primitives::durable_fs::write_file_durable(&seed_path, &bytes).map_err(|e| {
+        crate::tee::TeeError::SealingFailed(format!(
+            "failed to durably persist sealed ML-KEM-768 seed: {e}"
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(key)
 }
 

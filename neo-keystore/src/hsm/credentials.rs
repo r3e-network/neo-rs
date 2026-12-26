@@ -88,17 +88,17 @@ impl ChainedCredentialProvider {
     }
 
     fn read_pin_file(path: &std::path::Path) -> HsmResult<Zeroizing<String>> {
-        let raw = std::fs::read_to_string(path).map_err(|e| {
+        let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
             HsmError::InitFailed(format!(
                 "failed to read HSM PIN file '{}': {e}",
                 path.display()
             ))
-        })?;
-        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+        })?);
+        let trimmed = Zeroizing::new(raw.trim_end_matches(&['\r', '\n'][..]).to_string());
         if trimmed.is_empty() {
             return Err(HsmError::PinRequired);
         }
-        Ok(Zeroizing::new(trimmed))
+        Ok(trimmed)
     }
 
     fn resolve_non_interactive() -> HsmResult<Option<Zeroizing<String>>> {

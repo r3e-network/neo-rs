@@ -13,16 +13,21 @@ use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256, Verifiable};
 use neo_protocol::payloads::{Transaction, Witness};
 use neo_protocol::protocol_settings::ProtocolSettings;
+use neo_protocol::witness::{MAX_INVOCATION_SCRIPT, MAX_VERIFICATION_SCRIPT};
 use neo_wallets::{Helper, KeyPair, WalletError};
 use num_bigint::BigInt;
 use serde_json::{Value, json};
 use std::sync::{Mutex, PoisonError};
+use zeroize::Zeroizing;
 
 /// Maximum concurrent chains opened by a browser host.
 const MAX_CHAINS: usize = 64;
 
 /// Maximum decimal digits accepted for an unsigned `BigInt` request field.
 const MAX_BIGINT_DIGITS: usize = 128;
+
+/// Maximum state validator public keys accepted in `chain_open` (matches Neo's multisig cap).
+const MAX_STATE_VALIDATORS: usize = 1024;
 
 /// Chains opened by the page, by handle.
 static CHAINS: Mutex<Vec<Option<HeaderChain>>> = Mutex::new(Vec::new());
@@ -108,7 +113,15 @@ fn chain_open(request: &Value) -> Result<Value, ApiError> {
     // header is trusted as given: it is a checkpoint the caller vouches for.
     let mut chain = match text(request, "anchor")? {
         Some(anchor) => {
-            HeaderChain::new(decode_header(&base64_field(anchor, "anchor")?)?, settings)?
+            let header = decode_header(&base64_field(anchor, "anchor")?)?;
+            match text(request, "verificationScript")? {
+                Some(script_b64) => HeaderChain::with_committee_script(
+                    header,
+                    settings,
+                    base64_field(script_b64, "verificationScript")?,
+                )?,
+                None => HeaderChain::new(header, settings)?,
+            }
         }
         None => HeaderChain::genesis(&settings)?,
     };
@@ -226,10 +239,19 @@ fn state_root(request: &Value) -> Result<state::StateRoot, ApiError> {
         .ok_or_else(|| ApiError::new("invalid_request", "witnesses must be an array"))?;
     let witness = match witnesses.as_slice() {
         [] => None,
-        [witness] => Some(Witness::new_with_scripts(
-            base64_field(field(witness, "invocation")?, "invocation")?,
-            base64_field(field(witness, "verification")?, "verification")?,
-        )),
+        [witness] => {
+            let invocation = base64_field(field(witness, "invocation")?, "invocation")?;
+            let verification = base64_field(field(witness, "verification")?, "verification")?;
+            if invocation.len() > MAX_INVOCATION_SCRIPT
+                || verification.len() > MAX_VERIFICATION_SCRIPT
+            {
+                return Err(ApiError::new(
+                    "invalid_request",
+                    "state root witness script exceeds protocol limit",
+                ));
+            }
+            Some(Witness::new_with_scripts(invocation, verification))
+        }
         _ => {
             return Err(ApiError::new(
                 "invalid_request",
@@ -327,8 +349,9 @@ fn optional_key(request: &Value) -> Result<Option<KeyPair>, ApiError> {
     }
     match text(request, "privateKey")? {
         Some(private_key) => Hex::try_decode(private_key.trim_start_matches("0x"))
+            .map(Zeroizing::new)
             .map_err(|_| ApiError::new("invalid_request", "privateKey must be hex"))
-            .and_then(|bytes| KeyPair::from_private_key(&bytes).map_err(ApiError::from))
+            .and_then(|bytes| KeyPair::from_private_key(bytes.as_slice()).map_err(ApiError::from))
             .map(Some),
         None => Ok(None),
     }
@@ -399,6 +422,12 @@ fn public_keys(value: &Value) -> Result<Vec<ECPoint>, ApiError> {
             "stateValidators must be an array of public keys",
         )
     })?;
+    if keys.len() > MAX_STATE_VALIDATORS {
+        return Err(ApiError::new(
+            "invalid_request",
+            format!("stateValidators exceeds maximum of {MAX_STATE_VALIDATORS} keys"),
+        ));
+    }
     keys.iter()
         .map(|key| {
             let invalid = || ApiError::new("invalid_request", "public keys must be hex");

@@ -33,6 +33,7 @@ neo-wallets = { workspace = true, default-features = false }
 base64 = { workspace = true }
 num-bigint = { workspace = true }
 serde_json = { workspace = true }
+zeroize = { workspace = true }
 
 # `wasm32-unknown-unknown` has no entropy source; key generation receives
 # random bytes from the page through `register_custom_getrandom!`.

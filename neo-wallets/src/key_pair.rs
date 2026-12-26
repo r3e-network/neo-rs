@@ -75,7 +75,8 @@ impl KeyPair {
     ///
     /// Returns [`WalletError::InvalidPrivateKey`] when the slice is not 32 bytes.
     pub fn new(private_key: Vec<u8>) -> WalletResult<Self> {
-        Self::from_private_key(&private_key)
+        let private_key = Zeroizing::new(private_key);
+        Self::from_private_key(private_key.as_slice())
     }
 
     /// Creates a key pair from a private key slice.

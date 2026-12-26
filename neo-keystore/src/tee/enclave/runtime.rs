@@ -741,7 +741,7 @@ impl TeeEnclave {
                 self.config.min_isv_svn,
                 self.config.allow_debug_in_production,
             )?;
-            let sealing_key = material.sealing_key;
+            let sealing_key = *material.sealing_key;
             *self.sgx_evidence.write() = Some(material.evidence);
             return Ok(sealing_key);
         }

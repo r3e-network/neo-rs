@@ -331,8 +331,9 @@ impl<B: SigningBackend> AccountIndex<B> {
             .sign_data(data)
     }
 
-    /// Signs every transaction signer owned by this wallet, attaching the
-    /// corresponding witnesses.
+    /// Signs every transaction signer owned by this wallet, placing each
+    /// witness at the index matching its signer so multi-signer witness
+    /// alignment is preserved.
     pub fn sign_transaction(&self, transaction: &mut Transaction) -> WalletResult<()> {
         let signer_hashes: Vec<UInt160> = transaction
             .signers()
@@ -340,12 +341,24 @@ impl<B: SigningBackend> AccountIndex<B> {
             .map(|signer| signer.account)
             .collect();
 
-        for script_hash in signer_hashes {
-            if let Some(account) = self.account(&script_hash) {
+        if transaction.witnesses().len() < signer_hashes.len() {
+            let mut witnesses = transaction.witnesses().to_vec();
+            witnesses.resize_with(signer_hashes.len(), neo_protocol::witness::Witness::new);
+            transaction.set_witnesses(witnesses);
+        }
+
+        let mut updated = transaction.witnesses().to_vec();
+        let mut any_signed = false;
+        for (idx, script_hash) in signer_hashes.iter().enumerate() {
+            if let Some(account) = self.account(script_hash) {
                 let sign_data = get_sign_data_vec(transaction, account.protocol_settings().network)
                     .map_err(|error| WalletError::SigningFailed(error.to_string()))?;
-                transaction.add_witness(account.create_witness(&sign_data)?);
+                updated[idx] = account.create_witness(&sign_data)?;
+                any_signed = true;
             }
+        }
+        if any_signed {
+            transaction.set_witnesses(updated);
         }
 
         Ok(())

@@ -479,3 +479,32 @@ fn builds_and_signs_a_transfer() {
     }));
     assert_eq!(rejected["code"], "invalid_request");
 }
+
+#[test]
+fn rejects_oversized_state_validators_and_witness_scripts() {
+    let _handle_table = lock_handle_table();
+    let too_many: Vec<String> = vec![format!("0x{}", "02".repeat(33)); 1025];
+    let rejected = error(json!({
+        "method": "chain_open",
+        "stateValidators": too_many,
+    }));
+    assert_eq!(rejected["code"], "invalid_request");
+
+    let chain = ok(json!({ "method": "chain_open" }))["chain"].clone();
+    let oversized_script = STANDARD.encode(vec![0u8; 1025]);
+    let rejected = error(json!({
+        "method": "state_root_verify",
+        "chain": chain,
+        "stateRoot": {
+            "version": 0,
+            "index": 0,
+            "roothash": format!("0x{}", "22".repeat(32)),
+            "witnesses": [{
+                "invocation": oversized_script,
+                "verification": "AA==",
+            }],
+        },
+    }));
+    assert_eq!(rejected["code"], "invalid_request");
+    ok(json!({ "method": "chain_close", "chain": chain }));
+}

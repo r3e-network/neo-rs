@@ -110,6 +110,12 @@ impl Nep6Wallet {
     /// well-formed NEP-6 document, and an error carrying the offending value
     /// when an address, script hex string or contract parameter type is invalid.
     pub fn from_json(json: &str, settings: Arc<ProtocolSettings>) -> WalletResult<Self> {
+        if json.len() > MAX_NEP6_FILE_BYTES {
+            return Err(WalletError::Other(format!(
+                "NEP-6 wallet JSON size ({} bytes) exceeds maximum {MAX_NEP6_FILE_BYTES} bytes",
+                json.len()
+            )));
+        }
         let file: Nep6WalletFile = serde_json::from_str(json)
             .map_err(|e| WalletError::Other(format!("Invalid NEP-6 wallet JSON: {e}")))?;
         if file.accounts.len() > MAX_NEP6_ACCOUNTS {

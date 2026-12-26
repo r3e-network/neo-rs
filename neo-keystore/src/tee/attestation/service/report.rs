@@ -154,11 +154,7 @@ impl AttestationService {
             debug!(
                 "SGX hardware feature enabled but enclave is in simulation mode; emitting simulated attestation report"
             );
-            return Ok(AttestationReport::simulated_with_measurements(
-                report_data,
-                self.expected_mrenclave(),
-                [0u8; 32],
-            ));
+            return Ok(AttestationReport::simulated(report_data));
         }
 
         // R16: the returned evidence is always hardware-verified for exactly

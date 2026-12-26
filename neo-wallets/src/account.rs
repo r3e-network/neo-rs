@@ -484,14 +484,6 @@ impl WalletAccount for StandardWalletAccount {
     }
 
     fn export_nep2(&self, password: &str) -> WalletResult<String> {
-        {
-            let secret = self.secrets.read();
-            // The encrypted payload is safe to hand out while locked.
-            if let Some(nep2) = &secret.nep2_key {
-                return Ok(nep2.clone());
-            }
-        }
-
         self.ensure_unlocked()?;
         let secret = self.secrets.read();
         let key = secret.key_pair.as_ref().ok_or(WalletError::AccountLocked)?;
