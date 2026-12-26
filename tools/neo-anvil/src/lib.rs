@@ -973,6 +973,15 @@ pub(crate) fn parse_upstream_contract_state(
         .map_err(|e| anyhow::anyhow!("invalid base64 NEF script: {e}"))?;
     let mut nef = neo_execution::contract_state::NefFile::new(compiler, script);
     nef.source = source;
+    if let Some(tokens_arr) = nef_obj.get("tokens").and_then(serde_json::Value::as_array) {
+        let mut tokens = Vec::with_capacity(tokens_arr.len());
+        for token_val in tokens_arr {
+            let token = neo_execution::method_token::MethodToken::from_json(token_val)
+                .map_err(|e| anyhow::anyhow!("invalid upstream nef method token: {e}"))?;
+            tokens.push(token);
+        }
+        nef.tokens = tokens;
+    }
     if let Some(checksum) = nef_obj
         .get("checksum")
         .and_then(serde_json::Value::as_u64)

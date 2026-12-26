@@ -114,10 +114,10 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
         }
     };
 
-    for (pb, eb) in built_blocks {
+    for (pb, _) in built_blocks {
         let h = pb.index();
         let b_hash = pb.hash().to_string();
-        if let Err(e) = system.persist_block_with_execution_mode(eb, ExecutionMode::Auto) {
+        if let Err(e) = system.persist_block_with_execution_mode(pb, ExecutionMode::Auto) {
             let _ = rt.block_on(system.shutdown());
             return json!({ "harness_error": format!("persist_block {h}: {e}") });
         }

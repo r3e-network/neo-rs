@@ -2647,6 +2647,7 @@ name = "neo-parity-oracle"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "mimalloc",
  "neo-consensus",
  "neo-cryptography",
  "neo-execution",
@@ -2720,6 +2721,7 @@ dependencies = [
  "tracing",
  "url",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2971,6 +2973,7 @@ dependencies = [
  "neo-wallets",
  "num-bigint",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

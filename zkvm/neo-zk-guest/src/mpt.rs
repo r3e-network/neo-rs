@@ -146,6 +146,9 @@ impl MptNode {
                 if key.is_empty() {
                     return Err("MPT extension node key cannot be empty".to_string());
                 }
+                if key.iter().any(|&nibble| nibble >= 16) {
+                    return Err("MPT extension node key contains non-nibble byte (>= 16)".to_string());
+                }
                 let next = Self::decode_child(reader)?;
                 Ok(Self::Extension {
                     key,

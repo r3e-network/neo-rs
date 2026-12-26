@@ -102,13 +102,19 @@ impl StackItem {
         matches!(self, Self::Null)
     }
 
-    fn to_bool(&self) -> bool {
+    fn to_bool(&self) -> Result<bool, ()> {
         match self {
-            Self::Null => false,
-            Self::Boolean(b) => *b,
-            Self::Integer(i) => !i.is_zero(),
-            Self::ByteString(b) => b.len() <= MAX_INTEGER_SIZE && b.iter().any(|&x| x != 0),
-            Self::Buffer(_) | Self::Array(_) | Self::Struct(_) => true,
+            Self::Null => Ok(false),
+            Self::Boolean(b) => Ok(*b),
+            Self::Integer(i) => Ok(!i.is_zero()),
+            Self::ByteString(b) => {
+                if b.len() > MAX_INTEGER_SIZE {
+                    Err(())
+                } else {
+                    Ok(b.iter().any(|&x| x != 0))
+                }
+            }
+            Self::Buffer(_) | Self::Array(_) | Self::Struct(_) => Ok(true),
         }
     }
 
@@ -119,6 +125,30 @@ impl StackItem {
             Self::ByteString(b) => bytes_to_bigint(b),
             Self::Buffer(buf) => bytes_to_bigint(&buf.borrow()),
             Self::Null | Self::Array(_) | Self::Struct(_) => Err(()),
+        }
+    }
+
+    fn validate_message_text(&self) -> Result<(), ()> {
+        match self {
+            Self::Null => Ok(()),
+            Self::Boolean(_) => Ok(()),
+            Self::Integer(i) => {
+                if i.is_zero() {
+                    Ok(())
+                } else {
+                    let bytes = i.to_signed_bytes_le();
+                    if bytes.len() > MAX_INTEGER_SIZE {
+                        Err(())
+                    } else {
+                        core::str::from_utf8(&bytes).map(|_| ()).map_err(|_| ())
+                    }
+                }
+            }
+            Self::ByteString(b) => core::str::from_utf8(b).map(|_| ()).map_err(|_| ()),
+            Self::Buffer(buf) => core::str::from_utf8(&buf.borrow())
+                .map(|_| ())
+                .map_err(|_| ()),
+            Self::Array(_) | Self::Struct(_) => Err(()),
         }
     }
 
@@ -186,18 +216,9 @@ impl StackItem {
                 }
                 true
             }
-            (Self::Boolean(_), Self::Integer(_))
-            | (Self::Integer(_), Self::Boolean(_))
-            | (Self::Boolean(_), Self::ByteString(_))
-            | (Self::ByteString(_), Self::Boolean(_))
-            | (Self::Integer(_), Self::ByteString(_))
-            | (Self::ByteString(_), Self::Integer(_)) => {
-                if let (Ok(a), Ok(b)) = (self.to_int(), other.to_int()) {
-                    a == b
-                } else {
-                    false
-                }
-            }
+            // Official NeoVM `PrimitiveType.Equals` is strictly type-checked:
+            // cross-type primitive pairs (e.g. Integer(1) vs Boolean(true) or
+            // ByteString([1])) are never equal.
             _ => false,
         })
     }
@@ -535,7 +556,7 @@ pub fn execute_script(
                     next_ip += 1;
                     v
                 };
-                let cond = try_vm!(pop(&mut stack)).to_bool();
+                let cond = try_vm!(try_vm!(pop(&mut stack)).to_bool());
                 if cond ^ invert {
                     next_ip = try_vm!(jump_target(op_ip, off, script.len()));
                 }
@@ -590,7 +611,7 @@ pub fn execute_script(
             0x38 => fault!(), // ABORT
             0x39 => {
                 // ASSERT
-                if !try_vm!(pop(&mut stack)).to_bool() {
+                if !try_vm!(try_vm!(pop(&mut stack)).to_bool()) {
                     fault!();
                 }
             }
@@ -600,9 +621,12 @@ pub fn execute_script(
                 fault!();
             }
             0xE1 => {
-                // ASSERTMSG
-                let _ = try_vm!(pop(&mut stack));
-                if !try_vm!(pop(&mut stack)).to_bool() {
+                // ASSERTMSG: validate message text (strict UTF-8 on primitive/buffer
+                // or Null) unconditionally before evaluating the boolean condition,
+                // matching NeoVM v3.11.5 `JumpTable.AssertMsg`.
+                let msg = try_vm!(pop(&mut stack));
+                try_vm!(msg.validate_message_text());
+                if !try_vm!(try_vm!(pop(&mut stack)).to_bool()) {
                     fault!();
                 }
             }
@@ -1098,7 +1122,8 @@ pub fn execute_script(
                 try_vm!(push(&mut stack, StackItem::Integer(res)));
             }
             0xA6 => {
-                // MODPOW
+                // MODPOW (matches NeoVM / C# BigInteger.ModPow truncated remainder semantics,
+                // including negative bases and negative moduli without panicking).
                 let modulus = try_vm!(try_vm!(pop(&mut stack)).to_int());
                 let exp = try_vm!(try_vm!(pop(&mut stack)).to_int());
                 let base = try_vm!(try_vm!(pop(&mut stack)).to_int());
@@ -1111,7 +1136,19 @@ pub fn execute_script(
                 } else if exp.is_negative() {
                     fault!();
                 } else {
-                    base.modpow(&exp, &modulus)
+                    let mut result = BigInt::from(1) % &modulus;
+                    let mut b = base % &modulus;
+                    let mut e = exp;
+                    while !e.is_zero() {
+                        if e.bit(0) {
+                            result = (result * &b) % &modulus;
+                        }
+                        e >>= 1usize;
+                        if !e.is_zero() {
+                            b = (&b * &b) % &modulus;
+                        }
+                    }
+                    result
                 };
                 try_vm!(check_int_size(&res));
                 try_vm!(push(&mut stack, StackItem::Integer(res)));
@@ -1145,19 +1182,19 @@ pub fn execute_script(
             }
             0xAA => {
                 // NOT
-                let b = try_vm!(pop(&mut stack)).to_bool();
+                let b = try_vm!(try_vm!(pop(&mut stack)).to_bool());
                 try_vm!(push(&mut stack, StackItem::Boolean(!b)));
             }
             0xAB => {
                 // BOOLAND
-                let x2 = try_vm!(pop(&mut stack)).to_bool();
-                let x1 = try_vm!(pop(&mut stack)).to_bool();
+                let x2 = try_vm!(try_vm!(pop(&mut stack)).to_bool());
+                let x1 = try_vm!(try_vm!(pop(&mut stack)).to_bool());
                 try_vm!(push(&mut stack, StackItem::Boolean(x1 && x2)));
             }
             0xAC => {
                 // BOOLOR
-                let x2 = try_vm!(pop(&mut stack)).to_bool();
-                let x1 = try_vm!(pop(&mut stack)).to_bool();
+                let x2 = try_vm!(try_vm!(pop(&mut stack)).to_bool());
+                let x1 = try_vm!(try_vm!(pop(&mut stack)).to_bool());
                 try_vm!(push(&mut stack, StackItem::Boolean(x1 || x2)));
             }
             0xB1 => {
@@ -1286,6 +1323,18 @@ pub fn execute_script(
                 let len = match x {
                     StackItem::ByteString(b) => b.len(),
                     StackItem::Buffer(b) => b.borrow().len(),
+                    StackItem::Boolean(_) => 1,
+                    StackItem::Integer(i) => {
+                        if i.is_zero() {
+                            0
+                        } else {
+                            let bytes = i.to_signed_bytes_le();
+                            if bytes.len() > MAX_INTEGER_SIZE {
+                                fault!();
+                            }
+                            bytes.len()
+                        }
+                    }
                     StackItem::Array(a) | StackItem::Struct(a) => a.borrow().len(),
                     _ => fault!(),
                 };
@@ -1312,6 +1361,28 @@ pub fn execute_script(
                         Some(v) => StackItem::Integer(BigInt::from(v)),
                         None => fault!(),
                     },
+                    StackItem::Boolean(b) => {
+                        if idx == 0 {
+                            StackItem::Integer(BigInt::from(u8::from(b)))
+                        } else {
+                            fault!()
+                        }
+                    }
+                    StackItem::Integer(i) => {
+                        let bytes = if i.is_zero() {
+                            Vec::new()
+                        } else {
+                            let b = i.to_signed_bytes_le();
+                            if b.len() > MAX_INTEGER_SIZE {
+                                fault!();
+                            }
+                            b
+                        };
+                        match bytes.get(idx).copied() {
+                            Some(v) => StackItem::Integer(BigInt::from(v)),
+                            None => fault!(),
+                        }
+                    }
                     _ => fault!(),
                 };
                 try_vm!(push(&mut stack, picked));
@@ -1412,7 +1483,7 @@ pub fn execute_script(
                 next_ip += 1;
                 let item = try_vm!(pop(&mut stack));
                 let converted = match ty {
-                    0x20 => StackItem::Boolean(item.to_bool()),
+                    0x20 => StackItem::Boolean(try_vm!(item.to_bool())),
                     0x21 => {
                         let v = try_vm!(item.to_int());
                         try_vm!(check_int_size(&v));

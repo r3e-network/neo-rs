@@ -32,17 +32,24 @@ static ALLOCATOR: GuestHeap = GuestHeap {
     offset: UnsafeCell::new(0),
 };
 
-// SAFETY: Monotonic bump allocator honoring `layout.align()` and `HEAP_BYTES` ceiling.
+// SAFETY: Monotonic bump allocator honoring `layout.align()` on actual pointer
+// addresses and `HEAP_BYTES` ceiling without materializing aliasing `&mut`.
 unsafe impl GlobalAlloc for GuestHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let align = layout.align().max(1);
         let size = layout.size();
+        let base = self.buf.get().cast::<u8>();
+        let base_addr = base as usize;
         let cur = unsafe { *self.offset.get() };
-        let aligned = match cur.checked_add(align - 1) {
+        let Some(cur_addr) = base_addr.checked_add(cur) else {
+            return core::ptr::null_mut();
+        };
+        let aligned_addr = match cur_addr.checked_add(align - 1) {
             Some(v) => v & !(align - 1),
             None => return core::ptr::null_mut(),
         };
-        let Some(next) = aligned.checked_add(size) else {
+        let aligned_off = aligned_addr - base_addr;
+        let Some(next) = aligned_off.checked_add(size) else {
             return core::ptr::null_mut();
         };
         if next > HEAP_BYTES {
@@ -50,7 +57,7 @@ unsafe impl GlobalAlloc for GuestHeap {
         }
         unsafe {
             *self.offset.get() = next;
-            (*self.buf.get()).as_mut_ptr().add(aligned)
+            base.add(aligned_off)
         }
     }
 
@@ -59,7 +66,7 @@ unsafe impl GlobalAlloc for GuestHeap {
 
 unsafe extern "C" {
     static _input_start: u8;
-    static _output_start: u8;
+    static mut _output_start: u8;
 }
 
 #[panic_handler]
@@ -85,8 +92,8 @@ fn halt_forever() -> ! {
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
     unsafe {
-        let in_base = &_input_start as *const u8;
-        let out_base = &_output_start as *const u8 as *mut u8;
+        let in_base = core::ptr::addr_of!(_input_start);
+        let out_base = core::ptr::addr_of_mut!(_output_start);
         let len_bytes = core::slice::from_raw_parts(in_base, 4);
         let input_len =
             u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;

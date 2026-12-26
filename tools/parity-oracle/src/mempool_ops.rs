@@ -53,6 +53,18 @@ impl AdmissionChainPort for HarnessChain<'_> {
             .contains_conflict_hash(self.store_cache, hash, signers, max_traceable_blocks)
             .map_err(|e| ChainQueryError::new(ChainQuery::ConflictExistence, e.to_string()))
     }
+
+    fn check_transaction_presence_fast(
+        &self,
+        hash: &UInt256,
+        signers: &[UInt160],
+    ) -> Option<ChainQueryResult<neo_execution::TransactionPresence>> {
+        Some(
+            self.ledger
+                .check_transaction_presence_lazy(self.store_cache, hash, signers, self.settings)
+                .map_err(|e| ChainQueryError::new(ChainQuery::TransactionExistence, e.to_string())),
+        )
+    }
 }
 
 fn verify_result_name(r: VerifyResult) -> &'static str {
@@ -127,7 +139,10 @@ pub(crate) fn handle_mempool_sim(req: &Value, rt: &Runtime) -> Value {
                     let mut reader = MemoryReader::new(&tx_bytes);
                     let res = match <Transaction as Serializable>::deserialize(&mut reader) {
                         Ok(tx) => {
-                            let store_cache = system.store_cache();
+                            let store_cache = match system.try_read_snapshot() {
+                                Ok(cache) => cache,
+                                Err(_) => system.store_cache(),
+                            };
                             let chain = HarnessChain {
                                 store_cache: &store_cache,
                                 settings: &settings,

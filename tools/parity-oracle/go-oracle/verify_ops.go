@@ -23,7 +23,7 @@ import (
 func handleCapabilities() map[string]any {
 	return map[string]any{
 		"client":            "neo-go",
-		"version":           "0.124.0",
+		"version":           "0.125.0",
 		"hardfork_schedule": true,
 		"hardforks": []string{
 			"pre_aspidochelone", "aspidochelone", "basilisk", "cockatrice",

@@ -1231,4 +1231,27 @@ mod tests {
             Err(ZkError::ChainRootMismatch { block_index: 1, .. })
         ));
     }
+
+    #[test]
+    fn assertmsg_validates_utf8_and_primitive_or_null_message_even_when_true() {
+        // PUSH1; PUSHDATA1 2 "ok"; ASSERTMSG; RET -> HALT
+        let ok_res = vm::execute_script(&[0x11, 0x0C, 0x02, b'o', b'k', 0xE1, 0x40], 30, 1_000_000)
+            .expect("ok assertmsg");
+        assert_eq!(ok_res.vm_state, vm::VM_STATE_HALT);
+
+        // PUSH1; PUSHNULL; ASSERTMSG; RET -> HALT
+        let null_res =
+            vm::execute_script(&[0x11, 0x0B, 0xE1, 0x40], 30, 1_000_000).expect("null assertmsg");
+        assert_eq!(null_res.vm_state, vm::VM_STATE_HALT);
+
+        // PUSH1; PUSHDATA1 1 0xFF (invalid UTF-8); ASSERTMSG; RET -> FAULT
+        let bad_utf8 = vm::execute_script(&[0x11, 0x0C, 0x01, 0xFF, 0xE1, 0x40], 30, 1_000_000)
+            .expect("bad utf8 assertmsg");
+        assert_eq!(bad_utf8.vm_state, vm::VM_STATE_FAULT);
+
+        // PUSH1; NEWARRAY0 (0xC2); ASSERTMSG; RET -> FAULT
+        let bad_compound = vm::execute_script(&[0x11, 0xC2, 0xE1, 0x40], 30, 1_000_000)
+            .expect("compound assertmsg");
+        assert_eq!(bad_compound.vm_state, vm::VM_STATE_FAULT);
+    }
 }

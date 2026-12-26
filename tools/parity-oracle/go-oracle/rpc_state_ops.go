@@ -97,7 +97,7 @@ func handleRpcBatch(req map[string]any, withStateRoot bool, pluginsMode bool) ma
 	}
 	errCh := make(chan error, 4)
 	srvCfg := network.ServerConfig{
-		UserAgent: "/neo-go:0.124.0/",
+		UserAgent: "/neo-go:0.125.0/",
 		Net:       cfg.Magic,
 		Addresses: []config.AnnounceableAddress{{Address: "127.0.0.1:0"}},
 	}
