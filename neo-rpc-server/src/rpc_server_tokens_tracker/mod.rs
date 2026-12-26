@@ -21,6 +21,7 @@ mod tests;
 use helpers::*;
 pub(crate) use helpers::{
     AssetMetadataCache, NativeTokenDeploymentCache, canonical_native_deployment,
+    nep17_balances_batch_snapshot,
 };
 
 /// RPC handler provider for NEP-11 and NEP-17 token balance and transfer queries.
@@ -42,6 +43,7 @@ impl RpcServerTokensTracker {
             "getnep11propertiesbycontracthashtokenid" => Self::get_nep11_properties_extended,
             "getnep17balances" => Self::get_nep17_balances,
             "getnep17transfers" => Self::get_nep17_transfers,
+            "experimental_getbatchnep17balances" => crate::exchange_api::get_batch_nep17_balances,
         ];
         for handler in &mut handlers {
             let name = handler.descriptor().name.as_str();

@@ -12,6 +12,7 @@ use neo_primitives::{ContractParameterType, UInt256, Verifiable};
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::block::BLOCK_MAX_TX_WIRE_LIMIT;
 use neo_protocol::payloads::{Block, Extensible, Header, Transaction};
+#[cfg(test)]
 use rand::{RngCore, rngs::OsRng};
 use std::collections::HashMap;
 
@@ -139,6 +140,59 @@ impl RpcServerWallet {
             .sign_data(context.network)
             .map_err(|err| internal_error(format!("Failed to compute signing payload: {err}")))?;
 
+        let sign_for_account = |verifiable: &context_model::ParsedVerifiable,
+                                key_account_hash: UInt160,
+                                key_account: &dyn neo_wallets::WalletAccount|
+         -> Result<Option<Vec<u8>>, RpcError> {
+            if let Some(runtime) = server.signer_runtime() {
+                // Skip watch-only wallet accounts that have neither a local key
+                // nor a binding in the unified signer runtime (matching C#
+                // `RpcServer.Wallet.cs` `Sign` semantics instead of aborting
+                // multisig signing with `-32603 Internal Error`).
+                if !key_account.has_key()
+                    && runtime
+                        .resolve_key(
+                            &key_account_hash.to_string(),
+                            &neo_keystore::SignPurpose::Transaction,
+                        )
+                        .is_err()
+                {
+                    return Ok(None);
+                }
+                match verifiable {
+                    context_model::ParsedVerifiable::Transaction(tx) => {
+                        Self::produce_signature(server, &wallet, tx, key_account_hash, &sign_data)
+                            .map(Some)
+                    }
+                    _ => Err(RpcError::access_denied().with_data(
+                        "RPC context signing via unified signer service only permits Transaction payloads.",
+                    )),
+                }
+            } else {
+                #[cfg(not(test))]
+                {
+                    let _ = (verifiable, key_account_hash, key_account);
+                    Err(internal_error(
+                        "RPC wallet signing requires the unified signer service".to_string(),
+                    ))
+                }
+                #[cfg(test)]
+                {
+                    let _ = verifiable;
+                    if !key_account.has_key() {
+                        return Ok(None);
+                    }
+                    let Some(key_pair) = key_account.get_key() else {
+                        return Ok(None);
+                    };
+                    key_pair
+                        .sign(&sign_data)
+                        .map(Some)
+                        .map_err(|err| internal_error(err.to_string()))
+                }
+            }
+        };
+
         let mut any_signed = false;
         let script_hashes = context.script_hashes.clone();
         for script_hash in script_hashes {
@@ -156,15 +210,17 @@ impl RpcServerWallet {
                         let Some(key_account) = wallet.get_account(&key_account_hash) else {
                             continue;
                         };
-                        if !key_account.has_key() || key_account.is_locked() {
+                        if key_account.is_locked() {
                             continue;
                         }
-                        let Some(key_pair) = key_account.get_key() else {
+                        let Some(signature) = sign_for_account(
+                            &context.verifiable,
+                            key_account_hash,
+                            key_account.as_ref(),
+                        )?
+                        else {
                             continue;
                         };
-                        let signature = key_pair
-                            .sign(&sign_data)
-                            .map_err(|err| internal_error(err.to_string()))?;
                         let added = context.add_signature(&contract, &point_bytes, signature)?;
                         if added {
                             m = m.saturating_sub(1);
@@ -175,20 +231,17 @@ impl RpcServerWallet {
                         }
                     }
                     continue;
-                } else if account.has_key()
-                    && let Some(contract) = account.contract().cloned()
-                    && let Some(key_pair) = account.get_key()
+                } else if let Some(contract) = account.contract().cloned()
+                    && ContractHelper::is_signature_contract(&contract.script)
                 {
-                    let signature = key_pair
-                        .sign(&sign_data)
-                        .map_err(|err| internal_error(err.to_string()))?;
-                    let added = context.add_signature(
-                        &contract,
-                        &key_pair.compressed_public_key(),
-                        signature,
-                    )?;
-                    any_signed |= added;
-                    continue;
+                    let pubkey_bytes = super::signing::signature_contract_pubkey(&contract.script)?;
+                    if let Some(signature) =
+                        sign_for_account(&context.verifiable, script_hash, account.as_ref())?
+                    {
+                        let added = context.add_signature(&contract, &pubkey_bytes, signature)?;
+                        any_signed |= added;
+                        continue;
+                    }
                 }
             }
 
@@ -208,53 +261,67 @@ impl RpcServerWallet {
         let message = required_csharp_string_arg(params, 0, "message")?;
         let avoid_signature_replay = parse_avoid_replay_arg(params, 1)?;
         let wallet = Self::require_wallet(server)?;
-
-        let mut salt_bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut salt_bytes);
-        let salt_hex = Hex::encode(salt_bytes);
-
-        let payload = build_message_payload(&salt_hex, &message)?;
-        let network = server.system().settings().network;
-        let sign_data = message_sign_data(&payload, network, avoid_signature_replay);
-
-        let mut signatures = Vec::new();
-        for account in wallet.get_accounts() {
-            if !account.has_key() || account.is_locked() {
-                continue;
-            }
-            let Some(contract) = account.contract() else {
-                continue;
-            };
-            if ContractHelper::is_multi_sig_contract(&contract.script) {
-                continue;
-            }
-            let Some(key_pair) = account.get_key() else {
-                continue;
-            };
-            let signature = key_pair
-                .sign(&sign_data)
-                .map_err(|err| internal_error(err.to_string()))?;
-            signatures.push(json!({
-                "address": account.address(),
-                "publickey": Hex::encode(key_pair.compressed_public_key()),
-                "signature": Hex::encode(signature),
-                "salt": salt_hex,
-            }));
+        if server.signer_runtime().is_some() {
+            return Err(RpcError::access_denied().with_data(
+                "signmsg is disabled while the unified signer service enforces transaction signing policies.",
+            ));
         }
+        #[cfg(not(test))]
+        {
+            let _ = (message, avoid_signature_replay, wallet);
+            Err(internal_error(
+                "RPC wallet signing requires the unified signer service".to_string(),
+            ))
+        }
+        #[cfg(test)]
+        {
+            let mut salt_bytes = [0u8; 16];
+            OsRng.fill_bytes(&mut salt_bytes);
+            let salt_hex = Hex::encode(salt_bytes);
 
-        let mode = if avoid_signature_replay {
-            "Sign(SHA256(network || Hash256(payload)))"
-        } else {
-            "Sign(payload)"
-        };
+            let payload = build_message_payload(&salt_hex, &message)?;
+            let network = server.system().settings().network;
+            let sign_data = message_sign_data(&payload, network, avoid_signature_replay);
 
-        Ok(json!({
-            "curve": "secp256r1",
-            "algorithm": "payload = 010001f0 + VarBytes(Salt + Message) + 0000",
-            "mode": mode,
-            "payload": Hex::encode(&payload),
-            "signatures": signatures,
-        }))
+            let mut signatures = Vec::new();
+            for account in wallet.get_accounts() {
+                if !account.has_key() || account.is_locked() {
+                    continue;
+                }
+                let Some(contract) = account.contract() else {
+                    continue;
+                };
+                if ContractHelper::is_multi_sig_contract(&contract.script) {
+                    continue;
+                }
+                let Some(key_pair) = account.get_key() else {
+                    continue;
+                };
+                let signature = key_pair
+                    .sign(&sign_data)
+                    .map_err(|err| internal_error(err.to_string()))?;
+                signatures.push(json!({
+                    "address": account.address(),
+                    "publickey": Hex::encode(key_pair.compressed_public_key()),
+                    "signature": Hex::encode(signature),
+                    "salt": salt_hex,
+                }));
+            }
+
+            let mode = if avoid_signature_replay {
+                "Sign(SHA256(network || Hash256(payload)))"
+            } else {
+                "Sign(payload)"
+            };
+
+            Ok(json!({
+                "curve": "secp256r1",
+                "algorithm": "payload = 010001f0 + VarBytes(Salt + Message) + 0000",
+                "mode": mode,
+                "payload": Hex::encode(&payload),
+                "signatures": signatures,
+            }))
+        }
     }
 
     /// Verifies a message signature created by `signmsg` (mirrors C# `RpcServer.Wallet.cs` `VerifyMsg`).

@@ -77,19 +77,38 @@ impl WsEventBridge {
     /// after `from_block`, preserving emission order.
     #[must_use]
     pub fn events_since_block_capped(&self, from_block: u32, max_events: usize) -> Vec<WsEvent> {
+        self.events_since_block_filtered(from_block, max_events, |_| true)
+    }
+
+    /// Returns at most `max_events` most recent buffered events recorded at or
+    /// after `from_block` matching `predicate`, preserving emission order.
+    ///
+    /// Scans in reverse so `predicate` filters before the cap is applied and
+    /// unsubscribed high-volume events never crowd out subscribed event types.
+    #[must_use]
+    pub fn events_since_block_filtered<F>(
+        &self,
+        from_block: u32,
+        max_events: usize,
+        mut predicate: F,
+    ) -> Vec<WsEvent>
+    where
+        F: FnMut(&WsEvent) -> bool,
+    {
         if max_events == 0 {
             return Vec::new();
         }
         let ring = self.replay.lock();
-        let mut matched: Vec<WsEvent> = ring
-            .entries
-            .iter()
-            .filter_map(|(h, ev)| (*h >= Some(from_block)).then_some(ev.clone()))
-            .collect();
-        if matched.len() > max_events {
-            let drain_count = matched.len() - max_events;
-            matched.drain(0..drain_count);
+        let mut matched: Vec<WsEvent> = Vec::with_capacity(max_events.min(ring.entries.len()));
+        for (h, ev) in ring.entries.iter().rev() {
+            if *h >= Some(from_block) && predicate(ev) {
+                matched.push(ev.clone());
+                if matched.len() >= max_events {
+                    break;
+                }
+            }
         }
+        matched.reverse();
         matched
     }
 
@@ -168,6 +187,35 @@ impl WsEventBridge {
         state: serde_json::Value,
     ) {
         let event = WsEvent::notification(contract, event_name, state);
+        self.record_event(Some(block_height), &event);
+        if let Err(e) = self.ws_sender.send(event) {
+            debug!("No WebSocket subscribers for notification event: {e}");
+        }
+    }
+
+    /// Publish a commit-correlated contract notification event carrying `tx_hash`,
+    /// `block_hash`, `block_height`, and `notification_index` for idempotent deposit
+    /// and event consumers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify_contract_event_detailed(
+        &self,
+        block_height: u32,
+        block_hash: Option<&UInt256>,
+        tx_hash: Option<&UInt256>,
+        notification_index: Option<u32>,
+        contract: &UInt160,
+        event_name: &str,
+        state: serde_json::Value,
+    ) {
+        let event = WsEvent::notification_detailed(
+            contract,
+            event_name,
+            state,
+            tx_hash,
+            block_hash,
+            Some(block_height),
+            notification_index,
+        );
         self.record_event(Some(block_height), &event);
         if let Err(e) = self.ws_sender.send(event) {
             debug!("No WebSocket subscribers for notification event: {e}");

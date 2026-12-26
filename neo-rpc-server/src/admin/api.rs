@@ -606,14 +606,10 @@ fn check_authorization(
     headers: &HeaderMap,
     remote: Option<SocketAddr>,
 ) -> Result<(), Box<Response>> {
-    let Some(header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
-        return Err(Box::new(json_error(
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid admin token".to_string(),
-        )));
-    };
     // Coalesce ALL X-Forwarded-For header lines in wire order so an attacker
     // cannot prepend a separate header line to spoof an arbitrary hop.
+    // Enforce `trusted_proxy` source validation BEFORE checking Authorization so
+    // direct requests bypassing the configured proxy always receive 403 Forbidden.
     let forwarded_joined = {
         let mut parts = headers
             .get_all("x-forwarded-for")
@@ -639,9 +635,17 @@ fn check_authorization(
             )));
         }
     };
+    let Some(header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return Err(Box::new(json_error(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid admin token".to_string(),
+        )));
+    };
+    // Route non-`Bearer ` Authorization headers through `auth.authorize` as a
+    // failed attempt so malformed headers are logged and rate-limited too.
     let decision = match header.strip_prefix("Bearer ") {
         Some(token) => auth.authorize(token, source),
-        None => AuthDecision::Rejected,
+        None => auth.authorize("", source),
     };
     match decision {
         AuthDecision::Authorized => Ok(()),

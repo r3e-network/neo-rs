@@ -44,7 +44,9 @@ pub(super) fn parse_signers_and_witnesses(
             } else {
                 Some(parse_witness(witness_token)?)
             }
-        } else if obj.contains_key("invocation") || obj.contains_key("verification") {
+        } else if obj.get("invocation").is_some_and(|v| !v.is_null())
+            || obj.get("verification").is_some_and(|v| !v.is_null())
+        {
             Some(parse_witness(entry)?)
         } else {
             None
@@ -188,6 +190,7 @@ fn parse_witness_script(
     limit_err: &str,
 ) -> Result<Vec<u8>, RpcError> {
     obj.get(key)
+        .filter(|t| !t.is_null())
         .map(|t| {
             let text = expect_string(t, type_err)?;
             let bytes = decode_trimmed_base64_text(&text, decode_err)?;

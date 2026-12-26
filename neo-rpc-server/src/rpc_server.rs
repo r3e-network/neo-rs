@@ -72,6 +72,76 @@ pub(crate) static RPC_ERR_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
     }
     counter
 });
+pub(crate) static RPC_CIDR_DENIED_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
+    let counter = Counter::new(
+        "neo_rpc_cidr_denied_total",
+        "Total RPC HTTP requests rejected by the peer IP/CIDR allowlist",
+    )
+    .unwrap_or_else(|_| {
+        Counter::new("neo_rpc_cidr_denied_total_invalid", "Invalid")
+            .expect("fallback counter creation should never fail")
+    });
+    if let Err(err) = prometheus::register(Box::new(counter.clone())) {
+        warn!("Failed to register neo_rpc_cidr_denied_total: {err}");
+    }
+    counter
+});
+pub(crate) static RPC_AUTH_FAILED_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
+    let counter = Counter::new(
+        "neo_rpc_auth_failed_total",
+        "Total RPC HTTP requests rejected for missing or invalid BasicAuth credentials",
+    )
+    .unwrap_or_else(|_| {
+        Counter::new("neo_rpc_auth_failed_total_invalid", "Invalid")
+            .expect("fallback counter creation should never fail")
+    });
+    if let Err(err) = prometheus::register(Box::new(counter.clone())) {
+        warn!("Failed to register neo_rpc_auth_failed_total: {err}");
+    }
+    counter
+});
+pub(crate) static RPC_DISABLED_METHOD_DENIED_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
+    let counter = Counter::new(
+        "neo_rpc_disabled_method_denied_total",
+        "Total JSON-RPC calls rejected because the requested method is disabled",
+    )
+    .unwrap_or_else(|_| {
+        Counter::new("neo_rpc_disabled_method_denied_total_invalid", "Invalid")
+            .expect("fallback counter creation should never fail")
+    });
+    if let Err(err) = prometheus::register(Box::new(counter.clone())) {
+        warn!("Failed to register neo_rpc_disabled_method_denied_total: {err}");
+    }
+    counter
+});
+pub(crate) static RPC_TX_ACCEPTED_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
+    let counter = Counter::new(
+        "neo_rpc_tx_accepted_total",
+        "Total raw transactions accepted via sendrawtransaction",
+    )
+    .unwrap_or_else(|_| {
+        Counter::new("neo_rpc_tx_accepted_total_invalid", "Invalid")
+            .expect("fallback counter creation should never fail")
+    });
+    if let Err(err) = prometheus::register(Box::new(counter.clone())) {
+        warn!("Failed to register neo_rpc_tx_accepted_total: {err}");
+    }
+    counter
+});
+pub(crate) static RPC_TX_REJECTED_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
+    let counter = Counter::new(
+        "neo_rpc_tx_rejected_total",
+        "Total raw transactions rejected via sendrawtransaction",
+    )
+    .unwrap_or_else(|_| {
+        Counter::new("neo_rpc_tx_rejected_total_invalid", "Invalid")
+            .expect("fallback counter creation should never fail")
+    });
+    if let Err(err) = prometheus::register(Box::new(counter.clone())) {
+        warn!("Failed to register neo_rpc_tx_rejected_total: {err}");
+    }
+    counter
+});
 
 /// Serves `routes` over HTTP/1 on the connections `connections` yields until
 /// `shutdown_rx` fires, then on each connection still open until the request
@@ -378,6 +448,12 @@ impl RpcServer {
     #[must_use]
     pub fn system(&self) -> Arc<NeoSystem> {
         Arc::clone(&self.system)
+    }
+
+    /// Borrows the attached [`NeoSystem`] without bumping its `Arc` refcount.
+    #[inline]
+    pub(crate) fn system_ref(&self) -> &NeoSystem {
+        &self.system
     }
 
     /// Returns the server's AI-Agent [`PolicyVault`](neo_keystore::signing::PolicyVault).
@@ -928,11 +1004,12 @@ impl RpcServer {
         params: &[serde_json::Value],
     ) -> Result<serde_json::Value, RpcError> {
         let method_key = crate::rpc_helpers::rpc_method_key(method);
-        if self
-            .settings
-            .disabled_methods
-            .iter()
-            .any(|disabled| disabled.eq_ignore_ascii_case(&method_key))
+        if !self.settings.disabled_methods.is_empty()
+            && self
+                .settings
+                .disabled_methods
+                .iter()
+                .any(|disabled| disabled.eq_ignore_ascii_case(&method_key))
         {
             return Err(RpcError::access_denied());
         }
@@ -961,5 +1038,10 @@ impl RpcServer {
     pub fn ensure_prometheus_metrics_registered() {
         let _ = std::sync::LazyLock::force(&RPC_REQ_TOTAL);
         let _ = std::sync::LazyLock::force(&RPC_ERR_TOTAL);
+        let _ = std::sync::LazyLock::force(&RPC_CIDR_DENIED_TOTAL);
+        let _ = std::sync::LazyLock::force(&RPC_AUTH_FAILED_TOTAL);
+        let _ = std::sync::LazyLock::force(&RPC_DISABLED_METHOD_DENIED_TOTAL);
+        let _ = std::sync::LazyLock::force(&RPC_TX_ACCEPTED_TOTAL);
+        let _ = std::sync::LazyLock::force(&RPC_TX_REJECTED_TOTAL);
     }
 }

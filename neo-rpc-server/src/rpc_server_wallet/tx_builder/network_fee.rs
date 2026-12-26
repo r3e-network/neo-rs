@@ -83,6 +83,7 @@ fn calculate_network_fee_impl(
     account_script: Option<&AccountScriptResolver<'_>>,
     max_execution_cost: i64,
 ) -> Result<i64, String> {
+    let deadline = std::time::Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT;
     // `Transaction::script_hashes_for_verifying` is exactly its signer accounts
     // (see `neo_execution::ledger::validation::resolver`); use the protocol accessor
     // directly so `neo-wallets` need not depend on `neo-ledger`.
@@ -180,6 +181,7 @@ fn calculate_network_fee_impl(
                 default_native_services(),
             )
             .map_err(|e| e.to_string())?;
+            engine.set_execution_deadline(Some(deadline));
 
             engine
                 .load_contract_method(contract, method, CallFlags::READ_ONLY)

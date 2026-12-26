@@ -17,8 +17,10 @@ use super::{build_http_response, error_response, max_post_body_len};
 use crate::client_identity;
 use crate::middleware::{GovernorRateLimiter, RateLimitConfig};
 use crate::rpc_error::RpcError;
-use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL};
-use crate::rpc_server_settings::RpcServerConfig;
+use crate::rpc_server::{
+    RPC_AUTH_FAILED_TOTAL, RPC_CIDR_DENIED_TOTAL, RPC_ERR_TOTAL, RPC_REQ_TOTAL,
+};
+use crate::rpc_server_settings::{IpCidr, RpcServerConfig, ip_matches_allowlist};
 use axum::response::Response as HttpResponse;
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
@@ -163,6 +165,10 @@ pub(crate) struct HttpGate {
     /// flood strike telemetry.
     rate_limiter: Option<Arc<GovernorRateLimiter>>,
     cors: Option<CorsConfig>,
+    /// `None` when no allowlist is configured (all peers permitted);
+    /// `Some(cidrs)` when enforced fail-closed (an empty `Vec` denies every peer,
+    /// including when a non-empty allowlist failed to parse).
+    allowed_ips: Option<Vec<IpCidr>>,
     body: BodyLimits,
 }
 
@@ -171,11 +177,27 @@ impl HttpGate {
         let admission = settings
             .admission_rate_limit()
             .map(|(max_rps, burst)| GovernorRateLimiter::new(RateLimitConfig { max_rps, burst }));
+        let allowed_ips = if settings.allowed_ips.is_empty() {
+            None
+        } else {
+            match settings.parsed_allowed_ips() {
+                Ok(cidrs) => Some(cidrs),
+                Err(err) => {
+                    tracing::error!(
+                        target: "neo::rpc::security",
+                        %err,
+                        "invalid rpc allowed_ips; failing closed (denying all RPC peers)"
+                    );
+                    Some(Vec::new())
+                }
+            }
+        };
         Self {
             auth,
             admission,
             rate_limiter: None,
             cors: CorsConfig::from_settings_quiet(settings),
+            allowed_ips,
             body: BodyLimits {
                 max_len: max_post_body_len(settings),
                 total: settings.request_body_timeout_duration(),
@@ -276,12 +298,28 @@ impl HttpGate {
 
     /// Decides from the request head alone whether to refuse the request.
     fn refuse<B>(&self, peer: IpAddr, request: &Request<B>) -> Option<HttpResponse> {
+        let origin = request.headers().get(ORIGIN);
+        // Fail-closed IP / CIDR allowlist runs before CORS, rate limiting,
+        // authentication, or body reads so unauthorized peers cannot probe or
+        // consume resources.
+        if let Some(allowlist) = &self.allowed_ips
+            && (allowlist.is_empty() || !ip_matches_allowlist(peer, allowlist))
+        {
+            RPC_CIDR_DENIED_TOTAL.inc();
+            tracing::warn!(
+                target: "neo::rpc::security",
+                peer = %peer,
+                path = %request.uri().path(),
+                "RPC request rejected by IP/CIDR allowlist"
+            );
+            return Some(self.refusal(RpcError::access_denied(), StatusCode::FORBIDDEN, origin));
+        }
+
         // A CORS preflight carries neither credentials nor a body; its route
         // answers it without doing any work on behalf of the client.
         if request.method() == Method::OPTIONS {
             return None;
         }
-        let origin = request.headers().get(ORIGIN);
 
         if let Some(shared) = &self.rate_limiter
             && shared.is_ip_throttled(&peer)
@@ -315,6 +353,14 @@ impl HttpGate {
         if verify_basic_auth(header, auth) {
             return None;
         }
+        RPC_AUTH_FAILED_TOTAL.inc();
+        tracing::warn!(
+            target: "neo::rpc::security",
+            peer = %peer,
+            path = %request.uri().path(),
+            has_auth_header = header.is_some(),
+            "RPC request rejected: invalid or missing BasicAuth credentials"
+        );
         Some(self.refusal(RpcError::access_denied(), StatusCode::UNAUTHORIZED, origin))
     }
 

@@ -987,166 +987,189 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
     prefix[0] = (standard.prefixes)().0;
     prefix[1..].copy_from_slice(script_hash.as_byte_slice());
     // Collect bounded rows from the tracker store and drop its snapshot
-    // immediately so two MDBX read transactions are never held across VM calls.
-    let raw_balances: Vec<(Vec<u8>, Vec<u8>)> = {
-        let tracker = service.store().try_snapshot().map_err(internal_error)?;
-        tracker_rows(
-            tracker.as_ref(),
-            &prefix,
-            SeekDirection::Forward,
-            None,
-            max_results,
-        )
-        .collect()
-    };
-    if raw_balances.is_empty() {
-        return Ok((script_hash, Vec::new()));
-    }
-
-    let mut chain_snapshot = Some(system.store().try_snapshot().map_err(internal_error)?);
-    let view = chain_snapshot.as_ref().and_then(|s| s.pinned_rpc_view());
+    // Page through the tracker store in bounded chunks, dropping the tracker
+    // snapshot before any chain/VM work on each page so two MDBX read
+    // transactions are never held across VM calls and spam accounts cannot
+    // force an unbounded `.collect()` into RAM.
+    const BALANCE_SCAN_PAGE: usize = 64;
+    let mut cursor: Option<Vec<u8>> = None;
+    let mut chain_snapshot: Option<Arc<dyn StoreSnapshot>> = None;
+    let mut view = None;
     let mut chain_cache: Option<StoreCache> = None;
     let mut assets: BTreeMap<[u8; UInt160::LENGTH], Option<RawAssetBalances>> = BTreeMap::new();
     let mut last_missing = None;
     let mut remaining = max_results;
     let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(10);
-    for (raw_key, raw_value) in raw_balances {
-        let key = K::deserialize(&mut MemoryReader::new(&raw_key[1..]))
-            .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
-        let mut reader = MemoryReader::new(&raw_value);
-        let (amount, last_updated_block) =
-            TokenBalance::read_parts(&mut reader).map_err(|_| balance_decode_error(&reader))?;
-        let asset = key.asset();
-        if K::COUNT_TOKENS && last_missing == Some(asset) {
-            continue;
+
+    'pages: loop {
+        if remaining == 0 || remaining_vm_gas <= 0 {
+            break;
         }
-        let row = match assets.entry(asset.as_bytes()) {
-            Entry::Occupied(row) => row.into_mut(),
-            Entry::Vacant(row) => {
-                if remaining_vm_gas <= 0 {
-                    break;
-                }
-                let can_use_view_cache = view.is_some() && remaining_vm_gas >= TEST_MODE_GAS;
-                let cached = if can_use_view_cache {
-                    server
-                        .asset_metadata_cache
-                        .get(view.expect("verified Some"), &asset)
-                } else {
-                    None
-                };
-                let metadata: Option<RawAssetBalances> = match cached {
-                    Some(CachedAssetMetadata::Absent) => {
-                        last_missing = Some(asset);
-                        continue;
+        let page = {
+            let tracker = service.store().try_snapshot().map_err(internal_error)?;
+            tracker.seek_limited_bytes(
+                Some(&prefix),
+                cursor.as_deref(),
+                SeekDirection::Forward,
+                BALANCE_SCAN_PAGE,
+            )
+        };
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        cursor = page.last().map(|(key, _)| key.clone());
+
+        if chain_snapshot.is_none() && chain_cache.is_none() {
+            let snap = system.store().try_snapshot().map_err(internal_error)?;
+            view = snap.pinned_rpc_view();
+            chain_snapshot = Some(snap);
+        }
+
+        for (raw_key, raw_value) in page {
+            let key = K::deserialize(&mut MemoryReader::new(&raw_key[1..]))
+                .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
+            let mut reader = MemoryReader::new(&raw_value);
+            let (amount, last_updated_block) =
+                TokenBalance::read_parts(&mut reader).map_err(|_| balance_decode_error(&reader))?;
+            let asset = key.asset();
+            if K::COUNT_TOKENS && last_missing == Some(asset) {
+                continue;
+            }
+            let row = match assets.entry(asset.as_bytes()) {
+                Entry::Occupied(row) => row.into_mut(),
+                Entry::Vacant(row) => {
+                    if remaining_vm_gas <= 0 {
+                        break 'pages;
                     }
-                    Some(CachedAssetMetadata::MetadataFailed { fee_consumed }) => {
-                        remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
+                    let can_use_view_cache = view.is_some() && remaining_vm_gas >= TEST_MODE_GAS;
+                    let cached = if can_use_view_cache {
+                        server
+                            .asset_metadata_cache
+                            .get(view.expect("verified Some"), &asset)
+                    } else {
                         None
-                    }
-                    Some(CachedAssetMetadata::Present { head, fee_consumed }) => {
-                        remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
-                        Some(RawAssetBalances {
-                            head,
-                            entries: Vec::new(),
-                        })
-                    }
-                    None => {
-                        let chain = chain_cache.get_or_insert_with(|| {
-                            StoreCache::new_from_snapshot_with_config(
-                                chain_snapshot
-                                    .take()
-                                    .expect("chain_snapshot moved once into StoreCache"),
-                                DataCacheConfig {
-                                    enable_hot_key_cache: false,
-                                    track_reads_in_write_cache: false,
-                                    ..DataCacheConfig::default()
-                                },
-                            )
-                        });
-                        let snapshot = chain.data_cache();
-                        let context = BalanceContext::new(snapshot);
-                        let gas_before = remaining_vm_gas;
-                        let Some(deployment) = balance_deployment(server, snapshot, &asset)? else {
+                    };
+                    let metadata: Option<RawAssetBalances> = match cached {
+                        Some(CachedAssetMetadata::Absent) => {
+                            last_missing = Some(asset);
+                            continue;
+                        }
+                        Some(CachedAssetMetadata::MetadataFailed { fee_consumed }) => {
+                            remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
+                            None
+                        }
+                        Some(CachedAssetMetadata::Present { head, fee_consumed }) => {
+                            remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
+                            Some(RawAssetBalances {
+                                head,
+                                entries: Vec::new(),
+                            })
+                        }
+                        None => {
+                            let chain = chain_cache.get_or_insert_with(|| {
+                                StoreCache::new_from_snapshot_with_config(
+                                    chain_snapshot
+                                        .take()
+                                        .expect("chain_snapshot moved once into StoreCache"),
+                                    DataCacheConfig {
+                                        enable_hot_key_cache: false,
+                                        track_reads_in_write_cache: false,
+                                        ..DataCacheConfig::default()
+                                    },
+                                )
+                            });
+                            let snapshot = chain.data_cache();
+                            let context = BalanceContext::new(snapshot);
+                            let gas_before = remaining_vm_gas;
+                            let Some(deployment) = balance_deployment(server, snapshot, &asset)?
+                            else {
+                                if can_use_view_cache {
+                                    server.asset_metadata_cache.insert(
+                                        view.expect("verified Some"),
+                                        asset,
+                                        CachedAssetMetadata::Absent,
+                                    );
+                                }
+                                last_missing = Some(asset);
+                                continue;
+                            };
+                            let row_opt = if deployment.contract().hash != asset
+                                && (asset == GasToken::contract_hash()
+                                    || asset == NeoToken::contract_hash())
+                            {
+                                None
+                            } else {
+                                asset_row_deployment(
+                                    &context,
+                                    settings,
+                                    &asset,
+                                    deployment,
+                                    &mut remaining_vm_gas,
+                                )
+                            };
+                            let head_opt = row_opt.map(|r| {
+                                let name = r
+                                    .head
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let symbol = r
+                                    .head
+                                    .get("symbol")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned);
+                                let decimals = r
+                                    .head
+                                    .get("decimals")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                CachedAssetHead::new(asset, name, symbol, decimals)
+                            });
                             if can_use_view_cache {
+                                let fee_consumed =
+                                    gas_before.saturating_sub(remaining_vm_gas).max(0);
+                                let entry = match &head_opt {
+                                    Some(head) => CachedAssetMetadata::Present {
+                                        head: Arc::clone(head),
+                                        fee_consumed,
+                                    },
+                                    None => CachedAssetMetadata::MetadataFailed { fee_consumed },
+                                };
                                 server.asset_metadata_cache.insert(
                                     view.expect("verified Some"),
                                     asset,
-                                    CachedAssetMetadata::Absent,
+                                    entry,
                                 );
                             }
-                            last_missing = Some(asset);
-                            continue;
-                        };
-                        let row_opt = if deployment.contract().hash != asset
-                            && (asset == GasToken::contract_hash()
-                                || asset == NeoToken::contract_hash())
-                        {
-                            None
-                        } else {
-                            asset_row_deployment(
-                                &context,
-                                settings,
-                                &asset,
-                                deployment,
-                                &mut remaining_vm_gas,
-                            )
-                        };
-                        let head_opt = row_opt.map(|r| {
-                            let name = r
-                                .head
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let symbol = r
-                                .head
-                                .get("symbol")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
-                            let decimals = r
-                                .head
-                                .get("decimals")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            CachedAssetHead::new(asset, name, symbol, decimals)
-                        });
-                        if can_use_view_cache {
-                            let fee_consumed = gas_before.saturating_sub(remaining_vm_gas).max(0);
-                            let entry = match &head_opt {
-                                Some(head) => CachedAssetMetadata::Present {
-                                    head: Arc::clone(head),
-                                    fee_consumed,
-                                },
-                                None => CachedAssetMetadata::MetadataFailed { fee_consumed },
-                            };
-                            server.asset_metadata_cache.insert(
-                                view.expect("verified Some"),
-                                asset,
-                                entry,
-                            );
+                            head_opt.map(|head| RawAssetBalances {
+                                head,
+                                entries: Vec::new(),
+                            })
                         }
-                        head_opt.map(|head| RawAssetBalances {
-                            head,
-                            entries: Vec::new(),
-                        })
+                    };
+                    if metadata.is_none() && !K::COUNT_TOKENS {
+                        continue;
                     }
-                };
-                if metadata.is_none() && !K::COUNT_TOKENS {
-                    continue;
+                    row.insert(metadata)
                 }
-                row.insert(metadata)
+            };
+            if let Some(row) = row {
+                row.entries.push(RawBalanceEntry {
+                    amount_le: amount.to_vec(),
+                    last_updated_block,
+                    token_id: key.token_id(),
+                });
             }
-        };
-        if let Some(row) = row {
-            row.entries.push(RawBalanceEntry {
-                amount_le: amount.to_vec(),
-                last_updated_block,
-                token_id: key.token_id(),
-            });
+            remaining -= 1;
+            if remaining == 0 {
+                break 'pages;
+            }
         }
-        remaining -= 1;
-        if remaining == 0 {
+
+        if page_len < BALANCE_SCAN_PAGE {
             break;
         }
     }
@@ -1196,6 +1219,298 @@ pub(super) fn asset_balances<K: BalanceKey>(
         })
         .collect();
     Ok((script_hash, converted))
+}
+
+/// Result of a single-snapshot multi-address NEP-17 balance reconciliation.
+pub(crate) struct BatchNep17BalancesSnapshot {
+    pub block_index: u32,
+    pub block_hash: Option<neo_primitives::UInt256>,
+    pub state_root_hash: Option<neo_primitives::UInt256>,
+    pub state_root_validated: Option<bool>,
+    pub tracker_indexed_height: Option<u32>,
+    pub height_consistent: bool,
+    /// `(script_hash, nep17_balances, unclaimed_gas_datoshi)`.
+    pub accounts: Vec<(UInt160, Vec<Value>, String)>,
+}
+
+/// Reads NEP-17 balances for every account in `addresses` from **one**
+/// `TokensTracker` snapshot and resolves all asset metadata from **one**
+/// chain snapshot (sharing `server.asset_metadata_cache`), guaranteeing zero
+/// cross-block skew for exchange Proof-of-Reserves and sweep reconciliation.
+pub(crate) fn nep17_balances_batch_snapshot(
+    server: &RpcServer,
+    addresses: &[UInt160],
+) -> Result<BatchNep17BalancesSnapshot, RpcError> {
+    use neo_execution::native::ledger_contract::LedgerContract;
+    use neo_storage::persistence::StoreCache;
+    use neo_storage::persistence::data_cache::DataCacheConfig;
+
+    let service = tracker_service(server)?;
+    if service.is_disabled() {
+        return Err(internal_error(
+            "TokensTracker service is disabled after an indexing error",
+        ));
+    }
+    if !service.settings().enabled_nep17() {
+        return Err(RpcError::method_not_found().with_data("getnep17balances"));
+    }
+
+    let system = server.system();
+    let settings = system.settings();
+    let max_results = service.settings().max_results as usize;
+    let balance_prefix = Nep17Tracker::rpc_prefixes().0;
+
+    // 1. Deduplicate addresses before scanning MDBX (preserving exact caller
+    // ordering on output), read every unique account's raw balance rows from
+    // one tracker snapshot, and drop the snapshot before opening the chain
+    // snapshot (prevents holding two MDBX read transactions across VM calls).
+    let mut unique_hashes: Vec<UInt160> = Vec::with_capacity(addresses.len());
+    let mut seen_hashes: std::collections::HashSet<UInt160> =
+        std::collections::HashSet::with_capacity(addresses.len());
+    for &script_hash in addresses {
+        if seen_hashes.insert(script_hash) {
+            unique_hashes.push(script_hash);
+        }
+    }
+    let mut raw_per_unique: Vec<(UInt160, Vec<(Vec<u8>, Vec<u8>)>)> =
+        Vec::with_capacity(unique_hashes.len());
+    // Capture the tracker height watermark from the exact same snapshot used to
+    // read balances so Proof-of-Reserves responses never exhibit cross-block skew.
+    let tracker_indexed_height = {
+        let tracker = service.store().try_snapshot().map_err(internal_error)?;
+        let snapshot_height =
+            crate::tokens_tracker::TrackerBase::load_persisted_height_from_snapshot(
+                tracker.as_ref(),
+            );
+        if max_results > 0 {
+            let per_account_scan_cap = max_results.saturating_mul(16).clamp(1024, 16_384);
+            let mut prefix = [0u8; 1 + UInt160::LENGTH];
+            prefix[0] = balance_prefix;
+            for &script_hash in &unique_hashes {
+                prefix[1..].copy_from_slice(script_hash.as_byte_slice());
+                let rows = tracker_rows(
+                    tracker.as_ref(),
+                    &prefix,
+                    SeekDirection::Forward,
+                    None,
+                    max_results,
+                )
+                .take(per_account_scan_cap)
+                .collect();
+                raw_per_unique.push((script_hash, rows));
+            }
+        } else {
+            for &script_hash in &unique_hashes {
+                raw_per_unique.push((script_hash, Vec::new()));
+            }
+        }
+        snapshot_height.or_else(|| service.last_indexed_height())
+    };
+
+    // 2. Pin one chain snapshot for tip height/hash + shared asset metadata resolution.
+    let chain_snapshot = system.store().try_snapshot().map_err(internal_error)?;
+    let view = chain_snapshot.pinned_rpc_view();
+    let chain_cache = StoreCache::new_from_snapshot_with_config(
+        chain_snapshot,
+        DataCacheConfig {
+            enable_hot_key_cache: false,
+            track_reads_in_write_cache: false,
+            ..DataCacheConfig::default()
+        },
+    );
+    let ledger = LedgerContract::new();
+    let block_index = ledger.current_index(&chain_cache).map_err(internal_error)?;
+    let block_hash = ledger
+        .get_block_hash_by_index(&chain_cache, block_index)
+        .map_err(internal_error)?;
+    let (state_root_hash, state_root_validated) =
+        match neo_system::state_service::commit_handlers::read_validated_state_root_record(
+            &chain_cache,
+            block_index,
+        )
+        .ok()
+        .flatten()
+        {
+            Some(root) => (Some(root.root_hash), Some(true)),
+            None => match neo_system::state_service::commit_handlers::read_state_root_record(
+                &chain_cache,
+                block_index,
+            )
+            .ok()
+            .flatten()
+            {
+                Some(root) => (Some(root.root_hash), Some(false)),
+                None => (None, None),
+            },
+        };
+    let height_consistent = tracker_indexed_height == Some(block_index);
+    let neo_token = NeoToken::new();
+    let unclaimed_end_height = block_index.wrapping_add(1);
+
+    let snapshot = chain_cache.data_cache();
+    let context = BalanceContext::new(snapshot);
+    let mut local_heads: std::collections::HashMap<UInt160, Option<Arc<CachedAssetHead>>> =
+        std::collections::HashMap::new();
+    let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(20);
+    let mut resolved_by_account: std::collections::HashMap<UInt160, (Vec<Value>, String)> =
+        std::collections::HashMap::with_capacity(raw_per_unique.len());
+
+    for (script_hash, raw_balances) in raw_per_unique {
+        let mut balances = Vec::with_capacity(raw_balances.len());
+        for (raw_key, raw_value) in raw_balances {
+            let key = Nep17BalanceKey::deserialize(&mut MemoryReader::new(&raw_key[1..]))
+                .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
+            let mut reader = MemoryReader::new(&raw_value);
+            let (amount, last_updated_block) =
+                TokenBalance::read_parts(&mut reader).map_err(|_| balance_decode_error(&reader))?;
+            let asset = key.asset_script_hash;
+
+            let head_opt = if let Some(cached) = local_heads.get(&asset) {
+                cached.clone()
+            } else {
+                let can_use_view_cache = view.is_some() && remaining_vm_gas >= TEST_MODE_GAS;
+                let view_cached = if can_use_view_cache {
+                    server
+                        .asset_metadata_cache
+                        .get(view.expect("verified Some"), &asset)
+                } else {
+                    None
+                };
+                let resolved = match view_cached {
+                    Some(CachedAssetMetadata::Absent) => None,
+                    Some(CachedAssetMetadata::MetadataFailed { fee_consumed }) => {
+                        remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
+                        None
+                    }
+                    Some(CachedAssetMetadata::Present { head, fee_consumed }) => {
+                        remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
+                        Some(head)
+                    }
+                    None if remaining_vm_gas <= 0 => {
+                        return Err(internal_error(
+                            "VM metadata gas budget exhausted during batch balance reconciliation; split the address batch",
+                        ));
+                    }
+                    None => {
+                        let gas_before = remaining_vm_gas;
+                        match balance_deployment(server, snapshot, &asset)? {
+                            None => {
+                                if can_use_view_cache {
+                                    server.asset_metadata_cache.insert(
+                                        view.expect("verified Some"),
+                                        asset,
+                                        CachedAssetMetadata::Absent,
+                                    );
+                                }
+                                None
+                            }
+                            Some(deployment) => {
+                                let row_opt = if deployment.contract().hash != asset
+                                    && (asset == GasToken::contract_hash()
+                                        || asset == NeoToken::contract_hash())
+                                {
+                                    None
+                                } else {
+                                    asset_row_deployment(
+                                        &context,
+                                        settings,
+                                        &asset,
+                                        deployment,
+                                        &mut remaining_vm_gas,
+                                    )
+                                };
+                                let head_opt = row_opt.map(|r| {
+                                    let name = r
+                                        .head
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let symbol = r
+                                        .head
+                                        .get("symbol")
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned);
+                                    let decimals = r
+                                        .head
+                                        .get("decimals")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    CachedAssetHead::new(asset, name, symbol, decimals)
+                                });
+                                if can_use_view_cache {
+                                    let fee_consumed =
+                                        gas_before.saturating_sub(remaining_vm_gas).max(0);
+                                    let entry = match &head_opt {
+                                        Some(head) => CachedAssetMetadata::Present {
+                                            head: Arc::clone(head),
+                                            fee_consumed,
+                                        },
+                                        None => {
+                                            CachedAssetMetadata::MetadataFailed { fee_consumed }
+                                        }
+                                    };
+                                    server.asset_metadata_cache.insert(
+                                        view.expect("verified Some"),
+                                        asset,
+                                        entry,
+                                    );
+                                }
+                                head_opt
+                            }
+                        }
+                    }
+                };
+                local_heads.insert(asset, resolved.clone());
+                resolved
+            };
+
+            let Some(head) = head_opt else {
+                continue;
+            };
+            let mut amount_str = Vec::with_capacity(32);
+            write_signed_le_decimal(amount, &mut amount_str);
+            balances.push(json!({
+                "assethash": head.asset.to_string(),
+                "name": head.name,
+                "symbol": head.symbol,
+                "decimals": head.decimals,
+                "amount": String::from_utf8(amount_str).expect("ASCII decimal"),
+                "lastupdatedblock": last_updated_block,
+            }));
+            if balances.len() >= max_results {
+                break;
+            }
+        }
+        let unclaimed_gas = neo_token
+            .unclaimed_gas(&chain_cache, &script_hash, unclaimed_end_height)
+            .map_err(|err| internal_error(err.to_string()))?
+            .to_string();
+        resolved_by_account.insert(script_hash, (balances, unclaimed_gas));
+    }
+    drop(chain_cache);
+
+    let accounts_out = addresses
+        .iter()
+        .map(|&script_hash| {
+            let (balances, unclaimed_gas) = resolved_by_account
+                .get(&script_hash)
+                .cloned()
+                .unwrap_or_else(|| (Vec::new(), "0".to_string()));
+            (script_hash, balances, unclaimed_gas)
+        })
+        .collect();
+
+    Ok(BatchNep17BalancesSnapshot {
+        block_index,
+        block_hash,
+        state_root_hash,
+        state_root_validated,
+        tracker_indexed_height,
+        height_consistent,
+        accounts: accounts_out,
+    })
 }
 
 #[cfg(test)]

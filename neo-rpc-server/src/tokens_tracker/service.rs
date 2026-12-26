@@ -10,6 +10,7 @@ use num_bigint::BigInt;
 use num_traits::Zero;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{Nep11Tracker, Nep17Tracker, TokensTracker, TokensTrackerSettings, TrackerBase};
 
@@ -19,6 +20,8 @@ pub struct TokensTrackerService {
     settings: TokensTrackerSettings,
     store: Arc<dyn Store>,
     runtime: Option<Arc<TokensTracker>>,
+    external_indexed_height: Arc<AtomicU64>,
+    watermark_loaded: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for TokensTrackerService {
@@ -37,6 +40,8 @@ impl TokensTrackerService {
             settings,
             store,
             runtime: None,
+            external_indexed_height: Arc::new(AtomicU64::new(0)),
+            watermark_loaded: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -50,7 +55,56 @@ impl TokensTrackerService {
             settings,
             store,
             runtime: Some(runtime),
+            external_indexed_height: Arc::new(AtomicU64::new(0)),
+            watermark_loaded: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Returns `true` when the attached runtime disabled itself after an error.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.is_disabled())
+    }
+
+    /// Returns total tracker commit/persist errors observed by the attached runtime.
+    #[must_use]
+    pub fn error_count(&self) -> u64 {
+        self.runtime
+            .as_ref()
+            .map_or(0, |runtime| runtime.error_count())
+    }
+
+    /// Returns the highest block height indexed by either the live runtime or
+    /// external replay/bootstrap commits, if known.
+    #[must_use]
+    pub fn last_indexed_height(&self) -> Option<u32> {
+        if !self.watermark_loaded.swap(true, Ordering::AcqRel)
+            && let Some(persisted) = TrackerBase::load_persisted_height(self.store.as_ref())
+        {
+            self.record_external_indexed_height(persisted);
+        }
+        let live = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.last_indexed_height());
+        let external = self
+            .external_indexed_height
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+            .and_then(|h| u32::try_from(h).ok());
+        match (live, external) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn record_external_indexed_height(&self, height: u32) {
+        self.external_indexed_height
+            .fetch_max(u64::from(height) + 1, Ordering::AcqRel);
     }
 
     /// Returns the tracker settings in effect.
@@ -66,6 +120,43 @@ impl TokensTrackerService {
     /// Flushes the underlying token tracker store to disk.
     pub fn flush(&self) {
         self.store.flush();
+    }
+
+    /// Wipes every persisted key from the token tracker store, flushes durably,
+    /// and resets in-memory indexed height watermarks (used on NCSP rollback).
+    pub fn reset_store_after_rollback(&self) -> Result<(), String> {
+        let keys: Vec<Vec<u8>> = {
+            let snapshot = self.store.snapshot();
+            neo_storage::persistence::ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::find(
+                snapshot.as_ref(),
+                None,
+                SeekDirection::Forward,
+            )
+            .map(|(k, _)| k)
+            .collect()
+        };
+        for chunk in keys.chunks(4096) {
+            let mut snapshot = self.store.snapshot();
+            with_exclusive_snapshot(&mut snapshot, "TokensTracker wipe", |snap| {
+                for key in chunk {
+                    neo_storage::persistence::WriteStore::delete(snap, key.clone())
+                        .map_err(|e| format!("delete TokensTracker key: {e}"))?;
+                }
+                snap.try_commit()
+                    .map_err(|e| format!("commit TokensTracker wipe: {e}"))
+            })?;
+        }
+        match self.store.try_flush_durable() {
+            Ok(()) => {}
+            Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
+            Err(e) => return Err(format!("durable flush wiped TokensTracker store: {e}")),
+        }
+        self.external_indexed_height.store(0, Ordering::Release);
+        self.watermark_loaded.store(false, Ordering::Release);
+        if let Some(runtime) = &self.runtime {
+            runtime.reset_indexed_height();
+        }
+        Ok(())
     }
 
     /// Begins a multi-block batch commit session on the attached tracker runtime.
@@ -96,7 +187,7 @@ impl TokensTrackerService {
         &self,
         deltas: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) -> Result<(), String> {
-        self.apply_deltas(deltas, None)
+        self.apply_deltas(deltas, None, None)
     }
 
     /// Apply one ordered replay range. Even a range with no transfers can
@@ -111,13 +202,16 @@ impl TokensTrackerService {
             .retention_blocks
             .filter(|&w| w > 0 && self.settings.track_history)
             .and_then(|w| end_height.checked_sub(w));
-        self.apply_deltas(deltas, cutoff)
+        self.apply_deltas(deltas, cutoff, Some(end_height))?;
+        self.record_external_indexed_height(end_height);
+        Ok(())
     }
 
     fn apply_deltas(
         &self,
         deltas: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
         cutoff: Option<u32>,
+        watermark_height: Option<u32>,
     ) -> Result<(), String> {
         const TRANSFER_MIN_KEY_LEN: usize = 1 + UInt160::LENGTH + 8 + UInt160::LENGTH + 4;
         let nep11_prefixes = self.settings.enabled_nep11().then(|| {
@@ -142,7 +236,7 @@ impl TokensTrackerService {
                 || nep17_prefixes.is_some_and(|(s, r)| p == s || p == r)
         };
         let has_deltas = !deltas.is_empty();
-        if !has_deltas && cutoff.is_none() {
+        if !has_deltas && cutoff.is_none() && watermark_height.is_none() {
             return Ok(());
         }
         let mut touched_accounts: std::collections::HashSet<(u8, [u8; UInt160::LENGTH])> =
@@ -174,7 +268,7 @@ impl TokensTrackerService {
             if let Some(cutoff) = cutoff {
                 let pruned =
                     TrackerBase::prune_history(snap, cutoff, |tag| tags.contains(&Some(tag)))?;
-                if !has_deltas && !pruned {
+                if !has_deltas && !pruned && watermark_height.is_none() {
                     return Ok(());
                 }
             }
@@ -184,6 +278,9 @@ impl TokensTrackerService {
                 for (prefix, user) in &touched_accounts {
                     TrackerBase::prune_account_transfers(snap, *prefix, user, limit)?;
                 }
+            }
+            if let Some(height) = watermark_height {
+                TrackerBase::write_persisted_height(snap, height)?;
             }
             snap.try_commit()
                 .map_err(|err| format!("tokens tracker external commit failed: {err}"))
@@ -401,45 +498,49 @@ impl TokensTrackerService {
             .store
             .try_snapshot()
             .map_err(|err| format!("tokens tracker bootstrap snapshot failed: {err}"))?;
-        with_exclusive_snapshot(&mut store_snap, "tokens tracker native bootstrap", |snap| {
-            let mut changed = match imported {
-                Some(accounts) => remove_absent_balances(snap, accounts)?,
-                None => false,
-            };
-            let mut count = 0;
-            for (account, asset, balance) in rows {
-                let key = Nep17BalanceKey::new(account, asset);
-                let mut writer = BinaryWriter::with_capacity(1 + key.size());
-                writer
-                    .write_u8(Nep17Tracker::rpc_prefixes().0)
-                    .and_then(|()| key.serialize(&mut writer))
-                    .map_err(|err| err.to_string())?;
-                if balance.is_zero() {
-                    let key = writer.into_bytes();
-                    if snap.has_record_bytes(&key) {
-                        snap.delete(key).map_err(|err| {
-                            format!("tokens tracker bootstrap delete failed: {err}")
-                        })?;
-                        changed = true;
+        let count =
+            with_exclusive_snapshot(&mut store_snap, "tokens tracker native bootstrap", |snap| {
+                let mut changed = match imported {
+                    Some(accounts) => remove_absent_balances(snap, accounts)?,
+                    None => false,
+                };
+                let mut count = 0;
+                for (account, asset, balance) in rows {
+                    let key = Nep17BalanceKey::new(account, asset);
+                    let mut writer = BinaryWriter::with_capacity(1 + key.size());
+                    writer
+                        .write_u8(Nep17Tracker::rpc_prefixes().0)
+                        .and_then(|()| key.serialize(&mut writer))
+                        .map_err(|err| err.to_string())?;
+                    if balance.is_zero() {
+                        let key = writer.into_bytes();
+                        if snap.has_record_bytes(&key) {
+                            snap.delete(key).map_err(|err| {
+                                format!("tokens tracker bootstrap delete failed: {err}")
+                            })?;
+                            changed = true;
+                        }
+                        continue;
                     }
-                    continue;
+                    let raw_val = TokenBalance {
+                        balance,
+                        last_updated_block: tip_height,
+                    }
+                    .to_array()
+                    .map_err(|err| err.to_string())?;
+                    snap.put(writer.into_bytes(), raw_val)
+                        .map_err(|err| format!("tokens tracker bootstrap put failed: {err}"))?;
+                    count += 1;
                 }
-                let raw_val = TokenBalance {
-                    balance,
-                    last_updated_block: tip_height,
+                if changed || count != 0 {
+                    TrackerBase::write_persisted_height(snap, tip_height)?;
+                    snap.try_commit()
+                        .map_err(|err| format!("tokens tracker bootstrap commit failed: {err}"))?;
                 }
-                .to_array()
-                .map_err(|err| err.to_string())?;
-                snap.put(writer.into_bytes(), raw_val)
-                    .map_err(|err| format!("tokens tracker bootstrap put failed: {err}"))?;
-                count += 1;
-            }
-            if changed || count != 0 {
-                snap.try_commit()
-                    .map_err(|err| format!("tokens tracker bootstrap commit failed: {err}"))?;
-            }
-            Ok(count)
-        })
+                Ok(count)
+            })?;
+        self.record_external_indexed_height(tip_height);
+        Ok(count)
     }
 
     /// Persists cryptographically verified non-native NEP-17 and NEP-11 account
@@ -458,70 +559,77 @@ impl TokensTrackerService {
         use neo_primitives::codec::{BinaryWriter, Serializable, SerializableExtensions as _};
         use num_traits::Signed;
 
-        let write_17 = self.settings.enabled_nep17() && !nep17.is_empty();
-        let write_11 = self.settings.enabled_nep11() && !nep11.is_empty();
-        if !write_17 && !write_11 {
+        if !self.settings.enabled_nep17() && !self.settings.enabled_nep11() {
             return Ok(0);
         }
+        let write_17 = self.settings.enabled_nep17() && !nep17.is_empty();
+        let write_11 = self.settings.enabled_nep11() && !nep11.is_empty();
 
         let mut store_snap = self
             .store
             .try_snapshot()
             .map_err(|err| format!("tokens tracker cutoff snapshot failed: {err}"))?;
-        with_exclusive_snapshot(&mut store_snap, "tokens tracker cutoff balances", |snap| {
-            let mut written = 0usize;
-            if write_17 {
-                let prefix = Nep17Tracker::rpc_prefixes().0;
-                for (account, asset, balance) in nep17 {
-                    if !balance.is_positive() {
-                        continue;
-                    }
-                    let key = Nep17BalanceKey::new(*account, *asset);
-                    let mut writer = BinaryWriter::with_capacity(1 + key.size());
-                    writer
-                        .write_u8(prefix)
-                        .and_then(|()| key.serialize(&mut writer))
+        let written =
+            with_exclusive_snapshot(&mut store_snap, "tokens tracker cutoff balances", |snap| {
+                let mut written = 0usize;
+                if write_17 {
+                    let prefix = Nep17Tracker::rpc_prefixes().0;
+                    for (account, asset, balance) in nep17 {
+                        if !balance.is_positive() {
+                            continue;
+                        }
+                        let key = Nep17BalanceKey::new(*account, *asset);
+                        let mut writer = BinaryWriter::with_capacity(1 + key.size());
+                        writer
+                            .write_u8(prefix)
+                            .and_then(|()| key.serialize(&mut writer))
+                            .map_err(|err| err.to_string())?;
+                        let raw_val = TokenBalance {
+                            balance: balance.clone(),
+                            last_updated_block: cutoff_height,
+                        }
+                        .to_array()
                         .map_err(|err| err.to_string())?;
-                    let raw_val = TokenBalance {
-                        balance: balance.clone(),
-                        last_updated_block: cutoff_height,
+                        snap.put(writer.into_bytes(), raw_val).map_err(|err| {
+                            format!("tokens tracker cutoff nep17 put failed: {err}")
+                        })?;
+                        written += 1;
                     }
-                    .to_array()
-                    .map_err(|err| err.to_string())?;
-                    snap.put(writer.into_bytes(), raw_val)
-                        .map_err(|err| format!("tokens tracker cutoff nep17 put failed: {err}"))?;
-                    written += 1;
                 }
-            }
-            if write_11 {
-                let prefix = Nep11Tracker::rpc_prefixes().0;
-                for (account, asset, token_id, balance) in nep11 {
-                    if !balance.is_positive() {
-                        continue;
-                    }
-                    let key = Nep11BalanceKey::new(*account, *asset, token_id.clone());
-                    let mut writer = BinaryWriter::with_capacity(1 + key.size());
-                    writer
-                        .write_u8(prefix)
-                        .and_then(|()| key.serialize(&mut writer))
+                if write_11 {
+                    let prefix = Nep11Tracker::rpc_prefixes().0;
+                    for (account, asset, token_id, balance) in nep11 {
+                        if !balance.is_positive() {
+                            continue;
+                        }
+                        let key = Nep11BalanceKey::new(*account, *asset, token_id.clone());
+                        let mut writer = BinaryWriter::with_capacity(1 + key.size());
+                        writer
+                            .write_u8(prefix)
+                            .and_then(|()| key.serialize(&mut writer))
+                            .map_err(|err| err.to_string())?;
+                        let raw_val = TokenBalance {
+                            balance: balance.clone(),
+                            last_updated_block: cutoff_height,
+                        }
+                        .to_array()
                         .map_err(|err| err.to_string())?;
-                    let raw_val = TokenBalance {
-                        balance: balance.clone(),
-                        last_updated_block: cutoff_height,
+                        snap.put(writer.into_bytes(), raw_val).map_err(|err| {
+                            format!("tokens tracker cutoff nep11 put failed: {err}")
+                        })?;
+                        written += 1;
                     }
-                    .to_array()
-                    .map_err(|err| err.to_string())?;
-                    snap.put(writer.into_bytes(), raw_val)
-                        .map_err(|err| format!("tokens tracker cutoff nep11 put failed: {err}"))?;
-                    written += 1;
                 }
-            }
-            if written > 0 {
+                // Always stamp the durable height watermark at `cutoff_height` so
+                // restart/health probes see the cutoff height even on NEP-11-only
+                // nodes or when zero non-native balances were written.
+                TrackerBase::write_persisted_height(snap, cutoff_height)?;
                 snap.try_commit()
                     .map_err(|err| format!("tokens tracker cutoff commit failed: {err}"))?;
-            }
-            Ok(written)
-        })
+                Ok(written)
+            })?;
+        self.record_external_indexed_height(cutoff_height);
+        Ok(written)
     }
 }
 
@@ -1135,6 +1243,31 @@ mod bootstrap_tests {
         assert_eq!(
             TokensTrackerSettings::from_config(&zero_json).max_transfers_per_account,
             None
+        );
+    }
+
+    #[test]
+    fn durable_height_watermark_persists_across_service_restarts() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let settings = TokensTrackerSettings {
+            enabled_trackers: vec!["NEP-17".into()],
+            ..TokensTrackerSettings::default()
+        };
+
+        let service = TokensTrackerService::new(settings.clone(), Arc::clone(&store));
+        assert_eq!(service.last_indexed_height(), None);
+
+        service
+            .commit_external_deltas_at(BTreeMap::new(), 123_456)
+            .expect("commit height watermark");
+        assert_eq!(service.last_indexed_height(), Some(123_456));
+
+        // Simulate a clean node restart opening the same underlying store.
+        let restarted = TokensTrackerService::new(settings, store);
+        assert_eq!(
+            restarted.last_indexed_height(),
+            Some(123_456),
+            "persisted 0xfc watermark must restore indexed height immediately after restart"
         );
     }
 }

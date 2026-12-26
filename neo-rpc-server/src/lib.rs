@@ -14,6 +14,7 @@ mod client_identity;
 /// Structured transaction/block trace and `.neodbg`-compatible export builder.
 pub mod debug_trace;
 mod diagnostic;
+mod exchange_api;
 /// Read-only Model Context Protocol (MCP) JSON-RPC 2.0 handler.
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -65,7 +66,9 @@ pub use rpc_server_blockchain::RpcServerBlockchain;
 pub use rpc_server_node::RpcServerNode;
 pub use rpc_server_oracle::{OracleResponseSubmitter, OracleSubmissionError, RpcServerOracle};
 pub use rpc_server_privacy::{EncryptedTransactionSubmitter, MempoolCiphertext, RpcServerPrivacy};
-pub use rpc_server_settings::{RpcServerConfig, RpcServerSettings};
+pub use rpc_server_settings::{
+    IpCidr, RpcServerConfig, RpcServerSettings, ip_matches_allowlist, parse_ip_allowlist,
+};
 pub use rpc_server_state::RpcServerState;
 pub use rpc_server_state_reads::RpcServerStateReads;
 pub use rpc_server_tokens_tracker::RpcServerTokensTracker;

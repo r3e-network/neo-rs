@@ -228,10 +228,10 @@ async fn disconnect_cancels_only_queued_reads_and_keeps_running_permits() {
         "getunclaimedgas",
         "getstateroot",
         "getstate",
-        "experimental_getstoragewithproof",
     ];
     for name in [
         "getproof",
+        "experimental_getstoragewithproof",
         "getblock",
         "getblockcount",
         "getblockheadercount",
@@ -339,6 +339,12 @@ async fn disconnect_cancels_only_queued_reads_and_keeps_running_permits() {
                     0,
                 ),
                 ("proof batch", post(json!([proof, block]).to_string()), 1, 0),
+                (
+                    "storage with proof",
+                    test_rpc_post("experimental_getstoragewithproof", json!(42)),
+                    1,
+                    0,
+                ),
                 (
                     "storage reads",
                     post(Value::Array(storage_reads.into_iter().map(call).collect()).to_string()),
@@ -1521,7 +1527,7 @@ async fn rpc_health_does_not_wait_for_a_server_writer() {
 #[tokio::test]
 async fn rpc_health_preserves_poisoned_response_without_touching_persistence() {
     for field in ["live", "ready"] {
-        let response = rpc_probe_response(field, Some(true));
+        let response = rpc_probe_response(field, Some(Err("persistence_poisoned")));
         assert_eq!(response.status(), 503);
         let bytes = axum::body::to_bytes(response.into_body(), 1024)
             .await
@@ -1530,6 +1536,15 @@ async fn rpc_health_preserves_poisoned_response_without_touching_persistence() {
         assert_eq!(value[field], false);
         assert_eq!(value["reason"], "persistence_poisoned");
     }
+
+    let response = rpc_probe_response("ready", Some(Err("indexer_unhealthy")));
+    assert_eq!(response.status(), 503);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["ready"], false);
+    assert_eq!(value["reason"], "indexer_unhealthy");
 }
 
 #[tokio::test]

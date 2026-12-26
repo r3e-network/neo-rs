@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::{error, warn};
 
 use super::ApplicationLogsSettings;
@@ -46,6 +46,10 @@ pub struct ApplicationLogsService {
     /// for sliding-window pruning when `retention_blocks` is set).
     snapshot: Mutex<Option<(Arc<dyn StoreSnapshot>, Option<(u32, UInt256)>)>>,
     disabled: AtomicBool,
+    /// Monotonic count of handler errors or panics observed since startup.
+    error_count: AtomicU64,
+    /// Last durably committed block height (`u64::MAX` when no block has been indexed).
+    last_indexed_height: AtomicU64,
     /// Records promoted by finished units plus the import session state.
     accepted: Mutex<AcceptedLogs>,
     /// The import-scoped persistence unit, when one is open.
@@ -81,19 +85,83 @@ impl ApplicationLogsService {
 
     /// Creates a new ApplicationLogs service.
     pub fn new(settings: ApplicationLogsSettings, store: Arc<dyn Store>) -> Self {
+        let initial_height = Self::load_store_watermark_from(store.as_ref())
+            .map_or(0, |(height, _)| u64::from(height) + 1);
         Self {
             settings,
             store,
             snapshot: Mutex::new(None),
             disabled: AtomicBool::new(false),
+            error_count: AtomicU64::new(0),
+            last_indexed_height: AtomicU64::new(initial_height),
             accepted: Mutex::new(AcceptedLogs::default()),
             unit: Mutex::new(None),
         }
     }
 
+    /// Returns `true` when the service disabled itself after an error/panic.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Acquire)
+    }
+
+    /// Returns the total number of handler errors or panics observed since startup.
+    #[must_use]
+    pub fn error_count(&self) -> u64 {
+        self.error_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns the highest durably indexed block height, if any.
+    #[must_use]
+    pub fn last_indexed_height(&self) -> Option<u32> {
+        let raw = self.last_indexed_height.load(Ordering::Acquire);
+        raw.checked_sub(1).and_then(|h| u32::try_from(h).ok())
+    }
+
+    fn record_indexed_height(&self, height: u32) {
+        self.last_indexed_height
+            .fetch_max(u64::from(height) + 1, Ordering::AcqRel);
+    }
+
     /// Returns the settings in use.
     pub fn settings(&self) -> &ApplicationLogsSettings {
         &self.settings
+    }
+
+    /// Wipes every persisted key from the ApplicationLogs store, flushes
+    /// durably, and resets in-memory buffers/watermarks (used on NCSP rollback).
+    pub fn reset_store_after_rollback(&self) -> Result<(), String> {
+        *self.snapshot.lock() = None;
+        *self.unit.lock() = None;
+        *self.accepted.lock() = AcceptedLogs::default();
+        let keys: Vec<Vec<u8>> = {
+            let snapshot = self.store.snapshot();
+            neo_storage::persistence::ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::find(
+                snapshot.as_ref(),
+                None,
+                neo_storage::persistence::SeekDirection::Forward,
+            )
+            .map(|(k, _)| k)
+            .collect()
+        };
+        for chunk in keys.chunks(4096) {
+            let mut snapshot = self.store.snapshot();
+            with_exclusive_snapshot(&mut snapshot, "ApplicationLogs wipe", |snap| {
+                for key in chunk {
+                    neo_storage::persistence::WriteStore::delete(snap, key.clone())
+                        .map_err(|e| format!("delete ApplicationLogs key: {e}"))?;
+                }
+                snap.try_commit()
+                    .map_err(|e| format!("commit ApplicationLogs wipe: {e}"))
+            })?;
+        }
+        match self.store.try_flush_durable() {
+            Ok(()) => {}
+            Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
+            Err(e) => return Err(format!("durable flush wiped ApplicationLogs store: {e}")),
+        }
+        self.last_indexed_height.store(0, Ordering::Release);
+        Ok(())
     }
 
     /// Returns the active sliding-window retention in blocks (`None` if disabled or 0).
@@ -166,7 +234,11 @@ impl ApplicationLogsService {
     /// `PREFIX_HEIGHT_INDEX` entry when only retention indexing is present
     /// (e.g. nodes that wrote height indices before the cursor key existed).
     fn load_store_watermark(&self) -> Option<(u32, UInt256)> {
-        let snapshot = self.store.snapshot();
+        Self::load_store_watermark_from(self.store.as_ref())
+    }
+
+    fn load_store_watermark_from(store: &dyn Store) -> Option<(u32, UInt256)> {
+        let snapshot = store.snapshot();
         if let Some(raw) = snapshot.try_get(&Self::durable_cursor_key())
             && let Some(cursor) = Self::decode_durable_cursor(&raw)
         {
@@ -179,19 +251,18 @@ impl ApplicationLogsService {
         use neo_storage::types::SeekDirection;
 
         let prefix = vec![Self::PREFIX_HEIGHT_INDEX];
-        let mut best: Option<(u32, UInt256)> = None;
-        for (key, value) in snapshot.find(Some(&prefix), SeekDirection::Forward) {
+        // Keys are `0x42 || height_be(4)`, so a backward prefix scan reaches the
+        // highest indexed height in O(1) without decoding earlier blocks.
+        for (key, value) in snapshot.find(Some(&prefix), SeekDirection::Backward) {
             if key.len() != 5 || key[0] != Self::PREFIX_HEIGHT_INDEX {
-                break;
+                continue;
             }
             let height = u32::from_be_bytes([key[1], key[2], key[3], key[4]]);
-            let Some((block_hash, _)) = Self::decode_height_index(&value) else {
-                continue;
-            };
-            // Keys are big-endian height, so a forward scan's last hit is max.
-            best = Some((height, block_hash));
+            if let Some((block_hash, _)) = Self::decode_height_index(&value) {
+                return Some((height, block_hash));
+            }
         }
-        best
+        None
     }
 
     fn write_durable_cursor_in_snapshot(
@@ -334,6 +405,97 @@ impl ApplicationLogsService {
         }
         key[0] = Self::PREFIX_TX;
         Ok(snapshot.has_record_bytes(&key))
+    }
+
+    fn read_block_and_tx_logs_in_snapshot(
+        snapshot: &dyn StoreSnapshot,
+        block_hash: &UInt256,
+        tx_hashes: &[UInt256],
+    ) -> neo_storage::StorageResult<(Option<Value>, Vec<(UInt256, Option<Value>)>)> {
+        let block_key = Self::block_log_key(block_hash);
+        let block_log = match snapshot
+            .try_get_bytes(&block_key)
+            .as_deref()
+            .and_then(Self::decode_log_payload)
+        {
+            Some(log) => {
+                let matches = match log.get("blockhash") {
+                    Some(Value::String(id)) => {
+                        UInt256::parse(id).is_ok_and(|stored| stored == *block_hash)
+                    }
+                    None | Some(Value::Null) => log.get("txid").is_none_or(Value::is_null),
+                    _ => false,
+                };
+                if !matches {
+                    return Err(neo_storage::StorageError::serialization(
+                        "block application log identity conflicts with its storage key",
+                    ));
+                }
+                Some(log)
+            }
+            None => None,
+        };
+
+        let mut tx_logs = Vec::with_capacity(tx_hashes.len());
+        let mut tx_key = [0u8; 1 + UINT256_SIZE];
+        tx_key[0] = Self::PREFIX_TX;
+        for tx_hash in tx_hashes {
+            tx_key[1..].copy_from_slice(tx_hash.as_byte_slice());
+            let decoded = match snapshot
+                .try_get_bytes(&tx_key)
+                .as_deref()
+                .and_then(Self::decode_log_payload)
+            {
+                Some(log) => {
+                    let matches = match log.get("txid") {
+                        Some(Value::String(id)) => {
+                            UInt256::parse(id).is_ok_and(|stored| stored == *tx_hash)
+                        }
+                        None | Some(Value::Null) => log.get("blockhash").is_none_or(Value::is_null),
+                        _ => false,
+                    };
+                    if !matches {
+                        return Err(neo_storage::StorageError::serialization(
+                            "transaction application log identity conflicts with its storage key",
+                        ));
+                    }
+                    Some(log)
+                }
+                None => None,
+            };
+            tx_logs.push((*tx_hash, decoded));
+        }
+        Ok((block_log, tx_logs))
+    }
+
+    /// Reads the block log and every transaction log in `tx_hashes` from one
+    /// single committed store snapshot so callers cannot observe torn reads.
+    pub(crate) fn get_block_and_tx_logs_atomic(
+        &self,
+        block_hash: &UInt256,
+        tx_hashes: &[UInt256],
+    ) -> neo_storage::StorageResult<(Option<Value>, Vec<(UInt256, Option<Value>)>)> {
+        let snapshot = self.store.try_snapshot()?;
+        Self::read_block_and_tx_logs_in_snapshot(snapshot.as_ref(), block_hash, tx_hashes)
+    }
+
+    /// Reads multiple blocks' logs and all of their transaction logs from one
+    /// single committed store snapshot (zero cross-block snapshot skew).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn get_blocks_and_tx_logs_atomic(
+        &self,
+        blocks: &[(UInt256, Vec<UInt256>)],
+    ) -> neo_storage::StorageResult<Vec<(Option<Value>, Vec<(UInt256, Option<Value>)>)>> {
+        let snapshot = self.store.try_snapshot()?;
+        let mut out = Vec::with_capacity(blocks.len());
+        for (block_hash, tx_hashes) in blocks {
+            out.push(Self::read_block_and_tx_logs_in_snapshot(
+                snapshot.as_ref(),
+                block_hash,
+                tx_hashes,
+            )?);
+        }
+        Ok(out)
     }
 
     /// Resolve the RPC's block-first lookup against one committed view. A
@@ -792,6 +954,7 @@ impl ApplicationLogsService {
         accepted.flushed_records = accepted.flushed_records.saturating_add(count);
         accepted.flushed_bytes = accepted.flushed_bytes.saturating_add(bytes);
         accepted.committed_watermark = Some(watermark);
+        self.record_indexed_height(watermark.0);
         Ok(count)
     }
 
@@ -826,7 +989,11 @@ impl ApplicationLogsService {
             snapshot
                 .try_commit()
                 .map_err(|err| format!("application logs flush failed: {err}"))
-        })
+        })?;
+        if let Some((height, _)) = watermark {
+            self.record_indexed_height(height);
+        }
+        Ok(())
     }
 
     /// Returns records of a failed commit to the pending set.
@@ -965,8 +1132,13 @@ impl ApplicationLogsService {
                 .with_data(format!("application logs durable flush failed: {err}"))
         })?;
         let mut accepted = self.accepted.lock();
-        if let Some(watermark) = accepted.committed_watermark {
-            accepted.durable_watermark = Some(watermark);
+        if let Some(watermark) = committed_watermark {
+            let should_advance = accepted
+                .durable_watermark
+                .is_none_or(|existing| watermark.0 >= existing.0);
+            if should_advance {
+                accepted.durable_watermark = Some(watermark);
+            }
         }
         Ok(())
     }
@@ -1016,8 +1188,8 @@ impl ApplicationLogsService {
         .map_err(|err| crate::rpc_error::RpcError::internal_server_error().with_data(err))
     }
 
-    /// Rewrites every stored log under `prefixes` that `rewrite` changes, in
-    /// one store commit; returns how many logs changed.
+    /// Rewrites every stored log under `prefixes` that `rewrite` changes in
+    /// bounded pages; returns how many logs changed.
     fn rewrite_stored_logs(
         &self,
         prefixes: &[u8],
@@ -1025,41 +1197,82 @@ impl ApplicationLogsService {
     ) -> Result<u64, String> {
         use neo_storage::types::SeekDirection;
 
-        let mut matched = Vec::new();
-        {
-            let read = self.store.snapshot();
-            for &prefix in prefixes {
-                matched.extend(
-                    read.find(Some(&vec![prefix]), SeekDirection::Forward)
-                        .take_while(|(key, _)| key.first().copied() == Some(prefix)),
-                );
+        const REWRITE_PAGE_SIZE: usize = 1024;
+        let mut total_changed = 0u64;
+
+        for &prefix in prefixes {
+            let prefix_slice = [prefix];
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let page = {
+                    let read = self.store.snapshot();
+                    read.seek_limited_bytes(
+                        Some(&prefix_slice),
+                        cursor.as_deref(),
+                        SeekDirection::Forward,
+                        REWRITE_PAGE_SIZE,
+                    )
+                };
+                if page.is_empty() {
+                    break;
+                }
+                let page_len = page.len();
+                cursor = page.last().map(|(key, _)| key.clone());
+
+                let mut updates: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                for (key, raw) in page {
+                    let Some(mut value) = Self::decode_log_payload(&raw) else {
+                        continue;
+                    };
+                    if !rewrite(&mut value) {
+                        continue;
+                    }
+                    let bytes =
+                        Self::encode_log_payload(serde_json::to_vec(&value).map_err(|err| {
+                            format!("failed to serialize rewritten application log: {err}")
+                        })?);
+                    updates.push((key, bytes));
+                }
+
+                if !updates.is_empty() {
+                    let mut write = self.store.snapshot();
+                    let batch_changed = with_exclusive_snapshot(
+                        &mut write,
+                        "application logs rewrite",
+                        |snapshot| {
+                            let mut changed = 0u64;
+                            for (key, bytes) in updates {
+                                snapshot.put(key, bytes).map_err(|err| {
+                                    format!("failed to rewrite application log: {err}")
+                                })?;
+                                changed += 1;
+                            }
+                            snapshot
+                                .try_commit()
+                                .map_err(|err| format!("application logs rewrite failed: {err}"))?;
+                            Ok(changed)
+                        },
+                    )?;
+                    total_changed += batch_changed;
+                }
+
+                if page_len < REWRITE_PAGE_SIZE {
+                    break;
+                }
             }
         }
+        Ok(total_changed)
+    }
 
-        let mut write = self.store.snapshot();
-        with_exclusive_snapshot(&mut write, "application logs rewrite", |snapshot| {
-            let mut changed = 0u64;
-            for (key, raw) in matched {
-                let Some(mut value) = Self::decode_log_payload(&raw) else {
-                    continue;
-                };
-                if !rewrite(&mut value) {
-                    continue;
-                }
-                let bytes =
-                    Self::encode_log_payload(serde_json::to_vec(&value).map_err(|err| {
-                        format!("failed to serialize rewritten application log: {err}")
-                    })?);
-                snapshot
-                    .put(key, bytes)
-                    .map_err(|err| format!("failed to rewrite application log: {err}"))?;
-                changed += 1;
+    fn discard_staged_batch(&self) {
+        {
+            let mut unit = self.unit.lock();
+            if let Some(open) = unit.as_mut() {
+                open.staged.clear();
+                return;
             }
-            snapshot
-                .try_commit()
-                .map_err(|err| format!("application logs rewrite failed: {err}"))?;
-            Ok(changed)
-        })
+        }
+        let _ = self.snapshot.lock().take();
     }
 
     fn commit_batch(&self) -> Result<(), String> {
@@ -1074,14 +1287,16 @@ impl ApplicationLogsService {
                 return Ok(());
             }
         }
-        let mut guard = self.snapshot.lock();
-        match guard.as_mut() {
-            Some((snapshot, online_watermark)) => {
-                let watermark = online_watermark.take();
+        // Take the snapshot out of `self.snapshot` so its MDBX MVCC read
+        // transaction is dropped immediately after commit instead of staying
+        // pinned across the entire inter-block interval.
+        let staged = self.snapshot.lock().take();
+        match staged {
+            Some((mut snapshot, watermark)) => {
                 let prune_cutoff = self
                     .retention_blocks()
                     .and_then(|window| watermark.and_then(|(h, _)| h.checked_sub(window)));
-                with_exclusive_snapshot(snapshot, "application logs commit", |snap| {
+                with_exclusive_snapshot(&mut snapshot, "application logs commit", |snap| {
                     if let Some((height, hash)) = watermark {
                         Self::write_durable_cursor_in_snapshot(snap, height, &hash)?;
                     }
@@ -1090,13 +1305,18 @@ impl ApplicationLogsService {
                     }
                     snap.try_commit()
                         .map_err(|err| format!("application logs commit failed: {err}"))
-                })
+                })?;
+                if let Some((height, _)) = watermark {
+                    self.record_indexed_height(height);
+                }
+                Ok(())
             }
             None => Ok(()),
         }
     }
 
     fn handle_panic(&self, payload: Box<dyn Any + Send>, phase: &'static str) {
+        self.error_count.fetch_add(1, Ordering::Relaxed);
         error!(
             target: "neo::application_logs",
             phase,
@@ -1109,6 +1329,7 @@ impl ApplicationLogsService {
     }
 
     fn handle_error(&self, err: &str, phase: &'static str) {
+        self.error_count.fetch_add(1, Ordering::Relaxed);
         error!(
             target: "neo::application_logs",
             phase,

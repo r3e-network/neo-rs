@@ -116,6 +116,18 @@ pub enum WsEvent {
         event_name: String,
         /// Event state (JSON value)
         state: serde_json::Value,
+        /// Transaction hash that emitted this notification (`None` for block-level triggers)
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tx_hash: Option<String>,
+        /// Block hash in which this notification was committed
+        #[serde(skip_serializing_if = "Option::is_none")]
+        block_hash: Option<String>,
+        /// Block height in which this notification was committed
+        #[serde(skip_serializing_if = "Option::is_none")]
+        block_height: Option<u32>,
+        /// Zero-based notification index within the emitting execution
+        #[serde(skip_serializing_if = "Option::is_none")]
+        notification_index: Option<u32>,
     },
 }
 
@@ -164,6 +176,33 @@ impl WsEvent {
             contract: contract.to_string(),
             event_name: event_name.to_string(),
             state,
+            tx_hash: None,
+            block_hash: None,
+            block_height: None,
+            notification_index: None,
+        }
+    }
+
+    /// Create a commit-correlated contract notification event carrying transaction,
+    /// block, and execution notification index metadata for idempotent consumers.
+    #[must_use]
+    pub fn notification_detailed(
+        contract: &UInt160,
+        event_name: &str,
+        state: serde_json::Value,
+        tx_hash: Option<&UInt256>,
+        block_hash: Option<&UInt256>,
+        block_height: Option<u32>,
+        notification_index: Option<u32>,
+    ) -> Self {
+        Self::Notification {
+            contract: contract.to_string(),
+            event_name: event_name.to_string(),
+            state,
+            tx_hash: tx_hash.map(prefixed_hash),
+            block_hash: block_hash.map(prefixed_hash),
+            block_height,
+            notification_index,
         }
     }
 }
@@ -197,8 +236,28 @@ impl WsNotification {
                 contract,
                 event_name,
                 state,
+                tx_hash,
+                block_hash,
+                block_height,
+                notification_index,
             } => {
-                serde_json::json!({ "contract": contract, "eventname": event_name, "state": state })
+                let mut map = serde_json::Map::new();
+                map.insert("contract".to_string(), serde_json::json!(contract));
+                map.insert("eventname".to_string(), serde_json::json!(event_name));
+                map.insert("state".to_string(), state.clone());
+                if let Some(txid) = tx_hash {
+                    map.insert("txid".to_string(), serde_json::json!(txid));
+                }
+                if let Some(bhash) = block_hash {
+                    map.insert("blockhash".to_string(), serde_json::json!(bhash));
+                }
+                if let Some(height) = block_height {
+                    map.insert("blockheight".to_string(), serde_json::json!(height));
+                }
+                if let Some(index) = notification_index {
+                    map.insert("notification_index".to_string(), serde_json::json!(index));
+                }
+                serde_json::Value::Object(map)
             }
         };
 

@@ -30,6 +30,9 @@ impl RpcServerApplicationLogs {
             "getapplicationlog" => Self::get_application_log,
             "experimental_debugtracetransaction" => Self::debug_trace_transaction,
             "experimental_debugtraceblock" => Self::debug_trace_block,
+            "experimental_getblockapplicationlogs" => crate::exchange_api::get_block_application_logs,
+            "experimental_getblocktransfers" => crate::exchange_api::get_block_transfers,
+            "experimental_getblocktransfersrange" => crate::exchange_api::get_block_transfers_range,
         ];
         for handler in &mut handlers {
             if handler.descriptor().name == "getapplicationlog" {
@@ -113,7 +116,10 @@ impl RpcServerApplicationLogs {
                     "Exact historical pre-block state is unavailable for replay",
                 ));
             }
-            let store = server.system().store_cache();
+            let store = server
+                .system()
+                .try_read_snapshot()
+                .map_err(internal_error)?;
             let ledger = LedgerContract::new();
             let state = ledger
                 .get_transaction_state(&store, &hash)
@@ -132,6 +138,9 @@ impl RpcServerApplicationLogs {
                     block.header = trimmed.header;
                     block
                 });
+            // Drop the MDBX read snapshot before opening the replay session's snapshot
+            // so we never hold nested read transactions on the same thread.
+            drop(store);
             let state_height_mismatch = current_index != block_index;
             let replay =
                 crate::smart_contract::invocation::trace_transaction_replay_with_diagnostic(
@@ -192,7 +201,10 @@ impl RpcServerApplicationLogs {
                     "Exact historical pre-block state is unavailable for replay",
                 ));
             }
-            let store = server.system().store_cache();
+            let store = server
+                .system()
+                .try_read_snapshot()
+                .map_err(internal_error)?;
             let ledger = LedgerContract::new();
             let block = ledger
                 .get_block(&store, HashOrIndex::Hash(hash))
@@ -200,8 +212,24 @@ impl RpcServerApplicationLogs {
                 .ok_or_else(|| invalid_params("Unknown block hash"))?;
             let block_index = block.header.index();
             let current_index = ledger.current_index(&store).unwrap_or(block_index);
+            drop(store);
+            const MAX_BLOCK_REPLAY_TXS: usize = 64;
+            const BLOCK_REPLAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+            if block.transactions.len() > MAX_BLOCK_REPLAY_TXS {
+                return Err(invalid_params(format!(
+                    "Block replay trace limited to {MAX_BLOCK_REPLAY_TXS} transactions (block has {})",
+                    block.transactions.len()
+                )));
+            }
+            let replay_deadline = std::time::Instant::now() + BLOCK_REPLAY_TIMEOUT;
             let mut transactions = Vec::with_capacity(block.transactions.len());
             for tx in &block.transactions {
+                if std::time::Instant::now() >= replay_deadline {
+                    return Err(RpcError::with_code(
+                        -32000,
+                        "Block debug replay exceeded aggregate execution deadline",
+                    ));
+                }
                 let replay = crate::smart_contract::invocation::trace_script_with_diagnostic(
                     server,
                     tx.script().to_vec(),

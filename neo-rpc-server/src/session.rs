@@ -214,6 +214,27 @@ impl Session {
         )
     }
 
+    pub(crate) fn dummy_persisting_block_for_snapshot(
+        snapshot: &neo_storage::persistence::StoreCache,
+        settings: &neo_protocol::ProtocolSettings,
+    ) -> Result<Block, crate::rpc_error::RpcError> {
+        let ledger = LedgerContract::new();
+        let current_index = ledger.current_index(snapshot).map_err(internal_error)?;
+        let current_hash = ledger
+            .get_block_hash_by_index(snapshot, current_index)
+            .map_err(internal_error)?
+            .ok_or_else(|| internal_error("Ledger current-block hash is missing"))?;
+        let previous = ledger
+            .get_trimmed_block(snapshot, &current_hash)
+            .map_err(internal_error)?
+            .ok_or_else(|| internal_error("Ledger current header is missing"))?
+            .header;
+        let interval =
+            PolicyContract::rpc_milliseconds_per_block_cache(snapshot.data_cache(), settings)
+                .ok_or_else(|| internal_error("Invalid Policy value for milliseconds_per_block"))?;
+        Ok(dummy_persisting_block(&previous, current_hash, interval))
+    }
+
     /// Executes an existing on-chain transaction preserving its real hash,
     /// attributes, signers, witnesses, and persisting block header for replay tracing.
     pub fn new_for_transaction_replay(
@@ -223,7 +244,7 @@ impl Session {
         gas_limit: i64,
         diagnostic: Option<Diagnostic>,
     ) -> Result<Self, crate::rpc_error::RpcError> {
-        let store_cache = system.store_cache();
+        let store_cache = system.try_read_snapshot().map_err(internal_error)?;
         let script = tx.script().to_vec();
         let tx_container = Some(Arc::new(tx) as Arc<dyn Verifiable>);
         Self::new_inner(

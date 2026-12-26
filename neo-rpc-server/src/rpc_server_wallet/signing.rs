@@ -332,7 +332,7 @@ impl RpcServerWallet {
         Ok(WalletAuthorization::Signed(prepared.complete(witnesses)?))
     }
 
-    fn produce_signature(
+    pub(super) fn produce_signature(
         server: &RpcServer,
         wallet: &Arc<dyn CoreWallet>,
         tx: &Transaction,

@@ -1,6 +1,5 @@
 use crate::rpc_error::RpcError;
-use crate::rpc_helpers::{internal_error, invalid_params, invalid_read_value, required_read_param};
-use crate::rpc_relay;
+use crate::rpc_helpers::{invalid_params, invalid_read_value, required_read_param};
 use crate::rpc_server::RpcServer;
 use crate::smart_contract::helpers::contract_parameter_to_stack_value;
 use neo_cryptography::{Base64, ECCurve, ECPoint, Hex};
@@ -223,18 +222,11 @@ pub(super) fn relay(server: &RpcServer, params: &[Value]) -> Result<Value, RpcEr
     };
 
     let transaction = parse_context_object(obj, server.system().settings().network)?;
-    if transaction.size() > MAX_TRANSACTION_SIZE {
+    let size_bytes = transaction.size();
+    if size_bytes > MAX_TRANSACTION_SIZE {
         return Err(
             RpcError::invalid_size().with_data("Transaction size exceeds the maximum allowed.")
         );
     }
-
-    let relay_result = rpc_relay::with_relay_responder(server, move |reply| {
-        server
-            .system()
-            .tx_router_actor()
-            .try_enqueue_preverify_from(transaction, true, Some(reply))
-            .map_err(|err| internal_error(err.clone()))
-    })?;
-    rpc_relay::map_relay_result(relay_result)
+    super::admit_raw_transaction(server, transaction, size_bytes, "relay")
 }

@@ -131,9 +131,21 @@ impl AdminAuth {
         let Some(proxy) = self.trusted_proxy else {
             return Ok(remote.map(|addr| addr.ip()));
         };
+        let normalized_proxy = match proxy {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(proxy, IpAddr::V4),
+            IpAddr::V4(_) => proxy,
+        };
         match remote {
-            Some(addr) if addr.ip() == proxy => {}
-            _ => return Err(ForbiddenSource),
+            Some(addr) => {
+                let remote_ip = match addr.ip() {
+                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(addr.ip(), IpAddr::V4),
+                    IpAddr::V4(_) => addr.ip(),
+                };
+                if remote_ip != normalized_proxy {
+                    return Err(ForbiddenSource);
+                }
+            }
+            None => return Err(ForbiddenSource),
         }
         // Fail closed: a proxy that forgets the header would otherwise fold
         // every client into one shared window.
@@ -190,16 +202,54 @@ impl AdminAuth {
         }
 
         // Global circuit breaker: throttle invalid-token attempts from non-loopback
-        // sources without incrementing failure counters so the lock expires on schedule.
+        // sources AND still advance per-source backoff so an attacker cannot use an
+        // active global lock to brute-force unlimited tokens per second without
+        // entering `self.sources` (without re-arming `global_lock_until_ms`).
         let lock_until = self.global_lock_until_ms.load(Ordering::Acquire);
         if now < lock_until && !source.is_some_and(|ip| ip.is_loopback()) {
-            return AuthDecision::Throttled(lock_until.saturating_sub(now).max(1));
+            let per_source_retry = self.record_per_source_failure(now, source_key);
+            let global_retry = lock_until.saturating_sub(now).max(1);
+            return AuthDecision::Throttled(global_retry.max(per_source_retry));
         }
 
         match self.register_failure(now, source_key) {
             0 => AuthDecision::Rejected,
             retry_after_ms => AuthDecision::Throttled(retry_after_ms),
         }
+    }
+
+    /// Records per-source exponential backoff without mutating the global circuit
+    /// breaker window (used when an invalid attempt arrives during an active global lock).
+    fn record_per_source_failure(&self, now: u64, source: Option<IpAddr>) -> u64 {
+        let mut sources = self.sources.lock();
+        if sources.len() >= MAX_TRACKED_SOURCES {
+            sources.retain(|_, state| {
+                now.saturating_sub(state.last_failure_ms) < GLOBAL_SOURCE_WINDOW_MS
+                    || now < state.retry_not_before_ms
+            });
+            while sources.len() >= MAX_TRACKED_SOURCES {
+                let Some(oldest_key) = sources
+                    .iter()
+                    .min_by_key(|(_, state)| state.last_failure_ms)
+                    .map(|(&key, _)| key)
+                else {
+                    break;
+                };
+                sources.remove(&oldest_key);
+            }
+        }
+        let state = sources.entry(source).or_default();
+        if now.saturating_sub(state.last_failure_ms) >= GLOBAL_SOURCE_WINDOW_MS {
+            state.consecutive_failures = 0;
+        }
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        state.last_failure_ms = now;
+        let shift = state.consecutive_failures.saturating_sub(1).min(16);
+        let backoff_ms = BACKOFF_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(BACKOFF_MAX_MS);
+        state.retry_not_before_ms = now.saturating_add(backoff_ms);
+        backoff_ms
     }
 
     /// Records a failure: logs it, advances the per-source backoff, and trips

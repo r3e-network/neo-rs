@@ -263,24 +263,7 @@ impl RpcServerNode {
         }
         let transaction = Transaction::from_bytes(&raw)
             .map_err(|_| invalid_params("Invalid Transaction Format"))?;
-        if let Some(matched) = server
-            .system()
-            .tx_firewall()
-            .check_transaction(&transaction, neo_primitives::time_provider::unix_millis())
-        {
-            return Err(RpcError::policy_failed().with_data(format!(
-                "Transaction blocked by anomaly firewall ({}): {}",
-                matched.target_display, matched.reason
-            )));
-        }
-        let relay_result = rpc_relay::with_relay_responder(server, move |reply| {
-            server
-                .system()
-                .tx_router_actor()
-                .try_enqueue_preverify_from(transaction, true, Some(reply))
-                .map_err(|err| internal_error(err.clone()))
-        })?;
-        rpc_relay::map_relay_result(relay_result)
+        admit_raw_transaction(server, transaction, raw.len(), "sendrawtransaction")
     }
 
     fn submit_block(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
@@ -344,4 +327,95 @@ impl RpcServerNode {
     fn format_hardfork(fork: Hardfork) -> String {
         format!("{fork:?}").trim_start_matches("Hf").to_string()
     }
+}
+
+/// Shared firewall, audit, metrics, local-tx tracking, and preverify relay path
+/// used by both `sendrawtransaction` and `relay`.
+pub(super) fn admit_raw_transaction(
+    server: &RpcServer,
+    transaction: Transaction,
+    size_bytes: usize,
+    method_name: &'static str,
+) -> Result<Value, RpcError> {
+    let tx_hash = transaction.hash();
+    let valid_until_block = transaction.valid_until_block();
+    let network_fee = transaction.network_fee();
+    let system_fee = transaction.system_fee();
+    let sender = transaction
+        .sender()
+        .map_or_else(|| "none".to_string(), |s| s.to_string());
+    let client_ip =
+        crate::client_identity::current_client_key().unwrap_or_else(|| "local".to_string());
+    if let Some(matched) = server
+        .system()
+        .tx_firewall()
+        .check_transaction(&transaction, neo_primitives::time_provider::unix_millis())
+    {
+        crate::rpc_server::RPC_TX_REJECTED_TOTAL.inc();
+        tracing::warn!(
+            target: "neo::rpc::tx_audit",
+            method = method_name,
+            client_ip = %client_ip,
+            tx_hash = %tx_hash,
+            sender = %sender,
+            valid_until_block,
+            network_fee,
+            system_fee,
+            size_bytes,
+            outcome = "firewall_blocked",
+            reason = %matched.reason,
+            "transaction rejected"
+        );
+        return Err(RpcError::policy_failed().with_data(format!(
+            "Transaction blocked by anomaly firewall ({}): {}",
+            matched.target_display, matched.reason
+        )));
+    }
+    let relay_result = rpc_relay::with_relay_responder(server, move |reply| {
+        server
+            .system()
+            .tx_router_actor()
+            .try_enqueue_preverify_from(transaction, true, Some(reply))
+            .map_err(|err| internal_error(err.clone()))
+    })?;
+    let mapped = rpc_relay::map_relay_result(relay_result);
+    match &mapped {
+        Ok(_) => {
+            crate::rpc_server::RPC_TX_ACCEPTED_TOTAL.inc();
+            server
+                .system()
+                .track_local_transaction(tx_hash, valid_until_block);
+            tracing::info!(
+                target: "neo::rpc::tx_audit",
+                method = method_name,
+                client_ip = %client_ip,
+                tx_hash = %tx_hash,
+                sender = %sender,
+                valid_until_block,
+                network_fee,
+                system_fee,
+                size_bytes,
+                outcome = "accepted",
+                "transaction accepted"
+            );
+        }
+        Err(err) => {
+            crate::rpc_server::RPC_TX_REJECTED_TOTAL.inc();
+            tracing::warn!(
+                target: "neo::rpc::tx_audit",
+                method = method_name,
+                client_ip = %client_ip,
+                tx_hash = %tx_hash,
+                sender = %sender,
+                valid_until_block,
+                network_fee,
+                system_fee,
+                size_bytes,
+                outcome = "rejected",
+                rpc_code = err.code(),
+                "transaction rejected"
+            );
+        }
+    }
+    mapped
 }

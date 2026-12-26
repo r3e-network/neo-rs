@@ -96,10 +96,22 @@ impl RateLimitTier {
             | "getnep11balances"
             | "getnep11properties"
             | "getnep11propertiesbycontracthashtokenid"
-            | "getapplicationlog" => Self::Expensive,
+            | "getapplicationlog"
+            | "experimental_getblockapplicationlogs"
+            | "experimental_getblocktransfers"
+            | "experimental_getblocktransfersrange"
+            | "experimental_getbatchnep17balances"
+            | "experimental_validaterawtransaction"
+            | "experimental_getstoragewithproof"
+            | "experimental_agentsimulatetransaction"
+            | "experimental_debugtracetransaction"
+            | "experimental_debugtraceblock"
+            | "experimental_debugtracescript" => Self::Expensive,
 
             // Write operations
-            "sendrawtransaction" | "submitblock" | "sendrawtransactionencrypted" => Self::Write,
+            "sendrawtransaction" | "submitblock" | "sendrawtransactionencrypted" | "relay" => {
+                Self::Write
+            }
 
             // Standard operations - everything else
             _ => Self::Standard,

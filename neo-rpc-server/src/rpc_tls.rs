@@ -6,8 +6,45 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::sync::Arc;
+use tokio::io::AsyncReadExt as _;
 use tracing::warn;
+
+/// Upper bound on any TLS certificate chain or CA bundle PEM file loaded at startup (4 MiB).
+const MAX_TLS_PEM_BYTES: u64 = 4 * 1024 * 1024;
+
+async fn read_bounded_pem_async(path: &str, label: &str) -> Result<Vec<u8>, String> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|err| format!("failed to read {label} {path}: {err}"))?;
+    let mut pem_bytes = Vec::new();
+    file.take(MAX_TLS_PEM_BYTES + 1)
+        .read_to_end(&mut pem_bytes)
+        .await
+        .map_err(|err| format!("failed to read {label} {path}: {err}"))?;
+    if pem_bytes.len() as u64 > MAX_TLS_PEM_BYTES {
+        return Err(format!(
+            "{label} {path} exceeds {MAX_TLS_PEM_BYTES} bytes limit"
+        ));
+    }
+    Ok(pem_bytes)
+}
+
+fn read_bounded_pem_sync(path: &str, label: &str) -> Result<Vec<u8>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|err| format!("failed to read {label} {path}: {err}"))?;
+    let mut pem_bytes = Vec::new();
+    file.take(MAX_TLS_PEM_BYTES + 1)
+        .read_to_end(&mut pem_bytes)
+        .map_err(|err| format!("failed to read {label} {path}: {err}"))?;
+    if pem_bytes.len() as u64 > MAX_TLS_PEM_BYTES {
+        return Err(format!(
+            "{label} {path} exceeds {MAX_TLS_PEM_BYTES} bytes limit"
+        ));
+    }
+    Ok(pem_bytes)
+}
 
 /// Builds TLS configuration from RPC server settings asynchronously.
 pub async fn build_tls_config_from_settings(
@@ -37,9 +74,7 @@ async fn build_tls_config(settings: &RpcServerConfig) -> Result<Option<Arc<Serve
         );
     }
 
-    let pem_bytes = tokio::fs::read(cert_path)
-        .await
-        .map_err(|err| format!("failed to read TLS certificate {cert_path}: {err}"))?;
+    let pem_bytes = read_bounded_pem_async(cert_path, "TLS certificate").await?;
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem_bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("invalid PEM TLS certificate chain in {cert_path}: {err}"))?;
@@ -67,26 +102,64 @@ async fn build_tls_config(settings: &RpcServerConfig) -> Result<Option<Arc<Serve
     Ok(Some(Arc::new(config)))
 }
 
-fn load_trusted_authorities(thumbprints: &[String]) -> Result<RootCertStore, String> {
-    let allowed: HashSet<String> = thumbprints
-        .iter()
-        .map(|value| normalize_thumbprint(value))
-        .filter(|value| !value.is_empty())
-        .collect();
-    let native = rustls_native_certs::load_native_certs();
-    for error in &native.errors {
-        warn!(target: "neo::rpc", %error, "skipping an unreadable certificate from the platform store");
+fn load_trusted_authorities(entries: &[String]) -> Result<RootCertStore, String> {
+    let mut thumbprints = HashSet::new();
+    let mut pem_paths = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = std::path::Path::new(trimmed);
+        let looks_like_pem_path = path.is_file()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.ends_with(".pem")
+            || trimmed.ends_with(".crt")
+            || trimmed.ends_with(".cer");
+        if looks_like_pem_path {
+            pem_paths.push(trimmed.to_string());
+        } else {
+            thumbprints.insert(normalize_thumbprint(trimmed));
+        }
     }
 
     let mut roots = RootCertStore::empty();
     let mut matched = 0usize;
-    for cert in native.certs {
-        let thumbprint = thumbprint_hex(cert.as_ref());
-        if allowed.contains(&thumbprint) {
-            roots
-                .add(cert)
-                .map_err(|err| format!("failed to add trusted authority {thumbprint}: {err}"))?;
+
+    for pem_path in pem_paths {
+        let pem_bytes = read_bounded_pem_sync(&pem_path, "trusted authority PEM")?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| {
+                format!("invalid PEM certificate in trusted authority {pem_path}: {err}")
+            })?;
+        if certs.is_empty() {
+            return Err(format!(
+                "no PEM certificates found in trusted authority file {pem_path}"
+            ));
+        }
+        for cert in certs {
+            roots.add(cert).map_err(|err| {
+                format!("failed to add trusted authority certificate from {pem_path}: {err}")
+            })?;
             matched += 1;
+        }
+    }
+
+    if !thumbprints.is_empty() {
+        let native = rustls_native_certs::load_native_certs();
+        for error in &native.errors {
+            warn!(target: "neo::rpc", %error, "skipping an unreadable certificate from the platform store");
+        }
+        for cert in native.certs {
+            let thumbprint = thumbprint_hex(cert.as_ref());
+            if thumbprints.contains(&thumbprint) {
+                roots.add(cert).map_err(|err| {
+                    format!("failed to add trusted authority {thumbprint}: {err}")
+                })?;
+                matched += 1;
+            }
         }
     }
 
@@ -207,5 +280,101 @@ mod tests {
         .await
         .expect_err("an authority list that matches nothing must be refused");
         assert!(error.contains("none matched"), "unexpected error: {error}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_pem_ca_file_is_refused() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (identity, _) = write_identity(directory.path());
+        let missing_ca = directory.path().join("missing-ca.pem");
+        let error = build_tls_config(&settings(
+            identity,
+            "",
+            vec![missing_ca.to_str().expect("path").to_string()],
+        ))
+        .await
+        .expect_err("missing PEM CA file must fail closed");
+        assert!(
+            error.contains("failed to read trusted authority PEM"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pem_ca_file_enforces_mutual_tls_handshake() {
+        use rcgen::{BasicConstraints, IsCa};
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (server_identity, server_cert_der) = write_identity(directory.path());
+
+        let mut ca_params = CertificateParams::new(vec!["exchange-ca".to_string()]);
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = Certificate::from_params(ca_params).expect("ca cert");
+        let ca_pem = ca_cert.serialize_pem().expect("ca pem");
+        let ca_path = directory.path().join("exchange-client-ca.pem");
+        std::fs::write(&ca_path, &ca_pem).expect("write ca pem");
+
+        let client_params = CertificateParams::new(vec!["exchange-client".to_string()]);
+        let client_cert = Certificate::from_params(client_params).expect("client cert");
+        let client_signed_pem = client_cert
+            .serialize_pem_with_signer(&ca_cert)
+            .expect("sign client cert");
+        let client_key_pem = client_cert.serialize_private_key_pem();
+        let client_chain: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(client_signed_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("client chain");
+        let client_key =
+            PrivateKeyDer::from_pem_slice(client_key_pem.as_bytes()).expect("client key");
+
+        let server_cfg = build_tls_config(&settings(
+            server_identity,
+            "",
+            vec![ca_path.to_str().expect("ca path").to_string()],
+        ))
+        .await
+        .expect("PEM CA mTLS config loads")
+        .expect("TLS enabled");
+
+        let mut server_roots = RootCertStore::empty();
+        server_roots.add(server_cert_der).expect("server root");
+        let valid_client = rustls::ClientConfig::builder()
+            .with_root_certificates(server_roots.clone())
+            .with_client_auth_cert(client_chain, client_key)
+            .expect("valid client config");
+        let anon_client = rustls::ClientConfig::builder()
+            .with_root_certificates(server_roots)
+            .with_no_client_auth();
+
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+
+        // 1. Valid CA-signed client succeeds.
+        let valid_connector = tokio_rustls::TlsConnector::from(Arc::new(valid_client));
+        let client_tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (server_tcp, _) = listener.accept().await.expect("accept");
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("sni");
+        let (srv_res, cli_res) = tokio::join!(
+            acceptor.accept(server_tcp),
+            valid_connector.connect(name.clone(), client_tcp)
+        );
+        srv_res.expect("server must accept CA-signed client cert");
+        cli_res.expect("client must complete mTLS handshake");
+
+        // 2. Client without certificate is rejected by the server.
+        let anon_connector = tokio_rustls::TlsConnector::from(Arc::new(anon_client));
+        let client_tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (server_tcp, _) = listener.accept().await.expect("accept");
+        let (srv_res, _cli_res) = tokio::join!(
+            acceptor.accept(server_tcp),
+            anon_connector.connect(name, client_tcp)
+        );
+        assert!(
+            srv_res.is_err(),
+            "mTLS server must reject clients presenting no certificate"
+        );
     }
 }

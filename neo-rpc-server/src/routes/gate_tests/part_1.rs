@@ -461,3 +461,69 @@ async fn stalled_request_head_is_cut_off_at_the_deadline() {
 
     server.write().stop_rpc_server();
 }
+
+#[tokio::test]
+async fn allowed_ips_cidr_rejects_unlisted_peer_before_body_read_and_allows_listed_peer() {
+    let settings = RpcServerConfig {
+        allowed_ips: vec!["10.42.0.0/16".to_string(), "127.0.0.1".to_string()],
+        ..Default::default()
+    };
+    let gate = Arc::new(HttpGate::new(
+        Arc::new(BasicAuth::from_settings(&settings)),
+        &settings,
+    ));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let blocked_peer: SocketAddr = "203.0.113.99:5555".parse().expect("peer");
+    let blocked_req = post(counted_body(ECHO, &reads), ECHO.len(), None);
+    let blocked_resp = Arc::clone(&gate)
+        .serve_scoped(blocked_peer, blocked_req, draining_service(&calls))
+        .await
+        .expect("gate");
+    assert_eq!(blocked_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "blocked peer body must stay unread"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "blocked peer must not hit routes"
+    );
+
+    let allowed_peer: SocketAddr = "10.42.7.19:5555".parse().expect("peer");
+    let allowed_req = post(counted_body(ECHO, &reads), ECHO.len(), None);
+    let allowed_resp = Arc::clone(&gate)
+        .serve_scoped(allowed_peer, allowed_req, draining_service(&calls))
+        .await
+        .expect("gate");
+    assert_eq!(allowed_resp.status(), StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn invalid_allowed_ips_entry_fails_closed_for_all_peers() {
+    let settings = RpcServerConfig {
+        allowed_ips: vec!["not-a-valid-cidr/99".to_string()],
+        ..Default::default()
+    };
+    let gate = Arc::new(HttpGate::new(
+        Arc::new(BasicAuth::from_settings(&settings)),
+        &settings,
+    ));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let local_peer: SocketAddr = "127.0.0.1:4444".parse().expect("peer");
+    let req = post(counted_body(ECHO, &reads), ECHO.len(), None);
+    let resp = Arc::clone(&gate)
+        .serve_scoped(local_peer, req, draining_service(&calls))
+        .await
+        .expect("gate");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

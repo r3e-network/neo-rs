@@ -107,7 +107,7 @@ impl RpcServerWallet {
             block.index(),
         );
         let (exec_fee_factor, _) = policy.get_fee_settings_snapshot(snapshot, faun_enabled)?;
-        if exec_fee_factor > MAX_STANDARD_EXEC_FEE_PICO {
+        if exec_fee_factor > i64::from(MAX_STANDARD_EXEC_FEE_PICO) {
             return None;
         }
 

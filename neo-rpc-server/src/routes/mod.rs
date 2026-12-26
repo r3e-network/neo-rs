@@ -33,7 +33,7 @@ mod tests;
 pub(crate) use cors::BasicAuth;
 use cors::{CorsConfig, apply_cors};
 pub(crate) use gate::HttpGate;
-use handlers::{dispatch_direct_rpc_call, handle_post_request};
+use handlers::{dispatch_direct_exchange_call, dispatch_direct_rpc_call, handle_post_request};
 
 const MAX_PARAMS_DEPTH: usize = 32;
 
@@ -169,7 +169,7 @@ pub(crate) fn build_rpc_routes(
     // The server builds its router while holding its write lock. Use the system
     // supplied by the constructor, without reentering the lock at startup or
     // during probes. Both weak handles must still belong to a live RPC service.
-    let probe = |field: &'static str| {
+    let probe = |field: &'static str, check_indexers: bool| {
         let server = rest_filters.server.clone();
         let system = health_system.clone();
         let auth = Arc::clone(&rest_filters.auth);
@@ -178,36 +178,70 @@ pub(crate) fn build_rpc_routes(
             let response =
                 check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
                     .unwrap_or_else(|| {
-                        let poisoned = server
-                            .upgrade()
-                            .zip(system.upgrade())
-                            .map(|(_server, system)| system.is_persistence_poisoned());
-                        rpc_probe_response(field, poisoned)
+                        let status =
+                            server
+                                .upgrade()
+                                .zip(system.upgrade())
+                                .map(|(_server, system)| {
+                                    check_rpc_probe_status(system.as_ref(), check_indexers)
+                                });
+                        rpc_probe_response(field, status)
                     });
             std::future::ready(response)
         })
     };
-    let live = probe("live");
-    let ready = probe("ready");
+    let live = probe("live", false);
+    let ready = probe("ready", true);
     attach_rest_v1_routes(router, rest_filters)
         .route("/livez", live)
         .route("/readyz", ready)
         .layer(axum::middleware::from_fn(request_id_middleware))
 }
 
-fn rpc_probe_response(field: &'static str, poisoned: Option<bool>) -> HttpResponse {
-    let (status, body) = match poisoned {
-        Some(false) => (StatusCode::OK, json!({(field):true})),
-        Some(true) => (
+fn check_rpc_probe_status(
+    system: &neo_system::NeoSystem,
+    check_indexers: bool,
+) -> Result<(), &'static str> {
+    if system.is_persistence_poisoned() {
+        return Err("persistence_poisoned");
+    }
+    if check_indexers {
+        if system.is_draining() {
+            return Err("draining");
+        }
+        let app_logs_bad = system
+            .get_service::<crate::application_logs::ApplicationLogsService>()
+            .ok()
+            .flatten()
+            .is_some_and(|svc| svc.is_disabled() || svc.error_count() > 0);
+        let tokens_bad = system
+            .get_service::<crate::tokens_tracker::TokensTrackerService>()
+            .ok()
+            .flatten()
+            .is_some_and(|svc| svc.is_disabled() || svc.error_count() > 0);
+        if app_logs_bad || tokens_bad {
+            return Err("indexer_unhealthy");
+        }
+    }
+    Ok(())
+}
+
+fn rpc_probe_response(
+    field: &'static str,
+    status: Option<Result<(), &'static str>>,
+) -> HttpResponse {
+    let (code, body) = match status {
+        Some(Ok(())) => (StatusCode::OK, json!({(field):true})),
+        Some(Err(reason)) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({(field):false,"reason":"persistence_poisoned"}),
+            json!({(field):false,"reason":reason}),
         ),
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             json!({(field):false,"reason":"rpc_server_unavailable"}),
         ),
     };
-    (status, axum::Json(body)).into_response()
+    (code, axum::Json(body)).into_response()
 }
 
 fn resolve_request_id(headers: &axum::http::HeaderMap) -> String {
@@ -232,12 +266,25 @@ fn resolve_request_id(headers: &axum::http::HeaderMap) -> String {
 }
 
 async fn request_id_middleware(req: Request, next: axum::middleware::Next) -> HttpResponse {
+    use tracing::Instrument as _;
     let req_id = resolve_request_id(req.headers());
-    let span = tracing::debug_span!("rpc_http", request_id = %req_id, method = %req.method(), path = %req.uri().path());
-    let _enter = span.enter();
-    let mut resp = next.run(req).await;
+    let span = tracing::debug_span!(
+        "rpc_http",
+        request_id = %req_id,
+        method = %req.method(),
+        path = %req.uri().path()
+    );
+    let mut resp = next.run(req).instrument(span).await;
     if let Ok(value) = HeaderValue::from_str(&req_id) {
         resp.headers_mut().insert("x-request-id", value);
+    }
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        resp.headers_mut()
+            .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .or_insert(HeaderValue::from_static("nosniff"));
+        resp.headers_mut()
+            .entry(axum::http::header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
     }
     resp
 }
@@ -258,17 +305,237 @@ async fn dispatch_rest_rpc(
     dispatch_direct_rpc_call(filters, remote, origin, authorization, method, params).await
 }
 
+const MAX_RECONCILE_BODY_BYTES: usize = 64 * 1024;
+/// Maximum JSON request body size for `POST /api/v1/transactions/validate`
+/// (`MAX_TRANSACTION_SIZE = 102,400` bytes -> ~137 KiB Base64 + JSON wrapper).
+const MAX_VALIDATE_TX_BODY_BYTES: usize = 192 * 1024;
+
+#[derive(Debug, Default, Deserialize)]
+struct TransferFilterQuery {
+    #[serde(default)]
+    asset: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    verified_only: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TransferRangeQuery {
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    asset: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    verified_only: Option<String>,
+}
+
+fn filter_object_from_query(
+    asset: Option<String>,
+    address: Option<String>,
+    verified_only: Option<String>,
+) -> Option<Value> {
+    let mut map = Map::new();
+    if let Some(a) = asset.filter(|s| !s.trim().is_empty()) {
+        map.insert("asset".to_string(), Value::String(a));
+    }
+    if let Some(a) = address.filter(|s| !s.trim().is_empty()) {
+        map.insert("address".to_string(), Value::String(a));
+    }
+    if let Some(v) = verified_only.filter(|s| !s.trim().is_empty()) {
+        map.insert("verified_only".to_string(), Value::String(v));
+    }
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
+async fn dispatch_rest_exchange(
+    filters: RpcFilters,
+    req: Request,
+    method: &'static str,
+    params: Vec<Value>,
+    callback: fn(&RpcServer, &[Value]) -> Result<Value, RpcError>,
+) -> HttpResponse {
+    let remote = req.extensions().get::<SocketAddr>().copied();
+    let origin = req.headers().get(ORIGIN).cloned();
+    let authorization = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    dispatch_direct_exchange_call(
+        filters,
+        remote,
+        origin,
+        authorization,
+        method,
+        params,
+        callback,
+    )
+    .await
+}
+
+async fn dispatch_rest_reconcile_balances(filters: RpcFilters, req: Request) -> HttpResponse {
+    // Match `POST /` framing checks so chunked or oversized bodies cannot
+    // bypass HttpGate body deadlines or allocate memory before rejection.
+    if req.headers().contains_key(TRANSFER_ENCODING) {
+        return StatusCode::LENGTH_REQUIRED.into_response();
+    }
+    let Some(declared) = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    else {
+        return StatusCode::LENGTH_REQUIRED.into_response();
+    };
+    if declared > MAX_RECONCILE_BODY_BYTES as u64 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let remote = req.extensions().get::<SocketAddr>().copied();
+    let origin = req.headers().get(ORIGIN).cloned();
+    let authorization = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let Ok(body_bytes) = axum::body::to_bytes(req.into_body(), MAX_RECONCILE_BODY_BYTES).await
+    else {
+        let mut resp = build_http_response(
+            Some(error_response(
+                Some(Value::from(1)),
+                RpcError::invalid_params().with_data("request body exceeds 64 KiB limit"),
+            )),
+            false,
+            false,
+        );
+        *resp.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+        apply_cors(&mut resp, filters.cors.as_ref(), origin.as_ref());
+        return resp;
+    };
+    let parsed: Result<Value, _> = serde_json::from_slice(&body_bytes);
+    let addresses = match parsed {
+        Ok(val) if exceeds_max_depth(&val, MAX_PARAMS_DEPTH) => {
+            let mut resp = build_http_response(
+                Some(error_response(
+                    Some(Value::from(1)),
+                    RpcError::invalid_params().with_data("request JSON exceeds maximum depth"),
+                )),
+                false,
+                false,
+            );
+            apply_cors(&mut resp, filters.cors.as_ref(), origin.as_ref());
+            return resp;
+        }
+        Ok(Value::Object(mut obj)) => obj.remove("addresses").unwrap_or(Value::Null),
+        Ok(Value::Array(arr)) => Value::Array(arr),
+        _ => Value::Null,
+    };
+    dispatch_direct_exchange_call(
+        filters,
+        remote,
+        origin,
+        authorization,
+        "experimental_getbatchnep17balances",
+        vec![addresses],
+        crate::exchange_api::get_batch_nep17_balances,
+    )
+    .await
+}
+
+async fn dispatch_rest_validate_transaction(filters: RpcFilters, req: Request) -> HttpResponse {
+    if req.headers().contains_key(TRANSFER_ENCODING) {
+        return StatusCode::LENGTH_REQUIRED.into_response();
+    }
+    let Some(declared) = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    else {
+        return StatusCode::LENGTH_REQUIRED.into_response();
+    };
+    if declared > MAX_VALIDATE_TX_BODY_BYTES as u64 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let remote = req.extensions().get::<SocketAddr>().copied();
+    let origin = req.headers().get(ORIGIN).cloned();
+    let authorization = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let Ok(body_bytes) = axum::body::to_bytes(req.into_body(), MAX_VALIDATE_TX_BODY_BYTES).await
+    else {
+        let mut resp = build_http_response(
+            Some(error_response(
+                Some(Value::from(1)),
+                RpcError::invalid_params().with_data("request body exceeds 192 KiB limit"),
+            )),
+            false,
+            false,
+        );
+        *resp.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+        apply_cors(&mut resp, filters.cors.as_ref(), origin.as_ref());
+        return resp;
+    };
+    let parsed: Result<Value, _> = serde_json::from_slice(&body_bytes);
+    let params = match parsed {
+        Ok(val) if exceeds_max_depth(&val, MAX_PARAMS_DEPTH) => {
+            let mut resp = build_http_response(
+                Some(error_response(
+                    Some(Value::from(1)),
+                    RpcError::invalid_params().with_data("request JSON exceeds maximum depth"),
+                )),
+                false,
+                false,
+            );
+            apply_cors(&mut resp, filters.cors.as_ref(), origin.as_ref());
+            return resp;
+        }
+        Ok(Value::Object(mut obj)) => {
+            let tx = obj.remove("tx").unwrap_or(Value::Null);
+            match obj.remove("simulate") {
+                Some(sim) => vec![tx, sim],
+                None => vec![tx],
+            }
+        }
+        Ok(Value::String(tx)) => vec![Value::String(tx)],
+        _ => vec![Value::Null],
+    };
+    dispatch_direct_exchange_call(
+        filters,
+        remote,
+        origin,
+        authorization,
+        "experimental_validaterawtransaction",
+        params,
+        crate::exchange_api::validate_raw_transaction,
+    )
+    .await
+}
+
 fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
     let f_height = filters.clone();
     let f_version = filters.clone();
     let f_state = filters.clone();
     let f_mempool = filters.clone();
+    let f_fees = filters.clone();
     let f_peers = filters.clone();
     let f_committee = filters.clone();
     let f_validators = filters.clone();
     let f_contract = filters.clone();
     let f_block = filters.clone();
+    let f_block_logs = filters.clone();
+    let f_block_transfers = filters.clone();
+    let f_block_transfers_range = filters.clone();
+    let f_reconcile_balances = filters.clone();
+    let f_validate_tx = filters.clone();
     let f_tx = filters.clone();
+    let f_tx_status = filters.clone();
     let f_log = filters;
 
     router
@@ -298,6 +565,29 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
             routing::get(move |req: Request| {
                 let f = f_mempool.clone();
                 async move { dispatch_rest_rpc(f, req, "getrawmempool", Vec::new()).await }
+            }),
+        )
+        .route(
+            "/api/v1/fees",
+            routing::get(move |req: Request| {
+                let f = f_fees.clone();
+                async move {
+                    dispatch_rest_exchange(
+                        f,
+                        req,
+                        "experimental_getfeeinfo",
+                        Vec::new(),
+                        crate::exchange_api::get_fee_info,
+                    )
+                    .await
+                }
+            }),
+        )
+        .route(
+            "/api/v1/reconcile/balances",
+            routing::post(move |req: Request| {
+                let f = f_reconcile_balances.clone();
+                async move { dispatch_rest_reconcile_balances(f, req).await }
             }),
         )
         .route(
@@ -334,6 +624,51 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
             ),
         )
         .route(
+            "/api/v1/blocks/transfers",
+            routing::get(move |req: Request| {
+                let f = f_block_transfers_range.clone();
+                async move {
+                    let query: TransferRangeQuery = match req.uri().query() {
+                        None | Some("") => TransferRangeQuery::default(),
+                        Some(raw) => match serde_urlencoded::from_str(raw) {
+                            Ok(parsed) => parsed,
+                            Err(_) => {
+                                let origin = req.headers().get(ORIGIN).cloned();
+                                let mut resp = build_http_response(
+                                    Some(error_response(
+                                        Some(Value::from(1)),
+                                        RpcError::invalid_params()
+                                            .with_data("malformed URL query parameters"),
+                                    )),
+                                    false,
+                                    false,
+                                );
+                                apply_cors(&mut resp, f.cors.as_ref(), origin.as_ref());
+                                return resp;
+                            }
+                        },
+                    };
+                    let mut params = vec![
+                        query.from.map_or(Value::Null, Value::String),
+                        query.to.map_or(Value::Null, Value::String),
+                    ];
+                    if let Some(filter) =
+                        filter_object_from_query(query.asset, query.address, query.verified_only)
+                    {
+                        params.push(filter);
+                    }
+                    dispatch_rest_exchange(
+                        f,
+                        req,
+                        "experimental_getblocktransfersrange",
+                        params,
+                        crate::exchange_api::get_block_transfers_range,
+                    )
+                    .await
+                }
+            }),
+        )
+        .route(
             "/api/v1/blocks/{id}",
             routing::get(
                 move |axum::extract::Path(id): axum::extract::Path<String>, req: Request| {
@@ -348,6 +683,83 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
             ),
         )
         .route(
+            "/api/v1/blocks/{id}/applicationlogs",
+            routing::get(
+                move |axum::extract::Path(id): axum::extract::Path<String>, req: Request| {
+                    let f = f_block_logs.clone();
+                    async move {
+                        let block_id = id
+                            .parse::<u32>()
+                            .map_or_else(|_| Value::String(id), |h| json!(h));
+                        dispatch_rest_exchange(
+                            f,
+                            req,
+                            "experimental_getblockapplicationlogs",
+                            vec![block_id],
+                            crate::exchange_api::get_block_application_logs,
+                        )
+                        .await
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/blocks/{id}/transfers",
+            routing::get(
+                move |axum::extract::Path(id): axum::extract::Path<String>, req: Request| {
+                    let f = f_block_transfers.clone();
+                    async move {
+                        let query: TransferFilterQuery = match req.uri().query() {
+                            None | Some("") => TransferFilterQuery::default(),
+                            Some(raw) => match serde_urlencoded::from_str(raw) {
+                                Ok(parsed) => parsed,
+                                Err(_) => {
+                                    let origin = req.headers().get(ORIGIN).cloned();
+                                    let mut resp = build_http_response(
+                                        Some(error_response(
+                                            Some(Value::from(1)),
+                                            RpcError::invalid_params()
+                                                .with_data("malformed URL query parameters"),
+                                        )),
+                                        false,
+                                        false,
+                                    );
+                                    apply_cors(&mut resp, f.cors.as_ref(), origin.as_ref());
+                                    return resp;
+                                }
+                            },
+                        };
+                        let block_id = id
+                            .parse::<u32>()
+                            .map_or_else(|_| Value::String(id), |h| json!(h));
+                        let mut params = vec![block_id];
+                        if let Some(filter) = filter_object_from_query(
+                            query.asset,
+                            query.address,
+                            query.verified_only,
+                        ) {
+                            params.push(filter);
+                        }
+                        dispatch_rest_exchange(
+                            f,
+                            req,
+                            "experimental_getblocktransfers",
+                            params,
+                            crate::exchange_api::get_block_transfers,
+                        )
+                        .await
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/transactions/validate",
+            routing::post(move |req: Request| {
+                let f = f_validate_tx.clone();
+                async move { dispatch_rest_validate_transaction(f, req).await }
+            }),
+        )
+        .route(
             "/api/v1/transactions/{hash}",
             routing::get(
                 move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
@@ -358,6 +770,24 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
                             req,
                             "getrawtransaction",
                             vec![Value::String(hash), Value::from(1)],
+                        )
+                        .await
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/transactions/{hash}/status",
+            routing::get(
+                move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
+                    let f = f_tx_status.clone();
+                    async move {
+                        dispatch_rest_exchange(
+                            f,
+                            req,
+                            "experimental_gettransactionstatus",
+                            vec![Value::String(hash)],
+                            crate::exchange_api::get_transaction_status,
                         )
                         .await
                     }
@@ -389,6 +819,18 @@ fn check_discovery_auth_and_rate_limit(
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
         if !cors::verify_basic_auth(authorization, credentials) {
+            crate::rpc_server::RPC_AUTH_FAILED_TOTAL.inc();
+            let peer = req
+                .extensions()
+                .get::<SocketAddr>()
+                .map_or_else(|| "unknown".to_string(), |a| a.ip().to_string());
+            tracing::warn!(
+                target: "neo::rpc::security",
+                peer = %peer,
+                path = %req.uri().path(),
+                has_auth_header = authorization.is_some(),
+                "RPC discovery/probe request rejected: invalid or missing BasicAuth credentials"
+            );
             let mut response = HttpResponse::new(Vec::new().into());
             *response.status_mut() = StatusCode::UNAUTHORIZED;
             response.headers_mut().insert(

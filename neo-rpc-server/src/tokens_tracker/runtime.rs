@@ -16,7 +16,7 @@ use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
 use parking_lot::RwLock;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::error;
 
 /// Runtime handler for token balance/transfer tracking.
@@ -28,6 +28,12 @@ pub struct TokensTracker {
     trackers: RwLock<Vec<Box<dyn Tracker>>>,
     disabled: AtomicBool,
     batch_session_active: AtomicBool,
+    error_count: AtomicU64,
+    last_indexed_height: AtomicU64,
+    /// Encoded as `height + 1` when `blockchain_committing_handler` failed for
+    /// a block, so `blockchain_committed_handler` will not advance
+    /// `last_indexed_height` past that block.
+    committing_failed_height: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,7 +102,40 @@ impl TokensTracker {
             trackers: RwLock::new(trackers),
             disabled: AtomicBool::new(false),
             batch_session_active: AtomicBool::new(false),
+            error_count: AtomicU64::new(0),
+            last_indexed_height: AtomicU64::new(0),
+            committing_failed_height: AtomicU64::new(0),
         }
+    }
+
+    /// Returns `true` when the tracker disabled itself after an error/panic.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Acquire)
+    }
+
+    /// Returns the total count of tracker errors or panics observed since startup.
+    #[must_use]
+    pub fn error_count(&self) -> u64 {
+        self.error_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns the highest block height cleanly committed by this runtime, if any.
+    #[must_use]
+    pub fn last_indexed_height(&self) -> Option<u32> {
+        let raw = self.last_indexed_height.load(Ordering::Acquire);
+        raw.checked_sub(1).and_then(|h| u32::try_from(h).ok())
+    }
+
+    fn record_indexed_height(&self, height: u32) {
+        self.last_indexed_height
+            .fetch_max(u64::from(height) + 1, Ordering::AcqRel);
+    }
+
+    /// Resets in-memory height watermarks after an offline import rollback wipe.
+    pub(crate) fn reset_indexed_height(&self) {
+        self.last_indexed_height.store(0, Ordering::Release);
+        self.committing_failed_height.store(0, Ordering::Release);
     }
 
     /// Begins a multi-block batch commit session so writes accumulate in one snapshot per tracker.
@@ -107,16 +146,27 @@ impl TokensTracker {
     /// Commits pending batched writes on every tracker while keeping batch mode active.
     pub fn flush_batch_session(&self) -> Result<(), String> {
         let mut first_err: Option<String> = None;
+        let mut committed_height: Option<u32> = None;
         let mut trackers = self.trackers.write();
         for tracker in trackers.iter_mut() {
-            if let Err(err) = tracker.commit()
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+            let tracker_height = tracker.base_mut().indexed_height();
+            match tracker.commit() {
+                Ok(()) => {
+                    if let Some(h) = tracker_height {
+                        committed_height = Some(committed_height.map_or(h, |prev| prev.max(h)));
+                    }
+                }
+                Err(err) if first_err.is_none() => {
+                    first_err = Some(err);
+                }
+                Err(_) => {}
             }
         }
         if let Some(err) = first_err {
             return Err(err);
+        }
+        if let Some(height) = committed_height {
+            self.record_indexed_height(height);
         }
         Ok(())
     }
@@ -159,6 +209,9 @@ impl TokensTracker {
                 }
                 return Err(err);
             }
+        }
+        if mode == BatchMode::Direct {
+            self.record_indexed_height(block.index());
         }
         Ok(())
     }
@@ -238,6 +291,7 @@ impl TokensTracker {
         outcome: &str,
         message: String,
     ) -> bool {
+        self.error_count.fetch_add(1, Ordering::Relaxed);
         if policy != UnhandledExceptionPolicy::Ignore {
             error!(
                 target: "neo::tokens_tracker",
@@ -283,6 +337,8 @@ impl CommittingHandler for TokensTracker {
             return;
         }
         if let Err((i, err)) = Self::prepare_batches(&mut trackers, mode) {
+            self.committing_failed_height
+                .store(u64::from(block.index()) + 1, Ordering::Release);
             self.handle_failure(
                 trackers[i].as_ref(),
                 "reset_batch",
@@ -293,7 +349,8 @@ impl CommittingHandler for TokensTracker {
             return;
         }
         for i in mode.order(trackers.len()) {
-            if !self.run_tracker_step(
+            let before = self.error_count.load(Ordering::Relaxed);
+            let keep_going = self.run_tracker_step(
                 trackers[i].as_mut(),
                 "on_persist",
                 persist_policy,
@@ -301,7 +358,17 @@ impl CommittingHandler for TokensTracker {
                     tracker.on_persist(block, snapshot, application_executed_list);
                     Ok(())
                 },
-            ) {
+            );
+            if self.error_count.load(Ordering::Relaxed) != before {
+                self.committing_failed_height
+                    .store(u64::from(block.index()) + 1, Ordering::Release);
+                if mode == BatchMode::Live {
+                    // Discard the half-indexed snapshot so `blockchain_committed_handler`
+                    // never commits partial balance/transfer rows or advances `[0xfc]`.
+                    trackers[i].base_mut().discard_batch();
+                }
+            }
+            if !keep_going {
                 break;
             }
         }
@@ -313,7 +380,7 @@ impl CommittedHandler for TokensTracker {
         false
     }
 
-    fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, _block: &Block) {
+    fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, block: &Block) {
         if self.active_system(system).is_none() {
             return;
         }
@@ -325,13 +392,26 @@ impl CommittedHandler for TokensTracker {
         if self.disabled.load(Ordering::Relaxed) {
             return;
         }
+        let block_tag = u64::from(block.index()) + 1;
+        let committing_failed = self
+            .committing_failed_height
+            .compare_exchange(block_tag, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        let mut all_ok = !committing_failed;
         for i in BatchMode::Live.order(trackers.len()) {
+            let before = self.error_count.load(Ordering::Relaxed);
             self.run_tracker_step(
                 trackers[i].as_mut(),
                 "commit",
                 UnhandledExceptionPolicy::Continue,
                 |tracker| tracker.commit(),
             );
+            if self.error_count.load(Ordering::Relaxed) != before {
+                all_ok = false;
+            }
+        }
+        if all_ok {
+            self.record_indexed_height(block.index());
         }
     }
 }

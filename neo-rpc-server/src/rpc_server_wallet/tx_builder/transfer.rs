@@ -61,7 +61,7 @@ pub fn make_transfer_transaction(
             let mut engine = ApplicationEngine::new(
                 TriggerType::Application,
                 None,
-                Arc::new(snapshot.clone()),
+                Arc::new(snapshot.clone_cache()),
                 persisting_block.cloned(),
                 settings.clone(),
                 max_gas,
@@ -69,6 +69,9 @@ pub fn make_transfer_transaction(
                 default_native_services(),
             )
             .map_err(|e| WalletError::Other(e.to_string()))?;
+            engine.set_execution_deadline(Some(
+                std::time::Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT,
+            ));
             engine
                 .load_script(inner.to_array(), CallFlags::READ_ONLY, None)
                 .map_err(|e| WalletError::Other(e.to_string()))?;

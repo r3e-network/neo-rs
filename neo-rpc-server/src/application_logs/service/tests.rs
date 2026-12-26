@@ -1226,7 +1226,7 @@ fn csharp_fault_exception_message_matches_addfee_text() {
     );
     assert_eq!(
         csharp_fault_exception_message("ASSERT is executed with false result: paused"),
-        "ASSERT is executed with false result: paused"
+        "ASSERTMSG is executed with false result. Reason: paused"
     );
     assert_eq!(
         csharp_fault_exception_message(

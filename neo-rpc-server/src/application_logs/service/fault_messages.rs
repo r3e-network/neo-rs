@@ -11,6 +11,8 @@ pub(crate) fn csharp_fault_exception_message(message: &str) -> String {
         "Insufficient GAS.".to_string()
     } else if stripped == "ASSERT is executed with false result" {
         "ASSERT is executed with false result.".to_string()
+    } else if let Some(reason) = stripped.strip_prefix("ASSERT is executed with false result: ") {
+        format!("ASSERTMSG is executed with false result. Reason: {reason}")
     } else if let Some(reason) = stripped.strip_prefix("ABORT is executed: ") {
         format!("ABORTMSG is executed. Reason: {reason}")
     } else if let Some(missing_method) = csharp_missing_contract_method(stripped) {

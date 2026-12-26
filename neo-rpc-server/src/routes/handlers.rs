@@ -6,7 +6,10 @@ use super::{
 };
 use crate::rpc_error::RpcError;
 use crate::rpc_helpers::rpc_method_key;
-use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL, RpcHandler, RpcServer};
+use crate::rpc_server::{
+    RPC_AUTH_FAILED_TOTAL, RPC_DISABLED_METHOD_DENIED_TOTAL, RPC_ERR_TOTAL, RPC_REQ_TOTAL,
+    RpcHandler, RpcServer,
+};
 use crate::rpc_server_settings::UnhandledExceptionPolicy;
 use axum::http::header::HeaderValue;
 use axum::response::Response as HttpResponse;
@@ -37,10 +40,19 @@ enum HeavyRpc {
 fn heavy_rpc_kind(method_key: &str) -> Option<HeavyRpc> {
     match method_key {
         "invokescript" | "invokefunction" | "invokecontractverify" => Some(HeavyRpc::Invoke),
-        "experimental_agentsimulatetransaction" | "getproof" | "findstates" => {
+        "calculatenetworkfee"
+        | "experimental_agentsimulatetransaction"
+        | "experimental_getblocktransfersrange"
+        | "experimental_getbatchnep17balances"
+        | "experimental_validaterawtransaction"
+        | "experimental_getstoragewithproof"
+        | "getproof"
+        | "findstates"
+        | "getnep11properties"
+        | "getnep11propertiesbycontracthashtokenid" => Some(HeavyRpc::Other),
+        key if key.starts_with("experimental_debugtrace") || key.starts_with("debugtrace") => {
             Some(HeavyRpc::Other)
         }
-        key if key.starts_with("debugtrace") => Some(HeavyRpc::Other),
         _ => None,
     }
 }
@@ -77,6 +89,13 @@ fn is_cancellable_read(method_key: &str) -> bool {
             | "getstateroot"
             | "getstate"
             | "experimental_getstoragewithproof"
+            | "experimental_getblockapplicationlogs"
+            | "experimental_getblocktransfers"
+            | "experimental_getblocktransfersrange"
+            | "experimental_gettransactionstatus"
+            | "experimental_getfeeinfo"
+            | "experimental_getbatchnep17balances"
+            | "experimental_validaterawtransaction"
             | "getproof"
             | "findstates"
     )
@@ -364,10 +383,21 @@ pub(super) fn body_contains_heavy_method_hint(body: &[u8]) -> bool {
                     || starts_with_ascii_ci(rest, b"invokefunction")
                     || starts_with_ascii_ci(rest, b"invokecontractverify")
             }
-            b'g' => starts_with_ascii_ci(rest, b"getproof"),
+            b'c' => starts_with_ascii_ci(rest, b"calculatenetworkfee"),
+            b'g' => {
+                starts_with_ascii_ci(rest, b"getproof")
+                    || starts_with_ascii_ci(rest, b"getnep11properties")
+            }
             b'f' => starts_with_ascii_ci(rest, b"findstates"),
             b'd' => starts_with_ascii_ci(rest, b"debugtrace"),
-            b'e' => starts_with_ascii_ci(rest, b"experimental_agentsimulatetransaction"),
+            b'e' => {
+                starts_with_ascii_ci(rest, b"experimental_agentsimulatetransaction")
+                    || starts_with_ascii_ci(rest, b"experimental_getblocktransfersrange")
+                    || starts_with_ascii_ci(rest, b"experimental_getbatchnep17balances")
+                    || starts_with_ascii_ci(rest, b"experimental_validaterawtransaction")
+                    || starts_with_ascii_ci(rest, b"experimental_getstoragewithproof")
+                    || starts_with_ascii_ci(rest, b"experimental_debugtrace")
+            }
             _ => false,
         };
         if matched {
@@ -697,6 +727,139 @@ pub(super) async fn dispatch_direct_rpc_call(
     http_response
 }
 
+/// Dispatches an exchange REST v1 endpoint directly to `callback` through the
+/// full rate-limit, BasicAuth, disabled-method, blocking-pool, and CORS pipeline
+/// without requiring `enable_experimental_methods = true` on JSON-RPC `POST /`.
+pub(super) async fn dispatch_direct_exchange_call(
+    filters: RpcFilters,
+    remote: Option<SocketAddr>,
+    origin: Option<HeaderValue>,
+    auth_header: Option<String>,
+    method: &'static str,
+    params: Vec<Value>,
+    callback: fn(&RpcServer, &[Value]) -> Result<Value, RpcError>,
+) -> HttpResponse {
+    let client_ip = remote.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |addr| addr.ip());
+    let heavy_permit = match acquire_heavy_permit(&filters, is_heavy_rpc_method(method)).await {
+        Ok(permit) => permit,
+        Err(error) => {
+            let mut resp = build_http_response_body(
+                Some(RpcResponseBody::Value(error_response(
+                    Some(Value::from(1)),
+                    error,
+                ))),
+                false,
+                false,
+            );
+            apply_cors(&mut resp, filters.cors.as_ref(), origin.as_ref());
+            return resp;
+        }
+    };
+    let blocking_filters = filters.clone();
+    let blocking_auth = auth_header.clone();
+    let client_key = crate::client_identity::current_client_key();
+    let (response, unauthorized) = run_blocking_job(true, move || {
+        let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
+        let _heavy_scope = heavy_permit
+            .as_ref()
+            .map(|_| crate::rpc_transport::enter_heavy_permit_held());
+        RPC_REQ_TOTAL.inc();
+        let id = Some(Value::from(1));
+
+        if let Some(limiter) = blocking_filters.rate_limiter.as_ref()
+            && limiter.check_for_method(client_ip, method).is_blocked()
+        {
+            RPC_ERR_TOTAL.inc();
+            return (
+                Some(RpcResponseBody::Value(error_response(
+                    id,
+                    RpcError::too_many_requests(),
+                ))),
+                false,
+            );
+        }
+
+        if let Some(auth) = blocking_filters.auth.as_ref() {
+            let header = blocking_auth.as_deref().unwrap_or("").trim();
+            if header.is_empty() || !verify_basic_auth(Some(header), auth) {
+                RPC_ERR_TOTAL.inc();
+                RPC_AUTH_FAILED_TOTAL.inc();
+                tracing::warn!(
+                    target: "neo::rpc::security",
+                    peer = %client_ip,
+                    method = %method,
+                    has_auth_header = !header.is_empty(),
+                    "RPC request rejected: invalid or missing BasicAuth credentials"
+                );
+                return (
+                    Some(RpcResponseBody::Value(error_response(
+                        id,
+                        RpcError::access_denied(),
+                    ))),
+                    true,
+                );
+            }
+        }
+
+        let method_key = rpc_method_key(method);
+        if blocking_filters.disabled.contains(method_key.as_ref()) {
+            RPC_ERR_TOTAL.inc();
+            RPC_DISABLED_METHOD_DENIED_TOTAL.inc();
+            tracing::warn!(
+                target: "neo::rpc::security",
+                peer = %client_ip,
+                method = %method_key,
+                "RPC request rejected: disabled method invoked"
+            );
+            return (
+                Some(RpcResponseBody::Value(error_response(
+                    id,
+                    RpcError::access_denied(),
+                ))),
+                false,
+            );
+        }
+
+        let Some(server_arc) = blocking_filters.server.upgrade() else {
+            RPC_ERR_TOTAL.inc();
+            return (
+                Some(RpcResponseBody::Value(error_response(
+                    id,
+                    RpcError::internal_server_error(),
+                ))),
+                false,
+            );
+        };
+
+        match invoke_rpc_fn(&server_arc, method, |server| callback(server, &params)) {
+            Ok(result) => (
+                Some(RpcResponseBody::Value(success_response(id, result))),
+                false,
+            ),
+            Err(err) => {
+                RPC_ERR_TOTAL.inc();
+                (Some(RpcResponseBody::Value(error_response(id, err))), false)
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|err| {
+        error!(target: "neo::rpc", error = %err, "REST exchange worker task failed");
+        (
+            Some(RpcResponseBody::Value(error_response(
+                None,
+                RpcError::internal_server_error(),
+            ))),
+            false,
+        )
+    });
+
+    let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
+    let mut http_response = build_http_response_body(response, unauthorized, challenge);
+    apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
+    http_response
+}
+
 pub(super) async fn handle_post_request(
     filters: RpcFilters,
     remote: Option<SocketAddr>,
@@ -933,7 +1096,9 @@ pub(super) async fn handle_get_request(
                             ))),
                             false,
                         )
-                    } else if can_execute_object_inline(&obj, &filters) {
+                    } else if raw_query.len() <= INLINE_POST_MAX_BYTES
+                        && can_execute_object_inline(&obj, &filters)
+                    {
                         let outcome =
                             process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
                         (outcome.response, outcome.unauthorized)
@@ -1291,10 +1456,12 @@ fn process_request(
             let header = auth_header.unwrap_or("").trim();
             if header.is_empty() {
                 RPC_ERR_TOTAL.inc();
+                RPC_AUTH_FAILED_TOTAL.inc();
                 return RequestOutcome::error(error_response(id, RpcError::access_denied()), true);
             }
             if !verify_basic_auth(Some(header), auth) {
                 RPC_ERR_TOTAL.inc();
+                RPC_AUTH_FAILED_TOTAL.inc();
                 // A19: wrong credentials must also challenge with HTTP 401, not 200 + JSON.
                 return RequestOutcome::error(error_response(id, RpcError::access_denied()), true);
             }
@@ -1365,6 +1532,15 @@ pub(crate) fn resolve_rpc_handler(
 ) -> Result<(Arc<RwLock<RpcServer>>, Arc<RpcHandler>), RpcError> {
     let method_key = rpc_method_key(method);
     if disabled.contains(method_key.as_ref()) {
+        RPC_DISABLED_METHOD_DENIED_TOTAL.inc();
+        let client_ip =
+            crate::client_identity::current_client_key().unwrap_or_else(|| "local".to_string());
+        tracing::warn!(
+            target: "neo::rpc::security",
+            peer = %client_ip,
+            method = %method_key,
+            "RPC request rejected: disabled method invoked"
+        );
         return Err(RpcError::access_denied());
     }
 
@@ -1415,6 +1591,7 @@ fn invoke_rpc_fn<T>(
     let server = server_arc.try_read().ok_or_else(server_busy_error)?;
     let method_key = rpc_method_key(method);
     if (matches!(method_key.as_ref(), "findstates" | "traverseiterator")
+        || method_key.starts_with("experimental_debugtrace")
         || method_key.starts_with("debugtrace"))
         && server.is_emergency_shed_expensive()
     {
@@ -1494,5 +1671,28 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
         message.clone()
     } else {
         "panic".to_string()
+    }
+}
+
+#[cfg(test)]
+mod heavy_method_tests {
+    use super::*;
+
+    #[test]
+    fn nep11_properties_methods_are_gated_as_heavy() {
+        for method in [
+            "getnep11properties",
+            "getnep11propertiesbycontracthashtokenid",
+        ] {
+            assert!(
+                is_heavy_rpc_method(method),
+                "{method} must require a HeavyCallLimiter permit"
+            );
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
+            assert!(
+                body_contains_heavy_method_hint(body.as_bytes()),
+                "{method} must trigger body_contains_heavy_method_hint"
+            );
+        }
     }
 }

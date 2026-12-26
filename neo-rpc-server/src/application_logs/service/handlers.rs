@@ -32,10 +32,6 @@ impl CommittingHandler for ApplicationLogsService {
             self.start_batch();
 
             let block_hash = block.hash();
-            // A unit can span several blocks (a coalesced run of empty blocks),
-            // and the callbacks arrive in ascending height, so the newest note
-            // wins and the unit reports the height it actually reaches.
-            self.note_block_boundary(block.index(), block_hash);
             let block_log = self.block_log_json(&block_hash, application_executed_list);
             self.write_log(Self::PREFIX_BLOCK, &block_hash, block_log)?;
 
@@ -55,12 +51,21 @@ impl CommittingHandler for ApplicationLogsService {
             if track_height_index {
                 self.write_height_index(block.index(), &block_hash, &tx_hashes)?;
             }
+            // Only advance the block watermark after every block/tx/index write
+            // has staged cleanly, so a mid-block failure never advances the cursor.
+            self.note_block_boundary(block.index(), block_hash);
             Ok(())
         }));
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => self.handle_error(&err, "committing"),
-            Err(payload) => self.handle_panic(payload, "committing"),
+            Ok(Err(err)) => {
+                self.discard_staged_batch();
+                self.handle_error(&err, "committing");
+            }
+            Err(payload) => {
+                self.discard_staged_batch();
+                self.handle_panic(payload, "committing");
+            }
         }
     }
 }

@@ -57,7 +57,7 @@ pub fn openapi_spec_for(node_version: &str, caps: DiscoveryCapabilities) -> Valu
     }
     if caps.experimental {
         rpc_desc.push_str(
-            ", and extensions (experimental_debugtracescript, experimental_debugtracetransaction, experimental_debugtraceblock, experimental_agentsimulatetransaction, experimental_getstoragewithproof, experimental_agentpolicyregister [auth], experimental_agentpolicyrevoke [auth], experimental_agentpolicyevaluate [auth], experimental_agentpolicyaudit [auth])",
+            ", and extensions (experimental_debugtracescript, experimental_debugtracetransaction, experimental_debugtraceblock, experimental_agentsimulatetransaction, experimental_getstoragewithproof, experimental_getblockapplicationlogs, experimental_getblocktransfers, experimental_getblocktransfersrange, experimental_gettransactionstatus, experimental_getfeeinfo, experimental_getbatchnep17balances, experimental_agentpolicyregister [auth], experimental_agentpolicyrevoke [auth], experimental_agentpolicyevaluate [auth], experimental_agentpolicyaudit [auth])",
         );
     }
     rpc_desc.push('.');
@@ -102,6 +102,41 @@ pub fn openapi_spec_for(node_version: &str, caps: DiscoveryCapabilities) -> Valu
                     "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
                 }
             },
+            "/api/v1/fees": {
+                "get": {
+                    "summary": "On-chain Policy fee parameters, ValidUntilBlock recommendation, and live mempool fee-per-byte percentiles",
+                    "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
+                }
+            },
+            "/api/v1/reconcile/balances": {
+                "post": {
+                    "summary": "Single-snapshot batch NEP-17 balance reconciliation for up to 200 addresses",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["addresses"],
+                                    "properties": {
+                                        "addresses": {
+                                            "type": "array",
+                                            "minItems": 1,
+                                            "maxItems": 200,
+                                            "items": { "type": "string" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "JSON-RPC 2.0 response envelope" },
+                        "411": { "description": "Content-Length header required" },
+                        "413": { "description": "Request body exceeds 64 KiB limit" }
+                    }
+                }
+            },
             "/api/v1/peers": {
                 "get": {
                     "summary": "RESTful connected peer count (delegates to getconnectioncount)",
@@ -126,15 +161,76 @@ pub fn openapi_spec_for(node_version: &str, caps: DiscoveryCapabilities) -> Valu
                     "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
                 }
             },
+            "/api/v1/blocks/transfers": {
+                "get": {
+                    "summary": "Atomic HALT-only canonical NEP-17 and NEP-11 transfer scan across an inclusive block height range (up to 64 blocks) with optional comma-separated listed-asset whitelist, address, and on-chain manifest standard verification filters",
+                    "parameters": [
+                        { "name": "from", "in": "query", "required": true, "schema": { "type": "integer", "minimum": 0 } },
+                        { "name": "to", "in": "query", "required": true, "schema": { "type": "integer", "minimum": 0 } },
+                        { "name": "asset", "in": "query", "required": false, "description": "Single UInt160 or comma-separated allowlist (max 64 assets)", "schema": { "type": "string" } },
+                        { "name": "address", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "verified_only", "in": "query", "required": false, "description": "When true, drop Transfer notifications from contracts that do not declare NEP-17/NEP-11 in their on-chain manifest", "schema": { "type": "boolean" } }
+                    ],
+                    "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
+                }
+            },
             "/api/v1/blocks/{id}": {
                 "get": {
                     "summary": "RESTful verbose block lookup by height or hash (delegates to getblock)",
                     "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
                 }
             },
+            "/api/v1/blocks/{id}/applicationlogs": {
+                "get": {
+                    "summary": "Atomic block and transaction ApplicationLogs bundle from one snapshot pair",
+                    "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
+                }
+            },
+            "/api/v1/blocks/{id}/transfers": {
+                "get": {
+                    "summary": "Atomic HALT-only canonical NEP-17 and NEP-11 transfer events for deposit scanning (with anti-spoofing manifest standard verification)",
+                    "parameters": [
+                        { "name": "asset", "in": "query", "required": false, "description": "Single UInt160 or comma-separated allowlist (max 64 assets)", "schema": { "type": "string" } },
+                        { "name": "address", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "verified_only", "in": "query", "required": false, "schema": { "type": "boolean" } }
+                    ],
+                    "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
+                }
+            },
+            "/api/v1/transactions/validate": {
+                "post": {
+                    "summary": "Pre-broadcast read-only withdrawal transaction validation (firewall, consensus verification, and optional VM dry-run without mutating mempool or broadcasting)",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["tx"],
+                                    "properties": {
+                                        "tx": { "type": "string", "description": "Base64-encoded signed Neo N3 transaction" },
+                                        "simulate": { "type": "boolean", "default": true, "description": "Run read-only VM Application dry-run and verify system_fee >= gasconsumed" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "JSON-RPC 2.0 response envelope with validation and dry-run result" },
+                        "411": { "description": "Missing Content-Length or Transfer-Encoding rejected" },
+                        "413": { "description": "Request body exceeds 192 KiB limit" }
+                    }
+                }
+            },
             "/api/v1/transactions/{hash}": {
                 "get": {
                     "summary": "RESTful verbose transaction lookup (delegates to getrawtransaction)",
+                    "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
+                }
+            },
+            "/api/v1/transactions/{hash}/status": {
+                "get": {
+                    "summary": "Unified transaction lifecycle status across ledger, mempool, rejection cache, and rebroadcast tracker",
                     "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
                 }
             },
@@ -204,7 +300,7 @@ pub fn llms_txt_for(node_version: &str, caps: DiscoveryCapabilities) -> String {
     }
     if caps.experimental {
         rpc_methods.push_str(
-            ", `experimental_debugtracescript`, `experimental_debugtracetransaction`, `experimental_debugtraceblock`, `experimental_agentsimulatetransaction`, `experimental_getstoragewithproof`, `experimental_agentpolicyregister` [auth], `experimental_agentpolicyrevoke` [auth], `experimental_agentpolicyevaluate` [auth], `experimental_agentpolicyaudit` [auth]",
+            ", `experimental_debugtracescript`, `experimental_debugtracetransaction`, `experimental_debugtraceblock`, `experimental_agentsimulatetransaction`, `experimental_getstoragewithproof`, `experimental_getblockapplicationlogs`, `experimental_getblocktransfers`, `experimental_getblocktransfersrange`, `experimental_gettransactionstatus`, `experimental_getfeeinfo`, `experimental_getbatchnep17balances`, `experimental_agentpolicyregister` [auth], `experimental_agentpolicyrevoke` [auth], `experimental_agentpolicyevaluate` [auth], `experimental_agentpolicyaudit` [auth]",
         );
     }
     let mcp_line = if caps.mcp_active() {
@@ -215,11 +311,11 @@ pub fn llms_txt_for(node_version: &str, caps: DiscoveryCapabilities) -> String {
     format!(
         "# neo-rs ({node_version})\n\
          \n\
-         > High-performance Neo N3 full node compatible with official Neo C# v3.11.3.\n\
+         > High-performance Neo N3 full node compatible with official Neo C# v3.11.6.\n\
          \n\
          ## Endpoints\n\
          - POST `/` : Neo N3 JSON-RPC 2.0 ({rpc_methods})\n\
-         - GET  `/api/v1/*` : Read-only RESTful gateway (`height`, `version`, `stateheight`, `mempool`, `peers`, `committee`, `validators`, `contracts/{{hash}}`, `blocks/{{id}}`, `transactions/{{hash}}`, `applicationlog/{{hash}}`)\n\
+         - GET  `/api/v1/*` : Read-only RESTful gateway (`height`, `version`, `stateheight`, `mempool`, `fees`, `peers`, `committee`, `validators`, `contracts/{{hash}}`, `blocks/transfers`, `blocks/{{id}}`, `blocks/{{id}}/applicationlogs`, `blocks/{{id}}/transfers`, `transactions/{{hash}}`, `transactions/{{hash}}/status`, `applicationlog/{{hash}}`, POST `reconcile/balances`, POST `transactions/validate`)\n\
          - GET  `/ws` : WebSocket event stream (`block_added`, `transaction_added`, `transaction_removed`, `notification`)\n\
          {mcp_line}\
          - GET  `/openapi.json` : OpenAPI v3.1 document\n\
@@ -260,7 +356,13 @@ mod tests {
         assert!(spec["paths"]["/api/v1/committee"].is_object());
         assert!(spec["paths"]["/api/v1/validators"].is_object());
         assert!(spec["paths"]["/api/v1/contracts/{hash}"].is_object());
+        assert!(spec["paths"]["/api/v1/fees"].is_object());
+        assert!(spec["paths"]["/api/v1/reconcile/balances"].is_object());
+        assert!(spec["paths"]["/api/v1/blocks/transfers"].is_object());
         assert!(spec["paths"]["/api/v1/blocks/{id}"].is_object());
+        assert!(spec["paths"]["/api/v1/blocks/{id}/applicationlogs"].is_object());
+        assert!(spec["paths"]["/api/v1/blocks/{id}/transfers"].is_object());
+        assert!(spec["paths"]["/api/v1/transactions/{hash}/status"].is_object());
         let txt = llms_txt("1.0.0");
         assert!(txt.contains("untrusted_onchain_data"));
         assert_eq!(txt.contains("/mcp"), cfg!(feature = "mcp"));

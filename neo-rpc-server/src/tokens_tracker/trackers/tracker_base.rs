@@ -34,6 +34,10 @@ use neo_storage::{StorageItem, StorageKey};
 /// only when `retention_blocks` is enabled so aged transfer history entries can
 /// be pruned in O(expired) time without touching live account balances.
 const TRANSFER_HISTORY_HEIGHT_INDEX_PREFIX: u8 = 0xfb;
+/// Durable height watermark key (`[0xfc] -> height_be(4)`) persisted on commit
+/// so `/healthz` and Prometheus report accurate `TokensTracker` height across
+/// clean restarts without waiting for the next block.
+pub(in crate::tokens_tracker) const TOKENS_TRACKER_HEIGHT_WATERMARK_KEY: [u8; 1] = [0xfc];
 const TRANSFER_KEY_PREFIX_LEN: usize = 1 + UInt160::LENGTH;
 const TRANSFER_KEY_TS_END: usize = TRANSFER_KEY_PREFIX_LEN + 8;
 const TRANSFER_KEY_NOTIF_OFFSET: usize = TRANSFER_KEY_TS_END + UInt160::LENGTH;
@@ -599,6 +603,11 @@ impl TrackerBase {
         self.snapshot.is_some()
     }
 
+    /// Returns the highest block height observed by `begin_block` on this tracker, if any.
+    pub(crate) fn indexed_height(&self) -> Option<u32> {
+        self.has_current_block.then_some(self.current_height)
+    }
+
     /// Wraps `balance` as the stored value of a token account, stamped with the
     /// block being indexed.
     pub fn token_balance(&self, balance: BigInt) -> TokenBalance {
@@ -625,6 +634,39 @@ impl TrackerBase {
         self.pending_prune = Ok(None);
         self.recorded_history_keys.clear();
         self.touched_transfer_accounts.clear();
+    }
+
+    /// Loads the persisted durable height watermark from `snapshot`, if present.
+    pub(crate) fn load_persisted_height_from_snapshot(snapshot: &dyn StoreSnapshot) -> Option<u32> {
+        let bytes = snapshot.try_get_bytes(&TOKENS_TRACKER_HEIGHT_WATERMARK_KEY)?;
+        let arr: [u8; 4] = bytes.as_slice().try_into().ok()?;
+        Some(u32::from_be_bytes(arr))
+    }
+
+    /// Loads the persisted durable height watermark from `store`, if present.
+    pub(in crate::tokens_tracker) fn load_persisted_height(store: &dyn Store) -> Option<u32> {
+        let snapshot = store.snapshot();
+        Self::load_persisted_height_from_snapshot(snapshot.as_ref())
+    }
+
+    /// Monotonically updates the durable height watermark inside `snapshot`.
+    pub(in crate::tokens_tracker) fn write_persisted_height(
+        snapshot: &mut dyn StoreSnapshot,
+        height: u32,
+    ) -> Result<(), String> {
+        let current = snapshot
+            .try_get_bytes(&TOKENS_TRACKER_HEIGHT_WATERMARK_KEY)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes.as_slice()).ok())
+            .map(u32::from_be_bytes);
+        if current.is_some_and(|existing| existing >= height) {
+            return Ok(());
+        }
+        snapshot
+            .put(
+                TOKENS_TRACKER_HEIGHT_WATERMARK_KEY.to_vec(),
+                height.to_be_bytes().to_vec(),
+            )
+            .map_err(|err| format!("tokens tracker height watermark put failed: {err}"))
     }
 
     /// Commits the current snapshot to the database and clears it.
@@ -658,6 +700,15 @@ impl TrackerBase {
                         }
                         Ok(())
                     },
+                )
+                .map_err(error)?;
+            }
+            if self.has_current_block {
+                let height = self.current_height;
+                with_exclusive_snapshot(
+                    &mut snapshot,
+                    "tokens tracker height watermark",
+                    |snapshot| Self::write_persisted_height(snapshot, height),
                 )
                 .map_err(error)?;
             }

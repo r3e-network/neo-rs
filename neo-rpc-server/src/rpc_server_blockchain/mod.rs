@@ -238,6 +238,8 @@ impl RpcServerBlockchain {
             "getcandidates" => Self::get_candidates,
             "gettransactionheight" => Self::get_transaction_height,
             "getcommittee" => Self::get_committee,
+            "experimental_gettransactionstatus" => crate::exchange_api::get_transaction_status,
+            "experimental_getfeeinfo" => crate::exchange_api::get_fee_info,
         ];
         for handler in &mut handlers {
             let name = handler.descriptor().name.as_str();

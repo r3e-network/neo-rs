@@ -209,19 +209,21 @@ pub async fn ws_handler_with_replay_timeout(
                                     replay_bridge.as_ref(),
                                     subscription.as_ref(),
                                 ) {
-                                    for ws_event in bridge.events_since_block_capped(from_block, MAX_WS_REPLAY_EVENTS) {
-                                        if sub.is_subscribed(ws_event.event_type()) {
-                                            let notification = WsNotification::from_event(&ws_event);
-                                            if !send_ws_with_timeout(
-                                                &mut tx,
-                                                Message::Text(notification.to_json().into()),
-                                                write_timeout,
-                                                "replayed WebSocket notification",
-                                            )
-                                            .await
-                                            {
-                                                break 'session;
-                                            }
+                                    for ws_event in bridge.events_since_block_filtered(
+                                        from_block,
+                                        MAX_WS_REPLAY_EVENTS,
+                                        |ev| sub.is_subscribed(ev.event_type()),
+                                    ) {
+                                        let notification = WsNotification::from_event(&ws_event);
+                                        if !send_ws_with_timeout(
+                                            &mut tx,
+                                            Message::Text(notification.to_json().into()),
+                                            write_timeout,
+                                            "replayed WebSocket notification",
+                                        )
+                                        .await
+                                        {
+                                            break 'session;
                                         }
                                     }
                                 }

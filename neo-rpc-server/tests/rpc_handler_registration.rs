@@ -29,6 +29,8 @@ fn blockchain_handler_registration_preserves_order_and_public_metadata() {
             "getcandidates",
             "gettransactionheight",
             "getcommittee",
+            "experimental_gettransactionstatus",
+            "experimental_getfeeinfo",
         ]
     );
     assert!(

@@ -411,3 +411,174 @@ async fn unauthenticated_unknown_method_returns_access_denied_before_method_look
         Some(RpcError::method_not_found().code() as i64)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exchange_rest_v1_routes_work_without_experimental_rpc_and_enforce_auth() {
+    let system = test_system();
+    let settings = RpcServerConfig {
+        rpc_user: "testuser".to_string(),
+        rpc_pass: "testpass".to_string().into(),
+        enable_experimental_methods: false,
+        ..Default::default()
+    };
+    let server = Arc::new(RwLock::new(RpcServer::new(system, settings)));
+    let routes = routes_for(&server, Some(test_credentials()));
+    let tx_hash = neo_primitives::UInt256::from([0x44; 32]);
+
+    // Unauthenticated call is rejected with HTTP 401.
+    let unauth_req = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/v1/transactions/{tx_hash}/status"))
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, headers, _) = send_test_request(&routes, unauth_req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.get(WWW_AUTHENTICATE).is_some());
+
+    // Authenticated call succeeds even when enable_experimental_methods = false.
+    let auth_req = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/v1/transactions/{tx_hash}/status"))
+        .header("authorization", basic_header("testuser", "testpass"))
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, _, body) = send_test_request(&routes, auth_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(parsed["result"]["status"], "not_found");
+    assert_eq!(parsed["result"]["txid"], tx_hash.to_string());
+
+    // Block transfers fails closed cleanly when ApplicationLogs service is absent.
+    let transfers_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/v1/blocks/0/transfers")
+        .header("authorization", basic_header("testuser", "testpass"))
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, _, body) = send_test_request(&routes, transfers_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        error_code(&parsed),
+        Some(RpcError::method_not_found().code() as i64)
+    );
+
+    // Fee oracle works without experimental RPC enabled.
+    let fees_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/v1/fees")
+        .header("authorization", basic_header("testuser", "testpass"))
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, _, body) = send_test_request(&routes, fees_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(parsed["result"]["current_height"], 0);
+    assert!(parsed["result"]["fee_per_byte"].as_i64().unwrap() > 0);
+
+    // Block transfer range route parses query params and enforces span cap.
+    let range_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/v1/blocks/transfers?from=0&to=100")
+        .header("authorization", basic_header("testuser", "testpass"))
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, _, body) = send_test_request(&routes, range_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        error_code(&parsed),
+        Some(RpcError::invalid_params().code() as i64)
+    );
+
+    // Batch balance reconcile route parses POST JSON body and validates empty input.
+    let reconcile_body = r#"{"addresses":[]}"#;
+    let reconcile_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/reconcile/balances")
+        .header("authorization", basic_header("testuser", "testpass"))
+        .header(CONTENT_LENGTH, reconcile_body.len())
+        .body(axum::body::Body::from(reconcile_body))
+        .expect("request");
+    let (status, headers, body) = send_test_request(&routes, reconcile_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(headers.get("x-request-id").is_some());
+    let parsed: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        error_code(&parsed),
+        Some(RpcError::invalid_params().code() as i64)
+    );
+
+    // POST /api/v1/reconcile/balances without Content-Length fails with 411.
+    let no_len_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/reconcile/balances")
+        .header("authorization", basic_header("testuser", "testpass"))
+        .body(axum::body::Body::from(reconcile_body))
+        .expect("request");
+    let (status, _, _) = send_test_request(&routes, no_len_req).await;
+    assert_eq!(status, StatusCode::LENGTH_REQUIRED);
+
+    // Malformed URL encoding in query string fails explicitly with -32602.
+    let bad_query_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/v1/blocks/transfers?from=%ZZ&to=1")
+        .header("authorization", basic_header("testuser", "testpass"))
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, _, body) = send_test_request(&routes, bad_query_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        error_code(&parsed),
+        Some(RpcError::invalid_params().code() as i64)
+    );
+
+    // POST /api/v1/transactions/validate rejects missing Content-Length with 411
+    // and executes read-only dry-run validation when properly framed.
+    let mut sample_tx = neo_protocol::payloads::transaction::Transaction::new();
+    sample_tx.set_valid_until_block(100);
+    sample_tx.set_signers(vec![neo_protocol::payloads::signer::Signer::new(
+        neo_primitives::UInt160::from([0x11; 20]),
+        neo_primitives::WitnessScope::CALLED_BY_ENTRY,
+    )]);
+    sample_tx.set_witnesses(vec![neo_protocol::payloads::witness::Witness::new()]);
+    sample_tx.set_script(vec![neo_vm::OpCode::PUSH1 as u8]);
+    let tx_b64 = neo_cryptography::Base64::encode(sample_tx.to_bytes());
+    let validate_body = serde_json::json!({ "tx": tx_b64, "simulate": true }).to_string();
+
+    let validate_no_len = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/transactions/validate")
+        .header("authorization", basic_header("testuser", "testpass"))
+        .body(axum::body::Body::from(validate_body.clone()))
+        .expect("request");
+    let (status, _, _) = send_test_request(&routes, validate_no_len).await;
+    assert_eq!(status, StatusCode::LENGTH_REQUIRED);
+
+    let validate_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/transactions/validate")
+        .header("authorization", basic_header("testuser", "testpass"))
+        .header(CONTENT_LENGTH, validate_body.len())
+        .body(axum::body::Body::from(validate_body))
+        .expect("request");
+    let (status, _, body) = send_test_request(&routes, validate_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(parsed["result"]["txid"], sample_tx.hash().to_string());
+    assert_eq!(parsed["result"]["simulation"]["vmstate"], "HALT");
+    assert_eq!(parsed["result"]["already_in_mempool"], false);
+}

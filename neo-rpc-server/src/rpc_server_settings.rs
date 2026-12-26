@@ -107,6 +107,10 @@ pub struct RpcServerConfig {
     /// Allowed CORS origin patterns when [`Self::enable_cors`] is `true`.
     #[serde(default, alias = "AllowOrigins")]
     pub allow_origins: Vec<String>,
+    /// Optional IP / CIDR allowlist enforced fail-closed at the HTTP gate
+    /// (e.g. `["127.0.0.1", "::1", "10.20.0.0/16"]`). Empty allows all peers.
+    #[serde(default, alias = "AllowedIps")]
+    pub allowed_ips: Vec<String>,
     /// HTTP keep-alive timeout in seconds (negative disables keep-alive timeout).
     #[serde(
         default = "RpcServerConfig::default_keep_alive_timeout",
@@ -292,6 +296,7 @@ impl std::fmt::Debug for RpcServerConfig {
             )
             .field("enable_cors", &self.enable_cors)
             .field("allow_origins", &self.allow_origins)
+            .field("allowed_ips", &self.allowed_ips)
             .finish_non_exhaustive()
     }
 }
@@ -487,6 +492,120 @@ impl RpcServerConfig {
             Some(Duration::from_secs(self.keep_alive_timeout as u64))
         }
     }
+
+    /// Parses and validates [`Self::allowed_ips`] into CIDR matchers.
+    pub fn parsed_allowed_ips(&self) -> Result<Vec<IpCidr>, String> {
+        parse_ip_allowlist(&self.allowed_ips)
+    }
+}
+
+/// Parsed IPv4 or IPv6 address/CIDR entry for RPC peer allowlisting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    /// IPv4 network prefix (`mask` has the top `prefix_len` bits set).
+    V4 {
+        /// Masked network bits in host byte order.
+        network: u32,
+        /// Prefix bitmask in host byte order.
+        mask: u32,
+    },
+    /// IPv6 network prefix (`mask` has the top `prefix_len` bits set).
+    V6 {
+        /// Masked network bits in host byte order.
+        network: u128,
+        /// Prefix bitmask in host byte order.
+        mask: u128,
+    },
+}
+
+impl IpCidr {
+    /// Parses a single IP literal (`127.0.0.1`, `::1`) or CIDR block (`10.0.0.0/8`, `fd00::/8`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("allowed IP/CIDR entry must not be empty".to_string());
+        }
+        let (addr_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((addr, prefix)) => (addr.trim(), Some(prefix.trim())),
+            None => (trimmed, None),
+        };
+        let addr_str = addr_str
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(addr_str);
+        let ip: IpAddr = addr_str
+            .parse()
+            .map_err(|_| format!("invalid IP address '{raw}' in allowed_ips"))?;
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix = match prefix_opt {
+                    None => 32u8,
+                    Some(p) => p
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&bits| bits <= 32)
+                        .ok_or_else(|| format!("invalid IPv4 CIDR prefix '{raw}'"))?,
+                };
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                Ok(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix = match prefix_opt {
+                    None => 128u8,
+                    Some(p) => p
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&bits| bits <= 128)
+                        .ok_or_else(|| format!("invalid IPv6 CIDR prefix '{raw}'"))?,
+                };
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                Ok(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    /// Returns `true` when `ip` falls inside this address or CIDR block.
+    /// IPv4-mapped IPv6 peers (`::ffff:a.b.c.d`) are also checked against IPv4 rules.
+    #[must_use]
+    pub fn contains(self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (Self::V4 { network, mask }, IpAddr::V6(v6)) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| (u32::from(v4) & mask) == network),
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            (Self::V6 { .. }, IpAddr::V4(_)) => false,
+        }
+    }
+}
+
+/// Parses a list of IP/CIDR strings into [`IpCidr`] matchers, failing closed on any invalid entry.
+pub fn parse_ip_allowlist(entries: &[String]) -> Result<Vec<IpCidr>, String> {
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        parsed.push(IpCidr::parse(entry)?);
+    }
+    Ok(parsed)
+}
+
+/// Returns `true` when `rules` is empty or `ip` matches at least one entry.
+#[must_use]
+pub fn ip_matches_allowlist(ip: IpAddr, rules: &[IpCidr]) -> bool {
+    rules.is_empty() || rules.iter().any(|cidr| cidr.contains(ip))
 }
 
 fn deserialize_item_limit<'de, D: Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
@@ -648,6 +767,7 @@ impl Default for RpcServerConfig {
             rpc_pass: Zeroizing::new(String::new()),
             enable_cors: Self::default_enable_cors(),
             allow_origins: Vec::new(),
+            allowed_ips: Vec::new(),
             keep_alive_timeout: Self::default_keep_alive_timeout(),
             request_headers_timeout: Self::default_request_headers_timeout(),
             request_body_timeout: Self::default_request_body_timeout(),
@@ -723,6 +843,9 @@ impl RpcServerSettings {
     fn validate(&self) -> CoreResult<()> {
         for server in &self.servers {
             let _has_auth = !server.rpc_user.trim().is_empty();
+            server
+                .parsed_allowed_ips()
+                .map_err(neo_execution::error::CoreError::invalid_data)?;
 
             if server.max_requests_per_second == 0 && !server.bind_address.is_loopback() {
                 tracing::warn!(

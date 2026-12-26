@@ -57,44 +57,77 @@ fn is_secret_key(key: &str) -> bool {
             .any(|word| SECRET_WORDS.contains(&word))
 }
 
+/// Canonicalizes a TOML key name by stripping `_` / `-` separators and
+/// ASCII-lowercasing so snake_case, kebab-case, and C# PascalCase aliases
+/// (e.g. `BindAddress`, `WalletDirectory`, `RpcPass`, `AllowedIps`) cannot
+/// bypass host security boundary checks.
+fn normalize_config_key(key: &str) -> String {
+    key.bytes()
+        .filter(|b| !matches!(b, b'_' | b'-'))
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
+}
+
 /// Returns `true` when a key denotes a host-level security boundary (paths,
-/// TLS files, listen bind address, storage backend, or downgrade toggles) that
-/// must be modified on disk by the host operator rather than via the web console.
+/// TLS files, listen bind address, storage backend, RPC extension gates, or
+/// downgrade toggles) that must be modified on disk by the host operator
+/// rather than via the web console.
 fn is_readonly_host_boundary_key(key: &str) -> bool {
-    let lowered = key.to_lowercase();
+    let norm = normalize_config_key(key);
     matches!(
-        lowered.as_str(),
+        norm.as_str(),
         "path"
-            | "bind_address"
-            | "read_only"
+            | "walletdirectory"
+            | "bindaddress"
+            | "listenaddress"
+            | "readonly"
             | "backend"
-            | "allow_simulation"
-            | "allow_ephemeral_cvm_key"
-            | "allow_plaintext_epoch_key"
-            | "auth_enabled"
-    ) || lowered.ends_with("_path")
-        || lowered.ends_with("_dir")
-        || lowered.starts_with("ssl_")
-        || lowered.starts_with("tls_")
+            | "engine"
+            | "recoverylogs"
+            | "allowedips"
+            | "alloworigins"
+            | "corsenabled"
+            | "enablecors"
+            | "enablemcp"
+            | "enableexperimentalmethods"
+            | "allowdiagnostic"
+            | "enabledeferredrelay"
+            | "allowsimulation"
+            | "allowsimulated"
+            | "allowdebuginproduction"
+            | "allowprivatehost"
+            | "allowephemeralcvmkey"
+            | "allowplaintextepochkey"
+            | "authenabled"
+            | "disabledmethods"
+            | "trustedauthorities"
+            | "minisvsvn"
+            | "ignorerecoverylogs"
+            | "credentialenv"
+    ) || norm.ends_with("path")
+        || norm.ends_with("dir")
+        || norm.starts_with("ssl")
+        || norm.starts_with("tls")
+        || norm.starts_with("expected")
 }
 
 /// Returns `true` when a key must never be deleted via `value: null` through
 /// the web console (secrets, auth/TLS controls, TEE measurement pins, or
 /// disabled-method guardrails).
 fn is_protected_from_delete(key: &str) -> bool {
-    let lowered = key.to_lowercase();
+    let norm = normalize_config_key(key);
     is_secret_key(key)
         || is_readonly_host_boundary_key(key)
         || matches!(
-            lowered.as_str(),
-            "rpc_user"
-                | "rpc_pass"
-                | "trusted_authorities"
-                | "disabled_methods"
-                | "min_isv_svn"
-                | "ignore_recovery_logs"
+            norm.as_str(),
+            "rpcuser"
+                | "rpcpass"
+                | "trustedauthorities"
+                | "disabledmethods"
+                | "minisvsvn"
+                | "ignorerecoverylogs"
         )
-        || lowered.starts_with("expected_")
+        || norm.starts_with("expected")
 }
 
 /// One requested edit: `table.key` set to a JSON scalar (or array of
@@ -491,6 +524,7 @@ fn write_like_profile(target: &Path, text: &str, mode: Option<u32>) -> std::io::
         file.set_permissions(std::fs::Permissions::from_mode(mode.unwrap_or(0o600)))?;
     }
     std::io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()?;
     drop(file);
     Ok(())
 }
