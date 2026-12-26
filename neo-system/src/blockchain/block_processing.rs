@@ -113,7 +113,6 @@ impl Blockchain {
             );
             return VerifyResult::Invalid;
         }
-        let payload_block = block.as_ref();
 
         if match header_height.checked_add(1) {
             Some(next_header_height) => block_index > next_header_height,
@@ -124,13 +123,38 @@ impl Blockchain {
         }
 
         if verify {
+            let is_next_persistable = block_index == current_height.saturating_add(1);
             if header_height.checked_add(1) == Some(block_index) {
-                if !neo_execution::ledger::verify_block_with_cache(
-                    payload_block,
-                    settings.as_ref(),
-                    &store_cache,
-                    &header_cache,
-                ) {
+                let verify_block = Arc::clone(&block);
+                let verify_settings = Arc::clone(&settings);
+                let verify_headers = Arc::clone(&header_cache);
+                let verify_fn = move || {
+                    if is_next_persistable {
+                        neo_execution::ledger::verify_block_with_cache(
+                            verify_block.as_ref(),
+                            verify_settings.as_ref(),
+                            &store_cache,
+                            &verify_headers,
+                        )
+                    } else {
+                        // For future blocks ahead of `current_height + 1`, match C# `Block.Verify`:
+                        // verify body integrity + header/witness now, and defer state-dependent
+                        // transaction checks (`NotValidBefore`, `ValidUntilBlock`, GAS balance)
+                        // until pre-persist at `block_index - 1` so honest peers are never penalized
+                        // for out-of-order delivery.
+                        neo_execution::ledger::verify_block_integrity(verify_block.as_ref()).is_ok()
+                            && neo_execution::ledger::verify_header_with_cache(
+                                &verify_block.header,
+                                verify_settings.as_ref(),
+                                &store_cache,
+                                &verify_headers,
+                            )
+                    }
+                };
+                let header_and_body_ok = tokio::task::spawn_blocking(verify_fn)
+                    .await
+                    .unwrap_or(false);
+                if !header_and_body_ok {
                     tracing::warn!(
                         target: "neo",
                         index = block_index,
@@ -171,39 +195,58 @@ impl Blockchain {
                 // Neo v3.11.6 (`Blockchain.OnNewBlock`, PR #4874): header hash does not
                 // cover the witness; if the copy's witness differs from the cached header,
                 // verify this copy's witness before accepting.
-                if header.witness != block.header.witness
-                    && !neo_execution::ledger::verify_header_witness_v1(
-                        &block.header,
-                        settings.as_ref(),
-                        store_cache.data_cache(),
-                        Some(&header_cache),
-                        neo_execution::ledger::HEADER_VERIFY_GAS,
-                    )
-                {
-                    tracing::warn!(
-                        target: "neo",
-                        index = block_index,
-                        %hash,
-                        "block witness differs from cached header and failed verification"
-                    );
-                    return VerifyResult::Invalid;
-                }
-
-                // Header sync verified the header only. A matching cached
-                // header hash does not prove the transactions are valid.
-                if let Err((tx_index, result)) = neo_execution::ledger::verify_block_transactions(
-                    &payload_block.transactions,
-                    settings.as_ref(),
-                    store_cache.data_cache(),
-                ) {
-                    tracing::warn!(
-                        target: "neo",
-                        index = block_index,
-                        %hash,
-                        tx_index,
-                        ?result,
-                        "block transaction verification failed against cached header"
-                    );
+                let verify_block = Arc::clone(&block);
+                let verify_settings = Arc::clone(&settings);
+                let verify_headers = Arc::clone(&header_cache);
+                let witness_differs = header.witness != block.header.witness;
+                let cached_verify = tokio::task::spawn_blocking(move || {
+                    if witness_differs
+                        && !neo_execution::ledger::verify_header_witness_v1(
+                            &verify_block.header,
+                            verify_settings.as_ref(),
+                            store_cache.data_cache(),
+                            Some(&verify_headers),
+                            neo_execution::ledger::HEADER_VERIFY_GAS,
+                        )
+                    {
+                        return Err("witness");
+                    }
+                    if neo_execution::ledger::verify_block_integrity(verify_block.as_ref()).is_err()
+                    {
+                        return Err("integrity");
+                    }
+                    if is_next_persistable
+                        && let Err((tx_index, result)) =
+                            neo_execution::ledger::verify_block_transactions(
+                                &verify_block.transactions,
+                                verify_settings.as_ref(),
+                                store_cache.data_cache(),
+                            )
+                    {
+                        tracing::warn!(
+                            target: "neo",
+                            index = block_index,
+                            %hash,
+                            tx_index,
+                            ?result,
+                            "block transaction verification failed against cached header"
+                        );
+                        return Err("tx");
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap_or(Err("join"));
+                if let Err(reason) = cached_verify {
+                    if reason != "tx" {
+                        tracing::warn!(
+                            target: "neo",
+                            index = block_index,
+                            %hash,
+                            reason,
+                            "block verification failed against cached header"
+                        );
+                    }
                     return VerifyResult::Invalid;
                 }
             }
@@ -261,7 +304,7 @@ impl Blockchain {
         self.cache.insert_verified(retained.clone());
 
         if header_height.checked_add(1) == Some(block_index) {
-            header_cache.add(payload_block.header.clone());
+            header_cache.add(block.header.clone());
         }
         // Parked under the reservation the verified cache entry already
         // holds, so the block is charged once.

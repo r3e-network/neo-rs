@@ -14,18 +14,242 @@
 //! The wire format lives in [`neo_mpt::StateProof`] so clients can
 //! verify proofs without depending on this crate.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use neo_execution::NativeContract;
 use neo_execution::contract_management::ContractManagement;
+use neo_mpt::raw_proof::{
+    raw_hash_get, raw_hash_proof_encoded, raw_path_get, raw_path_proof_encoded,
+    raw_path_root_matches,
+};
 use neo_mpt::{MptResult, MptStoreSnapshot, PathTrie, StateProof, Trie, TrieEntry, node_key};
 use neo_primitives::{UInt160, UInt256};
 use neo_storage::persistence::StoreCache;
 use neo_storage::types::StorageKey;
+use parking_lot::RwLock;
 
-use crate::state_service::commit_handlers::{TrieNodeReader, read_root_height};
+/// Pure cryptographic cache mapping `(root_hash, contract_script_hash) -> Option<contract_id>`.
+///
+/// Because `root_hash` cryptographically commits to the entire contract state trie,
+/// `ContractManagement[script_hash].id` at a given `root_hash` is mathematically immutable.
+const MAX_CONTRACT_ID_AT_ROOT_CACHE: usize = 512;
+
+thread_local! {
+    static TLS_CONTRACT_ID_AT_ROOT: std::cell::Cell<Option<(UInt256, UInt160, Option<i32>)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn contract_id_at_root_cache() -> &'static RwLock<HashMap<(UInt256, UInt160), Option<i32>>> {
+    static CACHE: OnceLock<RwLock<HashMap<(UInt256, UInt160), Option<i32>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(64)))
+}
+
+#[inline]
+fn cached_contract_id_at_root(root_hash: UInt256, script_hash: UInt160) -> Option<Option<i32>> {
+    if let Ok(Some((r, s, id))) = TLS_CONTRACT_ID_AT_ROOT.try_with(std::cell::Cell::get)
+        && r == root_hash
+        && s == script_hash
+    {
+        return Some(id);
+    }
+    let hit = contract_id_at_root_cache()
+        .read()
+        .get(&(root_hash, script_hash))
+        .copied();
+    if let Some(id) = hit {
+        let _ = TLS_CONTRACT_ID_AT_ROOT.try_with(|c| c.set(Some((root_hash, script_hash, id))));
+    }
+    hit
+}
+
+#[inline]
+fn store_contract_id_at_root(root_hash: UInt256, script_hash: UInt160, id: Option<i32>) {
+    let _ = TLS_CONTRACT_ID_AT_ROOT.try_with(|c| c.set(Some((root_hash, script_hash, id))));
+    let mut guard = contract_id_at_root_cache().write();
+    if guard.len() >= MAX_CONTRACT_ID_AT_ROOT_CACHE
+        && !guard.contains_key(&(root_hash, script_hash))
+    {
+        guard.clear();
+    }
+    guard.insert((root_hash, script_hash), id);
+}
+
+#[inline]
+fn build_raw_storage_key_inline(
+    contract_id: i32,
+    key: &[u8],
+    stack_buf: &mut [u8; neo_mpt::MAX_PROOF_KEY_BYTES],
+) -> Result<usize, StateProofError> {
+    let total = key.len().saturating_add(4);
+    if total > neo_mpt::MAX_PROOF_KEY_BYTES {
+        return Err(StateProofError::InvalidKey);
+    }
+    stack_buf[..4].copy_from_slice(&contract_id.to_le_bytes());
+    stack_buf[4..total].copy_from_slice(key);
+    Ok(total)
+}
+
+/// Fast zero-`Node` direct lookup or proof build against persisted `[0xf1]` / `[0xf0]`
+/// trie nodes in `store_cache`. Returns `Ok(None)` only when `root_hash` is not
+/// directly present in `store_cache` (so callers can fall back to `StateUndoRing`
+/// or `FlatHistoryStore`).
+fn try_direct_raw_query(
+    store_cache: &StoreCache,
+    root_hash: UInt256,
+    script_hash: &UInt160,
+    key: &[u8],
+    tip_root: Option<UInt256>,
+    want_proof: bool,
+) -> Result<Option<Vec<u8>>, StateProofError> {
+    let reader = TrieNodeReader::new(store_cache);
+    try_direct_raw_query_with_reader(&reader, root_hash, script_hash, key, tip_root, want_proof)
+}
+
+/// Fast zero-`StoreCache` direct proof build over a pinned
+/// [`neo_storage::persistence::StoreSnapshot`].
+///
+/// Returns `Ok(Some(proof_bytes))` when `root_hash` is directly stored in the
+/// snapshot's `[0xf1]` path trie or `[0xf0]` archive trie, or `Ok(None)` when
+/// historical undo-ring / flat-history replay is required.
+pub fn try_direct_get_proof_from_snapshot(
+    snapshot: &dyn neo_storage::persistence::StoreSnapshot,
+    root_hash: UInt256,
+    script_hash: &UInt160,
+    key: &[u8],
+    tip_root: Option<UInt256>,
+) -> Result<Option<Vec<u8>>, StateProofError> {
+    let reader = DirectSnapshotNodeReader::new(snapshot);
+    try_direct_raw_query_with_reader(&reader, root_hash, script_hash, key, tip_root, true)
+}
+
+/// Fast zero-snapshot direct proof build over a
+/// [`neo_storage::persistence::ConsistentRawReader`].
+pub fn try_direct_get_proof_from_consistent_reader(
+    raw_reader: &dyn neo_storage::persistence::ConsistentRawReader,
+    root_hash: UInt256,
+    script_hash: &UInt160,
+    key: &[u8],
+    tip_root: Option<UInt256>,
+) -> Result<Option<Vec<u8>>, StateProofError> {
+    let reader = DirectConsistentNodeReader::new(raw_reader);
+    try_direct_raw_query_with_reader(&reader, root_hash, script_hash, key, tip_root, true)
+}
+
+fn try_direct_raw_query_with_reader<R: MptStoreSnapshot>(
+    reader: &R,
+    root_hash: UInt256,
+    script_hash: &UInt160,
+    key: &[u8],
+    tip_root: Option<UInt256>,
+    want_proof: bool,
+) -> Result<Option<Vec<u8>>, StateProofError> {
+    if key.len().saturating_add(4) > neo_mpt::MAX_PROOF_KEY_BYTES {
+        return Err(StateProofError::InvalidKey);
+    }
+    if root_hash.is_zero() {
+        return Ok(None);
+    }
+    let prefer_path = tip_root == Some(root_hash);
+
+    // Helper: resolve contract_id via raw lookup in either path (`is_path = true`)
+    // or hash (`is_path = false`) trie, using the pure `(root_hash, script_hash)` cache.
+    let resolve_id_and_query = |is_path: bool| -> Result<Option<Vec<u8>>, StateProofError> {
+        let mut key_buf = [0u8; neo_mpt::MAX_PROOF_KEY_BYTES];
+        if let Some(cached_opt) = cached_contract_id_at_root(root_hash, *script_hash) {
+            let Some(contract_id) = cached_opt else {
+                // Confirm the root exists in this store before claiming UnknownContract.
+                let root_present = if is_path {
+                    raw_path_root_matches(reader, root_hash).map_err(StateProofError::storage)?
+                } else {
+                    reader
+                        .with_node_bytes(neo_mpt::NODE_KEY_PREFIX, &root_hash, &mut |_| {})
+                        .map_err(StateProofError::storage)?
+                };
+                return if root_present {
+                    Err(StateProofError::UnknownContract)
+                } else {
+                    Ok(None)
+                };
+            };
+            let key_len = build_raw_storage_key_inline(contract_id, key, &mut key_buf)?;
+            let res = match (is_path, want_proof) {
+                (true, true) => raw_path_proof_encoded(reader, root_hash, &key_buf[..key_len]),
+                (true, false) => raw_path_get(reader, root_hash, &key_buf[..key_len]),
+                (false, true) => raw_hash_proof_encoded(reader, root_hash, &key_buf[..key_len]),
+                (false, false) => raw_hash_get(reader, root_hash, &key_buf[..key_len]),
+            }
+            .map_err(StateProofError::storage)?;
+            return match res {
+                None => Ok(None),
+                Some(Some(bytes)) => Ok(Some(bytes)),
+                Some(None) => Err(StateProofError::UnknownStorageItem),
+            };
+        }
+
+        let contract_key = StorageKey::create_with_uint160(
+            ContractManagement::new().id(),
+            CONTRACT_STATE_PREFIX,
+            script_hash,
+        );
+        let contract_raw_key = contract_key.to_array();
+        let contract_lookup = if is_path {
+            raw_path_get(reader, root_hash, &contract_raw_key)
+        } else {
+            raw_hash_get(reader, root_hash, &contract_raw_key)
+        }
+        .map_err(StateProofError::storage)?;
+        let Some(contract_state_opt) = contract_lookup else {
+            return Ok(None);
+        };
+        let contract_id = contract_state_opt
+            .as_deref()
+            .and_then(ContractManagement::decode_contract_id_from_state_bytes);
+        store_contract_id_at_root(root_hash, *script_hash, contract_id);
+        let Some(contract_id) = contract_id else {
+            return Err(StateProofError::UnknownContract);
+        };
+
+        let key_len = build_raw_storage_key_inline(contract_id, key, &mut key_buf)?;
+        let res = match (is_path, want_proof) {
+            (true, true) => raw_path_proof_encoded(reader, root_hash, &key_buf[..key_len]),
+            (true, false) => raw_path_get(reader, root_hash, &key_buf[..key_len]),
+            (false, true) => raw_hash_proof_encoded(reader, root_hash, &key_buf[..key_len]),
+            (false, false) => raw_hash_get(reader, root_hash, &key_buf[..key_len]),
+        }
+        .map_err(StateProofError::storage)?;
+        match res {
+            None => Ok(None),
+            Some(Some(bytes)) => Ok(Some(bytes)),
+            Some(None) => Err(StateProofError::UnknownStorageItem),
+        }
+    };
+
+    let mut deferred_path_err: Option<StateProofError> = None;
+    if prefer_path {
+        match resolve_id_and_query(true) {
+            Ok(Some(bytes)) => return Ok(Some(bytes)),
+            Ok(None) => {}
+            Err(err @ StateProofError::Storage(_)) => deferred_path_err = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(bytes) = resolve_id_and_query(false)? {
+        return Ok(Some(bytes));
+    }
+    if let Some(err) = deferred_path_err {
+        return Err(err);
+    }
+    if !prefer_path && let Some(bytes) = resolve_id_and_query(true)? {
+        return Ok(Some(bytes));
+    }
+    Ok(None)
+}
+
+use crate::state_service::commit_handlers::{
+    DirectConsistentNodeReader, DirectSnapshotNodeReader, TrieNodeReader, read_root_height,
+};
 use crate::state_service::undo_ring::{
     OverlayMptSnapshot, StateUndoRing, reconstruct_path_trie_at_root,
 };
@@ -57,6 +281,10 @@ const CONTRACT_STATE_PREFIX: u8 = 8;
 pub enum StateProofError {
     /// No trie is stored under the requested root hash.
     UnknownStateRoot,
+    /// The root is a valid committed historical state root whose trie nodes
+    /// were pruned and lie outside the retained undo/history replay window
+    /// (maps to C# StateService `-606 UnsupportedState`).
+    UnsupportedState,
     /// The root predates the contract or the script hash is unknown.
     UnknownContract,
     /// The contract has no value stored under the requested key.
@@ -81,6 +309,7 @@ impl fmt::Display for StateProofError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownStateRoot => write!(f, "unknown state root"),
+            Self::UnsupportedState => write!(f, "old state not supported"),
             Self::UnknownContract => write!(f, "unknown contract"),
             Self::UnknownStorageItem => write!(f, "unknown storage item"),
             Self::InvalidKey => write!(f, "invalid storage key"),
@@ -108,6 +337,10 @@ pub fn get_proof(
     script_hash: &UInt160,
     key: &[u8],
 ) -> Result<Vec<u8>, StateProofError> {
+    if let Some(proof) = try_direct_raw_query(store_cache, root_hash, script_hash, key, None, true)?
+    {
+        return Ok(proof);
+    }
     let mut trie = open_trie(store_cache, root_hash)?;
     get_proof_from_trie(&mut trie, script_hash, key)
 }
@@ -145,6 +378,11 @@ pub fn get_proof_with_history(
     undo_ring: Option<&StateUndoRing>,
     flat_history: Option<FlatHistoryFallback<'_>>,
 ) -> Result<Vec<u8>, StateProofError> {
+    if let Some(proof) =
+        try_direct_raw_query(store_cache, root_hash, script_hash, key, tip_root, true)?
+    {
+        return Ok(proof);
+    }
     let mut trie =
         open_trie_with_undo_and_history(store_cache, root_hash, tip_root, undo_ring, flat_history)?;
     get_proof_from_trie(&mut trie, script_hash, key)
@@ -156,13 +394,10 @@ fn get_proof_from_trie(
     key: &[u8],
 ) -> Result<Vec<u8>, StateProofError> {
     let storage_key = resolve_storage_key_in_trie(trie, script_hash, key)?;
-    let nodes = trie
-        .try_get_proof(&storage_key.to_array())
+    let raw_key = storage_key.to_array();
+    trie.try_get_proof_encoded(&raw_key)
         .map_err(StateProofError::storage)?
-        .ok_or(StateProofError::UnknownStorageItem)?;
-    let nodes: Vec<Vec<u8>> = nodes.into_iter().collect();
-    let proof = StateProof::new(storage_key.to_array(), nodes).map_err(StateProofError::storage)?;
-    Ok(proof.encode())
+        .ok_or(StateProofError::UnknownStorageItem)
 }
 
 /// Maximum number of key/value pairs returned by a single [`find_states`] query.
@@ -284,13 +519,11 @@ pub fn find_states_with_history(
     entries.truncate(limit);
 
     let first_proof = if let Some(first) = entries.first() {
-        let nodes = trie
-            .try_get_proof(&first.key)
-            .map_err(StateProofError::storage)?
-            .ok_or(StateProofError::UnknownStorageItem)?;
-        let proof = StateProof::new(first.key.clone(), nodes.into_iter().collect())
-            .map_err(StateProofError::storage)?;
-        Some(proof.encode())
+        Some(
+            trie.try_get_proof_encoded(&first.key)
+                .map_err(StateProofError::storage)?
+                .ok_or(StateProofError::UnknownStorageItem)?,
+        )
     } else {
         None
     };
@@ -298,13 +531,11 @@ pub fn find_states_with_history(
     let last_proof = if entries.len() > 1
         && let Some(last) = entries.last()
     {
-        let nodes = trie
-            .try_get_proof(&last.key)
-            .map_err(StateProofError::storage)?
-            .ok_or(StateProofError::UnknownStorageItem)?;
-        let proof = StateProof::new(last.key.clone(), nodes.into_iter().collect())
-            .map_err(StateProofError::storage)?;
-        Some(proof.encode())
+        Some(
+            trie.try_get_proof_encoded(&last.key)
+                .map_err(StateProofError::storage)?
+                .ok_or(StateProofError::UnknownStorageItem)?,
+        )
     } else {
         None
     };
@@ -341,6 +572,11 @@ pub fn get_state(
     script_hash: &UInt160,
     key: &[u8],
 ) -> Result<Vec<u8>, StateProofError> {
+    if let Some(value) =
+        try_direct_raw_query(store_cache, root_hash, script_hash, key, None, false)?
+    {
+        return Ok(value);
+    }
     let mut trie = open_trie(store_cache, root_hash)?;
     let storage_key = resolve_storage_key_in_trie(&mut trie, script_hash, key)?;
     trie.get(&storage_key.to_array())
@@ -381,12 +617,43 @@ pub fn get_state_with_history(
     undo_ring: Option<&StateUndoRing>,
     flat_history: Option<FlatHistoryFallback<'_>>,
 ) -> Result<Vec<u8>, StateProofError> {
+    if let Some(value) =
+        try_direct_raw_query(store_cache, root_hash, script_hash, key, tip_root, false)?
+    {
+        return Ok(value);
+    }
     let mut trie =
         open_trie_with_undo_and_history(store_cache, root_hash, tip_root, undo_ring, flat_history)?;
     let storage_key = resolve_storage_key_in_trie(&mut trie, script_hash, key)?;
     trie.get(&storage_key.to_array())
         .map_err(StateProofError::storage)?
         .ok_or(StateProofError::UnknownStorageItem)
+}
+
+/// Reads both the storage value and its encoded [`StateProof`] in a single
+/// trie open / history-replay pass (avoiding double `FlatHistoryStore` replay
+/// for `experimental_getstoragewithproof`).
+#[allow(clippy::too_many_arguments)]
+pub fn get_state_and_proof_with_history(
+    store_cache: &StoreCache,
+    root_hash: UInt256,
+    script_hash: &UInt160,
+    key: &[u8],
+    tip_root: Option<UInt256>,
+    undo_ring: Option<&StateUndoRing>,
+    flat_history: Option<FlatHistoryFallback<'_>>,
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), StateProofError> {
+    let mut trie =
+        open_trie_with_undo_and_history(store_cache, root_hash, tip_root, undo_ring, flat_history)?;
+    let storage_key = resolve_storage_key_in_trie(&mut trie, script_hash, key)?;
+    let raw_key = storage_key.to_array();
+    let Some(value) = trie.get(&raw_key).map_err(StateProofError::storage)? else {
+        return Ok((None, None));
+    };
+    let proof = trie
+        .try_get_proof_encoded(&raw_key)
+        .map_err(StateProofError::storage)?;
+    Ok((Some(value), proof))
 }
 
 /// Verifies a StateService wire-format proof against `root_hash` and returns
@@ -400,9 +667,24 @@ pub fn get_state_with_history(
 /// and [`StateProofError::InvalidProof`] when they do not prove a value under
 /// `root_hash`.
 pub fn verify_proof(root_hash: UInt256, proof: &[u8]) -> Result<Vec<u8>, StateProofError> {
-    let decoded = StateProof::decode(proof).map_err(|_| StateProofError::MalformedProof)?;
+    let decoded =
+        StateProof::decode_borrowed(proof).map_err(|_| StateProofError::MalformedProof)?;
     decoded
         .verify(root_hash)
+        .map_err(|_| StateProofError::InvalidProof)
+}
+
+/// Zero-copy counterpart of [`verify_proof`] passing the proven leaf value slice
+/// directly to `on_value` without allocating an owned `Vec<u8>`.
+pub fn verify_proof_with<R>(
+    root_hash: UInt256,
+    proof: &[u8],
+    on_value: impl FnOnce(&[u8]) -> R,
+) -> Result<R, StateProofError> {
+    let decoded =
+        StateProof::decode_borrowed(proof).map_err(|_| StateProofError::MalformedProof)?;
+    decoded
+        .verify_with(root_hash, on_value)
         .map_err(|_| StateProofError::InvalidProof)
 }
 
@@ -424,11 +706,11 @@ impl ProofTrie<'_> {
         }
     }
 
-    fn try_get_proof(&mut self, key: &[u8]) -> MptResult<Option<HashSet<Vec<u8>>>> {
+    fn try_get_proof_encoded(&mut self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
         match self {
-            Self::Hash(t) => t.try_get_proof(key),
-            Self::Path(t) => t.try_get_proof(key),
-            Self::UndoPath(t) => t.try_get_proof(key),
+            Self::Hash(t) => t.try_get_proof_encoded(key),
+            Self::Path(t) => t.try_get_proof_encoded(key),
+            Self::UndoPath(t) => t.try_get_proof_encoded(key),
         }
     }
 
@@ -464,15 +746,46 @@ fn open_trie_with_undo_and_history<'a>(
     flat_history: Option<FlatHistoryFallback<'_>>,
 ) -> Result<ProofTrie<'a>, StateProofError> {
     let reader = Arc::new(TrieNodeReader::new(store_cache));
-    if reader
+    // On pruned (`PathTrie`, `0xf1`) nodes querying the current tip root, check
+    // `[0xf1]` first to avoid a guaranteed `0xf0` hash-node store miss on every RPC.
+    // Defer any `[0xf1]` decode error until after `0xf0` misses so a stale corrupt
+    // `[0xf1]` remnant can never break an archive `0xf0` node.
+    let prefer_path = tip_root == Some(root_hash);
+    let mut deferred_path_err: Option<StateProofError> = None;
+    if prefer_path {
+        match PathTrie::open_verified(Arc::clone(&reader), root_hash) {
+            Ok(Some(path_trie)) => return Ok(ProofTrie::Path(path_trie)),
+            Ok(None) => {}
+            Err(err) => deferred_path_err = Some(StateProofError::storage(err)),
+        }
+    }
+    if let Some(root_bytes) = reader
         .try_get(&node_key(&root_hash))
         .map_err(StateProofError::storage)?
-        .is_some()
     {
+        let mut mr = neo_primitives::codec::MemoryReader::new(&root_bytes);
+        if let Ok(mut root_node) =
+            <neo_mpt::Node as neo_primitives::codec::Serializable>::deserialize(&mut mr)
+            && mr.position() == root_bytes.len()
+            && !matches!(
+                root_node.node_type,
+                neo_mpt::NodeType::HashNode | neo_mpt::NodeType::Empty
+            )
+        {
+            root_node.clear_dirty();
+            root_node.set_cached_hash(root_hash);
+            return Ok(ProofTrie::Hash(Trie::new_with_root_node(
+                reader, root_node, true, None,
+            )));
+        }
         return Ok(ProofTrie::Hash(Trie::new(reader, Some(root_hash), true)));
     }
-    if let Some(path_trie) =
-        PathTrie::open_verified(Arc::clone(&reader), root_hash).map_err(StateProofError::storage)?
+    if let Some(err) = deferred_path_err {
+        return Err(err);
+    }
+    if !prefer_path
+        && let Some(path_trie) = PathTrie::open_verified(Arc::clone(&reader), root_hash)
+            .map_err(StateProofError::storage)?
     {
         return Ok(ProofTrie::Path(path_trie));
     }
@@ -498,6 +811,9 @@ fn open_trie_with_undo_and_history<'a>(
     {
         return Ok(ProofTrie::UndoPath(undo_trie));
     }
+    if read_root_height(store_cache, &root_hash).is_some() {
+        return Err(StateProofError::UnsupportedState);
+    }
     Err(StateProofError::UnknownStateRoot)
 }
 
@@ -522,9 +838,9 @@ fn resolve_storage_key_in_trie(
         .get(&contract_key.to_array())
         .map_err(StateProofError::storage)?
         .ok_or(StateProofError::UnknownContract)?;
-    let contract = ContractManagement::deserialize_contract_state(&contract_state)
-        .map_err(|_| StateProofError::UnknownContract)?;
-    Ok(StorageKey::new(contract.id, key.to_vec()))
+    let contract_id = ContractManagement::decode_contract_id_from_state_bytes(&contract_state)
+        .ok_or(StateProofError::UnknownContract)?;
+    Ok(StorageKey::new(contract_id, key.to_vec()))
 }
 
 #[cfg(test)]
@@ -536,6 +852,7 @@ mod tests {
     use neo_storage::persistence::providers::memory_store::MemoryStore;
     use neo_storage::persistence::store::Store;
     use neo_vm::{BinarySerializer, ExecutionEngineLimits, OpCode};
+    use std::collections::HashSet;
 
     use crate::state_service::commit_handlers::TrieNodeStore;
 
@@ -957,14 +1274,23 @@ mod tests {
                 .expect("historical state"),
                 expected
             );
-            // Without flat history, older roots fail closed.
+            // Without flat history, older committed roots fail closed with UnsupportedState (-606).
             if h < 7 {
                 assert_eq!(
                     get_proof(&read_cache, target_root, &token_hash(), &balance_key()),
-                    Err(StateProofError::UnknownStateRoot)
+                    Err(StateProofError::UnsupportedState)
                 );
             }
         }
+        assert_eq!(
+            get_proof(
+                &read_cache,
+                UInt256::from([0xee; 32]),
+                &token_hash(),
+                &balance_key()
+            ),
+            Err(StateProofError::UnknownStateRoot)
+        );
 
         // Enforce max_replay_blocks DoS guard (distance 7 - 2 = 5 > 3).
         let capped = FlatHistoryFallback {
@@ -982,7 +1308,7 @@ mod tests {
                 None,
                 Some(capped),
             ),
-            Err(StateProofError::UnknownStateRoot)
+            Err(StateProofError::UnsupportedState)
         );
         // Distance 7 - 4 = 3 <= 3 succeeds.
         assert_eq!(

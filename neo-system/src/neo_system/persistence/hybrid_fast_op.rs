@@ -52,7 +52,7 @@ const PREFIX_HARDFORK: u8 = PolicyContract::PREFIX_HARDFORK;
 /// transactions in the same persisting block (initialized once per block).
 pub(super) struct HybridBlockFastContext {
     gas_hash: UInt160,
-    exec_fee_factor: u32,
+    exec_fee_factor: i64,
     storage_price: u32,
     huyao_enabled: bool,
     use_dynamic_pricing: bool,

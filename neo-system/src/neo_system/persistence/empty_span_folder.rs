@@ -1,5 +1,5 @@
 //! Closed-form `O(1)` algebraic empty-block span folder & coalesced mixed-batch
-//! importer (`NCSP v1`).
+//! importer (`NCSP`).
 //!
 //! For any contiguous empty-block span `[start_height, end_height]` (`start_height >= 1`)
 //! that contains no hardfork activation height, no `NeoToken::PREFIX_GAS_PER_BLOCK`
@@ -42,7 +42,7 @@ const ALLOWED_FAST_NATIVE_MASK: u32 =
 const POLICY_AND_NEO_MASK: u32 = PersistenceDataCache::native_contract_mask_bit(PolicyContract::ID)
     | PersistenceDataCache::native_contract_mask_bit(NeoToken::ID);
 
-/// Logical item executed inside a coalesced `NCSP v1` physical write-back batch.
+/// Logical item executed inside a coalesced `NCSP` physical write-back batch.
 #[derive(Debug, Clone)]
 pub enum NcspBatchItem {
     /// Contiguous empty-block span folded algebraically in `O(M)`.
@@ -184,8 +184,7 @@ fn apply_empty_span_to_snapshot(
 
     if ctx.tables.is_active(Hardfork::HfHuyao, end_height)
         && let Some(min_ts) = TemporaryStorage::earliest_valid_till_ms(target_snapshot)
-        && let Some(hdrs) = traceable_headers
-        && hdrs.iter().any(|(h, _)| h.timestamp() > min_ts)
+        && traceable_headers.is_none_or(|hdrs| hdrs.iter().any(|(h, _)| h.timestamp() > min_ts))
     {
         return Err(format!(
             "empty span {start_height}..={end_height} crosses TemporaryStorage expiration ({min_ts})"
@@ -611,14 +610,50 @@ impl NeoSystem {
         let item_count = items.len();
         let store = SystemSnapshotStore::for_block_batch(self.store(), commit_profiler, item_count);
         let mut state_advanced = false;
+        let mut fallback_items: Option<Vec<NcspBatchItem>> = None;
+
+        struct SyncFoldedSpanGuard {
+            armed: Option<(
+                Arc<crate::state_service::StateServiceCommitHandlers>,
+                Option<Arc<dyn crate::services::StateStoreService>>,
+            )>,
+        }
+        impl SyncFoldedSpanGuard {
+            fn new() -> Self {
+                Self { armed: None }
+            }
+            fn is_armed(&self) -> bool {
+                self.armed.is_some()
+            }
+            fn arm(
+                &mut self,
+                handlers: Arc<crate::state_service::StateServiceCommitHandlers>,
+                store: Option<Arc<dyn crate::services::StateStoreService>>,
+            ) {
+                self.armed = Some((handlers, store));
+            }
+            fn finish(mut self, committed: bool) {
+                if let Some((handlers, store)) = self.armed.take() {
+                    handlers.finish_folded_span(committed, store.as_deref());
+                }
+            }
+        }
+        impl Drop for SyncFoldedSpanGuard {
+            fn drop(&mut self) {
+                if let Some((handlers, store)) = self.armed.take() {
+                    handlers.finish_folded_span(false, store.as_deref());
+                }
+            }
+        }
 
         let result = (|| -> Result<usize, String> {
             let physical_batch_guard = PhysicalBatchGuard::enter(state_store.clone());
             let flat_history_guard =
                 FlatHistoryBatchGuard::enter(state_handlers.clone(), !fast_sync);
             let async_batch_guard = AsyncStateRootBatchGuard::enter(state_handlers.clone());
+            let mut sync_folded_span_guard = SyncFoldedSpanGuard::new();
 
-            let (staged_state_root, staged_folded_sync) = {
+            let staged_state_root = {
                 let batch = store
                     .block_batch()
                     .ok_or_else(|| "missing block batch".to_string())?;
@@ -639,6 +674,25 @@ impl NeoSystem {
                 } else {
                     None
                 };
+                // Synchronous MPT without a `StateRootBatchSession` (including archive
+                // `full_state`, non-sole handlers, active profile/event sinks, deferred
+                // catch-up, or root-horizon guards) stages folded spans into
+                // `pending_state_root` without advancing `current_root` until physical
+                // commit. Isolate multi-item batches containing `EmptySpan` before any
+                // item runs so each item gets its own physical commit.
+                if !effective_fold_mpt
+                    && state_root_session.is_none()
+                    && state_handlers
+                        .as_ref()
+                        .is_some_and(|h| !h.is_async_pipeline_enabled())
+                    && items.len() > 1
+                    && items
+                        .iter()
+                        .any(|item| matches!(item, NcspBatchItem::EmptySpan { .. }))
+                {
+                    fallback_items = Some(items);
+                    return Ok(0);
+                }
                 let sole_async_handlers = if !effective_fold_mpt {
                     sole_state_handlers
                         .as_ref()
@@ -670,7 +724,7 @@ impl NeoSystem {
                             let ctx = span_ctx.as_ref().expect("span_ctx initialized");
                             let end_height = start_height + count - 1;
                             let committee_mutated = if effective_fold_mpt
-                                || sole_state_handlers.is_none()
+                                || state_handlers.is_none()
                             {
                                 let mutated = apply_empty_span_to_snapshot(
                                     ctx,
@@ -723,15 +777,36 @@ impl NeoSystem {
                                         )
                                         .map_err(|e| e.to_string())?;
                                 } else if let Some(ref handlers) = state_handlers {
-                                    handlers
-                                        .stage_folded_span(
-                                            start_height,
-                                            end_height,
-                                            end_block_hash,
-                                            &span_snap,
-                                            state_store.as_deref(),
-                                        )
-                                        .map_err(|e| e.to_string())?;
+                                    if handlers.is_async_pipeline_enabled() {
+                                        handlers
+                                            .stage_folded_span_changes(
+                                                start_height,
+                                                end_height,
+                                                end_block_hash,
+                                                &cumulative,
+                                                span_changes,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                    } else {
+                                        if sync_folded_span_guard.is_armed() {
+                                            return Err(format!(
+                                                "multiple sync folded spans in one physical batch at {start_height}..={end_height}"
+                                            ));
+                                        }
+                                        let staged = handlers
+                                            .stage_folded_span(
+                                                start_height,
+                                                end_height,
+                                                end_block_hash,
+                                                &span_snap,
+                                                state_store.as_deref(),
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                        if staged.is_some() {
+                                            sync_folded_span_guard
+                                                .arm(Arc::clone(handlers), state_store.clone());
+                                        }
+                                    }
                                 }
                                 batch.commit_logical_block(&span_snap)?;
                                 mutated
@@ -861,6 +936,11 @@ impl NeoSystem {
                                     ));
                                 }
                             } else {
+                                if sync_folded_span_guard.is_armed() {
+                                    return Err(format!(
+                                        "cannot persist block {block_height} after an uncommitted sync folded span in the same physical batch"
+                                    ));
+                                }
                                 if let Some(session) = state_root_session.take() {
                                     session.finish_for_handoff().map_err(|e| e.to_string())?;
                                 }
@@ -899,35 +979,28 @@ impl NeoSystem {
                     st.flush_deferred_writes(&cumulative, true)?;
                 }
 
-                let staged_folded_sync =
-                    if effective_fold_mpt && let Some(ref handlers) = sole_state_handlers {
-                        handlers
-                            .stage_folded_span(
-                                batch_first_height,
-                                batch_last_height,
-                                batch_last_hash,
-                                &cumulative,
-                                sole_state_store.as_deref(),
-                            )
-                            .map_err(|e| e.to_string())?
-                    } else {
-                        None
-                    };
-                let staged_state_root = state_root_session
+                if effective_fold_mpt && let Some(ref handlers) = sole_state_handlers {
+                    let staged = handlers
+                        .stage_folded_span(
+                            batch_first_height,
+                            batch_last_height,
+                            batch_last_hash,
+                            &cumulative,
+                            sole_state_store.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if !handlers.is_async_pipeline_enabled() && staged.is_some() {
+                        sync_folded_span_guard.arm(Arc::clone(handlers), sole_state_store.clone());
+                    }
+                }
+                state_root_session
                     .take()
                     .map(|session| session.stage_and_detach().map_err(|e| e.to_string()))
-                    .transpose()?;
-                (staged_state_root, staged_folded_sync)
+                    .transpose()?
             };
 
             let finish_res = store.finish_block_batch();
-            if effective_fold_mpt
-                && let Some(ref handlers) = sole_state_handlers
-                && !handlers.is_async_pipeline_enabled()
-                && (staged_folded_sync.is_some() || finish_res.is_err())
-            {
-                handlers.finish_folded_span(finish_res.is_ok(), sole_state_store.as_deref());
-            }
+            sync_folded_span_guard.finish(finish_res.is_ok());
             finish_res?;
             physical_batch_guard.commit();
             if let Some(staged_root) = staged_state_root {
@@ -938,6 +1011,14 @@ impl NeoSystem {
             context.ledger_handle().record_tip(batch_last_height);
             Ok(item_count)
         })();
+
+        if let Some(items) = fallback_items {
+            let mut total = 0usize;
+            for item in items {
+                total += self.persist_ncsp_mixed_batch(vec![item], false)?;
+            }
+            return Ok(total);
+        }
 
         // NCSP package import does not publish per-block read-sets; drop any
         // collectors opened by `persist_block_with_store_and_resources_arc`.

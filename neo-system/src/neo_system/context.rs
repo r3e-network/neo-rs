@@ -87,6 +87,9 @@ pub struct NeoSystemContext {
     pub(crate) memory_pool: Arc<Mutex<MemoryPool>>,
     /// Hashes of transactions refused since the last block was persisted.
     pub(crate) recent_rejects: Mutex<HashSetCache<UInt256>>,
+    /// Locally submitted (`sendrawtransaction`) transaction hashes mapped to
+    /// their `valid_until_block` height for optional periodic rebroadcasting.
+    pub(crate) tracked_local_txs: Mutex<HashMap<UInt256, u32>>,
     /// Pre-consensus multi-dimensional anomalous transaction firewall.
     pub(crate) tx_firewall: Arc<crate::mempool::TxAnomalyFirewall>,
     /// Monotonic count of rejected mempool admissions.
@@ -111,6 +114,9 @@ pub struct NeoSystemContext {
 /// How many refused transactions are kept. The oldest is dropped first, so a
 /// flood of invalid transactions costs a bounded amount of memory.
 pub(crate) const RECENT_REJECTS_CAPACITY: usize = 50_000;
+
+/// Maximum locally submitted transaction hashes tracked for rebroadcasting.
+pub(crate) const MAX_TRACKED_LOCAL_TXS: usize = 10_000;
 
 impl fmt::Debug for NeoSystemContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -185,6 +191,12 @@ impl NeoSystemContext {
             return Ok(None);
         }
         Ok(self.state_store.clone())
+    }
+
+    /// Lock-free, zero-allocation check for whether a state store service is enabled.
+    #[inline]
+    pub fn has_state_store(&self) -> bool {
+        self.state_service_enabled && self.state_store.is_some()
     }
 
     /// Typed state store view.

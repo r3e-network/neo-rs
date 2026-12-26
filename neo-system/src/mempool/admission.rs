@@ -121,6 +121,17 @@ pub trait AdmissionChainPort {
         signers: &[UInt160],
         max_traceable_blocks: u32,
     ) -> ChainQueryResult<bool>;
+
+    /// Combined single-read transaction-existence and conflict-stub check over
+    /// `self.snapshot()`. Backends whose `snapshot()` is authoritative can
+    /// override this to perform one base lookup instead of three.
+    fn check_transaction_presence_fast(
+        &self,
+        _hash: &UInt256,
+        _signers: &[UInt160],
+    ) -> Option<ChainQueryResult<neo_execution::TransactionPresence>> {
+        None
+    }
 }
 
 /// Admits `transaction` into `pool`, returning the verdict, and reports the
@@ -211,64 +222,111 @@ fn admit_transaction_inner(
         return VerifyResult::AlreadyInPool;
     }
 
-    match chain.contains_transaction(&hash) {
-        Ok(true) => {
-            tracing::debug!(
-                target: "neo::mempool",
-                %hash,
-                height = chain.chain_height(),
-                "refusing to pool a transaction the chain already committed"
-            );
-            return VerifyResult::AlreadyExists;
+    let tx_signers = transaction.signers();
+    let mut stack_signers = [UInt160::zero(); 4];
+    let heap_signers: Vec<UInt160>;
+    let signers: &[UInt160] = if tx_signers.len() <= stack_signers.len() {
+        for (dst, signer) in stack_signers.iter_mut().zip(tx_signers.iter()) {
+            *dst = signer.account;
         }
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(
-                target: "neo::mempool",
-                %error,
-                %hash,
-                "chain transaction-existence query failed; refusing admission (fail-closed)"
-            );
-            return VerifyResult::Invalid;
-        }
-    }
-
-    let signers: Vec<UInt160> = transaction
-        .signers()
-        .iter()
-        .map(|signer| signer.account)
-        .collect();
-    if !signers.is_empty() {
-        let max_traceable_blocks = chain.max_traceable_blocks();
-        match chain.contains_conflict_hash(&hash, &signers, max_traceable_blocks) {
-            Ok(true) => {
-                tracing::debug!(
-                    target: "neo::mempool",
-                    %hash,
-                    height = chain.chain_height(),
-                    max_traceable_blocks,
-                    "refusing to pool a transaction that conflicts with persisted state"
-                );
-                return VerifyResult::HasConflicts;
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(
-                    target: "neo::mempool",
-                    %error,
-                    %hash,
-                    "chain conflict query failed; refusing admission (fail-closed)"
-                );
-                return VerifyResult::Invalid;
-            }
-        }
-    }
-
-    if preverified {
-        pool.try_add_preverified(transaction.clone(), chain.snapshot(), settings)
+        &stack_signers[..tx_signers.len()]
     } else {
-        pool.try_add(transaction.clone(), chain.snapshot(), settings)
-    }
+        heap_signers = tx_signers.iter().map(|signer| signer.account).collect();
+        &heap_signers
+    };
+
+    let prefetched_presence =
+        if let Some(presence_res) = chain.check_transaction_presence_fast(&hash, signers) {
+            match presence_res {
+                Ok(neo_execution::TransactionPresence::Absent) => {
+                    Some(neo_execution::TransactionPresence::Absent)
+                }
+                Ok(neo_execution::TransactionPresence::Exists) => {
+                    tracing::debug!(
+                        target: "neo::mempool",
+                        %hash,
+                        height = chain.chain_height(),
+                        "refusing to pool a transaction the chain already committed"
+                    );
+                    return VerifyResult::AlreadyExists;
+                }
+                Ok(neo_execution::TransactionPresence::Conflicts) => {
+                    tracing::debug!(
+                        target: "neo::mempool",
+                        %hash,
+                        height = chain.chain_height(),
+                        "refusing to pool a transaction that conflicts with persisted state"
+                    );
+                    return VerifyResult::HasConflicts;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "neo::mempool",
+                        %error,
+                        %hash,
+                        "chain presence query failed; refusing admission (fail-closed)"
+                    );
+                    return VerifyResult::Invalid;
+                }
+            }
+        } else {
+            match chain.contains_transaction(&hash) {
+                Ok(true) => {
+                    tracing::debug!(
+                        target: "neo::mempool",
+                        %hash,
+                        height = chain.chain_height(),
+                        "refusing to pool a transaction the chain already committed"
+                    );
+                    return VerifyResult::AlreadyExists;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: "neo::mempool",
+                        %error,
+                        %hash,
+                        "chain transaction-existence query failed; refusing admission (fail-closed)"
+                    );
+                    return VerifyResult::Invalid;
+                }
+            }
+
+            if !signers.is_empty() {
+                let max_traceable_blocks = chain.max_traceable_blocks();
+                match chain.contains_conflict_hash(&hash, signers, max_traceable_blocks) {
+                    Ok(true) => {
+                        tracing::debug!(
+                            target: "neo::mempool",
+                            %hash,
+                            height = chain.chain_height(),
+                            max_traceable_blocks,
+                            "refusing to pool a transaction that conflicts with persisted state"
+                        );
+                        return VerifyResult::HasConflicts;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "neo::mempool",
+                            %error,
+                            %hash,
+                            "chain conflict query failed; refusing admission (fail-closed)"
+                        );
+                        return VerifyResult::Invalid;
+                    }
+                }
+            }
+            None
+        };
+
+    pool.try_add_admitted(
+        transaction.clone(),
+        chain.snapshot(),
+        settings,
+        preverified,
+        prefetched_presence,
+    )
 }
 
 #[cfg(test)]

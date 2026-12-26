@@ -9,7 +9,7 @@
 //! touching disk or maintaining reference counts. Roots older than the window
 //! fail closed with `StateProofError::UnknownStateRoot`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use neo_mpt::{MptError, MptResult, MptStoreSnapshot, PathTrie, Trie};
@@ -146,8 +146,12 @@ impl StateUndoRing {
         self.inner.read().total_bytes
     }
 
-    /// Collects the ordered reverse deltas needed to roll `tip_root` back to
+    /// Collects deduplicated reverse deltas needed to roll `tip_root` back to
     /// `target_root`, or `None` if `target_root` is outside the retained window.
+    ///
+    /// Starting from any ring entry whose `new_root == tip_root` (not only the
+    /// newest entry) allows readers pinned to a slightly older snapshot to
+    /// reconstruct historical roots without spurious `UnknownStateRoot` errors.
     #[must_use]
     pub fn rollback_ops_for_root(
         &self,
@@ -158,15 +162,17 @@ impl StateUndoRing {
             return Some(Vec::new());
         }
         let inner = self.inner.read();
-        let back = inner.entries.back()?;
-        if back.new_root != tip_root {
-            return None;
-        }
-        let mut ops = Vec::new();
-        for entry in inner.entries.iter().rev() {
-            ops.extend(entry.reverse_changes.iter().cloned());
+        let start_idx = inner
+            .entries
+            .iter()
+            .rposition(|entry| entry.new_root == tip_root)?;
+        let mut dedup: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for entry in inner.entries.iter().take(start_idx + 1).rev() {
+            for (k, v) in &entry.reverse_changes {
+                dedup.insert(k.clone(), v.clone());
+            }
             if entry.prev_root == target_root {
-                return Some(ops);
+                return Some(dedup.into_iter().collect());
             }
         }
         None

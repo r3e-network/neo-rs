@@ -99,10 +99,7 @@ impl PoolItem {
         }
     }
 
-    pub(crate) fn new_verified(tx: Transaction) -> Self {
-        Self::new_with_verified(tx, true)
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new_with_verified(tx: Transaction, state_independent_verified: bool) -> Self {
         let now = SystemTime::now();
         let priority = PriorityKey::from_tx(&tx);

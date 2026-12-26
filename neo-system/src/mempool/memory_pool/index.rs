@@ -27,6 +27,12 @@ impl PoolIndex {
         self.revision
     }
 
+    /// Advances `revision` so it is strictly greater than `floor`, preserving
+    /// monotonicity across swaps with `unverified`.
+    pub(super) fn bump_revision_past(&mut self, floor: u64) {
+        self.revision = self.revision.max(floor).wrapping_add(1);
+    }
+
     pub(super) fn len(&self) -> usize {
         self.transactions.len()
     }

@@ -161,15 +161,20 @@ impl Blockchain {
                 let snapshot = store_cache.data_cache();
                 let settings = context.settings();
                 let header_backlog_present = self.has_header_backlog(context);
-                context
-                    .memory_pool()
-                    .lock()
-                    .update_pool_for_block_persisted(
+                let has_unverified = {
+                    let mempool = context.memory_pool();
+                    let mut pool = mempool.lock();
+                    pool.update_pool_for_block_persisted(
                         block.as_ref(),
                         snapshot,
                         settings.as_ref(),
                         header_backlog_present,
                     );
+                    pool.unverified_count() > 0
+                };
+                if !header_backlog_present && has_unverified {
+                    let _ = context.blockchain.try_send(BlockchainCommand::Idle);
+                }
             }
             context.forget_rejections();
             if !block.transactions.is_empty() && context.tx_firewall().active_count() > 0 {
@@ -266,14 +271,20 @@ impl Blockchain {
                 let snapshot = store_cache.data_cache();
                 let settings = context.settings();
                 let header_backlog_present = self.has_header_backlog(context);
-                let mempool = context.memory_pool();
-                let mut pool = mempool.lock();
-                pool.update_pool_for_block_batch_persisted(
-                    blocks,
-                    snapshot,
-                    settings.as_ref(),
-                    header_backlog_present,
-                );
+                let has_unverified = {
+                    let mempool = context.memory_pool();
+                    let mut pool = mempool.lock();
+                    pool.update_pool_for_block_batch_persisted(
+                        blocks,
+                        snapshot,
+                        settings.as_ref(),
+                        header_backlog_present,
+                    );
+                    pool.unverified_count() > 0
+                };
+                if !header_backlog_present && has_unverified {
+                    let _ = context.blockchain.try_send(BlockchainCommand::Idle);
+                }
             }
             context.forget_rejections();
             if context.tx_firewall().active_count() > 0 {
@@ -486,12 +497,16 @@ impl Blockchain {
             if idx < valid_end {
                 accepted.push(retained);
             } else if idx == valid_end {
+                let bad_height = retained.block.index();
                 warn!(
                     target: "neo",
-                    index = retained.block.index(),
+                    index = bad_height,
                     "batch pre-verify: dropping invalid cached block"
                 );
                 drop(retained);
+                if !self.cache.contains_unverified_height(bad_height) {
+                    let _ = context.task_manager.release_block_heights(vec![bad_height]);
+                }
                 for (_, tail) in iter {
                     self.cache.admit_unverified(
                         tail.block.clone(),

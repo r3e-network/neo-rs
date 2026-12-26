@@ -53,7 +53,7 @@ impl BatchTrie<'_> {
     fn into_root_node_and_scratch(self, scratch: &mut MptScratch) -> Node {
         match self {
             Self::Hash(t) => t.into_root_node_and_scratch(scratch),
-            Self::Path(t) => t.into_root(),
+            Self::Path(t) => t.into_root_and_scratch(scratch),
         }
     }
 }
@@ -85,7 +85,7 @@ pub struct StateRootBatchSession<'h, 's> {
     local_root_staged: bool,
     finalized: bool,
     /// Tracks the latest pre-block value for each key mutated within this pruned batch.
-    batch_prev_values: Option<std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    batch_prev_values: Option<hashbrown::HashMap<Vec<u8>, Option<Vec<u8>>>>,
     /// Reverse deltas accumulated per block until physical batch commit succeeds.
     pending_undo_blocks: Vec<PendingUndoBlock>,
 }
@@ -259,13 +259,16 @@ impl StateServiceCommitHandlers {
         } else {
             let empty_hash = Trie::<BlockTrieNodeStore<'_>>::empty_root_hash();
             let path_trie = match root_node {
-                Some(node) => {
-                    PathTrie::from_root_node(block_store, node).with_verify_on_load(false)
-                }
+                Some(node) => PathTrie::from_root_node_and_scratch(block_store, node, &mut scratch)
+                    .with_verify_on_load(false),
                 None => match previous_root {
-                    None => PathTrie::new(block_store).with_verify_on_load(false),
+                    None => {
+                        PathTrie::from_root_node_and_scratch(block_store, Node::new(), &mut scratch)
+                            .with_verify_on_load(false)
+                    }
                     Some(root) if root.is_zero() || root == empty_hash => {
-                        PathTrie::new(block_store).with_verify_on_load(false)
+                        PathTrie::from_root_node_and_scratch(block_store, Node::new(), &mut scratch)
+                            .with_verify_on_load(false)
                     }
                     Some(root) => match PathTrie::open_verified(block_store, root) {
                         Ok(Some(pt)) => pt.with_verify_on_load(false),
@@ -297,7 +300,7 @@ impl StateServiceCommitHandlers {
             crossed_dehydration_boundary: false,
             local_root_staged: false,
             finalized: false,
-            batch_prev_values: (!self.full_state).then(std::collections::HashMap::new),
+            batch_prev_values: (!self.full_state).then(hashbrown::HashMap::new),
             pending_undo_blocks: Vec::new(),
         })
     }
@@ -351,16 +354,18 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
         let staged_reverse = if let Some(ref mut prev_map) = self.batch_prev_values {
             let mut reverse = Vec::with_capacity(puts.len());
             for &(key, value) in puts {
-                let prev = if let Some(tracked) = prev_map.get(key) {
-                    tracked.clone()
+                let prev = if let Some(slot) = prev_map.get_mut(key) {
+                    slot.replace(value.to_vec())
                 } else {
                     let sk = StorageKey::from_bytes(key);
-                    self.snapshot
+                    let loaded = self
+                        .snapshot
                         .try_get_backing(&sk)
-                        .map(|item| item.value_bytes().into_owned())
+                        .map(|item| item.value_bytes().into_owned());
+                    prev_map.insert(key.to_vec(), Some(value.to_vec()));
+                    loaded
                 };
                 reverse.push((key.to_vec(), prev));
-                prev_map.insert(key.to_vec(), Some(value.to_vec()));
             }
             if reverse.len() > 1 {
                 reverse.reverse();
@@ -448,16 +453,18 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
         let staged_reverse = if let Some(ref mut prev_map) = self.batch_prev_values {
             let mut reverse = Vec::with_capacity(changes.len());
             for (key, value) in changes {
-                let prev = if let Some(tracked) = prev_map.get(key.as_slice()) {
-                    tracked.clone()
+                let prev = if let Some(slot) = prev_map.get_mut(key.as_slice()) {
+                    std::mem::replace(slot, value.clone())
                 } else {
                     let sk = StorageKey::from_bytes(key);
-                    self.snapshot
+                    let loaded = self
+                        .snapshot
                         .try_get_backing(&sk)
-                        .map(|item| item.value_bytes().into_owned())
+                        .map(|item| item.value_bytes().into_owned());
+                    prev_map.insert(key.clone(), value.clone());
+                    loaded
                 };
                 reverse.push((key.clone(), prev));
-                prev_map.insert(key.clone(), value.clone());
             }
             if reverse.len() > 1 {
                 reverse.reverse();
@@ -569,17 +576,21 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
             }
             self.local_root_staged = true;
         }
+        // Flush deferred trie writes BEFORE marking `self.finalized = true` so
+        // an I/O or MPT error runs `Drop` cleanup (discarding staged local root
+        // and returning `MptScratch` to the pool).
+        if self.trie_mutated
+            && let Some(trie) = self.trie.as_mut()
+        {
+            trie.flush_deferred()
+                .map_err(|e| StateServiceError::new(format!("MPT batch flush failed: {e}")))?;
+        }
         self.finalized = true;
         let mut scratch = MptScratch::new();
-        let root_node = if let Some(mut trie) = self.trie.take() {
-            if self.trie_mutated {
-                trie.flush_deferred()
-                    .map_err(|e| StateServiceError::new(format!("MPT batch flush failed: {e}")))?;
-            }
-            Some(trie.into_root_node_and_scratch(&mut scratch))
-        } else {
-            None
-        };
+        let root_node = self
+            .trie
+            .take()
+            .map(|trie| trie.into_root_node_and_scratch(&mut scratch));
         Ok(StagedStateRootBatchCommit {
             handlers: self.handlers,
             state_store: self.state_store.take(),

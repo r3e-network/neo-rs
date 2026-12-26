@@ -194,9 +194,21 @@ impl NeoSystem {
         self.store.clone()
     }
 
+    /// Borrows the primary store without bumping its `Arc` reference count.
+    #[inline]
+    pub fn store_ref(&self) -> &Arc<dyn Store> {
+        &self.store
+    }
+
     /// Returns the state store service when available (None if not registered).
     pub fn state_store(&self) -> CoreResult<Option<Arc<dyn StateStore>>> {
         self.context.state_store()
+    }
+
+    /// Lock-free, zero-allocation check for whether the state store service is enabled.
+    #[inline]
+    pub fn has_state_store(&self) -> bool {
+        self.context.has_state_store()
     }
 
     /// Gracefully shuts down the actor hierarchy and drains any pending async Stage-B MPT work.

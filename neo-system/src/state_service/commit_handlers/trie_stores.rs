@@ -159,6 +159,191 @@ impl MptStoreSnapshot for TrieNodeReader<'_> {
             .map(neo_storage::StorageItem::into_bytes))
     }
 
+    fn with_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> MptResult<bool> {
+        let storage_key = TrieNodeStore::namespaced_key(key);
+        Ok(self
+            .store_cache
+            .data_cache()
+            .with_value_bytes(&storage_key, |bytes| visitor(bytes))
+            .is_some())
+    }
+
+    fn with_node_bytes(
+        &self,
+        prefix: u8,
+        hash: &neo_primitives::UInt256,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> MptResult<bool> {
+        let storage_key = TrieNodeStore::namespaced_node_key(prefix, hash);
+        Ok(self
+            .store_cache
+            .data_cache()
+            .with_value_bytes(&storage_key, |bytes| visitor(bytes))
+            .is_some())
+    }
+
+    fn put(&self, _key: Vec<u8>, _value: Vec<u8>) -> MptResult<()> {
+        Err(MptError::storage(
+            "the state proof node reader is read-only",
+        ))
+    }
+
+    fn delete(&self, _key: Vec<u8>) -> MptResult<()> {
+        Err(MptError::storage(
+            "the state proof node reader is read-only",
+        ))
+    }
+}
+
+/// Zero-overhead read-only MPT node reader directly backed by a pinned
+/// [`neo_storage::persistence::StoreSnapshot`], bypassing `StoreCache`,
+/// `PersistenceDataCache`, and `StorageKey` allocation on every trie hop.
+pub(crate) struct DirectSnapshotNodeReader<'a> {
+    snapshot: &'a dyn neo_storage::persistence::StoreSnapshot,
+}
+
+impl<'a> DirectSnapshotNodeReader<'a> {
+    #[inline]
+    pub(crate) fn new(snapshot: &'a dyn neo_storage::persistence::StoreSnapshot) -> Self {
+        Self { snapshot }
+    }
+}
+
+impl MptStoreSnapshot for DirectSnapshotNodeReader<'_> {
+    fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
+        let mut out = None;
+        let _ = self.with_bytes(key, &mut |bytes| {
+            out = Some(bytes.to_vec());
+        })?;
+        Ok(out)
+    }
+
+    fn try_get_node(
+        &self,
+        prefix: u8,
+        hash: &neo_primitives::UInt256,
+    ) -> MptResult<Option<Vec<u8>>> {
+        let mut out = None;
+        let _ = self.with_node_bytes(prefix, hash, &mut |bytes| {
+            out = Some(bytes.to_vec());
+        })?;
+        Ok(out)
+    }
+
+    #[inline]
+    fn with_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> MptResult<bool> {
+        let total = 5 + key.len();
+        if total <= 144 {
+            let mut buf = [0u8; 144];
+            buf[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+            buf[4] = PREFIX_TRIE_NODE;
+            buf[5..total].copy_from_slice(key);
+            Ok(self.snapshot.with_raw_value_bytes(&buf[..total], visitor))
+        } else {
+            let mut buf = Vec::with_capacity(total);
+            buf.extend_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+            buf.push(PREFIX_TRIE_NODE);
+            buf.extend_from_slice(key);
+            Ok(self.snapshot.with_raw_value_bytes(&buf, visitor))
+        }
+    }
+
+    #[inline]
+    fn with_node_bytes(
+        &self,
+        prefix: u8,
+        hash: &neo_primitives::UInt256,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> MptResult<bool> {
+        let mut buf = [0u8; RAW_NODE_KEY_LEN];
+        buf[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+        buf[4] = PREFIX_TRIE_NODE;
+        buf[5] = prefix;
+        buf[6..].copy_from_slice(hash.as_ref());
+        Ok(self.snapshot.with_raw_value_bytes(&buf, visitor))
+    }
+
+    fn put(&self, _key: Vec<u8>, _value: Vec<u8>) -> MptResult<()> {
+        Err(MptError::storage(
+            "the state proof node reader is read-only",
+        ))
+    }
+
+    fn delete(&self, _key: Vec<u8>) -> MptResult<()> {
+        Err(MptError::storage(
+            "the state proof node reader is read-only",
+        ))
+    }
+}
+
+/// Zero-overhead read-only MPT node reader directly backed by a
+/// [`neo_storage::persistence::ConsistentRawReader`], avoiding MVCC snapshot
+/// registration write locks and per-hop lock acquisitions on in-memory stores.
+pub(crate) struct DirectConsistentNodeReader<'a> {
+    reader: &'a dyn neo_storage::persistence::ConsistentRawReader,
+}
+
+impl<'a> DirectConsistentNodeReader<'a> {
+    #[inline]
+    pub(crate) fn new(reader: &'a dyn neo_storage::persistence::ConsistentRawReader) -> Self {
+        Self { reader }
+    }
+}
+
+impl MptStoreSnapshot for DirectConsistentNodeReader<'_> {
+    fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
+        let mut out = None;
+        let _ = self.with_bytes(key, &mut |bytes| {
+            out = Some(bytes.to_vec());
+        })?;
+        Ok(out)
+    }
+
+    fn try_get_node(
+        &self,
+        prefix: u8,
+        hash: &neo_primitives::UInt256,
+    ) -> MptResult<Option<Vec<u8>>> {
+        let mut out = None;
+        let _ = self.with_node_bytes(prefix, hash, &mut |bytes| {
+            out = Some(bytes.to_vec());
+        })?;
+        Ok(out)
+    }
+
+    #[inline]
+    fn with_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> MptResult<bool> {
+        let total = 5 + key.len();
+        if total <= 144 {
+            let mut buf = [0u8; 144];
+            buf[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+            buf[4] = PREFIX_TRIE_NODE;
+            buf[5..total].copy_from_slice(key);
+            Ok(self.reader.with_raw_bytes(&buf[..total], visitor))
+        } else {
+            let mut buf = Vec::with_capacity(total);
+            buf.extend_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+            buf.push(PREFIX_TRIE_NODE);
+            buf.extend_from_slice(key);
+            Ok(self.reader.with_raw_bytes(&buf, visitor))
+        }
+    }
+
+    #[inline]
+    fn with_node_bytes(
+        &self,
+        prefix: u8,
+        hash: &neo_primitives::UInt256,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> MptResult<bool> {
+        let mut buf = [0u8; RAW_NODE_KEY_LEN];
+        buf[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+        buf[4] = PREFIX_TRIE_NODE;
+        buf[5] = prefix;
+        buf[6..].copy_from_slice(hash.as_ref());
+        Ok(self.reader.with_raw_bytes(&buf, visitor))
+    }
+
     fn put(&self, _key: Vec<u8>, _value: Vec<u8>) -> MptResult<()> {
         Err(MptError::storage(
             "the state proof node reader is read-only",

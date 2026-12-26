@@ -237,6 +237,7 @@ pub struct ExecutionStats {
     pub(super) contract_call_profile: Mutex<BTreeMap<(String, String, usize), (u64, u64)>>,
     opcode_profile: [AtomicU64; 256],
     external_instructions: AtomicU64,
+    last_block_persist_us: AtomicU64,
 }
 
 impl Default for ExecutionStats {
@@ -270,11 +271,24 @@ impl Default for ExecutionStats {
             contract_call_profile: Mutex::default(),
             opcode_profile: std::array::from_fn(|_| AtomicU64::default()),
             external_instructions: AtomicU64::default(),
+            last_block_persist_us: AtomicU64::default(),
         }
     }
 }
 
 impl ExecutionStats {
+    /// Records the most recent single-block persistence duration in microseconds.
+    pub fn record_last_block_persist_us(&self, duration_us: u64) {
+        self.last_block_persist_us
+            .store(duration_us, Ordering::Relaxed);
+    }
+
+    /// Returns the most recent single-block persistence duration in microseconds.
+    #[must_use]
+    pub fn last_block_persist_us(&self) -> u64 {
+        self.last_block_persist_us.load(Ordering::Relaxed)
+    }
+
     /// Number of transactions dispatched by direct native NEP-17 dispatch.
     ///
     /// Attempts that faulted are included: they still ran the fast path and

@@ -60,7 +60,9 @@ mod trie_stores;
 
 pub use batch_session::{StagedStateRootBatchCommit, StateRootBatchSession};
 pub use trie_stores::StateRootNodeCacheStats;
-pub(crate) use trie_stores::{TrieNodeReader, TrieNodeStore};
+pub(crate) use trie_stores::{
+    DirectConsistentNodeReader, DirectSnapshotNodeReader, TrieNodeReader, TrieNodeStore,
+};
 
 /// Wall-clock substages of state-root commitment, emitted only when a sink is attached.
 #[derive(Clone, Copy, Debug, Default)]
@@ -201,6 +203,64 @@ pub(crate) fn state_root_record_raw_key(index: u32) -> [u8; 9] {
     key[4] = PREFIX_STATE_ROOT;
     key[5..9].copy_from_slice(&index.to_be_bytes());
     key
+}
+
+/// Reads the validated (or fallback local) [`StateRoot`] at `index` directly
+/// from a [`neo_storage::persistence::ConsistentRawReader`] without creating a
+/// snapshot or `StoreCache`.
+pub fn read_state_root_from_raw_reader(
+    reader: &dyn neo_storage::persistence::ConsistentRawReader,
+    index: u32,
+) -> Result<Option<StateRoot>, StateServiceError> {
+    let mut key = state_root_record_raw_key(index);
+    key[4] = PREFIX_VALIDATED_STATE_ROOT;
+    let mut decoded: Option<Result<StateRoot, StateServiceError>> = None;
+    let found_validated = reader.with_raw_bytes(&key, &mut |raw| {
+        decoded = Some(deserialize_state_root_record(index, raw).ok_or_else(|| {
+            StateServiceError::new(format!(
+                "malformed validated state root record at height {index}"
+            ))
+        }));
+    });
+    if found_validated {
+        return decoded.transpose();
+    }
+    key[4] = PREFIX_STATE_ROOT;
+    let found_local = reader.with_raw_bytes(&key, &mut |raw| {
+        decoded = Some(deserialize_state_root_record(index, raw).ok_or_else(|| {
+            StateServiceError::new(format!("malformed state root record at height {index}"))
+        }));
+    });
+    if found_local {
+        return decoded.transpose();
+    }
+    Ok(None)
+}
+
+/// Reads the durable local-commit cursor (`PREFIX_LOCAL_ROOT_INDEX`) directly
+/// from a [`neo_storage::persistence::ConsistentRawReader`].
+pub fn read_local_root_cursor_from_raw_reader(
+    reader: &dyn neo_storage::persistence::ConsistentRawReader,
+) -> Result<Option<u32>, StateServiceError> {
+    let mut key = [0u8; 5];
+    key[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+    key[4] = PREFIX_LOCAL_ROOT_INDEX;
+    let mut decoded: Option<Result<u32, StateServiceError>> = None;
+    let found = reader.with_raw_bytes(&key, &mut |raw| {
+        let res = (|| -> Result<u32, StateServiceError> {
+            let bytes: [u8; 8] = raw.try_into().map_err(|_| {
+                StateServiceError::new("malformed persisted local state-root cursor")
+            })?;
+            u32::try_from(u64::from_be_bytes(bytes)).map_err(|_| {
+                StateServiceError::new("persisted local state-root cursor exceeds u32 heights")
+            })
+        })();
+        decoded = Some(res);
+    });
+    if !found {
+        return Ok(None);
+    }
+    decoded.transpose()
 }
 
 /// Reads the validated (or fallback local) [`StateRoot`] at `index` directly
@@ -359,11 +419,40 @@ pub fn stage_validated_state_root_record(
     Ok(())
 }
 
+/// Reads the durable local-commit cursor (`PREFIX_LOCAL_ROOT_INDEX`) directly
+/// from a raw [`neo_storage::persistence::StoreSnapshot`] without constructing
+/// a `StoreCache`.
+pub fn read_local_root_cursor_from_snapshot(
+    snapshot: &dyn neo_storage::persistence::StoreSnapshot,
+) -> Result<Option<u32>, StateServiceError> {
+    let mut raw_key = [0u8; 5];
+    raw_key[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+    raw_key[4] = PREFIX_LOCAL_ROOT_INDEX;
+    let mut decoded: Option<Result<u32, StateServiceError>> = None;
+    let found = snapshot.with_raw_value_bytes(&raw_key, &mut |raw| {
+        decoded = Some(
+            <[u8; 8]>::try_from(raw)
+                .map_err(|_| StateServiceError::new("malformed persisted local state-root cursor"))
+                .and_then(|bytes| {
+                    u32::try_from(u64::from_be_bytes(bytes)).map_err(|_| {
+                        StateServiceError::new(
+                            "persisted local state-root cursor exceeds u32 heights",
+                        )
+                    })
+                }),
+        );
+    });
+    if !found {
+        return Ok(None);
+    }
+    decoded.transpose()
+}
+
 /// Reads the durable local-commit cursor (`PREFIX_LOCAL_ROOT_INDEX`).
 ///
 /// The cursor is advanced only inside a block commit, so it names the highest
 /// height whose backing block exists locally.
-fn read_local_root_cursor(store_cache: &StoreCache) -> Result<Option<u32>, StateServiceError> {
+pub fn read_local_root_cursor(store_cache: &StoreCache) -> Result<Option<u32>, StateServiceError> {
     let key = StorageKey::create(STATE_ROOT_STORAGE_ID, PREFIX_LOCAL_ROOT_INDEX);
     let Some(item) = store_cache.get(&key) else {
         return Ok(None);

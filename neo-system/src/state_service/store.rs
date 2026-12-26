@@ -503,6 +503,25 @@ impl StateStoreService for StateRootStore {
         true
     }
 
+    fn stage_local_root_raw(&self, state_root: &StateRoot) -> Option<Option<(Vec<u8>, Vec<u8>)>> {
+        if state_root.version != CURRENT_VERSION || state_root.witness.is_some() {
+            return None;
+        }
+        let mut staged_local_roots = self.write_lock.lock();
+        if self
+            .local_root_index_opt()
+            .is_some_and(|current| state_root.index <= current)
+        {
+            return Some(None);
+        }
+        staged_local_roots.insert(state_root.index, state_root.root_hash);
+        let mut key = Vec::with_capacity(std::mem::size_of::<i32>() + 1);
+        key.extend_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+        key.push(PREFIX_LOCAL_ROOT_INDEX);
+        let value = u64::from(state_root.index).to_be_bytes().to_vec();
+        Some(Some((key, value)))
+    }
+
     fn on_local_root_committed(&self, state_root: &StateRoot) -> bool {
         if state_root.version != CURRENT_VERSION || state_root.witness.is_some() {
             return false;

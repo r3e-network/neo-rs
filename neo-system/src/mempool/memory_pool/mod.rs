@@ -164,6 +164,38 @@ pub struct MemoryPool {
     /// Optional shared pre-consensus anomaly firewall enforced on direct `MemoryPool` calls.
     tx_firewall: Option<Arc<crate::mempool::TxAnomalyFirewall>>,
     witness_tickets: crate::mempool::witness_ticket::WitnessTicketCache,
+    /// View-scoped read-only snapshot validation cache keyed by
+    /// `(immutable_backing_view, settings_fingerprint)`. Automatically
+    /// invalidated whenever the pinned snapshot advances, a mutated overlay is
+    /// supplied, or validation-relevant `ProtocolSettings` change.
+    cached_snapshot_validation: Option<(
+        (usize, u64),
+        (u32, u32, u32, u64),
+        neo_execution::ledger::SnapshotValidationCache,
+    )>,
+}
+
+/// Computes an exact fingerprint of every `ProtocolSettings` field consumed by
+/// [`neo_execution::ledger::SnapshotValidationCache`].
+#[inline]
+fn snapshot_validation_settings_key(settings: &ProtocolSettings) -> (u32, u32, u32, u64) {
+    let mut hf_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for hf in neo_primitives::Hardfork::all() {
+        hf_hash ^= u64::from(hf.to_byte()) + 1;
+        hf_hash = hf_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        let packed = settings
+            .hardforks
+            .get(&hf)
+            .map_or(u64::MAX, |&height| u64::from(height));
+        hf_hash ^= packed;
+        hf_hash = hf_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (
+        settings.network,
+        settings.max_valid_until_block_increment,
+        settings.max_traceable_blocks,
+        hf_hash,
+    )
 }
 
 impl std::fmt::Debug for MemoryPool {
@@ -237,6 +269,7 @@ impl MemoryPool {
             witness_tickets: crate::mempool::witness_ticket::WitnessTicketCache::new(
                 capacity.max(1),
             ),
+            cached_snapshot_validation: None,
         }
     }
 
@@ -264,12 +297,17 @@ impl MemoryPool {
     }
 
     pub(super) fn record_verified_witness_ticket(&self, tx: &Transaction) {
+        self.record_verified_witness_ticket_parts(tx.hash(), tx.valid_until_block());
+    }
+
+    #[inline]
+    fn record_verified_witness_ticket_parts(&self, tx_hash: UInt256, valid_until_block: u32) {
         let epoch = self.witness_tickets.current_epoch();
         self.witness_tickets
             .insert(crate::mempool::witness_ticket::VerifiedWitnessTicket {
-                tx_hash: tx.hash(),
+                tx_hash,
                 policy_epoch: epoch,
-                valid_until_block: tx.valid_until_block(),
+                valid_until_block,
                 predicted_contracts: Vec::new(),
             });
     }
@@ -603,7 +641,7 @@ impl MemoryPool {
         snapshot: &PersistenceDataCache,
         settings: &ProtocolSettings,
     ) -> VerifyResult {
-        self.try_add_inner(tx, snapshot, settings, false)
+        self.try_add_inner(tx, snapshot, settings, false, None)
     }
 
     /// Attempts to add a transaction whose state-independent checks (structure,
@@ -614,7 +652,18 @@ impl MemoryPool {
         snapshot: &PersistenceDataCache,
         settings: &ProtocolSettings,
     ) -> VerifyResult {
-        self.try_add_inner(tx, snapshot, settings, true)
+        self.try_add_inner(tx, snapshot, settings, true, None)
+    }
+
+    pub(crate) fn try_add_admitted(
+        &mut self,
+        tx: Transaction,
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        preverified: bool,
+        prefetched_presence: Option<neo_execution::TransactionPresence>,
+    ) -> VerifyResult {
+        self.try_add_inner(tx, snapshot, settings, preverified, prefetched_presence)
     }
 
     fn try_add_inner(
@@ -623,6 +672,7 @@ impl MemoryPool {
         snapshot: &PersistenceDataCache,
         settings: &ProtocolSettings,
         preverified: bool,
+        prefetched_presence: Option<neo_execution::TransactionPresence>,
     ) -> VerifyResult {
         let hash = match tx.try_hash() {
             Ok(hash) => hash,
@@ -687,17 +737,49 @@ impl MemoryPool {
             }
         }
 
-        if !preverified {
-            let state_independent_result = verify_transaction_state_independent(&tx, settings);
-            if state_independent_result != VerifyResult::Succeed {
-                return state_independent_result;
+        let classified = if !preverified {
+            match neo_execution::ledger::verify_transaction_state_independent_classified(
+                &tx, settings,
+            ) {
+                Ok(classified) => Some(classified),
+                Err(state_independent_result) => return state_independent_result,
             }
-        }
+        } else {
+            None
+        };
+
+        // Reuse a view-scoped SnapshotValidationCache whenever `snapshot` is an
+        // unmutated pinned snapshot at the same `(store_id, version)` and
+        // validation settings, eliminating redundant height/policy/balance reads.
+        let immutable_view = snapshot.immutable_backing_view();
+        let use_cached_validation = if let Some(view) = immutable_view {
+            let settings_key = snapshot_validation_settings_key(settings);
+            let matches = self
+                .cached_snapshot_validation
+                .as_ref()
+                .is_some_and(|(v, sk, _)| *v == view && *sk == settings_key);
+            if !matches {
+                self.cached_snapshot_validation =
+                    neo_execution::ledger::SnapshotValidationCache::try_new(snapshot, settings)
+                        .ok()
+                        .map(|cache| (view, settings_key, cache));
+            }
+            self.cached_snapshot_validation.is_some()
+        } else {
+            false
+        };
 
         // Reject expired transactions BEFORE the capacity/fee gate so full pools
         // match C# v3.11.3 and NeoGo by returning `Expired` rather than `OutOfMemory`
-        // (single O(1) height lookup, zero witness/script cost).
-        if let Ok(height) = LedgerContract::new().current_index(snapshot)
+        // (single O(1) height lookup, reused below without a second store read).
+        let current_height = if use_cached_validation {
+            self.cached_snapshot_validation
+                .as_ref()
+                .map(|(_, _, c)| c.height())
+        } else {
+            LedgerContract::new().current_index(snapshot).ok()
+        };
+        if let Some(height) = current_height
             && tx.valid_until_block() <= height
         {
             return VerifyResult::Expired;
@@ -730,12 +812,19 @@ impl MemoryPool {
             .collect();
 
         // Standard-witness ECDSA signatures were already verified (either by
-        // `verify_transaction_state_independent` above or by `TransactionRouter`).
-        // Enforce a local wall-clock ceiling on unconfirmed custom-contract witnesses
-        // so slow scripts cannot stall mempool admission; committed block replay passes `None`.
-        let witness_deadline = Some(
-            std::time::Instant::now() + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
-        );
+        // `verify_transaction_state_independent_classified` above or by `TransactionRouter`).
+        // Enforce a local wall-clock ceiling only when a non-standard witness may enter the VM.
+        let needs_vm_deadline = classified.as_deref().is_none_or(|list| {
+            list.iter().any(|kind| {
+                matches!(
+                    kind,
+                    neo_execution::ledger::StandardWitnessVerification::NonStandard
+                )
+            })
+        });
+        let witness_deadline = needs_vm_deadline.then(|| {
+            std::time::Instant::now() + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT
+        });
         let custom_witness_gate = || {
             if pool_full_and_unfit {
                 Err(VerifyResult::OutOfMemory)
@@ -743,16 +832,34 @@ impl MemoryPool {
                 Ok(())
             }
         };
-        let result =
-            neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_gate(
+        let result = if use_cached_validation
+            && let Some((_, _, cache)) = self.cached_snapshot_validation.as_mut()
+        {
+            cache.verify_state_dependent_classified_refs_with_gate_and_presence(
                 &tx,
                 settings,
                 snapshot,
+                classified.as_deref(),
+                prefetched_presence,
                 Some(&self.verification_context),
                 &conflict_transactions,
                 witness_deadline,
                 Some(&custom_witness_gate),
-            );
+            )
+        } else {
+            neo_execution::ledger::verify_transaction_state_dependent_classified_refs_with_gate(
+                &tx,
+                settings,
+                snapshot,
+                current_height,
+                classified.as_deref(),
+                prefetched_presence,
+                Some(&self.verification_context),
+                &conflict_transactions,
+                witness_deadline,
+                Some(&custom_witness_gate),
+            )
+        };
         if result != VerifyResult::Succeed {
             return result;
         }
@@ -770,16 +877,22 @@ impl MemoryPool {
         let admitted_sender = Self::effective_sender(&tx);
         let admitted_nf = tx.network_fee();
         let admitted_fpb = tx.fee_per_byte();
+        let valid_until_block = tx.valid_until_block();
 
-        let item = PoolItem::new_verified(tx);
+        let item = PoolItem::new_with_hash(tx, hash, true);
+        let admitted_ms = item
+            .timestamp
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map_or_else(neo_primitives::time_provider::unix_millis, |d| {
+                d.as_millis() as u64
+            });
         self.verification_context.add_transaction(&item.transaction);
         self.add_sender_count(&item.transaction);
         self.register_conflicts(hash, &item.transaction);
         let inserted = self.verified.insert(hash, item);
         debug_assert!(inserted);
-        if let Some(inserted_item) = self.verified.get(&hash) {
-            self.record_verified_witness_ticket(&inserted_item.transaction);
-        }
+        self.record_verified_witness_ticket_parts(hash, valid_until_block);
         // Only track fee-escalation strikes after witness & state-dependent verification succeed,
         // preventing unauthenticated peers from framing victim sender addresses.
         if let Some(sender) = admitted_sender {
@@ -788,7 +901,7 @@ impl MemoryPool {
                 admitted_nf,
                 admitted_fpb,
                 replaced_conflict_fee,
-                neo_primitives::time_provider::unix_millis(),
+                admitted_ms,
             );
         }
 

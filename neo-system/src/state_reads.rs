@@ -210,6 +210,52 @@ impl StateReadsService {
         }
     }
 
+    /// Wipes all committed/pending in-memory state-read entries and deletes all
+    /// persisted records from the attached feature store (used when rolling back
+    /// a rejected or incomplete offline state import).
+    pub fn reset_all(&self) -> Result<(), String> {
+        let _disk_guard = self.disk_write_lock.lock();
+        if let Some(store) = self.disk_store.get() {
+            let keys: Vec<Vec<u8>> = {
+                let snapshot = store.snapshot();
+                ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::find(
+                    snapshot.as_ref(),
+                    None,
+                    neo_storage::persistence::SeekDirection::Forward,
+                )
+                .map(|(k, _)| k)
+                .collect()
+            };
+            for chunk in keys.chunks(4096) {
+                let mut snapshot = store.snapshot();
+                with_exclusive_snapshot(&mut snapshot, "state-reads wipe", |snap| {
+                    for key in chunk {
+                        WriteStore::delete(snap, key.clone())
+                            .map_err(|e| format!("delete state-reads key: {e}"))?;
+                    }
+                    snap.try_commit()
+                        .map_err(|e| format!("commit state-reads wipe: {e}"))
+                })?;
+            }
+            match store.try_flush_durable() {
+                Ok(()) => {}
+                Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
+                Err(err) => {
+                    return Err(format!(
+                        "state-reads durable flush after wipe failed: {err}"
+                    ));
+                }
+            }
+        }
+        let mut inner = self.inner.lock();
+        inner.pending.clear();
+        inner.committed.clear();
+        inner.committed_bytes = 0;
+        inner.completed_ranges.clear();
+        inner.disk_revision = inner.disk_revision.wrapping_add(1);
+        Ok(())
+    }
+
     /// Returns the highest height `h` such that every height in `0..=h` has been
     /// committed to the persistent feature store.
     #[must_use]

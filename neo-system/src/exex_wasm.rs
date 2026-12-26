@@ -25,6 +25,9 @@ pub const DEFAULT_PLUGIN_FUEL_LIMIT: u64 = 500_000;
 /// Default maximum linear memory allowed per plugin instance (4 MiB).
 pub const DEFAULT_PLUGIN_MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 
+/// Default maximum table elements allowed per plugin instance (blocks huge `(table N funcref)` OOM).
+pub const DEFAULT_PLUGIN_MAX_TABLE_ELEMENTS: usize = 10_000;
+
 /// Maximum UTF-8 bytes allowed per `neo_exex::log(ptr, len)` call.
 pub const MAX_PLUGIN_LOG_BYTES: usize = 4096;
 
@@ -38,6 +41,8 @@ pub struct WasmExExConfig {
     pub fuel_limit: u64,
     /// Hard cap on linear memory growth in bytes.
     pub max_memory_bytes: usize,
+    /// Hard cap on WebAssembly table elements per instance.
+    pub max_table_elements: usize,
     /// Maximum accepted `.wasm` module size in bytes.
     pub max_module_bytes: usize,
 }
@@ -47,6 +52,7 @@ impl Default for WasmExExConfig {
         Self {
             fuel_limit: DEFAULT_PLUGIN_FUEL_LIMIT,
             max_memory_bytes: DEFAULT_PLUGIN_MAX_MEMORY_BYTES,
+            max_table_elements: DEFAULT_PLUGIN_MAX_TABLE_ELEMENTS,
             max_module_bytes: MAX_PLUGIN_MODULE_BYTES,
         }
     }
@@ -184,6 +190,7 @@ impl WasmExExHost {
     ) -> Result<PluginInvocationOutput, WasmExExError> {
         let limits = StoreLimitsBuilder::new()
             .memory_size(self.config.max_memory_bytes)
+            .table_elements(self.config.max_table_elements)
             .tables(2)
             .instances(1)
             .memories(1)
@@ -486,5 +493,23 @@ mod tests {
         assert!(matches!(results[0].1, Err(WasmExExError::Trap(_))));
         assert_eq!(results[1].0, "healthy");
         assert_eq!(results[1].1.as_ref().unwrap().status, 99);
+    }
+
+    #[test]
+    fn wasm_exex_rejects_oversized_table_allocation() {
+        let huge_table_wat = r#"
+            (module
+              (table 20000 funcref)
+              (func (export "on_commit") (param i64 i32 i32 i64) (result i32)
+                (i32.const 0)
+              )
+            )
+        "#;
+        let host = WasmExExHost::from_bytes(huge_table_wat.as_bytes(), WasmExExConfig::default())
+            .expect("compile wat");
+        assert!(matches!(
+            host.dispatch_commit(&sample_event(1, 0)),
+            Err(WasmExExError::Instantiate(_))
+        ));
     }
 }

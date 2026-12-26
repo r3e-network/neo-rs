@@ -159,6 +159,10 @@ pub struct NeoSystem {
     /// have advanced ahead of durable storage. A poisoned instance is
     /// permanently unusable and must be discarded.
     persistence_poisoned: AtomicBool,
+    /// Set during graceful load-balancer drain prior to stopping RPC listeners
+    /// so readiness probes (`/readyz`, `/healthz`) immediately return `503`
+    /// while liveness probes (`/livez`) stay `200 OK` and in-flight requests finish.
+    draining: AtomicBool,
 }
 
 impl std::fmt::Debug for NeoSystem {
@@ -254,6 +258,15 @@ impl NeoSystem {
     /// Creates a new `StoreCache` bound to the system's underlying store.
     pub fn store_cache(&self) -> StoreCache {
         self.context.store_cache()
+    }
+
+    /// Triggers asynchronous idle reverification of unverified mempool transactions
+    /// (for example after restoring a persisted mempool snapshot on startup).
+    pub fn schedule_mempool_reverify(&self) {
+        let _ = self
+            .context
+            .blockchain
+            .try_send(crate::blockchain::BlockchainCommand::Idle);
     }
 
     /// Provides direct access to the shared memory pool instance.
@@ -405,6 +418,16 @@ impl NeoSystem {
     /// Marks this instance unusable for further persistence after a partial failure.
     pub(crate) fn poison_persistence(&self) {
         self.persistence_poisoned.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when the node is in graceful pre-shutdown drain mode.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Enters or exits graceful pre-shutdown drain mode.
+    pub fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
     }
 
     /// Rejects persistence on an instance that already suffered a partial failure.
@@ -663,6 +686,7 @@ impl NeoSystem {
             state_store: state_store.clone(),
             memory_pool: memory_pool.clone(),
             recent_rejects: Mutex::new(HashSetCache::new(RECENT_REJECTS_CAPACITY)),
+            tracked_local_txs: Mutex::new(std::collections::HashMap::new()),
             tx_firewall: Arc::new(crate::mempool::TxAnomalyFirewall::new()),
             admission_failures_total: std::sync::atomic::AtomicU64::new(0),
             witness_timeouts_total: std::sync::atomic::AtomicU64::new(0),
@@ -742,6 +766,7 @@ impl NeoSystem {
             simple_tx_fast_cache: Mutex::new(None),
             self_ref: Mutex::new(Weak::new()),
             persistence_poisoned: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
         });
 
         system.context.set_system(Arc::downgrade(&system));
@@ -764,6 +789,47 @@ impl NeoSystem {
         }
 
         Ok(system)
+    }
+
+    /// Records a locally submitted transaction for status queries and optional periodic rebroadcast.
+    pub fn track_local_transaction(&self, hash: UInt256, valid_until_block: u32) {
+        self.context
+            .track_local_transaction(hash, valid_until_block);
+    }
+
+    /// Removes a transaction from the local pending tracker (e.g. once confirmed).
+    pub fn untrack_local_transaction(&self, hash: &UInt256) {
+        self.context.untrack_local_transaction(hash);
+    }
+
+    /// Prunes expired and confirmed entries from the local pending tracker.
+    pub fn prune_tracked_local_transactions(&self) {
+        self.context.prune_tracked_local_transactions();
+    }
+
+    /// Returns `true` when `hash` is currently tracked as a locally submitted transaction.
+    #[must_use]
+    pub fn is_local_transaction_tracked(&self, hash: &UInt256) -> bool {
+        self.context.is_local_transaction_tracked(hash)
+    }
+
+    /// Returns the count of locally submitted pending transactions currently tracked.
+    #[must_use]
+    pub fn tracked_local_tx_count(&self) -> usize {
+        self.context.tracked_local_tx_count()
+    }
+
+    /// Prunes confirmed/expired locally submitted transactions and returns up to
+    /// `max_batch` pending verified hashes for periodic `Inv` rebroadcast.
+    pub fn collect_pending_local_txs_for_rebroadcast(&self, max_batch: usize) -> Vec<UInt256> {
+        self.context
+            .collect_pending_local_txs_for_rebroadcast(max_batch)
+    }
+
+    /// Returns `true` when `hash` was rejected since the most recent block persist.
+    #[must_use]
+    pub fn is_recently_rejected(&self, hash: &UInt256) -> bool {
+        self.context.is_recently_rejected(hash)
     }
 
     /// Persists the canonical genesis block when the ledger does not already

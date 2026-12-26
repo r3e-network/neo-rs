@@ -65,6 +65,11 @@ impl StateServiceCommitHandlers {
             let highest = Self::scan_highest_persisted_root_index(&self.store_cache);
             {
                 let mut trie_state = self.trie_state.lock();
+                trie_state.current_root = None;
+                trie_state.current_root_index = None;
+                trie_state.current_root_node = None;
+                trie_state.pending_state_root = None;
+                trie_state.pending_root_node = None;
                 trie_state.highest_persisted_root_index = highest;
                 trie_state.root_horizon_initialized = true;
             }

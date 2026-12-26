@@ -45,6 +45,11 @@ pub(super) async fn run_blockchain(
                     }
                     let started = std::time::Instant::now();
                     state.handle_drain_unverified(&self_tx).await;
+                    if let Some(context) = state.system_context.as_ref()
+                        && context.memory_pool().lock().unverified_count() > 0
+                    {
+                        state.handle_idle(&self_tx);
+                    }
                     state.pipeline_perf.handled(started.elapsed());
                     state.pipeline_perf.report_due(state.ledger.current_height());
                     continue;

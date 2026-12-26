@@ -356,23 +356,37 @@ impl StateServiceCommitHandlers {
         Ok(())
     }
 
+    /// Returns `true` when the async MPT pipeline is enabled and synchronous
+    /// per-block post-persist root callbacks (`event_sink` or `post_persist`
+    /// subscribers) are attached, requiring single-block physical commits so
+    /// Stage-B never commits ahead of an uncommitted Stage-A write-back batch.
+    #[must_use]
+    pub fn needs_sync_root_on_commit(&self, context: Option<&dyn StateCommitContext>) -> bool {
+        self.has_async_pipeline.load(Ordering::Acquire)
+            && (self.event_sink.is_some()
+                || context.is_some_and(StateCommitContext::has_post_persist_subscribers))
+    }
+
     pub(super) fn submit_or_stage_async_work(
         &self,
         work: crate::state_service::async_pipeline::AsyncBlockWork,
-        allow_defer: bool,
-    ) -> Result<(), StateServiceError> {
-        if allow_defer {
+        _allow_defer: bool,
+    ) -> Result<bool, StateServiceError> {
+        // NEVER bypass an active Stage-A physical write-back batch (`async_batch_depth > 0`):
+        // submitting to Stage-B before `store.finish_block_batch()` commits MPT/StateRoot
+        // ahead of uncommitted plain ledger state, corrupting MDBX if the batch rolls back.
+        {
             let mut pending = self.pending_batch_async_work.lock();
             if self.async_batch_depth.load(Ordering::Acquire) > 0 {
                 pending.push(work);
-                return Ok(());
+                return Ok(true);
             }
         }
         let pipeline = self.async_pipeline.lock().clone();
         if let Some(pipeline) = pipeline {
             pipeline.submit(work)?;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Gracefully drains and stops the Stage-B async MPT worker pipeline if
@@ -431,6 +445,7 @@ impl StateServiceCommitHandlers {
             },
             true,
         )
+        .map(|_| ())
     }
 
     /// Commits (or stages for Stage-B async MPT) a folded empty-block span
@@ -655,6 +670,7 @@ impl StateServiceCommitHandlers {
             },
             true,
         )
+        .map(|_| ())
     }
 
     /// Blocks until the Stage-B MPT worker has committed at least `target_height`.
@@ -1237,11 +1253,19 @@ impl StateServiceCommitHandlers {
         if !self.full_state {
             let empty_hash = Trie::<BlockTrieNodeStore<'_>>::empty_root_hash();
             let mut trie = match root_node {
-                Some(node) => PathTrie::from_root_node(block_store, node),
+                Some(node) => PathTrie::from_root_node_and_scratch(block_store, node, scratch),
                 None => match previous_root {
-                    None => PathTrie::new(block_store),
+                    None => PathTrie::from_root_node_and_scratch(
+                        block_store,
+                        neo_mpt::Node::new(),
+                        scratch,
+                    ),
                     Some(root) if root.is_zero() || root == empty_hash => {
-                        PathTrie::new(block_store)
+                        PathTrie::from_root_node_and_scratch(
+                            block_store,
+                            neo_mpt::Node::new(),
+                            scratch,
+                        )
                     }
                     Some(root) => PathTrie::open_verified(block_store, root)
                         .map_err(|e| StateServiceError::new(format!("path MPT open failed: {e}")))?
@@ -1265,7 +1289,7 @@ impl StateServiceCommitHandlers {
             trie.commit()
                 .map_err(|e| StateServiceError::new(format!("path MPT commit failed: {e}")))?;
             let root_hash = trie.root_hash().unwrap_or(empty_hash);
-            return Ok((root_hash, trie.into_root()));
+            return Ok((root_hash, trie.into_root_and_scratch(scratch)));
         }
 
         // The baseline root node is moved out of the committed state and put back
@@ -1318,6 +1342,264 @@ impl StateServiceCommitHandlers {
             .unwrap_or_else(Trie::<BlockTrieNodeStore<'_>>::empty_root_hash);
         let next_root = trie.into_root_node_and_scratch(scratch);
         Ok((root_hash, next_root))
+    }
+
+    /// Direct zero-`StoreTransaction` pruned `PathTrie` update for single-block fast
+    /// paths (`SingleEmptyFastCache` / `SingleSimpleTxFastCache`) when this handler
+    /// is the sole committing/committed observer.
+    ///
+    /// Mutates the warm in-memory `PathTrie` directly, appends all dirty `[0xf1]`
+    /// node upserts/deletes, the 34-byte `StateRoot`, and the optional
+    /// `PREFIX_LOCAL_ROOT_INDEX` cursor straight into `raw_entries_out`, and returns
+    /// a RAII handle whose [`DirectPrunedStateRootCommit::commit`] must run once the
+    /// physical store commit succeeds. Returns `Ok(None)` without mutating state when
+    /// any precondition is not satisfied so the caller falls back cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_direct_pruned_block<'h>(
+        &'h self,
+        height: u32,
+        contract_mutations: &[(&[u8], Option<&[u8]>)],
+        reverse_changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        state_store: Option<Arc<dyn crate::state_service::StateStoreService>>,
+        raw_entries_out: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) -> Result<Option<DirectPrunedStateRootCommit<'h>>, StateServiceError> {
+        if height == 0
+            || !self.is_state_root_enabled()
+            || self.full_state
+            || self.is_catchup_mpt_deferred()
+            || self.catchup_deferred_dirty.load(Ordering::Acquire)
+            || self.has_async_pipeline.load(Ordering::Acquire)
+            || self.has_flat_history.load(Ordering::Acquire)
+            || self.event_sink.is_some()
+            || self.profile_sink_registered()
+        {
+            return Ok(None);
+        }
+        if let Some(ref store) = state_store
+            && store
+                .validated_root_index_opt()
+                .is_some_and(|max| height <= max)
+        {
+            return Ok(None);
+        }
+
+        let cache_enabled = self.node_cache_enabled.load(Ordering::Relaxed);
+        let (prev_root, root_node, node_cache, mut scratch) = {
+            let mut trie_state = self.trie_state.lock();
+            if trie_state.pending_state_root.is_some() {
+                return Ok(None);
+            }
+            if !trie_state.root_horizon_initialized {
+                let scanned = Self::scan_highest_persisted_root_index(&self.store_cache);
+                trie_state.highest_persisted_root_index = scanned;
+                trie_state.root_horizon_initialized = true;
+            }
+            if trie_state
+                .highest_persisted_root_index
+                .is_some_and(|max| height <= max)
+                || trie_state.current_root_index != Some(height - 1)
+            {
+                return Ok(None);
+            }
+            let Some(root_node) = trie_state.current_root_node.take() else {
+                return Ok(None);
+            };
+            let node_cache = cache_enabled
+                .then(|| trie_state.node_cache.as_ref().map(Arc::clone))
+                .flatten();
+            (
+                trie_state.current_root.unwrap_or_else(UInt256::zero),
+                root_node,
+                node_cache,
+                std::mem::take(&mut trie_state.scratch),
+            )
+        };
+
+        let initial_raw_len = raw_entries_out.len();
+        let mut trie = PathTrie::from_root_node_and_scratch(
+            Arc::clone(&self.node_store),
+            root_node,
+            &mut scratch,
+        )
+        .with_node_cache(node_cache)
+        .with_verify_on_load(false);
+
+        let empty_hash = Trie::<TrieNodeStore>::empty_root_hash();
+        let apply_res: Result<UInt256, StateServiceError> = (|| {
+            for &(key, val) in contract_mutations {
+                match val {
+                    Some(v) => trie
+                        .put(key, v)
+                        .map_err(|e| StateServiceError::new(format!("direct path MPT put: {e}")))?,
+                    None => {
+                        let _ = trie.delete(key).map_err(|e| {
+                            StateServiceError::new(format!("direct path MPT delete: {e}"))
+                        })?;
+                    }
+                }
+            }
+            let id_bytes = STATE_ROOT_STORAGE_ID.to_le_bytes();
+            let key_prefix = [
+                id_bytes[0],
+                id_bytes[1],
+                id_bytes[2],
+                id_bytes[3],
+                PREFIX_TRIE_NODE,
+            ];
+            let hash = trie
+                .flush_dirty_into_raw_entries(&key_prefix, raw_entries_out)
+                .map_err(|e| StateServiceError::new(format!("direct path MPT flush: {e}")))?;
+            Ok(if hash.is_zero() { empty_hash } else { hash })
+        })();
+
+        let root_hash = match apply_res {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = trie.into_root_and_scratch(&mut scratch);
+                self.trie_state.lock().scratch = scratch;
+                return Err(err);
+            }
+        };
+        let next_root_node = trie.into_root_and_scratch(&mut scratch);
+
+        let state_root = StateRoot::new_current(height, root_hash);
+        let mut local_root_staged = false;
+        if let Some(ref store) = state_store {
+            match store.stage_local_root_raw(&state_root) {
+                Some(Some((cursor_key, cursor_val))) => {
+                    raw_entries_out.push((cursor_key, Some(cursor_val)));
+                    local_root_staged = true;
+                }
+                Some(None) => {
+                    local_root_staged = true;
+                }
+                None => {
+                    // Backend doesn't support direct local-root staging: restore scratch cleanly
+                    // and truncate staged raw entries (drop mutated `next_root_node` so fallback
+                    // reloads from `prev_root`).
+                    raw_entries_out.truncate(initial_raw_len);
+                    self.trie_state.lock().scratch = scratch;
+                    return Ok(None);
+                }
+            }
+        }
+
+        let mut root_val = Vec::with_capacity(34);
+        root_val.extend_from_slice(state_root.root_hash.as_ref());
+        root_val.push(state_root.version);
+        root_val.push(0);
+        raw_entries_out.push((state_root_record_raw_key(height).to_vec(), Some(root_val)));
+
+        Ok(Some(DirectPrunedStateRootCommit {
+            handlers: self,
+            state_store,
+            prev_root,
+            state_root,
+            root_node: Some(next_root_node),
+            scratch,
+            reverse_changes,
+            local_root_staged,
+            committed: false,
+        }))
+    }
+}
+
+/// RAII commit guard for [`StateServiceCommitHandlers::stage_direct_pruned_block`].
+pub(crate) struct DirectPrunedStateRootCommit<'h> {
+    handlers: &'h StateServiceCommitHandlers,
+    state_store: Option<Arc<dyn crate::state_service::StateStoreService>>,
+    prev_root: UInt256,
+    state_root: StateRoot,
+    root_node: Option<neo_mpt::Node>,
+    scratch: MptScratch,
+    reverse_changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    local_root_staged: bool,
+    committed: bool,
+}
+
+impl DirectPrunedStateRootCommit<'_> {
+    /// Finalizes the in-memory trie baseline, undo ring, and `StateStoreService`
+    /// cursor after the atomic physical store commit succeeds.
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        let root_node = self.root_node.take();
+        let height = self.state_root.index;
+        let root_hash = self.state_root.root_hash;
+        let (dehydrate_node, dehydrate_cache) = {
+            let mut trie_state = self.handlers.trie_state.lock();
+            trie_state.scratch = std::mem::take(&mut self.scratch);
+            let total_blocks = trie_state.blocks_since_dehydration.saturating_add(1);
+            let should_check = height.trailing_zeros() >= 6 || total_blocks >= 64;
+            let needs_dehydration = should_check
+                && root_node.as_ref().is_some_and(|node| {
+                    node.exceeds_resolved_nodes(STATE_ROOT_NODE_CACHE_CAPACITY)
+                });
+            trie_state.blocks_since_dehydration = if should_check { 0 } else { total_blocks };
+            trie_state.current_root = Some(root_hash);
+            trie_state.current_root_index = Some(height);
+            trie_state.highest_persisted_root_index = Some(
+                trie_state
+                    .highest_persisted_root_index
+                    .map_or(height, |cur| cur.max(height)),
+            );
+            if needs_dehydration {
+                trie_state.current_root_node = None;
+                let cache = if self.handlers.node_cache_enabled.load(Ordering::Relaxed) {
+                    trie_state.node_cache.clone()
+                } else {
+                    None
+                };
+                (root_node, cache)
+            } else {
+                trie_state.current_root_node = root_node;
+                (None, None)
+            }
+        };
+
+        if let Some(mut node) = dehydrate_node {
+            if let Some(ref cache) = dehydrate_cache {
+                let mut collapsed_nodes = Vec::new();
+                node.dehydrate_beyond_depth_with_visitor(6, &mut |hash, collapsed| {
+                    collapsed_nodes.push((hash, Arc::new(collapsed.to_cached_node(hash))));
+                });
+                cache.put_batch(collapsed_nodes);
+            } else {
+                node.dehydrate_beyond_depth(6);
+            }
+            let mut trie_state = self.handlers.trie_state.lock();
+            if trie_state.current_root == Some(root_hash) && trie_state.current_root_node.is_none()
+            {
+                trie_state.current_root_node = Some(node);
+            }
+        }
+
+        if self.local_root_staged
+            && let Some(ref store) = self.state_store
+        {
+            let _ = store.on_local_root_committed(&self.state_root);
+        }
+        let reverse = std::mem::take(&mut self.reverse_changes);
+        self.handlers
+            .undo_ring
+            .record_block(height, self.prev_root, root_hash, reverse);
+    }
+}
+
+impl Drop for DirectPrunedStateRootCommit<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if self.local_root_staged
+            && let Some(ref store) = self.state_store
+        {
+            store.discard_staged_local_root(self.state_root.index);
+        }
+        let mut trie_state = self.handlers.trie_state.lock();
+        trie_state.scratch = std::mem::take(&mut self.scratch);
+        // `root_node` was mutated in-place; drop it so the next block reopens cleanly
+        // from the persisted `current_root`.
+        let _ = self.root_node.take();
     }
 }
 

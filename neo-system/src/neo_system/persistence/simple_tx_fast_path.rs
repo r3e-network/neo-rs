@@ -22,7 +22,7 @@ use neo_execution::{
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
 use neo_protocol::payloads::Block;
 use neo_protocol::{Hardfork, ProtocolSettings};
-use neo_storage::persistence::{PersistenceDataCache, ReadOnlyStoreGeneric};
+use neo_storage::persistence::{PersistenceDataCache, ReadOnlyStoreGeneric, Store};
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::{ExecutionEngineLimits, OpCode, VmState};
 use parking_lot::Mutex;
@@ -167,6 +167,49 @@ impl SingleSimpleTxFastCache {
     pub(crate) fn last_block_parallel_conflicts(&self) -> u64 {
         self.state.last_block_parallel_conflicts()
     }
+
+    /// Directly commits an eligible contiguous simple-tx block together with its
+    /// pruned `PathTrie` (`full_state = false`) state-root update in a single
+    /// atomic `commit_owned_entry_changes` call — bypassing `StoreSnapshot`,
+    /// `StoreTransaction`, and `PersistenceDataCache` entirely.
+    ///
+    /// Returns `Ok(None)` without mutating cached state whenever any account,
+    /// `plain_accounts` entry, or `prev_raw` slot is cold, or on committee
+    /// refresh heights, so the standard snapshot path loads and warms it cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_apply_direct_with_state_service(
+        &mut self,
+        store: &dyn Store,
+        handlers: &crate::state_service::StateServiceCommitHandlers,
+        state_store: Option<Arc<dyn crate::state_service::StateStoreService>>,
+        block: &Block,
+        block_hash: &UInt256,
+        capture_receipts: bool,
+        execution_stats: &ExecutionStats,
+    ) -> Result<Option<Vec<ApplicationExecuted>>, String> {
+        if !store.supports_direct_commit()
+            || !store.supports_owned_entry_commit()
+            || !self.matches(block, store.state_generation())
+        {
+            return Ok(None);
+        }
+        let Some(receipts) = self.state.try_apply_direct_with_state_service(
+            store,
+            handlers,
+            state_store,
+            block,
+            block_hash,
+            capture_receipts,
+            execution_stats,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.last_height = block.index();
+        self.last_hash = *block_hash;
+        self.store_generation = store.state_generation();
+        Ok(Some(receipts))
+    }
 }
 
 /// Coalesced zero-`ApplicationEngine` fast path for contiguous blocks whose
@@ -193,7 +236,7 @@ pub(super) struct SimpleTxFastState {
     committee_script_hashes: Vec<UInt160>,
     validators_script_hashes: Vec<UInt160>,
     committee_reward: i128,
-    exec_fee_factor: u32,
+    exec_fee_factor: i64,
     storage_price: u32,
     faun_enabled: bool,
     huyao_enabled: bool,
@@ -397,6 +440,12 @@ impl SimpleTxFastState {
         if total_supply < 0 {
             return Ok(None);
         }
+        let supply_key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());
+        let total_supply_prev_raw = Some(
+            snapshot
+                .try_get(&supply_key)
+                .map(|item| item.value_bytes().into_owned()),
+        );
 
         let ret_only_femto = compute_trivial_ret_femto(
             TrivialRetParams {
@@ -435,7 +484,7 @@ impl SimpleTxFastState {
             account_prev_raw: HashMap::with_capacity(64),
             dirty_account_addrs: Vec::with_capacity(64),
             total_supply,
-            total_supply_prev_raw: None,
+            total_supply_prev_raw,
             dirty_total_supply: false,
             plain_accounts: HashMap::with_capacity(64),
             voter_rewards: HashMap::with_capacity(committee_count),
@@ -519,6 +568,12 @@ impl SimpleTxFastState {
             return false;
         }
         self.total_supply = supply;
+        let supply_key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());
+        self.total_supply_prev_raw = Some(
+            snapshot
+                .try_get(&supply_key)
+                .map(|item| item.value_bytes().into_owned()),
+        );
         true
     }
 
@@ -559,6 +614,14 @@ impl SimpleTxFastState {
             if balance < 0 {
                 return None;
             }
+            let prev_raw = if existed_in_store {
+                snapshot
+                    .try_get(&GasToken::account_key(account))
+                    .map(|item| item.value_bytes().into_owned())
+            } else {
+                None
+            };
+            self.account_prev_raw.insert(*account, prev_raw);
             let entry = AccountEntry {
                 balance,
                 existed_in_store,
@@ -771,6 +834,38 @@ impl SimpleTxFastState {
                 .push((tx_hash, sender, total_fee, action));
         }
 
+        // Capture exact point reads (including intra-block zero-to-nonzero transitions)
+        // when `state_reads` collection is enabled, flushed only if the block commits.
+        let mut recorded_reads: Option<Vec<(StorageKey, [u8; 32], usize)>> =
+            state_reads.is_some().then(Vec::new);
+        let record_account_read = |reads: &mut Option<Vec<(StorageKey, [u8; 32], usize)>>,
+                                   addr: &UInt160,
+                                   balance: i128| {
+            if let Some(vec) = reads.as_mut()
+                && balance > 0
+            {
+                let (buf, len) = GasToken::encode_account_state_i128_fast(balance);
+                let mut padded = [0u8; 32];
+                padded[..len].copy_from_slice(&buf[..len]);
+                vec.push((GasToken::account_key(addr), padded, len));
+            }
+        };
+        let record_supply_read = |reads: &mut Option<Vec<(StorageKey, [u8; 32], usize)>>,
+                                  supply: i128| {
+            if let Some(vec) = reads.as_mut()
+                && supply > 0
+            {
+                let (buf, len) = GasToken::encode_i128_signed_le(supply);
+                let mut padded = [0u8; 32];
+                padded[..len].copy_from_slice(&buf[..len]);
+                vec.push((
+                    StorageKey::from_bytes(&GasToken::raw_total_supply_key()),
+                    padded,
+                    len,
+                ));
+            }
+        };
+
         // Simulate GasToken::OnPersist (burns + primary validator net fee mint).
         let mut scratch_supply = self.total_supply;
         let mut total_network_fee: i64 = 0;
@@ -784,6 +879,8 @@ impl SimpleTxFastState {
                 if balance < total_fee || scratch_supply < total_fee {
                     return Ok(false);
                 }
+                record_account_read(&mut recorded_reads, &sender, balance);
+                record_supply_read(&mut recorded_reads, scratch_supply);
                 self.scratch_accounts[entry_idx].1.balance = balance - total_fee;
                 self.scratch_accounts[entry_idx].1.dirty = true;
                 scratch_supply -= total_fee;
@@ -806,16 +903,15 @@ impl SimpleTxFastState {
             let Some(entry_idx) = self.read_scratch_account_idx(snapshot, &recipient) else {
                 return Ok(false);
             };
-            let Some(new_bal) = self.scratch_accounts[entry_idx]
-                .1
-                .balance
-                .checked_add(net_fee_i128)
-            else {
+            let recipient_balance = self.scratch_accounts[entry_idx].1.balance;
+            let Some(new_bal) = recipient_balance.checked_add(net_fee_i128) else {
                 return Ok(false);
             };
             let Some(next_sup) = scratch_supply.checked_add(net_fee_i128) else {
                 return Ok(false);
             };
+            record_account_read(&mut recorded_reads, &recipient, recipient_balance);
+            record_supply_read(&mut recorded_reads, scratch_supply);
             self.scratch_accounts[entry_idx].1.balance = new_bal;
             self.scratch_accounts[entry_idx].1.dirty = true;
             scratch_supply = next_sup;
@@ -837,6 +933,7 @@ impl SimpleTxFastState {
                 if from_balance < amount {
                     return Ok(false);
                 }
+                record_account_read(&mut recorded_reads, &from, from_balance);
                 if from == to {
                     if compute_plain_gas_transfer_balances(
                         &from,
@@ -863,6 +960,7 @@ impl SimpleTxFastState {
                     ) else {
                         return Ok(false);
                     };
+                    record_account_read(&mut recorded_reads, &to, to_balance);
                     self.scratch_accounts[from_idx].1.balance = new_from;
                     self.scratch_accounts[from_idx].1.dirty = true;
                     self.scratch_accounts[to_idx].1.balance = new_to;
@@ -884,16 +982,15 @@ impl SimpleTxFastState {
             let Some(entry_idx) = self.read_scratch_account_idx(snapshot, &reward_account) else {
                 return Ok(false);
             };
-            let Some(new_bal) = self.scratch_accounts[entry_idx]
-                .1
-                .balance
-                .checked_add(self.committee_reward)
-            else {
+            let reward_balance = self.scratch_accounts[entry_idx].1.balance;
+            let Some(new_bal) = reward_balance.checked_add(self.committee_reward) else {
                 return Ok(false);
             };
             let Some(next_sup) = scratch_supply.checked_add(self.committee_reward) else {
                 return Ok(false);
             };
+            record_account_read(&mut recorded_reads, &reward_account, reward_balance);
+            record_supply_read(&mut recorded_reads, scratch_supply);
             self.scratch_accounts[entry_idx].1.balance = new_bal;
             self.scratch_accounts[entry_idx].1.dirty = true;
             scratch_supply = next_sup;
@@ -1102,14 +1199,6 @@ impl SimpleTxFastState {
                 }
             }
         } else {
-            for (addr, entry) in &self.scratch_accounts {
-                if entry.dirty {
-                    self.account_prev_raw.remove(addr);
-                }
-            }
-            if scratch_supply != self.total_supply {
-                self.total_supply_prev_raw = None;
-            }
             if new_committee_write.is_some() {
                 self.committee_prev_raw = None;
             }
@@ -1118,26 +1207,12 @@ impl SimpleTxFastState {
             }
         }
 
-        if let Some(collector) = state_reads {
-            // Record the exact pre-block GasToken `STStorage` point reads that
-            // Canonical execution performs for this simple-tx block. All Ledger,
-            // Policy, ContractManagement contract-state, and NeoToken cache keys
-            // are excluded by `BlockStateReadsCollector::should_record`.
-            let any_fee_burn = self.scratch_actions.iter().any(|(_, _, fee, _)| *fee > 0);
-            let read_total_supply =
-                any_fee_burn || net_fee_recipient.is_some() || committee_reward_account.is_some();
-            if read_total_supply && self.total_supply > 0 {
-                let (buf, len) = GasToken::encode_i128_signed_le(self.total_supply);
-                let total_supply_key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());
-                collector.record_bytes(&total_supply_key, &buf[..len]);
-            }
-            for (addr, _) in &self.scratch_accounts {
-                if let Some(pre) = self.accounts.get(addr)
-                    && pre.balance > 0
-                {
-                    let (buf, len) = GasToken::encode_account_state_i128_fast(pre.balance);
-                    collector.record_bytes(&GasToken::account_key(addr), &buf[..len]);
-                }
+        if let (Some(collector), Some(reads)) = (state_reads, recorded_reads) {
+            // Flush recorded GasToken `STStorage` point reads in exact canonical
+            // execution order (preserving first-seen-wins semantics, including
+            // intra-block zero-to-nonzero transitions).
+            for (key, buf, len) in reads {
+                collector.record_bytes(&key, &buf[..len]);
             }
         }
 
@@ -1326,6 +1401,388 @@ impl SimpleTxFastState {
             }
         }
         Ok(true)
+    }
+
+    fn read_cached_scratch_account_idx(&mut self, account: &UInt160) -> Option<usize> {
+        if let Some(&idx) = self.scratch_account_index.get(account) {
+            return Some(idx);
+        }
+        let &entry = self.accounts.get(account)?;
+        if !self.account_prev_raw.contains_key(account) {
+            return None;
+        }
+        let idx = self.scratch_accounts.len();
+        self.scratch_accounts.push((*account, entry));
+        self.scratch_account_index.insert(*account, idx);
+        Some(idx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_apply_direct_with_state_service(
+        &mut self,
+        store: &dyn Store,
+        handlers: &crate::state_service::StateServiceCommitHandlers,
+        state_store: Option<Arc<dyn crate::state_service::StateStoreService>>,
+        block: &Block,
+        block_hash: &UInt256,
+        capture_receipts: bool,
+        execution_stats: &ExecutionStats,
+    ) -> Result<Option<Vec<ApplicationExecuted>>, String> {
+        let block_index = block.index();
+        let has_activation = block_index <= self.max_activation_height
+            && self.activation_heights.binary_search(&block_index).is_ok();
+        if block_index == 0
+            || block.transactions.is_empty()
+            || (block.header.version() == 1
+                && !block.header.witness.verification_script().is_empty())
+            || usize::from(block.header.primary_index()) >= self.validators_script_hashes.len()
+            || has_activation
+            || NeoToken::should_refresh_committee_at(block_index, self.committee_count)
+            || !self.can_reuse_at_height(block_index)
+            || self.total_supply_prev_raw.is_none()
+        {
+            return Ok(None);
+        }
+
+        self.scratch_accounts.clear();
+        self.scratch_account_index.clear();
+        self.scratch_actions.clear();
+        self.scratch_tx_hashes.clear();
+        self.scratch_tx_hash_set.clear();
+        self.scratch_voter_deltas.clear();
+
+        let scale = FEMTO_PER_DATOSHI;
+        for tx in &block.transactions {
+            if !tx.attributes().is_empty() {
+                return Ok(None);
+            }
+            let Some(sender) = tx.sender() else {
+                return Ok(None);
+            };
+            if tx.system_fee() < 0 || tx.network_fee() < 0 {
+                return Ok(None);
+            }
+            if tx.system_fee() > neo_execution::application_engine::MAX_GAS {
+                return Ok(None);
+            }
+            let Some(fee_amount) = i128::from(tx.system_fee()).checked_mul(scale) else {
+                return Ok(None);
+            };
+            let tx_hash = tx.try_hash().map_err(|error| error.to_string())?;
+            if !self.scratch_tx_hash_set.insert(tx_hash) {
+                return Ok(None);
+            }
+            self.scratch_tx_hashes.push(tx_hash);
+
+            let script = tx.script();
+            let action = if script.len() == 1 && script[0] == OpCode::RET.byte() {
+                if 1 > self.max_instructions || fee_amount < self.ret_only_femto {
+                    return Ok(None);
+                }
+                ParsedTxAction::TrivialRet {
+                    required_femto: self.ret_only_femto,
+                }
+            } else if let Some(trivial) = parse_trivial_ret_script(script) {
+                let required_instructions =
+                    u64::from(trivial.nop_count) + u64::from(trivial.has_ret);
+                if required_instructions > self.max_instructions {
+                    return Ok(None);
+                }
+                let required_femto =
+                    compute_trivial_ret_femto(trivial, self.exec_fee_factor, self.huyao_enabled);
+                if fee_amount < required_femto {
+                    return Ok(None);
+                }
+                ParsedTxAction::TrivialRet { required_femto }
+            } else if let Some(params) = parse_relaxed_fast_path_candidate(script) {
+                if !self.validate_gas_transfer_tx(tx, &params, fee_amount, capture_receipts)? {
+                    return Ok(None);
+                }
+                let Ok(from) = UInt160::from_bytes(params.from_bytes()) else {
+                    return Ok(None);
+                };
+                let Ok(to) = UInt160::from_bytes(params.to_bytes()) else {
+                    return Ok(None);
+                };
+                let Some(amount) = params.amount_i128().filter(|&v| v >= 0) else {
+                    return Ok(None);
+                };
+                if capture_receipts && i64::try_from(amount).is_err() {
+                    return Ok(None);
+                }
+                if self.plain_accounts.get(&from) != Some(&true)
+                    || self.plain_accounts.get(&to) != Some(&true)
+                {
+                    return Ok(None);
+                }
+                let Some(required_femto) = compute_relaxed_nep17_transfer_femto(
+                    &params,
+                    self.gas_transfer_cpu_fee,
+                    self.gas_transfer_storage_fee,
+                    self.exec_fee_factor,
+                    self.storage_price,
+                    self.huyao_enabled,
+                    self.huyao_enabled,
+                ) else {
+                    return Ok(None);
+                };
+                if fee_amount < required_femto {
+                    return Ok(None);
+                }
+                ParsedTxAction::SimpleGasTransfer {
+                    from,
+                    to,
+                    amount,
+                    required_femto,
+                    has_assert: params.tail.has_assert(),
+                }
+            } else {
+                return Ok(None);
+            };
+
+            let total_fee = i128::from(tx.system_fee()) + i128::from(tx.network_fee());
+            if capture_receipts && total_fee > 0 && i64::try_from(total_fee).is_err() {
+                return Ok(None);
+            }
+            self.scratch_actions
+                .push((tx_hash, sender, total_fee, action));
+        }
+
+        // Simulate GasToken::OnPersist.
+        let mut scratch_supply = self.total_supply;
+        let mut total_network_fee: i64 = 0;
+        for (idx, tx) in block.transactions.iter().enumerate() {
+            let (_, sender, total_fee, _) = self.scratch_actions[idx];
+            if total_fee > 0 {
+                let Some(entry_idx) = self.read_cached_scratch_account_idx(&sender) else {
+                    return Ok(None);
+                };
+                let balance = self.scratch_accounts[entry_idx].1.balance;
+                if balance < total_fee || scratch_supply < total_fee {
+                    return Ok(None);
+                }
+                self.scratch_accounts[entry_idx].1.balance = balance - total_fee;
+                self.scratch_accounts[entry_idx].1.dirty = true;
+                scratch_supply -= total_fee;
+            }
+            let Some(next_net) = total_network_fee.checked_add(tx.network_fee()) else {
+                return Ok(None);
+            };
+            total_network_fee = next_net;
+        }
+        if total_network_fee < 0 {
+            return Ok(None);
+        }
+        let net_fee_i128 = i128::from(total_network_fee);
+        let primary_idx = usize::from(block.header.primary_index());
+        let Some(&primary_recipient) = self.validators_script_hashes.get(primary_idx) else {
+            return Ok(None);
+        };
+        if net_fee_i128 > 0 {
+            let Some(entry_idx) = self.read_cached_scratch_account_idx(&primary_recipient) else {
+                return Ok(None);
+            };
+            let recipient_balance = self.scratch_accounts[entry_idx].1.balance;
+            let Some(new_bal) = recipient_balance.checked_add(net_fee_i128) else {
+                return Ok(None);
+            };
+            let Some(next_sup) = scratch_supply.checked_add(net_fee_i128) else {
+                return Ok(None);
+            };
+            self.scratch_accounts[entry_idx].1.balance = new_bal;
+            self.scratch_accounts[entry_idx].1.dirty = true;
+            scratch_supply = next_sup;
+        }
+
+        // Simulate Application transactions.
+        for idx in 0..self.scratch_actions.len() {
+            if let ParsedTxAction::SimpleGasTransfer {
+                from, to, amount, ..
+            } = self.scratch_actions[idx].3
+            {
+                let Some(from_idx) = self.read_cached_scratch_account_idx(&from) else {
+                    return Ok(None);
+                };
+                let from_balance = self.scratch_accounts[from_idx].1.balance;
+                if from_balance < amount {
+                    return Ok(None);
+                }
+                if from == to {
+                    if compute_plain_gas_transfer_balances(
+                        &from,
+                        &to,
+                        from_balance,
+                        from_balance,
+                        amount,
+                    )
+                    .is_none()
+                    {
+                        return Ok(None);
+                    }
+                } else if amount > 0 {
+                    let Some(to_idx) = self.read_cached_scratch_account_idx(&to) else {
+                        return Ok(None);
+                    };
+                    let to_balance = self.scratch_accounts[to_idx].1.balance;
+                    let Some((new_from, Some(new_to))) = compute_plain_gas_transfer_balances(
+                        &from,
+                        &to,
+                        from_balance,
+                        to_balance,
+                        amount,
+                    ) else {
+                        return Ok(None);
+                    };
+                    self.scratch_accounts[from_idx].1.balance = new_from;
+                    self.scratch_accounts[from_idx].1.dirty = true;
+                    self.scratch_accounts[to_idx].1.balance = new_to;
+                    self.scratch_accounts[to_idx].1.dirty = true;
+                }
+            }
+        }
+        self.last_block_parallel_conflicts = 0;
+
+        // Simulate NeoToken::PostPersist committee reward.
+        if self.committee_reward > 0 {
+            if capture_receipts && i64::try_from(self.committee_reward).is_err() {
+                return Ok(None);
+            }
+            let reward_index = (block_index as usize) % self.committee_count;
+            let reward_account = self.committee_script_hashes[reward_index];
+            let Some(entry_idx) = self.read_cached_scratch_account_idx(&reward_account) else {
+                return Ok(None);
+            };
+            let reward_balance = self.scratch_accounts[entry_idx].1.balance;
+            let Some(new_bal) = reward_balance.checked_add(self.committee_reward) else {
+                return Ok(None);
+            };
+            let Some(next_sup) = scratch_supply.checked_add(self.committee_reward) else {
+                return Ok(None);
+            };
+            self.scratch_accounts[entry_idx].1.balance = new_bal;
+            self.scratch_accounts[entry_idx].1.dirty = true;
+            scratch_supply = next_sup;
+        }
+
+        let mut contract_entries: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> =
+            Vec::with_capacity(self.scratch_accounts.len() + 1);
+        let mut updated_account_raws: Vec<(UInt160, Option<Vec<u8>>)> =
+            Vec::with_capacity(self.scratch_accounts.len());
+        let mut updated_supply_raw: Option<Option<Vec<u8>>> = None;
+
+        for (addr, entry) in &self.scratch_accounts {
+            if !entry.dirty {
+                continue;
+            }
+            let prev_balance = self.accounts.get(addr).map_or(0, |slot| slot.balance);
+            if entry.balance == prev_balance {
+                continue;
+            }
+            let new_val = if entry.balance == 0 {
+                None
+            } else {
+                let (buf, len) = GasToken::encode_account_state_i128_fast(entry.balance);
+                Some(buf[..len].to_vec())
+            };
+            let prev_val = self.account_prev_raw.get(addr).cloned().flatten();
+            updated_account_raws.push((*addr, new_val.clone()));
+            contract_entries.push((GasToken::raw_account_key(addr).to_vec(), new_val, prev_val));
+        }
+        if scratch_supply != self.total_supply {
+            let (buf, len) = GasToken::encode_i128_signed_le(scratch_supply);
+            let new_val = Some(buf[..len].to_vec());
+            let prev_val = self.total_supply_prev_raw.clone().flatten();
+            updated_supply_raw = Some(new_val.clone());
+            contract_entries.push((GasToken::raw_total_supply_key().to_vec(), new_val, prev_val));
+        }
+        if contract_entries.len() > 1 {
+            contract_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        let mut reverse_changes = Vec::with_capacity(contract_entries.len());
+        let mut contract_mutations: Vec<(&[u8], Option<&[u8]>)> =
+            Vec::with_capacity(contract_entries.len());
+        for (key, new_val, prev_val) in &contract_entries {
+            contract_mutations.push((key.as_slice(), new_val.as_deref()));
+            reverse_changes.push((key.clone(), prev_val.clone()));
+        }
+        if reverse_changes.len() > 1 {
+            reverse_changes.reverse();
+        }
+
+        let mut raw_entries: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+            Vec::with_capacity(3 + block.transactions.len() + contract_entries.len() + 32);
+        let Some(direct_commit) = handlers
+            .stage_direct_pruned_block(
+                block_index,
+                &contract_mutations,
+                reverse_changes,
+                state_store,
+                &mut raw_entries,
+            )
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+
+        let tx_vm_state = if self.huyao_enabled {
+            VmState::HALT
+        } else {
+            VmState::NONE
+        };
+        let ((hash_key, hash_val), (block_key, block_val)) = self
+            .ledger
+            .encode_block_raw_entries(&block.header, block_hash, &self.scratch_tx_hashes)
+            .map_err(|error| error.to_string())?;
+        raw_entries.push((hash_key, Some(hash_val)));
+        raw_entries.push((block_key, Some(block_val)));
+        for (tx, &tx_hash) in block.transactions.iter().zip(self.scratch_tx_hashes.iter()) {
+            let (tx_key, tx_val) = self
+                .ledger
+                .encode_transaction_raw_entry(tx, &tx_hash, block_index, tx_vm_state)
+                .map_err(|error| error.to_string())?;
+            raw_entries.push((tx_key, Some(tx_val)));
+        }
+        let (cur_key, cur_val) = self
+            .ledger
+            .encode_current_block_raw_entry(block_hash, block_index)
+            .map_err(|error| error.to_string())?;
+        raw_entries.push((cur_key, Some(cur_val)));
+        for (key, new_val, _) in contract_entries {
+            raw_entries.push((key, new_val));
+        }
+
+        let Some(commit_result) = store.commit_owned_entry_changes(raw_entries, Vec::new(), None)
+        else {
+            return Ok(None);
+        };
+        commit_result.map_err(|error| error.to_string())?;
+        direct_commit.commit();
+
+        for (addr, mut entry) in self.scratch_accounts.drain(..) {
+            if entry.dirty {
+                entry.dirty = false;
+                entry.existed_in_store = entry.balance > 0;
+                self.accounts.insert(addr, entry);
+            }
+        }
+        for (addr, val) in updated_account_raws {
+            self.account_prev_raw.insert(addr, val);
+        }
+        self.total_supply = scratch_supply;
+        if let Some(supply_raw) = updated_supply_raw {
+            self.total_supply_prev_raw = Some(supply_raw);
+        }
+        for (_, _, _, action) in &self.scratch_actions {
+            if matches!(action, ParsedTxAction::SimpleGasTransfer { .. }) {
+                execution_stats.record_direct_transfer_attempt();
+            }
+        }
+
+        if !capture_receipts {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(Some(self.build_receipts(block)))
     }
 
     pub(super) fn apply_block_writes_with_receipts(
@@ -1535,8 +1992,12 @@ impl SimpleTxFastState {
                         delete_keys.push(GasToken::account_key(&addr));
                         entry.existed_in_store = false;
                     }
+                    self.account_prev_raw.insert(addr, None);
                 } else {
-                    tracked_writes.push(GasToken::encode_account_entry_i128(&addr, entry.balance));
+                    let encoded = GasToken::encode_account_entry_i128(&addr, entry.balance);
+                    self.account_prev_raw
+                        .insert(addr, Some(encoded.1.value().to_vec()));
+                    tracked_writes.push(encoded);
                     entry.existed_in_store = true;
                 }
             }
@@ -1551,7 +2012,9 @@ impl SimpleTxFastState {
     ) {
         if self.dirty_total_supply {
             self.dirty_total_supply = false;
-            tracked_writes.push(GasToken::encode_total_supply_entry_i128(self.total_supply));
+            let encoded = GasToken::encode_total_supply_entry_i128(self.total_supply);
+            self.total_supply_prev_raw = Some(Some(encoded.1.value().to_vec()));
+            tracked_writes.push(encoded);
         }
         if let Some((committee_key, encoded_committee)) = self.dirty_committee_refresh.take() {
             tracked_writes.push((committee_key, StorageItem::from_bytes(encoded_committee)));

@@ -200,6 +200,128 @@ impl NeoSystemContext {
         self.recent_rejects.lock().clear();
     }
 
+    /// Records a locally submitted transaction (`sendrawtransaction`) for status
+    /// queries and optional periodic rebroadcasting until it confirms or expires.
+    pub fn track_local_transaction(&self, hash: UInt256, valid_until_block: u32) {
+        let mut tracked = self.tracked_local_txs.lock();
+        if tracked.len() >= super::MAX_TRACKED_LOCAL_TXS
+            && !tracked.contains_key(&hash)
+            && let Some(evict_key) = tracked.iter().min_by_key(|(_, vub)| **vub).map(|(h, _)| *h)
+        {
+            tracked.remove(&evict_key);
+        }
+        tracked.insert(hash, valid_until_block);
+    }
+
+    /// Removes a transaction from the local tracking table (e.g. once confirmed).
+    pub fn untrack_local_transaction(&self, hash: &UInt256) {
+        self.tracked_local_txs.lock().remove(hash);
+    }
+
+    /// Returns `true` when `hash` is currently tracked as a locally submitted transaction.
+    #[must_use]
+    pub fn is_local_transaction_tracked(&self, hash: &UInt256) -> bool {
+        self.tracked_local_txs.lock().contains_key(hash)
+    }
+
+    /// Returns the number of currently tracked locally submitted transactions.
+    #[must_use]
+    pub fn tracked_local_tx_count(&self) -> usize {
+        self.tracked_local_txs.lock().len()
+    }
+
+    /// Prunes expired (`valid_until_block <= current_height`) and on-chain
+    /// confirmed entries from `tracked_local_txs` so the gauge stays accurate
+    /// even when periodic rebroadcasting is disabled.
+    pub fn prune_tracked_local_transactions(&self) {
+        let current_height = self.current_block_index();
+        let candidates: Vec<UInt256> = {
+            let mut tracked = self.tracked_local_txs.lock();
+            tracked.retain(|_, vub| *vub > current_height);
+            tracked.keys().copied().collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let ledger = LedgerContract::new();
+        let store_cache = self.store_cache();
+        let confirmed: Vec<UInt256> = candidates
+            .into_iter()
+            .filter(|hash| {
+                ledger
+                    .contains_transaction(&store_cache, hash)
+                    .unwrap_or(false)
+            })
+            .collect();
+        drop(store_cache);
+        if !confirmed.is_empty() {
+            let mut tracked = self.tracked_local_txs.lock();
+            for hash in confirmed {
+                tracked.remove(&hash);
+            }
+        }
+    }
+
+    /// Prunes confirmed or expired local transactions and returns up to `max_batch`
+    /// hashes still present in the verified mempool ready for `Inv` rebroadcast,
+    /// prioritized by soonest `ValidUntilBlock` expiry.
+    pub fn collect_pending_local_txs_for_rebroadcast(&self, max_batch: usize) -> Vec<UInt256> {
+        let current_height = self.current_block_index();
+        let mut candidates: Vec<(UInt256, u32)> = {
+            let mut tracked = self.tracked_local_txs.lock();
+            tracked.retain(|_, vub| *vub > current_height);
+            tracked.iter().map(|(h, vub)| (*h, *vub)).collect()
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        // Prioritize transactions approaching ValidUntilBlock expiry so urgent
+        // withdrawals are never starved behind newer entries in large bursts.
+        candidates.sort_unstable_by(|(ha, vub_a), (hb, vub_b)| {
+            vub_a
+                .cmp(vub_b)
+                .then_with(|| ha.as_bytes().cmp(&hb.as_bytes()))
+        });
+        let ledger = LedgerContract::new();
+        let store_cache = self.store_cache();
+        let mut confirmed_or_gone = Vec::new();
+        let mut unconfirmed = Vec::with_capacity(candidates.len());
+        // Check ledger confirmation OUTSIDE the global `MemoryPool` mutex so
+        // MDBX reads across up to 10,000 tracked txs never block P2P/consensus/RPC.
+        for (hash, _) in candidates {
+            if ledger
+                .contains_transaction(&store_cache, &hash)
+                .unwrap_or(false)
+            {
+                confirmed_or_gone.push(hash);
+            } else {
+                unconfirmed.push(hash);
+            }
+        }
+        let mut ready = Vec::with_capacity(max_batch.min(unconfirmed.len()));
+        if max_batch > 0 && !unconfirmed.is_empty() {
+            let pool = self.memory_pool.lock();
+            for hash in unconfirmed {
+                if pool
+                    .try_get_with_verified(&hash)
+                    .is_some_and(|(_, verified)| verified)
+                {
+                    ready.push(hash);
+                    if ready.len() >= max_batch {
+                        break;
+                    }
+                }
+            }
+        }
+        if !confirmed_or_gone.is_empty() {
+            let mut tracked = self.tracked_local_txs.lock();
+            for hash in confirmed_or_gone {
+                tracked.remove(&hash);
+            }
+        }
+        ready
+    }
+
     /// Protocol settings shared with network components.
     pub fn settings(&self) -> Arc<ProtocolSettings> {
         self.settings.clone()
@@ -281,20 +403,11 @@ impl NeoSystemContext {
         &self,
         block: neo_execution::ledger::Block,
     ) -> neo_execution::error::CoreResult<UInt256> {
-        let index = block.index();
-        let hash = self.ledger.insert_block(block.clone()).map_err(|e| {
+        self.ledger.insert_or_reanchor_block(block).map_err(|e| {
             neo_execution::error::CoreError::invalid_operation(format!(
                 "Failed to insert block: {e}"
             ))
-        })?;
-        if self.ledger.current_height() < index {
-            self.ledger.reanchor_to_tip(block).map_err(|e| {
-                neo_execution::error::CoreError::invalid_operation(format!(
-                    "Failed to re-anchor ledger tip at {index}: {e}"
-                ))
-            })?;
-        }
-        Ok(hash)
+        })
     }
 
     /// Registers a batch of persisted `(hash, block)` entries in the ledger cache.
@@ -368,4 +481,44 @@ pub(super) fn is_judgement(result: VerifyResult) -> bool {
             | VerifyResult::LocalFailure
             | VerifyResult::Unknown
     )
+}
+
+#[cfg(test)]
+mod tracked_local_tx_tests {
+    use super::*;
+    use neo_protocol::ProtocolSettings;
+
+    #[tokio::test]
+    async fn tracked_local_txs_prunes_expired_and_collects_verified_only() {
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = crate::NeoSystem::new(settings, None, None).expect("system");
+
+        let expired_hash = UInt256::from([0x10; 32]);
+        let pending_not_in_pool = UInt256::from([0x20; 32]);
+        system.track_local_transaction(expired_hash, 0);
+        system.track_local_transaction(pending_not_in_pool, 500);
+        assert_eq!(system.tracked_local_tx_count(), 2);
+        assert!(system.is_local_transaction_tracked(&expired_hash));
+        assert!(system.is_local_transaction_tracked(&pending_not_in_pool));
+
+        let ready = system.collect_pending_local_txs_for_rebroadcast(16);
+        assert!(ready.is_empty());
+        assert!(
+            !system.is_local_transaction_tracked(&expired_hash),
+            "expired local tx (vub <= current_height) must be pruned"
+        );
+        assert!(
+            system.is_local_transaction_tracked(&pending_not_in_pool),
+            "unexpired local tx must remain tracked until expiry or confirmation"
+        );
+
+        system.untrack_local_transaction(&pending_not_in_pool);
+        assert!(!system.is_local_transaction_tracked(&pending_not_in_pool));
+        assert_eq!(system.tracked_local_tx_count(), 0);
+
+        system.track_local_transaction(expired_hash, 0);
+        system.prune_tracked_local_transactions();
+        assert_eq!(system.tracked_local_tx_count(), 0);
+    }
 }

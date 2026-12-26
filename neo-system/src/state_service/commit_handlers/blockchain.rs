@@ -223,16 +223,19 @@ impl StateServiceCommitHandlers {
                 let need_sync_root = context
                     .is_some_and(StateCommitContext::has_post_persist_subscribers)
                     || self.event_sink.is_some();
-                if let Err(err) = self.submit_or_stage_async_work(work, !need_sync_root) {
-                    error!(
-                        target: "neo::state_service",
-                        index,
-                        %err,
-                        "blockchain_committed: failed to submit async MPT work (0xf5 journal retained for recovery)"
-                    );
-                    return;
-                }
-                if need_sync_root {
+                let staged_in_batch = match self.submit_or_stage_async_work(work, !need_sync_root) {
+                    Ok(staged) => staged,
+                    Err(err) => {
+                        error!(
+                            target: "neo::state_service",
+                            index,
+                            %err,
+                            "blockchain_committed: failed to submit async MPT work (0xf5 journal retained for recovery)"
+                        );
+                        return;
+                    }
+                };
+                if need_sync_root && !staged_in_batch {
                     let pipeline = self.async_pipeline.lock().clone();
                     let Some(pipeline) = pipeline else {
                         return;

@@ -238,18 +238,23 @@ impl Blockchain {
 
         let started = std::time::Instant::now();
         let exec_block = Arc::clone(block);
-        let outcome = if exec_block.transactions.is_empty() {
-            system.persist_block_arc(exec_block)
-        } else {
+        let outcome = if system.store().is_memory_mapped() || !exec_block.transactions.is_empty() {
             match tokio::task::spawn_blocking(move || system.persist_block_arc(exec_block)).await {
                 Ok(result) => result,
                 Err(join_err) => Err(format!("block persistence task failed: {join_err}")),
             }
+        } else {
+            system.persist_block_arc(exec_block)
         };
+        let persist_elapsed = started.elapsed();
+        if let Some(sys) = context.neo_system() {
+            sys.execution_stats()
+                .record_last_block_persist_us(persist_elapsed.as_micros() as u64);
+        }
         let poisoned = context
             .neo_system()
             .is_some_and(|sys| sys.is_persistence_poisoned());
-        self.pipeline_perf.persisted(started.elapsed());
+        self.pipeline_perf.persisted(persist_elapsed);
         match outcome {
             Ok(()) => {
                 tracing::debug!(

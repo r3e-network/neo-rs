@@ -64,6 +64,20 @@ impl AdmissionChainPort for PersistedChain<'_> {
             .contains_conflict_hash(self.store_cache, hash, signers, max_traceable_blocks)
             .map_err(|error| ChainQueryError::new(ChainQuery::ConflictExistence, error.to_string()))
     }
+
+    fn check_transaction_presence_fast(
+        &self,
+        hash: &UInt256,
+        signers: &[UInt160],
+    ) -> Option<ChainQueryResult<neo_execution::TransactionPresence>> {
+        Some(
+            self.ledger_contract
+                .check_transaction_presence_lazy(self.store_cache, hash, signers, self.settings)
+                .map_err(|error| {
+                    ChainQueryError::new(ChainQuery::TransactionExistence, error.to_string())
+                }),
+        )
+    }
 }
 
 impl Blockchain {
@@ -108,7 +122,9 @@ impl Blockchain {
             return VerifyResult::PolicyFail;
         }
 
-        let store_cache = context.store_cache();
+        // Pin a consistent read snapshot so state-dependent validation and
+        // view-scoped snapshot caching cannot observe torn mid-commit state.
+        let store_cache = context.store_snapshot_cache();
         let settings = context.protocol_settings();
         let chain = PersistedChain::new(&store_cache, &settings);
         let memory_pool = context.memory_pool_handle();

@@ -61,7 +61,7 @@ pub use neo_storage::persistence::providers::static_file::{
 pub use proofs::{
     DEFAULT_MAX_HISTORY_REPLAY_BLOCKS, FlatHistoryFallback, StateProofError,
     find_states_with_history, find_states_with_undo, get_proof_with_history, get_proof_with_undo,
-    get_state_with_history, get_state_with_undo,
+    get_state_and_proof_with_history, get_state_with_history, get_state_with_undo,
 };
 pub use services::StateStoreService;
 pub use snap_sync::{

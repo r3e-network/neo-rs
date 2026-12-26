@@ -182,6 +182,184 @@ impl SingleEmptyFastCache {
         Ok(Some(self.state.build_receipts(&reward_account)))
     }
 
+    /// Directly commits an eligible contiguous empty block together with its
+    /// pruned `PathTrie` (`full_state = false`) state-root update in a single
+    /// atomic `commit_owned_entry_changes` call — bypassing `StoreSnapshot`,
+    /// `StoreTransaction`, and `PersistenceDataCache` entirely.
+    pub(super) fn try_apply_direct_with_state_service(
+        &mut self,
+        store: &dyn Store,
+        handlers: &crate::state_service::StateServiceCommitHandlers,
+        state_store: Option<Arc<dyn crate::state_service::StateStoreService>>,
+        block: &Block,
+        block_hash: &UInt256,
+        capture_receipts: bool,
+    ) -> Result<Option<Vec<ApplicationExecuted>>, String> {
+        if !store.supports_direct_commit()
+            || !store.supports_owned_entry_commit()
+            || !self.matches(block, store.state_generation())
+        {
+            return Ok(None);
+        }
+        let Some(prepared) = self
+            .state
+            .prepare_block_state_updates_cached(block.index())?
+        else {
+            return Ok(None);
+        };
+        if !self.state.has_prev_raw_for(prepared) {
+            return Ok(None);
+        }
+
+        let extra = if prepared.next_balance.is_some() && prepared.next_supply.is_some() {
+            2
+        } else {
+            0
+        } + if prepared.is_refresh {
+            usize::from(!self.state.skip_committee_write) + self.state.voter_rewards.len()
+        } else {
+            0
+        };
+        let mut contract_entries: Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> =
+            Vec::with_capacity(extra);
+        let mut new_acct_bytes: Option<Vec<u8>> = None;
+        let mut new_supply_bytes: Option<Vec<u8>> = None;
+        if let (Some(new_balance), Some(new_supply)) = (prepared.next_balance, prepared.next_supply)
+        {
+            let (acct_val, acct_len) = GasToken::encode_account_state_i128_fast(new_balance);
+            let acct_vec = acct_val[..acct_len].to_vec();
+            let prev_acct = self.state.committee_prev_raw[prepared.reward_index]
+                .as_ref()
+                .and_then(Clone::clone);
+            contract_entries.push((
+                self.state.committee_raw_account_keys[prepared.reward_index].to_vec(),
+                acct_vec.clone(),
+                prev_acct,
+            ));
+            new_acct_bytes = Some(acct_vec);
+
+            let (supply_val, supply_len) = GasToken::encode_i128_signed_le(new_supply);
+            let supply_vec = supply_val[..supply_len].to_vec();
+            let prev_supply = self
+                .state
+                .total_supply_prev_raw
+                .as_ref()
+                .and_then(Clone::clone);
+            contract_entries.push((
+                GasToken::raw_total_supply_key().to_vec(),
+                supply_vec.clone(),
+                prev_supply,
+            ));
+            new_supply_bytes = Some(supply_vec);
+        }
+        let mut new_voter_bytes: Vec<Vec<u8>> = Vec::new();
+        if prepared.is_refresh {
+            if !self.state.skip_committee_write {
+                let prev_committee = self
+                    .state
+                    .committee_refresh_prev_raw
+                    .as_ref()
+                    .and_then(Clone::clone);
+                contract_entries.push((
+                    self.state.committee_refresh_raw_key.clone(),
+                    self.state.encoded_committee.clone(),
+                    prev_committee,
+                ));
+            }
+            new_voter_bytes.reserve(self.state.voter_rewards.len());
+            for (idx, (_, raw_key, delta, cached)) in self.state.voter_rewards.iter().enumerate() {
+                let (buf, len) = GasToken::encode_i128_signed_le(
+                    cached.expect("preloaded voter reward") + *delta,
+                );
+                let val_vec = buf[..len].to_vec();
+                let prev_voter = self.state.voter_prev_raw[idx]
+                    .as_ref()
+                    .and_then(Clone::clone);
+                new_voter_bytes.push(val_vec.clone());
+                contract_entries.push((raw_key.clone(), val_vec, prev_voter));
+            }
+        }
+        if contract_entries.len() > 1 {
+            contract_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        let mut reverse_changes = Vec::with_capacity(contract_entries.len());
+        let mut contract_mutations: Vec<(&[u8], Option<&[u8]>)> =
+            Vec::with_capacity(contract_entries.len());
+        for (key, new_val, prev_val) in &contract_entries {
+            contract_mutations.push((key.as_slice(), Some(new_val.as_slice())));
+            reverse_changes.push((key.clone(), prev_val.clone()));
+        }
+        if reverse_changes.len() > 1 {
+            reverse_changes.reverse();
+        }
+
+        let mut raw_entries: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+            Vec::with_capacity(3 + contract_entries.len() + 16);
+        let Some(direct_commit) = handlers
+            .stage_direct_pruned_block(
+                block.index(),
+                &contract_mutations,
+                reverse_changes,
+                state_store,
+                &mut raw_entries,
+            )
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+
+        let ((raw_hash_key, raw_hash_val), (raw_block_key, raw_block_val)) = self
+            .state
+            .ledger
+            .encode_empty_block_raw_entries(&block.header, block_hash)
+            .map_err(|error| error.to_string())?;
+        let (raw_cur_key, raw_cur_val) = self
+            .state
+            .ledger
+            .encode_current_block_raw_entry(block_hash, block.index())
+            .map_err(|error| error.to_string())?;
+        raw_entries.push((raw_hash_key, Some(raw_hash_val)));
+        raw_entries.push((raw_block_key, Some(raw_block_val)));
+        raw_entries.push((raw_cur_key, Some(raw_cur_val)));
+        for (key, new_val, _) in contract_entries {
+            raw_entries.push((key, Some(new_val)));
+        }
+
+        let Some(commit_result) = store.commit_owned_entry_changes(raw_entries, Vec::new(), None)
+        else {
+            return Ok(None);
+        };
+        commit_result.map_err(|error| error.to_string())?;
+        direct_commit.commit();
+
+        if let Some(acct_vec) = new_acct_bytes {
+            self.state.committee_prev_raw[prepared.reward_index] = Some(Some(acct_vec));
+        }
+        if let Some(supply_vec) = new_supply_bytes {
+            self.state.total_supply_prev_raw = Some(Some(supply_vec));
+        }
+        if prepared.is_refresh {
+            if !self.state.skip_committee_write {
+                self.state.committee_refresh_prev_raw =
+                    Some(Some(self.state.encoded_committee.clone()));
+            }
+            for (idx, val_vec) in new_voter_bytes.into_iter().enumerate() {
+                self.state.voter_prev_raw[idx] = Some(Some(val_vec));
+            }
+        }
+        self.state
+            .commit_prepared_state_inner(prepared, false, true);
+        self.expected_height = block.index().saturating_add(1);
+        self.expected_prev_hash = *block_hash;
+        self.store_generation = store.state_generation();
+        if !capture_receipts {
+            return Ok(Some(Vec::new()));
+        }
+        let reward_account = self.state.committee_script_hashes[prepared.reward_index];
+        Ok(Some(self.state.build_receipts(&reward_account)))
+    }
+
     pub(super) fn apply_block_writes_with_receipts(
         &mut self,
         snapshot: &PersistenceDataCache,
@@ -654,20 +832,71 @@ impl EmptyBatchFastState {
             if self.total_supply.is_none() {
                 self.total_supply = self.gas.total_supply_i128_snapshot(snapshot);
             }
+            if self.total_supply_prev_raw.is_none() {
+                let key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());
+                self.total_supply_prev_raw =
+                    Some(snapshot.try_get(&key).map(|i| i.value_bytes().into_owned()));
+            }
             for (idx, account) in self.committee_script_hashes.iter().enumerate() {
                 if self.committee_balances[idx].is_none() {
                     self.committee_balances[idx] =
                         self.gas.balance_of_i128_snapshot(snapshot, account);
                 }
-            }
-        }
-        if self.can_fast_refresh_committee {
-            for (key, _, _, cached) in &mut self.voter_rewards {
-                if cached.is_none() {
-                    *cached = NeoToken::read_non_negative_i128(snapshot, key);
+                if self.committee_prev_raw[idx].is_none() {
+                    let key = GasToken::account_key(account);
+                    self.committee_prev_raw[idx] =
+                        Some(snapshot.try_get(&key).map(|i| i.value_bytes().into_owned()));
                 }
             }
         }
+        if self.can_fast_refresh_committee {
+            if !self.skip_committee_write && self.committee_refresh_prev_raw.is_none() {
+                self.committee_refresh_prev_raw = Some(
+                    snapshot
+                        .try_get(&self.committee_refresh_key)
+                        .map(|i| i.value_bytes().into_owned()),
+                );
+            }
+            if self.voter_prev_raw.len() < self.voter_rewards.len() {
+                self.voter_prev_raw.resize(self.voter_rewards.len(), None);
+            }
+            for (idx, (key, _, _, cached)) in self.voter_rewards.iter_mut().enumerate() {
+                if cached.is_none() {
+                    *cached = NeoToken::read_non_negative_i128(snapshot, key);
+                }
+                if self.voter_prev_raw[idx].is_none() {
+                    self.voter_prev_raw[idx] =
+                        Some(snapshot.try_get(key).map(|i| i.value_bytes().into_owned()));
+                }
+            }
+        }
+    }
+
+    fn has_prev_raw_for(&self, prepared: PreparedBlockUpdates) -> bool {
+        if prepared.next_balance.is_some()
+            && self
+                .committee_prev_raw
+                .get(prepared.reward_index)
+                .is_none_or(Option::is_none)
+        {
+            return false;
+        }
+        if prepared.next_supply.is_some() && self.total_supply_prev_raw.is_none() {
+            return false;
+        }
+        if prepared.is_refresh {
+            if !self.skip_committee_write && self.committee_refresh_prev_raw.is_none() {
+                return false;
+            }
+            if self.voter_prev_raw.len() < self.voter_rewards.len()
+                || self.voter_prev_raw[..self.voter_rewards.len()]
+                    .iter()
+                    .any(Option::is_none)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn prepare_block_state_updates_cached(
@@ -927,7 +1156,7 @@ impl EmptyBatchFastState {
             ]);
         };
 
-        self.commit_prepared_state(prepared, false);
+        self.commit_prepared_state_inner(prepared, false, true);
         if raw_ledger && defer_current_block {
             self.last_current_block = Some((*block_hash, block.index()));
         }
@@ -950,23 +1179,36 @@ impl EmptyBatchFastState {
         let reward_account = self.committee_script_hashes[prepared.reward_index];
         if let (Some(new_balance), Some(new_supply)) = (prepared.next_balance, prepared.next_supply)
         {
-            writes.push(GasToken::encode_account_entry_i128(
-                &reward_account,
-                new_balance,
-            ));
-            writes.push(GasToken::encode_total_supply_entry_i128(new_supply));
+            let acct_entry = GasToken::encode_account_entry_i128(&reward_account, new_balance);
+            if self.committee_prev_raw[prepared.reward_index].is_some() {
+                self.committee_prev_raw[prepared.reward_index] =
+                    Some(Some(acct_entry.1.value().to_vec()));
+            }
+            writes.push(acct_entry);
+            let supply_entry = GasToken::encode_total_supply_entry_i128(new_supply);
+            if self.total_supply_prev_raw.is_some() {
+                self.total_supply_prev_raw = Some(Some(supply_entry.1.value().to_vec()));
+            }
+            writes.push(supply_entry);
         }
         if prepared.is_refresh {
             if !self.skip_committee_write {
+                if self.committee_refresh_prev_raw.is_some() {
+                    self.committee_refresh_prev_raw = Some(Some(self.encoded_committee.clone()));
+                }
                 writes.push((
                     self.committee_refresh_key.clone(),
                     StorageItem::from_bytes(self.encoded_committee.clone()),
                 ));
             }
-            for (key, _, _, cached) in &self.voter_rewards {
+            for (idx, (key, _, _, cached)) in self.voter_rewards.iter().enumerate() {
                 if let Some(updated) = *cached {
                     let (buf, len) = GasToken::encode_i128_signed_le(updated);
-                    writes.push((key.clone(), StorageItem::from_bytes(buf[..len].to_vec())));
+                    let val_vec = buf[..len].to_vec();
+                    if idx < self.voter_prev_raw.len() && self.voter_prev_raw[idx].is_some() {
+                        self.voter_prev_raw[idx] = Some(Some(val_vec.clone()));
+                    }
+                    writes.push((key.clone(), StorageItem::from_bytes(val_vec)));
                 }
             }
         }

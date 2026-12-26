@@ -776,16 +776,19 @@ fn execute_in_component(
     });
     let mut port = match reused {
         Some(existing) => existing,
-        None => engines
-            .open_application(
-                container,
-                Arc::clone(&overlay),
-                Arc::clone(context.block),
-                transaction.system_fee(),
-                context.seeded,
-                native_cache,
-            )
-            .ok()?,
+        None => {
+            native_cache.lock().clear_wave_ephemeral_entries();
+            engines
+                .open_application(
+                    container,
+                    Arc::clone(&overlay),
+                    Arc::clone(context.block),
+                    transaction.system_fee(),
+                    context.seeded,
+                    native_cache,
+                )
+                .ok()?
+        }
     };
     port.enable_rw_set_tracking_conflict_only(SPECULATION_GENERATION);
     port.record_policy_init_reads();

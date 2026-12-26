@@ -50,6 +50,14 @@ pub trait StateStoreService: Send + Sync {
         snapshot: &neo_storage::persistence::PersistenceDataCache,
     ) -> bool;
 
+    /// Direct-commit counterpart to [`Self::stage_local_root`]: registers the
+    /// in-memory staged local root and returns `Some(Some((raw_key, raw_val)))`
+    /// for the caller to commit atomically with the block, `Some(None)` if the
+    /// cursor is already at or past `state_root.index`, or `None` if unsupported.
+    fn stage_local_root_raw(&self, _state_root: &StateRoot) -> Option<Option<(Vec<u8>, Vec<u8>)>> {
+        None
+    }
+
     /// Finishes a staged root after the block transaction commits successfully.
     fn on_local_root_committed(&self, state_root: &StateRoot) -> bool;
 

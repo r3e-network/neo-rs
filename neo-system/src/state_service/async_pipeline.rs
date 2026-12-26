@@ -542,12 +542,18 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
 
     fn delete(&self, key: Vec<u8>) -> neo_mpt::MptResult<()> {
         let storage_key = TrieNodeStore::namespaced_key(&key);
-        if self.snapshot.try_get_uncached(&storage_key).is_some() {
-            self.snapshot
-                .try_delete(&storage_key)
-                .map_err(|e| neo_mpt::MptError::storage(e.to_string()))?;
-        }
+        // Stage-B always writes into a fresh root StoreCache, and MDBX ignores
+        // `MDBX_NOTFOUND` on `mdbx_del`; bypass 2 redundant MDBX point reads.
+        self.snapshot
+            .delete_unchecked(storage_key)
+            .map_err(|e| neo_mpt::MptError::storage(e.to_string()))?;
         Ok(())
+    }
+
+    fn verify_path_node_hash_on_load(&self) -> bool {
+        // Stage-B reads trusted local MDBX `0xf1` path nodes; skipping
+        // redundant SHA-256 re-hashing on every cold load avoids wasted CPU.
+        false
     }
 }
 

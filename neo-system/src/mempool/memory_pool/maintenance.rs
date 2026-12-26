@@ -362,25 +362,35 @@ impl MemoryPool {
                 continue;
             };
 
+            // Do not clamp the per-transaction VM witness deadline to the remaining
+            // batch `time_budget`: `start_instant.elapsed() > budget` is already
+            // enforced between transactions at the top of the loop, whereas a
+            // truncated witness deadline would falsely evict valid custom-witness
+            // transactions as `NoLongerValid`.
+            let per_tx_deadline =
+                std::time::Instant::now() + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
+            let witness_deadline = Some(per_tx_deadline);
             let verify_result = if conflicts.is_empty() {
-                validation_cache.verify_state_dependent_preverified_refs(
+                validation_cache.verify_state_dependent_preverified_refs_with_deadline(
                     &item.transaction,
                     settings,
                     snapshot,
                     Some(&self.verification_context),
                     &[],
+                    witness_deadline,
                 )
             } else {
                 let conflict_txs: Vec<&Transaction> = conflicts
                     .iter()
                     .map(|pool_item| pool_item.transaction.as_ref())
                     .collect();
-                validation_cache.verify_state_dependent_preverified_refs(
+                validation_cache.verify_state_dependent_preverified_refs_with_deadline(
                     &item.transaction,
                     settings,
                     snapshot,
                     Some(&self.verification_context),
                     &conflict_txs,
+                    witness_deadline,
                 )
             };
 
@@ -607,6 +617,7 @@ impl MemoryPool {
     }
 
     pub(crate) fn invalidate_verified_transactions(&mut self) {
+        let prev_verified_revision = self.verified.revision();
         if self.unverified.is_empty() {
             std::mem::swap(&mut self.verified, &mut self.unverified);
             std::mem::swap(&mut self.conflicts, &mut self.unverified_conflicts);
@@ -623,6 +634,9 @@ impl MemoryPool {
             }
             self.conflicts.clear();
         }
+        // Preserve strict monotonicity across swaps so candidate block
+        // templates at the same height never collide with a prior revision.
+        self.verified.bump_revision_past(prev_verified_revision);
 
         self.verification_context = TransactionVerificationContext::new();
         let next_epoch = self.witness_tickets.current_epoch().saturating_add(1);

@@ -425,6 +425,24 @@ impl NeoSystem {
         }
 
         let context = self.context();
+        let execution_mode = self.execution_mode();
+        if self.state_commit_handlers().is_some_and(|h| {
+            h.needs_sync_root_on_commit(Some(
+                context.as_ref() as &dyn crate::state_service::StateCommitContext
+            ))
+        }) {
+            let mut persisted = 0usize;
+            for block in blocks {
+                self.persist_block_internal_arc(
+                    block,
+                    update_runtime_cache,
+                    execution_mode,
+                    false,
+                )?;
+                persisted += 1;
+            }
+            return Ok(persisted);
+        }
         let batch_recorder = Arc::new(ExecutionRecorder::with_event_bus(
             context.event_bus().clone(),
         ));
@@ -468,7 +486,7 @@ impl NeoSystem {
         // Empty blocks (`index > 0 && transactions.is_empty()`) always have an
         // empty `state_reads` set (`reads: []`), so `EmptyBatchFastState` stays
         // enabled even when `collect_state_reads` is active.
-        let allow_empty_fast_path = !profiling_enabled;
+        let allow_empty_fast_path = !profiling_enabled && execution_mode != ExecutionMode::Verify;
         let allow_simple_tx_fast_path = !profiling_enabled && execution_mode == ExecutionMode::Auto;
         let participants_require_ledger = batch_participants.iter().any(|participant| {
             (!fast_sync || participant.run_during_fast_sync())
@@ -519,6 +537,22 @@ impl NeoSystem {
                 Vec::with_capacity(count)
             } else {
                 Vec::new()
+            };
+        // Participants passed to fallback blocks when post-commit observers are
+        // deferred until after `store.finish_block_batch()`, preserving strict
+        // ascending block order and preventing pre-commit observer notifications.
+        let fallback_participants: Vec<Arc<dyn CommitParticipant>> =
+            if !has_active_committing && !post_commit_observers.is_empty() {
+                Vec::new()
+            } else if !sole_state_post_observers.is_empty()
+                && let Some(ref handlers) = sole_state_handlers
+            {
+                self.commit_participants_excluding_observers(
+                    Arc::clone(&batch_recorder),
+                    Some(handlers),
+                )?
+            } else {
+                batch_participants.clone()
             };
         let mut fast_state: Option<EmptyBatchFastState> = None;
         let mut last_empty_fast_block: Option<(u32, UInt256)> = None;
@@ -762,13 +796,19 @@ impl NeoSystem {
                                         }
                                     }
                                     let block_idx = block.index();
+                                    let deferred_post_block = (!has_active_committing
+                                        && !post_commit_observers.is_empty())
+                                    .then(|| Arc::clone(&block));
+                                    let deferred_sole_block = (deferred_post_block.is_none()
+                                        && !sole_state_post_observers.is_empty())
+                                    .then(|| Arc::clone(&block));
                                     self.commit_fast_batch_logical_block(
                                         &context,
                                         batch.as_ref(),
                                         &block_snapshot,
                                         unwrap_or_clone_block(block),
                                         block_hash,
-                                        &batch_participants,
+                                        &fallback_participants,
                                         &mut staged,
                                         fast_sync,
                                         update_runtime_cache,
@@ -776,6 +816,12 @@ impl NeoSystem {
                                         parallel_enabled,
                                         &mut deferred_runtime_blocks,
                                     )?;
+                                    if let Some(obs_block) = deferred_post_block {
+                                        deferred_observer_blocks.push(obs_block);
+                                    }
+                                    if let Some(obs_block) = deferred_sole_block {
+                                        deferred_sole_state_blocks.push(obs_block);
+                                    }
                                     if published {
                                         batch_recorder.reset_for_next_block();
                                     }
@@ -811,13 +857,19 @@ impl NeoSystem {
                                         }
                                     }
                                     let block_idx = block.index();
+                                    let deferred_post_block = (!has_active_committing
+                                        && !post_commit_observers.is_empty())
+                                    .then(|| Arc::clone(&block));
+                                    let deferred_sole_block = (deferred_post_block.is_none()
+                                        && !sole_state_post_observers.is_empty())
+                                    .then(|| Arc::clone(&block));
                                     self.commit_fast_batch_logical_block(
                                         &context,
                                         batch.as_ref(),
                                         &block_snapshot,
                                         unwrap_or_clone_block(block),
                                         block_hash,
-                                        &batch_participants,
+                                        &fallback_participants,
                                         &mut staged,
                                         fast_sync,
                                         update_runtime_cache,
@@ -825,6 +877,12 @@ impl NeoSystem {
                                         parallel_enabled,
                                         &mut deferred_runtime_blocks,
                                     )?;
+                                    if let Some(obs_block) = deferred_post_block {
+                                        deferred_observer_blocks.push(obs_block);
+                                    }
+                                    if let Some(obs_block) = deferred_sole_block {
+                                        deferred_sole_state_blocks.push(obs_block);
+                                    }
                                     if published {
                                         batch_recorder.reset_for_next_block();
                                     }
@@ -1010,13 +1068,19 @@ impl NeoSystem {
                                     }
                                     let block_idx = block.index();
                                     let conflicts = state.last_block_parallel_conflicts();
+                                    let deferred_post_block = (!has_active_committing
+                                        && !post_commit_observers.is_empty())
+                                    .then(|| Arc::clone(&block));
+                                    let deferred_sole_block = (deferred_post_block.is_none()
+                                        && !sole_state_post_observers.is_empty())
+                                    .then(|| Arc::clone(&block));
                                     self.commit_fast_batch_logical_block(
                                         &context,
                                         batch.as_ref(),
                                         &block_snapshot,
                                         unwrap_or_clone_block(block),
                                         block_hash,
-                                        &batch_participants,
+                                        &fallback_participants,
                                         &mut staged,
                                         fast_sync,
                                         update_runtime_cache,
@@ -1024,6 +1088,12 @@ impl NeoSystem {
                                         false,
                                         &mut deferred_runtime_blocks,
                                     )?;
+                                    if let Some(obs_block) = deferred_post_block {
+                                        deferred_observer_blocks.push(obs_block);
+                                    }
+                                    if let Some(obs_block) = deferred_sole_block {
+                                        deferred_sole_state_blocks.push(obs_block);
+                                    }
                                     if published {
                                         batch_recorder.reset_for_next_block();
                                     }
@@ -1102,6 +1172,12 @@ impl NeoSystem {
                                 .map_err(|error| error.to_string())?;
                             state_advanced = true;
                         }
+                        let deferred_post_block = (!has_active_committing
+                            && !post_commit_observers.is_empty())
+                        .then(|| Arc::clone(&block));
+                        let deferred_sole_block = (deferred_post_block.is_none()
+                            && !sole_state_post_observers.is_empty())
+                        .then(|| Arc::clone(&block));
                         self.persist_block_with_store_and_resources_arc(
                             block,
                             update_runtime_cache,
@@ -1109,9 +1185,15 @@ impl NeoSystem {
                             &store,
                             false,
                             Some(&batch_recorder),
-                            Some(&batch_participants),
+                            Some(&fallback_participants),
                             Some(&native_engine_pool),
                         )?;
+                        if let Some(obs_block) = deferred_post_block {
+                            deferred_observer_blocks.push(obs_block);
+                        }
+                        if let Some(obs_block) = deferred_sole_block {
+                            deferred_sole_state_blocks.push(obs_block);
+                        }
                     }
                     state_advanced = true;
                     if let Some(batch) = store.block_batch() {
@@ -1434,6 +1516,7 @@ impl NeoSystem {
             && execution_mode == ExecutionMode::Auto
             && !block.transactions.is_empty()
             && block.index() > 0
+            && SimpleTxFastState::is_block_script_candidate(&block)
         {
             let block_height = block.index();
             match self.try_persist_single_simple_tx_fast(
@@ -1686,37 +1769,87 @@ impl NeoSystem {
                 (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
             });
         let mut cached = self.empty_fast_cache.lock().take();
-        if committing.is_empty()
-            && committed.is_empty()
-            && let Some(fast_cache) = cached.as_mut()
-        {
-            let block_hash = block.hash();
-            if let Some(receipts) = fast_cache.try_apply_direct_to_store(
-                self.store().as_ref(),
-                &block,
-                &block_hash,
-                capture_receipts,
-            )? {
-                let block_height = block.index();
-                if update_runtime_cache {
-                    context
-                        .record_block(block)
-                        .map_err(|error| error.to_string())?;
-                } else {
-                    context.ledger_handle().record_tip(block_height);
+        if let Some(fast_cache) = cached.as_mut() {
+            if committing.is_empty() && committed.is_empty() {
+                let block_hash = block.hash();
+                if let Some(receipts) = fast_cache.try_apply_direct_to_store(
+                    self.store().as_ref(),
+                    &block,
+                    &block_hash,
+                    capture_receipts,
+                )? {
+                    let block_height = block.index();
+                    if update_runtime_cache {
+                        context
+                            .record_block(block)
+                            .map_err(|error| error.to_string())?;
+                    } else {
+                        context.ledger_handle().record_tip(block_height);
+                    }
+                    tracing::debug!(
+                        target: "neo::events",
+                        %block_hash,
+                        block_height,
+                        "block received"
+                    );
+                    if self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled()
+                    {
+                        self.execution_stats.record_serial_fallback();
+                    }
+                    self.simple_tx_fast_cache.lock().take();
+                    *self.empty_fast_cache.lock() = cached;
+                    return Ok(Ok(receipts));
                 }
-                tracing::debug!(
-                    target: "neo::events",
-                    %block_hash,
-                    block_height,
-                    "block received"
-                );
-                if self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled() {
-                    self.execution_stats.record_serial_fallback();
+            } else if let Some(handlers) = self.sole_state_service_handlers(&context) {
+                let state_store = context.state_store_typed().ok().flatten();
+                let block_hash = block.hash();
+                if let Some(receipts) = fast_cache.try_apply_direct_with_state_service(
+                    self.store().as_ref(),
+                    handlers.as_ref(),
+                    state_store,
+                    &block,
+                    &block_hash,
+                    capture_receipts,
+                )? {
+                    let state_ptr = Arc::as_ptr(&handlers).cast::<()>();
+                    let has_other_committed = committed
+                        .iter()
+                        .any(|h| Arc::as_ptr(h).cast::<()>() != state_ptr);
+                    let block_height = block.index();
+                    if has_other_committed {
+                        if update_runtime_cache {
+                            context
+                                .record_block(block.clone())
+                                .map_err(|error| error.to_string())?;
+                        } else {
+                            context.ledger_handle().record_tip(block_height);
+                        }
+                        for handler in &committed {
+                            if Arc::as_ptr(handler).cast::<()>() != state_ptr {
+                                handler.blockchain_committed_handler(Some(self), &block);
+                            }
+                        }
+                    } else if update_runtime_cache {
+                        context
+                            .record_block(block)
+                            .map_err(|error| error.to_string())?;
+                    } else {
+                        context.ledger_handle().record_tip(block_height);
+                    }
+                    tracing::debug!(
+                        target: "neo::events",
+                        %block_hash,
+                        block_height,
+                        "block received"
+                    );
+                    if self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled()
+                    {
+                        self.execution_stats.record_serial_fallback();
+                    }
+                    self.simple_tx_fast_cache.lock().take();
+                    *self.empty_fast_cache.lock() = cached;
+                    return Ok(Ok(receipts));
                 }
-                self.simple_tx_fast_cache.lock().take();
-                *self.empty_fast_cache.lock() = cached;
-                return Ok(Ok(receipts));
             }
         }
         let config = DataCacheConfig {
@@ -1807,7 +1940,11 @@ impl NeoSystem {
         capture_receipts: bool,
         collect_state_reads: bool,
     ) -> Result<Result<Vec<ApplicationExecuted>, Block>, String> {
-        if !SimpleTxFastState::is_block_script_candidate(&block) {
+        if block.transactions.is_empty() {
+            return Ok(Err(block));
+        }
+        let mut cached = self.simple_tx_fast_cache.lock().take();
+        if cached.is_none() && !SimpleTxFastState::is_block_script_candidate(&block) {
             return Ok(Err(block));
         }
         let parallel_enabled =
@@ -1816,6 +1953,7 @@ impl NeoSystem {
         let tx_count = block.transactions.len();
         let context = self.context();
         if context.event_bus().has_application_executed_subscribers() {
+            *self.simple_tx_fast_cache.lock() = cached;
             return Ok(Err(block));
         }
 
@@ -1836,7 +1974,61 @@ impl NeoSystem {
             || committing.iter().any(|handler| {
                 (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
             });
-        let cached = self.simple_tx_fast_cache.lock().take();
+        if !collect_state_reads
+            && let Some(fast_cache) = cached.as_mut()
+            && let Some(handlers) = self.sole_state_service_handlers(&context)
+        {
+            let state_store = context.state_store_typed().ok().flatten();
+            let block_hash = block.hash();
+            if let Some(receipts) = fast_cache.try_apply_direct_with_state_service(
+                self.store().as_ref(),
+                handlers.as_ref(),
+                state_store,
+                &block,
+                &block_hash,
+                capture_receipts,
+                self.execution_stats.as_ref(),
+            )? {
+                let state_ptr = Arc::as_ptr(&handlers).cast::<()>();
+                let has_other_committed = committed
+                    .iter()
+                    .any(|h| Arc::as_ptr(h).cast::<()>() != state_ptr);
+                let block_height = block.index();
+                if has_other_committed {
+                    if update_runtime_cache {
+                        context
+                            .record_block(block.clone())
+                            .map_err(|error| error.to_string())?;
+                    } else {
+                        context.ledger_handle().record_tip(block_height);
+                    }
+                    for handler in &committed {
+                        if Arc::as_ptr(handler).cast::<()>() != state_ptr {
+                            handler.blockchain_committed_handler(Some(self), &block);
+                        }
+                    }
+                } else if update_runtime_cache {
+                    context
+                        .record_block(block)
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    context.ledger_handle().record_tip(block_height);
+                }
+                tracing::debug!(
+                    target: "neo::events",
+                    %block_hash,
+                    block_height,
+                    "block received"
+                );
+                let conflicts = fast_cache.last_block_parallel_conflicts();
+                if let Some(started) = parallel_started {
+                    self.record_fast_parallel_stats(tx_count, conflicts, started.elapsed());
+                }
+                self.empty_fast_cache.lock().take();
+                *self.simple_tx_fast_cache.lock() = cached;
+                return Ok(Ok(receipts));
+            }
+        }
         let config = DataCacheConfig {
             track_reads_in_write_cache: !committing.is_empty() || !committed.is_empty(),
             enable_hot_key_cache: false,
@@ -2124,6 +2316,45 @@ impl NeoSystem {
             }) as Arc<dyn CommitParticipant>);
         }
 
+        Ok(participants)
+    }
+
+    fn commit_participants_excluding_observers(
+        &self,
+        recorder: Arc<ExecutionRecorder>,
+        keep_committed: Option<&Arc<crate::state_service::StateServiceCommitHandlers>>,
+    ) -> Result<Vec<Arc<dyn CommitParticipant>>, String> {
+        let context = self.context();
+        let committing = { context.committing_handlers.read().clone() };
+        let committed = { context.committed_handlers.read().clone() };
+        if committing.is_empty() && keep_committed.is_none() {
+            return Ok(Vec::new());
+        }
+        let system = self
+            .self_ref
+            .lock()
+            .upgrade()
+            .ok_or_else(|| "NeoSystem is not available for block persistence".to_string())?;
+        let keep_ptr = keep_committed.map(|h| Arc::as_ptr(h).cast::<()>());
+        let mut participants =
+            Vec::with_capacity(committing.len() + usize::from(keep_ptr.is_some()));
+        for handler in committing {
+            participants.push(Arc::new(CommittingParticipant {
+                system: Arc::clone(&system),
+                handler,
+                recorder: Arc::clone(&recorder),
+            }) as Arc<dyn CommitParticipant>);
+        }
+        if let Some(expected_ptr) = keep_ptr {
+            for handler in committed {
+                if Arc::as_ptr(&handler).cast::<()>() == expected_ptr {
+                    participants.push(Arc::new(CommittedParticipant {
+                        system: Arc::clone(&system),
+                        handler,
+                    }) as Arc<dyn CommitParticipant>);
+                }
+            }
+        }
         Ok(participants)
     }
 }
