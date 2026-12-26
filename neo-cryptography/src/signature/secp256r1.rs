@@ -13,6 +13,8 @@ use p256::{
     },
     elliptic_curve::Generate,
 };
+use std::cell::RefCell;
+use zeroize::Zeroizing;
 
 /// ECDSA operations for secp256r1 (P-256, Neo's primary curve).
 #[derive(Debug, Clone, Copy)]
@@ -39,7 +41,7 @@ impl Secp256r1Crypto {
     /// Generates a new random private key.
     pub fn generate_private_key() -> [u8; 32] {
         let secret_key = P256SecretKey::generate();
-        let bytes = secret_key.to_bytes();
+        let bytes = Zeroizing::new(secret_key.to_bytes());
         let mut key = [0u8; 32];
         key.copy_from_slice(bytes.as_slice());
         key
@@ -129,8 +131,34 @@ impl Secp256r1Crypto {
     }
 
     /// Validates and decompresses a secp256r1 SEC1 public key (using the global
-    /// point cache) to its 65-byte uncompressed form.
+    /// point cache with a 4-slot lock-free thread-local front cache) to its 65-byte
+    /// uncompressed form.
     pub fn decompress_uncompressed(public_key: &[u8]) -> CryptoResult<[u8; 65]> {
+        thread_local! {
+            static LOCAL_DECOMPRESS: RefCell<([Option<([u8; 33], [u8; 65])>; 4], usize)> =
+                const { RefCell::new(([None, None, None, None], 0)) };
+        }
+        if let Ok(comp) = <[u8; 33]>::try_from(public_key) {
+            if let Some(hit) = LOCAL_DECOMPRESS.with(|c| {
+                let borrow = c.borrow();
+                for (k, v) in borrow.0.iter().flatten() {
+                    if *k == comp {
+                        return Some(*v);
+                    }
+                }
+                None
+            }) {
+                return Ok(hit);
+            }
+            let uncomp = crate::ecc::cached_or_decompress_p256_uncompressed(public_key)?;
+            LOCAL_DECOMPRESS.with(|c| {
+                let mut borrow = c.borrow_mut();
+                let idx = borrow.1;
+                borrow.1 = (idx + 1) & 3;
+                borrow.0[idx] = Some((comp, uncomp));
+            });
+            return Ok(uncomp);
+        }
         crate::ecc::cached_or_decompress_p256_uncompressed(public_key)
     }
 
@@ -144,6 +172,15 @@ impl Secp256r1Crypto {
             return Err(CryptoError::invalid_signature(
                 "Invalid signature: signature error",
             ));
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if let Some(verified) = super::p256_fast::try_verify_uncompressed_fast(
+            message,
+            signature,
+            uncompressed_public_key,
+        ) {
+            return Ok(verified);
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -180,6 +217,22 @@ impl Secp256r1Crypto {
         signature: &[u8; 64],
         public_key: &[u8],
     ) -> CryptoResult<bool> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let uncompressed = Self::decompress_uncompressed(public_key)?;
+            if !is_valid_p256_scalar(&signature[..32]) || !is_valid_p256_scalar(&signature[32..]) {
+                return Err(CryptoError::invalid_signature(
+                    "Invalid signature: signature error",
+                ));
+            }
+            if let Some(verified) = super::p256_fast::try_verify_prehash_uncompressed_fast(
+                message_digest,
+                signature,
+                &uncompressed,
+            ) {
+                return Ok(verified);
+            }
+        }
         let verifying_key = crate::ecc::cached_or_decompress_p256_verifying_key(public_key)?;
         let signature = Signature::try_from(signature.as_slice())
             .map_err(|e| CryptoError::invalid_signature(format!("Invalid signature: {e}")))?;

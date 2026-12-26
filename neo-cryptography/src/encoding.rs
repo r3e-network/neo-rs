@@ -82,6 +82,15 @@ impl Base64 {
         general_purpose::STANDARD.decode(s)
     }
 
+    /// Strict standard padded Base64 decoding into a caller-provided slice
+    /// (avoiding heap allocation on stack-sized RPC/proof payloads).
+    pub fn try_decode_slice(
+        s: impl AsRef<[u8]>,
+        output: &mut [u8],
+    ) -> Result<usize, base64::DecodeSliceError> {
+        general_purpose::STANDARD.decode_slice(s, output)
+    }
+
     /// Decodes standard padded Base64 the way C# `Convert.FromBase64String`
     /// does, which is what the Neo StdLib `base64Decode` syscall uses:
     /// whitespace characters (space, tab, CR, LF) are ignored and unused trailing

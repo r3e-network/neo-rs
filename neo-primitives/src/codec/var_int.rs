@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Neo compact integer helpers.
 //!
 //! These helpers implement the Bitcoin-style compact integer encoding used by
@@ -20,6 +21,7 @@ pub const VAR_INT_U64_MARKER: u8 = 0xFF;
 ///
 /// Returns `None` when the slice does not yet contain enough bytes. This is
 /// useful for streaming decoders that must leave partial frames buffered.
+#[inline]
 #[must_use]
 pub fn read_var_int_prefix(src: &[u8]) -> Option<(u64, usize)> {
     let prefix = *src.first()?;
@@ -29,56 +31,65 @@ pub fn read_var_int_prefix(src: &[u8]) -> Option<(u64, usize)> {
             if src.len() < 3 {
                 return None;
             }
-            Some((u16::from_le_bytes([src[1], src[2]]) as u64, 3))
+            // SAFETY: `src.len() >= 3`, so reading an unaligned `u16` at offset 1 is in-bounds.
+            let raw = unsafe { core::ptr::read_unaligned(src.as_ptr().add(1).cast::<u16>()) };
+            Some((u64::from(u16::from_le(raw)), 3))
         }
         VAR_INT_U32_MARKER => {
             if src.len() < 5 {
                 return None;
             }
-            Some((
-                u32::from_le_bytes([src[1], src[2], src[3], src[4]]) as u64,
-                5,
-            ))
+            // SAFETY: `src.len() >= 5`, so reading an unaligned `u32` at offset 1 is in-bounds.
+            let raw = unsafe { core::ptr::read_unaligned(src.as_ptr().add(1).cast::<u32>()) };
+            Some((u64::from(u32::from_le(raw)), 5))
         }
         VAR_INT_U64_MARKER => {
             if src.len() < 9 {
                 return None;
             }
-            Some((
-                u64::from_le_bytes([
-                    src[1], src[2], src[3], src[4], src[5], src[6], src[7], src[8],
-                ]),
-                9,
-            ))
+            // SAFETY: `src.len() >= 9`, so reading an unaligned `u64` at offset 1 is in-bounds.
+            let raw = unsafe { core::ptr::read_unaligned(src.as_ptr().add(1).cast::<u64>()) };
+            Some((u64::from_le(raw), 9))
         }
-        value => Some((value as u64, 1)),
+        value => Some((u64::from(value), 1)),
     }
 }
 
 /// Appends `value` using Neo compact integer encoding.
-///
-/// # Zero-Copy Optimization
-///
-/// This function writes directly to the destination buffer using minimal
-/// intermediate allocations. The byte arrays from `to_le_bytes()` are
-/// stack-allocated and copied via `extend_from_slice`, which is optimized
-/// by LLVM for small fixed-size arrays.
 #[inline]
 pub fn write_var_int(value: u64, dst: &mut Vec<u8>) {
     if value < VAR_INT_U16_MARKER as u64 {
         dst.push(value as u8);
     } else if value <= 0xFFFF {
         dst.reserve(3);
-        dst.push(VAR_INT_U16_MARKER);
-        dst.extend_from_slice(&(value as u16).to_le_bytes());
+        let len = dst.len();
+        // SAFETY: `dst.reserve(3)` guarantees at least 3 writable spare bytes at `len`.
+        unsafe {
+            let p = dst.as_mut_ptr().add(len);
+            p.write(VAR_INT_U16_MARKER);
+            core::ptr::write_unaligned(p.add(1).cast::<u16>(), (value as u16).to_le());
+            dst.set_len(len + 3);
+        }
     } else if value <= 0xFFFF_FFFF {
         dst.reserve(5);
-        dst.push(VAR_INT_U32_MARKER);
-        dst.extend_from_slice(&(value as u32).to_le_bytes());
+        let len = dst.len();
+        // SAFETY: `dst.reserve(5)` guarantees at least 5 writable spare bytes at `len`.
+        unsafe {
+            let p = dst.as_mut_ptr().add(len);
+            p.write(VAR_INT_U32_MARKER);
+            core::ptr::write_unaligned(p.add(1).cast::<u32>(), (value as u32).to_le());
+            dst.set_len(len + 5);
+        }
     } else {
         dst.reserve(9);
-        dst.push(VAR_INT_U64_MARKER);
-        dst.extend_from_slice(&value.to_le_bytes());
+        let len = dst.len();
+        // SAFETY: `dst.reserve(9)` guarantees at least 9 writable spare bytes at `len`.
+        unsafe {
+            let p = dst.as_mut_ptr().add(len);
+            p.write(VAR_INT_U64_MARKER);
+            core::ptr::write_unaligned(p.add(1).cast::<u64>(), value.to_le());
+            dst.set_len(len + 9);
+        }
     }
 }
 
@@ -106,10 +117,37 @@ pub const fn encoded_len(value: u64) -> usize {
 /// size (prefix + payload) is known upfront.
 #[inline]
 pub fn write_var_bytes(bytes: &[u8], dst: &mut Vec<u8>) {
-    let prefix_len = encoded_len(bytes.len() as u64);
-    dst.reserve(prefix_len + bytes.len());
-    write_var_int(bytes.len() as u64, dst);
-    dst.extend_from_slice(bytes);
+    let payload_len = bytes.len();
+    let prefix_len = encoded_len(payload_len as u64);
+    let total = prefix_len + payload_len;
+    dst.reserve(total);
+    let len = dst.len();
+    // SAFETY: `dst.reserve(total)` guarantees `total` writable spare bytes starting at `len`,
+    // and `bytes` is a separate live slice that does not alias `dst`'s spare capacity.
+    unsafe {
+        let mut p = dst.as_mut_ptr().add(len);
+        let v = payload_len as u64;
+        if v < VAR_INT_U16_MARKER as u64 {
+            p.write(v as u8);
+            p = p.add(1);
+        } else if v <= 0xFFFF {
+            p.write(VAR_INT_U16_MARKER);
+            core::ptr::write_unaligned(p.add(1).cast::<u16>(), (v as u16).to_le());
+            p = p.add(3);
+        } else if v <= 0xFFFF_FFFF {
+            p.write(VAR_INT_U32_MARKER);
+            core::ptr::write_unaligned(p.add(1).cast::<u32>(), (v as u32).to_le());
+            p = p.add(5);
+        } else {
+            p.write(VAR_INT_U64_MARKER);
+            core::ptr::write_unaligned(p.add(1).cast::<u64>(), v.to_le());
+            p = p.add(9);
+        }
+        if payload_len > 0 {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, payload_len);
+        }
+        dst.set_len(len + total);
+    }
 }
 
 #[cfg(test)]

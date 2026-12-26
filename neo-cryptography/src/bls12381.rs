@@ -34,9 +34,9 @@ impl Bls12381Crypto {
 
         // Preserve the previous Neo helper behavior: the 32-byte scalar is
         // interpreted as little-endian, while `blst::min_sig` expects big-endian.
-        let mut big_endian = *private_key;
+        let mut big_endian = Zeroizing::new(*private_key);
         big_endian.reverse();
-        SecretKey::from_bytes(&big_endian)
+        SecretKey::from_bytes(big_endian.as_ref())
             .map_err(|_| CryptoError::invalid_key("Invalid private key: scalar not in Fr field"))
     }
 

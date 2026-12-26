@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 use super::curve::ECCurve;
 use super::ordering::verify_signature;
 use crate::error::{CryptoError, CryptoResult};
@@ -98,6 +99,89 @@ pub(super) struct ValidatedP256Cache {
     shards: [P256CacheShard; VALIDATED_P256_SHARDS],
 }
 
+#[cfg(test)]
+static TLS_P256_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const TLS_P256_CACHE_SLOTS: usize = 32;
+
+struct TlsP256Slot {
+    occupied: bool,
+    #[cfg(test)]
+    epoch: u64,
+    compressed: [u8; 33],
+    entry: core::mem::MaybeUninit<CachedP256Point>,
+}
+
+struct TlsP256Cache {
+    slots: [TlsP256Slot; TLS_P256_CACHE_SLOTS],
+}
+
+impl TlsP256Cache {
+    const fn new() -> Self {
+        Self {
+            slots: [const {
+                TlsP256Slot {
+                    occupied: false,
+                    #[cfg(test)]
+                    epoch: 0,
+                    compressed: [0u8; 33],
+                    entry: core::mem::MaybeUninit::uninit(),
+                }
+            }; TLS_P256_CACHE_SLOTS],
+        }
+    }
+}
+
+thread_local! {
+    static TLS_P256_POINTS: core::cell::UnsafeCell<TlsP256Cache> =
+        const { core::cell::UnsafeCell::new(TlsP256Cache::new()) };
+}
+
+#[inline]
+fn tls_p256_get(compressed: &[u8; 33]) -> Option<CachedP256Point> {
+    let idx = (compressed[32] as usize) & (TLS_P256_CACHE_SLOTS - 1);
+    #[cfg(test)]
+    let cur_epoch = TLS_P256_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    TLS_P256_POINTS.with(|cell| {
+        // SAFETY: `TLS_P256_POINTS` is thread-local and never re-entrantly borrowed
+        // inside `tls_p256_get`; `idx < TLS_P256_CACHE_SLOTS` by bitmask; `entry`
+        // is initialized whenever `slot.occupied` is `true`.
+        unsafe {
+            let slot = (*cell.get()).slots.get_unchecked(idx);
+            if slot.occupied && slot.compressed == *compressed {
+                #[cfg(test)]
+                if slot.epoch != cur_epoch {
+                    return None;
+                }
+                return Some(slot.entry.assume_init_read());
+            }
+        }
+        None
+    })
+}
+
+#[inline]
+fn tls_p256_put(compressed: [u8; 33], entry: CachedP256Point) {
+    let idx = (compressed[32] as usize) & (TLS_P256_CACHE_SLOTS - 1);
+    #[cfg(test)]
+    let cur_epoch = TLS_P256_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    TLS_P256_POINTS.with(|cell| {
+        // SAFETY: `TLS_P256_POINTS` is thread-local and never re-entrantly borrowed
+        // inside `tls_p256_put`; `idx < TLS_P256_CACHE_SLOTS` by bitmask; `CachedP256Point`
+        // is `Copy` (no drop needed on overwrite).
+        unsafe {
+            let slot = (*cell.get()).slots.get_unchecked_mut(idx);
+            slot.compressed = compressed;
+            slot.entry.write(entry);
+            #[cfg(test)]
+            {
+                slot.epoch = cur_epoch;
+            }
+            slot.occupied = true;
+        }
+    });
+}
+
 impl ValidatedP256Cache {
     fn new() -> Self {
         Self {
@@ -111,12 +195,23 @@ impl ValidatedP256Cache {
 
     #[inline]
     fn shard(&self, compressed: &[u8; 33]) -> &P256CacheShard {
-        &self.shards[(compressed[32] as usize) & (VALIDATED_P256_SHARDS - 1)]
+        // SAFETY: bitmask guarantees index `< VALIDATED_P256_SHARDS`.
+        unsafe {
+            self.shards
+                .get_unchecked((compressed[32] as usize) & (VALIDATED_P256_SHARDS - 1))
+        }
     }
 
     #[inline]
     pub(super) fn get(&self, compressed: &[u8; 33]) -> Option<CachedP256Point> {
-        self.shard(compressed).0.read().get(compressed).copied()
+        if let Some(hit) = tls_p256_get(compressed) {
+            return Some(hit);
+        }
+        let hit = self.shard(compressed).0.read().get(compressed).copied();
+        if let Some(entry) = hit {
+            tls_p256_put(*compressed, entry);
+        }
+        hit
     }
 
     #[inline]
@@ -127,6 +222,7 @@ impl ValidatedP256Cache {
 
     #[inline]
     pub(super) fn insert(&self, compressed: [u8; 33], entry: CachedP256Point) {
+        tls_p256_put(compressed, entry);
         let mut guard = self.shard(&compressed).0.write();
         if guard.len() >= VALIDATED_P256_SHARD_CAP && !guard.contains_key(&compressed) {
             guard.clear();
@@ -136,6 +232,7 @@ impl ValidatedP256Cache {
 
     #[cfg(test)]
     pub(super) fn clear(&self) {
+        TLS_P256_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         for shard in &self.shards {
             shard.0.write().clear();
         }

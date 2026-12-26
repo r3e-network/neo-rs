@@ -34,27 +34,6 @@ pub struct Signer {
     pub rules: Vec<WitnessRule>,
 }
 
-fn validate_witness_condition_groups(condition: &WitnessCondition) -> Result<(), String> {
-    let mut stack = vec![condition];
-    while let Some(current) = stack.pop() {
-        match current {
-            WitnessCondition::Boolean { .. }
-            | WitnessCondition::ScriptHash { .. }
-            | WitnessCondition::CalledByEntry
-            | WitnessCondition::CalledByContract { .. } => {}
-            WitnessCondition::Not { condition } => stack.push(condition),
-            WitnessCondition::And { conditions } | WitnessCondition::Or { conditions } => {
-                stack.extend(conditions.iter());
-            }
-            WitnessCondition::Group { group } | WitnessCondition::CalledByGroup { group } => {
-                ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, group)
-                    .map_err(|e| format!("Invalid secp256r1 group key: {e}"))?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn normalize_witness_condition_groups(condition: &mut WitnessCondition) -> Result<(), String> {
     let mut stack = vec![condition];
     while let Some(current) = stack.pop() {
@@ -364,8 +343,6 @@ impl Serializable for Signer {
         if scopes.contains(WitnessScope::WITNESS_RULES) {
             rules = deserialize_array(reader, MAX_SUBITEMS)?;
             for rule in &mut rules {
-                validate_witness_condition_groups(&rule.condition)
-                    .map_err(IoError::invalid_data)?;
                 normalize_witness_condition_groups(&mut rule.condition)
                     .map_err(IoError::invalid_data)?;
             }

@@ -886,8 +886,38 @@ pub fn standard_witness_cache_key(
     invocation_script: &[u8],
     verification_script: &[u8],
 ) -> [u8; 32] {
+    const DOMAIN: &[u8] = b"neo-tx-witness-v1";
+    let total_len = DOMAIN.len()
+        + 8
+        + sign_data.len()
+        + 20
+        + 8
+        + invocation_script.len()
+        + 8
+        + verification_script.len();
+    if total_len <= 256 {
+        let mut buf = [0u8; 256];
+        let mut pos = 0usize;
+        buf[pos..pos + DOMAIN.len()].copy_from_slice(DOMAIN);
+        pos += DOMAIN.len();
+        buf[pos..pos + 8].copy_from_slice(&(sign_data.len() as u64).to_le_bytes());
+        pos += 8;
+        buf[pos..pos + sign_data.len()].copy_from_slice(sign_data);
+        pos += sign_data.len();
+        buf[pos..pos + 20].copy_from_slice(account.as_byte_slice());
+        pos += 20;
+        buf[pos..pos + 8].copy_from_slice(&(invocation_script.len() as u64).to_le_bytes());
+        pos += 8;
+        buf[pos..pos + invocation_script.len()].copy_from_slice(invocation_script);
+        pos += invocation_script.len();
+        buf[pos..pos + 8].copy_from_slice(&(verification_script.len() as u64).to_le_bytes());
+        pos += 8;
+        buf[pos..pos + verification_script.len()].copy_from_slice(verification_script);
+        pos += verification_script.len();
+        return neo_cryptography::Crypto::sha256(&buf[..pos]);
+    }
     let mut hasher = Sha256Hasher::new();
-    hasher.update(b"neo-tx-witness-v1");
+    hasher.update(DOMAIN);
     hasher.update((sign_data.len() as u64).to_le_bytes());
     hasher.update(sign_data);
     hasher.update(account.as_byte_slice());

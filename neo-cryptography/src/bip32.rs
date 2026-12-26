@@ -2,11 +2,14 @@
 
 use crate::{CryptoError, CryptoResult, ECCurve};
 use hmac::{Hmac, Mac};
-use num_bigint::BigUint;
-use num_traits::Zero;
-use p256::elliptic_curve::{Curve, bigint::ArrayEncoding};
+#[cfg(feature = "extra-curves")]
+use k256::{Scalar as K256Scalar, U256 as K256U256};
+use p256::{
+    Scalar as P256Scalar, U256 as P256U256,
+    elliptic_curve::{Field as _, PrimeField as _, ops::Reduce},
+};
 use sha2::{Sha256, Sha512};
-use std::sync::LazyLock;
+use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha512 = Hmac<Sha512>;
@@ -24,13 +27,6 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> CryptoResult<[u8; 32]> {
     out.copy_from_slice(&result);
     Ok(out)
 }
-
-static SECP256R1_ORDER: LazyLock<BigUint> =
-    LazyLock::new(|| BigUint::from_bytes_be(&p256::NistP256::ORDER.to_be_byte_array()));
-
-#[cfg(feature = "extra-curves")]
-static SECP256K1_ORDER: LazyLock<BigUint> =
-    LazyLock::new(|| BigUint::from_bytes_be(&k256::Secp256k1::ORDER.to_be_byte_array()));
 
 /// Low-level BIP-32 cryptographic helpers.
 ///
@@ -55,7 +51,8 @@ impl Bip32Crypto {
         Ok(out)
     }
 
-    /// Adds a BIP-32 child derivation factor to a parent private key modulo the curve order.
+    /// Adds a BIP-32 child derivation factor to a parent private key modulo the curve order
+    /// in constant time without heap-allocated big integers.
     ///
     /// # Errors
     /// Returns an error if `left_factor` is outside the curve order, if the derived key is zero,
@@ -65,46 +62,62 @@ impl Bip32Crypto {
         parent_private_key: &[u8; 32],
         curve: ECCurve,
     ) -> CryptoResult<[u8; 32]> {
-        let order = curve_order(curve)?;
-        add_mod_order(left_factor, parent_private_key, order)
+        match curve {
+            ECCurve::Secp256r1 => add_mod_order_p256(left_factor, parent_private_key),
+            #[cfg(feature = "extra-curves")]
+            ECCurve::Secp256k1 => add_mod_order_k256(left_factor, parent_private_key),
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Secp256k1 => Err(CryptoError::invalid_argument(
+                "secp256k1 support requires extra-curves feature",
+            )),
+            ECCurve::Ed25519 => Err(CryptoError::invalid_argument(
+                "Ed25519 is not supported for BIP32",
+            )),
+        }
     }
 }
 
-fn curve_order(curve: ECCurve) -> CryptoResult<&'static BigUint> {
-    match curve {
-        ECCurve::Secp256r1 => Ok(&SECP256R1_ORDER),
-        #[cfg(feature = "extra-curves")]
-        ECCurve::Secp256k1 => Ok(&SECP256K1_ORDER),
-        #[cfg(not(feature = "extra-curves"))]
-        ECCurve::Secp256k1 => Err(CryptoError::invalid_argument(
-            "secp256k1 support requires extra-curves feature",
-        )),
-        ECCurve::Ed25519 => Err(CryptoError::invalid_argument(
-            "Ed25519 is not supported for BIP32",
-        )),
-    }
-}
-
-fn add_mod_order(a: &[u8], b: &[u8; 32], n: &BigUint) -> CryptoResult<[u8; 32]> {
-    let a_int = BigUint::from_bytes_be(a);
-    if a_int >= *n {
+fn add_mod_order_p256(left_factor: &[u8; 32], parent: &[u8; 32]) -> CryptoResult<[u8; 32]> {
+    let a = Zeroizing::new(
+        Option::<P256Scalar>::from(P256Scalar::from_repr((*left_factor).into())).ok_or_else(
+            || CryptoError::invalid_argument("Derived child private key is invalid."),
+        )?,
+    );
+    let b = Zeroizing::new(<P256Scalar as Reduce<P256U256>>::reduce(
+        &P256U256::from_be_slice(parent),
+    ));
+    let sum = Zeroizing::new(*a + *b);
+    if bool::from(sum.is_zero()) {
         return Err(CryptoError::invalid_argument(
             "Derived child private key is invalid.",
         ));
     }
+    let repr = Zeroizing::new(sum.to_repr());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(repr.as_slice());
+    Ok(out)
+}
 
-    let b_int = BigUint::from_bytes_be(b);
-    let r = (a_int + b_int) % n;
-    if r.is_zero() {
+#[cfg(feature = "extra-curves")]
+fn add_mod_order_k256(left_factor: &[u8; 32], parent: &[u8; 32]) -> CryptoResult<[u8; 32]> {
+    let a = Zeroizing::new(
+        Option::<K256Scalar>::from(K256Scalar::from_repr((*left_factor).into())).ok_or_else(
+            || CryptoError::invalid_argument("Derived child private key is invalid."),
+        )?,
+    );
+    let b = Zeroizing::new(<K256Scalar as Reduce<K256U256>>::reduce(
+        &K256U256::from_be_slice(parent),
+    ));
+    let sum = Zeroizing::new(*a + *b);
+    if bool::from(sum.is_zero()) {
         return Err(CryptoError::invalid_argument(
             "Derived child private key is invalid.",
         ));
     }
-
-    let mut result = [0u8; 32];
-    let r_bytes = r.to_bytes_be();
-    result[32 - r_bytes.len()..].copy_from_slice(&r_bytes);
-    Ok(result)
+    let repr = Zeroizing::new(sum.to_repr());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(repr.as_slice());
+    Ok(out)
 }
 
 #[cfg(test)]

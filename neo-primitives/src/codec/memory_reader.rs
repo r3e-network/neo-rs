@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! `MemoryReader` - matches C# Neo.IO.MemoryReader exactly
 
 #[cfg(not(feature = "std"))]
@@ -108,31 +109,31 @@ impl<'a> MemoryReader<'a> {
     pub const fn remaining(&self) -> usize {
         self.buffer.len().saturating_sub(self.position)
     }
-    #[inline]
-    const fn ensure_available(&self, required: usize) -> IoResult<()> {
-        match self.position.checked_add(required) {
-            Some(end) if end <= self.buffer.len() => Ok(()),
-            _ => Err(IoError::Format),
-        }
-    }
 
     /// Reads exactly `N` bytes into a fixed-size array.
     #[inline]
     pub fn read_array<const N: usize>(&mut self) -> IoResult<[u8; N]> {
-        self.ensure_available(N)?;
-        let end = self.position + N;
-        let slice = &self.buffer[self.position..end];
-        self.position = end;
-        slice.try_into().map_err(|_| IoError::Format)
+        let pos = self.position;
+        if self.buffer.len() - pos < N {
+            return Err(IoError::Format);
+        }
+        self.position = pos + N;
+        // SAFETY: `self.position <= self.buffer.len()` is a structural invariant
+        // and we just verified `self.buffer.len() - pos >= N`, so reading `N`
+        // bytes starting at `self.buffer.as_ptr().add(pos)` is in-bounds.
+        Ok(unsafe { core::ptr::read_unaligned(self.buffer.as_ptr().add(pos).cast::<[u8; N]>()) })
     }
 
     #[inline]
     fn read_slice(&mut self, length: usize) -> IoResult<&'a [u8]> {
-        self.ensure_available(length)?;
-        let start = self.position;
-        let end = start + length;
+        let pos = self.position;
+        if self.buffer.len() - pos < length {
+            return Err(IoError::Format);
+        }
+        let end = pos + length;
         self.position = end;
-        Ok(&self.buffer[start..end])
+        // SAFETY: `pos <= end <= self.buffer.len()` was just verified.
+        Ok(unsafe { self.buffer.get_unchecked(pos..end) })
     }
 
     /// Reads a sequence of bytes and returns them as a borrowed slice (zero-copy).
@@ -152,8 +153,12 @@ impl<'a> MemoryReader<'a> {
     /// Peeks at the next byte without advancing position (C# Peek)
     #[inline]
     pub fn peek(&self) -> IoResult<u8> {
-        self.ensure_available(1)?;
-        Ok(self.buffer[self.position])
+        let pos = self.position;
+        if pos >= self.buffer.len() {
+            return Err(IoError::Format);
+        }
+        // SAFETY: `pos < self.buffer.len()` was just verified.
+        Ok(unsafe { *self.buffer.get_unchecked(pos) })
     }
 
     /// Reads a boolean (C# `ReadBoolean`)
@@ -181,8 +186,13 @@ impl<'a> MemoryReader<'a> {
     /// Reads a single unsigned byte.
     #[inline]
     pub fn read_byte(&mut self) -> IoResult<u8> {
-        let [b] = self.read_array()?;
-        Ok(b)
+        let pos = self.position;
+        if pos >= self.buffer.len() {
+            return Err(IoError::Format);
+        }
+        self.position = pos + 1;
+        // SAFETY: `pos < self.buffer.len()` was just verified.
+        Ok(unsafe { *self.buffer.get_unchecked(pos) })
     }
 
     read_int_primitives! {
@@ -245,14 +255,27 @@ impl<'a> MemoryReader<'a> {
     /// Reads a variable-length integer (C# `ReadVarInt`)
     #[inline]
     pub fn read_var_int(&mut self, max: u64) -> IoResult<u64> {
-        let unread = &self.buffer[self.position..];
-        let Some((value, width)) = read_var_int_prefix(unread) else {
-            if !unread.is_empty() {
-                self.position += 1;
+        let pos = self.position;
+        if pos >= self.buffer.len() {
+            return Err(IoError::Format);
+        }
+        // SAFETY: `pos < self.buffer.len()` was just verified.
+        let first = unsafe { *self.buffer.get_unchecked(pos) };
+        if first < crate::codec::var_int::VAR_INT_U16_MARKER {
+            self.position = pos + 1;
+            let val = u64::from(first);
+            if val > max {
+                return Err(IoError::Format);
             }
+            return Ok(val);
+        }
+        // SAFETY: `pos < self.buffer.len()`.
+        let unread = unsafe { self.buffer.get_unchecked(pos..) };
+        let Some((value, width)) = read_var_int_prefix(unread) else {
+            self.position = pos + 1;
             return Err(IoError::Format);
         };
-        self.position += width;
+        self.position = pos + width;
         if value > max {
             return Err(IoError::Format);
         }

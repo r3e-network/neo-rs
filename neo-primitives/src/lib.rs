@@ -50,7 +50,6 @@ pub mod big_decimal;
 pub mod blockchain;
 pub mod call_flags;
 /// Zero-copy binary wire codec, caching, compression, and strict JSON helpers.
-#[forbid(unsafe_code)]
 pub mod codec;
 pub mod consensus;
 pub mod constants;

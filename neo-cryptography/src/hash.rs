@@ -131,6 +131,10 @@ impl Crypto {
     /// ```
     #[must_use]
     pub fn sha256(data: &[u8]) -> [u8; 32] {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(digest) = crate::shani::try_sha256_shani(data) {
+            return digest;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let digest = ring::digest::digest(&ring::digest::SHA256, data);
@@ -304,6 +308,10 @@ impl Crypto {
     /// ```
     #[must_use]
     pub fn hash256(data: &[u8]) -> [u8; 32] {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(digest) = crate::shani::try_hash256_shani(data) {
+            return digest;
+        }
         let first_hash = Self::sha256(data);
         Self::sha256(&first_hash)
     }

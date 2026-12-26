@@ -3,6 +3,8 @@
 mod ecdsa_compat;
 #[cfg(feature = "extra-curves")]
 mod ed25519;
+#[cfg(target_arch = "x86_64")]
+mod p256_fast;
 #[cfg(feature = "extra-curves")]
 mod secp256k1;
 mod secp256r1;

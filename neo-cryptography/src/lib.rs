@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! # Neo Crypto
 //!
 //! Cryptographic utilities for the Neo blockchain implementation.
@@ -66,6 +66,8 @@ pub mod post_quantum;
 /// Post-quantum cryptography (NIST FIPS 203 ML-KEM-768 and FIPS 204 ML-DSA-65).
 #[cfg(feature = "pqc")]
 pub mod pqc;
+#[cfg(target_arch = "x86_64")]
+mod shani;
 /// Signature and key helpers used by Neo cryptographic APIs.
 pub mod signature;
 

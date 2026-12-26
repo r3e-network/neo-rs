@@ -35,10 +35,11 @@ pub const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 /// NIST FIPS 204 `ML-DSA-65` private seed size in bytes.
 pub const ML_DSA_65_SEED_LEN: usize = 32;
 
-/// Post-quantum `ML-KEM-768` (FIPS 203) keypair stored via its compact 64-byte seed.
+/// Post-quantum `ML-KEM-768` (FIPS 203) keypair caching the expanded decapsulation key.
 #[derive(Clone)]
 pub struct MlKem768KeyPair {
     seed: Zeroizing<[u8; ML_KEM_768_SEED_LEN]>,
+    decapsulation_key: Box<DecapsulationKey<MlKem768>>,
     public_key: Box<[u8; ML_KEM_768_PUBLIC_KEY_LEN]>,
 }
 
@@ -52,20 +53,10 @@ impl fmt::Debug for MlKem768KeyPair {
 }
 
 impl MlKem768KeyPair {
-    /// Generates a fresh random `ML-KEM-768` keypair using OS entropy.
-    pub fn generate() -> CryptoResult<Self> {
-        let dk: DecapsulationKey<MlKem768> = ml_kem::Generate::generate();
-        let seed_arr = dk
-            .to_seed()
-            .ok_or_else(|| CryptoError::invalid_key("ML-KEM-768 key missing seed"))?;
-        let mut seed = [0u8; ML_KEM_768_SEED_LEN];
-        seed.copy_from_slice(seed_arr.as_slice());
-        Self::from_seed(seed)
-    }
-
-    /// Deterministically reconstructs an `ML-KEM-768` keypair from its 64-byte seed.
-    pub fn from_seed(seed: [u8; ML_KEM_768_SEED_LEN]) -> CryptoResult<Self> {
-        let dk = DecapsulationKey::<MlKem768>::from_seed(seed.into());
+    fn from_parts(
+        seed: Zeroizing<[u8; ML_KEM_768_SEED_LEN]>,
+        dk: DecapsulationKey<MlKem768>,
+    ) -> CryptoResult<Self> {
         let ek_bytes = dk.encapsulation_key().to_bytes();
         let mut public_key = Box::new([0u8; ML_KEM_768_PUBLIC_KEY_LEN]);
         if ek_bytes.len() != ML_KEM_768_PUBLIC_KEY_LEN {
@@ -75,9 +66,30 @@ impl MlKem768KeyPair {
         }
         public_key.copy_from_slice(ek_bytes.as_slice());
         Ok(Self {
-            seed: Zeroizing::new(seed),
+            seed,
+            decapsulation_key: Box::new(dk),
             public_key,
         })
+    }
+
+    /// Generates a fresh random `ML-KEM-768` keypair using OS entropy.
+    pub fn generate() -> CryptoResult<Self> {
+        let dk: DecapsulationKey<MlKem768> = ml_kem::Generate::generate();
+        let seed_arr = Zeroizing::new(
+            dk.to_seed()
+                .ok_or_else(|| CryptoError::invalid_key("ML-KEM-768 key missing seed"))?,
+        );
+        let mut seed = Zeroizing::new([0u8; ML_KEM_768_SEED_LEN]);
+        seed.copy_from_slice(seed_arr.as_slice());
+        Self::from_parts(seed, dk)
+    }
+
+    /// Deterministically reconstructs an `ML-KEM-768` keypair from its 64-byte seed.
+    pub fn from_seed(seed: [u8; ML_KEM_768_SEED_LEN]) -> CryptoResult<Self> {
+        let seed = Zeroizing::new(seed);
+        let seed_obj = Zeroizing::new(ml_kem::Seed::from(*seed));
+        let dk = DecapsulationKey::<MlKem768>::from_seed(*seed_obj);
+        Self::from_parts(seed, dk)
     }
 
     /// Returns the 64-byte private seed (caller must keep secret or seal inside TEE).
@@ -95,10 +107,9 @@ impl MlKem768KeyPair {
         &self,
         ciphertext: &[u8; ML_KEM_768_CIPHERTEXT_LEN],
     ) -> CryptoResult<Zeroizing<[u8; ML_KEM_768_SHARED_SECRET_LEN]>> {
-        let dk = DecapsulationKey::<MlKem768>::from_seed((*self.seed).into());
         let ct = ml_kem::Ciphertext::<MlKem768>::try_from(ciphertext.as_slice())
             .map_err(|_| CryptoError::invalid_argument("invalid ML-KEM-768 ciphertext length"))?;
-        let ss = dk.decapsulate(&ct);
+        let ss = self.decapsulation_key.decapsulate(&ct);
         let mut out = Zeroizing::new([0u8; ML_KEM_768_SHARED_SECRET_LEN]);
         out.copy_from_slice(ss.as_slice());
         Ok(out)
@@ -127,10 +138,11 @@ pub fn ml_kem_768_encapsulate(
     Ok((ct_out, ss_out))
 }
 
-/// Post-quantum `ML-DSA-65` (FIPS 204) signing keypair stored via its compact 32-byte seed.
+/// Post-quantum `ML-DSA-65` (FIPS 204) signing keypair caching the expanded signing key.
 #[derive(Clone)]
 pub struct MlDsa65KeyPair {
     seed: Zeroizing<[u8; ML_DSA_65_SEED_LEN]>,
+    signing_key: Box<MlDsaSk<MlDsa65>>,
     public_key: Box<[u8; ML_DSA_65_PUBLIC_KEY_LEN]>,
 }
 
@@ -144,18 +156,10 @@ impl fmt::Debug for MlDsa65KeyPair {
 }
 
 impl MlDsa65KeyPair {
-    /// Generates a fresh random `ML-DSA-65` signing keypair using OS entropy.
-    pub fn generate() -> CryptoResult<Self> {
-        let sk = MlDsaSk::<MlDsa65>::generate();
-        let seed_bytes = sk.to_seed();
-        let mut seed = [0u8; ML_DSA_65_SEED_LEN];
-        seed.copy_from_slice(seed_bytes.as_slice());
-        Self::from_seed(seed)
-    }
-
-    /// Deterministically reconstructs an `ML-DSA-65` signing keypair from its 32-byte seed.
-    pub fn from_seed(seed: [u8; ML_DSA_65_SEED_LEN]) -> CryptoResult<Self> {
-        let sk = MlDsaSk::<MlDsa65>::from_seed(&seed.into());
+    fn from_parts(
+        seed: Zeroizing<[u8; ML_DSA_65_SEED_LEN]>,
+        sk: MlDsaSk<MlDsa65>,
+    ) -> CryptoResult<Self> {
         let vk_bytes = sk.verifying_key().to_bytes();
         if vk_bytes.len() != ML_DSA_65_PUBLIC_KEY_LEN {
             return Err(CryptoError::invalid_key(
@@ -165,9 +169,27 @@ impl MlDsa65KeyPair {
         let mut public_key = Box::new([0u8; ML_DSA_65_PUBLIC_KEY_LEN]);
         public_key.copy_from_slice(vk_bytes.as_slice());
         Ok(Self {
-            seed: Zeroizing::new(seed),
+            seed,
+            signing_key: Box::new(sk),
             public_key,
         })
+    }
+
+    /// Generates a fresh random `ML-DSA-65` signing keypair using OS entropy.
+    pub fn generate() -> CryptoResult<Self> {
+        let sk = MlDsaSk::<MlDsa65>::generate();
+        let seed_bytes = Zeroizing::new(sk.to_seed());
+        let mut seed = Zeroizing::new([0u8; ML_DSA_65_SEED_LEN]);
+        seed.copy_from_slice(seed_bytes.as_slice());
+        Self::from_parts(seed, sk)
+    }
+
+    /// Deterministically reconstructs an `ML-DSA-65` signing keypair from its 32-byte seed.
+    pub fn from_seed(seed: [u8; ML_DSA_65_SEED_LEN]) -> CryptoResult<Self> {
+        let seed = Zeroizing::new(seed);
+        let seed_obj = Zeroizing::new(ml_dsa::Seed::from(*seed));
+        let sk = MlDsaSk::<MlDsa65>::from_seed(&seed_obj);
+        Self::from_parts(seed, sk)
     }
 
     /// Returns the 1,952-byte `ML-DSA-65` verifying (public) key.
@@ -182,8 +204,7 @@ impl MlDsa65KeyPair {
 
     /// Signs `message` with `ML-DSA-65`, producing a 3,309-byte signature.
     pub fn sign(&self, message: &[u8]) -> CryptoResult<Box<[u8; ML_DSA_65_SIGNATURE_LEN]>> {
-        let sk = MlDsaSk::<MlDsa65>::from_seed(&(*self.seed).into());
-        let sig = sk.sign(message);
+        let sig = self.signing_key.sign(message);
         let sig_bytes = sig.encode();
         if sig_bytes.len() != ML_DSA_65_SIGNATURE_LEN {
             return Err(CryptoError::invalid_argument(
