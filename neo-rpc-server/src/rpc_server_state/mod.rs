@@ -20,7 +20,8 @@ use neo_system::state_service::{
         get_proof_with_history as build_state_proof,
         get_state_and_proof_with_history as read_state_value_and_proof,
         get_state_with_history as read_state_value, try_direct_get_proof_from_consistent_reader,
-        try_direct_get_proof_from_snapshot, verify_proof_with as check_state_proof_with,
+        try_direct_get_proof_from_snapshot, try_direct_get_state_from_consistent_reader,
+        try_direct_get_state_from_snapshot, verify_proof_with as check_state_proof_with,
     },
 };
 use serde_json::{Map, Value, json};
@@ -68,6 +69,7 @@ impl RpcServerState {
                 "getstateheight" => Some(Arc::new(Self::get_state_height_raw)),
                 "getstateroot" => Some(Arc::new(Self::get_state_root_raw)),
                 "getproof" => Some(Arc::new(Self::get_proof_raw)),
+                "getstate" => Some(Arc::new(Self::get_state_raw)),
                 "verifyproof" => Some(Arc::new(Self::verify_proof_raw)),
                 _ => None,
             };
@@ -365,33 +367,120 @@ impl RpcServerState {
         )
     }
 
+    fn with_read_bytes_stack<const N: usize, R>(
+        params: &[Value],
+        index: usize,
+        name: &str,
+        f: impl FnOnce(&[u8]) -> Result<R, RpcError>,
+    ) -> Result<R, RpcError> {
+        let value = required_read_param(params, index, name)?;
+        let text = value
+            .as_str()
+            .ok_or_else(|| invalid_read_value("Invalid base64-encoded bytes", value))?;
+        if (text.len() / 4) * 3 <= N {
+            let mut stack = [0u8; N];
+            if let Ok(written) = Base64::try_decode_slice(text, &mut stack) {
+                return f(&stack[..written]);
+            }
+        }
+        let decoded = decode_read_base64(text)
+            .ok_or_else(|| invalid_read_value("Invalid Base64-encoded bytes", value))?;
+        f(&decoded)
+    }
+
+    fn state_value_error(err: StateProofError) -> RpcError {
+        match err {
+            StateProofError::UnknownStorageItem => invalid_params("Unknown storage key"),
+            other => Self::proof_error(other),
+        }
+    }
+
     /// Returns one storage value at one state root as base64, without a proof.
     ///
     /// Parameters: root hash (`UInt256`), script hash (`UInt160`), key (base64).
     pub fn get_state(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        Self::ensure_state_service(server)?;
+        let b64 = Self::get_state_base64(server, params)?;
+        Ok(Value::String(b64))
+    }
+
+    fn get_state_raw(server: &RpcServer, params: &[Value]) -> Result<Vec<u8>, RpcError> {
+        let b64 = Self::get_state_base64(server, params)?;
+        let mut out = Vec::with_capacity(b64.len() + 2);
+        out.push(b'"');
+        out.extend_from_slice(b64.as_bytes());
+        out.push(b'"');
+        Ok(out)
+    }
+
+    fn get_state_base64(server: &RpcServer, params: &[Value]) -> Result<String, RpcError> {
+        Self::ensure_state_service_enabled(server)?;
         let root_hash = required_read_hash(params, 0, "rootHash")?;
         let script_hash = required_read_uint160(params, 1, "scriptHash")?;
-        let key = decode_read_bytes(required_read_param(params, 2, "key")?)?;
-        let system = server.system();
-        let store = system.try_read_snapshot().map_err(internal_error)?;
-        let (tip_root, tip_height, undo_ring, history) = Self::history_args(&system, &store);
-        let fallback = Self::flat_history_fallback(tip_height, &history);
-        let value = read_state_value(
-            &store,
-            root_hash,
-            &script_hash,
-            &key,
-            tip_root,
-            undo_ring,
-            fallback,
-        )
-        .map_err(|err| match err {
-            StateProofError::UnknownStorageItem => invalid_params("Unknown storage key"),
-            other => Self::proof_error(other),
-        })?;
-        drop(store);
-        Ok(Value::String(Base64::encode(value)))
+        Self::with_read_bytes_stack::<128, String>(params, 2, "key", |key| {
+            let system = server.system_ref();
+            let mut direct_outcome: Option<Result<Option<Vec<u8>>, StateProofError>> = None;
+            if system
+                .store_ref()
+                .with_consistent_raw_reader(&mut |raw_reader| {
+                    let tip_root = Self::cached_raw_reader_tip(server, raw_reader).map(|(r, _)| r);
+                    direct_outcome = Some(try_direct_get_state_from_consistent_reader(
+                        raw_reader,
+                        root_hash,
+                        &script_hash,
+                        key,
+                        tip_root,
+                    ));
+                })
+                && let Some(res) = direct_outcome
+                && let Some(value) = res.map_err(Self::state_value_error)?
+            {
+                return Ok(Base64::encode(value));
+            }
+            let snapshot = system.store_ref().try_snapshot().map_err(internal_error)?;
+            let snapshot_tip = Self::cached_snapshot_tip(server, snapshot.as_ref());
+            if let Some(value) = try_direct_get_state_from_snapshot(
+                snapshot.as_ref(),
+                root_hash,
+                &script_hash,
+                key,
+                snapshot_tip.map(|(r, _)| r),
+            )
+            .map_err(Self::state_value_error)?
+            {
+                drop(snapshot);
+                return Ok(Base64::encode(value));
+            }
+            let (tip_root, tip_height, undo_ring, history) = system.state_history_context().map_or(
+                (None, None, None, None),
+                |(live_tip, ring, history)| {
+                    let (tip_root, tip_height) = snapshot_tip
+                        .or(live_tip)
+                        .map_or((None, None), |(r, h)| (Some(r), Some(h)));
+                    (tip_root, tip_height, Some(ring.as_ref()), history)
+                },
+            );
+            let store = neo_storage::persistence::StoreCache::new_from_snapshot_with_config(
+                snapshot,
+                neo_storage::persistence::data_cache::DataCacheConfig {
+                    enable_hot_key_cache: false,
+                    track_reads_in_write_cache: false,
+                    ..neo_storage::persistence::data_cache::DataCacheConfig::default()
+                },
+            );
+            let fallback = Self::flat_history_fallback(tip_height, &history);
+            let value = read_state_value(
+                &store,
+                root_hash,
+                &script_hash,
+                key,
+                tip_root,
+                undo_ring,
+                fallback,
+            )
+            .map_err(Self::state_value_error)?;
+            drop(store);
+            Ok(Base64::encode(value))
+        })
     }
 
     /// Scans storage entries matching a key prefix at one state root and returns
