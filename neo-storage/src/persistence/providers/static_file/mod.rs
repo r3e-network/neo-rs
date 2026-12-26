@@ -357,7 +357,9 @@ impl StaticFileStore {
                     ))
                 })?;
                 sealed_mmaps.push(Some(Arc::new(mmap)));
-                read_files.push(Some(Arc::new(file)));
+                // Mmap remains valid after dropping `file` on Unix and Windows;
+                // avoid pinning one OS file descriptor per sealed segment (`EMFILE`).
+                read_files.push(None);
             }
         }
 
@@ -370,6 +372,12 @@ impl StaticFileStore {
                         active_path.display()
                     ))
                 })?))
+            } else if committed_head.offset > 0 {
+                return Err(StorageError::backend(format!(
+                    "read-only active static segment {} is missing (expected committed offset {})",
+                    active_path.display(),
+                    committed_head.offset
+                )));
             } else {
                 None
             };
@@ -385,16 +393,13 @@ impl StaticFileStore {
             (Some(wf), Some(Arc::new(rf)))
         };
 
-        if let Some(rf) = active_read_file {
-            read_files.push(Some(rf));
-        }
-
         // Preload existing committed active segment prefix (up to segment_max_bytes) into
-        // memory so cold reads on the active tail segment avoid OS file read syscalls.
+        // memory strictly from `active_read_file` so cold reads avoid OS file read syscalls
+        // and never accidentally preload `seg_{N-1}` under segment ID `N`.
         let mut active_cache_bytes = Vec::new();
         if committed_head.offset > 0
             && committed_head.offset <= config.segment_max_bytes
-            && let Some(Some(rf)) = read_files.last()
+            && let Some(rf) = active_read_file.as_ref()
         {
             let preload_len = committed_head.offset as usize;
             let mut buf = vec![0u8; preload_len];
@@ -405,6 +410,10 @@ impl StaticFileStore {
                 ))
             })?;
             active_cache_bytes = buf;
+        }
+
+        if let Some(rf) = active_read_file {
+            read_files.push(Some(rf));
         }
 
         Ok(Self {
@@ -647,21 +656,30 @@ impl StaticFileStore {
                 continue;
             }
             let path = segment_path(&self.dir, seg_id);
-            let Ok(ro_file) = File::open(&path) else {
-                continue;
-            };
-            // SAFETY: The outer MDBX transaction has committed `StaticFileHead` past
-            // `seg_id` and its write handle is closed; this segment is now permanently
-            // immutable for the lifetime of this `StaticFileStore`.
-            if let Ok(mmap) = unsafe { MmapOptions::new().map(&ro_file) } {
-                mmaps.push(Some(Arc::new(mmap)));
+            let mapped = File::open(&path).ok().and_then(|ro_file| {
+                // SAFETY: The outer MDBX transaction has committed `StaticFileHead` past
+                // `seg_id` and its write handle is closed; this segment is now permanently
+                // immutable for the lifetime of this `StaticFileStore`.
+                unsafe { MmapOptions::new().map(&ro_file) }
+                    .ok()
+                    .map(Arc::new)
+            });
+            let is_mapped = mapped.is_some();
+            // Always push `Some` or `None` so `mmaps.len()` stays index-aligned with
+            // segment IDs and a single failed mmap cannot disable sealing future segments.
+            mmaps.push(mapped);
+            drop(mmaps);
+            if is_mapped {
+                let mut rfiles = self.read_files.write();
+                if let Some(slot) = rfiles.get_mut(expected_idx) {
+                    *slot = None;
+                }
             }
         }
     }
 
     /// Rolls back any payloads appended after `prev_head` when an outer
     /// transaction fails before committing metadata.
-    #[cfg(feature = "mdbx")]
     pub(crate) fn rollback_uncommitted_tail(&self, prev_head: StaticFileHead) -> StorageResult<()> {
         if self.read_only {
             return Ok(());
@@ -675,7 +693,11 @@ impl StaticFileStore {
         writer: &mut ActiveSegmentState,
         prev_head: StaticFileHead,
     ) -> StorageResult<()> {
-        if writer.segment_id == prev_head.segment_id && writer.offset == prev_head.offset {
+        if writer.segment_id == prev_head.segment_id
+            && writer.offset == prev_head.offset
+            && writer.write_file.is_some()
+            && writer.pending_sealed_segments.is_empty()
+        {
             return Ok(());
         }
         if let Some((_, pinned)) = self
@@ -760,6 +782,7 @@ impl StaticFileStore {
         ptr: StaticFileRef,
         f: impl FnOnce(&[u8]) -> R,
     ) -> StorageResult<R> {
+        let _prune_guard = self.prune_gate.read();
         let seg_idx = ptr.segment_id as usize;
         let is_zstd = (ptr.len & STATIC_LEN_ZSTD_FLAG) != 0;
         let payload_len = ptr.stored_byte_len() as usize;

@@ -13,7 +13,7 @@
 //! serving `getproof` / `verifyproof` and a client verifying it offline) use
 //! this module so the layout has a single definition.
 
-use neo_primitives::codec::{BinaryWriter, MemoryReader};
+use neo_primitives::codec::MemoryReader;
 use neo_primitives::{UINT256_SIZE, UInt256};
 
 use super::MptError;
@@ -44,6 +44,19 @@ pub const MAX_PROOF_NODE_BYTES: usize = {
     leaf
 };
 
+/// Largest total serialized node bytes permitted in a single proof: at most one
+/// leaf node plus `MAX_KEY_LENGTH` branch nodes.
+const MAX_TOTAL_PROOF_NODE_BYTES: usize = MAX_PROOF_NODE_BYTES + MAX_KEY_LENGTH * BRANCH_NODE_BYTES;
+
+/// Largest valid wire encoding of a [`StateProof`]:
+/// `VarBytes(key)` (`1 + MAX_PROOF_KEY_BYTES`), `VarInt(node_count)` (`1`),
+/// up to one leaf node (`5 + MAX_PROOF_NODE_BYTES`), and `MAX_KEY_LENGTH`
+/// branch nodes (`3 + BRANCH_NODE_BYTES` each).
+const MAX_PROOF_WIRE_BYTES: usize = (1 + MAX_PROOF_KEY_BYTES)
+    + 1
+    + (5 + MAX_PROOF_NODE_BYTES)
+    + MAX_KEY_LENGTH * (3 + BRANCH_NODE_BYTES);
+
 /// A state proof for one storage key: the key plus the trie nodes along its path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateProof {
@@ -53,7 +66,105 @@ pub struct StateProof {
     pub nodes: Vec<Vec<u8>>,
 }
 
+/// Zero-copy borrowed view of a decoded [`StateProof`] for allocation-free
+/// verification on RPC/light-client hot paths.
+#[derive(Debug)]
+pub struct BorrowedStateProof<'a> {
+    /// Storage key slice borrowed directly from the wire buffer.
+    pub key: &'a [u8],
+    /// Proof node slices borrowed directly from the wire buffer.
+    pub nodes: smallvec::SmallVec<[&'a [u8]; 24]>,
+}
+
+impl<'a> BorrowedStateProof<'a> {
+    /// Verifies the borrowed proof against `root` and returns the proven value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the nodes do not hash-link to `root`, a node is
+    /// malformed, or the key is absent from the proven path.
+    pub fn verify(&self, root: UInt256) -> MptResult<Vec<u8>> {
+        crate::trie::verify_proof_slices(root, self.key, self.nodes.iter().copied())
+    }
+
+    /// Verifies the borrowed proof against `root` and passes the proven leaf
+    /// value slice directly to `on_value` without allocating an owned `Vec<u8>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::verify`].
+    pub fn verify_with<R>(
+        &self,
+        root: UInt256,
+        on_value: impl FnOnce(&'a [u8]) -> R,
+    ) -> MptResult<R> {
+        crate::trie::verify_proof_slices_with(root, self.key, self.nodes.iter().copied(), on_value)
+    }
+}
+
 impl StateProof {
+    /// Decodes a wire-format proof into a zero-copy [`BorrowedStateProof`]
+    /// enforcing every exact limit checked by [`Self::decode`] and [`Self::new`],
+    /// without allocating a `Vec<u8>` for the key or per-node `Vec<u8>` buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Self::decode`].
+    pub fn decode_borrowed(bytes: &[u8]) -> MptResult<BorrowedStateProof<'_>> {
+        if bytes.len() > MAX_PROOF_WIRE_BYTES {
+            return Err(MptError::invalid(format!(
+                "proof wire size {} exceeds maximum {MAX_PROOF_WIRE_BYTES} bytes",
+                bytes.len()
+            )));
+        }
+        let mut reader = MemoryReader::new(bytes);
+        let key_len = reader.read_var_int(MAX_PROOF_KEY_BYTES as u64)? as usize;
+        if key_len == 0 {
+            return Err(MptError::key(
+                "the key cannot be empty; at least one nibble is required",
+            ));
+        }
+        let key = reader.read_bytes_ref(key_len)?;
+        let count = reader.read_var_int(MAX_PROOF_NODES as u64)? as usize;
+        if count == 0 {
+            return Err(MptError::invalid(format!(
+                "proof node count 0 is outside 1..={MAX_PROOF_NODES}"
+            )));
+        }
+        let mut nodes = smallvec::SmallVec::<[&[u8]; 24]>::with_capacity(count);
+        let mut oversized_non_branch = 0usize;
+        let mut total_node_bytes = 0usize;
+        for _ in 0..count {
+            let node_len = reader.read_var_int(MAX_PROOF_NODE_BYTES as u64)? as usize;
+            if node_len == 0 {
+                return Err(MptError::invalid(format!(
+                    "proof node size is outside 1..={MAX_PROOF_NODE_BYTES} bytes"
+                )));
+            }
+            if node_len > BRANCH_NODE_BYTES {
+                oversized_non_branch += 1;
+                if oversized_non_branch > 1 {
+                    return Err(MptError::invalid(
+                        "proof carries more than one node larger than a branch node",
+                    ));
+                }
+            }
+            total_node_bytes = total_node_bytes.saturating_add(node_len);
+            if total_node_bytes > MAX_TOTAL_PROOF_NODE_BYTES {
+                return Err(MptError::invalid(format!(
+                    "total proof node size {total_node_bytes} exceeds maximum {MAX_TOTAL_PROOF_NODE_BYTES} bytes"
+                )));
+            }
+            nodes.push(reader.read_bytes_ref(node_len)?);
+        }
+        if reader.position() != bytes.len() {
+            return Err(MptError::invalid(
+                "proof carries trailing bytes after the last node",
+            ));
+        }
+        Ok(BorrowedStateProof { key, nodes })
+    }
+
     /// Builds a proof from its parts, rejecting a key or node outside trie limits.
     ///
     /// # Errors
@@ -80,13 +191,28 @@ impl StateProof {
                 nodes.len()
             )));
         }
-        if nodes
-            .iter()
-            .any(|node| node.is_empty() || node.len() > MAX_PROOF_NODE_BYTES)
-        {
-            return Err(MptError::invalid(format!(
-                "proof node size is outside 1..={MAX_PROOF_NODE_BYTES} bytes"
-            )));
+        let mut oversized_non_branch = 0usize;
+        let mut total_node_bytes = 0usize;
+        for node in &nodes {
+            if node.is_empty() || node.len() > MAX_PROOF_NODE_BYTES {
+                return Err(MptError::invalid(format!(
+                    "proof node size is outside 1..={MAX_PROOF_NODE_BYTES} bytes"
+                )));
+            }
+            if node.len() > BRANCH_NODE_BYTES {
+                oversized_non_branch += 1;
+                if oversized_non_branch > 1 {
+                    return Err(MptError::invalid(
+                        "proof carries more than one node larger than a branch node",
+                    ));
+                }
+            }
+            total_node_bytes = total_node_bytes.saturating_add(node.len());
+            if total_node_bytes > MAX_TOTAL_PROOF_NODE_BYTES {
+                return Err(MptError::invalid(format!(
+                    "total proof node size {total_node_bytes} exceeds maximum {MAX_TOTAL_PROOF_NODE_BYTES} bytes"
+                )));
+            }
         }
         Ok(Self { key, nodes })
     }
@@ -95,14 +221,71 @@ impl StateProof {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let payload: usize = self.nodes.iter().map(|node| node.len() + 5).sum();
-        let mut writer = BinaryWriter::with_capacity(self.key.len() + 5 + 9 + payload);
-        // Infallible: the writer only appends to an in-memory buffer.
-        let _ = writer.write_var_bytes(&self.key);
-        let _ = writer.write_var_uint(self.nodes.len() as u64);
+        let mut out = Vec::with_capacity(self.key.len() + 5 + 9 + payload);
+        neo_primitives::codec::var_int::write_var_bytes(&self.key, &mut out);
+        neo_primitives::codec::var_int::write_var_int(self.nodes.len() as u64, &mut out);
         for node in &self.nodes {
-            let _ = writer.write_var_bytes(node);
+            neo_primitives::codec::var_int::write_var_bytes(node, &mut out);
         }
-        writer.into_bytes()
+        out
+    }
+
+    /// Validates `key` and borrowed `nodes` against all [`StateProof`] limits and
+    /// encodes them directly into the StateService wire format in a single buffer,
+    /// avoiding intermediate `HashSet<Vec<u8>>` and `StateProof` ownership copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Self::new`].
+    pub fn encode_slices(key: &[u8], nodes: &[&[u8]]) -> MptResult<Vec<u8>> {
+        if key.is_empty() {
+            return Err(MptError::key(
+                "the key cannot be empty; at least one nibble is required",
+            ));
+        }
+        if key.len() > MAX_PROOF_KEY_BYTES {
+            return Err(MptError::key(format!(
+                "key length {} exceeds maximum {}",
+                key.len(),
+                MAX_PROOF_KEY_BYTES
+            )));
+        }
+        if nodes.is_empty() || nodes.len() > MAX_PROOF_NODES {
+            return Err(MptError::invalid(format!(
+                "proof node count {} is outside 1..={MAX_PROOF_NODES}",
+                nodes.len()
+            )));
+        }
+        let mut oversized_non_branch = 0usize;
+        let mut total_node_bytes = 0usize;
+        for node in nodes {
+            if node.is_empty() || node.len() > MAX_PROOF_NODE_BYTES {
+                return Err(MptError::invalid(format!(
+                    "proof node size is outside 1..={MAX_PROOF_NODE_BYTES} bytes"
+                )));
+            }
+            if node.len() > BRANCH_NODE_BYTES {
+                oversized_non_branch += 1;
+                if oversized_non_branch > 1 {
+                    return Err(MptError::invalid(
+                        "proof carries more than one node larger than a branch node",
+                    ));
+                }
+            }
+            total_node_bytes = total_node_bytes.saturating_add(node.len());
+            if total_node_bytes > MAX_TOTAL_PROOF_NODE_BYTES {
+                return Err(MptError::invalid(format!(
+                    "total proof node size {total_node_bytes} exceeds maximum {MAX_TOTAL_PROOF_NODE_BYTES} bytes"
+                )));
+            }
+        }
+        let mut out = Vec::with_capacity(key.len() + 14 + total_node_bytes + nodes.len() * 5);
+        neo_primitives::codec::var_int::write_var_bytes(key, &mut out);
+        neo_primitives::codec::var_int::write_var_int(nodes.len() as u64, &mut out);
+        for node in nodes {
+            neo_primitives::codec::var_int::write_var_bytes(node, &mut out);
+        }
+        Ok(out)
     }
 
     /// Parses a proof from the StateService wire format.
@@ -113,12 +296,45 @@ impl StateProof {
     /// more nodes than a key path can visit, or trailing bytes after the last
     /// node.
     pub fn decode(bytes: &[u8]) -> MptResult<Self> {
+        if bytes.len() > MAX_PROOF_WIRE_BYTES {
+            return Err(MptError::invalid(format!(
+                "proof wire size {} exceeds maximum {MAX_PROOF_WIRE_BYTES} bytes",
+                bytes.len()
+            )));
+        }
         let mut reader = MemoryReader::new(bytes);
         let key = reader.read_var_bytes(MAX_PROOF_KEY_BYTES)?;
-        let count = reader.read_var_int(MAX_PROOF_NODES as u64)?;
-        let mut nodes = Vec::with_capacity(count as usize);
+        let count = reader.read_var_int(MAX_PROOF_NODES as u64)? as usize;
+        if count == 0 {
+            return Err(MptError::invalid(format!(
+                "proof node count 0 is outside 1..={MAX_PROOF_NODES}"
+            )));
+        }
+        let mut nodes = Vec::with_capacity(count);
+        let mut oversized_non_branch = 0usize;
+        let mut total_node_bytes = 0usize;
         for _ in 0..count {
-            nodes.push(reader.read_var_bytes(MAX_PROOF_NODE_BYTES)?);
+            let node_len = reader.read_var_int(MAX_PROOF_NODE_BYTES as u64)? as usize;
+            if node_len == 0 {
+                return Err(MptError::invalid(format!(
+                    "proof node size is outside 1..={MAX_PROOF_NODE_BYTES} bytes"
+                )));
+            }
+            if node_len > BRANCH_NODE_BYTES {
+                oversized_non_branch += 1;
+                if oversized_non_branch > 1 {
+                    return Err(MptError::invalid(
+                        "proof carries more than one node larger than a branch node",
+                    ));
+                }
+            }
+            total_node_bytes = total_node_bytes.saturating_add(node_len);
+            if total_node_bytes > MAX_TOTAL_PROOF_NODE_BYTES {
+                return Err(MptError::invalid(format!(
+                    "total proof node size {total_node_bytes} exceeds maximum {MAX_TOTAL_PROOF_NODE_BYTES} bytes"
+                )));
+            }
+            nodes.push(reader.read_bytes(node_len)?);
         }
         if reader.position() != bytes.len() {
             return Err(MptError::invalid(

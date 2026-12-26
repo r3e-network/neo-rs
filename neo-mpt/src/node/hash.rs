@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 use super::super::error::MptResult;
 use super::super::node_type::NodeType;
 use super::super::profile::{MptProfile, MptProfileStage, MptProfileTimer};
@@ -269,23 +270,26 @@ impl Node {
 
     /// Zero-allocation stack computation of a node's canonical Hash256.
     fn compute_hash_no_alloc(&self, profile: Option<&MptProfile>) -> MptResult<UInt256> {
-        #[inline]
-        fn write_var_int_stack(value: u64, dst: &mut [u8]) -> usize {
-            if value < 0xFD {
-                dst[0] = value as u8;
-                1
-            } else if value <= 0xFFFF {
-                dst[0] = 0xFD;
-                dst[1..3].copy_from_slice(&(value as u16).to_le_bytes());
-                3
-            } else if value <= 0xFFFF_FFFF {
-                dst[0] = 0xFE;
-                dst[1..5].copy_from_slice(&(value as u32).to_le_bytes());
-                5
-            } else {
-                dst[0] = 0xFF;
-                dst[1..9].copy_from_slice(&value.to_le_bytes());
-                9
+        #[inline(always)]
+        unsafe fn write_var_int_ptr(value: u64, dst: *mut u8) -> usize {
+            // SAFETY: Caller guarantees `dst` has at least 9 writable bytes.
+            unsafe {
+                if value < 0xFD {
+                    dst.write(value as u8);
+                    1
+                } else if value <= 0xFFFF {
+                    dst.write(0xFD);
+                    core::ptr::write_unaligned(dst.add(1).cast::<u16>(), (value as u16).to_le());
+                    3
+                } else if value <= 0xFFFF_FFFF {
+                    dst.write(0xFE);
+                    core::ptr::write_unaligned(dst.add(1).cast::<u32>(), (value as u32).to_le());
+                    5
+                } else {
+                    dst.write(0xFF);
+                    core::ptr::write_unaligned(dst.add(1).cast::<u64>(), value.to_le());
+                    9
+                }
             }
         }
 
@@ -296,12 +300,17 @@ impl Node {
                 Ok(UInt256::from(Crypto::hash256(&[NodeType::Empty.to_byte()])))
             }
             NodeBody::Leaf(value) => {
-                let mut hdr = [0u8; 10];
-                hdr[0] = NodeType::LeafNode.to_byte();
-                let hdr_len = 1 + write_var_int_stack(value.len() as u64, &mut hdr[1..]);
+                let mut hdr = mem::MaybeUninit::<[u8; 10]>::uninit();
+                let base = hdr.as_mut_ptr().cast::<u8>();
+                // SAFETY: `hdr` has 10 writable bytes (`1` tag + at most `9` varint bytes).
+                let hdr_slice = unsafe {
+                    base.write(NodeType::LeafNode.to_byte());
+                    let hdr_len = 1 + write_var_int_ptr(value.len() as u64, base.add(1));
+                    core::slice::from_raw_parts(base, hdr_len)
+                };
                 let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
                 Ok(UInt256::from(Crypto::hash256_chunks(&[
-                    &hdr[..hdr_len],
+                    hdr_slice,
                     value.as_slice(),
                 ])))
             }
@@ -309,34 +318,39 @@ impl Node {
                 if let Some(next) = next
                     && key.len() <= super::MAX_KEY_LENGTH
                 {
-                    let mut buf = [0u8; 1 + 9 + super::MAX_KEY_LENGTH + 33];
-                    let mut pos = 0usize;
-                    buf[pos] = NodeType::ExtensionNode.to_byte();
-                    pos += 1;
-                    pos += write_var_int_stack(key.len() as u64, &mut buf[pos..]);
-                    buf[pos..pos + key.len()].copy_from_slice(key);
-                    pos += key.len();
-                    match next.node_type {
-                        NodeType::Empty => {
-                            buf[pos] = NodeType::Empty.to_byte();
-                            pos += 1;
+                    let mut buf =
+                        mem::MaybeUninit::<[u8; 1 + 9 + super::MAX_KEY_LENGTH + 33]>::uninit();
+                    let base = buf.as_mut_ptr().cast::<u8>();
+                    let child_hash = match &next.body {
+                        NodeBody::Empty => None,
+                        NodeBody::Hash(h) => Some(*h),
+                        NodeBody::Branch(_) | NodeBody::Extension { .. } | NodeBody::Leaf(_) => {
+                            Some(next.try_hash_profiled(profile)?)
                         }
-                        NodeType::HashNode => {
-                            buf[pos] = NodeType::HashNode.to_byte();
-                            pos += 1;
-                            buf[pos..pos + 32].copy_from_slice(next.hash().as_ref());
-                            pos += 32;
+                    };
+                    // SAFETY: `key.len() <= MAX_KEY_LENGTH`, so total written bytes
+                    // `<= 1 + 9 + MAX_KEY_LENGTH + 33 == buf.len()`.
+                    let encoded = unsafe {
+                        let mut p = base;
+                        p.write(NodeType::ExtensionNode.to_byte());
+                        p = p.add(1);
+                        p = p.add(write_var_int_ptr(key.len() as u64, p));
+                        if !key.is_empty() {
+                            core::ptr::copy_nonoverlapping(key.as_ptr(), p, key.len());
+                            p = p.add(key.len());
                         }
-                        _ => {
-                            let h = next.try_hash_profiled(profile)?;
-                            buf[pos] = NodeType::HashNode.to_byte();
-                            pos += 1;
-                            buf[pos..pos + 32].copy_from_slice(h.as_ref());
-                            pos += 32;
+                        if let Some(h) = child_hash {
+                            p.write(NodeType::HashNode.to_byte());
+                            core::ptr::copy_nonoverlapping(h.as_ref().as_ptr(), p.add(1), 32);
+                            p = p.add(33);
+                        } else {
+                            p.write(NodeType::Empty.to_byte());
+                            p = p.add(1);
                         }
-                    }
+                        core::slice::from_raw_parts(base, p.offset_from(base) as usize)
+                    };
                     let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-                    return Ok(UInt256::from(Crypto::hash256(&buf[..pos])));
+                    return Ok(UInt256::from(Crypto::hash256(encoded)));
                 }
                 let data = {
                     let _timer = MptProfileTimer::new(profile, MptProfileStage::Serialization);
@@ -346,38 +360,67 @@ impl Node {
                 Ok(UInt256::from(Crypto::hash256(&data)))
             }
             NodeBody::Branch(children) => {
-                let mut buf = [0u8; 1 + BRANCH_CHILD_COUNT * 33];
-                let mut pos = 0usize;
-                buf[pos] = NodeType::BranchNode.to_byte();
-                pos += 1;
+                let mut buf = mem::MaybeUninit::<[u8; 1 + BRANCH_CHILD_COUNT * 33]>::uninit();
+                let base = buf.as_mut_ptr().cast::<u8>();
+                let mut pos = 1usize;
+                // SAFETY: `buf` holds `1 + BRANCH_CHILD_COUNT * 33` bytes; writing 1 tag byte
+                // plus at most 33 bytes per child (`children.len() == BRANCH_CHILD_COUNT`)
+                // stays strictly in-bounds.
+                unsafe {
+                    base.write(NodeType::BranchNode.to_byte());
+                }
                 for slot in children {
                     if let Some(child) = slot.as_deref() {
-                        match child.node_type {
-                            NodeType::Empty => {
-                                buf[pos] = NodeType::Empty.to_byte();
+                        match &child.body {
+                            NodeBody::Empty => {
+                                // SAFETY: `pos < 1 + BRANCH_CHILD_COUNT * 33`.
+                                unsafe {
+                                    base.add(pos).write(NodeType::Empty.to_byte());
+                                }
                                 pos += 1;
                             }
-                            NodeType::HashNode => {
-                                buf[pos] = NodeType::HashNode.to_byte();
-                                pos += 1;
-                                buf[pos..pos + 32].copy_from_slice(child.hash().as_ref());
-                                pos += 32;
+                            NodeBody::Hash(h) => {
+                                // SAFETY: `pos + 33 <= 1 + BRANCH_CHILD_COUNT * 33`.
+                                unsafe {
+                                    let p = base.add(pos);
+                                    p.write(NodeType::HashNode.to_byte());
+                                    core::ptr::copy_nonoverlapping(
+                                        h.as_ref().as_ptr(),
+                                        p.add(1),
+                                        32,
+                                    );
+                                }
+                                pos += 33;
                             }
-                            _ => {
+                            NodeBody::Branch(_)
+                            | NodeBody::Extension { .. }
+                            | NodeBody::Leaf(_) => {
                                 let h = child.try_hash_profiled(profile)?;
-                                buf[pos] = NodeType::HashNode.to_byte();
-                                pos += 1;
-                                buf[pos..pos + 32].copy_from_slice(h.as_ref());
-                                pos += 32;
+                                // SAFETY: `pos + 33 <= 1 + BRANCH_CHILD_COUNT * 33`.
+                                unsafe {
+                                    let p = base.add(pos);
+                                    p.write(NodeType::HashNode.to_byte());
+                                    core::ptr::copy_nonoverlapping(
+                                        h.as_ref().as_ptr(),
+                                        p.add(1),
+                                        32,
+                                    );
+                                }
+                                pos += 33;
                             }
                         }
                     } else {
-                        buf[pos] = NodeType::Empty.to_byte();
+                        // SAFETY: `pos < 1 + BRANCH_CHILD_COUNT * 33`.
+                        unsafe {
+                            base.add(pos).write(NodeType::Empty.to_byte());
+                        }
                         pos += 1;
                     }
                 }
+                // SAFETY: `base[..pos]` was fully initialized above.
+                let encoded = unsafe { core::slice::from_raw_parts(base, pos) };
                 let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-                Ok(UInt256::from(Crypto::hash256(&buf[..pos])))
+                Ok(UInt256::from(Crypto::hash256(encoded)))
             }
         }
     }

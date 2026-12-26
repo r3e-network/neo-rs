@@ -180,6 +180,19 @@ pub struct StoreKeySpaceReport {
     pub groups: Vec<StoreKeySpace>,
 }
 
+/// Point-in-time read-only view over raw store bytes held for the duration of a
+/// single [`Store::with_consistent_raw_reader`] callback (e.g., an in-memory
+/// `RwLockReadGuard` avoiding MVCC snapshot registration write locks).
+pub trait ConsistentRawReader: Sync {
+    /// Passes the raw value bytes for `key` directly to `visitor` without allocation.
+    fn with_raw_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool;
+
+    /// Returns a monotonic view identity `(store_instance_id, version)` when available.
+    fn view_id(&self) -> Option<(usize, u64)> {
+        None
+    }
+}
+
 /// This interface provides methods for reading, writing from/to database.
 /// Developers should implement this interface to provide new storage engines for NEO.
 pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + Any {
@@ -191,6 +204,15 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     /// exhausted MDBX reader slots instead of panicking.
     fn try_snapshot(&self) -> crate::error::StorageResult<Arc<dyn StoreSnapshot>> {
         Ok(self.snapshot())
+    }
+
+    /// Runs `f` against a point-in-time consistent raw key/value reader without
+    /// allocating an `Arc<dyn StoreSnapshot>` or mutating MVCC registration tables.
+    ///
+    /// Returns `true` if the backend supports this fast path and invoked `f`, or
+    /// `false` if the caller should fall back to [`Self::try_snapshot`].
+    fn with_consistent_raw_reader(&self, _f: &mut dyn FnMut(&dyn ConsistentRawReader)) -> bool {
+        false
     }
 
     /// Passes the raw value bytes for `key` directly to `visitor` without

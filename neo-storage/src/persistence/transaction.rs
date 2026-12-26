@@ -60,9 +60,17 @@ impl StoreTransaction {
     /// Commits the transaction, returning ownership of `self` alongside the error
     /// on failure so callers can inspect the staged snapshot during rollback.
     pub fn commit_or_keep(mut self) -> Result<(), Box<(Self, super::data_cache::DataCacheError)>> {
-        // Keep the MVCC read pin alive across the commit attempt so a failed
-        // commit still returns an intact pre-commit snapshot to the caller.
-        match self.cache.try_commit() {
+        // In-memory stores with infallible owned-entry commits (`MemoryStore`)
+        // cannot fail mid-commit, so releasing our own exclusive read pin first
+        // avoids cloning the entire pre-commit undo log on every block.
+        let result = if self.cache.supports_infallible_owned_commit() {
+            self.cache.try_commit_releasing_read_pin()
+        } else {
+            // Keep the MVCC read pin alive across fallible disk commits so a
+            // failed commit still returns an intact pre-commit snapshot.
+            self.cache.try_commit()
+        };
+        match result {
             Ok(()) => Ok(()),
             Err(err) => Err(Box::new((self, err))),
         }

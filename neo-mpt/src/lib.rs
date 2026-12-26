@@ -4,7 +4,7 @@
 //! and `Trie` types together with the supporting serialization logic used
 //! throughout the Neo stack.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 /// Single-pass O(N) bottom-up canonical MPT builder (Staged Sync / Snap Sync)
 pub mod bottom_up;
@@ -24,6 +24,8 @@ pub mod profile;
 pub mod proof_cache;
 /// StateService wire format of state proofs (`getproof` / `verifyproof`)
 pub mod proof_wire;
+/// Zero-`Node` raw-byte MPT lookup and wire-encoded proof extraction
+pub mod raw_proof;
 /// MPT trie implementation
 pub mod trie;
 
@@ -48,5 +50,7 @@ pub use proof_cache::{
     CommittedRoot, PROOF_FORMAT_VERSION, ProofBundle, ProofCache, ProofCacheConfig, ProofCacheKey,
     ProofCacheNamespace, ProofCacheStats,
 };
-pub use proof_wire::{MAX_PROOF_KEY_BYTES, MAX_PROOF_NODE_BYTES, MAX_PROOF_NODES, StateProof};
+pub use proof_wire::{
+    BorrowedStateProof, MAX_PROOF_KEY_BYTES, MAX_PROOF_NODE_BYTES, MAX_PROOF_NODES, StateProof,
+};
 pub use trie::{Trie, TrieEntry, verify_proof};

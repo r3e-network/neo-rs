@@ -6,7 +6,7 @@
 #![allow(trivial_numeric_casts)]
 
 use super::codec::{
-    ALL_DATA_TABLES, DataTable, LEDGER_HASH_IDX_TABLE_NAME, LEDGER_TABLE_NAME,
+    ALL_DATA_TABLES, AlignedU32Key, DataTable, LEDGER_HASH_IDX_TABLE_NAME, LEDGER_TABLE_NAME,
     META_KEY_STATIC_HEAD, META_KEY_TIERING, META_KEY_VERSION, META_TABLE_NAME, MPT_TABLE_NAME,
     MdbxTables, OTHER_TABLE_NAME, SCHEMA_VERSION, STATE_TABLE_NAME, TAG_INLINE, TAG_STATIC_REF,
     TIERING_TAG_COLD_LEDGER_ONLY, TIERING_TAG_HYBRID, TIERING_TAG_INLINE_ONLY,
@@ -297,6 +297,12 @@ impl MdbxStore {
                 "height-gated cold segment pruning requires a database initialized and opened with TieringPolicy::ColdLedgerOnly",
             ));
         }
+        // Flush any unsynced MDBX `META_KEY_STATIC_HEAD` before advancing durable
+        // `seg_floor.meta` and unlinking segments; otherwise a crash before the
+        // next sync could leave `pruned_floor > committed_head.segment_id`.
+        if self.dirty_since_sync.load(Ordering::Acquire) {
+            self.try_flush_durable()?;
+        }
         self.static_files
             .prune_sealed_segments_before_height(keep_from_height)
     }
@@ -484,6 +490,12 @@ impl MdbxStore {
             }
 
             if cold_payloads.is_empty() {
+                // If earlier relaxed-profile commits left unsynced cold segments,
+                // flush them before a durable inline commit clears `dirty_since_sync`
+                // so MDBX never points to unsynced OS-cached cold segments.
+                if durable_commit && self.dirty_since_sync.load(Ordering::Acquire) {
+                    self.static_files.sync()?;
+                }
                 (Vec::new(), None, inline_total)
             } else {
                 let (refs, head) = self
@@ -524,10 +536,18 @@ impl MdbxStore {
             Ok(())
         })();
         if let Err(err) = db_write_result {
-            if new_static_head.is_some() {
-                let _ = self
+            if new_static_head.is_some()
+                && let Err(rb_err) = self
                     .static_files
-                    .rollback_uncommitted_tail(prev_static_head);
+                    .rollback_uncommitted_tail(prev_static_head)
+            {
+                tracing::error!(
+                    target: "neo::storage",
+                    path = %self.path.display(),
+                    error = %rb_err,
+                    commit_error = %err,
+                    "failed rolling back uncommitted StaticFileStore tail after MDBX commit failure"
+                );
             }
             return Err(err);
         }
@@ -652,7 +672,8 @@ impl MdbxStore {
         // so plain lexicographic order sorts `LedgerHashIdx` heights strictly ascending.
         spans.sort_by(|lhs, rhs| span_key(lhs).cmp(span_key(rhs)));
 
-        let mut mutations: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(spans.len());
+        let mut mutations: smallvec::SmallVec<[(&[u8], Option<&[u8]>); 64]> =
+            smallvec::SmallVec::with_capacity(spans.len());
         for span in spans.iter() {
             let key_slice = span_key(span);
             let val_opt = span.value_ptr.map(|ptr| {
@@ -797,7 +818,9 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
     fn contains(&self, key: &StorageKey) -> bool {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
         let txn_raw = txn.txn().0;
-        key.with_serialized_bytes(|raw| contains_logical_with_tables(txn_raw, self.tables, raw))
+        key.with_serialized_bytes(|raw| {
+            contains_logical_with_tables(txn_raw, self.tables, raw, &self.static_files)
+        })
     }
 
     fn find(
@@ -1030,7 +1053,7 @@ impl Store for MdbxStore {
         let mut grouped = std::collections::BTreeMap::<Vec<u8>, (u64, u64)>::new();
 
         for table in ALL_DATA_TABLES {
-            let cursor = ReadCursor::open(txn.txn().0, self.tables.dbi(table));
+            let mut cursor = ReadCursor::open(&txn, self.tables.dbi(table));
             let mut item = cursor.first();
             while let Some((phys_key, tagged)) = item {
                 let val_len = logical_value_len(tagged, &self.static_files)?;
@@ -1136,10 +1159,12 @@ impl Store for MdbxStore {
 
 impl Drop for MdbxStore {
     fn drop(&mut self) {
-        // Only the final handle owning the shared MDBX environment performs best-effort
-        // final sync when dirty writes remain (e.g., CatchUp/FastSync error paths).
+        // Only the final `MdbxStore` handle owning the shared MDBX environment performs
+        // best-effort final sync when dirty writes remain (e.g., CatchUp/FastSync error paths).
+        // Check `dirty_since_sync` (owned exclusively by `MdbxStore` handles) rather than `db`
+        // so a lingering `MdbxRangeIter` holding `Arc<Database>` never suppresses final sync.
         if self.read_only
-            || Arc::strong_count(&self.db) != 1
+            || Arc::strong_count(&self.dirty_since_sync) != 1
             || !self.dirty_since_sync.load(Ordering::Acquire)
         {
             return;
@@ -1739,7 +1764,7 @@ fn write_mutations_to_tables(
         TableAppendState::Unknown,
         TableAppendState::Unknown,
     ];
-    let mut key_scratch = [0u8; 4];
+    let mut key_scratch = AlignedU32Key::default();
     let mut next_cold_pos = 0usize;
 
     for (idx, (key, value)) in mutations.iter().enumerate() {
@@ -1841,6 +1866,14 @@ fn resolve_cursor_and_append<'a>(
         return Ok((cursor, can_append));
     }
 
+    // Post-genesis `State` (ContractManagement = -1 = 0xFFFFFFFF at max),
+    // `Ledger` (`PREFIX_CURRENT_BLOCK = 0x0C` above `0x05`/`0x0B`), and `Mpt`
+    // (`0xF2`/`0xF6` cursors above `0xF0`/`0xF1` nodes) have 0% `MDBX_APPEND`
+    // hit rate — skip the wasted rightmost B+Tree descent and `Vec<u8>` alloc.
+    if !matches!(table, DataTable::Other) {
+        return Ok((cursor, false));
+    }
+
     if matches!(append_states[tidx], TableAppendState::Unknown) {
         append_states[tidx] = match cursor.last_key_bytes()? {
             Some(prev) => TableAppendState::LastBytes(prev),
@@ -1908,7 +1941,7 @@ pub(crate) fn with_logical_with_tables<R>(
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
     let table = classify_data_key(logical_key);
-    let mut key_scratch = [0u8; 4];
+    let mut key_scratch = AlignedU32Key::default();
     let phys_key = encode_physical_key(table, logical_key, &mut key_scratch);
     with_raw_with_dbi(txn, tables.dbi(table), phys_key, static_files, f)
 }
@@ -1929,11 +1962,12 @@ pub(super) fn contains_logical_with_tables(
     txn: *mut mdbx_sys::MDBX_txn,
     tables: MdbxTables,
     logical_key: &[u8],
+    static_files: &StaticFileStore,
 ) -> bool {
     let table = classify_data_key(logical_key);
-    let mut key_scratch = [0u8; 4];
+    let mut key_scratch = AlignedU32Key::default();
     let phys_key = encode_physical_key(table, logical_key, &mut key_scratch);
-    contains_raw_with_dbi(txn, tables.dbi(table), phys_key)
+    contains_raw_with_dbi(txn, tables.dbi(table), phys_key, static_files)
 }
 
 /// Direct zero-copy point lookup via cached `MDBX_dbi` bypassing `open_table` / `CString`.
@@ -1976,23 +2010,13 @@ pub(crate) fn with_raw_with_dbi<R>(
                     None
                 }
                 Err(err) => {
-                    tracing::error!(
-                        target: "neo::storage",
-                        error = %err,
-                        "failed to decode MDBX tagged value; returning None"
-                    );
-                    None
+                    panic!("fatal MDBX tagged value corruption during point lookup: {err}");
                 }
             }
         }
         mdbx_sys::MDBX_NOTFOUND => None,
         other => {
-            tracing::error!(
-                target: "neo::storage",
-                rc = other,
-                "MDBX mdbx_get failed; returning None"
-            );
-            None
+            panic!("fatal MDBX mdbx_get error (rc={other}) during point lookup");
         }
     }
 }
@@ -2002,6 +2026,7 @@ fn contains_raw_with_dbi(
     txn: *mut mdbx_sys::MDBX_txn,
     dbi: mdbx_sys::MDBX_dbi,
     key: &[u8],
+    static_files: &StaticFileStore,
 ) -> bool {
     let key_val = mdbx_sys::MDBX_val {
         iov_len: key.len(),
@@ -2014,38 +2039,52 @@ fn contains_raw_with_dbi(
     // SAFETY: `txn` is an active transaction on `dbi`, and `key_val`/`data_val` stay valid for the call.
     let rc = unsafe { mdbx_sys::mdbx_get(txn, dbi, &key_val, &mut data_val) };
     match rc {
-        mdbx_sys::MDBX_SUCCESS => true,
+        mdbx_sys::MDBX_SUCCESS => {
+            if data_val.iov_len == 1 + StaticFileRef::ENCODED_SIZE {
+                // SAFETY: `mdbx_get` returned `MDBX_SUCCESS` with `iov_len` readable bytes
+                // valid for the lifetime of `txn`.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(data_val.iov_base as *const u8, data_val.iov_len)
+                };
+                if slice[0] == TAG_STATIC_REF
+                    && let Some(ptr) = StaticFileRef::decode(&slice[1..])
+                {
+                    return ptr.segment_id >= static_files.pruned_floor();
+                }
+            }
+            true
+        }
         mdbx_sys::MDBX_NOTFOUND => false,
         other => {
-            tracing::error!(
-                target: "neo::storage",
-                rc = other,
-                "MDBX mdbx_get(contains) failed; returning false"
-            );
-            false
+            panic!("fatal MDBX mdbx_get(contains) error (rc={other})");
         }
     }
 }
 
-/// Reusable zero-copy RO B+Tree cursor over a cached `MDBX_dbi`, avoiding
-/// per-seek `open_table` / `CString` catalog lookups.
-pub(crate) struct ReadCursor {
+/// Reusable zero-copy RO B+Tree cursor over a cached `MDBX_dbi`, lifetime-bound
+/// to its enclosing RO transaction to prevent outliving the transaction.
+pub(crate) struct ReadCursor<'txn> {
     raw: *mut mdbx_sys::MDBX_cursor,
+    _txn: std::marker::PhantomData<&'txn ()>,
 }
 
-impl ReadCursor {
+impl<'txn> ReadCursor<'txn> {
     #[inline]
-    pub(crate) fn open(txn: *mut mdbx_sys::MDBX_txn, dbi: mdbx_sys::MDBX_dbi) -> Self {
-        Self::try_open(txn, dbi).unwrap_or_else(|| Self {
-            raw: std::ptr::null_mut(),
-        })
+    pub(crate) fn open(
+        txn: &'txn Transaction<'_, RO, MdbxMapMode>,
+        dbi: mdbx_sys::MDBX_dbi,
+    ) -> Self {
+        Self::try_open(txn, dbi).expect("fatal MDBX mdbx_cursor_open(RO) error during range scan")
     }
 
     #[inline]
-    pub(crate) fn try_open(txn: *mut mdbx_sys::MDBX_txn, dbi: mdbx_sys::MDBX_dbi) -> Option<Self> {
+    pub(crate) fn try_open(
+        txn: &'txn Transaction<'_, RO, MdbxMapMode>,
+        dbi: mdbx_sys::MDBX_dbi,
+    ) -> Option<Self> {
         let mut cursor: *mut mdbx_sys::MDBX_cursor = std::ptr::null_mut();
         // SAFETY: `txn` is an active RO transaction on live `dbi`.
-        let rc = unsafe { mdbx_sys::mdbx_cursor_open(txn, dbi, &mut cursor) };
+        let rc = unsafe { mdbx_sys::mdbx_cursor_open(txn.txn().0, dbi, &mut cursor) };
         if rc != mdbx_sys::MDBX_SUCCESS || cursor.is_null() {
             tracing::error!(
                 target: "neo::storage",
@@ -2054,12 +2093,15 @@ impl ReadCursor {
             );
             return None;
         }
-        Some(Self { raw: cursor })
+        Some(Self {
+            raw: cursor,
+            _txn: std::marker::PhantomData,
+        })
     }
 
     #[inline]
     fn get_op(
-        &self,
+        &mut self,
         mut key_val: mdbx_sys::MDBX_val,
         op: mdbx_sys::MDBX_cursor_op,
     ) -> Option<(&[u8], &[u8])> {
@@ -2071,7 +2113,7 @@ impl ReadCursor {
             iov_base: std::ptr::null_mut(),
         };
         // SAFETY: `self.raw` is open for the enclosing RO txn; returned slices
-        // point to immutable mmap pages valid until this cursor drops.
+        // point to immutable mmap pages valid until this cursor advances or drops.
         let rc = unsafe { mdbx_sys::mdbx_cursor_get(self.raw, &mut key_val, &mut data_val, op) };
         match rc {
             // SAFETY: `mdbx_cursor_get` succeeded, so `key_val` and `data_val`
@@ -2091,18 +2133,13 @@ impl ReadCursor {
             },
             mdbx_sys::MDBX_NOTFOUND => None,
             other => {
-                tracing::error!(
-                    target: "neo::storage",
-                    rc = other,
-                    "MDBX mdbx_cursor_get failed"
-                );
-                None
+                panic!("fatal MDBX mdbx_cursor_get error (rc={other}) during scan");
             }
         }
     }
 
     #[inline]
-    pub(crate) fn first(&self) -> Option<(&[u8], &[u8])> {
+    pub(crate) fn first(&mut self) -> Option<(&[u8], &[u8])> {
         self.get_op(
             mdbx_sys::MDBX_val {
                 iov_len: 0,
@@ -2113,7 +2150,7 @@ impl ReadCursor {
     }
 
     #[inline]
-    pub(crate) fn last(&self) -> Option<(&[u8], &[u8])> {
+    pub(crate) fn last(&mut self) -> Option<(&[u8], &[u8])> {
         self.get_op(
             mdbx_sys::MDBX_val {
                 iov_len: 0,
@@ -2124,7 +2161,7 @@ impl ReadCursor {
     }
 
     #[inline]
-    pub(crate) fn next(&self) -> Option<(&[u8], &[u8])> {
+    pub(crate) fn next(&mut self) -> Option<(&[u8], &[u8])> {
         self.get_op(
             mdbx_sys::MDBX_val {
                 iov_len: 0,
@@ -2135,7 +2172,7 @@ impl ReadCursor {
     }
 
     #[inline]
-    pub(crate) fn prev(&self) -> Option<(&[u8], &[u8])> {
+    pub(crate) fn prev(&mut self) -> Option<(&[u8], &[u8])> {
         self.get_op(
             mdbx_sys::MDBX_val {
                 iov_len: 0,
@@ -2146,7 +2183,7 @@ impl ReadCursor {
     }
 
     #[inline]
-    pub(crate) fn set_range(&self, key: &[u8]) -> Option<(&[u8], &[u8])> {
+    pub(crate) fn set_range(&mut self, key: &[u8]) -> Option<(&[u8], &[u8])> {
         self.get_op(
             mdbx_sys::MDBX_val {
                 iov_len: key.len(),
@@ -2157,7 +2194,7 @@ impl ReadCursor {
     }
 }
 
-impl Drop for ReadCursor {
+impl Drop for ReadCursor<'_> {
     #[inline]
     fn drop(&mut self) {
         if !self.raw.is_null() {
@@ -2194,7 +2231,7 @@ fn seek_table_chunk(
         return (Vec::new(), true);
     }
     let prefix = prefix.filter(|p| !p.is_empty());
-    let cursor = ReadCursor::open(txn.txn().0, dbi);
+    let mut cursor = ReadCursor::open(txn, dbi);
     let mut rows = Vec::with_capacity(limit.min(64));
     let mut exhausted = false;
 
@@ -2214,7 +2251,10 @@ fn seek_table_chunk(
             let mut item = if table == DataTable::LedgerHashIdx {
                 match seek_logical {
                     Some(b) => match hash_idx_lower_inclusive(b) {
-                        Some(h) => cursor.set_range(&h.to_ne_bytes()),
+                        Some(h) => {
+                            let aligned_key = AlignedU32Key::from_u32_ne(h);
+                            cursor.set_range(aligned_key.as_bytes())
+                        }
                         None => return (Vec::new(), true),
                     },
                     None => cursor.first(),
@@ -2270,13 +2310,7 @@ fn seek_table_chunk(
                         continue;
                     }
                     Err(err) => {
-                        tracing::error!(
-                            target: "neo::storage",
-                            error = %err,
-                            "skipping corrupt MDBX entry during forward scan"
-                        );
-                        item = cursor.next();
-                        continue;
+                        panic!("fatal MDBX entry corruption during forward scan: {err}");
                     }
                 };
                 if let Some(key) = match_vec {
@@ -2315,7 +2349,8 @@ fn seek_table_chunk(
                         None => return (Vec::new(), true),
                         Some(None) => cursor.last(),
                         Some(Some(uh)) => {
-                            if cursor.set_range(&uh.to_ne_bytes()).is_some() {
+                            let aligned_key = AlignedU32Key::from_u32_ne(uh);
+                            if cursor.set_range(aligned_key.as_bytes()).is_some() {
                                 cursor.prev()
                             } else {
                                 cursor.last()
@@ -2386,13 +2421,7 @@ fn seek_table_chunk(
                         continue;
                     }
                     Err(err) => {
-                        tracing::error!(
-                            target: "neo::storage",
-                            error = %err,
-                            "skipping corrupt MDBX entry during backward scan"
-                        );
-                        item = cursor.prev();
-                        continue;
+                        panic!("fatal MDBX entry corruption during backward scan: {err}");
                     }
                 };
                 if let Some(key) = match_vec {

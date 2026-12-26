@@ -328,6 +328,11 @@ impl FlatHistoryStore {
                 file.set_len(expected_len).map_err(|e| {
                     StorageError::io(format!("truncate flat history index tail: {e}"))
                 })?;
+            } else if actual_len < expected_len {
+                return Err(StorageError::backend(format!(
+                    "flat history index truncated: expected at least {expected_len} bytes for next_height {}, found {actual_len}",
+                    head_meta.next_height
+                )));
             }
             Some(file)
         };
@@ -388,52 +393,68 @@ impl FlatHistoryStore {
                 StorageError::invalid_operation("flat history height overflowed u32::MAX")
             })?;
         }
-        let prev_seg = self.segments.active_segment_id();
+        let prev_head = self.segments.current_head();
+        let prev_seg = prev_head.segment_id;
         let slices: Vec<&[u8]> = encoded_bufs.iter().map(Vec::as_slice).collect();
         let (refs, new_head) = self.segments.append_batch(&slices, durable)?;
 
+        let first_height = records[0].height;
+        let slot_offset = u64::from(first_height).saturating_mul(INDEX_ENTRY_BYTES);
+        let commit_result: StorageResult<()> = (|| {
+            let mut idx_buf = Vec::with_capacity(records.len() * StaticFileRef::ENCODED_SIZE);
+            for ptr in &refs {
+                idx_buf.extend_from_slice(&ptr.encode());
+            }
+            let index_file = writer.index_file.as_mut().ok_or_else(|| {
+                StorageError::invalid_operation(
+                    "flat history index handle missing in writable mode",
+                )
+            })?;
+            index_file
+                .seek(SeekFrom::Start(slot_offset))
+                .map_err(|e| StorageError::io(format!("seek flat history index: {e}")))?;
+            index_file
+                .write_all(&idx_buf)
+                .map_err(|e| StorageError::io(format!("write flat history index: {e}")))?;
+            if durable {
+                index_file
+                    .sync_data()
+                    .map_err(|e| StorageError::io(format!("sync flat history index: {e}")))?;
+            }
+
+            if durable {
+                let meta = HistoryHeadMeta {
+                    next_height: expected,
+                    static_head: new_head,
+                };
+                write_head_meta_atomic(&self.meta_path, meta, true)?;
+                writer.meta_dirty = false;
+            } else {
+                writer.meta_dirty = true;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = commit_result {
+            let _ = self.segments.rollback_uncommitted_tail(prev_head);
+            if let Some(ref mut index_file) = writer.index_file {
+                let _ = index_file.set_len(slot_offset);
+            }
+            return Err(err);
+        }
+
+        // Record rolled-over segment max heights only after index + head metadata
+        // commit succeeds, so a rolled-back batch can never leave stale `seg_heights.meta`.
         let mut last_seg = prev_seg;
         for (record, ptr) in records.iter().zip(refs.iter()) {
             if ptr.segment_id > last_seg
                 && let Some(prev_max) = record.height.checked_sub(1)
             {
-                self.segments
-                    .record_segment_max_height(last_seg, prev_max)?;
+                let _ = self.segments.record_segment_max_height(last_seg, prev_max);
             }
             last_seg = ptr.segment_id;
         }
 
-        let first_height = records[0].height;
-        let slot_offset = u64::from(first_height).saturating_mul(INDEX_ENTRY_BYTES);
-        let mut idx_buf = Vec::with_capacity(records.len() * StaticFileRef::ENCODED_SIZE);
-        for ptr in &refs {
-            idx_buf.extend_from_slice(&ptr.encode());
-        }
-        let index_file = writer.index_file.as_mut().ok_or_else(|| {
-            StorageError::invalid_operation("flat history index handle missing in writable mode")
-        })?;
-        index_file
-            .seek(SeekFrom::Start(slot_offset))
-            .map_err(|e| StorageError::io(format!("seek flat history index: {e}")))?;
-        index_file
-            .write_all(&idx_buf)
-            .map_err(|e| StorageError::io(format!("write flat history index: {e}")))?;
-        if durable {
-            index_file
-                .sync_data()
-                .map_err(|e| StorageError::io(format!("sync flat history index: {e}")))?;
-        }
-
-        if durable {
-            let meta = HistoryHeadMeta {
-                next_height: expected,
-                static_head: new_head,
-            };
-            write_head_meta_atomic(&self.meta_path, meta, true)?;
-            writer.meta_dirty = false;
-        } else {
-            writer.meta_dirty = true;
-        }
         self.segments.commit_sealed_segments();
         writer.next_height = expected;
         Ok(())
@@ -469,6 +490,11 @@ impl FlatHistoryStore {
     /// Prunes sealed flat-history segments whose indexed maximum block height is
     /// strictly below `keep_from_height`, returning `(segments_removed, bytes_reclaimed)`.
     pub fn prune_before_height(&self, keep_from_height: u32) -> StorageResult<(usize, u64)> {
+        // Ensure `history_head.meta` on disk reflects the latest committed head
+        // before durably advancing `seg_floor.meta` and unlinking segments.
+        if self.writer.lock().meta_dirty {
+            self.sync_durable()?;
+        }
         self.segments
             .prune_sealed_segments_before_height(keep_from_height)
     }
@@ -567,8 +593,16 @@ impl FlatHistoryStore {
         if target_height == from_height {
             return Ok((expected_tip_root, Vec::new()));
         }
+        // Deduplicate reverse deltas while walking backward (last-write-wins in
+        // reverse order keeps each key's earliest pre-image, so hot keys are
+        // applied to the trie at most once) and bound total unique ops & bytes
+        // to protect RPC workers from CPU/RAM exhaustion.
+        const MAX_ROLLBACK_UNIQUE_OPS: usize = 250_000;
+        const MAX_ROLLBACK_BYTES: usize = 64 * 1024 * 1024;
         let mut expected_root = expected_tip_root;
-        let mut ops = Vec::new();
+        let mut dedup: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+        let mut total_bytes: usize = 0;
         let mut height = from_height;
         while height > target_height {
             let record = self.read_block(height)?.ok_or_else(|| {
@@ -581,10 +615,35 @@ impl FlatHistoryStore {
                     "flat history root chain broken at height {height}"
                 )));
             }
-            ops.extend(record.reverse_changes);
+            for (k, v) in record.reverse_changes {
+                let new_val_len = v.as_ref().map_or(0, Vec::len);
+                if let Some(prev) = dedup.get_mut(&k) {
+                    let old_val_len = prev.as_ref().map_or(0, Vec::len);
+                    total_bytes = total_bytes
+                        .saturating_sub(old_val_len)
+                        .saturating_add(new_val_len);
+                    *prev = v;
+                } else {
+                    if dedup.len() >= MAX_ROLLBACK_UNIQUE_OPS {
+                        return Err(StorageError::invalid_operation(
+                            "flat history rollback exceeded maximum unique key limit",
+                        ));
+                    }
+                    total_bytes = total_bytes
+                        .saturating_add(k.len())
+                        .saturating_add(new_val_len);
+                    dedup.insert(k, v);
+                }
+                if total_bytes > MAX_ROLLBACK_BYTES {
+                    return Err(StorageError::invalid_operation(
+                        "flat history rollback exceeded maximum memory budget",
+                    ));
+                }
+            }
             expected_root = record.prev_root;
             height -= 1;
         }
+        let ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = dedup.into_iter().collect();
         Ok((expected_root, ops))
     }
 
@@ -607,12 +666,21 @@ impl Drop for FlatHistoryStore {
         }
         let mut writer = self.writer.lock();
         if writer.meta_dirty {
-            let meta = HistoryHeadMeta {
-                next_height: writer.next_height,
-                static_head: self.segments.current_head(),
-            };
-            let _ = write_head_meta_atomic(&self.meta_path, meta, false);
-            writer.meta_dirty = false;
+            // Flush segments and index before publishing `history_head.meta` so
+            // metadata can never advance ahead of unsynced segment/index bytes.
+            if self.segments.sync().is_ok()
+                && writer
+                    .index_file
+                    .as_ref()
+                    .is_none_or(|file| file.sync_data().is_ok())
+            {
+                let meta = HistoryHeadMeta {
+                    next_height: writer.next_height,
+                    static_head: self.segments.current_head(),
+                };
+                let _ = write_head_meta_atomic(&self.meta_path, meta, true);
+                writer.meta_dirty = false;
+            }
         }
     }
 }
@@ -682,15 +750,17 @@ mod tests {
         };
         assert!(store.append_block(&bad, true).is_err());
 
-        // Rollback from height 5 back to height 2 collects heights 5, 4, 3 in reverse order.
+        // Rollback from height 5 back to height 2 collects heights 5, 4, 3 in reverse order,
+        // deduplicated deterministically by sorted key (keeping earliest pre-image per key).
         let (target_root, ops) = store
             .collect_rollback_ops(5, 2, root(6))
             .expect("collect rollback");
         assert_eq!(target_root, root(3));
-        assert_eq!(ops.len(), 6);
-        assert_eq!(ops[0].0, vec![0x01, 5]);
-        assert_eq!(ops[2].0, vec![0x01, 4]);
-        assert_eq!(ops[4].0, vec![0x01, 3]);
+        assert_eq!(ops.len(), 4);
+        assert_eq!(ops[0], (vec![0x01, 3], None));
+        assert_eq!(ops[1], (vec![0x01, 4], None));
+        assert_eq!(ops[2], (vec![0x01, 5], None));
+        assert_eq!(ops[3], (vec![0x02], Some(vec![3; 8])));
 
         // Mismatched tip root must fail closed.
         assert!(store.collect_rollback_ops(5, 2, root(99)).is_err());

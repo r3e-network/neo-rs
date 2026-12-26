@@ -510,24 +510,37 @@ impl PersistenceDataCache {
             return Ok(());
         }
         let observer = self.current_access_observer();
-        let mut state = self.shared.inner.write();
-        state.dictionary.reserve(N);
-        for (key, value, existed) in entries {
-            let contract_id = key.id;
-            if let Some(ref obs) = observer {
-                obs.on_write(&key);
+        let mut written_keys = if observer.is_some() {
+            Vec::with_capacity(N)
+        } else {
+            Vec::new()
+        };
+        {
+            let mut state = self.shared.inner.write();
+            state.dictionary.reserve(N);
+            for (key, value, existed) in entries {
+                let contract_id = key.id;
+                let notify_key = observer.as_ref().map(|_| key.clone());
+                let item = StorageItem::from_bytes(value);
+                let result = if existed {
+                    Self::apply_update_in_state(&mut state, key, item)
+                } else {
+                    Self::apply_add_in_state(&mut state, key, item)
+                };
+                result?;
+                if let Some(k) = notify_key {
+                    written_keys.push(k);
+                }
+                self.shared
+                    .dictionary_non_empty
+                    .store(true, Ordering::Release);
+                self.mark_pending_contract_write(contract_id);
             }
-            let item = StorageItem::from_bytes(value);
-            let result = if existed {
-                Self::apply_update_in_state(&mut state, key, item)
-            } else {
-                Self::apply_add_in_state(&mut state, key, item)
-            };
-            result?;
-            self.shared
-                .dictionary_non_empty
-                .store(true, Ordering::Release);
-            self.mark_pending_contract_write(contract_id);
+        }
+        if let Some(obs) = observer {
+            for key in &written_keys {
+                obs.on_write(key);
+            }
         }
         Ok(())
     }
@@ -902,35 +915,50 @@ impl PersistenceDataCache {
         if self.commit_parent.is_some() {
             return self.try_delete(&key);
         }
-        let mut state = self.shared.inner.write();
-        if !state.live_cells.is_empty() {
-            state.live_cells.remove(&key);
+        if let Some(ref hot) = self.hot_key_cache {
+            hot.invalidate(&key);
         }
-        let current_state = state.dictionary.get(&key).map(|t| t.state);
-        match current_state {
-            Some(TrackState::Added) => {
-                state.dictionary.remove(&key);
-                if state.dictionary.is_empty() {
+        let notify_key = if self.has_access_observer.load(Ordering::Relaxed) {
+            Some(key.clone())
+        } else {
+            None
+        };
+        {
+            let mut state = self.shared.inner.write();
+            if !state.live_cells.is_empty() {
+                state.live_cells.remove(&key);
+            }
+            let current_state = state.dictionary.get(&key).map(|t| t.state);
+            match current_state {
+                Some(TrackState::Added) => {
+                    state.dictionary.remove(&key);
+                    if state.dictionary.is_empty() {
+                        self.shared
+                            .dictionary_non_empty
+                            .store(false, Ordering::Release);
+                    }
+                }
+                Some(TrackState::Deleted) => {}
+                Some(TrackState::Changed | TrackState::None | TrackState::NotFound) | None => {
+                    let contract_id = key.id;
+                    if contract_id == i32::MIN {
+                        state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(&key);
+                    }
+                    state.dictionary.insert(
+                        key,
+                        Trackable::new(StorageItem::default(), TrackState::Deleted),
+                    );
                     self.shared
                         .dictionary_non_empty
-                        .store(false, Ordering::Release);
+                        .store(true, Ordering::Release);
+                    self.mark_pending_contract_write(contract_id);
                 }
             }
-            Some(TrackState::Deleted) => {}
-            Some(TrackState::Changed | TrackState::None | TrackState::NotFound) | None => {
-                let contract_id = key.id;
-                if contract_id == i32::MIN {
-                    state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(&key);
-                }
-                state.dictionary.insert(
-                    key,
-                    Trackable::new(StorageItem::default(), TrackState::Deleted),
-                );
-                self.shared
-                    .dictionary_non_empty
-                    .store(true, Ordering::Release);
-                self.mark_pending_contract_write(contract_id);
-            }
+        }
+        if let Some(k) = notify_key
+            && let Some(obs) = self.current_access_observer()
+        {
+            obs.on_write(&k);
         }
         Ok(())
     }

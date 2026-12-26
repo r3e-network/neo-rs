@@ -68,9 +68,14 @@ impl HotKeyCacheStatsSnapshot {
 
 /// Cache-line-aligned shard preventing false sharing of lock words and counters
 /// across concurrent RPC / Block-STM reader threads.
+struct ShardState {
+    generation: u64,
+    lru: LruCache<StorageKey, StorageItem, FastStorageHashBuilder>,
+}
+
 #[repr(align(64))]
 struct HotKeyShard {
-    lru: RwLock<LruCache<StorageKey, StorageItem, FastStorageHashBuilder>>,
+    state: RwLock<ShardState>,
     len: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -81,10 +86,13 @@ struct HotKeyShard {
 impl HotKeyShard {
     fn new(shard_capacity: usize) -> Self {
         Self {
-            lru: RwLock::new(LruCache::with_hasher(
-                NonZeroUsize::new(shard_capacity).expect("shard capacity is at least one"),
-                FastStorageHashBuilder,
-            )),
+            state: RwLock::new(ShardState {
+                generation: 0,
+                lru: LruCache::with_hasher(
+                    NonZeroUsize::new(shard_capacity).expect("shard capacity is at least one"),
+                    FastStorageHashBuilder,
+                ),
+            }),
             len: AtomicUsize::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -142,54 +150,106 @@ impl HotKeyCache {
         }
     }
 
-    /// Ensures the cache is scoped to `generation`, clearing all shards when
-    /// the backing store's committed state generation advances.
+    /// Ensures the cache is scoped to at least `generation`, invalidating any
+    /// shards holding entries from an earlier store generation.
+    ///
+    /// Strictly monotonic: a lagging reader calling `ensure_generation(old)`
+    /// after another thread advanced to `new > old` never rewinds the global
+    /// generation or clobbers shards already at `new`.
     pub fn ensure_generation(&self, generation: u64) {
-        let current = self.generation.load(Ordering::Acquire);
-        if current == generation {
-            return;
+        let mut current = self.generation.load(Ordering::Acquire);
+        loop {
+            if current >= generation {
+                return;
+            }
+            match self.generation.compare_exchange_weak(
+                current,
+                generation,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
-        if self
-            .generation
-            .compare_exchange(current, generation, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            for shard in &self.shards {
-                shard.lru.write().clear();
+        for shard in &self.shards {
+            let mut guard = shard.state.write();
+            if guard.generation < generation {
+                guard.lru.clear();
+                guard.generation = generation;
                 shard.len.store(0, Ordering::Release);
             }
         }
     }
 
+    /// Returns the generation this cache is currently scoped to.
+    #[must_use]
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     /// Looks a committed item up under a shared reader lock, opportunistically
     /// promoting every 16th hit without blocking concurrent readers.
     pub fn get(&self, key: &StorageKey) -> Option<StorageItem> {
+        let target_gen = self.generation.load(Ordering::Acquire);
         let shard = &self.shards[self.shard_index(key)];
         if shard.len.load(Ordering::Acquire) == 0 {
             shard.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let hit = shard.lru.read().peek(key).cloned();
+        let hit = {
+            let guard = shard.state.read();
+            if guard.generation != target_gen {
+                None
+            } else {
+                guard.lru.peek(key).cloned()
+            }
+        };
         let Some(item) = hit else {
             shard.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
         let prev_hits = shard.hits.fetch_add(1, Ordering::Relaxed);
         if prev_hits.trailing_zeros() >= 4
-            && let Some(mut guard) = shard.lru.try_write()
+            && let Some(mut guard) = shard.state.try_write()
+            && guard.generation == target_gen
         {
-            let _ = guard.get(key);
+            let _ = guard.lru.get(key);
         }
         Some(item)
     }
 
-    /// Retains a committed item read from backing storage.
+    /// Retains a committed item read from backing storage under the cache's
+    /// current generation.
     pub fn insert(&self, key: StorageKey, item: StorageItem) {
+        let expected_gen = self.generation.load(Ordering::Acquire);
+        self.insert_for_generation(expected_gen, key, item);
+    }
+
+    /// Retains a committed item only if the cache is still scoped to
+    /// `expected_gen`, preventing stale pre-commit reads from poisoning a newer
+    /// generation. Returns `true` iff the entry was retained in the hot cache.
+    pub fn insert_for_generation(
+        &self,
+        expected_gen: u64,
+        key: StorageKey,
+        item: StorageItem,
+    ) -> bool {
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
         let shard = &self.shards[self.shard_index(&key)];
-        let mut guard = shard.lru.write();
-        let prev_len = guard.len();
-        let displaced = guard.push(key, item);
-        let new_len = guard.len();
+        let mut guard = shard.state.write();
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        if guard.generation != expected_gen {
+            guard.lru.clear();
+            guard.generation = expected_gen;
+        }
+        let prev_len = guard.lru.len();
+        let displaced = guard.lru.push(key, item);
+        let new_len = guard.lru.len();
         drop(guard);
         if new_len != prev_len {
             shard.len.store(new_len, Ordering::Release);
@@ -197,6 +257,7 @@ impl HotKeyCache {
         if displaced.is_some() && new_len == prev_len {
             shard.evictions.fetch_add(1, Ordering::Relaxed);
         }
+        true
     }
 
     /// Drops a key because the current execution wrote it.
@@ -205,9 +266,9 @@ impl HotKeyCache {
         if shard.len.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut guard = shard.lru.write();
-        let removed = guard.pop(key);
-        let new_len = guard.len();
+        let mut guard = shard.state.write();
+        let removed = guard.lru.pop(key);
+        let new_len = guard.lru.len();
         drop(guard);
         if removed.is_some() {
             shard.len.store(new_len, Ordering::Release);
@@ -218,7 +279,8 @@ impl HotKeyCache {
     /// Drops every retained entry.
     pub fn clear(&self) {
         for shard in &self.shards {
-            shard.lru.write().clear();
+            let mut guard = shard.state.write();
+            guard.lru.clear();
             shard.len.store(0, Ordering::Release);
         }
     }

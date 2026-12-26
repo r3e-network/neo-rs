@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Path-addressed (pruned) Merkle Patricia Trie (`full_state = false`).
 //!
 //! Unlike hash-addressed [`Trie`](super::Trie) (which persists nodes under
@@ -22,7 +23,7 @@
 //!   their physical key prefix, keeping B+Tree (`MDBX`) reads and writes
 //!   tightly clustered.
 
-use super::cache::{GlobalNodeCache, MptEncodedPathNodes, MptStoreSnapshot};
+use super::cache::{GlobalNodeCache, MptEncodedPathNodes, MptScratch, MptStoreSnapshot};
 use super::error::{MptError, MptResult};
 use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VALUE_LENGTH, Node};
 use super::node_type::NodeType;
@@ -70,6 +71,32 @@ fn with_path_node_key<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     } else {
         let key = path_node_key(path);
         f(&key)
+    }
+}
+
+/// Zero-cost wrapper enforcing `PathTrie::verify_on_load` at every recursive
+/// `resolve_at` call without threading extra arguments across recursion frames.
+struct VerifyGate<'a, S>(&'a S, bool);
+
+impl<S: MptStoreSnapshot> MptStoreSnapshot for VerifyGate<'_, S> {
+    #[inline]
+    fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
+        self.0.try_get(key)
+    }
+
+    #[inline]
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()> {
+        self.0.put(key, value)
+    }
+
+    #[inline]
+    fn delete(&self, key: Vec<u8>) -> MptResult<()> {
+        self.0.delete(key)
+    }
+
+    #[inline]
+    fn verify_path_node_hash_on_load(&self) -> bool {
+        self.1 && self.0.verify_path_node_hash_on_load()
     }
 }
 
@@ -130,6 +157,81 @@ where
             profile: None,
             verify_on_load: true,
         }
+    }
+
+    /// Creates a path-addressed trie starting from an existing in-memory `root`
+    /// node while reusing scratch buffers from `scratch` across consecutive commits.
+    #[must_use]
+    pub fn from_root_node_and_scratch(store: Arc<S>, root: Node, scratch: &mut MptScratch) -> Self {
+        let mut pending_deletes = std::mem::take(&mut scratch.path_pending_deletes);
+        pending_deletes.clear();
+        let mut encoded_writes = std::mem::take(&mut scratch.path_encoded_writes);
+        encoded_writes.clear();
+        Self {
+            store,
+            root,
+            node_cache: None,
+            pending_deletes,
+            encoded_writes,
+            profile: None,
+            verify_on_load: true,
+        }
+    }
+
+    /// Consumes this trie, returning its in-memory root [`Node`] while recycling
+    /// its scratch allocations into `scratch`.
+    #[inline]
+    pub fn into_root_and_scratch(mut self, scratch: &mut MptScratch) -> Node {
+        self.pending_deletes.clear();
+        self.encoded_writes.clear();
+        scratch.path_pending_deletes = self.pending_deletes;
+        scratch.path_encoded_writes = self.encoded_writes;
+        self.root
+    }
+
+    /// Flushes all dirty `[0xf1, path...]` nodes and deletions directly into
+    /// caller-owned raw store entry buffers prefixed by `key_prefix` (e.g.
+    /// `[STATE_ROOT_STORAGE_ID(4), PREFIX_TRIE_NODE(1)]`), bypassing store
+    /// snapshot staging and `StorageKey`/`StorageItem` boxing.
+    pub fn flush_dirty_into_raw_entries(
+        &mut self,
+        key_prefix: &[u8],
+        entries_out: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) -> MptResult<UInt256> {
+        let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::Commit);
+        self.encoded_writes.clear();
+        let mut cur_path = NibblePathBuf::new();
+        let root_hash = if self.root.is_empty() {
+            UInt256::zero()
+        } else if self.root.is_dirty() {
+            let _hash_timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::Hash);
+            Self::flush_dirty_node(
+                &mut self.root,
+                &mut cur_path,
+                &mut self.pending_deletes,
+                self.profile.as_deref(),
+                &mut self.encoded_writes,
+            )?
+        } else {
+            self.root.hash()
+        };
+
+        entries_out.reserve(self.pending_deletes.len() + self.encoded_writes.len());
+        for path in self.pending_deletes.drain() {
+            let mut key = Vec::with_capacity(key_prefix.len() + 1 + path.len());
+            key.extend_from_slice(key_prefix);
+            key.push(PATH_NODE_KEY_PREFIX);
+            key.extend_from_slice(&path);
+            entries_out.push((key, None));
+        }
+        for (mpt_key, encoded_val) in self.encoded_writes.iter() {
+            let mut key = Vec::with_capacity(key_prefix.len() + mpt_key.len());
+            key.extend_from_slice(key_prefix);
+            key.extend_from_slice(mpt_key);
+            entries_out.push((key, Some(encoded_val.to_vec())));
+        }
+        self.encoded_writes.clear();
+        Ok(root_hash)
     }
 
     /// Attaches an optional bounded compact-node cache used when resolving
@@ -230,8 +332,9 @@ where
         let rem = encode_lookup_key_into(key, &mut nibbles_buf)?;
         ensure_value_length(value)?;
         let mut cur_path = NibblePathBuf::new();
+        let gate = VerifyGate(self.store.as_ref(), self.verify_on_load);
         Self::put_at(
-            &self.store,
+            &gate,
             self.node_cache.as_deref(),
             self.profile.as_deref(),
             &mut self.root,
@@ -248,8 +351,9 @@ where
         let mut nibbles_buf = [0u8; MAX_KEY_LENGTH];
         let rem = encode_lookup_key_into(key, &mut nibbles_buf)?;
         let mut cur_path = NibblePathBuf::new();
+        let gate = VerifyGate(self.store.as_ref(), self.verify_on_load);
         Self::delete_at(
-            &self.store,
+            &gate,
             self.node_cache.as_deref(),
             &mut self.pending_deletes,
             self.profile.as_deref(),
@@ -358,8 +462,9 @@ where
                 }
                 NodeType::Empty => return Ok(None),
                 NodeType::HashNode => {
+                    let gate = VerifyGate(self.store.as_ref(), self.verify_on_load);
                     let resolved = Self::resolve_at(
-                        &self.store,
+                        &gate,
                         self.node_cache.as_deref(),
                         self.profile.as_deref(),
                         &cur_path,
@@ -402,11 +507,35 @@ where
     /// Builds a canonical Neo N3 Merkle proof for `key` (byte-identical to
     /// [`Trie::try_get_proof`] and verifiable by [`super::verify_proof`]).
     pub fn try_get_proof(&mut self, key: &[u8]) -> MptResult<Option<HashSet<Vec<u8>>>> {
+        let Some(nodes) = self.collect_proof_nodes(key)? else {
+            return Ok(None);
+        };
+        Ok(Some(nodes.into_iter().collect()))
+    }
+
+    /// Builds a deduplicated StateService wire-encoded Merkle proof for `key`
+    /// directly without building an intermediate `HashSet<Vec<u8>>`.
+    pub fn try_get_proof_encoded(&mut self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
+        let Some(nodes) = self.collect_proof_nodes(key)? else {
+            return Ok(None);
+        };
+        let mut unique: smallvec::SmallVec<[&[u8]; 24]> =
+            smallvec::SmallVec::with_capacity(nodes.len());
+        for node in &nodes {
+            let slice = node.as_slice();
+            if !unique.contains(&slice) {
+                unique.push(slice);
+            }
+        }
+        Ok(Some(crate::StateProof::encode_slices(key, &unique)?))
+    }
+
+    fn collect_proof_nodes(&mut self, key: &[u8]) -> MptResult<Option<Vec<Vec<u8>>>> {
         let mut nibbles_buf = [0u8; MAX_KEY_LENGTH];
         let mut rem = encode_lookup_key_into(key, &mut nibbles_buf)?;
         let mut cur_path = NibblePathBuf::new();
         let mut node = &mut self.root;
-        let mut proof_nodes = Vec::new();
+        let mut proof_nodes = Vec::with_capacity(16);
         let mut steps = 0usize;
 
         loop {
@@ -418,14 +547,15 @@ where
                 NodeType::LeafNode => {
                     if rem.is_empty() {
                         proof_nodes.push(node.to_array_without_reference()?);
-                        return Ok(Some(proof_nodes.into_iter().collect()));
+                        return Ok(Some(proof_nodes));
                     }
                     return Ok(None);
                 }
                 NodeType::Empty => return Ok(None),
                 NodeType::HashNode => {
+                    let gate = VerifyGate(self.store.as_ref(), self.verify_on_load);
                     let resolved = Self::resolve_at(
-                        &self.store,
+                        &gate,
                         self.node_cache.as_deref(),
                         self.profile.as_deref(),
                         &cur_path,
@@ -494,8 +624,9 @@ where
         let from_path = from.map(to_nibbles_checked).transpose()?;
 
         let mut cur_path = NibblePathBuf::new();
+        let gate = VerifyGate(self.store.as_ref(), self.verify_on_load);
         let (resolved_path, start) = Self::seek_node(
-            &self.store,
+            &gate,
             self.node_cache.as_deref(),
             self.profile.as_deref(),
             &mut self.root,
@@ -529,7 +660,7 @@ where
         let mut results = Vec::new();
         let mut store_path = start_store_path;
         Self::traverse(
-            &self.store,
+            &gate,
             self.node_cache.as_deref(),
             self.profile.as_deref(),
             start_node,
@@ -544,8 +675,8 @@ where
         Ok(results)
     }
 
-    fn resolve_at(
-        store: &S,
+    fn resolve_at<T: MptStoreSnapshot>(
+        store: &T,
         node_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
         cur_path: &[u8],
@@ -599,8 +730,8 @@ where
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn put_at(
-        store: &S,
+    fn put_at<T: MptStoreSnapshot>(
+        store: &T,
         node_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
         node: &mut Node,
@@ -768,8 +899,8 @@ where
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn delete_at(
-        store: &S,
+    fn delete_at<T: MptStoreSnapshot>(
+        store: &T,
         node_cache: Option<&GlobalNodeCache>,
         pending_deletes: &mut HashSet<Vec<u8>>,
         profile: Option<&MptProfile>,
@@ -1152,8 +1283,8 @@ where
     }
 
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    fn seek_node(
-        store: &S,
+    fn seek_node<T: MptStoreSnapshot>(
+        store: &T,
         node_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
         node: &mut Node,
@@ -1252,8 +1383,8 @@ where
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn traverse(
-        store: &S,
+    fn traverse<T: MptStoreSnapshot>(
+        store: &T,
         node_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
         node: Node,
@@ -1454,12 +1585,16 @@ fn encode_lookup_key_into<'a>(
             "key length {nibble_len} exceeds maximum {MAX_KEY_LENGTH}"
         )));
     }
-    let out = &mut buf[..nibble_len];
-    for (dst, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(key.iter()) {
-        dst[0] = byte >> 4;
-        dst[1] = byte & 0x0F;
+    // SAFETY: `nibble_len == key.len() * 2 <= MAX_KEY_LENGTH == buf.len()`, so
+    // writing `2 * key.len()` bytes into `buf` is strictly in-bounds.
+    unsafe {
+        let dst = buf.as_mut_ptr();
+        for (i, &byte) in key.iter().enumerate() {
+            dst.add(i * 2).write(byte >> 4);
+            dst.add(i * 2 + 1).write(byte & 0x0F);
+        }
+        Ok(core::slice::from_raw_parts(dst, nibble_len))
     }
-    Ok(&buf[..nibble_len])
 }
 
 #[inline]

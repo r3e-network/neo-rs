@@ -144,17 +144,38 @@ pub(crate) fn classify_data_key(key: &[u8]) -> DataTable {
     }
 }
 
+/// 4-byte-aligned key buffer for `MDBX_INTEGERKEY` (`ledger_hash_idx`) lookups.
+///
+/// `libmdbx` requires `MDBX_INTEGERKEY` key pointers to be 4-byte aligned and
+/// dereferences them as `uint32_t` (enforcing alignment via `ASSERT` when
+/// `MDBX_FORCE_ASSERTIONS` is active).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AlignedU32Key([u8; 4]);
+
+impl AlignedU32Key {
+    #[inline]
+    pub(crate) fn from_u32_ne(value: u32) -> Self {
+        Self(value.to_ne_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Encodes a logical key into its physical `MDBX` key bytes without heap allocation.
 #[inline]
 pub(crate) fn encode_physical_key<'a>(
     table: DataTable,
     logical: &'a [u8],
-    scratch: &'a mut [u8; 4],
+    scratch: &'a mut AlignedU32Key,
 ) -> &'a [u8] {
     if table == DataTable::LedgerHashIdx {
         let height = u32::from_be_bytes([logical[5], logical[6], logical[7], logical[8]]);
-        *scratch = height.to_ne_bytes();
-        &scratch[..]
+        *scratch = AlignedU32Key::from_u32_ne(height);
+        scratch.as_bytes()
     } else {
         logical
     }

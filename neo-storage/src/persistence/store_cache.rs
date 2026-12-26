@@ -146,6 +146,20 @@ impl StoreCache {
         self.commit_profiler = profiler;
     }
 
+    /// Returns `true` when the backing store supports infallible owned-entry
+    /// commits (in-memory stores such as `MemoryStore`), allowing `commit_or_keep`
+    /// to release its own exclusive MVCC snapshot pin before committing.
+    #[inline]
+    pub(crate) fn supports_infallible_owned_commit(&self) -> bool {
+        let backing_store = self
+            .data_cache
+            .backing_snapshot()
+            .map(|snapshot| snapshot.store())
+            .or_else(|| self.data_cache.backing_store().cloned());
+        backing_store
+            .is_some_and(|store| store.is_in_memory() && store.supports_owned_entry_commit())
+    }
+
     /// Commits all changes, returning an error if read-only.
     pub fn try_commit(&mut self) -> DataCacheResult {
         self.try_commit_inner(false)
@@ -163,8 +177,12 @@ impl StoreCache {
             return Err(DataCacheError::ReadOnly);
         }
 
+        let consumed_owned = release_exclusive_pin
+            && Arc::strong_count(&self.data_cache) == 1
+            && self.data_cache.is_exclusively_owned();
+
         if !self.data_cache.has_pending_changes() {
-            if !release_exclusive_pin {
+            if !consumed_owned {
                 self.data_cache.commit();
             }
             return Ok(());
@@ -175,7 +193,6 @@ impl StoreCache {
             .map(|snapshot| snapshot.store())
             .or_else(|| self.data_cache.backing_store().cloned());
         if let Some(store_arc) = backing_store.as_ref() {
-            let consumed_owned = release_exclusive_pin && self.data_cache.is_exclusively_owned();
             if consumed_owned
                 && store_arc.supports_direct_commit()
                 && let Some(snapshot) = backing_snapshot
@@ -221,7 +238,7 @@ impl StoreCache {
                 )
             } {
                 commit_result.map_err(|e| DataCacheError::CommitFailed(e.to_string()))?;
-                if !release_exclusive_pin {
+                if !consumed_owned {
                     self.data_cache.commit();
                 }
                 return Ok(());
@@ -260,7 +277,7 @@ impl StoreCache {
             snapshot
                 .try_commit()
                 .map_err(|e| DataCacheError::CommitFailed(e.to_string()))?;
-            if !release_exclusive_pin {
+            if !consumed_owned {
                 self.data_cache.commit();
             }
         } else {
@@ -470,5 +487,29 @@ mod tests {
             "external snapshot holder must retain its pre-commit MVCC view"
         );
         assert!(!exclusive_cache.release_read_pin_if_older_than(std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn shared_data_cache_clone_clears_pending_changes_on_tx_commit() {
+        let store = Arc::new(MemoryStore::new());
+        let key = StorageKey::new(7, vec![0xCC]);
+        let snap = store.snapshot();
+        let mut tx = crate::persistence::StoreTransaction::from_snapshot(snap);
+        let surviving_clone = tx.cache().data_cache().clone();
+        tx.cache_mut()
+            .add(key.clone(), StorageItem::from_bytes(vec![42]));
+        tx.cache_mut()
+            .data_cache()
+            .stage_bulk_raw_write(vec![0xF1, 1], vec![9])
+            .expect("stage raw write");
+        assert!(surviving_clone.has_pending_changes());
+
+        tx.commit().expect("commit");
+        assert!(
+            !surviving_clone.has_pending_changes(),
+            "surviving clone must not be left half-committed after StoreTransaction::commit"
+        );
+        assert_eq!(store.try_get(&key), Some(StorageItem::from_bytes(vec![42])));
+        assert_eq!(store.try_get(&vec![0xF1, 1]), Some(vec![9]));
     }
 }

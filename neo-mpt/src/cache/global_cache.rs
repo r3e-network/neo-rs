@@ -31,7 +31,11 @@ impl BuildHasher for UInt256HashBuilder {
 impl Hasher for UInt256Hasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        // Rotate past the 6 shard-selector bits (`bytes[0] & 0x3f`) and mix with
+        // an odd 64-bit multiplier so both SwissTable `h1` (low bits) and `h2`
+        // (top 7 bits) are decorrelated from the shard index across all 64 shards.
+        let rotated = self.0.rotate_right(6);
+        rotated.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (rotated >> 32)
     }
 
     #[inline]

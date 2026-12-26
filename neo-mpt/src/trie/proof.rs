@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 use super::*;
 impl<S> Trie<S>
 where
@@ -28,6 +29,26 @@ where
         } else {
             Ok(None)
         }
+    }
+
+    /// Builds a deduplicated StateService wire-encoded Merkle proof for `key`
+    /// directly without building an intermediate `HashSet<Vec<u8>>`.
+    pub fn try_get_proof_encoded(&mut self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
+        let mut path_buf = [0u8; MAX_KEY_LENGTH];
+        let path = Self::encode_lookup_key_into(key, &mut path_buf)?;
+        let mut nodes = Vec::with_capacity(16);
+        if !Self::get_proof_node(&mut self.cache, &mut self.root, path, &mut nodes)? {
+            return Ok(None);
+        }
+        let mut unique: smallvec::SmallVec<[&[u8]; 24]> =
+            smallvec::SmallVec::with_capacity(nodes.len());
+        for node in &nodes {
+            let slice = node.as_slice();
+            if !unique.contains(&slice) {
+                unique.push(slice);
+            }
+        }
+        Ok(Some(crate::StateProof::encode_slices(key, &unique)?))
     }
 
     /// Builds a Merkle proof for `key` under a committed root, reusing the
@@ -111,7 +132,18 @@ pub(crate) fn verify_proof_slices<'a>(
     key: &[u8],
     proof: impl IntoIterator<Item = &'a [u8]>,
 ) -> MptResult<Vec<u8>> {
-    use neo_primitives::codec::MemoryReader;
+    verify_proof_slices_with(root, key, proof, <[u8]>::to_vec)
+}
+
+/// Zero-copy slice-based MPT Merkle proof verifier invoking `on_value` with the
+/// proven leaf slice directly without allocating an intermediate `Vec<u8>`.
+pub(crate) fn verify_proof_slices_with<'a, R>(
+    root: UInt256,
+    key: &[u8],
+    proof: impl IntoIterator<Item = &'a [u8]>,
+    on_value: impl FnOnce(&'a [u8]) -> R,
+) -> MptResult<R> {
+    use core::mem::MaybeUninit;
     use smallvec::SmallVec;
 
     if key.is_empty() {
@@ -126,12 +158,17 @@ pub(crate) fn verify_proof_slices<'a>(
             crate::node::MAX_KEY_LENGTH
         )));
     }
-    let mut path_buf = [0u8; crate::node::MAX_KEY_LENGTH];
-    for (i, &byte) in key.iter().enumerate() {
-        path_buf[i * 2] = byte >> 4;
-        path_buf[i * 2 + 1] = byte & 0x0f;
-    }
-    let mut path: &[u8] = &path_buf[..nibble_len];
+    let mut path_buf = MaybeUninit::<[u8; crate::node::MAX_KEY_LENGTH]>::uninit();
+    // SAFETY: `nibble_len == key.len() * 2 <= MAX_KEY_LENGTH`, so writing `2 * key.len()`
+    // nibbles into `path_buf` is strictly in-bounds and fully initializes `..nibble_len`.
+    let mut path: &[u8] = unsafe {
+        let dst = path_buf.as_mut_ptr().cast::<u8>();
+        for (i, &byte) in key.iter().enumerate() {
+            dst.add(i * 2).write(byte >> 4);
+            dst.add(i * 2 + 1).write(byte & 0x0f);
+        }
+        core::slice::from_raw_parts(dst, nibble_len)
+    };
 
     // Index raw proof node slices by their Hash256 without copying node bytes
     // or allocating an Arc<MemorySnapshot> / Trie.
@@ -145,6 +182,114 @@ pub(crate) fn verify_proof_slices<'a>(
     } else {
         None
     };
+
+    struct ProofCursor<'b> {
+        cur: *const u8,
+        end: *const u8,
+        _marker: core::marker::PhantomData<&'b [u8]>,
+    }
+    impl<'b> ProofCursor<'b> {
+        #[inline(always)]
+        fn new(raw: &'b [u8]) -> Self {
+            let cur = raw.as_ptr();
+            // SAFETY: `raw.len()` stays within the slice's allocation.
+            let end = unsafe { cur.add(raw.len()) };
+            Self {
+                cur,
+                end,
+                _marker: core::marker::PhantomData,
+            }
+        }
+        #[inline(always)]
+        fn remaining(&self) -> usize {
+            // SAFETY: `self.cur <= self.end` within the same slice allocation.
+            unsafe { self.end.offset_from(self.cur) as usize }
+        }
+        #[inline(always)]
+        fn is_eof(&self) -> bool {
+            self.cur == self.end
+        }
+        #[inline(always)]
+        fn read_byte(&mut self) -> MptResult<u8> {
+            if self.cur >= self.end {
+                return Err(MptError::invalid("truncated MPT proof node"));
+            }
+            // SAFETY: `self.cur < self.end` was just verified.
+            unsafe {
+                let b = *self.cur;
+                self.cur = self.cur.add(1);
+                Ok(b)
+            }
+        }
+        #[inline(always)]
+        fn read_var_int(&mut self, max: u64) -> MptResult<usize> {
+            let first = self.read_byte()?;
+            let val = if first < 0xFD {
+                u64::from(first)
+            } else if first == 0xFD {
+                if self.remaining() < 2 {
+                    return Err(MptError::invalid("truncated MPT proof node"));
+                }
+                // SAFETY: `self.remaining() >= 2`.
+                let v = unsafe {
+                    let raw = core::ptr::read_unaligned(self.cur.cast::<u16>());
+                    self.cur = self.cur.add(2);
+                    u16::from_le(raw)
+                };
+                u64::from(v)
+            } else if first == 0xFE {
+                if self.remaining() < 4 {
+                    return Err(MptError::invalid("truncated MPT proof node"));
+                }
+                // SAFETY: `self.remaining() >= 4`.
+                let v = unsafe {
+                    let raw = core::ptr::read_unaligned(self.cur.cast::<u32>());
+                    self.cur = self.cur.add(4);
+                    u32::from_le(raw)
+                };
+                u64::from(v)
+            } else {
+                if self.remaining() < 8 {
+                    return Err(MptError::invalid("truncated MPT proof node"));
+                }
+                // SAFETY: `self.remaining() >= 8`.
+                unsafe {
+                    let raw = core::ptr::read_unaligned(self.cur.cast::<u64>());
+                    self.cur = self.cur.add(8);
+                    u64::from_le(raw)
+                }
+            };
+            if val > max {
+                return Err(MptError::invalid("MPT proof length exceeds limit"));
+            }
+            Ok(val as usize)
+        }
+        #[inline(always)]
+        fn take_slice(&mut self, len: usize) -> MptResult<&'b [u8]> {
+            if self.remaining() < len {
+                return Err(MptError::invalid("truncated MPT proof node"));
+            }
+            // SAFETY: `self.remaining() >= len` guarantees `cur..cur + len` is valid.
+            unsafe {
+                let s = core::slice::from_raw_parts(self.cur, len);
+                self.cur = self.cur.add(len);
+                Ok(s)
+            }
+        }
+        #[inline(always)]
+        fn read_hash(&mut self) -> MptResult<UInt256> {
+            if self.remaining() < 32 {
+                return Err(MptError::invalid("truncated MPT proof node"));
+            }
+            // SAFETY: `self.remaining() >= 32`.
+            let bytes = unsafe {
+                let b = core::ptr::read_unaligned(self.cur.cast::<[u8; 32]>());
+                self.cur = self.cur.add(32);
+                b
+            };
+            Ok(UInt256::from(bytes))
+        }
+    }
 
     const MAX_TRAVERSAL_STEPS: usize = crate::node::MAX_KEY_LENGTH * 2 + 4;
     let mut current_hash = root;
@@ -165,39 +310,24 @@ pub(crate) fn verify_proof_slices<'a>(
         }
         .ok_or_else(|| MptError::storage("unable to resolve hash during proof verification"))?;
 
-        let mut reader = MemoryReader::new(raw);
-        let node_type = NodeType::from_byte(reader.read_byte()?)
+        let mut cursor = ProofCursor::new(raw);
+        let node_type = NodeType::from_byte(cursor.read_byte()?)
             .map_err(|e| MptError::invalid(format!("invalid proof node type: {e}")))?;
-
-        #[inline]
-        fn take_slice<'b>(
-            buf: &'b [u8],
-            reader: &mut MemoryReader<'_>,
-            len: usize,
-        ) -> MptResult<&'b [u8]> {
-            let start = reader.position();
-            let end = start
-                .checked_add(len)
-                .filter(|&e| e <= buf.len())
-                .ok_or_else(|| MptError::invalid("truncated MPT proof node"))?;
-            reader.set_position(end)?;
-            Ok(&buf[start..end])
-        }
 
         match node_type {
             NodeType::LeafNode => {
-                let len = reader.read_var_int(crate::node::MAX_VALUE_LENGTH as u64)? as usize;
-                let value = take_slice(raw, &mut reader, len)?;
-                if reader.position() != raw.len() {
+                let len = cursor.read_var_int(crate::node::MAX_VALUE_LENGTH as u64)?;
+                let value = cursor.take_slice(len)?;
+                if !cursor.is_eof() {
                     return Err(MptError::invalid("proof leaf node carries trailing bytes"));
                 }
                 if path.is_empty() {
-                    return Ok(value.to_vec());
+                    return Ok(on_value(value));
                 }
                 return Err(MptError::key("key not found in MPT proof"));
             }
             NodeType::Empty => {
-                if reader.position() != raw.len() {
+                if !cursor.is_eof() {
                     return Err(MptError::invalid("proof empty node carries trailing bytes"));
                 }
                 return Err(MptError::key("key not found in MPT proof"));
@@ -208,23 +338,23 @@ pub(crate) fn verify_proof_slices<'a>(
                 ));
             }
             NodeType::ExtensionNode => {
-                let ext_len = reader.read_var_int(crate::node::MAX_KEY_LENGTH as u64)? as usize;
+                let ext_len = cursor.read_var_int(crate::node::MAX_KEY_LENGTH as u64)?;
                 if ext_len == 0 {
                     return Err(MptError::invalid("extension node key cannot be empty"));
                 }
-                let ext_key = take_slice(raw, &mut reader, ext_len)?;
-                let child_type = NodeType::from_byte(reader.read_byte()?)
+                let ext_key = cursor.take_slice(ext_len)?;
+                let child_type = NodeType::from_byte(cursor.read_byte()?)
                     .map_err(|e| MptError::invalid(format!("invalid extension child type: {e}")))?;
                 let next_hash = match child_type {
                     NodeType::Empty => None,
-                    NodeType::HashNode => Some(UInt256::from(reader.read_array::<32>()?)),
+                    NodeType::HashNode => Some(cursor.read_hash()?),
                     _ => {
                         return Err(MptError::invalid(
                             "serialized MPT child must be Empty or HashNode",
                         ));
                     }
                 };
-                if reader.position() != raw.len() {
+                if !cursor.is_eof() {
                     return Err(MptError::invalid(
                         "proof extension node carries trailing bytes",
                     ));
@@ -248,13 +378,13 @@ pub(crate) fn verify_proof_slices<'a>(
                 };
                 let mut target_hash = None;
                 for idx in 0..crate::node::BRANCH_CHILD_COUNT {
-                    let child_type = NodeType::from_byte(reader.read_byte()?).map_err(|e| {
+                    let child_type = NodeType::from_byte(cursor.read_byte()?).map_err(|e| {
                         MptError::invalid(format!("invalid branch child type: {e}"))
                     })?;
                     match child_type {
                         NodeType::Empty => {}
                         NodeType::HashNode => {
-                            let h = UInt256::from(reader.read_array::<32>()?);
+                            let h = cursor.read_hash()?;
                             if idx == target_idx {
                                 target_hash = Some(h);
                             }
@@ -266,7 +396,7 @@ pub(crate) fn verify_proof_slices<'a>(
                         }
                     }
                 }
-                if reader.position() != raw.len() {
+                if !cursor.is_eof() {
                     return Err(MptError::invalid(
                         "proof branch node carries trailing bytes",
                     ));

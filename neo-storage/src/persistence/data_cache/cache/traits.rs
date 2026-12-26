@@ -1,12 +1,6 @@
 use super::*;
-impl ReadOnlyStore for PersistenceDataCache {
-    /// Overlay-first bounded scan.
-    ///
-    /// Backing rows are read through the bounded seek when one is installed, so
-    /// the scan never materialises a prefix range larger than `limit`. Local
-    /// writes and tombstones are then applied on top, which keeps this call
-    /// consistent with [`Self::find`] without multiplying the read cost.
-    fn seek_limited(
+impl PersistenceDataCache {
+    fn seek_limited_unobserved(
         &self,
         key_prefix: Option<&StorageKey>,
         start: Option<&StorageKey>,
@@ -16,6 +10,7 @@ impl ReadOnlyStore for PersistenceDataCache {
         if limit == 0 {
             return Vec::new();
         }
+        self.refresh_if_store_changed();
 
         let prefix_bytes = key_prefix.map(StorageKey::as_bytes);
         let inside_cursor = |key: &StorageKey| match direction {
@@ -98,16 +93,47 @@ impl ReadOnlyStore for PersistenceDataCache {
                 merged.insert(key, item);
             }
         } else if let Some(ref parent) = self.commit_parent {
-            for (key, item) in parent
-                .find_unobserved(key_prefix, direction)
-                .filter(|(key, _)| {
-                    key_matches_prefix(key, prefix_bytes.as_deref())
-                        && inside_cursor(key)
-                        && !deleted_keys.contains(key)
-                })
-                .take(limit)
-            {
-                merged.insert(key, item);
+            if deleted_keys.is_empty() {
+                for (key, item) in
+                    parent.seek_limited_unobserved(key_prefix, start, direction, limit)
+                {
+                    merged.insert(key, item);
+                }
+            } else {
+                let mut cursor = start.cloned();
+                loop {
+                    let batch = parent.seek_limited_unobserved(
+                        key_prefix,
+                        cursor.as_ref(),
+                        direction,
+                        limit,
+                    );
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let batch_len = batch.len();
+                    let next_cursor = match direction {
+                        SeekDirection::Forward => batch
+                            .iter()
+                            .map(|(key, _)| key)
+                            .max_by(|a, b| a.compare_serialized(b))
+                            .cloned(),
+                        SeekDirection::Backward => batch
+                            .iter()
+                            .map(|(key, _)| key)
+                            .min_by(|a, b| a.compare_serialized(b))
+                            .cloned(),
+                    };
+                    for (key, item) in batch {
+                        if !deleted_keys.contains(&key) {
+                            merged.insert(key, item);
+                        }
+                    }
+                    if merged.len() >= limit || batch_len < limit || next_cursor == cursor {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
             }
         }
 
@@ -116,7 +142,7 @@ impl ReadOnlyStore for PersistenceDataCache {
         }
 
         // Keep unprefixed and short-prefix (< 4B) scans in C# byte order, consistent with `find`.
-        let result: Vec<_> = if prefix_bytes.as_deref().is_none_or(|p| p.len() < 4) {
+        if prefix_bytes.as_deref().is_none_or(|p| p.len() < 4) {
             let mut entries: Vec<_> = merged.into_iter().collect();
             entries.sort_by(|(a, _), (b, _)| a.compare_serialized(b));
             match direction {
@@ -128,7 +154,25 @@ impl ReadOnlyStore for PersistenceDataCache {
                 SeekDirection::Forward => merged.into_iter().take(limit).collect(),
                 SeekDirection::Backward => merged.into_iter().rev().take(limit).collect(),
             }
-        };
+        }
+    }
+}
+
+impl ReadOnlyStore for PersistenceDataCache {
+    /// Overlay-first bounded scan.
+    ///
+    /// Backing rows are read through the bounded seek when one is installed, so
+    /// the scan never materialises a prefix range larger than `limit`. Local
+    /// writes and tombstones are then applied on top, which keeps this call
+    /// consistent with [`Self::find`] without multiplying the read cost.
+    fn seek_limited(
+        &self,
+        key_prefix: Option<&StorageKey>,
+        start: Option<&StorageKey>,
+        direction: SeekDirection,
+        limit: usize,
+    ) -> Vec<(StorageKey, StorageItem)> {
+        let result = self.seek_limited_unobserved(key_prefix, start, direction, limit);
         self.notify_observed_find(key_prefix, &result);
         result
     }

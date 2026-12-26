@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 use super::super::error::{MptError, MptResult};
 use super::super::node_type::NodeType;
 use super::super::profile::MptProfile;
@@ -16,11 +17,22 @@ impl Node {
         self.stored_bytes_with_reference(self.reference)
     }
 
+    #[inline]
+    const fn body_node_type(&self) -> NodeType {
+        match &self.body {
+            NodeBody::Empty => NodeType::Empty,
+            NodeBody::Hash(_) => NodeType::HashNode,
+            NodeBody::Leaf(_) => NodeType::LeafNode,
+            NodeBody::Extension { .. } => NodeType::ExtensionNode,
+            NodeBody::Branch(_) => NodeType::BranchNode,
+        }
+    }
+
     /// Variant of [`Self::stored_bytes`] that encodes an explicit `reference`
     /// count without requiring mutation of `self.reference`.
     pub(crate) fn stored_bytes_with_reference(&self, reference: u32) -> MptResult<Vec<u8>> {
         let body = self.to_array_without_reference_profiled(None)?;
-        Ok(append_reference(body, self.node_type, reference))
+        Ok(append_reference(body, self.body_node_type(), reference))
     }
 
     /// Appends `reference` to a pre-encoded node body without re-serializing.
@@ -36,7 +48,7 @@ impl Node {
     /// Returns the size of the serialized node in bytes.
     pub fn byte_size(&self) -> usize {
         let mut size = 1; // node type byte
-        match self.node_type {
+        match self.body_node_type() {
             NodeType::BranchNode => {
                 size += self.branch_size();
                 size += get_var_size(u64::from(self.reference));
@@ -60,7 +72,7 @@ impl Node {
     /// Returns the serialized size when used as a child of another node.
     #[inline]
     pub fn byte_size_as_child(&self) -> usize {
-        match self.node_type {
+        match self.body_node_type() {
             NodeType::BranchNode
             | NodeType::ExtensionNode
             | NodeType::LeafNode
@@ -80,24 +92,83 @@ impl Node {
     ) -> MptResult<Vec<u8>> {
         match &self.body {
             NodeBody::Branch(children) => {
-                // A branch has at most seventeen hash-encoded children, most of which
-                // are empty in typical sparse tries. Compute the exact encoded byte
-                // capacity in one scan to avoid over-allocating 562 bytes per node.
-                // Reserve 1 extra byte so append_reference(reference = 1) pushes in place.
+                // Compute exact encoded byte length directly from each child's private
+                // `NodeBody` discriminant (never the public mutable `node_type` field)
+                // so the capacity reservation and the unchecked write loop below can
+                // never disagree (+1 extra byte so `append_reference(1)` pushes in place).
                 let estimated_size: usize = 1 + children
                     .iter()
-                    .map(|slot| slot.as_deref().map_or(1, Self::byte_size_as_child))
+                    .map(|slot| {
+                        slot.as_deref().map_or(1, |child| match &child.body {
+                            NodeBody::Empty => 1,
+                            NodeBody::Hash(_)
+                            | NodeBody::Branch(_)
+                            | NodeBody::Extension { .. }
+                            | NodeBody::Leaf(_) => 1 + UINT256_SIZE,
+                        })
+                    })
                     .sum::<usize>();
-                let mut data = Vec::with_capacity(estimated_size + 1);
-                data.push(NodeType::BranchNode.to_byte());
+                let mut data = Vec::<u8>::with_capacity(estimated_size + 1);
+                let base = data.as_mut_ptr();
+                let mut pos = 1usize;
+                // SAFETY: `data.capacity() >= estimated_size + 1`, and each child writes
+                // the exact byte count computed above from the same `&child.body` match
+                // (1 for `NodeBody::Empty`, 33 for every other `NodeBody` variant).
+                unsafe {
+                    base.write(NodeType::BranchNode.to_byte());
+                }
                 for slot in children {
                     if let Some(child) = slot.as_deref() {
-                        if !Self::push_encoded_child(&mut data, child, profile)? {
-                            return self.to_array_without_reference_via_writer(profile);
+                        match &child.body {
+                            NodeBody::Empty => {
+                                // SAFETY: `pos < estimated_size`.
+                                unsafe {
+                                    base.add(pos).write(NodeType::Empty.to_byte());
+                                }
+                                pos += 1;
+                            }
+                            NodeBody::Hash(hash) => {
+                                // SAFETY: `pos + 33 <= estimated_size`.
+                                unsafe {
+                                    let p = base.add(pos);
+                                    p.write(NodeType::HashNode.to_byte());
+                                    core::ptr::copy_nonoverlapping(
+                                        hash.as_ref().as_ptr(),
+                                        p.add(1),
+                                        32,
+                                    );
+                                }
+                                pos += 33;
+                            }
+                            NodeBody::Branch(_)
+                            | NodeBody::Extension { .. }
+                            | NodeBody::Leaf(_) => {
+                                let hash = child.try_hash_profiled(profile)?;
+                                // SAFETY: `pos + 33 <= estimated_size`.
+                                unsafe {
+                                    let p = base.add(pos);
+                                    p.write(NodeType::HashNode.to_byte());
+                                    core::ptr::copy_nonoverlapping(
+                                        hash.as_ref().as_ptr(),
+                                        p.add(1),
+                                        32,
+                                    );
+                                }
+                                pos += 33;
+                            }
                         }
                     } else {
-                        data.push(NodeType::Empty.to_byte());
+                        // SAFETY: `pos < estimated_size`.
+                        unsafe {
+                            base.add(pos).write(NodeType::Empty.to_byte());
+                        }
+                        pos += 1;
                     }
+                }
+                debug_assert_eq!(pos, estimated_size);
+                // SAFETY: `base[..pos]` was fully initialized and `pos <= data.capacity()`.
+                unsafe {
+                    data.set_len(pos);
                 }
                 return Ok(data);
             }
@@ -118,7 +189,15 @@ impl Node {
                 push_var_bytes(&mut data, value);
                 return Ok(data);
             }
-            NodeBody::Hash(_) | NodeBody::Empty => {}
+            NodeBody::Hash(hash) => {
+                let mut data = Vec::with_capacity(1 + UINT256_SIZE);
+                data.push(NodeType::HashNode.to_byte());
+                data.extend_from_slice(hash.as_ref());
+                return Ok(data);
+            }
+            NodeBody::Empty => {
+                return Ok(vec![NodeType::Empty.to_byte()]);
+            }
         }
 
         self.to_array_without_reference_via_writer(profile)
@@ -167,21 +246,25 @@ impl Node {
         writer: &mut BinaryWriter,
         profile: Option<&MptProfile>,
     ) -> MptResult<()> {
-        match self.node_type {
-            NodeType::BranchNode | NodeType::ExtensionNode | NodeType::LeafNode => {
+        match &self.body {
+            NodeBody::Branch(_) | NodeBody::Extension { .. } | NodeBody::Leaf(_) => {
                 let hash = self.try_hash_profiled(profile)?;
                 writer.write_u8(NodeType::HashNode.to_byte())?;
                 writer.write_bytes(hash.as_ref()).map_err(MptError::from)
             }
-            NodeType::HashNode | NodeType::Empty => {
-                Serializable::serialize(self, writer).map_err(MptError::from)
+            NodeBody::Hash(hash) => {
+                writer.write_u8(NodeType::HashNode.to_byte())?;
+                writer.write_bytes(hash.as_ref()).map_err(MptError::from)
             }
+            NodeBody::Empty => writer
+                .write_u8(NodeType::Empty.to_byte())
+                .map_err(MptError::from),
         }
     }
 
     /// Clones the node into the representation used while embedded inside another node.
     pub fn clone_as_child(&self) -> Self {
-        match self.node_type {
+        match self.body_node_type() {
             NodeType::BranchNode | NodeType::ExtensionNode | NodeType::LeafNode => {
                 Self::new_hash(self.hash())
             }
@@ -228,8 +311,9 @@ impl Node {
         writer: &mut BinaryWriter,
         profile: Option<&MptProfile>,
     ) -> IoResult<()> {
-        writer.write_u8(self.node_type.to_byte())?;
-        match self.node_type {
+        let body_type = self.body_node_type();
+        writer.write_u8(body_type.to_byte())?;
+        match body_type {
             NodeType::BranchNode => self.serialize_branch_profiled(writer, profile)?,
             NodeType::ExtensionNode => self.serialize_extension_profiled(writer, profile)?,
             NodeType::LeafNode => self.serialize_leaf(writer)?,
@@ -398,7 +482,7 @@ impl Serializable for Node {
 
     fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {
         self.serialize_without_reference(writer)?;
-        match self.node_type {
+        match self.body_node_type() {
             NodeType::BranchNode | NodeType::ExtensionNode | NodeType::LeafNode => {
                 writer.write_var_uint(u64::from(self.reference))?;
             }
@@ -425,6 +509,48 @@ pub(crate) fn append_reference(mut body: Vec<u8>, node_type: NodeType, reference
         neo_primitives::codec::var_int::write_var_int(u64::from(reference), &mut body);
     }
     body
+}
+
+#[cfg(test)]
+mod codec_soundness_tests {
+    use super::*;
+
+    #[test]
+    fn branch_encode_uses_private_body_discriminant_even_if_node_type_mutated() {
+        let mut branch = Node::new_branch();
+        branch.set_child(0, Node::new_leaf(vec![1, 2, 3]));
+        // Public `node_type` mutation must never desync reserved capacity from `NodeBody`.
+        branch.get_child_mut(0).expect("child 0").node_type = NodeType::Empty;
+        let encoded = branch
+            .to_array_without_reference()
+            .expect("encode branch safely");
+        assert_eq!(encoded.len(), 1 + 33 + 16);
+        assert_eq!(encoded[0], NodeType::BranchNode.to_byte());
+        assert_eq!(encoded[1], NodeType::HashNode.to_byte());
+        assert_eq!(
+            branch.try_hash().expect("hash branch safely"),
+            UInt256::from(neo_cryptography::Crypto::hash256(&encoded))
+        );
+
+        let mut leaf = Node::new_leaf(vec![1, 2, 3]);
+        leaf.node_type = NodeType::Empty;
+        let mut bw = BinaryWriter::new();
+        leaf.serialize(&mut bw).expect("serialize mutated leaf");
+        let ser_bytes = bw.into_bytes();
+        assert_eq!(ser_bytes, leaf.stored_bytes().expect("stored_bytes"));
+        assert_eq!(ser_bytes.len(), leaf.size());
+        let mut mr = MemoryReader::new(&ser_bytes);
+        let decoded = Node::deserialize(&mut mr).expect("round-trip deserialize");
+        assert_eq!(decoded.value(), &[1, 2, 3]);
+
+        let mut empty = Node::new();
+        empty.node_type = NodeType::LeafNode;
+        let mut bw2 = BinaryWriter::new();
+        empty.serialize(&mut bw2).expect("serialize mutated empty");
+        let ser_empty = bw2.into_bytes();
+        assert_eq!(ser_empty, vec![NodeType::Empty.to_byte()]);
+        assert_eq!(ser_empty.len(), empty.size());
+    }
 }
 
 #[cfg(kani)]

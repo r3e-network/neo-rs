@@ -89,10 +89,12 @@ impl PersistenceDataCache {
                 Some(shared)
             }
             None => config.enable_hot_key_cache.then(|| {
-                Arc::new(HotKeyCache::new(
+                let cache = Arc::new(HotKeyCache::new(
                     config.hot_key_cache_capacity,
                     HOT_KEY_CACHE_SHARDS,
-                ))
+                ));
+                cache.ensure_generation(observed_generation);
+                cache
             }),
         };
         Self {
@@ -131,6 +133,32 @@ impl PersistenceDataCache {
     pub(crate) fn backing_store(&self) -> Option<&Arc<dyn Store>> {
         match &self.backing {
             Some(StoreBacking::Store(store)) => Some(store),
+            _ => None,
+        }
+    }
+
+    /// Returns a process-unique `(store_id, version)` identity when this cache
+    /// has zero uncommitted local or parent mutations and fronts an immutable
+    /// pinned [`StoreSnapshot`].
+    ///
+    /// Live mutable [`StoreBacking::Store`] views intentionally return `None`
+    /// because concurrent commits could race between reading the view ID and
+    /// loading cached entries.
+    #[inline]
+    pub fn immutable_backing_view(&self) -> Option<(usize, u64)> {
+        if self.commit_parent.is_some()
+            || self.shared.dictionary_non_empty.load(Ordering::Acquire)
+            || self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) != 0
+            || self
+                .shared
+                .singleton_raw_prefix_mask
+                .load(Ordering::Acquire)
+                != 0
+        {
+            return None;
+        }
+        match &self.backing {
+            Some(StoreBacking::Snapshot(snapshot)) => snapshot.pinned_rpc_view(),
             _ => None,
         }
     }
@@ -332,6 +360,21 @@ impl PersistenceDataCache {
         self.has_access_observer.load(Ordering::Acquire)
     }
 
+    /// Lock-free check for whether a block `state_reads` collector is currently attached.
+    #[inline]
+    #[must_use]
+    pub fn has_state_reads_collector(&self) -> bool {
+        !self.isolated_fork && self.has_state_reads_collector.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check for whether either a Block-STM access observer or a block
+    /// `state_reads` collector is observing storage reads on this cache.
+    #[inline]
+    #[must_use]
+    pub fn is_observing_reads(&self) -> bool {
+        self.has_access_observer() || self.has_state_reads_collector()
+    }
+
     /// Installs a bounded store seek delegate.
     pub fn set_store_seek<F>(&mut self, seek: F)
     where
@@ -469,6 +512,19 @@ impl PersistenceDataCache {
             })
     }
 
+    #[inline]
+    pub(super) fn current_backing_generation(&self) -> Option<u64> {
+        if let Some(StoreBacking::Store(store)) = &self.backing {
+            Some(store.state_generation())
+        } else if matches!(self.backing, Some(StoreBacking::Snapshot(_))) {
+            // A snapshot is pinned to its MVCC generation (`observed_generation`),
+            // never the live mutable store's advancing generation.
+            Some(self.observed_generation.load(Ordering::Acquire))
+        } else {
+            self.generation_source.as_ref().map(|source| source())
+        }
+    }
+
     /// Discards cached reads after the backing store changed outside this cache.
     ///
     /// Only `TrackState::None` mirrors are dropped: `Added`/`Changed`/`Deleted`
@@ -493,7 +549,9 @@ impl PersistenceDataCache {
                 live_cells,
                 ..
             } = &mut *state;
-            dictionary.retain(|_, trackable| !matches!(trackable.state, TrackState::None));
+            dictionary.retain(|_, trackable| {
+                !matches!(trackable.state, TrackState::None | TrackState::NotFound)
+            });
             if !live_cells.is_empty() {
                 live_cells.retain(|key, _| dictionary.contains_key(key));
             }
@@ -504,7 +562,7 @@ impl PersistenceDataCache {
             }
         }
         if let Some(ref cache) = self.hot_key_cache {
-            cache.clear();
+            cache.ensure_generation(current);
         }
         self.observed_generation.store(current, Ordering::Release);
         debug!(

@@ -725,6 +725,14 @@ impl PersistenceDataCache {
             return (Some(item), false);
         }
 
+        // Capture the backing store generation before reading so a concurrent
+        // commit between `backing_get` and `hot.insert_for_generation` cannot
+        // poison the shared hot-key cache with a stale pre-commit value.
+        let gen_before = self
+            .hot_key_cache
+            .as_ref()
+            .and_then(|_| self.current_backing_generation());
+
         // Fall back to backing store getter or direct parent cache delegation.
         // Observed speculative overlays read the shared parent without taking
         // an exclusive write lock to insert `TrackState::None` mirrors, avoiding
@@ -746,8 +754,19 @@ impl PersistenceDataCache {
             // for. When it is retained there, the write dictionary keeps only
             // pending writes instead of mirroring every cold read.
             let retained_in_hot_cache = if let Some(ref hot) = self.hot_key_cache {
-                hot.insert(key.clone(), item.clone());
-                true
+                match gen_before {
+                    Some(g) => {
+                        if self.current_backing_generation() == Some(g) {
+                            hot.insert_for_generation(g, key.clone(), item.clone())
+                        } else {
+                            false
+                        }
+                    }
+                    None => {
+                        hot.insert(key.clone(), item.clone());
+                        true
+                    }
+                }
             } else {
                 false
             };

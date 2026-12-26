@@ -43,8 +43,8 @@ pub use hot_key_cache::{
 pub use providers::{DeltaRecordingStore, RangeOverlayStore};
 pub use read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 pub use store::{
-    CacheUsageStats, MdbxEnvStats, Store, StoreAccelerationStats, StoreCacheStats, StoreKeySpace,
-    StoreKeySpaceReport, WriteBatchStatsSnapshot,
+    CacheUsageStats, ConsistentRawReader, MdbxEnvStats, Store, StoreAccelerationStats,
+    StoreCacheStats, StoreKeySpace, StoreKeySpaceReport, WriteBatchStatsSnapshot,
 };
 pub use store_cache::StoreCache;
 pub use store_factory::StoreFactory;

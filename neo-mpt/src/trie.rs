@@ -21,7 +21,7 @@ mod proof;
 mod update;
 
 pub use proof::verify_proof;
-pub(crate) use proof::verify_proof_slices;
+pub(crate) use proof::{verify_proof_slices, verify_proof_slices_with};
 pub(crate) use update::BatchItem;
 
 /// Merkle Patricia Trie backed by an [`MptStoreSnapshot`].

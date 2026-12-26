@@ -32,6 +32,7 @@ impl PersistenceDataCache {
         key_prefix: Option<&StorageKey>,
         direction: SeekDirection,
     ) -> Box<dyn Iterator<Item = (StorageKey, LiveStorageItem)> + '_> {
+        self.refresh_if_store_changed();
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
 
         if self.has_backing_find() || self.commit_parent.is_some() {
@@ -248,6 +249,7 @@ impl PersistenceDataCache {
         direction: SeekDirection,
         observed: bool,
     ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
+        self.refresh_if_store_changed();
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
 
         if self.has_backing_find() || self.commit_parent.is_some() {
@@ -421,6 +423,7 @@ impl PersistenceDataCache {
         };
         let mut merged: BTreeMap<StorageKey, Option<LiveStorageItem>> = BTreeMap::new();
         for layer in layers {
+            layer.refresh_if_store_changed();
             // C# `ClonedCache.SeekInternal` wraps ancestor entries with `value.Clone()`.
             // Only `self` exposes live mutable cells; ancestors take shared read locks
             // (preventing root-cache write contention under Block-STM) and clone values.
@@ -633,6 +636,7 @@ impl PersistenceDataCache {
     /// multi-table `MDBX` stores scan only the hot `state` table without reading
     /// or decompressing tens of millions of cold ledger blocks/transactions.
     pub fn scan_plain_contract_state(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.refresh_if_store_changed();
         const LEDGER_ID: i32 = -4;
         const STATE_SERVICE_ID: i32 = i32::MIN;
 

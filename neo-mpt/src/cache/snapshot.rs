@@ -262,6 +262,29 @@ pub trait MptStoreSnapshot: Send + Sync {
     /// Retrieves the serialized node associated with the specified key.
     fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>>;
 
+    /// Zero-copy visitor over the serialized node bytes for `key`.
+    /// Returns `Ok(true)` when found and `visitor` ran, `Ok(false)` when absent.
+    fn with_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> MptResult<bool> {
+        match self.try_get(key)? {
+            Some(bytes) => {
+                visitor(&bytes);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Zero-copy visitor over the serialized node bytes for `(prefix, hash)`.
+    fn with_node_bytes(
+        &self,
+        prefix: u8,
+        hash: &UInt256,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> MptResult<bool> {
+        let key = key_with_prefix(prefix, hash);
+        self.with_bytes(&key, visitor)
+    }
+
     /// Persists the serialized node for the supplied key.
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()>;
 

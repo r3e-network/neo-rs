@@ -95,6 +95,8 @@ pub struct MptScratch {
     pub(crate) prefetch_frontier: Vec<UInt256>,
     pub(crate) prefetch_active: Vec<usize>,
     pub(crate) flush_out: MptEncodedNodes,
+    pub(crate) path_encoded_writes: MptEncodedPathNodes,
+    pub(crate) path_pending_deletes: std::collections::HashSet<Vec<u8>>,
 }
 
 impl Default for MptScratch {
@@ -111,6 +113,8 @@ impl Default for MptScratch {
             prefetch_frontier: Vec::new(),
             prefetch_active: Vec::new(),
             flush_out: MptEncodedNodes::new(),
+            path_encoded_writes: MptEncodedPathNodes::new(),
+            path_pending_deletes: std::collections::HashSet::new(),
         }
     }
 }

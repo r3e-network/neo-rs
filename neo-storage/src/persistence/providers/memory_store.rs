@@ -225,8 +225,9 @@ impl std::fmt::Debug for MemoryStore {
 impl MemoryStore {
     /// Creates a new MemoryStore.
     pub fn new() -> Self {
+        let state = MemoryStoreState::new();
         Self {
-            inner: Arc::new(RwLock::new(MemoryStoreState::new())),
+            inner: Arc::new(RwLock::new(state)),
             snapshot_handlers: SnapshotHandlers::default(),
             generation: Arc::new(AtomicU64::new(0)),
         }
@@ -234,21 +235,19 @@ impl MemoryStore {
 
     /// Resets the store, clearing all data while preserving live snapshot isolation.
     pub fn reset(&self) {
-        {
-            let mut state = self.inner.write();
-            // A reset can reuse deployment IDs and counters. Pinned snapshots
-            // keep the old identity until they are released.
-            state.metadata_id = MemoryStoreState::next_metadata_id();
-            if state.has_live_snapshots() {
-                let undo: Vec<_> = std::mem::take(&mut state.data)
-                    .into_iter()
-                    .map(|(k, v)| (k, Some(v)))
-                    .collect();
-                state.commit_undo(undo);
-            } else {
-                state.data.clear();
-                state.version = state.version.saturating_add(1);
-            }
+        let mut state = self.inner.write();
+        // A reset can reuse deployment IDs and counters. Pinned snapshots
+        // keep the old identity until they are released.
+        state.metadata_id = MemoryStoreState::next_metadata_id();
+        if state.has_live_snapshots() {
+            let undo: Vec<_> = std::mem::take(&mut state.data)
+                .into_iter()
+                .map(|(k, v)| (k, Some(v)))
+                .collect();
+            state.commit_undo(undo);
+        } else {
+            state.data.clear();
+            state.version = state.version.saturating_add(1);
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
@@ -387,30 +386,26 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MemoryStore {
 
 impl WriteStore<Vec<u8>, Vec<u8>> for MemoryStore {
     fn delete(&mut self, key: Vec<u8>) -> crate::error::StorageResult<()> {
-        {
-            let mut state = self.inner.write();
-            let prev = state.data.remove(key.as_slice());
-            if state.has_live_snapshots() && prev.is_some() {
-                state.commit_undo(vec![(key, prev)]);
-            } else {
-                state.version = state.version.saturating_add(1);
-            }
+        let mut state = self.inner.write();
+        let prev = state.data.remove(key.as_slice());
+        if state.has_live_snapshots() && prev.is_some() {
+            state.commit_undo(vec![(key, prev)]);
+        } else {
+            state.version = state.version.saturating_add(1);
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> crate::error::StorageResult<()> {
-        {
-            let mut state = self.inner.write();
-            let track = state.has_live_snapshots();
-            if track {
-                let prev = state.data.insert(key.clone(), value);
-                state.commit_undo(vec![(key, prev)]);
-            } else {
-                state.data.insert(key, value);
-                state.version = state.version.saturating_add(1);
-            }
+        let mut state = self.inner.write();
+        let track = state.has_live_snapshots();
+        if track {
+            let prev = state.data.insert(key.clone(), value);
+            state.commit_undo(vec![(key, prev)]);
+        } else {
+            state.data.insert(key, value);
+            state.version = state.version.saturating_add(1);
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -524,6 +519,42 @@ impl Store for MemoryStore {
             }
             None => false,
         }
+    }
+
+    fn with_consistent_raw_reader(
+        &self,
+        f: &mut dyn FnMut(&dyn crate::persistence::ConsistentRawReader),
+    ) -> bool {
+        struct MemoryConsistentReader<'a> {
+            data: &'a BTreeMap<Vec<u8>, Vec<u8>>,
+            view: Option<(usize, u64)>,
+        }
+        impl crate::persistence::ConsistentRawReader for MemoryConsistentReader<'_> {
+            #[inline]
+            fn with_raw_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
+                match self.data.get(key) {
+                    Some(bytes) => {
+                        visitor(bytes.as_slice());
+                        true
+                    }
+                    None => false,
+                }
+            }
+
+            #[inline]
+            fn view_id(&self) -> Option<(usize, u64)> {
+                self.view
+            }
+        }
+        let state = self.inner.read();
+        let view = (state.metadata_id != 0 && !matches!(state.version, 0 | u64::MAX))
+            .then_some((state.metadata_id, state.version));
+        let reader = MemoryConsistentReader {
+            data: &state.data,
+            view,
+        };
+        f(&reader);
+        true
     }
 
     fn on_new_snapshot(&self, handler: OnNewSnapshotDelegate) {
@@ -675,7 +706,6 @@ impl Store for MemoryStore {
         } else {
             state.version = state.version.saturating_add(1);
         }
-        drop(state);
         self.generation.fetch_add(1, Ordering::AcqRel);
         Some(Ok(()))
     }
@@ -695,7 +725,7 @@ impl Store for MemoryStore {
         let data = &mut state.data;
         if track {
             if entries.len() > 1 {
-                entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                entries.sort_by(|left, right| left.0.cmp(&right.0));
             }
             if raw_puts.len() > 1 {
                 raw_puts.sort_by(|left, right| left.0.cmp(&right.0));
@@ -749,7 +779,6 @@ impl Store for MemoryStore {
             }
             state.version = state.version.saturating_add(1);
         }
-        drop(state);
         self.generation.fetch_add(1, Ordering::AcqRel);
         Some(Ok(()))
     }
@@ -822,7 +851,6 @@ impl Store for MemoryStore {
         } else {
             state.version = state.version.saturating_add(1);
         }
-        drop(state);
         self.generation.fetch_add(1, Ordering::AcqRel);
         Some(Ok(()))
     }
@@ -845,36 +873,34 @@ impl Clone for MemoryStore {
 impl MemoryStore {
     /// Applies a batch of write operations to the underlying store.
     pub fn apply_batch(&self, batch: &std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
-        {
-            let mut state = self.inner.write();
-            let track = state.has_live_snapshots();
-            let mut undo = if track {
-                Vec::with_capacity(batch.len())
-            } else {
-                Vec::new()
-            };
-            let data = &mut state.data;
-            for (key, value) in batch {
-                match value {
-                    Some(v) => {
-                        let prev = data.insert(key.clone(), v.clone());
-                        if track {
-                            undo.push((key.clone(), prev));
-                        }
+        let mut state = self.inner.write();
+        let track = state.has_live_snapshots();
+        let mut undo = if track {
+            Vec::with_capacity(batch.len())
+        } else {
+            Vec::new()
+        };
+        let data = &mut state.data;
+        for (key, value) in batch {
+            match value {
+                Some(v) => {
+                    let prev = data.insert(key.clone(), v.clone());
+                    if track {
+                        undo.push((key.clone(), prev));
                     }
-                    None => {
-                        let prev = data.remove(key.as_slice());
-                        if track && prev.is_some() {
-                            undo.push((key.clone(), prev));
-                        }
+                }
+                None => {
+                    let prev = data.remove(key.as_slice());
+                    if track && prev.is_some() {
+                        undo.push((key.clone(), prev));
                     }
                 }
             }
-            if track {
-                state.commit_undo(undo);
-            } else {
-                state.version = state.version.saturating_add(1);
-            }
+        }
+        if track {
+            state.commit_undo(undo);
+        } else {
+            state.version = state.version.saturating_add(1);
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
