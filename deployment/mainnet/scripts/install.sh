@@ -170,7 +170,7 @@ EOF
     systemctl enable neo-node
 
     log_info "Systemd service installed ✓"
-    log_info "Liveness / readiness probes: curl -sf http://127.0.0.1:8080/live  (or /healthz)"
+    log_info "Liveness / readiness probes: curl -sf http://127.0.0.1:8080/livez  (or /healthz)"
 }
 
 configure_firewall() {
@@ -206,7 +206,7 @@ print_next_steps() {
     echo "   sudo nano $INSTALL_DIR/config/config.toml"
     echo ""
     echo "2. Fast sync bootstrap:"
-    echo "   Empty MainNet storage directories automatically bootstrap via signed NCSP v2 (or pass --fast-sync)."
+    echo "   Empty MainNet storage directories automatically bootstrap via signed NCSP v3 (or pass --fast-sync)."
     echo ""
     echo "3. Start the node:"
     echo "   sudo systemctl start neo-node"

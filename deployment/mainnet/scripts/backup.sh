@@ -2,36 +2,46 @@
 # Neo-RS Backup Script
 # Creates a consistent backup of the node's stores and a copy of its configuration
 #
-# The stores are copied by RocksDB itself (a checkpoint), never by archiving
-# the open database files: a file-level copy of a running store races
-# compaction and WAL rotation and can leave a store that fails to open or has
-# lost its newest blocks.
+# The stores are copied via consistent MDBX + StaticFiles snapshots, never by
+# archiving open database files: a file-level copy of a running store can
+# capture torn pages and leave a store that fails to open or loses recent
+# blocks.
 #
 # BACKUP_MODE=offline (default)
 #     Stops the service, runs `neo-node --backup-dir`, starts the service again.
-#     The checkpoint links the SST files when the backup directory is on the
-#     data filesystem, so the pause is short; on another filesystem it is a
-#     full copy and the pause is as long as the copy.
+#     Copies each MDBX environment with mdbx_env_copy_ex and snapshots static
+#     block archives with SHA-256 checksums.
 # BACKUP_MODE=online
-#     Asks the running node's admin console for the checkpoint and does not
+#     Asks the running node's admin console for a live backup and does not
 #     stop the service. The service has to run with --admin-port and
 #     --admin-token; pass the same values in NEO_ADMIN_PORT and NEO_ADMIN_TOKEN.
-#     Uses scripts/backup-rocksdb.sh from the repository checkout.
+#     Uses scripts/backup-rocksdb.sh (legacy helper name) from the repository checkout.
 #
 # Restore: scripts/restore-backup.sh <backup_dir>/data (stop the service first).
 
 set -euo pipefail
 
-BACKUP_DIR="${BACKUP_DIR:-/opt/neo-node/backups}"
-CONFIG_DIR="${CONFIG_DIR:-/opt/neo-node/config}"
-INSTALL_DIR="${INSTALL_DIR:-/opt/neo-node}"
+ORIG_PWD="$(pwd)"
+resolve_abs_path() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$ORIG_PWD" "$1" ;;
+    esac
+}
+
+BACKUP_DIR="$(resolve_abs_path "${BACKUP_DIR:-/opt/neo-node/backups}")"
+CONFIG_DIR="$(resolve_abs_path "${CONFIG_DIR:-/opt/neo-node/config}")"
+INSTALL_DIR="$(resolve_abs_path "${INSTALL_DIR:-/opt/neo-node}")"
+STORAGE_DIR="$(resolve_abs_path "${STORAGE_DIR:-${INSTALL_DIR}/data/mainnet}")"
+NETWORK="${NETWORK:-mainnet}"
 BINARY="${INSTALL_DIR}/bin/neo-node"
-CONFIG_FILE="${CONFIG_FILE:-${INSTALL_DIR}/config/mainnet-production.toml}"
+CONFIG_FILE="$(resolve_abs_path "${CONFIG_FILE:-${INSTALL_DIR}/config/config.toml}")"
 SERVICE="${SERVICE:-neo-node}"
 SERVICE_USER="${SERVICE_USER:-neo}"
 SERVICE_GROUP="${SERVICE_GROUP:-${SERVICE_USER}}"
 BACKUP_MODE="${BACKUP_MODE:-offline}"
 RETENTION_DAYS="${RETENTION_DAYS:-7}"
+WAS_ACTIVE=0
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 BACKUP_NAME="neo-node-backup-${TIMESTAMP}"
 
@@ -63,25 +73,29 @@ backup_config() {
     log "Configuration backup complete"
 }
 
-# The node opens its stores and copies each one with a RocksDB checkpoint.
+# The node opens its stores and copies each one with a consistent MDBX checkpoint.
 backup_stores_offline() {
-    local was_active=0
+    WAS_ACTIVE=0
     if systemctl is-active --quiet "$SERVICE"; then
-        was_active=1
+        WAS_ACTIVE=1
     fi
-    if [[ "$was_active" -eq 1 ]]; then
+    if [[ "$WAS_ACTIVE" -eq 1 ]]; then
         log "Stopping $SERVICE for the checkpoint..."
         systemctl stop "$SERVICE"
     fi
-    # The service comes back whatever happens below.
-    trap 'if [[ "$was_active" -eq 1 ]]; then log "Starting $SERVICE..."; systemctl start "$SERVICE"; fi' EXIT
+    # The service comes back whatever happens below (`WAS_ACTIVE` is global so
+    # the EXIT trap stays valid under `set -u` after this function returns).
+    trap 'if [[ "${WAS_ACTIVE:-0}" -eq 1 ]]; then log "Starting $SERVICE..."; systemctl start "$SERVICE"; fi' EXIT
 
     log "Checkpointing the stores into $BACKUP_DIR/$BACKUP_NAME/data ..."
-    if [[ "$(id -un)" == "root" ]] && id "$SERVICE_USER" &>/dev/null; then
-        sudo -u "$SERVICE_USER" "$BINARY" --config "$CONFIG_FILE" --backup-dir "$BACKUP_DIR/$BACKUP_NAME/data"
-    else
-        "$BINARY" --config "$CONFIG_FILE" --backup-dir "$BACKUP_DIR/$BACKUP_NAME/data"
-    fi
+    (
+        cd "$INSTALL_DIR"
+        if [[ "$(id -un)" == "root" ]] && id "$SERVICE_USER" &>/dev/null; then
+            sudo -u "$SERVICE_USER" "$BINARY" --network "$NETWORK" --config "$CONFIG_FILE" --storage "$STORAGE_DIR" --backup-dir "$BACKUP_DIR/$BACKUP_NAME/data"
+        else
+            "$BINARY" --network "$NETWORK" --config "$CONFIG_FILE" --storage "$STORAGE_DIR" --backup-dir "$BACKUP_DIR/$BACKUP_NAME/data"
+        fi
+    )
     log "Store backup complete"
 }
 
@@ -108,13 +122,16 @@ verify_backup() {
         fail "$manifest is not a neo-rs backup manifest"
     fi
     stores="$(sed -n 's/^stores=//p' "$manifest")"
+    if [[ -z "${stores//[[:space:],]/}" ]]; then
+        fail "BACKUP_MANIFEST lists no stores; backup is empty or corrupted"
+    fi
     for name in ${stores//,/ }; do
-        if [[ ! -f "$BACKUP_DIR/$BACKUP_NAME/data/$name/CURRENT" ]]; then
-            fail "the copy of store '$name' is incomplete"
+        if [[ ! -f "$BACKUP_DIR/$BACKUP_NAME/data/$name/mdbx.dat" ]]; then
+            fail "the copy of store '$name' is incomplete (missing mdbx.dat)"
         fi
         log "  store '$name': complete"
     done
-    log "Backup layout verified (RocksDB checks the block checksums of a copy when a node opens it)"
+    log "Backup layout verified (MDBX data files present; run 'neo-node db verify-backup $BACKUP_DIR/$BACKUP_NAME/data' or 'scripts/restore-backup.sh --dry-run $BACKUP_DIR/$BACKUP_NAME/data' for SHA-256 verification)"
 }
 
 create_manifest() {
@@ -130,7 +147,7 @@ Data Size: $(du -sh "$BACKUP_DIR/$BACKUP_NAME/data" | cut -f1)
 Backup Size: $(du -sh "$BACKUP_DIR/$BACKUP_NAME" | cut -f1)
 
 Contents:
-- Store copies, one RocksDB checkpoint per store (data/)
+- Store copies, one consistent MDBX + StaticFiles snapshot per store (data/)
 - Storage manifest naming the stores and the block range (data/BACKUP_MANIFEST)
 - Configuration files (config/)
 

@@ -9,7 +9,7 @@
 FROM rust:1.100.0-bookworm AS builder
 
 # Install system dependencies for building
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     gcc \
     g++ \
@@ -68,7 +68,7 @@ FROM debian:bookworm-slim
 
 # Install runtime dependencies (MDBX is linked statically; only the
 # compression libraries and OpenSSL are needed at run time).
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     liblz4-1 \
@@ -77,8 +77,8 @@ RUN apt-get update && apt-get install -y \
     libssl3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Create neo user
-RUN groupadd -r neo && useradd -r -g neo --no-create-home --shell /usr/sbin/nologin neo
+# Create neo user with deterministic UID/GID 10001
+RUN groupadd -r -g 10001 neo && useradd -r -u 10001 -g neo --no-create-home --shell /usr/sbin/nologin neo
 
 # Create directory structure
 RUN mkdir -p /opt/neo-node/bin /opt/neo-node/config /opt/neo-node/data/mainnet \

@@ -100,24 +100,47 @@ echo "${RPC_PORT}" > /tmp/neo_rpc_port || true
 HEALTH_PORT="${NEO_HEALTH_PORT:-8080}"
 HEALTH_BIND="${NEO_HEALTH_BIND:-127.0.0.1}"
 
-if [[ -n "${CONFIG}" ]]; then
-  BASE_ARGS=(--config "${CONFIG}")
-else
-  BASE_ARGS=(--network "${NETWORK}")
-fi
-ARGS=("${BASE_ARGS[@]}" --storage "${STORAGE}" --health-bind "${HEALTH_BIND}" --health-port "${HEALTH_PORT}")
-
-# A caller that passes its own health flags keeps full control of the listener.
+ARGS=()
 case " $* " in
-  *" --health-"*) ARGS=("${BASE_ARGS[@]}" --storage "${STORAGE}") ;;
+  *" --config "*|*" --config="*|*" -c "*|*" --network "*|*" --network="*) ;;
+  *)
+    if [[ -n "${CONFIG}" ]]; then
+      ARGS+=(--config "${CONFIG}")
+    else
+      ARGS+=(--network "${NETWORK}")
+    fi
+    ;;
 esac
-
-if [[ -n "${BACKEND}" ]]; then
-  ARGS+=(--backend "${BACKEND}")
-fi
-if [[ -n "${LISTEN_PORT}" ]]; then
-  ARGS+=(--listen-port "${LISTEN_PORT}")
-fi
+case " $* " in
+  *" --storage "*|*" --storage="*) ;;
+  *) ARGS+=(--storage "${STORAGE}") ;;
+esac
+# Keep health listener defaults unless the caller explicitly overrides bind/port
+# (passing threshold flags like --health-max-header-lag must not disable it).
+case " $* " in
+  *" --health-bind "*|*" --health-bind="*) ;;
+  *) ARGS+=(--health-bind "${HEALTH_BIND}") ;;
+esac
+case " $* " in
+  *" --health-port "*|*" --health-port="*) ;;
+  *) ARGS+=(--health-port "${HEALTH_PORT}") ;;
+esac
+case " $* " in
+  *" --backend "*|*" --backend="*) ;;
+  *)
+    if [[ -n "${BACKEND}" ]]; then
+      ARGS+=(--backend "${BACKEND}")
+    fi
+    ;;
+esac
+case " $* " in
+  *" --listen-port "*|*" --listen-port="*) ;;
+  *)
+    if [[ -n "${LISTEN_PORT}" ]]; then
+      ARGS+=(--listen-port "${LISTEN_PORT}")
+    fi
+    ;;
+esac
 
 echo "neo-node starting with network=${NETWORK}, config=${CONFIG:-<built-in>}, storage=${STORAGE}, backend=${BACKEND:-<default>}, listen_port=${LISTEN_PORT:-<config>}, plugins_dir=${PLUGINS_DIR}, rpc_port=${RPC_PORT}, health_port=${HEALTH_PORT}, health_bind=${HEALTH_BIND}"
 

@@ -1,14 +1,14 @@
 # NCSP v3 verifiable stateful fast sync
 
-`NCSP v3` (`version = 3`) extends the state-first `NCSP v2` layout so nodes running stateful indexing services (`ApplicationLogs`, `TokensTracker`, `StateService`) can bootstrap rapidly without trusting off-chain index payloads.
+`NCSP v3` (`version = 3`) is the sole NCSP package format in `neo-rs`. It supports both pure single-store state snapshots (`cutoff_height == tip_height`, zero tail blocks) and two-store stateful fast sync (`cutoff_height < tip_height`) so nodes running `ApplicationLogs`, `TokensTracker`, and `StateService` can bootstrap rapidly without trusting off-chain index payloads.
 
 Instead of shipping untrusted execution logs or token balances, an `NCSP v3` package combines:
 
-- a cryptographically verified `NCSP v2` cutoff state snapshot at `cutoff_height`,
-- untrusted Section 6 non-native NEP-17/NEP-11 holder hints (addresses and contract hashes only — zero amounts), and
-- full replayable tail blocks `cutoff_height + 1 ..= tip_height` (Section 7) executed locally through `NeoSystem` to produce authentic `ApplicationLogs`, `TokensTracker` balances and recent transfer history, and the final tip `StateRoot`.
+- a cryptographically verified cutoff state snapshot at `cutoff_height`,
+- optional untrusted Section 6 non-native NEP-17/NEP-11 holder hints (addresses and contract hashes only — zero amounts), and
+- optional full replayable tail blocks `cutoff_height + 1 ..= tip_height` (Section 7) executed locally through `NeoSystem` to produce authentic `ApplicationLogs`, `TokensTracker` balances and recent transfer history, and the final tip `StateRoot`.
 
-`--import-ncsp` and `--fast-sync` automatically detect `version = 3` from the file header and dispatch to the `NCSP v3` importer. Source layout is listed in [ncsp-modules.md](ncsp-modules.md).
+`--import-ncsp` and `--fast-sync` verify `version = 3` from the file header (rejecting legacy `v1`/`v2` files). Source layout is listed in [ncsp-modules.md](ncsp-modules.md).
 
 ## Package layout
 
@@ -32,7 +32,13 @@ Any signature failure, witness mismatch, truncated/trailing byte after `TAG_EOF`
 
 ## Operator commands
 
-Export an `NCSP v3` package from a cutoff store (at `cutoff_height`), a tip store (at `>= tip_height`), and an optional cutoff `TokensTracker` store (for Section 6 holder hints; amounts are stripped during export):
+Export a single-store `NCSP v3` state snapshot (`cutoff_height == tip_height`, zero tail blocks):
+
+```bash
+neo-node --storage ./data/mainnet --export-ncsp ./chain.ncsp
+```
+
+Export a two-store stateful `NCSP v3` package from a cutoff store (at `cutoff_height`), a tip store (at `>= tip_height`), and an optional cutoff `TokensTracker` store (for Section 6 holder hints; amounts are stripped during export):
 
 ```bash
 neo-node \

@@ -28,14 +28,19 @@ spec:
       containers:
         - name: neo-node
           image: ghcr.io/r3e-network/neo-rs:latest
+          env:
+            - name: NEO_NETWORK
+              value: "mainnet"
+            - name: NEO_CONFIG
+              value: "/etc/neo/config.toml"
+            - name: NEO_STORAGE
+              value: "/data/mainnet"
+            - name: NEO_HEALTH_BIND
+              value: "0.0.0.0"
+            - name: NEO_HEALTH_PORT
+              value: "9090"
           args:
             - "run"
-            - "--config"
-            - "/etc/neo/config.toml"
-            - "--storage"
-            - "/data"
-            - "--health-port"
-            - "9090"
           ports:
             - name: p2p
               containerPort: 10333

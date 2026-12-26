@@ -220,6 +220,33 @@ default_install_dir() {
   fi
 }
 
+install_binary_atomic() {
+  local src="$1"
+  local dest_dir="$2"
+  local bin_name="$3"
+  local target="${dest_dir}/${bin_name}"
+  local tmp="${dest_dir}/.${bin_name}.new.$$"
+  local prev_tmp="${dest_dir}/.${bin_name}.prev.$$"
+
+  if [ -f "$target" ]; then
+    if cp -f "$target" "$prev_tmp" 2>/dev/null; then
+      chmod 0755 "$prev_tmp" 2>/dev/null || true
+      mv -f "$prev_tmp" "${target}.prev" 2>/dev/null || rm -f "$prev_tmp"
+    fi
+  fi
+  if ! cp "$src" "$tmp"; then
+    rm -f "$tmp"
+    err "failed to copy ${bin_name} into ${dest_dir}"
+  fi
+  chmod 0755 "$tmp"
+  # Atomic same-directory rename replaces the inode cleanly even while an older
+  # neo-node binary is still running (avoids Linux ETXTBSY "Text file busy").
+  if ! mv -f "$tmp" "$target"; then
+    rm -f "$tmp"
+    err "failed to atomically install ${target}"
+  fi
+}
+
 install_from_source() {
   local tag="$1"
   local dest="$2"
@@ -255,8 +282,7 @@ EOF
 
   mkdir -p "$dest"
   for bin in "${BINARIES[@]}"; do
-    cp "${src_dir}/target/release/${bin}${BIN_EXT}" "${dest}/${bin}${BIN_EXT}"
-    chmod 0755 "${dest}/${bin}${BIN_EXT}"
+    install_binary_atomic "${src_dir}/target/release/${bin}${BIN_EXT}" "$dest" "${bin}${BIN_EXT}"
   done
 
   local cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/neo-rs"
@@ -384,8 +410,7 @@ else
     mkdir -p "$INSTALL_DIR"
     for bin in "${BINARIES[@]}"; do
       [ -f "${PKG_DIR}/${bin}${BIN_EXT}" ] || err "archive missing expected binary: ${bin}${BIN_EXT}"
-      cp "${PKG_DIR}/${bin}${BIN_EXT}" "${INSTALL_DIR}/${bin}${BIN_EXT}"
-      chmod 0755 "${INSTALL_DIR}/${bin}${BIN_EXT}"
+      install_binary_atomic "${PKG_DIR}/${bin}${BIN_EXT}" "$INSTALL_DIR" "${bin}${BIN_EXT}"
     done
 
     cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/neo-rs"

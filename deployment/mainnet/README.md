@@ -31,7 +31,7 @@ cargo build --release --locked --features full,ai-first,tee,windows-tpm --packag
 - [x] Rate limiting: 100 req/s
 - [x] Wallet methods disabled
 - [x] Debug symbols stripped
-- [x] Liveness (`/live`) and readiness (`/healthz`) probes on loopback port 8080
+- [x] Liveness (`/livez`) and readiness (`/healthz`) probes on loopback port 8080
 - [ ] Configure firewall (allow 10333, block 10332 externally)
 - [ ] Set file permissions (700 for data, 600 for config)
 - [ ] Run as non-root user (neo:neo)

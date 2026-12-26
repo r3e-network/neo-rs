@@ -2,16 +2,15 @@ name: Backup drill
 
 # Proves that a backup taken from a node can be restored, end to end:
 #
-# 1. the RocksDB checkpoint tests of the storage layer,
+# 1. the MDBX checkpoint tests of the storage layer,
 # 2. the in-process drill (copy a running node's stores, boot a node on the
 #    copies),
 # 3. the shipped scripts against a real binary: an online backup through the
 #    admin console, an offline one with `--backup-dir`, and a restore after
 #    which a node boots on the copies.
 #
-# It is a workflow of its own because ci.yml does not build the node with the
-# `full` feature set (the RocksDB C++ build dominates its budget), so none of
-# the backup code is exercised there.
+# It is a workflow of its own because it spins up a live node and exercises
+# end-to-end backup, restore, and reboot drills outside the quick CI gate.
 
 'on':
   workflow_dispatch:
@@ -21,6 +20,9 @@ name: Backup drill
 concurrency:
   group: backup-drill-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_INCREMENTAL: 0
@@ -153,7 +155,7 @@ jobs:
           grep -qx 'primary_store=live' drill/backups/online/BACKUP_MANIFEST
           grep -q '^store\.live=' drill/backups/online/BACKUP_MANIFEST
           grep -q '^store\.app-logs=' drill/backups/online/BACKUP_MANIFEST
-          test -f drill/backups/online/live/CURRENT
+          test -f drill/backups/online/live/mdbx.dat
           test -f drill/backups/online/live/network.meta
           echo "online backup holds: $(stores_of online)"
 
@@ -189,8 +191,8 @@ jobs:
           scripts/restore-backup.sh drill/backups/online --to drill/restored --dry-run
           test ! -e drill/restored
           scripts/restore-backup.sh drill/backups/online --to drill/restored -y
-          test -f drill/restored/live/CURRENT
-          test -f drill/restored/app-logs/CURRENT
+          test -f drill/restored/live/mdbx.dat
+          test -f drill/restored/app-logs/mdbx.dat
 
           # A node boots on the restored copies.
           sed -e 's#\./drill/live#./drill/restored/live#' -e 's#\./drill/app-logs#./drill/restored/app-logs#' \
@@ -201,7 +203,7 @@ jobs:
           # Restoring again keeps the previous copy instead of deleting it.
           scripts/restore-backup.sh drill/backups/online --to drill/restored -y
           ls -d drill/restored/*.pre-restore-*/ >/dev/null
-          test -f drill/restored/live/CURRENT
+          test -f drill/restored/live/mdbx.dat
 
           echo "drill passed"
 

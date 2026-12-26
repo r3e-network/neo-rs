@@ -4,7 +4,7 @@
 FROM rust:1.100.0-bookworm AS builder
 
 # Install system dependencies for building
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     gcc \
     g++ \
@@ -62,7 +62,7 @@ RUN cargo build --release --locked -p neo-node --features full,ai-first,tee
 FROM debian:bookworm-slim
 
 # Install runtime dependencies
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     bash \
     liblz4-1 \
@@ -72,8 +72,8 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Create neo user and home
-RUN groupadd -r neo && useradd -r -g neo -d /home/neo neo \
+# Create neo user and home with deterministic UID/GID 10001
+RUN groupadd -r -g 10001 neo && useradd -r -u 10001 -g neo -d /home/neo neo \
     && mkdir -p /home/neo && chown -R neo:neo /home/neo
 
 # Create data directories (Logs for default config; keep /data/logs for backward compatibility)

@@ -87,4 +87,4 @@ Recovery is rejected if the local executor has already persisted beyond that bas
 - `max_catch_up_blocks` bounds work per polling cycle; it does not permit skipping evidence.
 - Request/response/block limits, RPC timeouts, listener policy, and method allowlists are mandatory validated settings.
 - The JSONL audit contains incidents and recovery actions, not RPC bodies, credentials, or tokens.
-- Build without default features disables RocksDB and causes production executor startup to fail explicitly.
+- Building without the `mdbx` feature disables persistent MDBX storage and causes production executor startup to fail explicitly.

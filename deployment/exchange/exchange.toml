@@ -1,0 +1,112 @@
+# Tier-1 Exchange Self-Hosted Neo N3 Custody Node Profile
+#
+# Designed for internal deposit scanning, balance reconciliation, and offline
+# HSM/MPC withdrawal broadcasting without storing any private keys on the node.
+#
+# Validate before startup:
+#   neo-node --network mainnet --config deployment/exchange/exchange.toml \
+#     --rpc-user exchange-custody \
+#     --rpc-pass-file /run/credentials/neo-node.service/neo_rpc_pass \
+#     --check-config
+#
+# Recommended startup (with systemd LoadCredential or secret file):
+#   neo-node run --network mainnet \
+#     --config deployment/exchange/exchange.toml \
+#     --rpc-exchange \
+#     --rpc-user exchange-custody \
+#     --rpc-pass-file /run/credentials/neo-node.service/neo_rpc_pass \
+#     --health-max-header-lag 30
+
+[storage]
+backend = "mdbx"
+path = "/data/exchange"
+
+[execution]
+mode = "auto"
+parallel_enabled = false
+
+[p2p]
+listen_port = 10333
+listen_address = "0.0.0.0"
+max_connections = 100
+min_desired_connections = 16
+enable_compression = true
+
+[mempool]
+max_transactions = 50000
+persistence_path = "/data/exchange/mempool.bin"
+# Periodically re-announce locally submitted (sendrawtransaction) pending withdrawals
+# until confirmed on-chain or expired past ValidUntilBlock.
+rebroadcast_interval_secs = 30
+
+[state_service]
+enabled = true
+full_state = false
+
+[application_logs]
+enabled = true
+# Optional sliding window (blocks) for disk-bounded custody nodes (~6 months = 1000000):
+# retention_blocks = 1000000
+
+[tokens_tracker]
+enabled = true
+enabled_trackers = ["NEP-11", "NEP-17"]
+# Optional bounded transfer history while preserving 100% of live NEP-17/NEP-11 balances:
+# retention_blocks = 1000000
+# max_transfers_per_account = 1000
+
+[rpc]
+enabled = true
+bind_address = "127.0.0.1"
+port = 10332
+cors_enabled = false
+auth_enabled = true
+# Restrict RPC access strictly to internal deposit-scanner / withdrawal-service CIDRs
+# (enforced fail-closed at the HTTP gate before authentication or body reads):
+allowed_ips = ["127.0.0.1", "::1"]
+max_connections = 256
+max_batch_size = 100
+max_requests_per_second = 1000
+rate_limit_burst = 2000
+max_gas_invoke = 50
+max_iterator_result_items = 100
+# Permanently jail off node-side wallets; signing stays strictly in offline HSM/MPC.
+wallet_directory = ""
+# Disable all wallet/key/consensus/block-submission methods while preserving
+# sendrawtransaction, calculatenetworkfee, invokescript, getblock, getapplicationlog,
+# getnep17balances, getnep17transfers, and /api/v1/* exchange endpoints.
+disabled_methods = [
+    "openwallet",
+    "closewallet",
+    "listplugins",
+    "dumpprivkey",
+    "importprivkey",
+    "getnewaddress",
+    "getwalletbalance",
+    "getwalletunclaimedgas",
+    "listaddress",
+    "sendfrom",
+    "sendtoaddress",
+    "sendmany",
+    "canceltransaction",
+    "sign",
+    "signmsg",
+    "startconsensus",
+    "submitblock",
+]
+# Optional native TLS 1.3 + PEM client CA mTLS (recommended when binding to an internal VPC NIC):
+# server.pem must hold the PEM certificate chain + PKCS#8 private key (PKCS#12 .pfx is not supported).
+# tls_cert_file = "/etc/neo-node/tls/server.pem"
+# trusted_authorities = ["/etc/neo-node/tls/exchange-client-ca.pem"]
+
+[telemetry.metrics]
+enabled = true
+bind_address = "127.0.0.1"
+port = 9090
+
+[logging]
+level = "info"
+format = "json"
+path = "/data/logs/neo-node.log"
+max_file_size = "100MB"
+max_files = 10

@@ -13,7 +13,7 @@ These locks must be acquired first as they represent the foundation of data acce
 
 1. **Store locks** (persistence layer)
    - `StoreCache` internal locks
-   - RocksDB locks (internal to storage backend)
+   - MDBX locks (internal to storage backend)
 
 ### Level 2: Ledger State
 Locks that manage blockchain state and headers.

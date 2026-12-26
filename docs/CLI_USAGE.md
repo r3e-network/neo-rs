@@ -95,14 +95,15 @@ Subcommands:
 | Subcommand | Description |
 |------------|-------------|
 | `run` | Run the Neo N3 node daemon (`--network`, `--config`, `--storage`, `--backend`, `--health-port`, `--check-config`) |
-| `init` | Generate a minimal role-tailored TOML config override (`--role full\|rpc\|validator\|archive\|dev`, `--output`) |
+| `init` | Generate a minimal role-tailored TOML config override (`--role full\|rpc\|validator\|archive\|exchange\|dev`, `--output`) |
 | `doctor` | Run local health diagnostics (clock, storage, mmap, `--repair` for torn JSONL tails) |
-| `db` | Database inspection, backup, pruning, and MPT rebuild (`stat`, `backup`, `prune-history`, `rebuild-mpt`) |
+| `db` | Database inspection, backup, restore, pruning, and MPT rebuild (`backup`, `verify-backup`, `restore`, `prune-history`, `rebuild-mpt`, `dump-storage`) |
 | `snapshot` | Snapshot export/import and NeoFS snap-sync |
 | `ncsp` | Post-quantum `ML-DSA-65` NCSP signing (`keygen`, `pubkey`, `sign`, `verify`, `sign-catalog`, `verify-catalog`) |
 | `wallet` | Offline wallet creation/inspection utilities |
 | `tui` / `attach` | Live terminal dashboard attached to a running node's RPC |
 | `mcp` | Stdio MCP 2.0 bridge to a running node |
+| `upgrade <check\|stage\|apply\|rollback\|status>` | Self-upgrade manager: release check, SHA-256 staging & preflight, atomic swap, height-scheduled live upgrade, instant rollback |
 
 Each `tui` frame makes six concurrent read-only requests under one five-second
 deadline. Ctrl-C can interrupt a refresh. Completed fields remain visible if
@@ -115,13 +116,13 @@ Key options:
 
 | Category | Options |
 |----------|---------|
-| Config & storage | `--config`, `--network`, `--storage`, `--backend`, `--storage-read-only` |
+| Config & storage | `--config`, `--network`, `--storage`, `--backend`, `--storage-read-only`, `--db-stat` |
 | Execution & sync | `--execution-mode`, `--execution-serial`, `--state-root-async`, `--state-root-sync`, `--fast-sync-url`, `--neofs-sync` |
 | Network | `--network-magic`, `--listen-port`, `--seed`, `--max-connections`, `--min-connections`, `--max-connections-per-address`, `--broadcast-history-limit`, `--disable-compression`, `--block-time` |
-| RPC | `--rpc-bind`, `--rpc-port`, `--rpc-disable-cors`, `--rpc-user`, `--rpc-pass`, `--rpc-pass-file`, `--rpc-tls-cert`, `--rpc-tls-cert-password`, `--rpc-allow-origins`, `--rpc-disabled-methods`, `--rpc-hardened` |
+| RPC | `--rpc-bind`, `--rpc-port`, `--rpc-disable-cors`, `--rpc-user`, `--rpc-pass`, `--rpc-pass-file`, `--rpc-tls-cert`, `--rpc-tls-cert-password`, `--rpc-allow-origins`, `--rpc-allowed-ips`, `--rpc-disabled-methods`, `--rpc-hardened`, `--rpc-exchange` |
 | Logging | `--logging-path`, `--logging-level`, `--logging-format`, `--daemon` |
-| Health, admin & SRE | `--health-port`, `--health-bind` (default `127.0.0.1`), `--health-max-header-lag`, `--admin-port`, `--supervise`, `--autopilot` |
-| Import / Export | `--import-acc`, `--import-ncsp`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-state`, `--export-ncsp-cutoff-storage`, `--export-ncsp-tokens-storage`, `--trusted-state-root` |
+| Health, admin & SRE | `--health-port`, `--health-bind` (default `127.0.0.1`), `--health-max-header-lag`, `--health-min-peers`, `--health-max-block-age-secs`, `--shutdown-drain-secs`, `--upgrade-dir`, `--admin-port`, `--supervise`, `--autopilot` |
+| Import / Export | `--import-acc`, `--import-ncsp`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-cutoff-storage`, `--export-ncsp-tokens-storage`, `--trusted-state-root` |
 | Validation checks | `--check-config`, `--check-storage`, `--check-all` |
 | State root | `--state-root`, `--state-root-path`, `--state-root-full-state` |
 | Wallet & signing | `--wallet`, `--wallet-password`, `--wallet-password-file`, `--hsm*` |
@@ -131,7 +132,7 @@ Key options:
 Environment variables:
 - Most options can also be set via env vars (`NEO_CONFIG`, `NEO_STORAGE`, `NEO_RPC_PORT`, `NEO_LOG_LEVEL`, etc.).
 - Run `neo-node --help` to see the exact env var attached to each flag.
-- `--fast-sync` (or `[fast_sync] enabled = true`) defaults `NEO_IMPORT_EMPTY_BATCH_SIZE=512`. A fresh MainNet node downloads the signed `NCSP v2` catalog unless `--fast-sync-url` or `[fast_sync] source_url` names the NGD catalog or an `.acc` package. See [fast-sync.md](fast-sync.md).
+- `--fast-sync` (or `[fast_sync] enabled = true`) defaults `NEO_IMPORT_EMPTY_BATCH_SIZE=512`. A fresh MainNet node downloads the signed `NCSP v3` catalog unless `--fast-sync-url` or `[fast_sync] source_url` names the NGD catalog or an `.acc` package. See [fast-sync.md](fast-sync.md).
 
 ## Interacting with a running node
 

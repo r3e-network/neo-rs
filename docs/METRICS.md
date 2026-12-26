@@ -67,7 +67,11 @@ The metrics pump records the persisted and header heights together every second.
 `fresh` through 5,000 ms, and `stale` after that. Only fresh values establish
 the current lag. A sampled genesis height of zero is valid. With
 `--health-max-header-lag 0`, `max_lag` is `null` and the sample age and lag are
-informational. Shutdown and fatal errors still fail readiness. Every route is GET only.
+informational. Shutdown and fatal errors still fail readiness. When
+`ApplicationLogs` or `TokensTracker` is enabled, `/healthz` also includes an
+`"indexers"` object and fails closed (`503`) if an enabled indexer is disabled,
+has recorded any write/commit error (`error_count > 0`), or trails `current_height`
+beyond `max_lag`. Every route is GET only.
 
 The RPC port has separate `/livez` and `/readyz` routes. They enforce RPC
 authentication and rate limits and return `503` when the RPC service is
@@ -110,6 +114,12 @@ construction, so the exposition cannot grow with chain activity.
 | `neo_state_validated_root_index` | gauge | Quorum-validated root index when both indices are available |
 | `neo_state_tip_lag_blocks` | gauge | Persisted block height minus local root index |
 | `neo_state_lag` | gauge | Local root index minus validated root index |
+| `neo_application_logs_height` | gauge | Highest block height durably indexed by ApplicationLogs (emitted when ApplicationLogs is enabled) |
+| `neo_application_logs_errors_total` | counter | Total ApplicationLogs handler errors or panics since startup (emitted when ApplicationLogs is enabled) |
+| `neo_tokens_tracker_height` | gauge | Highest block height indexed by TokensTracker (emitted when TokensTracker is enabled) |
+| `neo_tokens_tracker_errors_total` | counter | Total TokensTracker handler errors or panics since startup (emitted when TokensTracker is enabled) |
+| `neo_mempool_tracked_local_txs` | gauge | Locally submitted (`sendrawtransaction`) pending transactions tracked for automatic rebroadcast |
+| `neo_mempool_rebroadcasts_total` | counter | Total periodic `Inv(Transaction)` rebroadcasts emitted for locally submitted pending transactions |
 
 Each StateService lag gauge is omitted if either input is missing or the
 subtraction would be negative. Equal observed heights produce a real zero.
@@ -154,6 +164,11 @@ SecureSign enclave/gateway signing latency.
 |--------|------|---------|
 | `neo_rpc_requests_total` | counter | Total HTTP/WebSocket JSON-RPC requests handled |
 | `neo_rpc_errors_total` | counter | JSON-RPC requests that returned an error response |
+| `neo_rpc_cidr_denied_total` | counter | Total RPC HTTP requests rejected by the peer IP/CIDR allowlist (`allowed_ips`) |
+| `neo_rpc_auth_failed_total` | counter | Total RPC HTTP requests rejected for missing or invalid BasicAuth credentials |
+| `neo_rpc_disabled_method_denied_total` | counter | Total JSON-RPC calls rejected because the requested method is disabled |
+| `neo_rpc_tx_accepted_total` | counter | Total raw transactions accepted via `sendrawtransaction` |
+| `neo_rpc_tx_rejected_total` | counter | Total raw transactions rejected via `sendrawtransaction` (firewall or verification failure) |
 
 ### Execution fast path
 

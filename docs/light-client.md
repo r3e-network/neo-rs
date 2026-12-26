@@ -12,7 +12,7 @@ no chain data is downloaded, and no key leaves the tab. The core is the
 the dependency graph. The node is built on:
 
 - sockets and timers (`mio`, `socket2` through tokio) for P2P and RPC,
-- RocksDB, a C++ library with files, mmap and background threads,
+- MDBX, a C library with memory-mapped files and OS-level locking,
 - threads (`std::thread` pools, `rayon`) and the `libmimalloc-sys` allocator,
 - the filesystem (`tracing-appender`, config and wallet files),
 - the platform certificate store (`rustls-native-certs`) and network

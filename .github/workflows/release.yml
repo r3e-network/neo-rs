@@ -26,6 +26,9 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   resolve-tag:
     runs-on: ubuntu-latest
@@ -38,9 +41,10 @@ jobs:
       - name: Resolve release tag and checkout ref
         id: resolve
         shell: bash
+        env:
+          TAG_INPUT: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          TAG_INPUT="${{ inputs.release_tag }}"
           if [ -n "${TAG_INPUT}" ]; then
             echo "release_tag=${TAG_INPUT}" >> "$GITHUB_OUTPUT"
             echo "checkout_ref=${TAG_INPUT}" >> "$GITHUB_OUTPUT"
@@ -88,13 +92,15 @@ jobs:
       - name: Prepare tags
         id: prep
         shell: bash
+        env:
+          TAG_INPUT: ${{ inputs.image_tag }}
+          PUBLISH_RELEASE: ${{ needs.resolve-tag.outputs.publish_release }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
         run: |
-          TAG_INPUT="${{ inputs.image_tag }}"
           if [ -n "$TAG_INPUT" ]; then
             echo "tags=${REGISTRY}/${IMAGE_NAME}:${TAG_INPUT}" >> "$GITHUB_OUTPUT"
-          elif [ "${{ needs.resolve-tag.outputs.publish_release }}" = "true" ]; then
-            REF_NAME="${{ needs.resolve-tag.outputs.release_tag }}"
-            echo "tags=${REGISTRY}/${IMAGE_NAME}:${REF_NAME},${REGISTRY}/${IMAGE_NAME}:latest" >> "$GITHUB_OUTPUT"
+          elif [ "${PUBLISH_RELEASE}" = "true" ]; then
+            echo "tags=${REGISTRY}/${IMAGE_NAME}:${RELEASE_TAG},${REGISTRY}/${IMAGE_NAME}:latest" >> "$GITHUB_OUTPUT"
           else
             echo "tags=${REGISTRY}/${IMAGE_NAME}:latest" >> "$GITHUB_OUTPUT"
           fi
@@ -189,12 +195,13 @@ jobs:
           "${BIN_DIR}/neo-validator${EXT}" --help >/dev/null
       - name: Package release archive and SHA-256
         shell: bash
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
-          TAG="${{ needs.resolve-tag.outputs.release_tag }}"
-          TARGET="${{ matrix.target }}"
-          EXT="${{ matrix.ext }}"
-          ARCHIVE="${{ matrix.archive }}"
           PKG_NAME="neo-rs-${TAG}-${TARGET}"
           BIN_DIR="target/${TARGET}/release"
           STAGE_DIR="dist/${PKG_NAME}"
@@ -261,9 +268,10 @@ jobs:
           cargo build --release --locked --target wasm32-unknown-unknown -p neo-web
       - name: Package browser light-client bundle and SHA-256
         shell: bash
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.release_tag }}
         run: |
           set -euo pipefail
-          TAG="${{ needs.resolve-tag.outputs.release_tag }}"
           PKG_NAME="neo-rs-${TAG}-wasm32-web-light-client"
           STAGE_DIR="dist/${PKG_NAME}"
 

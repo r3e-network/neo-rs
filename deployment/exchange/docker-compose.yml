@@ -1,0 +1,136 @@
+# Active-Active Dual-Node HA Exchange Custody Cluster
+#
+# Runs two independent zero-wallet Neo N3 nodes (neo-exchange-a / neo-exchange-b)
+# with separate MDBX volumes, indexer-aware /healthz readiness checks (fail-closed
+# on header lag or ApplicationLogs/TokensTracker errors), --rpc-exchange hardening,
+# CIDR IP allowlisting, and local withdrawal transaction auto-rebroadcast.
+#
+# Quick start:
+#   cp .env.example .env
+#   mkdir -p secrets && openssl rand -hex 24 > secrets/rpc_pass && chown 10001:10001 secrets/rpc_pass && chmod 600 secrets/rpc_pass
+#   docker compose up -d
+
+services:
+  neo-exchange-a:
+    image: ${NEO_IMAGE:-ghcr.io/r3e-network/neo-rs:latest}
+    container_name: neo-exchange-a
+    restart: unless-stopped
+    stop_grace_period: 90s
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:noexec,nosuid,size=100m
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    command:
+      - --rpc-exchange
+      - --rpc-pass-file
+      - /run/secrets/rpc_pass
+    environment:
+      NEO_NETWORK: ${NEO_NETWORK:-mainnet}
+      NEO_CONFIG: /etc/neo-node/exchange.toml
+      NEO_STORAGE: /data/exchange
+      NEO_RPC_BIND: ${NEO_RPC_BIND:-0.0.0.0}
+      NEO_RPC_PORT: "10332"
+      NEO_RPC_USER: ${NEO_RPC_USER:-exchange-custody}
+      NEO_RPC_ALLOWED_IPS: ${NEO_RPC_ALLOWED_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12}
+      NEO_HEALTH_BIND: "0.0.0.0"
+      NEO_HEALTH_PORT: "9090"
+      NEO_HEALTH_MAX_HEADER_LAG: ${NEO_HEALTH_MAX_HEADER_LAG:-30}
+      NEO_HEALTH_MIN_PEERS: ${NEO_HEALTH_MIN_PEERS:-3}
+      NEO_HEALTH_MAX_BLOCK_AGE_SECS: ${NEO_HEALTH_MAX_BLOCK_AGE_SECS:-120}
+      NEO_SHUTDOWN_DRAIN_SECS: ${NEO_SHUTDOWN_DRAIN_SECS:-15}
+      NEO_WS_ENABLED: ${NEO_WS_ENABLED:-1}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "10333:10333"
+      - "127.0.0.1:10332:10332"
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - neo-exchange-a-data:/data
+      - ./exchange.toml:/etc/neo-node/exchange.toml:ro
+      - ./secrets/rpc_pass:/run/secrets/rpc_pass:ro
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - exchange-internal
+
+  neo-exchange-b:
+    image: ${NEO_IMAGE:-ghcr.io/r3e-network/neo-rs:latest}
+    container_name: neo-exchange-b
+    restart: unless-stopped
+    stop_grace_period: 90s
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:noexec,nosuid,size=100m
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    command:
+      - --rpc-exchange
+      - --rpc-pass-file
+      - /run/secrets/rpc_pass
+    environment:
+      NEO_NETWORK: ${NEO_NETWORK:-mainnet}
+      NEO_CONFIG: /etc/neo-node/exchange.toml
+      NEO_STORAGE: /data/exchange
+      NEO_RPC_BIND: ${NEO_RPC_BIND:-0.0.0.0}
+      NEO_RPC_PORT: "10332"
+      NEO_RPC_USER: ${NEO_RPC_USER:-exchange-custody}
+      NEO_RPC_ALLOWED_IPS: ${NEO_RPC_ALLOWED_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12}
+      NEO_HEALTH_BIND: "0.0.0.0"
+      NEO_HEALTH_PORT: "9090"
+      NEO_HEALTH_MAX_HEADER_LAG: ${NEO_HEALTH_MAX_HEADER_LAG:-30}
+      NEO_HEALTH_MIN_PEERS: ${NEO_HEALTH_MIN_PEERS:-3}
+      NEO_HEALTH_MAX_BLOCK_AGE_SECS: ${NEO_HEALTH_MAX_BLOCK_AGE_SECS:-120}
+      NEO_SHUTDOWN_DRAIN_SECS: ${NEO_SHUTDOWN_DRAIN_SECS:-15}
+      NEO_WS_ENABLED: ${NEO_WS_ENABLED:-1}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "10334:10333"
+      - "127.0.0.1:10342:10332"
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - neo-exchange-b-data:/data
+      - ./exchange.toml:/etc/neo-node/exchange.toml:ro
+      - ./secrets/rpc_pass:/run/secrets/rpc_pass:ro
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - exchange-internal
+
+volumes:
+  neo-exchange-a-data:
+  neo-exchange-b-data:
+
+networks:
+  exchange-internal:
+    driver: bridge

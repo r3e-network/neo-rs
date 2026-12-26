@@ -132,7 +132,7 @@ python scripts/verify-protocol-consistency.py compare-applogs \
   which writes the missing genesis log into an existing store.
 - Import runs in fast-sync mode, which skips committing handlers unless they
   opt in. `ApplicationLogsService` opts in, and each import checkpoint flushes
-  its store, because the import RocksDB profile disables the write-ahead log.
+  its store, because the import `fast_sync` MDBX profile defers synchronous flushes until checkpoint boundaries.
 - Successful OnPersist and PostPersist are recorded as `vmstate=HALT`. The
   engine starts in `BREAK` and those triggers do not enter the VM loop; C#
   `Execute` still reports `HALT`. Logs already stored as `BREAK` can be

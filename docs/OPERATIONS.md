@@ -41,7 +41,7 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - To verify the MDBX backend is reachable/writable, run `neo-node --check-storage --config <path>`; it will open the configured backend and exit.
 - Shortcut: `neo-node --check-all --config <path>` runs both checks.
 - For bundled configs, `make preflight` runs `--check-all` against MainNet and TestNet samples.
-- A missing or empty MainNet/TestNet storage directory starts fast sync automatically. `--fast-sync` (or `[fast_sync] enabled = true`) requests the same bootstrap on a later start. `NCSP v2` import refuses to wipe a store that already has chain data. See [fast-sync.md](fast-sync.md).
+- A missing or empty MainNet/TestNet storage directory starts fast sync automatically. `--fast-sync` (or `[fast_sync] enabled = true`) requests the same bootstrap on a later start. `NCSP v3` import refuses to wipe a store that already has chain data. See [fast-sync.md](fast-sync.md).
 - Control import durability checkpoints with `NEO_IMPORT_FLUSH_INTERVAL` (default `10000` blocks). Lower values reduce recovery loss window after crashes at the cost of throughput.
 - With `--storage <path>`, each import checkpoint flush verifies persisted height/hash from on-disk storage; import aborts immediately on mismatch.
 - During import progress logs, `local_view_height` is the in-process view and can be ahead of on-disk state between flush checkpoints.
@@ -205,7 +205,7 @@ The shell wrapper logs every mismatch (first one is kept in `FIRST_MISMATCH` and
 - If out of sync: restart, then check peers/ports and compare network magic/seed list. If the DB is corrupt, restore from the latest good backup and resync.
 - If startup fails with a ContractManagement integrity error, do not keep restarting the same data directory. Move the corrupted directory aside, restore a backup, or re-bootstrap/resync.
 - If RPC is overloaded: raise `rpc.max_connections` / `NEO_RPC_PORT` and place a reverse proxy with rate limits; consider moving RPC to a dedicated instance.
-- If disk is full: expand the volume, prune old backups/logs, and keep RocksDB on fast, durable storage.
+- If disk is full: expand the volume, prune old backups/logs, and keep MDBX + StaticFiles on fast, durable storage.
 - If plugin state looks off: check loaded plugins via the `listplugins` RPC (enable it behind auth/proxy only when you need remote visibility; it is disabled by default in production).
 
 ## Upgrades

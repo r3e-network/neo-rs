@@ -43,7 +43,7 @@ container_id = "C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc"
 
 Requirements (fail fast, before networking starts):
 
-- the `rocksdb` storage backend with a storage path (`--storage` or
+- the `mdbx` storage backend with a storage path (`--storage` or
   `[storage.path]`); archive sync cannot run in the in-memory backend;
 - at least one storage node `address` and a base58 `container_id` (validated
   with SDK-compatible error wording before any network call);

@@ -6,7 +6,7 @@
 #   neo-anvil                                  # local Anvil-style sandbox
 #
 # Copy this file only when overriding defaults, or generate a role-tailored
-# override via: neo-node init --role <full|rpc|validator|archive|dev>
+# override via: neo-node init --role <full|rpc|validator|archive|exchange|dev>
 
 [storage]
 # Storage engine: "mdbx" (MDBX + StaticFiles) or "memory" for ephemeral testing.
@@ -67,14 +67,25 @@ max_iterator_results = 100
 # max_batch_size = 10
 # openwallet jail root; unset defaults to {storage.path}/wallets
 # wallet_directory = "./data/mainnet/wallets"
+# Optional fail-closed peer IP/CIDR allowlist enforced before auth/body reads:
+# allowed_ips = ["127.0.0.1", "::1", "10.20.0.0/16"]
+# Optional native TLS 1.3 + PEM client CA bundle mTLS (PEM cert+key file; CA paths or OS-store SHA-256 thumbprints):
+# tls_cert_file = "/etc/neo-node/tls/server.pem"
+# trusted_authorities = ["/etc/neo-node/tls/client-ca.pem"]
 disabled_methods = ["openwallet", "closewallet", "sendfrom", "sendtoaddress", "sendmany"]
+
+# Optional mempool persistence & periodic rebroadcast of locally submitted sendrawtransaction txs:
+# [mempool]
+# max_transactions = 50000
+# persistence_path = "./data/mainnet/mempool.bin"
+# rebroadcast_interval_secs = 30
 
 # Optional credentials via systemd LoadCredential or file paths (never CLI plaintext flags):
 #   --rpc-pass-file /run/credentials/neo-node.service/neo_rpc_pass
 
 # Built-in endpoints served on the RPC listener (default standard Neo N3 surface):
 #   POST /              Neo N3 JSON-RPC 2.0
-#   GET  /api/v1/*      Read-only RESTful gateway (height, version, stateheight, mempool, peers, committee, validators, contracts/{hash}, blocks/{id}, transactions/{hash}, applicationlog/{hash})
+#   GET  /api/v1/*      Read-only RESTful gateway (height, version, stateheight, mempool, fees, peers, committee, validators, contracts/{hash}, blocks/transfers, blocks/{id}, blocks/{id}/applicationlogs, blocks/{id}/transfers, transactions/{hash}, transactions/{hash}/status, applicationlog/{hash}, POST reconcile/balances)
 #   GET  /openapi.json  OpenAPI v3.1 schema (scoped to enabled capabilities)
 # Opt-in endpoints (disabled by default):
 #   experimental_*      Enable via [rpc] enable_experimental_methods = true

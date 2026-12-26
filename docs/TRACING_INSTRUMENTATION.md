@@ -257,7 +257,7 @@ RUST_LOG=info cargo run -- --tracing-format=json
 
 1. **State Service** - Track state root computation and verification
 2. **Mempool** - Monitor transaction pool operations
-3. **Storage Layer** - Track RocksDB operations and cache hits
+3. **Storage Layer** - Track MDBX + StaticFiles operations and cache hits
 4. **Wallet Operations** - Monitor signing and key management
 
 ### Metrics Integration
