@@ -29,13 +29,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 // --- NIST P-256 prime field F_p constants (little-endian 64-bit limbs) ---
-const P: [u64; 4] = [
+pub(super) const P: [u64; 4] = [
     0xffff_ffff_ffff_ffff,
     0x0000_0000_ffff_ffff,
     0x0000_0000_0000_0000,
     0xffff_ffff_0000_0001,
 ];
-const P_ONE_MONT: [u64; 4] = [
+pub(super) const P_ONE_MONT: [u64; 4] = [
     0x0000_0000_0000_0001,
     0xffff_ffff_0000_0000,
     0xffff_ffff_ffff_ffff,
@@ -47,20 +47,20 @@ const P_R2_MONT: [u64; 4] = [
     0xffff_ffff_ffff_fffe,
     0x0000_0004_ffff_fffd,
 ];
-const GX_MONT: [u64; 4] = [
+pub(super) const GX_MONT: [u64; 4] = [
     0x79e7_30d4_18a9_143c,
     0x75ba_95fc_5fed_b601,
     0x79fb_732b_7762_2510,
     0x1890_5f76_a537_55c6,
 ];
-const GY_MONT: [u64; 4] = [
+pub(super) const GY_MONT: [u64; 4] = [
     0xddf2_5357_ce95_560a,
     0x8b4a_b8e4_ba19_e45c,
     0xd2e8_8688_dd21_f325,
     0x8571_ff18_2588_5d85,
 ];
 /// Curve parameter `b * 2^256 mod p` for NIST P-256 (`y^2 = x^3 - 3x + b`).
-const P_B_MONT: [u64; 4] = [
+pub(super) const P_B_MONT: [u64; 4] = [
     0xd89c_df62_29c4_bddf,
     0xacf0_05cd_7884_3090,
     0xe5a2_20ab_f721_2ed6,
@@ -91,7 +91,7 @@ const P_MINUS_N: [u64; 4] = [
 // --- Byte-aligned Signed Comb (`d = 8`): no mask lookup tables needed ---
 // Every bit position `t * 8 + i` falls at bit `i` of byte `t`, so BMI2 `PEXT`
 // extracts all teeth with a single shifted `0x0101_0101_0101_0101u64 << i` mask.
-const BYTE_MASK_BASE: u64 = 0x0101_0101_0101_0101;
+pub(super) const BYTE_MASK_BASE: u64 = 0x0101_0101_0101_0101;
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -102,29 +102,29 @@ pub(crate) fn has_fast_p256_isa() -> bool {
 /// Element of `F_p` in Montgomery representation (`x * 2^256 mod p`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(32))]
-struct Fe([u64; 4]);
+pub(super) struct Fe(pub(super) [u64; 4]);
 
 /// Affine point `(x, y)` in Montgomery coordinates (never point at infinity).
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(64))]
-struct AffPoint {
-    x: Fe,
-    y: Fe,
+pub(super) struct AffPoint {
+    pub(super) x: Fe,
+    pub(super) y: Fe,
 }
 
 /// Jacobian projective point `(X, Y, Z)` in Montgomery coordinates (`Z == 0` => infinity).
 #[derive(Clone, Copy, Debug)]
-struct JacPoint {
-    x: Fe,
-    y: Fe,
-    z: Fe,
+pub(super) struct JacPoint {
+    pub(super) x: Fe,
+    pub(super) y: Fe,
+    pub(super) z: Fe,
 }
 
 /// Static generator `G` signed Comb (`c = 2, w = 16, d = 8`: 2 * 32768 points = 4 MiB).
 struct GeneratorCombTable {
     base: AffPoint,
-    comb0: Box<[AffPoint; 32768]>,
-    comb1: Box<[AffPoint; 32768]>,
+    comb0: Box<[AffPoint]>,
+    comb1: Box<[AffPoint]>,
 }
 
 /// Per-pubkey `Q` signed Comb (`c = 3, w = 11, d = 8`: 3 * 1024 points = 192 KiB).
@@ -213,7 +213,7 @@ fn mac_u64(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
 }
 
 #[inline(always)]
-fn cmp_u256(a: &[u64; 4], b: &[u64; 4]) -> core::cmp::Ordering {
+pub(super) fn cmp_u256(a: &[u64; 4], b: &[u64; 4]) -> core::cmp::Ordering {
     if a[3] != b[3] {
         return a[3].cmp(&b[3]);
     }
@@ -227,12 +227,12 @@ fn cmp_u256(a: &[u64; 4], b: &[u64; 4]) -> core::cmp::Ordering {
 }
 
 #[inline(always)]
-fn is_zero_u256(a: &[u64; 4]) -> bool {
+pub(super) fn is_zero_u256(a: &[u64; 4]) -> bool {
     (a[0] | a[1] | a[2] | a[3]) == 0
 }
 
 #[inline(always)]
-fn from_be_bytes_32(bytes: &[u8]) -> [u64; 4] {
+pub(super) fn from_be_bytes_32(bytes: &[u8]) -> [u64; 4] {
     [
         u64::from_be_bytes([
             bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
@@ -255,7 +255,7 @@ fn from_be_bytes_32(bytes: &[u8]) -> [u64; 4] {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "adx,bmi2")]
 #[inline]
-unsafe fn fe_add(a: Fe, b: Fe) -> Fe {
+pub(super) unsafe fn fe_add(a: Fe, b: Fe) -> Fe {
     let mut r0 = a.0[0];
     let mut r1 = a.0[1];
     let mut r2 = a.0[2];
@@ -310,7 +310,7 @@ unsafe fn fe_add(a: Fe, b: Fe) -> Fe {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "adx,bmi2")]
 #[inline]
-unsafe fn fe_sub(a: Fe, b: Fe) -> Fe {
+pub(super) unsafe fn fe_sub(a: Fe, b: Fe) -> Fe {
     let mut r0 = a.0[0];
     let mut r1 = a.0[1];
     let mut r2 = a.0[2];
@@ -364,7 +364,7 @@ unsafe fn fe_sub(a: Fe, b: Fe) -> Fe {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "adx,bmi2")]
 #[inline]
-unsafe fn fe_double(a: Fe) -> Fe {
+pub(super) unsafe fn fe_double(a: Fe) -> Fe {
     let mut r0 = a.0[0];
     let mut r1 = a.0[1];
     let mut r2 = a.0[2];
@@ -465,7 +465,7 @@ unsafe fn fe_neg(a: Fe) -> Fe {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "adx,bmi2")]
 #[inline]
-unsafe fn fe_mul(a: Fe, b: Fe) -> Fe {
+pub(super) unsafe fn fe_mul(a: Fe, b: Fe) -> Fe {
     let out0: u64;
     let out1: u64;
     let out2: u64;
@@ -651,7 +651,7 @@ unsafe fn fe_mul(a: Fe, b: Fe) -> Fe {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "adx,bmi2")]
 #[inline]
-unsafe fn fe_sqr(a: Fe) -> Fe {
+pub(super) unsafe fn fe_sqr(a: Fe) -> Fe {
     let out0: u64;
     let out1: u64;
     let out2: u64;
@@ -819,7 +819,7 @@ unsafe fn fe_sqr(a: Fe) -> Fe {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "adx,bmi2")]
 #[inline]
-unsafe fn fe_to_mont(x: [u64; 4]) -> Fe {
+pub(super) unsafe fn fe_to_mont(x: [u64; 4]) -> Fe {
     // SAFETY: Caller guarantees `adx,bmi2`.
     unsafe { fe_mul(Fe(x), Fe(P_R2_MONT)) }
 }
@@ -1088,7 +1088,7 @@ unsafe fn scalar_mont_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
 // --- Elliptic curve Jacobian/Affine arithmetic (a = -3) ---
 
 impl JacPoint {
-    const INFINITY: Self = Self {
+    pub(super) const INFINITY: Self = Self {
         x: Fe([0; 4]),
         y: Fe([0; 4]),
         z: Fe([0; 4]),
@@ -1103,7 +1103,7 @@ impl JacPoint {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "adx,bmi2")]
     #[inline]
-    unsafe fn double(&self) -> Self {
+    pub(super) unsafe fn double(&self) -> Self {
         if self.is_infinity() || is_zero_u256(&self.y.0) {
             return Self::INFINITY;
         }
@@ -1142,7 +1142,7 @@ impl JacPoint {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "adx,bmi2")]
     #[inline]
-    unsafe fn add_mixed(&self, qx: Fe, qy: Fe) -> Self {
+    pub(super) unsafe fn add_mixed(&self, qx: Fe, qy: Fe) -> Self {
         if self.is_infinity() {
             return Self {
                 x: qx,
@@ -1180,7 +1180,7 @@ impl JacPoint {
     /// General Jacobian + Jacobian addition (used only while building Comb/wNAF tables).
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "adx,bmi2")]
-    unsafe fn add_jac(&self, rhs: &Self) -> Self {
+    pub(super) unsafe fn add_jac(&self, rhs: &Self) -> Self {
         if self.is_infinity() {
             return *rhs;
         }
@@ -1223,7 +1223,7 @@ impl JacPoint {
 /// Converts a slice of non-infinity Jacobian points to affine using 1 field inversion.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "adx,bmi2")]
-unsafe fn batch_to_affine(points: &[JacPoint], out: &mut [AffPoint]) -> bool {
+pub(super) unsafe fn batch_to_affine(points: &[JacPoint], out: &mut [AffPoint]) -> bool {
     debug_assert_eq!(points.len(), out.len());
     let n = points.len();
     if n == 0 {
@@ -1263,7 +1263,7 @@ unsafe fn batch_to_affine(points: &[JacPoint], out: &mut [AffPoint]) -> bool {
 /// Entry `idx` stores `T_{w-1} + sum_{t=0..w-2} (2 * bit(idx, t) - 1) * T_t`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "adx,bmi2")]
-unsafe fn fill_signed_comb_jac(teeth: &[JacPoint], dst: &mut [JacPoint]) {
+pub(super) unsafe fn fill_signed_comb_jac(teeth: &[JacPoint], dst: &mut [JacPoint]) {
     let w = teeth.len();
     let entries = 1usize << (w - 1);
     debug_assert_eq!(dst.len(), entries);
@@ -1327,8 +1327,8 @@ unsafe fn build_generator_comb_table() -> GeneratorCombTable {
             batch_to_affine(&jac_all, &mut aff_all),
             "P-256 generator signed comb cannot contain infinity"
         );
-        let mut comb0 = Box::new([dummy; 32768]);
-        let mut comb1 = Box::new([dummy; 32768]);
+        let mut comb0 = vec![dummy; 32768].into_boxed_slice();
+        let mut comb1 = vec![dummy; 32768].into_boxed_slice();
         comb0.copy_from_slice(&aff_all[0..32768]);
         comb1.copy_from_slice(&aff_all[32768..65536]);
         GeneratorCombTable { base, comb0, comb1 }
@@ -1395,7 +1395,7 @@ unsafe fn generator_comb_table() -> &'static GeneratorCombTable {
 /// Encodes non-zero `k < 2^256` into `(C_limbs[4], was_even)` for `B = 256`
 /// signed Comb: `C = ((k_odd - 1) >> 1) | (1 << 255)` fits in 256 bits exactly.
 #[inline(always)]
-fn encode_signed_comb_scalar_256(k: [u64; 4]) -> ([u64; 4], bool) {
+pub(super) fn encode_signed_comb_scalar_256(k: [u64; 4]) -> ([u64; 4], bool) {
     let was_even = (k[0] & 1) == 0;
     let k_odd = if was_even {
         let (d0, b0) = sbb_u64(k[0], 1, 0);
@@ -1511,8 +1511,8 @@ unsafe fn mul_add_signed_comb(
                 g0_idx[i] = (_pext_u64(cg[0], mask) | (_pext_u64(cg[1], mask) << 8)) as u16;
                 g1_idx[i] = (_pext_u64(cg[2], mask) | (_pext_u64(cg[3], mask) << 8)) as u16;
             }
-            prefetch_signed(g.comb0.as_slice(), g0_idx[7] as usize, 32767);
-            prefetch_signed(g.comb1.as_slice(), g1_idx[7] as usize, 32767);
+            prefetch_signed(&g.comb0, g0_idx[7] as usize, 32767);
+            prefetch_signed(&g.comb1, g1_idx[7] as usize, 32767);
         }
         if u2_nz {
             for i in 0..8usize {
@@ -1536,8 +1536,8 @@ unsafe fn mul_add_signed_comb(
         for i in (0..8usize).rev() {
             if i > 0 {
                 if u1_nz {
-                    prefetch_signed(g.comb0.as_slice(), g0_idx[i - 1] as usize, 32767);
-                    prefetch_signed(g.comb1.as_slice(), g1_idx[i - 1] as usize, 32767);
+                    prefetch_signed(&g.comb0, g0_idx[i - 1] as usize, 32767);
+                    prefetch_signed(&g.comb1, g1_idx[i - 1] as usize, 32767);
                 }
                 if u2_nz {
                     prefetch_signed(q.comb0.as_slice(), q0_idx[i - 1] as usize, 1023);
@@ -1549,8 +1549,8 @@ unsafe fn mul_add_signed_comb(
                 acc = acc.double();
             }
             if u1_nz {
-                acc = add_signed_entry(acc, g.comb0.as_slice(), g0_idx[i] as usize, 32767);
-                acc = add_signed_entry(acc, g.comb1.as_slice(), g1_idx[i] as usize, 32767);
+                acc = add_signed_entry(acc, &g.comb0, g0_idx[i] as usize, 32767);
+                acc = add_signed_entry(acc, &g.comb1, g1_idx[i] as usize, 32767);
             }
             if u2_nz {
                 acc = add_signed_entry(acc, q.comb0.as_slice(), q0_idx[i] as usize, 1023);
@@ -1630,10 +1630,10 @@ unsafe fn mul_add_cold_wnaf(
                 }
                 let mask = BYTE_MASK_BASE << i;
                 let b0 = (_pext_u64(cg[0], mask) | (_pext_u64(cg[1], mask) << 8)) as usize;
-                r_g = add_signed_entry(r_g, g.comb0.as_slice(), b0, 32767);
+                r_g = add_signed_entry(r_g, &g.comb0, b0, 32767);
 
                 let b1 = (_pext_u64(cg[2], mask) | (_pext_u64(cg[3], mask) << 8)) as usize;
-                r_g = add_signed_entry(r_g, g.comb1.as_slice(), b1, 32767);
+                r_g = add_signed_entry(r_g, &g.comb1, b1, 32767);
             }
             if g_even {
                 r_g = r_g.add_mixed(g.base.x, g.base.y);
@@ -1763,45 +1763,58 @@ pub(crate) unsafe fn verify_prehash_uncompressed_fast(
         let u2 = scalar_mont_mul(r, s_inv_mont);
 
         let xy: &[u8; 64] = uncompressed_public_key[1..65].try_into().ok()?;
-        let g_table = generator_comb_table();
 
-        // Thread-local L1 front cache hit avoids RwLock + HashMap + Arc atomic RMW.
-        let res = LOCAL_Q_CACHE.with(|cell| -> Option<JacPoint> {
-            if let Some(ptr) = cell.borrow().get_ptr(xy) {
-                // SAFETY: `Arc<PubkeyCombTable>` stays alive inside `cell` for the
-                // entire duration of this closure; no mutation occurs during the borrow.
-                let q_ref = &*ptr;
-                return Some(mul_add_signed_comb(u1, u2, g_table, q_ref));
+        // Prefer 4-way SIMD AVX-IFMA (`vpmadd52luq`/`vpmadd52huq`) when supported;
+        // falls back cleanly on cold 1-shot keys or exceptional EC lanes.
+        let ifma_res = if super::p256_ifma::has_ifma_p256_isa() {
+            super::p256_ifma::try_mul_add_ifma(u1, u2, xy)
+        } else {
+            None
+        };
+
+        let res = match ifma_res {
+            Some(pt) => pt,
+            None => {
+                let g_table = generator_comb_table();
+                // Thread-local L1 front cache hit avoids RwLock + HashMap + Arc atomic RMW.
+                LOCAL_Q_CACHE.with(|cell| -> Option<JacPoint> {
+                    if let Some(ptr) = cell.borrow().get_ptr(xy) {
+                        // SAFETY: `Arc<PubkeyCombTable>` stays alive inside `cell` for the
+                        // entire duration of this closure; no mutation occurs during the borrow.
+                        let q_ref = &*ptr;
+                        return Some(mul_add_signed_comb(u1, u2, g_table, q_ref));
+                    }
+                    let qx_raw = from_be_bytes_32(&xy[..32]);
+                    let qy_raw = from_be_bytes_32(&xy[32..]);
+                    if cmp_u256(&qx_raw, &P) != core::cmp::Ordering::Less
+                        || cmp_u256(&qy_raw, &P) != core::cmp::Ordering::Less
+                    {
+                        return Some(JacPoint::INFINITY);
+                    }
+                    let q = AffPoint {
+                        x: fe_to_mont(qx_raw),
+                        y: fe_to_mont(qy_raw),
+                    };
+                    // Verify NIST P-256 curve membership: y^2 == x^3 - 3x + b (mod p).
+                    // Since `b != 0 (mod p)`, this also rejects `(0, 0)` and any off-curve point
+                    // before caching or scalar multiplication.
+                    let y2 = fe_sqr(q.y);
+                    let x3 = fe_mul(fe_sqr(q.x), q.x);
+                    let three_x = fe_add(fe_double(q.x), q.x);
+                    let rhs = fe_add(fe_sub(x3, three_x), Fe(P_B_MONT));
+                    if y2 != rhs {
+                        return Some(JacPoint::INFINITY);
+                    }
+                    if let Some(q_arc) = lookup_or_promote_q_comb_slow(xy, q) {
+                        let ptr = cell.borrow_mut().insert(*xy, q_arc);
+                        // SAFETY: `Arc` was just inserted into `cell` and remains alive until return.
+                        Some(mul_add_signed_comb(u1, u2, g_table, &*ptr))
+                    } else {
+                        mul_add_cold_wnaf(u1, u2, g_table, q)
+                    }
+                })?
             }
-            let qx_raw = from_be_bytes_32(&xy[..32]);
-            let qy_raw = from_be_bytes_32(&xy[32..]);
-            if cmp_u256(&qx_raw, &P) != core::cmp::Ordering::Less
-                || cmp_u256(&qy_raw, &P) != core::cmp::Ordering::Less
-            {
-                return Some(JacPoint::INFINITY);
-            }
-            let q = AffPoint {
-                x: fe_to_mont(qx_raw),
-                y: fe_to_mont(qy_raw),
-            };
-            // Verify NIST P-256 curve membership: y^2 == x^3 - 3x + b (mod p).
-            // Since `b != 0 (mod p)`, this also rejects `(0, 0)` and any off-curve point
-            // before caching or scalar multiplication.
-            let y2 = fe_sqr(q.y);
-            let x3 = fe_mul(fe_sqr(q.x), q.x);
-            let three_x = fe_add(fe_double(q.x), q.x);
-            let rhs = fe_add(fe_sub(x3, three_x), Fe(P_B_MONT));
-            if y2 != rhs {
-                return Some(JacPoint::INFINITY);
-            }
-            if let Some(q_arc) = lookup_or_promote_q_comb_slow(xy, q) {
-                let ptr = cell.borrow_mut().insert(*xy, q_arc);
-                // SAFETY: `Arc` was just inserted into `cell` and remains alive until return.
-                Some(mul_add_signed_comb(u1, u2, g_table, &*ptr))
-            } else {
-                mul_add_cold_wnaf(u1, u2, g_table, q)
-            }
-        })?;
+        };
 
         if res.is_infinity() {
             return Some(false);
