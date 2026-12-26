@@ -124,6 +124,14 @@ impl VmInteger {
         matches!(self.0, VmIntegerRepr::Large(_))
     }
 
+    /// Returns `true` when stored inline (`Small` or `Medium`) with no heap
+    /// allocation or drop glue.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_inline(&self) -> bool {
+        !matches!(self.0, VmIntegerRepr::Large(_))
+    }
+
     /// Returns this value as a [`BigInt`], allocating only for `Medium`/`Large`.
     #[inline]
     pub fn to_bigint(&self) -> BigInt {
@@ -176,6 +184,85 @@ impl VmInteger {
         }
     }
 
+    /// Returns the minimal NeoVM little-endian two's-complement byte length
+    /// (`0` for zero, matching C# `Integer.Zero.GetSpan()`).
+    #[inline]
+    #[must_use]
+    pub fn neo_vm_byte_len(&self) -> usize {
+        match &self.0 {
+            VmIntegerRepr::Small(v) => crate::encode_integer_fixed(*v).1,
+            VmIntegerRepr::Medium(w) => encode_i128_fixed(medium_to_i128(*w)).1,
+            VmIntegerRepr::Large(v) => {
+                if num_traits::Zero::is_zero(v.as_ref()) {
+                    0
+                } else {
+                    v.to_signed_bytes_le().len()
+                }
+            }
+        }
+    }
+
+    /// Returns the minimal NeoVM little-endian two's-complement bytes
+    /// (`empty` for zero, matching C# `Integer.GetSpan()`).
+    #[must_use]
+    pub fn to_neo_vm_bytes(&self) -> Vec<u8> {
+        match &self.0 {
+            VmIntegerRepr::Small(v) => {
+                let (bytes, len) = crate::encode_integer_fixed(*v);
+                bytes[..len].to_vec()
+            }
+            VmIntegerRepr::Medium(w) => {
+                let (bytes, len) = encode_i128_fixed(medium_to_i128(*w));
+                bytes[..len].to_vec()
+            }
+            VmIntegerRepr::Large(v) => {
+                if num_traits::Zero::is_zero(v.as_ref()) {
+                    Vec::new()
+                } else {
+                    v.to_signed_bytes_le()
+                }
+            }
+        }
+    }
+
+    /// Converts this integer into a [`crate::stack_item::vm_bytes::VmBytes`] without
+    /// heap allocation for all `Small`/`Medium` (`<= 16`-byte) values.
+    #[inline]
+    #[must_use]
+    pub fn to_vm_bytes(&self) -> crate::stack_item::vm_bytes::VmBytes {
+        match &self.0 {
+            VmIntegerRepr::Small(v) => {
+                let (bytes, len) = crate::encode_integer_fixed(*v);
+                crate::stack_item::vm_bytes::VmBytes::from_slice(&bytes[..len])
+            }
+            VmIntegerRepr::Medium(w) => {
+                let (bytes, len) = encode_i128_fixed(medium_to_i128(*w));
+                crate::stack_item::vm_bytes::VmBytes::from_slice(&bytes[..len])
+            }
+            VmIntegerRepr::Large(_) => {
+                crate::stack_item::vm_bytes::VmBytes::from_vec(self.to_neo_vm_bytes())
+            }
+        }
+    }
+
+    /// Reads the `index`-th byte of this integer's NeoVM signed little-endian span
+    /// without allocating for `Small`/`Medium` values.
+    #[inline]
+    #[must_use]
+    pub fn neo_vm_byte_at(&self, index: usize) -> Option<u8> {
+        match &self.0 {
+            VmIntegerRepr::Small(v) => {
+                let (bytes, len) = crate::encode_integer_fixed(*v);
+                (index < len).then(|| bytes[index])
+            }
+            VmIntegerRepr::Medium(w) => {
+                let (bytes, len) = encode_i128_fixed(medium_to_i128(*w));
+                (index < len).then(|| bytes[index])
+            }
+            VmIntegerRepr::Large(_) => self.to_neo_vm_bytes().get(index).copied(),
+        }
+    }
+
     /// Returns the minimal little-endian two's-complement byte representation.
     pub fn to_signed_bytes_le(&self) -> Vec<u8> {
         match &self.0 {
@@ -223,6 +310,21 @@ impl VmInteger {
             VmIntegerRepr::Large(v) => v.sign(),
         }
     }
+}
+
+#[inline(always)]
+const fn encode_i128_fixed(value: i128) -> ([u8; 16], usize) {
+    let bytes = value.to_le_bytes();
+    if value == 0 {
+        return (bytes, 0);
+    }
+    let sign_bits = if value > 0 {
+        value.leading_zeros()
+    } else {
+        value.leading_ones()
+    };
+    let len = 16 - ((sign_bits - 1) / 8) as usize;
+    (bytes, len)
 }
 
 #[inline]

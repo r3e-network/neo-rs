@@ -195,9 +195,9 @@ fn stack_item_convert_to_byte_targets_reuses_neo_vm_rs_conversion_semantics() {
     let stack_item = read_source(workspace.join("neo-vm/src/stack_item/item.rs"));
 
     assert!(
-        stack_item.contains("crate::semantics::conversion::convert_value"),
+        stack_item.contains("crate::semantics::conversion::boolean_to_byte"),
         "StackItem::convert_to should reuse neo-vm-rs conversion semantics for primitive \
-         ByteString/Buffer targets"
+         ByteString/Buffer targets without allocating intermediate StackValues"
     );
     assert!(
         stack_item.contains("target_type @ (StackItemType::ByteString | StackItemType::Buffer)"),
@@ -244,9 +244,10 @@ fn size_primitive_lengths_reuse_neo_vm_rs_byte_string_rules() {
     let compound = read_compound_module(&workspace);
 
     assert!(
-        compound.contains("crate::semantics::collections::size(&value)"),
+        compound.contains("crate::semantics::collections::primitive_integer_byte_len")
+            && compound.contains("crate::semantics::collections::primitive_boolean_byte_len"),
         "SIZE for primitive Integer/Boolean values should reuse neo-vm-rs collection \
-         semantics"
+         semantics without allocating intermediate StackValues"
     );
     assert!(
         !compound.contains("minimal two's-complement encoded byte count"),

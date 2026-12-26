@@ -176,6 +176,8 @@ mod exception;
 mod execution;
 pub(crate) mod fast_loop;
 mod interop;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod jit_loop;
 mod stack;
 
 #[cfg(test)]

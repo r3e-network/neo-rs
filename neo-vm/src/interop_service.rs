@@ -130,11 +130,20 @@ pub struct FastGasPlan {
     /// Maximum femtoGAS spendable in the current burst before falling back to host checking.
     pub budget_femto: u64,
     /// Host execution fee factor (`PolicyContract.ExecFeeFactor` scaled for Huyao dynamic pricing).
-    pub exec_fee_factor: u32,
+    pub exec_fee_factor: u64,
     /// Whether `HF_Huyao` dynamic opcode pricing is active.
     pub use_dynamic_pricing: bool,
     /// Whether the active execution context is whitelisted from opcode gas charges.
     pub whitelisted: bool,
+}
+
+/// Outcome of an in-burst host syscall executed directly inside
+/// `ExecutionEngine::run_fast_burst` without unlocking `EvaluationStack`.
+#[derive(Clone, Copy, Debug)]
+pub struct InBurstSyscallOutcome {
+    /// Total VM instructions executed (`1` for regular syscalls; `4` for
+    /// inlined stateless native calls: `SYSCALL` + `PUSH0` + `CallNative` + `RET`).
+    pub instructions: u64,
 }
 
 /// Host interface used for forwarding interop calls that require external context
@@ -262,6 +271,31 @@ pub trait InteropHost {
         _engine: &mut ExecutionEngine,
         _hash: u32,
     ) -> Option<VmResult<()>> {
+        None
+    }
+
+    /// Executes eligible hot syscalls directly inside `run_fast_burst` while
+    /// `EvaluationStack` stays locked.
+    ///
+    /// Implementations MUST leave `items`, `*ref_count`, and visible host state
+    /// unchanged whenever returning `None` (fallback to canonical execution).
+    /// Implementations may flush `*spent_femto` into host fee counters and shrink
+    /// `*budget_femto` identically; on fallback `run_fast_burst` commits only the
+    /// remaining `*spent_femto`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn try_invoke_in_burst_syscall(
+        &mut self,
+        _hash: u32,
+        _items: &mut Vec<crate::StackItem>,
+        _limits: &crate::ExecutionEngineLimits,
+        _invocation_depth: usize,
+        _ref_count: &mut isize,
+        _executed: u64,
+        _max_instructions: u64,
+        _spent_femto: &mut u64,
+        _budget_femto: &mut u64,
+    ) -> Option<InBurstSyscallOutcome> {
         None
     }
 }

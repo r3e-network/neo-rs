@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Register-cached VM burst execution loop for pure-primitive instruction runs.
 //!
 //! Executes contiguous runs of stack/arithmetic/slot/jump opcodes inside a single
@@ -114,6 +115,7 @@ mod op {
     pub(super) const CAT: u8 = OpCode::CAT.byte();
     pub(super) const INITSLOT: u8 = OpCode::INITSLOT.byte();
     pub(super) const PACK: u8 = OpCode::PACK.byte();
+    pub(super) const SYSCALL: u8 = OpCode::SYSCALL.byte();
 }
 
 #[inline(always)]
@@ -151,6 +153,134 @@ const fn fast_i128(item: &StackItem) -> Option<i128> {
         StackItem::Integer(i) => i.to_i128(),
         _ => None,
     }
+}
+
+#[inline(always)]
+const fn is_trivial_drop(item: &StackItem) -> bool {
+    match item {
+        StackItem::Null | StackItem::Boolean(_) => true,
+        StackItem::Integer(i) => i.is_inline(),
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn fast_clone_scalar(val: &StackItem) -> StackItem {
+    match val {
+        StackItem::Integer(i) => match i.to_i64() {
+            Some(v) => StackItem::Integer(VmInteger::small(v)),
+            None => val.clone(),
+        },
+        StackItem::Boolean(b) => StackItem::Boolean(*b),
+        StackItem::Null => StackItem::Null,
+        _ => val.clone(),
+    }
+}
+
+/// Pops one element from `items` without invoking `drop_in_place`.
+///
+/// # Safety
+/// Caller must guarantee `items.len() >= 1` and `is_trivial_drop(&items[items.len() - 1])`.
+#[inline(always)]
+unsafe fn pop_trivial_unchecked(items: &mut Vec<StackItem>) {
+    let new_len = items.len() - 1;
+    // SAFETY: Caller guarantees `items.len() >= 1` and the popped item holds no heap allocation.
+    unsafe { items.set_len(new_len) };
+}
+
+/// Pops two elements from `items` without running a drop loop.
+///
+/// # Safety
+/// Caller must guarantee `items.len() >= 2` and both top elements satisfy `is_trivial_drop`.
+#[inline(always)]
+unsafe fn pop2_trivial_unchecked(items: &mut Vec<StackItem>) {
+    let new_len = items.len() - 2;
+    // SAFETY: Caller guarantees `items.len() >= 2` and both popped items hold no heap allocation.
+    unsafe { items.set_len(new_len) };
+}
+
+/// Overwrites `slot` with `val` without dropping the previous value.
+///
+/// # Safety
+/// Caller must guarantee `is_trivial_drop(slot)`.
+#[inline(always)]
+unsafe fn write_trivial(slot: &mut StackItem, val: StackItem) {
+    // SAFETY: Caller guarantees `*slot` holds no heap allocation or drop glue.
+    unsafe { std::ptr::write(slot, val) };
+}
+
+#[cold]
+#[inline(never)]
+fn push_scalar_cold(items: &mut Vec<StackItem>, item: StackItem) {
+    items.push(item);
+}
+
+#[inline(always)]
+fn eval_binary_i64(op: u8, a: i64, b: i64, max_shift: i64) -> Option<i64> {
+    match op {
+        op::ADD => a.checked_add(b),
+        op::SUB => a.checked_sub(b),
+        op::MUL => a.checked_mul(b),
+        op::DIV => {
+            if b == 0 {
+                None
+            } else {
+                a.checked_div(b)
+            }
+        }
+        op::MOD => {
+            if b == 0 {
+                None
+            } else {
+                a.checked_rem(b)
+            }
+        }
+        op::AND => Some(a & b),
+        op::OR => Some(a | b),
+        op::XOR => Some(a ^ b),
+        op::SHL => {
+            if b > 0 && b <= 63 && b <= max_shift {
+                let s = b as u32;
+                let shifted = a.wrapping_shl(s);
+                if shifted.wrapping_shr(s) == a {
+                    Some(shifted)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        op::SHR => {
+            if b > 0 && b <= 63 && b <= max_shift {
+                Some(a.wrapping_shr(b as u32))
+            } else {
+                None
+            }
+        }
+        op::MIN => Some(a.min(b)),
+        op::MAX => Some(a.max(b)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+const fn is_binary_alu_op(op: u8) -> bool {
+    matches!(
+        op,
+        op::ADD
+            | op::SUB
+            | op::MUL
+            | op::DIV
+            | op::MOD
+            | op::AND
+            | op::OR
+            | op::XOR
+            | op::SHL
+            | op::SHR
+            | op::MIN
+            | op::MAX
+    )
 }
 
 #[inline(always)]
@@ -384,9 +514,11 @@ fn fused_cost_after<const N: usize>(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn try_fuse_push_cmp_jump(
     packed: &[PackedInsn],
     items: &mut Vec<StackItem>,
+    locals: &mut Option<crate::slot::Slot>,
     ip: usize,
     step: usize,
     imm_val: i64,
@@ -395,20 +527,84 @@ fn try_fuse_push_cmp_jump(
     remaining_budget: u64,
     max_instructions: u64,
     executed: u64,
+    max_shift: i64,
     ref_count: &mut isize,
 ) -> Option<(usize, u64, u64)> {
     let ip2 = ip + step;
     if ip2 >= packed.len() || max_instructions - executed < 2 {
         return None;
     }
-    let i2 = packed[ip2];
+    // SAFETY: `ip2 < packed.len()` was just verified above.
+    let i2 = unsafe { *packed.get_unchecked(ip2) };
     let jop = i2.opcode;
     if i2.size == 0 {
         return None;
     }
+    // Fuse `PUSH_INT + STLOC0..=STLOC6` directly into a local slot (zero stack touch).
+    if (op::STLOC0..=op::STLOC6).contains(&jop) && i2.size == 1 {
+        let dst_idx = usize::from(jop - op::STLOC0);
+        if let Some(slot) = locals.as_mut()
+            && let Some(slot_ref) = slot.items_mut().get_mut(dst_idx)
+            && is_trivial_drop(slot_ref)
+            && let Some(c1) = single_opcode_cost(plan, jop, remaining_budget.saturating_sub(c0))
+        {
+            // SAFETY: `is_trivial_drop(slot_ref)` proved `*slot_ref` holds no heap allocation.
+            unsafe { write_trivial(slot_ref, StackItem::Integer(VmInteger::small(imm_val))) };
+            return Some((ip2 + 1, c0 + c1, 2));
+        }
+        return None;
+    }
+    // Fuse `PUSH_INT + binary_i64 (+ optional STLOC0..=STLOC6)`.
+    if is_binary_alu_op(jop) && i2.size == 1 {
+        let len = items.len();
+        if len >= 1 {
+            // SAFETY: `len >= 1`, so `len - 1 < len`.
+            let top = unsafe { items.get_unchecked_mut(len - 1) };
+            if let Some(a) = fast_i64(top)
+                && let Some(res) = eval_binary_i64(jop, a, imm_val, max_shift)
+            {
+                let ip3 = ip2 + 1;
+                if max_instructions - executed >= 3 && ip3 < packed.len() {
+                    // SAFETY: `ip3 < packed.len()` was just checked.
+                    let i3 = unsafe { *packed.get_unchecked(ip3) };
+                    if (op::STLOC0..=op::STLOC6).contains(&i3.opcode)
+                        && i3.size == 1
+                        && let Some(slot) = locals.as_mut()
+                        && let Some(slot_ref) = slot
+                            .items_mut()
+                            .get_mut(usize::from(i3.opcode - op::STLOC0))
+                        && is_trivial_drop(slot_ref)
+                        && let Some(total3) =
+                            fused_cost3(plan, jop, i3.opcode, c0, remaining_budget)
+                    {
+                        // SAFETY: `fast_i64(top)` proved top is trivial drop (`len >= 1`)
+                        // and `is_trivial_drop(slot_ref)` proved slot is trivial drop.
+                        unsafe {
+                            pop_trivial_unchecked(items);
+                            write_trivial(slot_ref, StackItem::Integer(VmInteger::small(res)));
+                        }
+                        *ref_count -= 1;
+                        return Some((ip3 + 1, total3, 3));
+                    }
+                }
+                if let Some(c1) = single_opcode_cost(plan, jop, remaining_budget.saturating_sub(c0))
+                {
+                    // SAFETY: `fast_i64(top)` succeeded, so `*top` is `Small(i64)` (trivial drop).
+                    unsafe { write_trivial(top, StackItem::Integer(VmInteger::small(res))) };
+                    return Some((ip2 + 1, c0 + c1, 2));
+                }
+            }
+        }
+        return None;
+    }
     if (op::JMPEQ..=op::JMPLE_L).contains(&jop) {
         let target = i2.jump_target()?;
-        let x1 = items.last().and_then(fast_i64)?;
+        let len = items.len();
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: `len >= 1`, so `len - 1 < len`.
+        let x1 = fast_i64(unsafe { items.get_unchecked(len - 1) })?;
         let c1 = single_opcode_cost(plan, jop, remaining_budget.saturating_sub(c0))?;
         let take = match jop {
             op::JMPEQ | op::JMPEQ_L => x1 == imm_val,
@@ -419,7 +615,8 @@ fn try_fuse_push_cmp_jump(
             op::JMPLE | op::JMPLE_L => x1 <= imm_val,
             _ => return None,
         };
-        items.pop();
+        // SAFETY: `len >= 1` and `fast_i64` proved top is `Small(i64)` (trivial drop).
+        unsafe { pop_trivial_unchecked(items) };
         *ref_count -= 1;
         let next_ip = if take {
             target
@@ -438,14 +635,19 @@ fn try_fuse_push_cmp_jump(
     {
         let ip3 = ip2 + usize::from(i2.size);
         if ip3 < packed.len() {
-            let i3 = packed[ip3];
+            // SAFETY: `ip3 < packed.len()` was just checked above.
+            let i3 = unsafe { *packed.get_unchecked(ip3) };
             let branch = i3.opcode;
-            if matches!(
-                branch,
-                op::JMPIF | op::JMPIF_L | op::JMPIFNOT | op::JMPIFNOT_L
-            ) && i3.size != 0
+            let len = items.len();
+            if len >= 1
+                && matches!(
+                    branch,
+                    op::JMPIF | op::JMPIF_L | op::JMPIFNOT | op::JMPIFNOT_L
+                )
+                && i3.size != 0
                 && let Some(target) = i3.jump_target()
-                && let Some(x1) = items.last().and_then(fast_i64)
+                // SAFETY: `len >= 1`, so `len - 1 < len`.
+                && let Some(x1) = fast_i64(unsafe { items.get_unchecked(len - 1) })
                 && let Some(total) = fused_cost3(plan, jop, branch, c0, remaining_budget)
             {
                 let cmp = match jop {
@@ -458,7 +660,8 @@ fn try_fuse_push_cmp_jump(
                     _ => unreachable!(),
                 };
                 let jump_when_true = branch == op::JMPIF || branch == op::JMPIF_L;
-                items.pop();
+                // SAFETY: `len >= 1` and `fast_i64` proved top is `Small(i64)` (trivial drop).
+                unsafe { pop_trivial_unchecked(items) };
                 *ref_count -= 1;
                 let next_ip = if cmp == jump_when_true {
                     target
@@ -482,7 +685,17 @@ fn push_scalar(
     ip: &mut usize,
     step: usize,
 ) {
-    items.push(item);
+    let len = items.len();
+    if len < items.capacity() {
+        // SAFETY: `len < items.capacity()`, so `as_mut_ptr().add(len)` is valid
+        // writable storage owned by `items`, and `set_len(len + 1)` publishes it.
+        unsafe {
+            items.as_mut_ptr().add(len).write(item);
+            items.set_len(len + 1);
+        }
+    } else {
+        push_scalar_cold(items, item);
+    }
     *ref_count += 1;
     *ip += step;
 }
@@ -503,19 +716,30 @@ impl ExecutionEngine {
             return;
         }
 
-        let plan: Option<FastGasPlan> = match host.as_deref_mut() {
+        let mut plan: Option<FastGasPlan> = match host.as_deref_mut() {
             Some(h) => match h.prepare_fast_gas(self) {
-                Some(plan) => Some(plan),
+                Some(mut plan) => {
+                    // Clamp below `FAST_GAS_SLOW_OPCODE` (`u64::MAX`) so the hot loop
+                    // detects both slow opcodes and budget exhaustion with a single
+                    // `c > remaining_budget` compare.
+                    plan.budget_femto = plan.budget_femto.min(FAST_GAS_SLOW_OPCODE - 1);
+                    Some(plan)
+                }
                 None => return,
             },
             None => None,
         };
 
+        let limits = self.limits;
+        let invocation_depth = self.invocation_stack.len();
+        let has_vm_callbacks = self
+            .interop_service
+            .as_ref()
+            .is_some_and(crate::interop_service::InteropService::has_vm_callbacks);
         let Some(context) = self.invocation_stack.last_mut() else {
             return;
         };
 
-        let max_instructions = self.limits.max_instructions;
         let max_stack = self.limits.max_stack_size as isize;
         let max_item_size = self.limits.max_item_size as usize;
         let max_comparable_size = self.limits.max_comparable_size as usize;
@@ -528,10 +752,16 @@ impl ExecutionEngine {
         }
         let max_shift = i64::from(self.limits.max_shift);
         let mut executed = self.instructions_executed;
-        let deadline_stop = self
-            .execution_deadline
-            .is_some()
-            .then(|| executed.saturating_add(1024));
+        // Fold the optional execution-deadline quantum into `max_instructions` once
+        // before entering the burst so neither the outer loop nor any fused inner loop
+        // needs a per-instruction `Option` branch.
+        let max_instructions = match self.execution_deadline {
+            Some(_) => self
+                .limits
+                .max_instructions
+                .min(executed.saturating_add(1024)),
+            None => self.limits.max_instructions,
+        };
         let mut spent_femto = 0u64;
         let engine_rc = &self.reference_counter;
 
@@ -546,18 +776,12 @@ impl ExecutionEngine {
             let packed = packed.as_ref();
             let script_bytes = script.as_bytes();
             let items = eval_stack.items_mut();
+            let packed_len = packed.len();
             let mut ip = *ip_ref;
 
-            'fast: while ip < packed.len() && executed < max_instructions {
-                if let Some(stop) = deadline_stop
-                    && executed >= stop
-                {
-                    // Return to the canonical loop after at most ~1024 instructions so the
-                    // clock is checked without branching on the replay hot path or being
-                    // skipped by fused multi-instruction steps.
-                    break;
-                }
-                let insn = packed[ip];
+            'fast: while ip < packed_len && executed < max_instructions {
+                // SAFETY: `ip < packed_len == packed.len()` is guaranteed by the loop condition.
+                let insn = unsafe { *packed.get_unchecked(ip) };
                 let op = insn.opcode;
                 let step = usize::from(insn.size);
                 if step == 0 {
@@ -565,23 +789,24 @@ impl ExecutionEngine {
                     break;
                 }
 
-                let remaining_budget = match plan {
-                    Some(p) => p.budget_femto - spent_femto,
-                    None => u64::MAX,
-                };
-                let static_cost = if let Some(p) = plan {
-                    p.opcode_femto[op as usize]
-                } else {
-                    0
-                };
-                let is_inline_dynamic = matches!(op, op::INITSLOT | op::PACK | op::CAT)
-                    && plan.is_some_and(|p| p.use_dynamic_pricing);
-                let mut cost = if is_inline_dynamic {
-                    0
-                } else if static_cost == FAST_GAS_SLOW_OPCODE || static_cost > remaining_budget {
-                    break;
-                } else {
-                    static_cost
+                let (remaining_budget, static_cost, mut cost) = match plan {
+                    Some(p) => {
+                        let rem = p.budget_femto - spent_femto;
+                        let c = p.opcode_femto[op as usize];
+                        if c > rem {
+                            if c == FAST_GAS_SLOW_OPCODE
+                                && p.use_dynamic_pricing
+                                && matches!(op, op::INITSLOT | op::PACK | op::CAT | op::SIZE)
+                            {
+                                (rem, c, 0)
+                            } else {
+                                break;
+                            }
+                        } else {
+                            (rem, c, c)
+                        }
+                    }
+                    None => (u64::MAX, 0, 0),
                 };
 
                 match op {
@@ -637,9 +862,10 @@ impl ExecutionEngine {
                                     }
                                 };
                                 if let Some(quad_cost) = uniform_quad_cost {
-                                    let max_by_insns =
-                                        usize::try_from((max_instructions - executed) / 4)
-                                            .unwrap_or(usize::MAX);
+                                    let max_by_insns = usize::try_from(
+                                        max_instructions.saturating_sub(executed) / 4,
+                                    )
+                                    .unwrap_or(usize::MAX);
                                     let max_by_budget = match plan {
                                         Some(p) if quad_cost > 0 => usize::try_from(
                                             (p.budget_femto - spent_femto) / quad_cost,
@@ -677,6 +903,7 @@ impl ExecutionEngine {
                         if let Some((next_ip, total, count)) = try_fuse_push_cmp_jump(
                             packed,
                             items,
+                            locals,
                             ip,
                             step,
                             imm_val,
@@ -685,6 +912,7 @@ impl ExecutionEngine {
                             remaining_budget,
                             max_instructions,
                             executed,
+                            max_shift,
                             &mut ref_count,
                         ) {
                             executed += count;
@@ -708,6 +936,7 @@ impl ExecutionEngine {
                         if let Some((next_ip, total, count)) = try_fuse_push_cmp_jump(
                             packed,
                             items,
+                            locals,
                             ip,
                             step,
                             imm_val,
@@ -716,6 +945,7 @@ impl ExecutionEngine {
                             remaining_budget,
                             max_instructions,
                             executed,
+                            max_shift,
                             &mut ref_count,
                         ) {
                             executed += count;
@@ -836,6 +1066,31 @@ impl ExecutionEngine {
                         let Some(target) = insn.jump_target() else {
                             break;
                         };
+                        if target < ip {
+                            let back_edge = ip;
+                            executed += 1;
+                            spent_femto += cost;
+                            ip = target;
+                            #[cfg(target_arch = "x86_64")]
+                            if let Some(next_ip) = super::jit_loop::try_execute_jit_loop(
+                                script,
+                                packed,
+                                script_bytes,
+                                target,
+                                back_edge,
+                                locals,
+                                plan,
+                                max_instructions,
+                                &mut executed,
+                                &mut spent_femto,
+                                ref_count,
+                                max_stack,
+                                max_shift,
+                            ) {
+                                ip = next_ip;
+                            }
+                            continue 'fast;
+                        }
                         ip = target;
                     }
                     op::JMPIF | op::JMPIF_L | op::JMPIFNOT | op::JMPIFNOT_L => {
@@ -862,9 +1117,13 @@ impl ExecutionEngine {
                         if len < 2 {
                             break;
                         }
-                        let (Some(x1), Some(x2)) =
-                            (fast_i64(&items[len - 2]), fast_i64(&items[len - 1]))
-                        else {
+                        // SAFETY: `len >= 2`, so `len - 2` and `len - 1` are in bounds.
+                        let (Some(x1), Some(x2)) = (unsafe {
+                            (
+                                fast_i64(items.get_unchecked(len - 2)),
+                                fast_i64(items.get_unchecked(len - 1)),
+                            )
+                        }) else {
                             break;
                         };
                         let take = match op {
@@ -876,7 +1135,8 @@ impl ExecutionEngine {
                             op::JMPLE | op::JMPLE_L => x1 <= x2,
                             _ => break,
                         };
-                        items.truncate(len - 2);
+                        // SAFETY: `len >= 2` and both items matched `fast_i64` (trivial drop).
+                        unsafe { pop2_trivial_unchecked(items) };
                         ref_count -= 2;
                         ip = if take { target } else { ip + step };
                     }
@@ -1063,7 +1323,7 @@ impl ExecutionEngine {
                                 // flushed before leaving the batch, preserving canonical
                                 // step semantics for every aliasing combination.
                                 loop {
-                                    if max_instructions - executed < 12 {
+                                    if max_instructions.saturating_sub(executed) < 12 {
                                         break;
                                     }
                                     let remaining = match plan {
@@ -1164,18 +1424,215 @@ impl ExecutionEngine {
                                     continue;
                                 }
                             }
-                            // All fast-loop idioms starting at LDLOCx consume at
+                            // Fast 2-op and 3-op general-purpose local-variable idioms:
+                            //   1. `LDLOCx / binary_i64` (in-place ALU on stack top)
+                            //   2. `LDLOCx / PUSH_INT / JMPcc` (zero-stack loop bound compare+branch)
+                            //   3. `LDLOCx / PUSH_INT / binary_i64` (local + immediate ALU)
+                            if remaining_insns >= 2 && ip + 1 < packed_len {
+                                // SAFETY: `ip + 1 < packed_len`.
+                                let i1 = unsafe { *packed.get_unchecked(ip + 1) };
+                                if is_binary_alu_op(i1.opcode) && i1.size == 1 {
+                                    let len = items.len();
+                                    if len >= 1
+                                        && let Some(slot) = locals.as_mut()
+                                        && let Some(slot_ref) = slot.items_mut().get(idx)
+                                        && let Some(b) = fast_i64(slot_ref)
+                                    {
+                                        // SAFETY: `len >= 1`, so `len - 1 < len`.
+                                        let top = unsafe { items.get_unchecked_mut(len - 1) };
+                                        if let Some(a) = fast_i64(top)
+                                            && let Some(res) =
+                                                eval_binary_i64(i1.opcode, a, b, max_shift)
+                                            && let Some(c1) = single_opcode_cost(
+                                                plan,
+                                                i1.opcode,
+                                                remaining_budget.saturating_sub(cost),
+                                            )
+                                        {
+                                            // SAFETY: `fast_i64(top)` proved `*top` is trivial drop.
+                                            unsafe {
+                                                write_trivial(
+                                                    top,
+                                                    StackItem::Integer(VmInteger::small(res)),
+                                                );
+                                            }
+                                            executed += 2;
+                                            spent_femto += cost + c1;
+                                            ip += 2;
+                                            continue;
+                                        }
+                                    }
+                                } else if remaining_insns >= 3
+                                    && ref_count + 2 <= max_stack
+                                    && let Some(imm_val) = packed_push_int_value(i1)
+                                {
+                                    let ip2 = ip + 1 + usize::from(i1.size);
+                                    if ip2 < packed_len {
+                                        // SAFETY: `ip2 < packed_len`.
+                                        let i2 = unsafe { *packed.get_unchecked(ip2) };
+                                        let op2 = i2.opcode;
+                                        if (op::JMPEQ..=op::JMPLE_L).contains(&op2)
+                                            && i2.size != 0
+                                            && let Some(target) = i2.jump_target()
+                                            && let Some(slot) = locals.as_mut()
+                                            && let Some(slot_ref) = slot.items_mut().get(idx)
+                                            && let Some(x1) = fast_i64(slot_ref)
+                                            && let Some(total) = fused_cost3(
+                                                plan,
+                                                i1.opcode,
+                                                op2,
+                                                cost,
+                                                remaining_budget,
+                                            )
+                                        {
+                                            let take = match op2 {
+                                                op::JMPEQ | op::JMPEQ_L => x1 == imm_val,
+                                                op::JMPNE | op::JMPNE_L => x1 != imm_val,
+                                                op::JMPGT | op::JMPGT_L => x1 > imm_val,
+                                                op::JMPGE | op::JMPGE_L => x1 >= imm_val,
+                                                op::JMPLT | op::JMPLT_L => x1 < imm_val,
+                                                op::JMPLE | op::JMPLE_L => x1 <= imm_val,
+                                                _ => unreachable!(),
+                                            };
+                                            executed += 3;
+                                            spent_femto += total;
+                                            ip = if take {
+                                                target
+                                            } else {
+                                                ip2 + usize::from(i2.size)
+                                            };
+                                            continue;
+                                        }
+                                        if is_binary_alu_op(op2)
+                                            && i2.size == 1
+                                            && let Some(slot) = locals.as_mut()
+                                            && let Some(x1) =
+                                                slot.items_mut().get(idx).and_then(fast_i64)
+                                            && let Some(res) =
+                                                eval_binary_i64(op2, x1, imm_val, max_shift)
+                                        {
+                                            let ip3 = ip2 + 1;
+                                            if remaining_insns >= 4 && ip3 < packed_len {
+                                                // SAFETY: `ip3 < packed_len` was just verified.
+                                                let i3 = unsafe { *packed.get_unchecked(ip3) };
+                                                let op3 = i3.opcode;
+                                                // 4-op `LDLOCx / PUSH_INT / bin1 / bin2`
+                                                // (e.g. `top ^ (loc0 >> 1)`): folds directly
+                                                // into top-of-stack with zero push/pop.
+                                                if is_binary_alu_op(op3) && i3.size == 1 {
+                                                    let len = items.len();
+                                                    if len >= 1 {
+                                                        // SAFETY: `len >= 1`, so `len - 1 < len`.
+                                                        let top = unsafe {
+                                                            items.get_unchecked_mut(len - 1)
+                                                        };
+                                                        if let Some(top_val) = fast_i64(top)
+                                                            && let Some(res2) = eval_binary_i64(
+                                                                op3, top_val, res, max_shift,
+                                                            )
+                                                            && let Some(total4) = fused_cost4(
+                                                                plan,
+                                                                i1.opcode,
+                                                                op2,
+                                                                op3,
+                                                                cost,
+                                                                remaining_budget,
+                                                            )
+                                                        {
+                                                            // SAFETY: `fast_i64(top)` proved `*top`
+                                                            // is trivial drop.
+                                                            unsafe {
+                                                                write_trivial(
+                                                                    top,
+                                                                    StackItem::Integer(
+                                                                        VmInteger::small(res2),
+                                                                    ),
+                                                                );
+                                                            }
+                                                            executed += 4;
+                                                            spent_femto += total4;
+                                                            ip = ip3 + 1;
+                                                            continue;
+                                                        }
+                                                    }
+                                                } else if (op::STLOC0..=op::STLOC6).contains(&op3)
+                                                    && i3.size == 1
+                                                {
+                                                    // 4-op `LDLOCx / PUSH_INT / bin1 / STLOCy`:
+                                                    // writes directly into local slot (zero stack touch).
+                                                    let dst_idx = usize::from(op3 - op::STLOC0);
+                                                    let slice = slot.items_mut();
+                                                    if dst_idx < slice.len() {
+                                                        // SAFETY: `dst_idx < slice.len()`.
+                                                        let dst_ref = unsafe {
+                                                            slice.get_unchecked_mut(dst_idx)
+                                                        };
+                                                        if is_trivial_drop(dst_ref)
+                                                            && let Some(total4) = fused_cost4(
+                                                                plan,
+                                                                i1.opcode,
+                                                                op2,
+                                                                op3,
+                                                                cost,
+                                                                remaining_budget,
+                                                            )
+                                                        {
+                                                            // SAFETY: `is_trivial_drop(dst_ref)`
+                                                            // proved `*dst_ref` holds no heap allocation.
+                                                            unsafe {
+                                                                write_trivial(
+                                                                    dst_ref,
+                                                                    StackItem::Integer(
+                                                                        VmInteger::small(res),
+                                                                    ),
+                                                                );
+                                                            }
+                                                            executed += 4;
+                                                            spent_femto += total4;
+                                                            ip = ip3 + 1;
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some(total) = fused_cost3(
+                                                plan,
+                                                i1.opcode,
+                                                op2,
+                                                cost,
+                                                remaining_budget,
+                                            ) {
+                                                executed += 3;
+                                                spent_femto += total;
+                                                let adv = ip3 - ip;
+                                                push_scalar(
+                                                    items,
+                                                    StackItem::Integer(VmInteger::small(res)),
+                                                    &mut ref_count,
+                                                    &mut ip,
+                                                    adv,
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // All other fast-loop idioms starting at LDLOCx consume at
                             // least 3 instructions and need two lookahead entries.
-                            if remaining_insns >= 3 && ip + 2 < packed.len() {
-                                let i1 = packed[ip + 1];
-                                let i2 = packed[ip + 2];
+                            if remaining_insns >= 3 && ip + 2 < packed_len {
+                                // SAFETY: `ip + 2 < packed_len`, so `ip + 1` and `ip + 2` are in-bounds.
+                                let (i1, i2) = unsafe {
+                                    (*packed.get_unchecked(ip + 1), *packed.get_unchecked(ip + 2))
+                                };
                                 if i1.opcode == op::INC && i1.size == 1 {
                                     if i2.opcode == stloc_op && i2.size == 1 {
                                         // 4-op loop counter + back-jump idiom:
                                         // `LDLOCx / INC / STLOCx / JMP_L`.
                                         // Peak ref_count is `ref_count + 1` (guarded above).
-                                        if remaining_insns >= 4 && ip + 3 < packed.len() {
-                                            let i3 = packed[ip + 3];
+                                        if remaining_insns >= 4 && ip + 3 < packed_len {
+                                            // SAFETY: `ip + 3 < packed_len`.
+                                            let i3 = unsafe { *packed.get_unchecked(ip + 3) };
                                             if matches!(i3.opcode, op::JMP | op::JMP_L)
                                                 && i3.size != 0
                                                 && let Some(target) = i3.jump_target()
@@ -1193,11 +1650,38 @@ impl ExecutionEngine {
                                                 && let Some(v) = fast_i64(slot_ref)
                                                 && let Some(next) = v.checked_add(1)
                                             {
-                                                *slot_ref =
-                                                    StackItem::Integer(VmInteger::small(next));
+                                                // SAFETY: `fast_i64(slot_ref)` proved trivial drop.
+                                                unsafe {
+                                                    write_trivial(
+                                                        slot_ref,
+                                                        StackItem::Integer(VmInteger::small(next)),
+                                                    );
+                                                }
+                                                let back_edge = ip + 3;
                                                 executed += 4;
                                                 spent_femto += total;
                                                 ip = target;
+                                                #[cfg(target_arch = "x86_64")]
+                                                if target < back_edge
+                                                    && let Some(next_ip) =
+                                                        super::jit_loop::try_execute_jit_loop(
+                                                            script,
+                                                            packed,
+                                                            script_bytes,
+                                                            target,
+                                                            back_edge,
+                                                            locals,
+                                                            plan,
+                                                            max_instructions,
+                                                            &mut executed,
+                                                            &mut spent_femto,
+                                                            ref_count,
+                                                            max_stack,
+                                                            max_shift,
+                                                        )
+                                                {
+                                                    ip = next_ip;
+                                                }
                                                 continue;
                                             }
                                         }
@@ -1214,7 +1698,13 @@ impl ExecutionEngine {
                                             && let Some(v) = fast_i64(slot_ref)
                                             && let Some(next) = v.checked_add(1)
                                         {
-                                            *slot_ref = StackItem::Integer(VmInteger::small(next));
+                                            // SAFETY: `fast_i64(slot_ref)` proved trivial drop.
+                                            unsafe {
+                                                write_trivial(
+                                                    slot_ref,
+                                                    StackItem::Integer(VmInteger::small(next)),
+                                                );
+                                            }
                                             executed += 3;
                                             spent_femto += total;
                                             ip += 3;
@@ -1502,7 +1992,7 @@ impl ExecutionEngine {
                         if is_compound(val) {
                             break;
                         }
-                        push_scalar(items, val.clone(), &mut ref_count, &mut ip, step);
+                        push_scalar(items, fast_clone_scalar(val), &mut ref_count, &mut ip, step);
                     }
                     op::STLOC0..=op::STLOC6 | op::STLOC => {
                         let idx = if op == op::STLOC {
@@ -1516,13 +2006,27 @@ impl ExecutionEngine {
                         let Some(slot_ref) = slot.items_mut().get_mut(idx) else {
                             break;
                         };
-                        let Some(top) = items.last() else {
+                        let len = items.len();
+                        if len == 0 {
                             break;
-                        };
+                        }
+                        // SAFETY: `len >= 1`, so `len - 1 < len`.
+                        let top = unsafe { items.get_unchecked(len - 1) };
                         if is_compound(top) || is_compound(slot_ref) {
                             break;
                         }
-                        *slot_ref = items.pop().expect("checked non-empty");
+                        if is_trivial_drop(top) && is_trivial_drop(slot_ref) {
+                            // SAFETY: `len >= 1` and both `top` and `slot_ref` hold no heap
+                            // allocation (`is_trivial_drop`), so copying out, shrinking `items`,
+                            // and overwriting `slot_ref` without running drop glue is sound.
+                            unsafe {
+                                let val = std::ptr::read(top);
+                                pop_trivial_unchecked(items);
+                                write_trivial(slot_ref, val);
+                            }
+                        } else {
+                            *slot_ref = items.pop().expect("checked non-empty");
+                        }
                         ref_count -= 1;
                         ip += step;
                     }
@@ -1544,7 +2048,7 @@ impl ExecutionEngine {
                         if is_compound(val) {
                             break;
                         }
-                        push_scalar(items, val.clone(), &mut ref_count, &mut ip, step);
+                        push_scalar(items, fast_clone_scalar(val), &mut ref_count, &mut ip, step);
                     }
                     op::STARG0..=op::STARG6 | op::STARG => {
                         let idx = if op == op::STARG {
@@ -1727,17 +2231,106 @@ impl ExecutionEngine {
                         let Some(top) = items.last_mut() else {
                             break;
                         };
-                        let sz = match top {
-                            StackItem::ByteString(data) => data.len(),
-                            StackItem::Buffer(data) => data.len(),
-                            StackItem::Boolean(_) => 1,
+                        match top {
+                            StackItem::Array(arr) => {
+                                let Some((sz, extra, dyn_cost)) =
+                                    arr.try_release_for_size_mut(|extra| {
+                                        let coeff = 100u64 * (extra as u64) + 2693u64;
+                                        dynamic_opcode_cost(
+                                            plan,
+                                            static_cost,
+                                            coeff,
+                                            remaining_budget,
+                                        )
+                                    })
+                                else {
+                                    break;
+                                };
+                                let Ok(sz_i64) = i64::try_from(sz) else {
+                                    // Unreachable on 64-bit platforms (`usize <= i64::MAX` for Vec len),
+                                    // restore stack_references defensively if ever hit.
+                                    arr.increment_stack_references(1);
+                                    break;
+                                };
+                                *top = StackItem::Integer(VmInteger::small(sz_i64));
+                                ref_count -= extra as isize;
+                                cost = dyn_cost;
+                                ip += step;
+                            }
+                            StackItem::Struct(st) => {
+                                let Some((sz, extra, dyn_cost)) =
+                                    st.try_release_for_size_mut(|extra| {
+                                        let coeff = 100u64 * (extra as u64) + 2693u64;
+                                        dynamic_opcode_cost(
+                                            plan,
+                                            static_cost,
+                                            coeff,
+                                            remaining_budget,
+                                        )
+                                    })
+                                else {
+                                    break;
+                                };
+                                let Ok(sz_i64) = i64::try_from(sz) else {
+                                    st.increment_stack_references(1);
+                                    break;
+                                };
+                                *top = StackItem::Integer(VmInteger::small(sz_i64));
+                                ref_count -= extra as isize;
+                                cost = dyn_cost;
+                                ip += step;
+                            }
+                            StackItem::ByteString(data) => {
+                                let Ok(sz_i64) = i64::try_from(data.len()) else {
+                                    break;
+                                };
+                                let Some(dyn_cost) =
+                                    dynamic_opcode_cost(plan, static_cost, 2693, remaining_budget)
+                                else {
+                                    break;
+                                };
+                                *top = StackItem::Integer(VmInteger::small(sz_i64));
+                                cost = dyn_cost;
+                                ip += step;
+                            }
+                            StackItem::Buffer(data) => {
+                                let Ok(sz_i64) = i64::try_from(data.len()) else {
+                                    break;
+                                };
+                                let Some(dyn_cost) =
+                                    dynamic_opcode_cost(plan, static_cost, 2693, remaining_budget)
+                                else {
+                                    break;
+                                };
+                                *top = StackItem::Integer(VmInteger::small(sz_i64));
+                                cost = dyn_cost;
+                                ip += step;
+                            }
+                            StackItem::Boolean(_) => {
+                                let Some(dyn_cost) =
+                                    dynamic_opcode_cost(plan, static_cost, 2693, remaining_budget)
+                                else {
+                                    break;
+                                };
+                                *top = StackItem::Integer(VmInteger::small(1));
+                                cost = dyn_cost;
+                                ip += step;
+                            }
+                            StackItem::Integer(integer) => {
+                                let Ok(sz_i64) = i64::try_from(integer.neo_vm_byte_len()) else {
+                                    break;
+                                };
+                                let Some(dyn_cost) =
+                                    dynamic_opcode_cost(plan, static_cost, 2693, remaining_budget)
+                                else {
+                                    break;
+                                };
+                                *top = StackItem::Integer(VmInteger::small(sz_i64));
+                                cost = dyn_cost;
+                                ip += step;
+                            }
                             _ => break,
-                        };
-                        let Ok(sz_i64) = i64::try_from(sz) else {
-                            break;
-                        };
-                        *top = StackItem::Integer(VmInteger::small(sz_i64));
-                        ip += step;
+                        }
                     }
                     op::CAT => {
                         let len = items.len();
@@ -1909,54 +2502,13 @@ impl ExecutionEngine {
                         if len < 2 {
                             break;
                         }
-                        let res = match (fast_i64(&items[len - 2]), fast_i64(&items[len - 1])) {
-                            (Some(a), Some(b)) => {
-                                let i64_res = match op {
-                                    op::ADD => a.checked_add(b),
-                                    op::SUB => a.checked_sub(b),
-                                    op::MUL => a.checked_mul(b),
-                                    op::DIV => {
-                                        if b == 0 {
-                                            None
-                                        } else {
-                                            a.checked_div(b)
-                                        }
-                                    }
-                                    op::MOD => {
-                                        if b == 0 {
-                                            None
-                                        } else {
-                                            a.checked_rem(b)
-                                        }
-                                    }
-                                    op::AND => Some(a & b),
-                                    op::OR => Some(a | b),
-                                    op::XOR => Some(a ^ b),
-                                    op::SHL => {
-                                        if b > 0 && b <= 63 && b <= max_shift {
-                                            let s = b as u32;
-                                            let shifted = a.wrapping_shl(s);
-                                            if shifted.wrapping_shr(s) == a {
-                                                Some(shifted)
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    op::SHR => {
-                                        if b > 0 && b <= 63 && b <= max_shift {
-                                            Some(a.wrapping_shr(b as u32))
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    op::MIN => Some(a.min(b)),
-                                    op::MAX => Some(a.max(b)),
-                                    _ => unreachable!(),
-                                };
-                                i64_res.map(VmInteger::small).or_else(|| {
+                        // SAFETY: `len >= 2`, so `len - 2` and `len - 1` are in bounds.
+                        let (a_item, b_item) =
+                            unsafe { (items.get_unchecked(len - 2), items.get_unchecked(len - 1)) };
+                        let res = match (fast_i64(a_item), fast_i64(b_item)) {
+                            (Some(a), Some(b)) => eval_binary_i64(op, a, b, max_shift)
+                                .map(VmInteger::small)
+                                .or_else(|| {
                                     eval_binary_i128(
                                         op,
                                         i128::from(a),
@@ -1964,9 +2516,8 @@ impl ExecutionEngine {
                                         i128::from(max_shift),
                                     )
                                     .map(VmInteger::from_i128)
-                                })
-                            }
-                            _ => match (fast_i128(&items[len - 2]), fast_i128(&items[len - 1])) {
+                                }),
+                            _ => match (fast_i128(a_item), fast_i128(b_item)) {
                                 (Some(a), Some(b)) => {
                                     eval_binary_i128(op, a, b, i128::from(max_shift))
                                         .map(VmInteger::from_i128)
@@ -1977,8 +2528,15 @@ impl ExecutionEngine {
                         let Some(res) = res else {
                             break;
                         };
-                        items.pop();
-                        items[len - 2] = StackItem::Integer(res);
+                        // SAFETY: Both top items matched `fast_i64` or `fast_i128` (`is_inline()`),
+                        // so neither holds heap allocations and `len >= 2`.
+                        unsafe {
+                            pop_trivial_unchecked(items);
+                            write_trivial(
+                                items.get_unchecked_mut(len - 2),
+                                StackItem::Integer(res),
+                            );
+                        }
                         ref_count -= 1;
                         ip += step;
                     }
@@ -2075,15 +2633,42 @@ impl ExecutionEngine {
                         };
                         items.pop();
                         let split = items.len() - count;
-                        let mut packed = Vec::with_capacity(count);
-                        for item in items.drain(split..).rev() {
-                            packed.push(item);
-                        }
-                        let arr = crate::stack_item::Array::new(packed);
-                        arr.increment_stack_references(1);
+                        let arr = crate::stack_item::Array::new_from_builder_with_stack_ref(
+                            count,
+                            1,
+                            |packed| {
+                                for item in items.drain(split..).rev() {
+                                    packed.push(item);
+                                }
+                            },
+                        );
                         items.push(StackItem::Array(arr));
                         cost = dyn_cost;
                         ip += step;
+                    }
+                    op::SYSCALL => {
+                        if has_vm_callbacks || step != 5 {
+                            break;
+                        }
+                        let (Some(h), Some(p)) = (host.as_deref_mut(), plan.as_mut()) else {
+                            break;
+                        };
+                        let Some(outcome) = h.try_invoke_in_burst_syscall(
+                            insn.imm as u32,
+                            items,
+                            &limits,
+                            invocation_depth,
+                            &mut ref_count,
+                            executed,
+                            max_instructions,
+                            &mut spent_femto,
+                            &mut p.budget_femto,
+                        ) else {
+                            break;
+                        };
+                        executed += outcome.instructions;
+                        ip += step;
+                        continue;
                     }
                     _ => break,
                 }
@@ -2617,5 +3202,210 @@ mod tests {
             1,
             ExecutionEngineLimits::default(),
         );
+    }
+
+    #[test]
+    fn fast_loop_superinstructions_match_canonical_steps() {
+        // 1. BM-1 style compute loop exercising:
+        //    - LDLOC + PUSH_INT + JMPGE_L (3-op compare+branch superinstruction)
+        //    - LDLOC + PUSH_INT + MUL/ADD/MOD/SUB/AND/OR/XOR (3-op arithmetic superinstructions)
+        //    - LDLOC + ADD/XOR (2-op local+binary superinstructions)
+        //    - PUSH_INT + ADD/MUL/MOD (2-op push+binary superinstructions)
+        let mut sb = ScriptBuilder::new();
+        sb.emit_instruction(OpCode::INITSLOT, &[3, 0]);
+        sb.emit_push_int(0);
+        sb.emit_opcode(OpCode::STLOC0); // i = 0
+        sb.emit_push_int(1);
+        sb.emit_opcode(OpCode::STLOC1); // acc = 1
+        sb.emit_push_int(7);
+        sb.emit_opcode(OpCode::STLOC2); // mix = 7
+
+        let loop_start = sb.len() as i32;
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_push_int(12);
+        let jge_pos = sb.len();
+        sb.emit_instruction(OpCode::JMPGE_L, &[0, 0, 0, 0]);
+
+        // acc = ((acc * 3 + i) ^ (mix + 5)) % 997
+        sb.emit_opcode(OpCode::LDLOC1);
+        sb.emit_push_int(3);
+        sb.emit_opcode(OpCode::MUL);
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_opcode(OpCode::ADD);
+        sb.emit_opcode(OpCode::LDLOC2);
+        sb.emit_push_int(5);
+        sb.emit_opcode(OpCode::ADD);
+        sb.emit_opcode(OpCode::XOR);
+        sb.emit_push_int(997);
+        sb.emit_opcode(OpCode::MOD);
+        sb.emit_opcode(OpCode::STLOC1);
+
+        // mix = (mix + 11) & 255 | 1
+        sb.emit_opcode(OpCode::LDLOC2);
+        sb.emit_push_int(11);
+        sb.emit_opcode(OpCode::ADD);
+        sb.emit_push_int(255);
+        sb.emit_opcode(OpCode::AND);
+        sb.emit_push_int(1);
+        sb.emit_opcode(OpCode::OR);
+        sb.emit_opcode(OpCode::STLOC2);
+
+        // i = i + 1
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_push_int(1);
+        sb.emit_opcode(OpCode::ADD);
+        sb.emit_opcode(OpCode::STLOC0);
+
+        let back_pos = sb.len() as i32;
+        sb.emit_jump(OpCode::JMP_L, loop_start - back_pos).unwrap();
+        let loop_end = sb.len() as i32;
+        let mut loop_bytes = sb.to_array();
+        loop_bytes[jge_pos + 1..jge_pos + 5]
+            .copy_from_slice(&(loop_end - jge_pos as i32).to_le_bytes());
+        loop_bytes.push(OpCode::LDLOC1.byte());
+        loop_bytes.push(OpCode::RET.byte());
+
+        assert_burst_matches_step_by_step(loop_bytes.clone(), 1, ExecutionEngineLimits::default());
+        for max_insns in 1..=35 {
+            assert_burst_matches_step_by_step(
+                loop_bytes.clone(),
+                1,
+                ExecutionEngineLimits {
+                    max_instructions: max_insns,
+                    ..Default::default()
+                },
+            );
+        }
+        for max_stack in [1, 2, 3, 4] {
+            assert_burst_matches_step_by_step(
+                loop_bytes.clone(),
+                1,
+                ExecutionEngineLimits {
+                    max_stack_size: max_stack,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 2. Signed i64 overflow, div-by-zero, and non-integer fallback parity.
+        let mut edge = ScriptBuilder::new();
+        edge.emit_instruction(OpCode::INITSLOT, &[2, 0]);
+        edge.emit_push_int(i64::MAX);
+        edge.emit_opcode(OpCode::STLOC0);
+        edge.emit_push_int(i64::MIN);
+        edge.emit_opcode(OpCode::STLOC1);
+        // LDLOC0 + PUSH1 + ADD -> i64 overflow -> BigInt fallback
+        edge.emit_opcode(OpCode::LDLOC0);
+        edge.emit_push_int(1);
+        edge.emit_opcode(OpCode::ADD);
+        // LDLOC1 + PUSHM1 + SUB -> i64::MIN - (-1) = i64::MIN + 1 (fits)
+        edge.emit_opcode(OpCode::LDLOC1);
+        edge.emit_push_int(-1);
+        edge.emit_opcode(OpCode::SUB);
+        edge.emit_opcode(OpCode::ADD);
+        // LDLOC1 + PUSHM1 + DIV -> i64::MIN / -1 -> BigInt fallback
+        edge.emit_opcode(OpCode::LDLOC1);
+        edge.emit_push_int(-1);
+        edge.emit_opcode(OpCode::DIV);
+        edge.emit_opcode(OpCode::ADD);
+        // PUSHINT + i64 overflow on stack top
+        edge.emit_push_int(i64::MAX);
+        edge.emit_push_int(2);
+        edge.emit_opcode(OpCode::MUL);
+        edge.emit_opcode(OpCode::ADD);
+        edge.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(edge.to_array(), 1, ExecutionEngineLimits::default());
+
+        // 3. Divide-by-zero inside LDLOC + PUSH0 + DIV must fault identically.
+        let mut div0 = ScriptBuilder::new();
+        div0.emit_instruction(OpCode::INITSLOT, &[1, 0]);
+        div0.emit_push_int(42);
+        div0.emit_opcode(OpCode::STLOC0);
+        div0.emit_opcode(OpCode::LDLOC0);
+        div0.emit_push_int(0);
+        div0.emit_opcode(OpCode::DIV);
+        div0.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(div0.to_array(), 1, ExecutionEngineLimits::default());
+
+        // 4. Non-integer local with LDLOC0 + PUSH1 + JMPGE must fault identically.
+        let mut bad_cmp = ScriptBuilder::new();
+        bad_cmp.emit_instruction(OpCode::INITSLOT, &[1, 0]);
+        bad_cmp.emit_push_bytes(&[0x01; 40]); // > 32 bytes fails as_int
+        bad_cmp.emit_opcode(OpCode::STLOC0);
+        bad_cmp.emit_opcode(OpCode::LDLOC0);
+        bad_cmp.emit_push_int(1);
+        bad_cmp.emit_instruction(OpCode::JMPGE, &[2]);
+        bad_cmp.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(bad_cmp.to_array(), 1, ExecutionEngineLimits::default());
+
+        // 5. 4-op superinstructions: `PUSH_INT+STLOC`, `LDLOC+PUSH_INT+bin1+bin2`,
+        //    `PUSH_INT+bin+STLOC`, `LDLOC+PUSH_INT+bin+STLOC`, and `LDLOC+INC+STLOC+JMP_L`
+        //    including tight `max_instructions`, tight `max_stack_size`, and heap-value
+        //    local overwrite safety (ByteString slot must fall back cleanly, never leak).
+        let mut bm1 = ScriptBuilder::new();
+        bm1.emit_instruction(OpCode::INITSLOT, &[3, 0]);
+        bm1.emit_push_int(0);
+        bm1.emit_opcode(OpCode::STLOC0); // PUSH_INT + STLOC0
+        bm1.emit_push_int(1);
+        bm1.emit_opcode(OpCode::STLOC1); // PUSH_INT + STLOC1
+        bm1.emit_push_bytes(&[0x55; 40]); // heap ByteString in loc2
+        bm1.emit_opcode(OpCode::STLOC2);
+        let loop_ip = bm1.len() as i32;
+        bm1.emit_opcode(OpCode::LDLOC0);
+        bm1.emit_push_int(10);
+        let jge_ip = bm1.len();
+        bm1.emit_instruction(OpCode::JMPGE_L, &[0, 0, 0, 0]);
+        bm1.emit_opcode(OpCode::LDLOC1);
+        bm1.emit_push_int(31);
+        bm1.emit_opcode(OpCode::MUL);
+        bm1.emit_opcode(OpCode::LDLOC0);
+        bm1.emit_opcode(OpCode::ADD);
+        bm1.emit_opcode(OpCode::LDLOC0);
+        bm1.emit_push_int(1);
+        bm1.emit_opcode(OpCode::SHR);
+        bm1.emit_opcode(OpCode::XOR); // LDLOC0 + PUSH1 + SHR + XOR
+        bm1.emit_push_int(0x7FFF_FFFF);
+        bm1.emit_opcode(OpCode::AND);
+        bm1.emit_opcode(OpCode::STLOC1); // PUSHINT32 + AND + STLOC1
+        // Overwrite heap-allocated loc2 with LDLOC0 + PUSH_INT + ADD + STLOC2 (must drop properly)
+        bm1.emit_opcode(OpCode::LDLOC0);
+        bm1.emit_push_int(9);
+        bm1.emit_opcode(OpCode::ADD);
+        bm1.emit_opcode(OpCode::STLOC2);
+        // Loop counter increment + back-jump
+        bm1.emit_opcode(OpCode::LDLOC0);
+        bm1.emit_opcode(OpCode::INC);
+        bm1.emit_opcode(OpCode::STLOC0);
+        let back_ip = bm1.len() as i32;
+        bm1.emit_jump(OpCode::JMP_L, loop_ip - back_ip).unwrap();
+        let exit_ip = bm1.len() as i32;
+        let mut bm1_bytes = bm1.to_array();
+        bm1_bytes[jge_ip + 1..jge_ip + 5].copy_from_slice(&(exit_ip - jge_ip as i32).to_le_bytes());
+        bm1_bytes.push(OpCode::LDLOC1.byte());
+        bm1_bytes.push(OpCode::LDLOC2.byte());
+        bm1_bytes.push(OpCode::ADD.byte());
+        bm1_bytes.push(OpCode::RET.byte());
+
+        assert_burst_matches_step_by_step(bm1_bytes.clone(), 1, ExecutionEngineLimits::default());
+        for max_insns in 1..=40 {
+            assert_burst_matches_step_by_step(
+                bm1_bytes.clone(),
+                1,
+                ExecutionEngineLimits {
+                    max_instructions: max_insns,
+                    ..Default::default()
+                },
+            );
+        }
+        for max_stack in [1, 2, 3, 4] {
+            assert_burst_matches_step_by_step(
+                bm1_bytes.clone(),
+                1,
+                ExecutionEngineLimits {
+                    max_stack_size: max_stack,
+                    ..Default::default()
+                },
+            );
+        }
     }
 }

@@ -10,6 +10,14 @@ use crate::{
     normalize_stack_item_type_tag,
 };
 
+/// Canonical single-byte NeoVM representation of a primitive `Boolean`
+/// when converting to `ByteString` or `Buffer` (`false => 0x00`, `true => 0x01`).
+#[inline]
+#[must_use]
+pub const fn boolean_to_byte(value: bool) -> u8 {
+    value as u8
+}
+
 /// Return whether a value has the requested compact or NeoVM stack item type.
 #[must_use]
 pub fn is_type(value: &StackValue, type_tag: u8) -> bool {

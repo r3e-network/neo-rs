@@ -1,4 +1,4 @@
-#![allow(clippy::mutable_key_type)]
+#![allow(clippy::mutable_key_type, unsafe_code)]
 
 //! BinarySerializer - aligns with `Neo.SmartContract.BinarySerializer`.
 
@@ -14,39 +14,42 @@ use neo_primitives::codec::{IoError, MemoryReader};
 use num_bigint::BigInt;
 use rustc_hash::FxHashSet;
 
-#[inline]
+#[inline(always)]
 fn encode_signed_i128_le(value: i128) -> ([u8; 16], usize) {
     if value == 0 {
         return ([0u8; 16], 0);
     }
-    let raw = value.to_le_bytes();
-    let mut len = 16usize;
-    while len > 1 {
-        let msb = raw[len - 1];
-        let next = raw[len - 2];
-        if (msb == 0x00 && (next & 0x80) == 0) || (msb == 0xFF && (next & 0x80) != 0) {
-            len -= 1;
-        } else {
-            break;
-        }
-    }
-    (raw, len)
+    // Exact minimal two's-complement byte length using a single `leading_zeros`:
+    // positive values need `(128 - lz) + 1` bits (sign bit 0); negative values
+    // need `(128 - (!v).leading_zeros()) + 1` bits (sign bit 1).
+    let bits = if value > 0 {
+        129 - (value as u128).leading_zeros()
+    } else {
+        129 - (!(value as u128)).leading_zeros()
+    };
+    let len = ((bits + 7) >> 3) as usize;
+    (value.to_le_bytes(), len)
 }
 
-#[inline]
+#[inline(always)]
 fn decode_signed_int_le(bytes: &[u8]) -> VmInteger {
-    if bytes.is_empty() {
+    let len = bytes.len();
+    if len == 0 {
         return VmInteger::small(0);
     }
-    if bytes.len() <= 16 {
-        let fill = if (bytes[bytes.len() - 1] & 0x80) != 0 {
-            0xFF
-        } else {
-            0x00
-        };
-        let mut buf = [fill; 16];
-        buf[..bytes.len()].copy_from_slice(bytes);
-        return VmInteger::from_i128(i128::from_le_bytes(buf));
+    if len <= 16 {
+        // SAFETY: `1 <= len <= 16`, so `bytes.get_unchecked(len - 1)` is in-bounds
+        // and copying `len` bytes into a 16-byte stack buffer cannot overflow.
+        unsafe {
+            let fill = if (*bytes.get_unchecked(len - 1) & 0x80) != 0 {
+                0xFFu8
+            } else {
+                0x00u8
+            };
+            let mut buf = [fill; 16];
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), len);
+            return VmInteger::from_i128(i128::from_le_bytes(buf));
+        }
     }
     VmInteger::from_bigint(BigInt::from_signed_bytes_le(bytes))
 }
@@ -101,6 +104,139 @@ impl BinarySerializer {
         Self::deserialize_with_bytes_read(data, limits, reference_counter).map(|(item, _)| item)
     }
 
+    /// Serialize a mutable stack item directly into a [`VmBytes`], using a
+    /// stack-allocated fast path and lock-free `with_items_fast` for flat
+    /// primitive arrays/structs before falling back to [`Self::serialize_to_vm_bytes`].
+    #[inline]
+    pub fn serialize_to_vm_bytes_mut(
+        item: &mut StackItem,
+        limits: &ExecutionEngineLimits,
+    ) -> Result<VmBytes, String> {
+        let max_size = limits.max_item_size as usize;
+        let max_items = limits.max_stack_size as usize;
+        if let Some(res) = Self::try_serialize_flat_stack_buf(item, max_size, max_items) {
+            return res;
+        }
+        Self::serialize_to_vm_bytes(item, limits)
+    }
+
+    #[inline]
+    fn write_primitive_to_slice(item: &StackItem, buf: &mut [u8], pos: &mut usize) -> Option<()> {
+        match item {
+            StackItem::Null => {
+                if *pos >= buf.len() {
+                    return None;
+                }
+                buf[*pos] = StackItemType::Any.to_byte();
+                *pos += 1;
+                Some(())
+            }
+            StackItem::Boolean(v) => {
+                if *pos + 2 > buf.len() {
+                    return None;
+                }
+                buf[*pos] = StackItemType::Boolean.to_byte();
+                buf[*pos + 1] = u8::from(*v);
+                *pos += 2;
+                Some(())
+            }
+            StackItem::Integer(integer) => {
+                let v = integer.to_i128()?;
+                let (encoded, n) = encode_signed_i128_le(v);
+                if *pos + 2 + n > buf.len() {
+                    return None;
+                }
+                buf[*pos] = StackItemType::Integer.to_byte();
+                buf[*pos + 1] = n as u8;
+                if n > 0 {
+                    buf[*pos + 2..*pos + 2 + n].copy_from_slice(&encoded[..n]);
+                }
+                *pos += 2 + n;
+                Some(())
+            }
+            StackItem::ByteString(bytes) => {
+                let n = bytes.len();
+                if n >= var_int::VAR_INT_U16_MARKER as usize || *pos + 2 + n > buf.len() {
+                    return None;
+                }
+                buf[*pos] = StackItemType::ByteString.to_byte();
+                buf[*pos + 1] = n as u8;
+                if n > 0 {
+                    buf[*pos + 2..*pos + 2 + n].copy_from_slice(bytes);
+                }
+                *pos += 2 + n;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn try_serialize_flat_stack_buf(
+        item: &mut StackItem,
+        max_size: usize,
+        max_items: usize,
+    ) -> Option<Result<VmBytes, String>> {
+        if max_items == 0 {
+            return Some(Err("Too many items".to_string()));
+        }
+        let mut buf = [0u8; 256];
+        let mut pos = 0usize;
+        match item {
+            StackItem::Array(arr) => {
+                let tag = StackItemType::Array.to_byte();
+                arr.with_items_fast(|elements| {
+                    let count = elements.len();
+                    if count >= var_int::VAR_INT_U16_MARKER as usize {
+                        return None;
+                    }
+                    if count >= max_items {
+                        return Some(Err("Too many items".to_string()));
+                    }
+                    buf[0] = tag;
+                    buf[1] = count as u8;
+                    pos = 2;
+                    for elem in elements.iter() {
+                        Self::write_primitive_to_slice(elem, &mut buf, &mut pos)?;
+                    }
+                    if pos > max_size {
+                        return Some(Err("Serialized data exceeds limit".to_string()));
+                    }
+                    Some(Ok(VmBytes::from_slice(&buf[..pos])))
+                })
+            }
+            StackItem::Struct(st) => {
+                let tag = StackItemType::Struct.to_byte();
+                st.with_items_fast(|elements| {
+                    let count = elements.len();
+                    if count >= var_int::VAR_INT_U16_MARKER as usize {
+                        return None;
+                    }
+                    if count >= max_items {
+                        return Some(Err("Too many items".to_string()));
+                    }
+                    buf[0] = tag;
+                    buf[1] = count as u8;
+                    pos = 2;
+                    for elem in elements.iter() {
+                        Self::write_primitive_to_slice(elem, &mut buf, &mut pos)?;
+                    }
+                    if pos > max_size {
+                        return Some(Err("Serialized data exceeds limit".to_string()));
+                    }
+                    Some(Ok(VmBytes::from_slice(&buf[..pos])))
+                })
+            }
+            _ => {
+                Self::write_primitive_to_slice(item, &mut buf, &mut pos)?;
+                if pos > max_size {
+                    return Some(Err("Serialized data exceeds limit".to_string()));
+                }
+                Some(Ok(VmBytes::from_slice(&buf[..pos])))
+            }
+        }
+    }
+
     /// Deserialize a [`StackItem`] and return the stream `bytes_read` count
     /// matching C# `BinarySerializer.Deserialize(..., out int bytesRead)`.
     pub fn deserialize_with_bytes_read(
@@ -138,6 +274,299 @@ impl BinarySerializer {
         max_items: u32,
         _reference_counter: Option<ReferenceCounter>,
     ) -> Result<(StackItem, i64), String> {
+        // Fast single-pass bounded-recursion decoder (depth <= 32): avoids
+        // allocating both `pending: Vec<PendingItem>` and `constructed: Vec<StackItem>`
+        // heap buffers while enforcing the exact C# `max_items`, `max_size`, and
+        // `bytes_read` rules. Deeply nested payloads (> 32) fall back seamlessly
+        // to the iterative decoder below from `start_pos`.
+        const MAX_DIRECT_DEPTH: usize = 32;
+        enum DirectOutcome {
+            Ok(StackItem),
+            TooDeep,
+            Err(String),
+        }
+        struct DirectCursor<'a> {
+            base: *const u8,
+            cur: *const u8,
+            end: *const u8,
+            _marker: core::marker::PhantomData<&'a [u8]>,
+        }
+        impl<'a> DirectCursor<'a> {
+            #[inline(always)]
+            fn new(slice: &'a [u8], pos: usize) -> Self {
+                let base = slice.as_ptr();
+                // SAFETY: `pos <= slice.len()` is guaranteed by `MemoryReader::position()`.
+                let cur = unsafe { base.add(pos) };
+                // SAFETY: `slice.len()` is within the allocation of `slice`.
+                let end = unsafe { base.add(slice.len()) };
+                Self {
+                    base,
+                    cur,
+                    end,
+                    _marker: core::marker::PhantomData,
+                }
+            }
+            #[inline(always)]
+            fn position(&self) -> usize {
+                // SAFETY: `self.base <= self.cur` within the same slice allocation.
+                unsafe { self.cur.offset_from(self.base) as usize }
+            }
+            #[inline(always)]
+            fn remaining(&self) -> usize {
+                // SAFETY: `self.cur <= self.end` within the same slice allocation.
+                unsafe { self.end.offset_from(self.cur) as usize }
+            }
+            #[inline(always)]
+            fn read_byte(&mut self) -> Result<u8, String> {
+                if self.cur >= self.end {
+                    return Err("format error".to_string());
+                }
+                // SAFETY: `self.cur < self.end` was just verified.
+                unsafe {
+                    let b = *self.cur;
+                    self.cur = self.cur.add(1);
+                    Ok(b)
+                }
+            }
+            #[inline(always)]
+            fn read_boolean(&mut self) -> Result<bool, String> {
+                match self.read_byte()? {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => Err("format error".to_string()),
+                }
+            }
+            #[inline(always)]
+            fn read_var_int(&mut self, max: u64) -> Result<u64, String> {
+                let first = self.read_byte()?;
+                let val = if first < var_int::VAR_INT_U16_MARKER {
+                    u64::from(first)
+                } else if first == var_int::VAR_INT_U16_MARKER {
+                    if self.remaining() < 2 {
+                        return Err("format error".to_string());
+                    }
+                    // SAFETY: `remaining() >= 2`.
+                    let raw = unsafe {
+                        let v = core::ptr::read_unaligned(self.cur.cast::<u16>());
+                        self.cur = self.cur.add(2);
+                        v
+                    };
+                    u64::from(u16::from_le(raw))
+                } else if first == var_int::VAR_INT_U32_MARKER {
+                    if self.remaining() < 4 {
+                        return Err("format error".to_string());
+                    }
+                    // SAFETY: `remaining() >= 4`.
+                    let raw = unsafe {
+                        let v = core::ptr::read_unaligned(self.cur.cast::<u32>());
+                        self.cur = self.cur.add(4);
+                        v
+                    };
+                    u64::from(u32::from_le(raw))
+                } else {
+                    if self.remaining() < 8 {
+                        return Err("format error".to_string());
+                    }
+                    // SAFETY: `remaining() >= 8`.
+                    let raw = unsafe {
+                        let v = core::ptr::read_unaligned(self.cur.cast::<u64>());
+                        self.cur = self.cur.add(8);
+                        v
+                    };
+                    u64::from_le(raw)
+                };
+                if val > max {
+                    return Err("format error".to_string());
+                }
+                Ok(val)
+            }
+            #[inline(always)]
+            fn read_slice(&mut self, len: usize) -> Result<&'a [u8], String> {
+                if self.remaining() < len {
+                    return Err("format error".to_string());
+                }
+                // SAFETY: `self.remaining() >= len` guarantees `self.cur..self.cur + len`
+                // lies within the live slice `'a`.
+                unsafe {
+                    let slice = core::slice::from_raw_parts(self.cur, len);
+                    self.cur = self.cur.add(len);
+                    Ok(slice)
+                }
+            }
+        }
+        fn decode_direct(
+            cursor: &mut DirectCursor<'_>,
+            max_size: u32,
+            max_items: usize,
+            items_read: &mut usize,
+            bytes_read: &mut usize,
+            depth: usize,
+        ) -> DirectOutcome {
+            if depth >= MAX_DIRECT_DEPTH {
+                return DirectOutcome::TooDeep;
+            }
+            let item_type_byte = match cursor.read_byte() {
+                Ok(b) => b,
+                Err(e) => return DirectOutcome::Err(e),
+            };
+            let Some(item_type) = StackItemType::from_byte(item_type_byte) else {
+                return DirectOutcome::Err(format!(
+                    "Unknown stack item type: 0x{item_type_byte:02x}"
+                ));
+            };
+            *items_read += 1;
+            if *items_read > max_items {
+                return DirectOutcome::Err("Too many items".to_string());
+            }
+            match item_type {
+                StackItemType::Any => DirectOutcome::Ok(StackItem::null()),
+                StackItemType::Boolean => match cursor.read_boolean() {
+                    Ok(v) => DirectOutcome::Ok(StackItem::from_bool(v)),
+                    Err(e) => DirectOutcome::Err(e),
+                },
+                StackItemType::Integer => {
+                    let len = match cursor.read_var_int(BinarySerializer::MAX_INTEGER_SIZE as u64) {
+                        Ok(n) => n as usize,
+                        Err(e) => return DirectOutcome::Err(e),
+                    };
+                    match cursor.read_slice(len) {
+                        Ok(bytes) => {
+                            DirectOutcome::Ok(StackItem::Integer(decode_signed_int_le(bytes)))
+                        }
+                        Err(e) => DirectOutcome::Err(e),
+                    }
+                }
+                StackItemType::ByteString => {
+                    let len = match cursor.read_var_int(u64::from(max_size)) {
+                        Ok(n) => n as usize,
+                        Err(e) => return DirectOutcome::Err(e),
+                    };
+                    match cursor.read_slice(len) {
+                        Ok(bytes) => {
+                            *bytes_read = bytes_read.saturating_add(bytes.len());
+                            DirectOutcome::Ok(StackItem::ByteString(VmBytes::from_slice(bytes)))
+                        }
+                        Err(e) => DirectOutcome::Err(e),
+                    }
+                }
+                StackItemType::Buffer => {
+                    let len = match cursor.read_var_int(u64::from(max_size)) {
+                        Ok(n) => n as usize,
+                        Err(e) => return DirectOutcome::Err(e),
+                    };
+                    match cursor.read_slice(len) {
+                        Ok(bytes) => {
+                            *bytes_read = bytes_read.saturating_add(bytes.len());
+                            DirectOutcome::Ok(StackItem::from_buffer(bytes.to_vec()))
+                        }
+                        Err(e) => DirectOutcome::Err(e),
+                    }
+                }
+                StackItemType::Array | StackItemType::Struct => {
+                    let count = match cursor.read_var_int(max_items as u64) {
+                        Ok(n) => n as usize,
+                        Err(e) => return DirectOutcome::Err(e),
+                    };
+                    let cap = count.min(cursor.remaining());
+                    let fill = |elements: &mut Vec<StackItem>| -> Result<(), DirectOutcome> {
+                        for _ in 0..count {
+                            match decode_direct(
+                                cursor,
+                                max_size,
+                                max_items,
+                                items_read,
+                                bytes_read,
+                                depth + 1,
+                            ) {
+                                DirectOutcome::Ok(child) => elements.push(child),
+                                other => return Err(other),
+                            }
+                        }
+                        Ok(())
+                    };
+                    if item_type == StackItemType::Array {
+                        match crate::stack_item::Array::try_new_from_builder(cap, fill) {
+                            Ok(arr) => DirectOutcome::Ok(StackItem::Array(arr)),
+                            Err(other) => other,
+                        }
+                    } else {
+                        match crate::stack_item::Struct::try_new_from_builder(cap, fill) {
+                            Ok(st) => DirectOutcome::Ok(StackItem::Struct(st)),
+                            Err(other) => other,
+                        }
+                    }
+                }
+                StackItemType::Map => {
+                    let count = match cursor.read_var_int(max_items as u64) {
+                        Ok(n) => n as usize,
+                        Err(e) => return DirectOutcome::Err(e),
+                    };
+                    if count.checked_mul(2).is_none() {
+                        return DirectOutcome::Err("Too many items".to_string());
+                    }
+                    let map = crate::stack_item::Map::new(Vec::<(StackItem, StackItem)>::new());
+                    for _ in 0..count {
+                        let key = match decode_direct(
+                            cursor,
+                            max_size,
+                            max_items,
+                            items_read,
+                            bytes_read,
+                            depth + 1,
+                        ) {
+                            DirectOutcome::Ok(k) => k,
+                            other => return other,
+                        };
+                        let value = match decode_direct(
+                            cursor,
+                            max_size,
+                            max_items,
+                            items_read,
+                            bytes_read,
+                            depth + 1,
+                        ) {
+                            DirectOutcome::Ok(v) => v,
+                            other => return other,
+                        };
+                        if let Err(e) = map.set(key, value) {
+                            return DirectOutcome::Err(e.to_string());
+                        }
+                    }
+                    DirectOutcome::Ok(StackItem::Map(map))
+                }
+                _ => DirectOutcome::Err("Unsupported stack item type".to_string()),
+            }
+        }
+
+        let start_pos = reader.position();
+        let mut cursor = DirectCursor::new(reader.as_slice(), start_pos);
+        let mut fast_items = 0usize;
+        let mut fast_bytes = 0usize;
+        match decode_direct(
+            &mut cursor,
+            max_size,
+            max_items as usize,
+            &mut fast_items,
+            &mut fast_bytes,
+            0,
+        ) {
+            DirectOutcome::Ok(item) => {
+                reader
+                    .set_position(cursor.position())
+                    .map_err(Self::io_error_to_string)?;
+                return Ok((item, fast_bytes as i64));
+            }
+            DirectOutcome::Err(err) => {
+                let _ = reader.set_position(cursor.position());
+                return Err(err);
+            }
+            DirectOutcome::TooDeep => {
+                reader
+                    .set_position(start_pos)
+                    .map_err(Self::io_error_to_string)?;
+            }
+        }
+
         let mut pending: Vec<PendingItem> = Vec::new();
         let mut remaining = 1usize;
         let mut bytes_read = 0usize;
@@ -447,6 +876,34 @@ impl BinarySerializer {
         )
     }
 
+    /// Serialize a stack item directly into a [`VmBytes`] using a thread-local
+    /// scratch buffer, avoiding the intermediate `Vec<u8>` heap allocation when
+    /// converting into `StackItem::ByteString` inside `StdLib.serialize`.
+    pub fn serialize_to_vm_bytes(
+        item: &StackItem,
+        limits: &ExecutionEngineLimits,
+    ) -> Result<VmBytes, String> {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(256));
+        }
+        let max_size = limits.max_item_size as usize;
+        let max_items = limits.max_stack_size as usize;
+        SCRATCH.with(|cell| {
+            let Ok(mut buf) = cell.try_borrow_mut() else {
+                return Self::serialize_with_limits(item, max_size, max_items)
+                    .map(VmBytes::from_vec);
+            };
+            buf.clear();
+            let res = Self::serialize_into(item, &mut buf, max_size, max_items)
+                .map(|()| VmBytes::from_slice(&buf));
+            if buf.capacity() > 4096 {
+                buf.clear();
+                buf.shrink_to(256);
+            }
+            res
+        })
+    }
+
     /// Serialize a shared `neo-vm-rs` stack value with VM limits.
     ///
     /// This keeps callers that only need ABI/storage value projection from
@@ -465,9 +922,103 @@ impl BinarySerializer {
         max_size: usize,
         max_items: usize,
     ) -> Result<Vec<u8>, String> {
-        let mut writer = Vec::new();
+        let mut writer = Vec::with_capacity(64.min(max_size));
         Self::serialize_into(item, &mut writer, max_size, max_items)?;
         Ok(writer)
+    }
+
+    #[inline(always)]
+    fn write_tagged_var_bytes(tag: u8, bytes: &[u8], writer: &mut Vec<u8>) {
+        let payload_len = bytes.len();
+        let prefix_len = var_int::encoded_len(payload_len as u64);
+        let total = 1 + prefix_len + payload_len;
+        writer.reserve(total);
+        let len = writer.len();
+        // SAFETY: `writer.reserve(total)` guarantees `total` writable spare bytes at `len`,
+        // and `bytes` does not alias `writer`'s spare capacity.
+        unsafe {
+            let mut p = writer.as_mut_ptr().add(len);
+            p.write(tag);
+            p = p.add(1);
+            let v = payload_len as u64;
+            if v < var_int::VAR_INT_U16_MARKER as u64 {
+                p.write(v as u8);
+                p = p.add(1);
+            } else if v <= 0xFFFF {
+                p.write(var_int::VAR_INT_U16_MARKER);
+                core::ptr::write_unaligned(p.add(1).cast::<u16>(), (v as u16).to_le());
+                p = p.add(3);
+            } else if v <= 0xFFFF_FFFF {
+                p.write(var_int::VAR_INT_U32_MARKER);
+                core::ptr::write_unaligned(p.add(1).cast::<u32>(), (v as u32).to_le());
+                p = p.add(5);
+            } else {
+                p.write(var_int::VAR_INT_U64_MARKER);
+                core::ptr::write_unaligned(p.add(1).cast::<u64>(), v.to_le());
+                p = p.add(9);
+            }
+            if payload_len > 0 {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, payload_len);
+            }
+            writer.set_len(len + total);
+        }
+    }
+
+    #[inline(always)]
+    fn write_primitive_into(item: &StackItem, writer: &mut Vec<u8>) -> bool {
+        match item {
+            StackItem::Null => {
+                writer.push(StackItemType::Any.to_byte());
+                true
+            }
+            StackItem::Boolean(value) => {
+                writer.reserve(2);
+                let len = writer.len();
+                // SAFETY: `writer.reserve(2)` guarantees 2 spare writable bytes at `len`.
+                unsafe {
+                    let p = writer.as_mut_ptr().add(len);
+                    p.write(StackItemType::Boolean.to_byte());
+                    p.add(1).write(u8::from(*value));
+                    writer.set_len(len + 2);
+                }
+                true
+            }
+            StackItem::Integer(integer) => {
+                if let Some(v) = integer.to_i128() {
+                    let (buf, n) = encode_signed_i128_le(v);
+                    // `n <= 16 < 0xFD`, so length prefix is always 1 byte.
+                    let total = 2 + n;
+                    writer.reserve(total);
+                    let len = writer.len();
+                    // SAFETY: `writer.reserve(total)` guarantees `total` spare writable bytes
+                    // at `len`, and `n <= 16 == buf.len()`.
+                    unsafe {
+                        let p = writer.as_mut_ptr().add(len);
+                        p.write(StackItemType::Integer.to_byte());
+                        p.add(1).write(n as u8);
+                        if n > 0 {
+                            core::ptr::copy_nonoverlapping(buf.as_ptr(), p.add(2), n);
+                        }
+                        writer.set_len(len + total);
+                    }
+                } else {
+                    let bytes = integer.to_signed_bytes_le();
+                    Self::write_tagged_var_bytes(StackItemType::Integer.to_byte(), &bytes, writer);
+                }
+                true
+            }
+            StackItem::ByteString(bytes) => {
+                Self::write_tagged_var_bytes(StackItemType::ByteString.to_byte(), bytes, writer);
+                true
+            }
+            StackItem::Buffer(buffer) => {
+                buffer.with_data(|data| {
+                    Self::write_tagged_var_bytes(StackItemType::Buffer.to_byte(), data, writer);
+                });
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Serialize into the provided writer buffer.
@@ -477,7 +1028,117 @@ impl BinarySerializer {
         max_size: usize,
         max_items: usize,
     ) -> Result<(), String> {
-        let mut processed: FxHashSet<(usize, StackItemType)> = FxHashSet::default();
+        if max_items == 0 {
+            return Err("Too many items".to_string());
+        }
+        // Zero-allocation fast path for standalone primitives and flat arrays/structs
+        // containing only primitives (avoids `Vec<StackItem>` stack, `StackItem::clone`,
+        // and `FxHashSet` allocation on the dominant contract serialization shape).
+        if Self::write_primitive_into(item, writer) {
+            if writer.len() > max_size {
+                return Err("Serialized data exceeds limit".to_string());
+            }
+            return Ok(());
+        }
+        let initial_len = writer.len();
+        let flat_result: Option<Result<(), String>> = match item {
+            StackItem::Array(arr) => arr.with_items(|elements| {
+                if elements.iter().all(|e| {
+                    matches!(
+                        e,
+                        StackItem::Null
+                            | StackItem::Boolean(_)
+                            | StackItem::Integer(_)
+                            | StackItem::ByteString(_)
+                            | StackItem::Buffer(_)
+                    )
+                }) {
+                    if elements.len() >= max_items {
+                        return Some(Err("Too many items".to_string()));
+                    }
+                    writer.push(StackItemType::Array.to_byte());
+                    var_int::write_var_int(elements.len() as u64, writer);
+                    if writer.len() > max_size {
+                        return Some(Err("Serialized data exceeds limit".to_string()));
+                    }
+                    for elem in elements {
+                        Self::write_primitive_into(elem, writer);
+                        if writer.len() > max_size {
+                            return Some(Err("Serialized data exceeds limit".to_string()));
+                        }
+                    }
+                    Some(Ok(()))
+                } else {
+                    None
+                }
+            }),
+            StackItem::Struct(st) => st.with_items(|elements| {
+                if elements.iter().all(|e| {
+                    matches!(
+                        e,
+                        StackItem::Null
+                            | StackItem::Boolean(_)
+                            | StackItem::Integer(_)
+                            | StackItem::ByteString(_)
+                            | StackItem::Buffer(_)
+                    )
+                }) {
+                    if elements.len() >= max_items {
+                        return Some(Err("Too many items".to_string()));
+                    }
+                    writer.push(StackItemType::Struct.to_byte());
+                    var_int::write_var_int(elements.len() as u64, writer);
+                    if writer.len() > max_size {
+                        return Some(Err("Serialized data exceeds limit".to_string()));
+                    }
+                    for elem in elements {
+                        Self::write_primitive_into(elem, writer);
+                        if writer.len() > max_size {
+                            return Some(Err("Serialized data exceeds limit".to_string()));
+                        }
+                    }
+                    Some(Ok(()))
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        if let Some(res) = flat_result {
+            if res.is_err() {
+                writer.truncate(initial_len);
+            }
+            return res;
+        }
+
+        // Inline small cycle-detection table (8 containers) before spilling to `FxHashSet`.
+        let mut seen_inline: [(usize, StackItemType); 8] = [(0, StackItemType::Any); 8];
+        let mut seen_inline_len: usize = 0;
+        let mut seen_overflow: Option<FxHashSet<(usize, StackItemType)>> = None;
+        let mut mark_seen = |identity: (usize, StackItemType)| -> bool {
+            if let Some(ref mut set) = seen_overflow {
+                return set.insert(identity);
+            }
+            for entry in &seen_inline[..seen_inline_len] {
+                if *entry == identity {
+                    return false;
+                }
+            }
+            if seen_inline_len < seen_inline.len() {
+                seen_inline[seen_inline_len] = identity;
+                seen_inline_len += 1;
+                true
+            } else {
+                let mut set = FxHashSet::with_capacity_and_hasher(16, Default::default());
+                for &entry in &seen_inline[..seen_inline_len] {
+                    set.insert(entry);
+                }
+                let inserted = set.insert(identity);
+                seen_overflow = Some(set);
+                inserted
+            }
+        };
+
         let mut stack: Vec<StackItem> = Vec::with_capacity(16);
         stack.push(item.clone());
         let mut remaining = max_items as isize;
@@ -517,7 +1178,7 @@ impl BinarySerializer {
                 StackItem::Array(array) => {
                     writer.push(StackItemType::Array.to_byte());
                     let identity = (array.id(), StackItemType::Array);
-                    if !processed.insert(identity) {
+                    if !mark_seen(identity) {
                         return Err(
                             "Circular reference detected while serializing array".to_string()
                         );
@@ -533,7 +1194,7 @@ impl BinarySerializer {
                 StackItem::Struct(struct_item) => {
                     writer.push(StackItemType::Struct.to_byte());
                     let identity = (struct_item.id(), StackItemType::Struct);
-                    if !processed.insert(identity) {
+                    if !mark_seen(identity) {
                         return Err(
                             "Circular reference detected while serializing struct".to_string()
                         );
@@ -549,7 +1210,7 @@ impl BinarySerializer {
                 StackItem::Map(map) => {
                     writer.push(StackItemType::Map.to_byte());
                     let identity = (map.id(), StackItemType::Map);
-                    if !processed.insert(identity) {
+                    if !mark_seen(identity) {
                         return Err("Circular reference detected while serializing map".to_string());
                     }
                     map.with_items(|items| {

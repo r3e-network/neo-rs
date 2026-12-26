@@ -314,15 +314,15 @@ pub enum VmError {
     Abort,
 
     /// Abort operation with message - ABORTMSG opcode was executed
-    #[error("ABORT is executed: {0}")]
+    #[error("ABORTMSG is executed. Reason: {0}")]
     AbortMsg(String),
 
     /// Assert failed - ASSERT opcode was executed with false condition
-    #[error("ASSERT is executed with false result")]
+    #[error("ASSERT is executed with false result.")]
     AssertFailed,
 
     /// Assert failed with message - ASSERTMSG opcode was executed with false condition
-    #[error("ASSERT is executed with false result: {0}")]
+    #[error("ASSERTMSG is executed with false result. Reason: {0}")]
     AssertFailedMsg(String),
 
     /// Operation is not supported (matches .NET `NotSupportedException.Message`)

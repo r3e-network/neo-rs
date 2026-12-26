@@ -67,7 +67,9 @@ fn assertmsg_with_null_message_and_false_condition_fails() {
     assert_eq!(state, VmState::FAULT);
     assert_eq!(
         exception.as_deref(),
-        Some("ASSERT is executed with false result:  [ip=2 opcode=ASSERTMSG eval_depth=0]")
+        Some(
+            "ASSERTMSG is executed with false result. Reason:  [ip=2 opcode=ASSERTMSG eval_depth=0]"
+        )
     );
 }
 
@@ -99,7 +101,7 @@ fn assertmsg_with_non_string_message_faults() {
     assert_eq!(state, VmState::FAULT);
     assert!(
         exc.as_deref()
-            .is_some_and(|s| s.contains("false result: A [ip="))
+            .is_some_and(|s| s.contains("false result. Reason: A [ip="))
     );
 
     let (state, top, _) = run(assert_script(OpCode::PUSH1, &[OpCode::PUSH1.byte()]));
@@ -111,7 +113,7 @@ fn assertmsg_with_non_string_message_faults() {
     assert_eq!(state, VmState::FAULT);
     assert!(
         exc.as_deref()
-            .is_some_and(|s| s.contains("false result:  [ip=")),
+            .is_some_and(|s| s.contains("false result. Reason:  [ip=")),
         "Integer(0) reason must be empty string, got {exc:?}"
     );
 }
@@ -136,7 +138,7 @@ fn assertmsg_message_text_is_kept() {
         assert!(
             exception
                 .as_deref()
-                .is_some_and(|text| text.contains(&format!("false result: {REASON} [ip="))),
+                .is_some_and(|text| text.contains(&format!("false result. Reason: {REASON} [ip="))),
             "{exception:?} must carry the reason {REASON}"
         );
     }
@@ -156,7 +158,7 @@ fn abortmsg_reads_the_message_like_get_string() {
     assert!(
         exception
             .as_deref()
-            .is_some_and(|text| text.starts_with("ABORT is executed: boom [ip=")),
+            .is_some_and(|text| text.starts_with("ABORTMSG is executed. Reason: boom [ip=")),
         "{exception:?}"
     );
 
@@ -165,7 +167,7 @@ fn abortmsg_reads_the_message_like_get_string() {
     assert!(
         exception
             .as_deref()
-            .is_some_and(|text| text.starts_with("ABORT is executed:  [ip=")),
+            .is_some_and(|text| text.starts_with("ABORTMSG is executed. Reason:  [ip=")),
         "{exception:?}"
     );
 
@@ -240,4 +242,55 @@ fn haskey_collection_index_beyond_i32_faults() {
     script.extend_from_slice(&[OpCode::HASKEY.byte(), OpCode::RET.byte()]);
     let (state, _, _) = run(script);
     assert_eq!(state, VmState::FAULT);
+}
+
+#[test]
+fn reset_for_reuse_clears_retained_exception_and_breaks_cyclic_refs() {
+    // Caller: CALL +3 (IP 3); ABORT (IP 2)
+    // Callee (IP 3): TRY(catch=0, finally=+8 -> IP 11) { A = []; A.push(A); THROW A; } FINALLY { RET; }
+    // Returning from callee's finally while caller is still on the invocation stack
+    // populates `retained_exception`, and caller's ABORT exits in FAULT with
+    // `retained_exception` still holding the cyclic array.
+    let script = vec![
+        OpCode::CALL.byte(),
+        0x03,
+        OpCode::ABORT.byte(),
+        OpCode::TRY.byte(),
+        0x00,
+        0x08,
+        OpCode::NEWARRAY0.byte(),
+        OpCode::DUP.byte(),
+        OpCode::DUP.byte(),
+        OpCode::APPEND.byte(),
+        OpCode::THROW.byte(),
+        OpCode::RET.byte(),
+    ];
+    let mut engine = ExecutionEngine::new(None);
+    engine
+        .load_script(Script::new_relaxed(script), -1, 0)
+        .expect("load cyclic throw script");
+    let state = engine.execute();
+    assert_eq!(state, VmState::FAULT);
+
+    engine.reset_for_reuse();
+    assert_eq!(
+        engine.reference_counter().count(),
+        0,
+        "reset_for_reuse must drop retained_exception and release cyclic compound refs"
+    );
+    assert!(engine.uncaught_exception().is_none());
+
+    // Subsequent execution on the reused engine starts clean and HALTs normally.
+    engine
+        .load_script(
+            Script::new_relaxed(vec![OpCode::PUSH1.byte(), OpCode::RET.byte()]),
+            -1,
+            0,
+        )
+        .expect("load follow-up script");
+    assert_eq!(engine.execute(), VmState::HALT);
+    assert_eq!(
+        engine.result_stack().peek(0).ok(),
+        Some(&StackItem::from_int(1))
+    );
 }

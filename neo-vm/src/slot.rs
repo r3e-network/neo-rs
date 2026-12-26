@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Slot implementation.
 //!
 //! This module provides the Slot functionality exactly matching C# Neo.VM.Slot.
@@ -90,13 +91,15 @@ impl Slot {
 
     /// Sets the item at the specified index in the slot.
     /// public `StackItem` this[int index] { internal set }
-    #[inline]
+    #[inline(always)]
     pub fn set(&mut self, index: usize, value: StackItem) -> VmResult<()> {
-        let Some(slot_item) = self.items.get_mut(index) else {
+        if index >= self.items.len() {
             return Err(VmError::invalid_operation_msg(format!(
                 "Index out of range: {index}"
             )));
-        };
+        }
+        // SAFETY: `index < self.items.len()` was just checked above.
+        let slot_item = unsafe { self.items.get_unchecked_mut(index) };
         self.reference_counter.remove_stack_reference(slot_item);
         *slot_item = value;
         self.reference_counter.add_stack_reference(slot_item, 1);

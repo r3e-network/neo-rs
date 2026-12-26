@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Evaluation stack module for the Neo Virtual Machine.
 //!
 //! This module represents a stack used by the Neo VM for executing scripts.
@@ -122,6 +123,25 @@ impl EvaluationStack {
         self.remove_internal(0)
     }
 
+    /// Pops four items from the top of the stack in pop order (`[top, top-1, top-2, top-3]`),
+    /// returning `None` without modifying the stack when fewer than four items are present.
+    #[inline]
+    pub fn try_pop_4(&mut self) -> Option<[StackItem; 4]> {
+        let len = self.stack.len();
+        if len < 4 {
+            return None;
+        }
+        let a = self.stack.pop()?;
+        let b = self.stack.pop()?;
+        let c = self.stack.pop()?;
+        let d = self.stack.pop()?;
+        self.reference_counter.remove_stack_reference(&a);
+        self.reference_counter.remove_stack_reference(&b);
+        self.reference_counter.remove_stack_reference(&c);
+        self.reference_counter.remove_stack_reference(&d);
+        Some([a, b, c, d])
+    }
+
     /// Removes and returns the item at the top of the stack without releasing
     /// its stack reference.
     ///
@@ -139,7 +159,6 @@ impl EvaluationStack {
     /// accounted for it.
     #[inline(always)]
     pub fn push_item_counted(&mut self, item: StackItem, count: i64) {
-        self.reference_counter.track_compound(&item);
         self.stack.push(item);
         self.reference_counter.inc(count);
     }
@@ -170,26 +189,22 @@ impl EvaluationStack {
     #[inline(always)]
     pub fn peek(&self, index_from_top: usize) -> VmResult<&StackItem> {
         let len = self.stack.len();
-        let idx = len
-            .checked_sub(index_from_top)
-            .and_then(|v| v.checked_sub(1))
-            .ok_or_else(|| VmError::stack_underflow_msg(0, 0))?;
-        self.stack
-            .get(idx)
-            .ok_or_else(|| VmError::stack_underflow_msg(0, 0))
+        if index_from_top >= len {
+            return Err(VmError::stack_underflow_msg(0, 0));
+        }
+        // SAFETY: `index_from_top < len` guarantees `len - 1 - index_from_top < len`.
+        Ok(unsafe { self.stack.get_unchecked(len - 1 - index_from_top) })
     }
 
     /// Mutable version of [`Self::peek`].
     #[inline(always)]
     pub fn peek_mut(&mut self, index_from_top: usize) -> VmResult<&mut StackItem> {
         let len = self.stack.len();
-        let idx = len
-            .checked_sub(index_from_top)
-            .and_then(|v| v.checked_sub(1))
-            .ok_or_else(|| VmError::stack_underflow_msg(0, 0))?;
-        self.stack
-            .get_mut(idx)
-            .ok_or_else(|| VmError::stack_underflow_msg(0, 0))
+        if index_from_top >= len {
+            return Err(VmError::stack_underflow_msg(0, 0));
+        }
+        // SAFETY: `index_from_top < len` guarantees `len - 1 - index_from_top < len`.
+        Ok(unsafe { self.stack.get_unchecked_mut(len - 1 - index_from_top) })
     }
 
     /// Inserts an item at the specified index counting from the top of the

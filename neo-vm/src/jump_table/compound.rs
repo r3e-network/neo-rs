@@ -282,6 +282,15 @@ pub(crate) fn set_item_with_host(
                     } else {
                         engine.reference_counter().remove_stack_reference(&item);
                     }
+                    let inserts_compound = matches!(
+                        item,
+                        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                    );
+                    if inserts_compound {
+                        engine
+                            .reference_counter()
+                            .track_compound(&StackItem::Array(array.clone()));
+                    }
                     array.set(idx, item)?;
                 }
                 _ => {
@@ -312,6 +321,15 @@ pub(crate) fn set_item_with_host(
                         engine.reference_counter().remove_stack_reference(&replaced);
                     } else {
                         engine.reference_counter().remove_stack_reference(&item);
+                    }
+                    let inserts_compound = matches!(
+                        item,
+                        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                    );
+                    if inserts_compound {
+                        engine
+                            .reference_counter()
+                            .track_compound(&StackItem::Struct(structure.clone()));
                     }
                     structure.set(idx, item)?;
                 }
@@ -346,6 +364,14 @@ pub(crate) fn set_item_with_host(
                 }
             } else {
                 engine.reference_counter().remove_stack_reference(&item);
+            }
+            if matches!(
+                item,
+                StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+            ) {
+                engine
+                    .reference_counter()
+                    .track_compound(&StackItem::Map(map.clone()));
             }
             map.set(key, item)?;
         }
@@ -431,6 +457,14 @@ pub(crate) fn set_item_before_606_with_host(
                             .ok_or_else(|| VmError::invalid_operation_msg("Index out of range"))?;
                         engine.reference_counter().remove_stack_reference(&replaced);
                     }
+                    if matches!(
+                        value,
+                        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                    ) {
+                        engine
+                            .reference_counter()
+                            .track_compound(&StackItem::Array(array.clone()));
+                    }
                     array.set(idx, value)?;
                     // C# re-evaluates `IsStackReferenced` after storing: the
                     // removal above drops the array's own last stack
@@ -466,6 +500,14 @@ pub(crate) fn set_item_before_606_with_host(
                         let replaced = structure.get(idx)?;
                         engine.reference_counter().remove_stack_reference(&replaced);
                     }
+                    if matches!(
+                        value,
+                        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                    ) {
+                        engine
+                            .reference_counter()
+                            .track_compound(&StackItem::Struct(structure.clone()));
+                    }
                     structure.set(idx, value)?;
                     if structure.is_stack_referenced() {
                         let stored = structure.get(idx)?;
@@ -495,6 +537,14 @@ pub(crate) fn set_item_before_606_with_host(
                     None => reference_counter.add_stack_reference(&key, 1),
                 }
                 reference_counter.add_stack_reference(&value, 1);
+            }
+            if matches!(
+                value,
+                StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+            ) {
+                engine
+                    .reference_counter()
+                    .track_compound(&StackItem::Map(map.clone()));
             }
             map.set(key, value)?;
         }

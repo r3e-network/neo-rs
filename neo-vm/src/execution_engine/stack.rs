@@ -23,6 +23,17 @@ impl ExecutionEngine {
         context.evaluation_stack_mut().pop()
     }
 
+    /// Pops four items from the top of the current stack in pop order under a
+    /// single context/stack lookup, returning `Ok(None)` when fewer than four
+    /// items are present so callers can preserve exact per-argument error order.
+    #[inline]
+    pub fn try_pop_4(&mut self) -> VmResult<Option<[StackItem; 4]>> {
+        let context = self
+            .current_context_mut()
+            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        Ok(context.evaluation_stack_mut().try_pop_4())
+    }
+
     /// Pushes an item onto the top of the current stack.
     #[inline]
     pub fn push(&mut self, item: StackItem) -> VmResult<()> {

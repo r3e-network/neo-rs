@@ -14,7 +14,7 @@ use crate::stack_item::vm_bytes::VmBytes;
 use crate::stack_item::vm_integer::VmIntegerView;
 use num_traits::ToPrimitive;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 const MAX_KEY_SIZE: usize = 64;
@@ -67,7 +67,7 @@ pub(crate) struct MapInner {
     pub(crate) items: VmOrderedDictionary<StackItem, StackItem>,
     /// Optional O(1) hash side-index over `items` activated once size exceeds
     /// `MAP_INDEX_THRESHOLD`, keeping insertion order intact.
-    key_index: Option<HashMap<PrimitiveMapKey, usize>>,
+    key_index: Option<FxHashMap<PrimitiveMapKey, usize>>,
     /// Number of stack references held on this map (C# `CompoundType.StackReferences`).
     ///
     /// Signed like the C# `int`: VALUES decrements it directly, and a negative
@@ -84,7 +84,7 @@ impl MapInner {
         if self.key_index.is_some() || self.items.len() <= MAP_INDEX_THRESHOLD {
             return;
         }
-        let mut index = HashMap::with_capacity(self.items.len());
+        let mut index = FxHashMap::with_capacity_and_hasher(self.items.len(), Default::default());
         for (pos, (k, _)) in self.items.iter().enumerate() {
             let Some(pk) = PrimitiveMapKey::from_item(k) else {
                 return;
@@ -440,19 +440,15 @@ impl Map {
     }
 
     fn validate_key(&self, key: &StackItem) -> VmResult<()> {
-        if !matches!(
-            key,
-            StackItem::Boolean(_) | StackItem::Integer(_) | StackItem::ByteString(_)
-        ) {
-            return Err(VmError::invalid_type_simple(
-                "Map key must be a PrimitiveType (Boolean, Integer, or ByteString)",
-            ));
-        }
-        // Fast path: avoid allocation for ByteString keys (the common case).
-        let len = if let Some(slice) = key.as_bytes_ref() {
-            slice.len()
-        } else {
-            key.as_bytes()?.len()
+        let len = match key {
+            StackItem::Boolean(_) => 1,
+            StackItem::Integer(integer) => integer.neo_vm_byte_len(),
+            StackItem::ByteString(bytes) => bytes.len(),
+            _ => {
+                return Err(VmError::invalid_type_simple(
+                    "Map key must be a PrimitiveType (Boolean, Integer, or ByteString)",
+                ));
+            }
         };
         if len > MAX_KEY_SIZE {
             return Err(VmError::invalid_operation_msg(format!(

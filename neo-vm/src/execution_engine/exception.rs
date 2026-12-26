@@ -168,12 +168,16 @@ impl ExecutionEngine {
 
     /// Executes a throw operation for a newly constructed (uncounted) exception item.
     pub fn execute_throw(&mut self, ex: Option<StackItem>) -> VmResult<()> {
-        match ex {
+        let result = match ex {
             Some(item) => self
                 .execute_throw_new_item_counted_with_host(item, None)
                 .map(|_| ()),
             None => self.execute_throw_inner(None, None).map(|_| ()),
+        };
+        if matches!(result, Err(VmError::UnhandledException(_))) {
+            self.set_state(VMState::FAULT);
         }
+        result
     }
 
     /// Executes a throw operation for a VM-created item (such as an out-of-range
@@ -287,8 +291,9 @@ impl ExecutionEngine {
         let Some((is_catch, target_pointer, target_position)) = found_handler else {
             if let Some(exception) = self.uncaught_exception.clone() {
                 // No handler takes the exception, so the caller-transferred reference is dropped.
+                // State transitions to FAULT in `on_fault` AFTER `post_execute_instruction`
+                // (matching C# Neo.VM v3.11.5 `ExecutionEngine.ExecuteNext`).
                 self.reference_counter.remove_stack_reference(&exception);
-                self.set_state(VMState::FAULT);
                 return Err(VmError::UnhandledException(exception));
             }
             return Ok(refs_before - self.reference_count());

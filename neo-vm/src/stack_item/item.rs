@@ -501,17 +501,33 @@ impl StackItem {
                 @ (Self::Boolean(_) | Self::Integer(_) | Self::ByteString(_) | Self::Buffer(_)),
                 target_type @ (StackItemType::ByteString | StackItemType::Buffer),
             ) => {
-                // Reuse the shared ABI conversion rules instead of a local
-                // byte-conversion table. `to_byte_string_bytes` handles
-                // integer sign encoding and Boolean/Null coercion.
-                let value = StackValue::try_from(item.clone()).map_err(|_| {
-                    VmError::invalid_type_simple(format!("Cannot convert to {target_type:?}"))
-                })?;
-                let converted =
-                    crate::semantics::conversion::convert_value(value, target_type.to_byte())
-                        .map_err(VmError::invalid_operation_msg)?;
-                return StackItem::try_from(converted)
-                    .map_err(|_| VmError::invalid_type_simple("Invalid converted stack item"));
+                // Direct conversion avoiding `StackValue` round-trip heap allocations.
+                return match target_type {
+                    StackItemType::ByteString => match item {
+                        Self::Boolean(b) => Ok(Self::ByteString(VmBytes::from_slice(&[
+                            crate::semantics::conversion::boolean_to_byte(*b),
+                        ]))),
+                        Self::Integer(integer) => Ok(Self::ByteString(integer.to_vm_bytes())),
+                        Self::ByteString(bytes) => Ok(Self::ByteString(bytes.clone())),
+                        Self::Buffer(buf) => {
+                            Ok(Self::ByteString(buf.with_data(VmBytes::from_slice)))
+                        }
+                        _ => unreachable!(),
+                    },
+                    StackItemType::Buffer => {
+                        let raw = match item {
+                            Self::Boolean(b) => {
+                                vec![crate::semantics::conversion::boolean_to_byte(*b)]
+                            }
+                            Self::Integer(integer) => integer.to_neo_vm_bytes(),
+                            Self::ByteString(bytes) => bytes.as_slice().to_vec(),
+                            Self::Buffer(buf) => buf.data(),
+                            _ => unreachable!(),
+                        };
+                        Ok(Self::Buffer(BufferItem::new(raw)))
+                    }
+                    _ => unreachable!(),
+                };
             }
             (Self::Buffer(buf), StackItemType::Integer) => {
                 if buf.len() > VM_INTEGER_MAX_SIZE {

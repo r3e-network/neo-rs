@@ -24,12 +24,26 @@ pub(super) fn append(engine: &mut ExecutionEngine, _instruction: &Instruction) -
     // referenced, `AddStackReference(newItem)`.
     // APPEND pops both operands and does not push the array back (Pop 2, Push 0).
     let added = counted(&item);
+    let inserts_compound = matches!(
+        item,
+        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+    );
     let referenced = match collection {
         StackItem::Array(array) => {
+            if inserts_compound {
+                engine
+                    .reference_counter()
+                    .track_compound(&StackItem::Array(array.clone()));
+            }
             array.push(item)?;
             array.is_stack_referenced()
         }
         StackItem::Struct(structure) => {
+            if inserts_compound {
+                engine
+                    .reference_counter()
+                    .track_compound(&StackItem::Struct(structure.clone()));
+            }
             structure.push(item)?;
             structure.is_stack_referenced()
         }
@@ -552,29 +566,56 @@ pub(crate) fn pick_item_with_host(
             }
         }
         // C# Neo VM PICKITEM on PrimitiveType reads the bytewise GetSpan()
-        // representation. Use neo-vm-rs conversion rules so Boolean false
-        // remains a one-byte span [0], matching C# Boolean.Memory.
-        item @ (StackItem::Integer(_) | StackItem::Boolean(_)) => {
-            let value = crate::StackValue::try_from(item)?;
-            let length = crate::semantics::collections::size(&value)
-                .map_err(VmError::invalid_operation_msg)? as usize;
-            let index = key.as_integer()?;
-            match index.to_usize() {
-                Some(idx) if idx < length => pick_byte_sequence_item(value, idx)?,
-                _ => {
+        // representation directly (Boolean is 1 byte [0]/[1]; Integer(0) is empty).
+        StackItem::Boolean(b) => {
+            if let Some(0) = key.try_to_i64() {
+                StackItem::from_i64(i64::from(b))
+            } else {
+                let index = key.as_integer()?;
+                if index.to_usize() == Some(0) {
+                    StackItem::from_i64(i64::from(b))
+                } else {
                     super::ensure_pre_gorgon_int32_index(engine, &index)?;
                     let r3 = engine.reference_count();
                     let message = if engine.limits().exception_message_format
                         == crate::ExceptionMessageFormat::Debug
                     {
-                        format!(
-                            "The index of PrimitiveType is out of range, {index}/[0, {length})."
-                        )
+                        format!("The index of PrimitiveType is out of range, {index}/[0, 1).")
                     } else {
                         "The index of primitive type is out of range.".to_string()
                     };
                     throw_counted(engine, r1 - r3, message, host)?;
                     return Ok(());
+                }
+            }
+        }
+        StackItem::Integer(integer) => {
+            let length = integer.neo_vm_byte_len();
+            if let Some(byte) = key
+                .try_to_i64()
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|idx| integer.neo_vm_byte_at(idx))
+            {
+                StackItem::from_i64(i64::from(byte))
+            } else {
+                let index = key.as_integer()?;
+                match index.to_usize().and_then(|idx| integer.neo_vm_byte_at(idx)) {
+                    Some(byte) => StackItem::from_i64(i64::from(byte)),
+                    None => {
+                        super::ensure_pre_gorgon_int32_index(engine, &index)?;
+                        let r3 = engine.reference_count();
+                        let message = if engine.limits().exception_message_format
+                            == crate::ExceptionMessageFormat::Debug
+                        {
+                            format!(
+                                "The index of PrimitiveType is out of range, {index}/[0, {length})."
+                            )
+                        } else {
+                            "The index of primitive type is out of range.".to_string()
+                        };
+                        throw_counted(engine, r1 - r3, message, host)?;
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -640,14 +681,10 @@ pub(super) fn size(engine: &mut ExecutionEngine, _instruction: &Instruction) -> 
         StackItem::Map(map) => map.len(),
         StackItem::ByteString(data) => data.len(),
         StackItem::Buffer(data) => data.len(),
-        item @ (StackItem::Integer(_) | StackItem::Boolean(_)) => {
-            let value = crate::StackValue::try_from(item)?;
-            usize::try_from(
-                crate::semantics::collections::size(&value)
-                    .map_err(VmError::invalid_operation_msg)?,
-            )
-            .map_err(|_| VmError::invalid_operation_msg("Invalid primitive size"))?
+        StackItem::Integer(integer) => {
+            crate::semantics::collections::primitive_integer_byte_len(integer.neo_vm_byte_len())
         }
+        StackItem::Boolean(_) => crate::semantics::collections::primitive_boolean_byte_len(),
         _ => {
             return Err(VmError::invalid_type_simple(
                 "Expected Array, Struct, Map, ByteString, Buffer, Integer, or Boolean",

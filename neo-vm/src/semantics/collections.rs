@@ -253,6 +253,20 @@ pub fn remove(collection: &mut StackValue, key: &StackValue) -> Result<(), Strin
     }
 }
 
+/// Return the NeoVM byte length of a primitive boolean (`1` byte: `[0x00]` or `[0x01]`).
+#[inline]
+#[must_use]
+pub const fn primitive_boolean_byte_len() -> usize {
+    1
+}
+
+/// Return the NeoVM byte length of a primitive integer from its canonical byte length.
+#[inline]
+#[must_use]
+pub const fn primitive_integer_byte_len(canonical_byte_len: usize) -> usize {
+    canonical_byte_len
+}
+
 /// Return collection/string/buffer size.
 pub fn size(value: &StackValue) -> Result<i64, String> {
     match value {

@@ -75,7 +75,7 @@ fn read_pushdata_operand(
     data_start: usize,
     length: usize,
     opcode: OpCode,
-) -> InstructionResult<Vec<u8>> {
+) -> InstructionResult<OperandBytes> {
     let data_end = data_start.checked_add(length).ok_or_else(|| {
         InstructionError::parse(format!("{opcode:?} operand size overflowed script bounds"))
     })?;
@@ -85,7 +85,103 @@ fn read_pushdata_operand(
             script.len()
         )));
     }
-    Ok(script[data_start..data_end].to_vec())
+    Ok(OperandBytes::from_slice(&script[data_start..data_end]))
+}
+
+/// Inline small-buffer storage for instruction operands.
+///
+/// Covers every fixed-width opcode up to `PUSHINT128` (16 bytes) and short
+/// `PUSHDATA1` literals without heap allocation while keeping the exact
+/// 24-byte footprint of `Vec<u8>`.
+#[derive(Clone)]
+pub enum OperandBytes {
+    /// Inline operands up to 16 bytes (stack-allocated, zero heap traffic).
+    Inline {
+        /// Number of valid bytes in `bytes`.
+        len: u8,
+        /// Inline byte storage.
+        bytes: [u8; 16],
+    },
+    /// Heap-allocated operand for payloads longer than 16 bytes.
+    Heap(Box<[u8]>),
+}
+
+impl OperandBytes {
+    /// Creates an `OperandBytes` from a byte slice, keeping <= 16 bytes inline.
+    #[inline]
+    pub fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= 16 {
+            let mut bytes = [0u8; 16];
+            bytes[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                len: src.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(src.into())
+        }
+    }
+
+    /// Returns the operand bytes as a slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(buf) => buf,
+        }
+    }
+}
+
+impl std::ops::Deref for OperandBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for OperandBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for OperandBytes {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for OperandBytes {}
+
+impl PartialEq<[u8]> for OperandBytes {
+    #[inline]
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for OperandBytes {
+    #[inline]
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for OperandBytes {
+    #[inline]
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl std::fmt::Debug for OperandBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
 }
 
 /// Represents a parsed NeoVM instruction.
@@ -96,7 +192,7 @@ pub struct Instruction {
     /// The opcode of the instruction.
     pub opcode: OpCode,
     /// The operand data.
-    pub operand: Vec<u8>,
+    pub operand: OperandBytes,
     cached_size: usize,
 }
 
@@ -171,7 +267,7 @@ impl Instruction {
                 )));
             }
 
-            script[operand_start..operand_end].to_vec()
+            OperandBytes::from_slice(&script[operand_start..operand_end])
         };
 
         let cached_size = Self::compute_size(opcode, operand.len());
@@ -188,7 +284,7 @@ impl Instruction {
         Self {
             pointer: 0,
             opcode,
-            operand: operand.to_vec(),
+            operand: OperandBytes::from_slice(operand),
             cached_size: Self::compute_size(opcode, operand.len()),
         }
     }

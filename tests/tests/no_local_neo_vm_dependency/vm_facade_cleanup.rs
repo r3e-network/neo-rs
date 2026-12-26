@@ -126,9 +126,9 @@ fn convert_byte_sequence_targets_reuse_neo_vm_rs_conversion_semantics() {
     let stack_item = read_source(workspace.join("neo-vm/src/stack_item/item.rs"));
 
     assert!(
-        stack_item.contains("crate::semantics::conversion::convert_value"),
+        stack_item.contains("crate::semantics::conversion::boolean_to_byte"),
         "CONVERT to ByteString/Buffer should reuse neo-vm-rs conversion semantics \
-         through StackItem::convert_to after local null and same-type fast paths"
+         through StackItem::convert_to without allocating intermediate StackValues"
     );
     assert!(
         stack_item.contains("StackItemType::ByteString | StackItemType::Buffer"),

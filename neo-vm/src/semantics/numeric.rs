@@ -179,7 +179,7 @@ pub(crate) fn mod_pow_bigint(
     let mut power = base % &modulus;
     let mut exponent = exponent;
     while exponent > BigInt::zero() {
-        if (&exponent % 2u8) != BigInt::zero() {
+        if exponent.bit(0) {
             result = (result * &power) % &modulus;
         }
         exponent >>= 1usize;

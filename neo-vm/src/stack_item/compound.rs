@@ -170,6 +170,38 @@ impl CompoundInner {
         }
     }
 
+    /// Single-lock fast release for `OpCode::SIZE` on flat primitive compounds.
+    ///
+    /// Returns `Some((len, extra_refs_released, dyn_cost))` when `stack_references >= 1`
+    /// and either another stack reference remains (`extra = 0`) or all elements are
+    /// non-compound primitives (`extra = len`), AND `try_charge(extra)` accepts the cost.
+    /// Leaves `stack_references` untouched whenever `None` is returned.
+    pub(crate) fn try_release_for_size<F>(&mut self, try_charge: F) -> Option<(usize, usize, u64)>
+    where
+        F: FnOnce(usize) -> Option<u64>,
+    {
+        if self.stack_references <= 0 {
+            return None;
+        }
+        let len = self.items.len();
+        let extra = if self.stack_references == 1 {
+            if self.items.iter().any(|item| {
+                matches!(
+                    item,
+                    StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                )
+            }) {
+                return None;
+            }
+            len
+        } else {
+            0
+        };
+        let dyn_cost = try_charge(extra)?;
+        self.stack_references -= 1;
+        Some((len, extra, dyn_cost))
+    }
+
     /// Takes a snapshot of the sub items (C# `SubItems`).
     pub(crate) fn sub_items(&self) -> SubItems {
         SubItems::collect(&self.items)
@@ -186,7 +218,12 @@ thread_local! {
     static DROP_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DROP_QUEUE: std::cell::RefCell<Vec<StackItem>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static COMPOUND_POOL: std::cell::RefCell<Vec<Arc<Mutex<CompoundInner>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
+
+const COMPOUND_POOL_MAX_LEN: usize = 32;
+const COMPOUND_POOL_MAX_VEC_CAP: usize = 64;
 
 struct DropQueueResetGuard;
 
@@ -257,17 +294,175 @@ impl Drop for CompoundInner {
 /// for both wrappers without being restated in either.
 #[derive(Debug, Clone)]
 pub(crate) struct Compound {
-    inner: Arc<Mutex<CompoundInner>>,
+    inner: Option<Arc<Mutex<CompoundInner>>>,
     id: usize,
 }
 
+impl Drop for Compound {
+    fn drop(&mut self) {
+        let Some(mut arc) = self.inner.take() else {
+            return;
+        };
+        if let Some(mutex) = Arc::get_mut(&mut arc) {
+            let inner = mutex.get_mut();
+            if inner.items.capacity() <= COMPOUND_POOL_MAX_VEC_CAP {
+                if inner.items.iter().any(StackItem::may_contain_compounds) {
+                    drop_compound_children(std::mem::take(&mut inner.items));
+                } else {
+                    inner.items.clear();
+                }
+                inner.stack_references = 0;
+                inner.is_read_only = false;
+                inner.tracked_engine_id = 0;
+                let _ = COMPOUND_POOL.try_with(|pool| {
+                    if let Ok(mut p) = pool.try_borrow_mut()
+                        && p.len() < COMPOUND_POOL_MAX_LEN
+                    {
+                        p.push(arc);
+                    }
+                });
+            }
+        }
+    }
+}
+
 impl Compound {
+    #[inline(always)]
+    fn inner_arc(&self) -> &Arc<Mutex<CompoundInner>> {
+        self.inner
+            .as_ref()
+            .expect("Compound inner is always present while live")
+    }
+
     /// Creates the state for a new compound value with the specified items.
     pub(crate) fn new(items: Vec<StackItem>, read_only: &'static str, empty: &'static str) -> Self {
+        let recycled = COMPOUND_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten();
+        if let Some(mut arc) = recycled
+            && let Some(mutex) = Arc::get_mut(&mut arc)
+        {
+            let inner = mutex.get_mut();
+            inner.items = items;
+            inner.stack_references = 0;
+            inner.is_read_only = false;
+            inner.read_only_msg = read_only;
+            inner.empty_msg = empty;
+            inner.tracked_engine_id = 0;
+            return Self {
+                inner: Some(arc),
+                id: next_stack_item_id(),
+            };
+        }
         Self {
-            inner: Arc::new(Mutex::new(CompoundInner::new(items, read_only, empty))),
+            inner: Some(Arc::new(Mutex::new(CompoundInner::new(
+                items, read_only, empty,
+            )))),
             id: next_stack_item_id(),
         }
+    }
+
+    /// Allocates or recycles a compound value, populating its backing `Vec`
+    /// in place with initial `stack_references` (zero `malloc` and zero
+    /// `Mutex::lock` when satisfied from the thread-local pool).
+    #[inline]
+    pub(crate) fn new_from_builder(
+        cap: usize,
+        stack_references: isize,
+        read_only: &'static str,
+        empty: &'static str,
+        fill: impl FnOnce(&mut Vec<StackItem>),
+    ) -> Self {
+        let recycled = COMPOUND_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten();
+        if let Some(mut arc) = recycled
+            && let Some(mutex) = Arc::get_mut(&mut arc)
+        {
+            let inner = mutex.get_mut();
+            inner.items.clear();
+            if inner.items.capacity() < cap {
+                inner.items.reserve(cap);
+            }
+            fill(&mut inner.items);
+            inner.stack_references = stack_references;
+            inner.is_read_only = false;
+            inner.read_only_msg = read_only;
+            inner.empty_msg = empty;
+            inner.tracked_engine_id = 0;
+            return Self {
+                inner: Some(arc),
+                id: next_stack_item_id(),
+            };
+        }
+        let mut items = Vec::with_capacity(cap);
+        fill(&mut items);
+        let mut inner = CompoundInner::new(items, read_only, empty);
+        inner.stack_references = stack_references;
+        Self {
+            inner: Some(Arc::new(Mutex::new(inner))),
+            id: next_stack_item_id(),
+        }
+    }
+
+    /// Fallible variant of [`Self::new_from_builder`], returning the recycled
+    /// `Arc` cleanly back to the pool if `fill` returns `Err`.
+    #[inline]
+    pub(crate) fn try_new_from_builder<E>(
+        cap: usize,
+        read_only: &'static str,
+        empty: &'static str,
+        fill: impl FnOnce(&mut Vec<StackItem>) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let recycled = COMPOUND_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten();
+        if let Some(mut arc) = recycled
+            && let Some(mutex) = Arc::get_mut(&mut arc)
+        {
+            let inner = mutex.get_mut();
+            inner.items.clear();
+            if inner.items.capacity() < cap {
+                inner.items.reserve(cap);
+            }
+            if let Err(err) = fill(&mut inner.items) {
+                if inner.items.iter().any(StackItem::may_contain_compounds) {
+                    drop_compound_children(std::mem::take(&mut inner.items));
+                } else {
+                    inner.items.clear();
+                }
+                if inner.items.capacity() <= COMPOUND_POOL_MAX_VEC_CAP {
+                    let _ = COMPOUND_POOL.try_with(|pool| {
+                        if let Ok(mut p) = pool.try_borrow_mut()
+                            && p.len() < COMPOUND_POOL_MAX_LEN
+                        {
+                            p.push(arc);
+                        }
+                    });
+                }
+                return Err(err);
+            }
+            inner.stack_references = 0;
+            inner.is_read_only = false;
+            inner.read_only_msg = read_only;
+            inner.empty_msg = empty;
+            inner.tracked_engine_id = 0;
+            return Ok(Self {
+                inner: Some(arc),
+                id: next_stack_item_id(),
+            });
+        }
+        let mut items = Vec::with_capacity(cap);
+        fill(&mut items)?;
+        Ok(Self {
+            inner: Some(Arc::new(Mutex::new(CompoundInner::new(
+                items, read_only, empty,
+            )))),
+            id: next_stack_item_id(),
+        })
     }
 
     /// Returns the unique identifier for this value (used for reference equality).
@@ -278,53 +473,280 @@ impl Compound {
 
     /// Returns the number of stack references held on this value.
     pub(crate) fn stack_references(&self) -> isize {
-        self.inner.lock().stack_references
+        self.inner_arc().lock().stack_references
     }
 
     /// Returns whether this value is stack referenced (C# `IsStackReferenced`).
     pub(crate) fn is_stack_referenced(&self) -> bool {
-        self.inner.lock().stack_references != 0
+        self.inner_arc().lock().stack_references != 0
     }
 
     pub(crate) fn add_stack_references(&self, count: usize) -> Option<SubItems> {
-        self.inner.lock().add_stack_references(count)
+        self.inner_arc().lock().add_stack_references(count)
     }
 
     pub(crate) fn increment_stack_references(&self, count: usize) {
-        self.inner.lock().inc_stack_references(count);
+        self.inner_arc().lock().inc_stack_references(count);
     }
 
     pub(crate) fn decrement_stack_references(&self, count: usize) {
-        self.inner.lock().dec_stack_references(count);
+        self.inner_arc().lock().dec_stack_references(count);
     }
 
     pub(crate) fn remove_stack_reference(&self) -> StackReferenceRelease {
-        self.inner.lock().remove_stack_reference()
+        self.inner_arc().lock().remove_stack_reference()
+    }
+
+    /// Lock-free when uniquely owned (`Arc::get_mut`), otherwise falls back to locking.
+    #[inline]
+    pub(crate) fn try_release_for_size_mut<F>(
+        &mut self,
+        try_charge: F,
+    ) -> Option<(usize, usize, u64)>
+    where
+        F: FnOnce(usize) -> Option<u64>,
+    {
+        if let Some(mutex) = self.inner.as_mut().and_then(Arc::get_mut) {
+            mutex.get_mut().try_release_for_size(try_charge)
+        } else {
+            self.inner_arc().lock().try_release_for_size(try_charge)
+        }
+    }
+
+    /// Lock-free access to items ONLY when uniquely owned (`strong == 1, weak == 0`).
+    ///
+    /// Returns `None` without acquiring a mutex when the backing `Arc` is shared,
+    /// ensuring callers that may recursively inspect child compounds (e.g.
+    /// `BinarySerializer`) can never self-deadlock on cyclic structures.
+    #[inline]
+    pub(crate) fn with_items_if_unique<R>(
+        &mut self,
+        f: impl FnOnce(&mut [StackItem]) -> R,
+    ) -> Option<R> {
+        let mutex = self.inner.as_mut().and_then(Arc::get_mut)?;
+        Some(f(&mut mutex.get_mut().items))
+    }
+
+    /// Lock-free access to items when uniquely owned, falling back to locking when shared.
+    #[inline]
+    pub(crate) fn with_items_fast<R>(&mut self, f: impl FnOnce(&mut [StackItem]) -> R) -> R {
+        if let Some(mutex) = self.inner.as_mut().and_then(Arc::get_mut) {
+            f(&mut mutex.get_mut().items)
+        } else {
+            let mut inner = self.inner_arc().lock();
+            f(&mut inner.items)
+        }
+    }
+
+    /// Inspects whether this compound (as a `System.Contract.Call` args array)
+    /// can release its stack reference in-burst without touching `ReferenceCounter`'s
+    /// work queue. Returns `Some(total_refs_released)` without mutating state.
+    #[inline]
+    pub(crate) fn preview_release_call_args_refs(&mut self) -> Option<isize> {
+        if let Some(mutex) = self.inner.as_mut().and_then(Arc::get_mut) {
+            // Uniquely owned (`strong == 1, weak == 0`): no mutex held and `self`
+            // cannot appear inside its own elements.
+            let inner = mutex.get_mut();
+            if inner.stack_references <= 0 {
+                return None;
+            }
+            if inner.stack_references > 1 {
+                return Some(1);
+            }
+            let len = inner.items.len();
+            if len == 1 {
+                match &inner.items[0] {
+                    StackItem::Array(child) => {
+                        let cr = child.stack_references();
+                        if cr <= 0 {
+                            return None;
+                        }
+                        if cr > 1 {
+                            return Some(2);
+                        }
+                        child.with_items(|sub| {
+                            if sub.iter().any(|s| {
+                                matches!(
+                                    s,
+                                    StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                                )
+                            }) {
+                                None
+                            } else {
+                                Some(2 + sub.len() as isize)
+                            }
+                        })
+                    }
+                    StackItem::Struct(child) => {
+                        let cr = child.stack_references();
+                        if cr <= 0 {
+                            return None;
+                        }
+                        if cr > 1 {
+                            return Some(2);
+                        }
+                        child.with_items(|sub| {
+                            if sub.iter().any(|s| {
+                                matches!(
+                                    s,
+                                    StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                                )
+                            }) {
+                                None
+                            } else {
+                                Some(2 + sub.len() as isize)
+                            }
+                        })
+                    }
+                    StackItem::Map(_) => None,
+                    _ => Some(2),
+                }
+            } else if inner.items.iter().any(|s| {
+                matches!(
+                    s,
+                    StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                )
+            }) {
+                None
+            } else {
+                Some(1 + len as isize)
+            }
+        } else {
+            // Shared compound: never lock a child while holding `self`'s mutex
+            // (a cyclic compound containing itself would self-deadlock).
+            let inner = self.inner_arc().lock();
+            if inner.stack_references <= 0 {
+                return None;
+            }
+            if inner.stack_references > 1 {
+                return Some(1);
+            }
+            if inner.items.iter().any(|s| {
+                matches!(
+                    s,
+                    StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                )
+            }) {
+                return None;
+            }
+            Some(1 + inner.items.len() as isize)
+        }
+    }
+
+    /// Commits the reference-count release validated by [`Self::preview_release_call_args_refs`].
+    #[inline]
+    pub(crate) fn commit_release_call_args_refs(&mut self) {
+        if let Some(mutex) = self.inner.as_mut().and_then(Arc::get_mut) {
+            let inner = mutex.get_mut();
+            inner.stack_references -= 1;
+            if inner.stack_references == 0 && inner.items.len() == 1 {
+                match &mut inner.items[0] {
+                    StackItem::Array(child) => child.decrement_stack_references_fast(1),
+                    StackItem::Struct(child) => child.decrement_stack_references_fast(1),
+                    _ => {}
+                }
+            }
+        } else {
+            // Release `self`'s lock BEFORE touching any child compound to preserve
+            // single-lock discipline even if called directly on a cyclic compound.
+            let self_id = self.id();
+            let pending_child = {
+                let mut inner = self.inner_arc().lock();
+                inner.stack_references -= 1;
+                if inner.stack_references == 0 && inner.items.len() == 1 {
+                    match &inner.items[0] {
+                        StackItem::Array(child) if child.id() != self_id => {
+                            Some(StackItem::Array(child.clone()))
+                        }
+                        StackItem::Struct(child) if child.id() != self_id => {
+                            Some(StackItem::Struct(child.clone()))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(mut child) = pending_child {
+                match &mut child {
+                    StackItem::Array(arr) => arr.decrement_stack_references_fast(1),
+                    StackItem::Struct(st) => st.decrement_stack_references_fast(1),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn decrement_stack_references_fast(&mut self, count: usize) {
+        if let Some(mutex) = self.inner.as_mut().and_then(Arc::get_mut) {
+            mutex.get_mut().dec_stack_references(count);
+        } else {
+            self.inner_arc().lock().dec_stack_references(count);
+        }
+    }
+
+    /// Checks whether a freshly produced flat primitive compound (`stack_references == 0`)
+    /// can be activated in-burst; returns `Some(1 + len)` without mutating state.
+    #[inline]
+    pub(crate) fn preview_activate_fresh_flat_refs(&mut self) -> Option<isize> {
+        let check = |inner: &CompoundInner| -> Option<isize> {
+            if inner.stack_references != 0 {
+                return None;
+            }
+            if inner.items.iter().any(|s| {
+                matches!(
+                    s,
+                    StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                )
+            }) {
+                return None;
+            }
+            Some(1 + inner.items.len() as isize)
+        };
+        if let Some(mutex) = self.inner.as_mut().and_then(Arc::get_mut) {
+            check(mutex.get_mut())
+        } else {
+            check(&self.inner_arc().lock())
+        }
+    }
+
+    /// Activates a fresh flat compound validated by [`Self::preview_activate_fresh_flat_refs`].
+    #[inline]
+    pub(crate) fn commit_activate_fresh_flat_refs(&mut self) {
+        if let Some(mutex) = self.inner.as_mut().and_then(Arc::get_mut) {
+            mutex.get_mut().stack_references = 1;
+        } else {
+            self.inner_arc().lock().stack_references = 1;
+        }
     }
 
     /// Takes a snapshot of the sub items (C# `SubItems`).
     pub(crate) fn sub_items(&self) -> SubItems {
-        self.inner.lock().sub_items()
+        self.inner_arc().lock().sub_items()
     }
 
     /// Returns whether the value is marked as read-only.
     pub(crate) fn is_read_only(&self) -> bool {
-        self.inner.lock().is_read_only
+        self.inner_arc().lock().is_read_only
     }
 
     pub(crate) fn set_read_only(&self, read_only: bool) {
-        self.inner.lock().is_read_only = read_only;
+        self.inner_arc().lock().is_read_only = read_only;
     }
 
     /// Gets a snapshot of the items.
     pub(crate) fn items(&self) -> Vec<StackItem> {
-        self.inner.lock().items.clone()
+        self.inner_arc().lock().items.clone()
     }
 
     /// Moves the backing items vector out without cloning when uniquely owned,
     /// falling back to cloning when shared.
-    pub(crate) fn into_items(self) -> Vec<StackItem> {
-        match Arc::try_unwrap(self.inner) {
+    pub(crate) fn into_items(mut self) -> Vec<StackItem> {
+        let Some(arc) = self.inner.take() else {
+            return Vec::new();
+        };
+        match Arc::try_unwrap(arc) {
             Ok(mutex) => std::mem::take(&mut mutex.into_inner().items),
             Err(arc) => arc.lock().items.clone(),
         }
@@ -332,91 +754,91 @@ impl Compound {
 
     /// Returns a stable pointer used for identity tracking.
     pub(crate) fn as_ptr(&self) -> *const StackItem {
-        self.inner.lock().items.as_ptr()
+        self.inner_arc().lock().items.as_ptr()
     }
 
     /// Gets the item at the specified index.
     pub(crate) fn get(&self, index: usize) -> Option<StackItem> {
-        self.inner.lock().get(index)
+        self.inner_arc().lock().get(index)
     }
 
     /// Sets the item at the specified index.
     pub(crate) fn set(&self, index: usize, item: StackItem) -> VmResult<()> {
-        let replaced = self.inner.lock().set(index, item)?;
+        let replaced = self.inner_arc().lock().set(index, item)?;
         drop(replaced);
         Ok(())
     }
 
     /// Adds an item to the end of the value.
     pub(crate) fn push(&self, item: StackItem) -> VmResult<()> {
-        self.inner.lock().push(item)
+        self.inner_arc().lock().push(item)
     }
 
     /// Removes and returns the last item in the value.
     pub(crate) fn pop(&self) -> VmResult<StackItem> {
-        self.inner.lock().pop()
+        self.inner_arc().lock().pop()
     }
 
     /// Inserts an item at the specified index.
     pub(crate) fn insert(&self, index: usize, item: StackItem) -> VmResult<()> {
-        self.inner.lock().insert(index, item)
+        self.inner_arc().lock().insert(index, item)
     }
 
     /// Removes the item at the specified index.
     pub(crate) fn remove(&self, index: usize) -> VmResult<StackItem> {
-        self.inner.lock().remove(index)
+        self.inner_arc().lock().remove(index)
     }
 
     /// Gets the number of items in the value.
     pub(crate) fn len(&self) -> usize {
-        self.inner.lock().items.len()
+        self.inner_arc().lock().items.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.inner.lock().items.is_empty()
+        self.inner_arc().lock().items.is_empty()
     }
 
     /// Removes all items from the value.
     pub(crate) fn clear(&self) -> VmResult<()> {
-        let removed = self.inner.lock().clear()?;
+        let removed = self.inner_arc().lock().clear()?;
         drop(removed);
         Ok(())
     }
 
     /// Reverses the order of the items.
     pub(crate) fn reverse(&self) -> VmResult<()> {
-        self.inner.lock().reverse()
+        self.inner_arc().lock().reverse()
     }
 
     /// Provides zero-copy read access to the items under the lock.
     #[inline]
     pub(crate) fn with_items<R>(&self, f: impl FnOnce(&[StackItem]) -> R) -> R {
-        let inner = self.inner.lock();
+        let inner = self.inner_arc().lock();
         f(&inner.items)
     }
 
     /// Provides zero-copy mutable access to the items under the lock.
     #[inline]
     pub(crate) fn with_items_mut<R>(&self, f: impl FnOnce(&mut Vec<StackItem>) -> R) -> R {
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner_arc().lock();
         f(&mut inner.items)
     }
 
     /// One-lock snapshot of the fields the `Debug` renderer prints, as
     /// `(items, id, stack_references, is_read_only)`.
     pub(crate) fn debug_snapshot(&self) -> (Vec<StackItem>, usize, isize, bool) {
-        let (items, stack_references, is_read_only) = self.inner.lock().debug_snapshot();
+        let (items, stack_references, is_read_only) = self.inner_arc().lock().debug_snapshot();
         (items, self.id, stack_references, is_read_only)
     }
 
     /// Returns a weak handle to the shared compound interior for cycle-breaking
     /// on engine teardown.
     pub(crate) fn downgrade(&self) -> std::sync::Weak<Mutex<CompoundInner>> {
-        Arc::downgrade(&self.inner)
+        Arc::downgrade(self.inner_arc())
     }
 
     pub(crate) fn mark_tracked_for_engine(&self, engine_id: u64) -> bool {
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner_arc().lock();
         if inner.tracked_engine_id == engine_id {
             false
         } else {
@@ -462,6 +884,34 @@ macro_rules! compound_wrapper {
                 }
             }
 
+            #[allow(dead_code)]
+            #[inline]
+            pub(crate) fn new_from_builder_with_stack_ref(
+                cap: usize,
+                stack_references: isize,
+                fill: impl FnOnce(&mut Vec<StackItem>),
+            ) -> Self {
+                Self {
+                    state: Compound::new_from_builder(
+                        cap,
+                        stack_references,
+                        $read_only,
+                        $empty,
+                        fill,
+                    ),
+                }
+            }
+
+            #[inline]
+            pub(crate) fn try_new_from_builder<E>(
+                cap: usize,
+                fill: impl FnOnce(&mut Vec<StackItem>) -> Result<(), E>,
+            ) -> Result<Self, E> {
+                Ok(Self {
+                    state: Compound::try_new_from_builder(cap, $read_only, $empty, fill)?,
+                })
+            }
+
             #[doc = concat!(
                 "Returns the number of stack references held on this ",
                 $doc_kind,
@@ -504,6 +954,11 @@ macro_rules! compound_wrapper {
                 self.state.decrement_stack_references(count);
             }
 
+            #[inline]
+            pub(crate) fn decrement_stack_references_fast(&mut self, count: usize) {
+                self.state.decrement_stack_references_fast(count);
+            }
+
             #[doc = concat!(
                 "Removes one stack reference, if the ",
                 $doc_kind,
@@ -511,6 +966,57 @@ macro_rules! compound_wrapper {
             )]
             pub(crate) fn remove_stack_reference(&self) -> StackReferenceRelease {
                 self.state.remove_stack_reference()
+            }
+
+            /// Lock-free `OpCode::SIZE` fast release when uniquely owned.
+            #[inline]
+            pub(crate) fn try_release_for_size_mut<F>(
+                &mut self,
+                try_charge: F,
+            ) -> Option<(usize, usize, u64)>
+            where
+                F: FnOnce(usize) -> Option<u64>,
+            {
+                self.state.try_release_for_size_mut(try_charge)
+            }
+
+            /// Lock-free access to items ONLY when uniquely owned (`strong == 1, weak == 0`).
+            #[inline]
+            pub fn with_items_if_unique<R>(
+                &mut self,
+                f: impl FnOnce(&mut [StackItem]) -> R,
+            ) -> Option<R> {
+                self.state.with_items_if_unique(f)
+            }
+
+            /// Lock-free access to items when uniquely owned, falling back to locking.
+            #[inline]
+            pub fn with_items_fast<R>(&mut self, f: impl FnOnce(&mut [StackItem]) -> R) -> R {
+                self.state.with_items_fast(f)
+            }
+
+            /// Previews in-burst stack-reference release for a call-args compound without mutating state.
+            #[inline]
+            pub fn preview_release_call_args_refs(&mut self) -> Option<isize> {
+                self.state.preview_release_call_args_refs()
+            }
+
+            /// Commits in-burst stack-reference release previously validated by [`Self::preview_release_call_args_refs`].
+            #[inline]
+            pub fn commit_release_call_args_refs(&mut self) {
+                self.state.commit_release_call_args_refs();
+            }
+
+            /// Previews in-burst activation of a fresh flat primitive compound (`stack_references == 0`).
+            #[inline]
+            pub fn preview_activate_fresh_flat_refs(&mut self) -> Option<isize> {
+                self.state.preview_activate_fresh_flat_refs()
+            }
+
+            /// Commits in-burst activation of a fresh flat primitive compound.
+            #[inline]
+            pub fn commit_activate_fresh_flat_refs(&mut self) {
+                self.state.commit_activate_fresh_flat_refs();
             }
 
             /// Takes a snapshot of the sub items (C# `SubItems`).

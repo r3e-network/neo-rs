@@ -503,7 +503,6 @@ impl ReferenceCounter {
     pub fn add_stack_reference(&self, item: &StackItem, count: usize) {
         self.increase(count);
         if let Some(sub_items) = add_compound_references(item, count) {
-            self.track_compound(item);
             self.add_sub_items(sub_items);
         }
     }
@@ -524,7 +523,6 @@ impl ReferenceCounter {
             };
             self.increase(1);
             if let Some(sub_items) = add_compound_references(&item, 1) {
-                self.track_compound(&item);
                 self.increase(sub_items.primitives);
                 pending.push(sub_items.compounds.into_iter());
             }
