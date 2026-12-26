@@ -61,6 +61,46 @@ impl ApplicationEngine {
         }
         Ok(self.get_storage_item_owned(&context, key))
     }
+    /// Sets a storage value using borrowed slices (zero intermediate `Vec<u8>`
+    /// allocation for inline keys `<= 36B` and inline values `<= 32B`).
+    pub(super) fn storage_put_slice(
+        &mut self,
+        context: &StorageContext,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), String> {
+        if context.is_read_only {
+            return Err("Context is read-only".to_string());
+        }
+        if !self.has_call_flags(CallFlags::WRITE_STATES) {
+            return Err("Write states not allowed".to_string());
+        }
+        if key.len() > MAX_STORAGE_KEY_SIZE {
+            return Err("Key too large".to_string());
+        }
+        if value.len() > MAX_STORAGE_VALUE_SIZE {
+            return Err("Value too large".to_string());
+        }
+        self.put_storage_item(context, key, value)
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+    /// Deletes a storage value using a borrowed key slice (zero `Vec<u8>` alloc).
+    pub(super) fn storage_delete_slice(
+        &mut self,
+        context: &StorageContext,
+        key: &[u8],
+    ) -> Result<(), String> {
+        if context.is_read_only {
+            return Err("Context is read-only".to_string());
+        }
+        if !self.has_call_flags(CallFlags::WRITE_STATES) {
+            return Err("Write states not allowed".to_string());
+        }
+        self.delete_storage_item(context, key)
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
     /// Sets a storage value
     pub fn storage_put(
         &mut self,
@@ -129,7 +169,21 @@ impl ApplicationEngine {
             return Err("Read states not allowed".to_string());
         }
         self.validate_find_key_length(&prefix, None)?;
-        self.find_storage_entries(&context, &prefix, options)
+        self.find_storage_entries_owned(&context, prefix, options)
+    }
+    /// Puts a key/value pair into the current contract's storage context using borrowed slices.
+    pub(super) fn storage_put_local_slice(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), String> {
+        let context = self.storage_get_context()?;
+        self.storage_put_slice(&context, key, value)
+    }
+    /// Deletes an entry from the current contract's storage context using a borrowed key slice.
+    pub(super) fn storage_delete_local_slice(&mut self, key: &[u8]) -> Result<(), String> {
+        let context = self.storage_get_context()?;
+        self.storage_delete_slice(&context, key)
     }
     /// Gets a value from the current contract's storage context.
     pub fn storage_get_local(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
@@ -189,38 +243,26 @@ fn pop_storage_context(engine: &mut ExecutionEngine, service: &str) -> VmResult<
         .map_err(|e| interop_service_error(service, e.to_string()))?;
     StorageContext::from_stack_item(&item).map_err(|e| interop_service_error(service, e))
 }
-fn with_storage_key_bytes<R>(
-    engine: &mut ExecutionEngine,
-    service: &str,
-    label: &str,
-    f: impl FnOnce(&[u8]) -> VmResult<R>,
-) -> VmResult<R> {
-    let item = engine
-        .pop()
-        .map_err(|e| interop_service_error(service, e.to_string()))?;
-    if item.is_null() {
-        return Err(interop_service_error(
-            service,
-            format!("Storage {label} conversion failed for Any: The argument can't be null."),
-        ));
-    }
-    if let StackItem::ByteString(ref bytes) = item {
-        return f(bytes.as_slice());
-    }
-    let item_type = item.stack_item_type();
-    let owned = item.into_bytes().map_err(|error| {
-        interop_service_error(
-            service,
-            format!("Storage {label} conversion failed for {item_type:?}: {error}"),
-        )
-    })?;
-    f(&owned)
+enum PoppedStorageBytes {
+    ByteString(neo_vm::stack_item::VmBytes),
+    Owned(Vec<u8>),
 }
-fn pop_storage_bytes(
+
+impl PoppedStorageBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::ByteString(bytes) => bytes.as_slice(),
+            Self::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+fn pop_storage_bytes_ref(
     engine: &mut ExecutionEngine,
     service: &str,
     label: &str,
-) -> VmResult<Vec<u8>> {
+) -> VmResult<PoppedStorageBytes> {
     let item = engine
         .pop()
         .map_err(|e| interop_service_error(service, e.to_string()))?;
@@ -230,13 +272,18 @@ fn pop_storage_bytes(
             format!("Storage {label} conversion failed for Any: The argument can't be null."),
         ));
     }
+    if let StackItem::ByteString(bytes) = item {
+        return Ok(PoppedStorageBytes::ByteString(bytes));
+    }
     let item_type = item.stack_item_type();
-    item.into_bytes().map_err(|error| {
-        interop_service_error(
-            service,
-            format!("Storage {label} conversion failed for {item_type:?}: {error}"),
-        )
-    })
+    item.into_bytes()
+        .map(PoppedStorageBytes::Owned)
+        .map_err(|error| {
+            interop_service_error(
+                service,
+                format!("Storage {label} conversion failed for {item_type:?}: {error}"),
+            )
+        })
 }
 pub(crate) fn register_storage_interops(
     engine: &mut dyn super::state::InteropRegistration,

@@ -38,35 +38,39 @@ pub(super) fn storage_get_handler(
     engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     let context = pop_storage_context(engine, "System.Storage.Get")?;
+    let key = pop_storage_bytes_ref(engine, "System.Storage.Get", "key")?;
+    let key_slice = key.as_slice();
     let trace_enabled = trace_storage_get();
-    let trace_context_id = context.id;
-    let trace_context_read_only = context.is_read_only;
-    let value = with_storage_key_bytes(engine, "System.Storage.Get", "key", |key| {
-        let trace_key_len = key.len();
-        let trace_key_preview = if trace_enabled {
-            Some(key.iter().take(24).fold(String::new(), |mut out, byte| {
-                let _ = write!(out, "{byte:02x}");
-                out
-            }))
-        } else {
-            None
+    let trace_key_preview = if trace_enabled {
+        Some(
+            key_slice
+                .iter()
+                .take(24)
+                .fold(String::new(), |mut out, byte| {
+                    let _ = write!(out, "{byte:02x}");
+                    out
+                }),
+        )
+    } else {
+        None
+    };
+    let value = app
+        .storage_get_stack_item(&context, key_slice)
+        .map_err(|e| interop_service_error("System.Storage.Get", e))?;
+    if trace_enabled {
+        let value_len = match value.as_ref() {
+            Some(StackItem::ByteString(bytes)) => bytes.len(),
+            _ => 0,
         };
-        let value = app
-            .storage_get_stack_item(&context, key)
-            .map_err(|e| interop_service_error("System.Storage.Get", e))?;
-        if trace_enabled {
-            let value_len = match value.as_ref() {
-                Some(StackItem::ByteString(bytes)) => bytes.len(),
-                _ => 0,
-            };
-            eprintln!(
-                "trace storage.get: ctx_id={trace_context_id} readonly={trace_context_read_only} key_len={trace_key_len} key_prefix={} hit={} value_len={value_len}",
-                trace_key_preview.as_deref().unwrap_or(""),
-                value.is_some(),
-            );
-        }
-        Ok(value)
-    })?;
+        eprintln!(
+            "trace storage.get: ctx_id={} readonly={} key_len={} key_prefix={} hit={} value_len={value_len}",
+            context.id,
+            context.is_read_only,
+            key_slice.len(),
+            trace_key_preview.as_deref().unwrap_or(""),
+            value.is_some(),
+        );
+    }
     match value {
         Some(value) => {
             vm_push(engine, value).map_err(|e| interop_service_error("System.Storage.Get", e))?;
@@ -82,24 +86,29 @@ pub(super) fn storage_put_handler(
     engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     let context = pop_storage_context(engine, "System.Storage.Put")?;
-    let key = pop_storage_bytes(engine, "System.Storage.Put", "key")?;
-    let value = pop_storage_bytes(engine, "System.Storage.Put", "value")?;
+    let key = pop_storage_bytes_ref(engine, "System.Storage.Put", "key")?;
+    let value = pop_storage_bytes_ref(engine, "System.Storage.Put", "value")?;
+    let key_slice = key.as_slice();
+    let value_slice = value.as_slice();
     if trace_storage_put() {
-        let key_preview = key.iter().take(16).fold(String::new(), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        });
+        let key_preview = key_slice
+            .iter()
+            .take(16)
+            .fold(String::new(), |mut out, byte| {
+                let _ = write!(out, "{byte:02x}");
+                out
+            });
         eprintln!(
             "trace storage.put: ctx_id={} readonly={} key_len={} value_len={} key_prefix={key_preview} key={} value={}",
             context.id,
             context.is_read_only,
-            key.len(),
-            value.len(),
-            Hex::encode(&key),
-            Hex::encode(&value),
+            key_slice.len(),
+            value_slice.len(),
+            Hex::encode(key_slice),
+            Hex::encode(value_slice),
         );
     }
-    app.storage_put(context, key, value)
+    app.storage_put_slice(&context, key_slice, value_slice)
         .map_err(|e| interop_service_error("System.Storage.Put", e))?;
     Ok(())
 }
@@ -108,8 +117,8 @@ pub(super) fn storage_delete_handler(
     engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     let context = pop_storage_context(engine, "System.Storage.Delete")?;
-    let key = pop_storage_bytes(engine, "System.Storage.Delete", "key")?;
-    app.storage_delete(context, key)
+    let key = pop_storage_bytes_ref(engine, "System.Storage.Delete", "key")?;
+    app.storage_delete_slice(&context, key.as_slice())
         .map_err(|e| interop_service_error("System.Storage.Delete", e))?;
     Ok(())
 }
@@ -117,10 +126,10 @@ pub(super) fn storage_get_local_handler(
     app: &mut ApplicationEngine,
     engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    let value = with_storage_key_bytes(engine, "System.Storage.Local.Get", "key", |key| {
-        app.storage_get_local_stack_item(key)
-            .map_err(|e| interop_service_error("System.Storage.Local.Get", e))
-    })?;
+    let key = pop_storage_bytes_ref(engine, "System.Storage.Local.Get", "key")?;
+    let value = app
+        .storage_get_local_stack_item(key.as_slice())
+        .map_err(|e| interop_service_error("System.Storage.Local.Get", e))?;
     match value {
         Some(value) => vm_push(engine, value)
             .map_err(|e| interop_service_error("System.Storage.Local.Get", e))?,
@@ -134,17 +143,19 @@ pub(super) fn storage_put_local_handler(
     engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     // Interop arguments are popped in declaration order: PutLocal(key, value).
-    let key = pop_storage_bytes(engine, "System.Storage.Local.Put", "key")?;
-    let value = pop_storage_bytes(engine, "System.Storage.Local.Put", "value")?;
+    let key = pop_storage_bytes_ref(engine, "System.Storage.Local.Put", "key")?;
+    let value = pop_storage_bytes_ref(engine, "System.Storage.Local.Put", "value")?;
+    let key_slice = key.as_slice();
+    let value_slice = value.as_slice();
     if trace_storage_put() {
         eprintln!(
             "trace storage.local.put: current={:?} key={} value={}",
             app.current_script_hash(),
-            Hex::encode(&key),
-            Hex::encode(&value),
+            Hex::encode(key_slice),
+            Hex::encode(value_slice),
         );
     }
-    app.storage_put_local(key, value)
+    app.storage_put_local_slice(key_slice, value_slice)
         .map_err(|e| interop_service_error("System.Storage.Local.Put", e))?;
     Ok(())
 }
@@ -152,8 +163,8 @@ pub(super) fn storage_delete_local_handler(
     app: &mut ApplicationEngine,
     engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    let key = pop_storage_bytes(engine, "System.Storage.Local.Delete", "key")?;
-    app.storage_delete_local(key)
+    let key = pop_storage_bytes_ref(engine, "System.Storage.Local.Delete", "key")?;
+    app.storage_delete_local_slice(key.as_slice())
         .map_err(|e| interop_service_error("System.Storage.Local.Delete", e))?;
     Ok(())
 }

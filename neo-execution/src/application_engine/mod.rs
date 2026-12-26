@@ -570,6 +570,16 @@ impl ContractCache {
     }
 
     #[inline]
+    pub(super) fn base_matches(&self, seeded: &SharedContractMap) -> bool {
+        !self.base_cleared
+            && match (&self.base, seeded.is_empty()) {
+                (None, true) => true,
+                (Some(base), false) => Arc::ptr_eq(base, seeded),
+                _ => false,
+            }
+    }
+
+    #[inline]
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }

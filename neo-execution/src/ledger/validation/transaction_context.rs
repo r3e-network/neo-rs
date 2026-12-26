@@ -4,7 +4,7 @@ use neo_protocol::payloads::{OracleResponse, Transaction, TransactionAttribute};
 use neo_storage::persistence::PersistenceDataCache;
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::{Arc, LazyLock};
 
 static NOTARY_HASH: LazyLock<UInt160> = LazyLock::new(|| Notary::new().hash());
@@ -14,8 +14,8 @@ type BalanceProvider = Arc<dyn Fn(&PersistenceDataCache, &UInt160) -> BigInt + S
 
 /// Tracks per-sender pending fees and oracle responses across a set of transactions.
 pub struct TransactionVerificationContext {
-    sender_fee: HashMap<Payer, BigInt>,
-    oracle_responses: HashMap<u64, UInt256>,
+    sender_fee: FxHashMap<Payer, BigInt>,
+    oracle_responses: FxHashMap<u64, UInt256>,
     balance_provider: BalanceProvider,
 }
 
@@ -41,8 +41,8 @@ impl TransactionVerificationContext {
     {
         let balance_provider: BalanceProvider = Arc::new(provider);
         Self {
-            sender_fee: HashMap::new(),
-            oracle_responses: HashMap::new(),
+            sender_fee: FxHashMap::default(),
+            oracle_responses: FxHashMap::default(),
             balance_provider,
         }
     }
@@ -67,11 +67,12 @@ impl TransactionVerificationContext {
         let Some(payer) = Self::payer(tx) else {
             return;
         };
-        let fee = Self::fee_amount(tx);
-        self.sender_fee
-            .entry(payer)
-            .and_modify(|existing| *existing += &fee)
-            .or_insert(fee);
+        let fee_i128 = i128::from(tx.system_fee()) + i128::from(tx.network_fee());
+        if let Some(existing) = self.sender_fee.get_mut(&payer) {
+            *existing += fee_i128;
+        } else {
+            self.sender_fee.insert(payer, BigInt::from(fee_i128));
+        }
         if let Some(oracle) = Self::oracle_response(tx) {
             self.oracle_responses.insert(oracle.id, tx.hash());
         }
@@ -82,9 +83,9 @@ impl TransactionVerificationContext {
         let Some(payer) = Self::payer(tx) else {
             return;
         };
-        let fee = Self::fee_amount(tx);
+        let fee_i128 = i128::from(tx.system_fee()) + i128::from(tx.network_fee());
         if let Some(existing) = self.sender_fee.get_mut(&payer) {
-            *existing -= &fee;
+            *existing -= fee_i128;
             if existing.is_zero() {
                 self.sender_fee.remove(&payer);
             }
@@ -116,7 +117,7 @@ impl TransactionVerificationContext {
         tx: &Transaction,
         conflicting_txs: I,
         snapshot: &PersistenceDataCache,
-        balance_cache: &mut HashMap<Payer, BigInt>,
+        balance_cache: &mut FxHashMap<Payer, BigInt>,
     ) -> bool
     where
         I: IntoIterator<Item = &'a Transaction>,
@@ -129,7 +130,7 @@ impl TransactionVerificationContext {
         tx: &Transaction,
         conflicting_txs: I,
         snapshot: &PersistenceDataCache,
-        balance_cache: Option<&mut HashMap<Payer, BigInt>>,
+        balance_cache: Option<&mut FxHashMap<Payer, BigInt>>,
     ) -> bool
     where
         I: IntoIterator<Item = &'a Transaction>,

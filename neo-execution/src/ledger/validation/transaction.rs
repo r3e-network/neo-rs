@@ -16,7 +16,7 @@ use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::signing_data::{self, SIGN_DATA_LENGTH};
 use neo_storage::persistence::PersistenceDataCache;
 use num_bigint::BigInt;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 /// Computes the canonical network-prefixed signing payload for `transaction`.
 pub fn transaction_sign_data(transaction: &Transaction, network: u32) -> CoreResult<Vec<u8>> {
@@ -56,8 +56,8 @@ pub struct SnapshotValidationCache {
     signature_contract_cost: i64,
     echidna_enabled: bool,
     iara_enabled: bool,
-    blocked_accounts: HashMap<UInt160, bool>,
-    payer_balances: HashMap<(UInt160, Option<UInt160>), BigInt>,
+    blocked_accounts: FxHashMap<UInt160, bool>,
+    payer_balances: FxHashMap<(UInt160, Option<UInt160>), BigInt>,
 }
 
 impl SnapshotValidationCache {
@@ -138,8 +138,8 @@ impl SnapshotValidationCache {
             signature_contract_cost,
             echidna_enabled,
             iara_enabled,
-            blocked_accounts: HashMap::new(),
-            payer_balances: HashMap::new(),
+            blocked_accounts: FxHashMap::default(),
+            payer_balances: FxHashMap::default(),
         })
     }
 
@@ -806,13 +806,39 @@ pub fn verify_transaction_state_independent(
     }
 }
 
-/// Performs state-independent validation and returns the per-witness standard
-/// verification classification so subsequent state-dependent fee checks can
-/// skip re-parsing witness scripts.
-pub fn verify_transaction_state_independent_classified(
+/// Inline-storage wrapper for per-witness classifications (zero heap allocation
+/// for transactions with `<= 4` witnesses, which covers >99.9% of Neo N3 traffic).
+#[derive(Debug, Clone)]
+pub enum ClassifiedWitnesses {
+    /// Inline buffer for up to 4 witnesses.
+    Inline {
+        /// Classified witness outcomes.
+        items: [StandardWitnessVerification; 4],
+        /// Number of populated entries in `items`.
+        len: u8,
+    },
+    /// Heap buffer for transactions with more than 4 witnesses.
+    Heap(Vec<StandardWitnessVerification>),
+}
+
+impl ClassifiedWitnesses {
+    /// Returns the classified witness slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[StandardWitnessVerification] {
+        match self {
+            Self::Inline { items, len } => &items[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+/// Performs state-independent validation and returns inline-buffered witness
+/// classifications (zero heap allocation for `<= 4` signers).
+pub fn verify_transaction_state_independent_classified_inline(
     transaction: &Transaction,
     settings: &ProtocolSettings,
-) -> Result<Vec<StandardWitnessVerification>, VerifyResult> {
+) -> Result<ClassifiedWitnesses, VerifyResult> {
     if transaction.size() > MAX_TRANSACTION_SIZE {
         return Err(VerifyResult::OverSize);
     }
@@ -827,13 +853,37 @@ pub fn verify_transaction_state_independent_classified(
     else {
         return Err(VerifyResult::Invalid);
     };
+    if signers.len() <= 4 {
+        let mut items = [StandardWitnessVerification::NonStandard; 4];
+        for (i, signer) in signers.iter().enumerate() {
+            let witness = &transaction.witnesses()[i];
+            items[i] = verify_standard_witness(&signer.account, witness, &sign_data)?;
+        }
+        return Ok(ClassifiedWitnesses::Inline {
+            items,
+            len: signers.len() as u8,
+        });
+    }
     let mut classified = Vec::with_capacity(signers.len());
     for (i, signer) in signers.iter().enumerate() {
         let witness = &transaction.witnesses()[i];
         let kind = verify_standard_witness(&signer.account, witness, &sign_data)?;
         classified.push(kind);
     }
-    Ok(classified)
+    Ok(ClassifiedWitnesses::Heap(classified))
+}
+
+/// Performs state-independent validation and returns the per-witness standard
+/// verification classification so subsequent state-dependent fee checks can
+/// skip re-parsing witness scripts.
+pub fn verify_transaction_state_independent_classified(
+    transaction: &Transaction,
+    settings: &ProtocolSettings,
+) -> Result<Vec<StandardWitnessVerification>, VerifyResult> {
+    verify_transaction_state_independent_classified_inline(transaction, settings).map(|c| match c {
+        ClassifiedWitnesses::Inline { items, len } => items[..usize::from(len)].to_vec(),
+        ClassifiedWitnesses::Heap(v) => v,
+    })
 }
 
 #[cfg(test)]

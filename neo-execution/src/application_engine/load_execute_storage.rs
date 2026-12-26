@@ -371,6 +371,15 @@ impl ApplicationEngine {
         prefix: &[u8],
         options: FindOptions,
     ) -> Result<StorageIterator, String> {
+        self.find_storage_entries_owned(context, prefix.to_vec(), options)
+    }
+
+    pub(super) fn find_storage_entries_owned(
+        &self,
+        context: &StorageContext,
+        prefix: Vec<u8>,
+        options: FindOptions,
+    ) -> Result<StorageIterator, String> {
         self.validate_find_options(options)?;
         self.promote_reads_for_storage_iterator();
         let direction = if options.contains(FindOptions::Backwards) {
@@ -381,7 +390,7 @@ impl ApplicationEngine {
         Ok(StorageIterator::new_lazy(
             Arc::clone(&self.snapshot_cache),
             context.id,
-            prefix.to_vec(),
+            prefix,
             None,
             direction,
             options,

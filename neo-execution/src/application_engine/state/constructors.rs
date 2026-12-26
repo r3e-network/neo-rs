@@ -323,6 +323,7 @@ impl ApplicationEngine {
         Arc::new(seeded)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reset_reusable_execution_fields(
         &mut self,
         trigger: TriggerType,
@@ -331,6 +332,7 @@ impl ApplicationEngine {
         seeded: &SharedContractMap,
         keep_transaction_states: bool,
         clear_profiler: bool,
+        keep_contracts_and_policy: bool,
     ) {
         self.vm_engine.engine_mut().reset_for_reuse();
         self.cached_limits = *self.vm_engine.engine().limits();
@@ -361,19 +363,28 @@ impl ApplicationEngine {
         self.notifications.clear();
         self.logs.clear();
         self.chain_queries = None;
-        self.contracts.reset_to_seeded(seeded);
-        self.contracts_dirty = false;
-        self.contract_query_results.clear();
-        self.native_fee_whitelist.clear();
-        self.native_blocked_accounts.clear();
-        self.native_fee_cache_dirty = false;
-        if !self.parsed_contract_scripts.is_empty() {
-            // Only keep Huyao+ shared entries (`scope == 0`) for seeded native contracts.
-            // Pre-Huyao per-context-id entries (`scope != 0`) belong to completed executions
-            // whose monotonic context IDs will never recur, so retaining them leaks memory
-            // unboundedly across pooled engine reuses.
-            self.parsed_contract_scripts
-                .retain(|(hash, scope), _| *scope == 0 && seeded.contains_key(hash));
+        if keep_contracts_and_policy {
+            if !self.parsed_contract_scripts.is_empty() {
+                self.parsed_contract_scripts
+                    .retain(|(_, scope), _| *scope == 0);
+            }
+            self.stateless_burst.reset_invocations();
+        } else {
+            self.contracts.reset_to_seeded(seeded);
+            self.contracts_dirty = false;
+            self.contract_query_results.clear();
+            self.native_fee_whitelist.clear();
+            self.native_blocked_accounts.clear();
+            self.native_fee_cache_dirty = false;
+            if !self.parsed_contract_scripts.is_empty() {
+                // Only keep Huyao+ shared entries (`scope == 0`) for seeded native contracts.
+                // Pre-Huyao per-context-id entries (`scope != 0`) belong to completed executions
+                // whose monotonic context IDs will never recur, so retaining them leaks memory
+                // unboundedly across pooled engine reuses.
+                self.parsed_contract_scripts
+                    .retain(|(hash, scope), _| *scope == 0 && seeded.contains_key(hash));
+            }
+            self.stateless_burst.reset_all();
         }
         self.overlays_with_iterator.borrow_mut().clear();
         self.read_keys_before_find.borrow_mut().clear();
@@ -386,7 +397,6 @@ impl ApplicationEngine {
         self.native_calling_override = None;
         self.entry_script_hash = None;
         self.invocation_counter.clear();
-        self.stateless_burst.reset_all();
         self.pending_native_calls.clear();
         self.pending_native_completions.clear();
         self.native_callback_depths.clear();
@@ -472,6 +482,7 @@ impl ApplicationEngine {
             seeded,
             false,
             true,
+            false,
         );
 
         self.select_hardfork_vm_semantics();
@@ -497,6 +508,10 @@ impl ApplicationEngine {
             || self
                 .policy_contract()
                 .is_none_or(|p| self.snapshot_cache.has_pending_contract_writes(p.id()));
+        let cm_dirty = self.native_fee_cache_dirty
+            || self
+                .snapshot_cache
+                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
         if policy_dirty {
             let (prev_faun, prev_huyao, prev_cfg_huyao, prev_iara) =
                 self.configured_hardfork_surface;
@@ -519,6 +534,13 @@ impl ApplicationEngine {
             self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao, new_iara);
         }
 
+        let keep_contracts_and_policy = !policy_dirty
+            && !cm_dirty
+            && !self.snapshot_cache.is_observing_reads()
+            && !self
+                .rw_set_tracking
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && self.contracts.base_matches(seeded);
         self.reset_reusable_execution_fields(
             TriggerType::Application,
             script_container,
@@ -526,6 +548,7 @@ impl ApplicationEngine {
             seeded,
             true,
             false,
+            keep_contracts_and_policy,
         );
 
         if policy_dirty {
@@ -613,6 +636,7 @@ impl ApplicationEngine {
             script_container,
             gas_limit,
             seeded,
+            false,
             false,
             false,
         );
@@ -794,6 +818,7 @@ mod reset_pool_tests {
             &seeded_v0,
             false,
             true,
+            false,
         );
         assert!(Arc::ptr_eq(engine.contracts.get(&h1).unwrap(), &c1_v0));
 
@@ -810,6 +835,7 @@ mod reset_pool_tests {
             &seeded_v1,
             false,
             true,
+            false,
         );
         assert!(Arc::ptr_eq(engine.contracts.get(&h1).unwrap(), &c1_v1));
 
@@ -824,6 +850,7 @@ mod reset_pool_tests {
             &seeded_v2,
             false,
             true,
+            false,
         );
         assert!(Arc::ptr_eq(engine.contracts.get(&h1).unwrap(), &c1_v2));
         assert!(!engine.contracts_dirty);

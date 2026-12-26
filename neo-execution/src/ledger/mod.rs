@@ -56,12 +56,13 @@ pub use persistence::{
 
 // Re-export validation types
 pub use validation::{
-    BlockLike, BlockValidationError, DEFAULT_MEMPOOL_WITNESS_TIMEOUT, HEADER_VERIFY_GAS,
-    LedgerWitnessHashResolver, MAX_HEADERS, MAX_TIMESTAMP_DRIFT_MS, MIN_TIMESTAMP_MS,
-    SnapshotValidationCache, StandardWitnessVerification, TransactionVerificationContext,
-    VerifiableExt, attribute_network_fee, block_script_hashes_for_verifying,
-    calculate_block_network_fee, header_script_hashes_for_verifying, header_witness_fee_params,
-    oracle_fixed_script, parse_single_signature_contract, parse_single_signature_invocation,
+    BlockLike, BlockValidationError, ClassifiedWitnesses, DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
+    HEADER_VERIFY_GAS, LedgerWitnessHashResolver, MAX_HEADERS, MAX_TIMESTAMP_DRIFT_MS,
+    MIN_TIMESTAMP_MS, SnapshotValidationCache, StandardWitnessVerification,
+    TransactionVerificationContext, VerifiableExt, attribute_network_fee,
+    block_script_hashes_for_verifying, calculate_block_network_fee,
+    header_script_hashes_for_verifying, header_witness_fee_params, oracle_fixed_script,
+    parse_single_signature_contract, parse_single_signature_invocation,
     transaction_script_hashes_for_verifying, transaction_sign_data, validate_block_size,
     validate_block_size_raw, validate_block_version, validate_merkle_root,
     validate_no_duplicate_transactions, validate_primary_index, validate_timestamp_bounds,
@@ -80,7 +81,8 @@ pub use validation::{
     verify_transaction_state_dependent_preverified_refs_with_deadline,
     verify_transaction_state_dependent_preverified_refs_with_gate,
     verify_transaction_state_dependent_refs, verify_transaction_state_independent,
-    verify_transaction_state_independent_classified, verify_transaction_witness,
+    verify_transaction_state_independent_classified,
+    verify_transaction_state_independent_classified_inline, verify_transaction_witness,
     verify_transaction_witness_with_deadline, verify_witness, verify_witness_multi_signature,
     verify_witness_signature, verify_witnesses,
 };

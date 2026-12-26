@@ -221,6 +221,7 @@ impl ApplicationEngine {
     pub fn put_contract_cache(&mut self, hash: UInt160, contract: ContractState) {
         self.contracts.insert(hash, Arc::new(contract));
         self.contracts_dirty = true;
+        self.native_fee_cache_dirty = true;
         self.invalidate_contract_metadata_cache(&hash);
         self.invalidate_contract_query_results();
     }
@@ -230,6 +231,7 @@ impl ApplicationEngine {
     pub fn remove_contract_cache(&mut self, hash: &UInt160) {
         self.contracts.remove(hash);
         self.contracts_dirty = true;
+        self.native_fee_cache_dirty = true;
         self.invalidate_contract_metadata_cache(hash);
         self.invalidate_contract_query_results();
     }
@@ -347,25 +349,20 @@ impl ApplicationEngine {
                 .map_or(0, ExecutionContext::context_id)
         };
         let cache_key = (contract.hash, script_scope);
-        let cache_matches = self
-            .parsed_contract_scripts
-            .get(&cache_key)
-            .and_then(|(owner, _)| owner.upgrade())
-            .is_some_and(|owner| Arc::ptr_eq(&owner, &contract));
-        if !cache_matches {
-            let parsed = Arc::new(cached_contract_script(&contract.nef.script)?);
-            self.parsed_contract_scripts
-                .insert(cache_key, (Arc::downgrade(&contract), parsed));
-        }
         // Share the cached `Arc<Script>` within the same caller snapshot scope,
         // matching C# `ContractState.Script` reference identity before HF_Huyao.
-        let script = Arc::clone(
-            &self
-                .parsed_contract_scripts
-                .get(&cache_key)
-                .expect("parsed script cache was just populated")
-                .1,
-        );
+        let script = if let Some((owner, existing)) = self.parsed_contract_scripts.get(&cache_key)
+            && owner
+                .upgrade()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, &contract))
+        {
+            Arc::clone(existing)
+        } else {
+            let parsed = Arc::new(cached_contract_script(&contract.nef.script)?);
+            self.parsed_contract_scripts
+                .insert(cache_key, (Arc::downgrade(&contract), Arc::clone(&parsed)));
+            parsed
+        };
         let rvcount = i32::from(has_return_value);
         let offset = method.offset as usize;
         let contract_for_state = Arc::clone(&contract);

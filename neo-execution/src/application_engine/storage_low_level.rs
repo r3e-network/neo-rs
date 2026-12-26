@@ -159,10 +159,10 @@ impl ApplicationEngine {
         key: &[u8],
         value: &[u8],
     ) -> Result<()> {
-        self.put_storage_item_with_key(
+        self.put_storage_item_with_item(
             context,
             StorageKey::from_slice(context.id, key),
-            value.to_vec(),
+            StorageItem::from_slice(value),
         )
     }
     /// Owned-buffer variant of [`put_storage_item`](Self::put_storage_item) that moves
@@ -173,7 +173,11 @@ impl ApplicationEngine {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<()> {
-        self.put_storage_item_with_key(context, StorageKey::new(context.id, key), value)
+        self.put_storage_item_with_item(
+            context,
+            StorageKey::new(context.id, key),
+            StorageItem::from_bytes(value),
+        )
     }
 
     /// Native-only write variant when the caller already knows whether `storage_key`
@@ -275,9 +279,18 @@ impl ApplicationEngine {
         storage_key: StorageKey,
         value: Vec<u8>,
     ) -> Result<()> {
+        self.put_storage_item_with_item(context, storage_key, StorageItem::from_bytes(value))
+    }
+
+    pub(super) fn put_storage_item_with_item(
+        &mut self,
+        context: &StorageContext,
+        storage_key: StorageKey,
+        item: StorageItem,
+    ) -> Result<()> {
         let key_len = storage_key.key().len();
         let existing_len = self.snapshot_cache.get_value_len_unobserved(&storage_key);
-        let value_len = value.len();
+        let value_len = item.value().len();
         let new_data_size = if let Some(old_len) = existing_len {
             // Use raw value byte length to match C# item.Value.Length.
             // StorageItem.size() includes a var-length prefix which is wrong here.
@@ -311,7 +324,6 @@ impl ApplicationEngine {
         if !self.snapshot_cache.has_access_observer() {
             self.record_rw_storage_write(context.id, storage_key.key());
         }
-        let item = StorageItem::from_bytes(value);
         if existing_len.is_some() {
             self.snapshot_cache.update(storage_key, item);
         } else {

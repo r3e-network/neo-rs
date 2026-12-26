@@ -49,7 +49,7 @@ pub use rules::{
     validate_wire_transaction_count_raw, validate_witness_scripts,
 };
 pub use transaction::{
-    SnapshotValidationCache, transaction_sign_data, verify_transaction,
+    ClassifiedWitnesses, SnapshotValidationCache, transaction_sign_data, verify_transaction,
     verify_transaction_state_dependent, verify_transaction_state_dependent_at_height,
     verify_transaction_state_dependent_classified_refs_with_gate,
     verify_transaction_state_dependent_preverified,
@@ -58,6 +58,7 @@ pub use transaction::{
     verify_transaction_state_dependent_preverified_refs_with_gate,
     verify_transaction_state_dependent_refs, verify_transaction_state_independent,
     verify_transaction_state_independent_classified,
+    verify_transaction_state_independent_classified_inline,
 };
 pub use transaction_context::TransactionVerificationContext;
 pub use transaction_witness::{
