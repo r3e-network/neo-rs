@@ -1189,7 +1189,7 @@ fn overlay_read_precedence_matches_commit_order_across_all_arenas() {
             .iter()
             .find(|(k, _)| k == &key)
             .and_then(|(_, v)| v.as_ref())
-            .map(|cell| cell.read().to_value()),
+            .map(crate::persistence::OverlayStorageItem::to_value),
         Some(b"bulk-v2".to_vec())
     );
 
@@ -1220,7 +1220,7 @@ fn overlay_read_precedence_matches_commit_order_across_all_arenas() {
             .iter()
             .find(|(k, _)| k == &key)
             .and_then(|(_, v)| v.as_ref())
-            .map(|cell| cell.read().to_value()),
+            .map(crate::persistence::OverlayStorageItem::to_value),
         Some(b"singleton-v4".to_vec())
     );
 

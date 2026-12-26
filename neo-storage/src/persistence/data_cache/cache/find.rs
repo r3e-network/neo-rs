@@ -1,9 +1,11 @@
 //! Range-scan (`find` / `find_live_items` / `find_with_skip`) implementation for `PersistenceDataCache`.
 
 use super::{
-    InnerState, LiveStorageItem, PersistenceDataCache, SeekDirection, StorageItem, StorageKey,
-    TrackState, key_matches_prefix, live_storage_item, overlay_item, visible_trackable_item,
+    InnerState, LiveStorageItem, OverlayStorageItem, PersistenceDataCache, SeekDirection,
+    StorageItem, StorageKey, TrackState, key_matches_prefix, key_matches_storage_prefix,
+    live_storage_item, overlay_item, visible_trackable_item,
 };
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
@@ -387,10 +389,9 @@ impl PersistenceDataCache {
         key_prefix: Option<&StorageKey>,
         start_inclusive: Option<&StorageKey>,
         direction: SeekDirection,
-    ) -> Vec<(StorageKey, Option<LiveStorageItem>)> {
-        let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
+    ) -> Vec<(StorageKey, Option<OverlayStorageItem>)> {
         let matches_filters = |key: &StorageKey| -> bool {
-            if !key_matches_prefix(key, prefix_bytes.as_deref()) {
+            if !key_matches_storage_prefix(key, key_prefix) {
                 return false;
             }
             if let Some(start) = start_inclusive {
@@ -409,7 +410,7 @@ impl PersistenceDataCache {
             true
         };
 
-        let mut layers = Vec::with_capacity(4);
+        let mut layers: SmallVec<[&PersistenceDataCache; 4]> = SmallVec::new();
         let mut cur = Some(self);
         while let Some(layer) = cur {
             layers.push(layer);
@@ -419,14 +420,26 @@ impl PersistenceDataCache {
 
         let raw_arenas_may_match = match key_prefix {
             None => true,
-            Some(prefix) => prefix.id == -4 || prefix.id == i32::MIN,
+            Some(prefix) => prefix.is_short_raw() || prefix.id == -4 || prefix.id == i32::MIN,
         };
-        let mut merged: BTreeMap<StorageKey, Option<LiveStorageItem>> = BTreeMap::new();
+        let mut collected: Vec<(StorageKey, u64, Option<OverlayStorageItem>)> = Vec::new();
+        let mut seq = 0u64;
         for layer in layers {
             layer.refresh_if_store_changed();
+            let layer_has_dict = layer.shared.dictionary_non_empty.load(Ordering::Acquire);
+            let layer_has_raw = raw_arenas_may_match
+                && ((layer.shared.bulk_raw_prefix_mask.load(Ordering::Acquire)
+                    | layer
+                        .shared
+                        .singleton_raw_prefix_mask
+                        .load(Ordering::Acquire))
+                    != 0);
+            if !layer_has_dict && !layer_has_raw {
+                continue;
+            }
             // C# `ClonedCache.SeekInternal` wraps ancestor entries with `value.Clone()`.
             // Only `self` exposes live mutable cells; ancestors take shared read locks
-            // (preventing root-cache write contention under Block-STM) and clone values.
+            // (preventing root-cache write contention under Block-STM) and return owned clones.
             let is_self = std::ptr::eq(layer, self);
             if is_self {
                 let mut state = layer.shared.inner.write();
@@ -440,113 +453,164 @@ impl PersistenceDataCache {
                 } = &mut *state;
                 // Match commit-side precedence (`commit.rs` / `construct.rs`):
                 // `dictionary` < `bulk_raw_writes` < `owned_raw_writes` < `singleton_raw_writes`.
-                for (key, trackable) in dictionary.iter() {
-                    if !matches_filters(key) {
-                        continue;
-                    }
-                    match trackable.state {
-                        TrackState::Added | TrackState::Changed | TrackState::None => {
-                            let cell = live_cells
-                                .entry(key.clone())
-                                .or_insert_with(|| live_storage_item(trackable.item.clone()))
-                                .clone();
-                            merged.insert(key.clone(), Some(cell));
+                if layer_has_dict {
+                    for (key, trackable) in dictionary.iter() {
+                        if !matches_filters(key) {
+                            continue;
                         }
-                        TrackState::Deleted => {
-                            merged.insert(key.clone(), None);
+                        match trackable.state {
+                            TrackState::Added | TrackState::Changed | TrackState::None => {
+                                let cell = live_cells
+                                    .entry(key.clone())
+                                    .or_insert_with(|| live_storage_item(trackable.item.clone()))
+                                    .clone();
+                                collected.push((
+                                    key.clone(),
+                                    seq,
+                                    Some(OverlayStorageItem::Live(cell)),
+                                ));
+                                seq += 1;
+                            }
+                            TrackState::Deleted => {
+                                collected.push((key.clone(), seq, None));
+                                seq += 1;
+                            }
+                            TrackState::NotFound => {}
                         }
-                        TrackState::NotFound => {}
                     }
                 }
-                if raw_arenas_may_match {
+                if layer_has_raw {
                     for (raw_k, raw_v) in bulk_raw_writes.iter() {
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
-                            merged.insert(
+                            collected.push((
                                 sk,
-                                Some(live_storage_item(StorageItem::from_slice(raw_v))),
-                            );
+                                seq,
+                                Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
+                            ));
+                            seq += 1;
                         }
                     }
                     for (raw_k, raw_v) in owned_raw_writes.iter() {
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
-                            merged.insert(
+                            collected.push((
                                 sk,
-                                Some(live_storage_item(StorageItem::from_slice(raw_v))),
-                            );
+                                seq,
+                                Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
+                            ));
+                            seq += 1;
                         }
                     }
                     for (raw_k, raw_v) in singleton_raw_writes.iter() {
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
-                            merged.insert(
+                            collected.push((
                                 sk,
-                                Some(live_storage_item(StorageItem::from_slice(raw_v))),
-                            );
+                                seq,
+                                Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
+                            ));
+                            seq += 1;
                         }
                     }
                 }
             } else {
                 let state = layer.shared.inner.read();
-                for (key, trackable) in &state.dictionary {
-                    if !matches_filters(key) {
-                        continue;
-                    }
-                    match trackable.state {
-                        TrackState::Added | TrackState::Changed | TrackState::None => {
-                            merged.insert(
-                                key.clone(),
-                                Some(live_storage_item(trackable.item.clone())),
-                            );
+                if layer_has_dict {
+                    for (key, trackable) in &state.dictionary {
+                        if !matches_filters(key) {
+                            continue;
                         }
-                        TrackState::Deleted => {
-                            merged.insert(key.clone(), None);
+                        match trackable.state {
+                            TrackState::Added | TrackState::Changed | TrackState::None => {
+                                collected.push((
+                                    key.clone(),
+                                    seq,
+                                    Some(OverlayStorageItem::Owned(trackable.item.clone())),
+                                ));
+                                seq += 1;
+                            }
+                            TrackState::Deleted => {
+                                collected.push((key.clone(), seq, None));
+                                seq += 1;
+                            }
+                            TrackState::NotFound => {}
                         }
-                        TrackState::NotFound => {}
                     }
                 }
-                if raw_arenas_may_match {
+                if layer_has_raw {
                     for (raw_k, raw_v) in state.bulk_raw_writes.iter() {
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
-                            merged.insert(
+                            collected.push((
                                 sk,
-                                Some(live_storage_item(StorageItem::from_slice(raw_v))),
-                            );
+                                seq,
+                                Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
+                            ));
+                            seq += 1;
                         }
                     }
                     for (raw_k, raw_v) in &state.owned_raw_writes {
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
-                            merged.insert(
+                            collected.push((
                                 sk,
-                                Some(live_storage_item(StorageItem::from_slice(raw_v))),
-                            );
+                                seq,
+                                Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
+                            ));
+                            seq += 1;
                         }
                     }
                     for (raw_k, raw_v) in &state.singleton_raw_writes {
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
-                            merged.insert(
+                            collected.push((
                                 sk,
-                                Some(live_storage_item(StorageItem::from_slice(raw_v))),
-                            );
+                                seq,
+                                Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
+                            ));
+                            seq += 1;
                         }
                     }
                 }
             }
         }
 
-        let mut overlays: Vec<(StorageKey, Option<LiveStorageItem>)> = merged.into_iter().collect();
+        if collected.is_empty() {
+            return Vec::new();
+        }
+        if collected.len() == 1 {
+            let (k, _, v) = collected.pop().expect("len == 1");
+            return vec![(k, v)];
+        }
+
         match direction {
             SeekDirection::Forward => {
-                overlays.sort_unstable_by(|a, b| a.0.compare_serialized(&b.0));
+                collected.sort_unstable_by(|a, b| {
+                    a.0.compare_serialized(&b.0).then_with(|| a.1.cmp(&b.1))
+                });
             }
             SeekDirection::Backward => {
-                overlays.sort_unstable_by(|a, b| b.0.compare_serialized(&a.0));
+                collected.sort_unstable_by(|a, b| {
+                    b.0.compare_serialized(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
             }
         }
+
+        let mut overlays: Vec<(StorageKey, Option<OverlayStorageItem>)> =
+            Vec::with_capacity(collected.len());
+        let mut iter = collected.into_iter();
+        let (mut cur_k, _, mut cur_v) = iter.next().expect("non-empty");
+        for (k, _, v) in iter {
+            if k == cur_k {
+                cur_v = v;
+            } else {
+                overlays.push((cur_k, cur_v));
+                cur_k = k;
+                cur_v = v;
+            }
+        }
+        overlays.push((cur_k, cur_v));
         overlays
     }
 
@@ -567,7 +631,7 @@ impl PersistenceDataCache {
             return None;
         }
         let mut backing_owner = self;
-        let mut observed_layers = Vec::with_capacity(2);
+        let mut observed_layers: SmallVec<[&PersistenceDataCache; 2]> = SmallVec::new();
         loop {
             if backing_owner.has_access_observer.load(Ordering::Relaxed) {
                 observed_layers.push(backing_owner);
@@ -578,17 +642,14 @@ impl PersistenceDataCache {
             backing_owner = backing_owner.commit_parent.as_deref()?;
         }
 
-        let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
-        let mut rows = Vec::with_capacity(limit.min(64));
-        if let Some(exclusive) = start_exclusive {
-            rows.extend(
-                backing_owner
-                    .backing_seek(key_prefix, Some(exclusive), direction, limit)?
-                    .into_iter()
-                    .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
-            );
+        let rows = if let Some(exclusive) = start_exclusive {
+            let mut rows =
+                backing_owner.backing_seek(key_prefix, Some(exclusive), direction, limit)?;
+            rows.retain(|(k, _)| key_matches_storage_prefix(k, key_prefix));
+            rows
         } else if let Some(inclusive) = start_inclusive {
-            if key_matches_prefix(inclusive, prefix_bytes.as_deref())
+            let mut rows = Vec::with_capacity(limit.min(64));
+            if key_matches_storage_prefix(inclusive, key_prefix)
                 && let Some(exact) = backing_owner.backing_get(inclusive)
             {
                 rows.push((inclusive.clone(), exact));
@@ -599,17 +660,15 @@ impl PersistenceDataCache {
                     backing_owner
                         .backing_seek(key_prefix, Some(inclusive), direction, remaining)?
                         .into_iter()
-                        .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
+                        .filter(|(k, _)| key_matches_storage_prefix(k, key_prefix)),
                 );
             }
+            rows
         } else {
-            rows.extend(
-                backing_owner
-                    .backing_seek(key_prefix, None, direction, limit)?
-                    .into_iter()
-                    .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
-            );
-        }
+            let mut rows = backing_owner.backing_seek(key_prefix, None, direction, limit)?;
+            rows.retain(|(k, _)| key_matches_storage_prefix(k, key_prefix));
+            rows
+        };
         if !observed_layers.is_empty() {
             for layer in observed_layers {
                 layer.notify_observed_find(key_prefix, &rows);

@@ -45,26 +45,38 @@ impl MemoryStoreState {
         }
     }
 
-    pub(super) fn register_snapshot(&mut self) -> u64 {
+    pub(super) fn register_snapshot_count(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
         let ver = self.version;
         if let Some(last) = self.snapshot_counts.last_mut() {
             if last.0 == ver {
-                last.1 += 1;
-                return ver;
+                last.1 += count;
+                return;
             }
             if last.0 < ver {
-                self.snapshot_counts.push((ver, 1));
-                return ver;
+                self.snapshot_counts.push((ver, count));
+                return;
             }
         }
         match self
             .snapshot_counts
             .binary_search_by_key(&ver, |&(version, _)| version)
         {
-            Ok(index) => self.snapshot_counts[index].1 += 1,
-            Err(index) => self.snapshot_counts.insert(index, (ver, 1)),
+            Ok(index) => self.snapshot_counts[index].1 += count,
+            Err(index) => self.snapshot_counts.insert(index, (ver, count)),
         }
-        ver
+    }
+
+    /// Absorbs snapshots pinned lock-free at `self.version` into `snapshot_counts`
+    /// while holding the exclusive write lock right before mutating `self.data`.
+    #[inline]
+    pub(super) fn absorb_head_pins(&mut self, head_pin_count: &AtomicUsize) {
+        let head_pins = head_pin_count.swap(0, Ordering::AcqRel);
+        if head_pins > 0 {
+            self.register_snapshot_count(head_pins);
+        }
     }
 
     pub(super) fn release_snapshot(&mut self, version: u64) {
@@ -181,6 +193,96 @@ pub(crate) fn prefix_bounds(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
     )
 }
 
+/// Stack-backed exclusive upper bound for a byte prefix (`<= 128` bytes inline,
+/// heap fallback for longer prefixes), avoiding `Vec<u8>` allocations on BTreeMap seeks.
+pub(crate) enum PrefixUpperBuf {
+    Unbounded,
+    Inline { buf: [u8; 128], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl PrefixUpperBuf {
+    #[inline]
+    pub(crate) fn for_opt_prefix(prefix: Option<&[u8]>) -> Self {
+        let Some(prefix) = prefix else {
+            return Self::Unbounded;
+        };
+        let Some(index) = prefix.iter().rposition(|byte| *byte != u8::MAX) else {
+            return Self::Unbounded;
+        };
+        let len = index + 1;
+        if len <= 128 {
+            let mut buf = [0u8; 128];
+            buf[..len].copy_from_slice(&prefix[..len]);
+            buf[index] = buf[index].wrapping_add(1);
+            Self::Inline { buf, len }
+        } else {
+            let mut upper = prefix[..len].to_vec();
+            upper[index] = upper[index].wrapping_add(1);
+            Self::Heap(upper)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_bound(&self) -> Bound<&[u8]> {
+        match self {
+            Self::Unbounded => Bound::Unbounded,
+            Self::Inline { buf, len } => Bound::Excluded(&buf[..*len]),
+            Self::Heap(v) => Bound::Excluded(v.as_slice()),
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn is_empty_slice_range(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    match (lower, upper) {
+        (Bound::Included(l) | Bound::Excluded(l), Bound::Excluded(u))
+        | (Bound::Excluded(l), Bound::Included(u)) => u <= l,
+        (Bound::Included(l), Bound::Included(u)) => u < l,
+        _ => false,
+    }
+}
+
+#[inline]
+pub(crate) fn compute_slice_seek_bounds<'a>(
+    prefix: Option<&'a [u8]>,
+    prefix_upper: &'a PrefixUpperBuf,
+    start: Option<&'a [u8]>,
+    direction: SeekDirection,
+) -> (Bound<&'a [u8]>, Bound<&'a [u8]>) {
+    let prefix_lower = prefix.map_or(Bound::Unbounded, Bound::Included);
+    let prefix_upper_bound = prefix_upper.as_bound();
+    match direction {
+        SeekDirection::Forward => {
+            let lower = match (prefix_lower, start) {
+                (Bound::Included(p), Some(cursor)) if cursor < p => Bound::Included(p),
+                (_, Some(cursor)) => Bound::Excluded(cursor),
+                (bound, None) => bound,
+            };
+            (lower, prefix_upper_bound)
+        }
+        SeekDirection::Backward => {
+            let upper = match (prefix_upper_bound, start) {
+                (Bound::Excluded(u), Some(cursor)) if u <= cursor => Bound::Excluded(u),
+                (_, Some(cursor)) => Bound::Excluded(cursor),
+                (bound, None) => bound,
+            };
+            (prefix_lower, upper)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn with_opt_serialized_bytes<R>(
+    key: Option<&StorageKey>,
+    f: impl FnOnce(Option<&[u8]>) -> R,
+) -> R {
+    match key {
+        Some(k) => k.with_serialized_bytes(|bytes| f(Some(bytes))),
+        None => f(None),
+    }
+}
+
 /// Range bounds `[key_prefix, min(prefix_upper(key_prefix), prefix_upper(upper_bound_prefix)))`
 /// for bounded reverse scans. Returns `None` when the half-open interval is empty
 /// (e.g., when `upper_bound_prefix < key_prefix`).
@@ -211,6 +313,14 @@ pub struct MemoryStore {
     snapshot_handlers: SnapshotHandlers,
     /// Monotonic commit version shared by every clone and snapshot of this store.
     generation: Arc<AtomicU64>,
+    /// Live unreleased snapshots pinned to the current head `state.version`.
+    ///
+    /// Incremented under `inner.read()` in `snapshot()`, decremented under
+    /// `inner.read()` in `release_read_pin()` when `snap.version == state.version`,
+    /// and drained into `state.snapshot_counts` under `inner.write()` before any
+    /// mutation advances `state.version`. This keeps snapshot creation and drop
+    /// 100% write-lock-free in the common case while remaining strictly linearizable.
+    head_pin_count: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -230,12 +340,14 @@ impl MemoryStore {
             inner: Arc::new(RwLock::new(state)),
             snapshot_handlers: SnapshotHandlers::default(),
             generation: Arc::new(AtomicU64::new(0)),
+            head_pin_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Resets the store, clearing all data while preserving live snapshot isolation.
     pub fn reset(&self) {
         let mut state = self.inner.write();
+        state.absorb_head_pins(&self.head_pin_count);
         // A reset can reuse deployment IDs and counters. Pinned snapshots
         // keep the old identity until they are released.
         state.metadata_id = MemoryStoreState::next_metadata_id();
@@ -387,6 +499,7 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MemoryStore {
 impl WriteStore<Vec<u8>, Vec<u8>> for MemoryStore {
     fn delete(&mut self, key: Vec<u8>) -> crate::error::StorageResult<()> {
         let mut state = self.inner.write();
+        state.absorb_head_pins(&self.head_pin_count);
         let prev = state.data.remove(key.as_slice());
         if state.has_live_snapshots() && prev.is_some() {
             state.commit_undo(vec![(key, prev)]);
@@ -399,6 +512,7 @@ impl WriteStore<Vec<u8>, Vec<u8>> for MemoryStore {
 
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> crate::error::StorageResult<()> {
         let mut state = self.inner.write();
+        state.absorb_head_pins(&self.head_pin_count);
         let track = state.has_live_snapshots();
         if track {
             let prev = state.data.insert(key.clone(), value);
@@ -424,82 +538,53 @@ impl ReadOnlyStore for MemoryStore {
             return Vec::new();
         }
 
-        let state = self.inner.read();
-        let data = &state.data;
-        let prefix_bytes = key_prefix.map(StorageKey::to_array);
-        let start_bytes = start.map(StorageKey::to_array);
+        with_opt_serialized_bytes(key_prefix, |prefix_bytes| {
+            with_opt_serialized_bytes(start, |start_bytes| {
+                let prefix_upper = PrefixUpperBuf::for_opt_prefix(prefix_bytes);
+                let (lower, upper) =
+                    compute_slice_seek_bounds(prefix_bytes, &prefix_upper, start_bytes, direction);
+                if is_empty_slice_range(lower, upper) {
+                    return Vec::new();
+                }
 
-        let (prefix_lower, prefix_upper) = prefix_bytes
-            .as_deref()
-            .map_or((Bound::Unbounded, Bound::Unbounded), prefix_bounds);
-        let (lower, upper) = match direction {
-            SeekDirection::Forward => {
-                let lower = match (prefix_lower, start_bytes) {
-                    (Bound::Included(p), Some(cursor)) if cursor.as_slice() < p.as_slice() => {
-                        Bound::Included(p)
+                let state = self.inner.read();
+                let range = state.data.range::<[u8], _>((lower, upper));
+                let mut entries = Vec::with_capacity(limit.min(64));
+                match direction {
+                    SeekDirection::Forward => {
+                        for (key, value) in range.take(limit) {
+                            entries.push((
+                                StorageKey::from_bytes(key.as_slice()),
+                                StorageItem::from_bytes(value.clone()),
+                            ));
+                        }
                     }
-                    (_, Some(cursor)) => Bound::Excluded(cursor),
-                    (bound, None) => bound,
-                };
-                (lower, prefix_upper)
-            }
-            SeekDirection::Backward => {
-                let upper = match (prefix_upper, start_bytes) {
-                    (Bound::Excluded(u), Some(cursor)) if u.as_slice() <= cursor.as_slice() => {
-                        Bound::Excluded(u)
+                    SeekDirection::Backward => {
+                        for (key, value) in range.rev().take(limit) {
+                            entries.push((
+                                StorageKey::from_bytes(key.as_slice()),
+                                StorageItem::from_bytes(value.clone()),
+                            ));
+                        }
                     }
-                    (_, Some(cursor)) => Bound::Excluded(cursor),
-                    (bound, None) => bound,
-                };
-                (prefix_lower, upper)
-            }
-        };
-
-        let is_empty_range = match (&lower, &upper) {
-            (Bound::Included(l), Bound::Excluded(u)) => u.as_slice() <= l.as_slice(),
-            (Bound::Excluded(l), Bound::Excluded(u)) => u.as_slice() <= l.as_slice(),
-            (Bound::Included(l), Bound::Included(u)) => u.as_slice() < l.as_slice(),
-            (Bound::Excluded(l), Bound::Included(u)) => u.as_slice() <= l.as_slice(),
-            _ => false,
-        };
-        if is_empty_range {
-            return Vec::new();
-        }
-
-        let range = data.range((lower, upper));
-        match direction {
-            SeekDirection::Forward => range
-                .take(limit)
-                .map(|(key, value)| {
-                    (
-                        StorageKey::from_bytes(key.as_slice()),
-                        StorageItem::from_bytes(value.clone()),
-                    )
-                })
-                .collect(),
-            SeekDirection::Backward => range
-                .rev()
-                .take(limit)
-                .map(|(key, value)| {
-                    (
-                        StorageKey::from_bytes(key.as_slice()),
-                        StorageItem::from_bytes(value.clone()),
-                    )
-                })
-                .collect(),
-        }
+                }
+                entries
+            })
+        })
     }
 }
 
 impl Store for MemoryStore {
     fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
         let (metadata_id, version) = {
-            let mut state = self.inner.write();
-            (state.metadata_id, state.register_snapshot())
+            let state = self.inner.read();
+            self.head_pin_count.fetch_add(1, Ordering::AcqRel);
+            (state.metadata_id, state.version)
         };
         let snapshot = Arc::new(MemorySnapshot::new(
-            Arc::new(self.clone()),
+            self.clone(),
             Arc::clone(&self.inner),
+            Arc::clone(&self.head_pin_count),
             metadata_id,
             version,
         ));
@@ -584,6 +669,7 @@ impl Store for MemoryStore {
         _profiler: Option<&dyn crate::persistence::StoreCommitProfiler>,
     ) -> Option<crate::error::StorageResult<()>> {
         let mut state = self.inner.write();
+        state.absorb_head_pins(&self.head_pin_count);
         let track = state.has_live_snapshots();
         let mut undo = if track {
             Vec::with_capacity(entries.len() + raw_puts.len())
@@ -645,6 +731,7 @@ impl Store for MemoryStore {
         _profiler: Option<&dyn crate::persistence::StoreCommitProfiler>,
     ) -> Option<crate::error::StorageResult<()>> {
         let mut state = self.inner.write();
+        state.absorb_head_pins(&self.head_pin_count);
         let track = state.has_live_snapshots();
         let mut undo = if track {
             Vec::with_capacity(entries.len() + raw_puts.len())
@@ -710,6 +797,56 @@ impl Store for MemoryStore {
         Some(Ok(()))
     }
 
+    fn supports_raw_arena_commit(&self) -> bool {
+        true
+    }
+
+    fn commit_raw_arena_and_deletes(
+        &self,
+        puts: &crate::persistence::data_cache::RawWriteArena,
+        deletes: &[Vec<u8>],
+        _profiler: Option<&dyn crate::persistence::StoreCommitProfiler>,
+    ) -> Option<crate::error::StorageResult<()>> {
+        let mut state = self.inner.write();
+        state.absorb_head_pins(&self.head_pin_count);
+        let track = state.has_live_snapshots();
+        let data = &mut state.data;
+        if track {
+            let mut undo = Vec::with_capacity(puts.len() + deletes.len());
+            for key in deletes {
+                if let Some(prev) = data.remove(key.as_slice()) {
+                    undo.push((key.clone(), Some(prev)));
+                }
+            }
+            for (key, val) in puts.iter() {
+                if let Some(existing) = data.get_mut(key) {
+                    undo.push((key.to_vec(), Some(existing.clone())));
+                    existing.clear();
+                    existing.extend_from_slice(val);
+                } else {
+                    undo.push((key.to_vec(), None));
+                    data.insert(key.to_vec(), val.to_vec());
+                }
+            }
+            state.commit_undo(undo);
+        } else {
+            for key in deletes {
+                data.remove(key.as_slice());
+            }
+            for (key, val) in puts.iter() {
+                if let Some(existing) = data.get_mut(key) {
+                    existing.clear();
+                    existing.extend_from_slice(val);
+                } else {
+                    data.insert(key.to_vec(), val.to_vec());
+                }
+            }
+            state.version = state.version.saturating_add(1);
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Some(Ok(()))
+    }
+
     fn supports_owned_entry_commit(&self) -> bool {
         true
     }
@@ -721,6 +858,7 @@ impl Store for MemoryStore {
         _profiler: Option<&dyn crate::persistence::StoreCommitProfiler>,
     ) -> Option<crate::error::StorageResult<()>> {
         let mut state = self.inner.write();
+        state.absorb_head_pins(&self.head_pin_count);
         let track = state.has_live_snapshots();
         let data = &mut state.data;
         if track {
@@ -792,6 +930,7 @@ impl Store for MemoryStore {
         _profiler: Option<&dyn crate::persistence::StoreCommitProfiler>,
     ) -> Option<crate::error::StorageResult<()>> {
         let mut state = self.inner.write();
+        state.absorb_head_pins(&self.head_pin_count);
         let track = state.has_live_snapshots();
         let mut undo = if track {
             Vec::with_capacity(entries.len() + raw_puts.len() + owned_puts.len() + singletons.len())
@@ -866,6 +1005,7 @@ impl Clone for MemoryStore {
             inner: self.inner.clone(),
             snapshot_handlers: SnapshotHandlers::default(),
             generation: Arc::clone(&self.generation),
+            head_pin_count: Arc::clone(&self.head_pin_count),
         }
     }
 }
@@ -874,6 +1014,7 @@ impl MemoryStore {
     /// Applies a batch of write operations to the underlying store.
     pub fn apply_batch(&self, batch: &std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
         let mut state = self.inner.write();
+        state.absorb_head_pins(&self.head_pin_count);
         let track = state.has_live_snapshots();
         let mut undo = if track {
             Vec::with_capacity(batch.len())
@@ -1144,5 +1285,50 @@ mod tests {
         drop(snap1);
         assert!(store.inner.read().undo_log.is_empty());
         assert!(store.inner.read().snapshot_counts.is_empty());
+        assert_eq!(store.head_pin_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn concurrent_head_pin_snapshots_remain_linearizable_with_commits() {
+        let store = Arc::new(MemoryStore::new());
+        let mut writer_store = (*store).clone();
+        writer_store.put(vec![1], vec![0]).unwrap();
+        writer_store.put(vec![2], vec![0]).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            let stop_flag = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                b.wait();
+                let mut checks = 0u64;
+                while !stop_flag.load(Ordering::Relaxed) || checks < 64 {
+                    let snap = s.snapshot();
+                    let v1 = snap.try_get_bytes(&[1]).unwrap()[0];
+                    let v2 = snap.try_get_bytes(&[2]).unwrap()[0];
+                    assert_eq!(v1, v2, "snapshot observed torn commit");
+                    checks += 1;
+                }
+                checks
+            }));
+        }
+
+        barrier.wait();
+        for round in 1u8..=200 {
+            let mut batch = BTreeMap::new();
+            batch.insert(vec![1], Some(vec![round]));
+            batch.insert(vec![2], Some(vec![round]));
+            store.apply_batch(&batch);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for handle in readers {
+            assert!(handle.join().unwrap() >= 64);
+        }
+        assert!(store.inner.read().undo_log.is_empty());
+        assert!(store.inner.read().snapshot_counts.is_empty());
+        assert_eq!(store.head_pin_count.load(Ordering::Acquire), 0);
     }
 }

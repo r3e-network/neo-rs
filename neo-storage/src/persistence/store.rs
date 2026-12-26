@@ -418,6 +418,25 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
         self.commit_tracked_and_raw_entries(entries, &raw_puts, profiler)
     }
 
+    /// Returns `true` when [`Self::commit_raw_arena_and_deletes`] is implemented
+    /// for atomic zero-copy commits of a [`RawWriteArena`](super::data_cache::RawWriteArena)
+    /// plus raw key deletions (deletes applied before puts, last-write-wins).
+    fn supports_raw_arena_commit(&self) -> bool {
+        false
+    }
+
+    /// Atomically commits `deletes` followed by `puts` directly from a contiguous
+    /// [`RawWriteArena`](super::data_cache::RawWriteArena) without allocating
+    /// per-entry `Vec<u8>` wrappers. Safe for both in-memory and fallible disk backends.
+    fn commit_raw_arena_and_deletes(
+        &self,
+        _puts: &super::data_cache::RawWriteArena,
+        _deletes: &[Vec<u8>],
+        _profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<crate::error::StorageResult<()>> {
+        None
+    }
+
     /// Returns `true` when [`Self::commit_owned_entry_changes`] can take
     /// ownership of drained modified entries and complete the commit without
     /// fail. Only enabled for backends whose direct commit is infallible.

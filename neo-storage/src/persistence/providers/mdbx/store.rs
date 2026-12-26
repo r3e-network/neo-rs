@@ -699,6 +699,94 @@ impl MdbxStore {
 
         self.commit_sorted_mutations_locked(cold_indices, val_buf, &mutations, false, profiler)
     }
+
+    fn commit_raw_arena_and_deletes_impl(
+        &self,
+        puts: &crate::persistence::data_cache::RawWriteArena,
+        deletes: &[Vec<u8>],
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> StorageResult<()> {
+        let total_len = puts.len() + deletes.len();
+        if total_len == 0 {
+            return Ok(());
+        }
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+
+        let mut scratch = self.write_lock.lock();
+        let CommitScratch {
+            val_buf,
+            cold_indices,
+            spans,
+            ..
+        } = &mut *scratch;
+        spans.clear();
+        spans.reserve(total_len);
+
+        // Push deletes first, then puts: stable sort preserves last-write-wins so a
+        // put overrides a delete for the same key (e.g., PathTrie recreated path).
+        for key in deletes {
+            spans.push(TrackedSpan {
+                key: SpanKeySource::DirectSlice {
+                    ptr: key.as_ptr(),
+                    len: key.len(),
+                },
+                value_len: 0,
+                value_ptr: None,
+            });
+        }
+        for (k, v) in puts.iter() {
+            spans.push(TrackedSpan {
+                key: SpanKeySource::DirectSlice {
+                    ptr: k.as_ptr(),
+                    len: k.len(),
+                },
+                value_len: v.len(),
+                value_ptr: Some(v.as_ptr()),
+            });
+        }
+
+        let span_key = |span: &TrackedSpan| -> &[u8] {
+            match span.key {
+                SpanKeySource::DirectSlice { ptr, len } => {
+                    if len == 0 {
+                        &[]
+                    } else {
+                        // SAFETY: `puts` and `deletes` remain immutably borrowed for this frame.
+                        unsafe { std::slice::from_raw_parts(ptr, len) }
+                    }
+                }
+                SpanKeySource::KeyArena { .. } => unreachable!("only DirectSlice spans pushed"),
+            }
+        };
+
+        spans.sort_by(|lhs, rhs| span_key(lhs).cmp(span_key(rhs)));
+
+        let mut mutations: smallvec::SmallVec<[(&[u8], Option<&[u8]>); 64]> =
+            smallvec::SmallVec::with_capacity(spans.len());
+        for span in spans.iter() {
+            let key_slice = span_key(span);
+            let val_opt = span.value_ptr.map(|ptr| {
+                if span.value_len == 0 {
+                    &[][..]
+                } else {
+                    // SAFETY: Every pointer originates from `&[u8]` inside `puts` alive for this frame.
+                    unsafe { std::slice::from_raw_parts(ptr, span.value_len) }
+                }
+            });
+            if let Some((last_key, last_val)) = mutations.last_mut()
+                && *last_key == key_slice
+            {
+                *last_val = val_opt;
+            } else {
+                mutations.push((key_slice, val_opt));
+            }
+        }
+        spans.clear();
+
+        self.commit_sorted_mutations_locked(cold_indices, val_buf, &mutations, false, profiler)
+    }
 }
 
 impl WriteStore<Vec<u8>, Vec<u8>> for MdbxStore {
@@ -1146,6 +1234,19 @@ impl Store for MdbxStore {
             singletons,
             profiler,
         ))
+    }
+
+    fn supports_raw_arena_commit(&self) -> bool {
+        true
+    }
+
+    fn commit_raw_arena_and_deletes(
+        &self,
+        puts: &crate::persistence::data_cache::RawWriteArena,
+        deletes: &[Vec<u8>],
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<StorageResult<()>> {
+        Some(self.commit_raw_arena_and_deletes_impl(puts, deletes, profiler))
     }
 
     fn mdbx_stats(&self) -> Option<MdbxEnvStats> {

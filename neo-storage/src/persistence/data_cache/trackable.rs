@@ -102,6 +102,55 @@ pub fn live_storage_item(item: StorageItem) -> LiveStorageItem {
     Arc::new(RwLock::new(item))
 }
 
+/// Storage item yielded by [`crate::persistence::PersistenceDataCache::capture_live_overlay_snapshot`]
+/// and paged iterators.
+///
+/// Innermost tracked cache entries expose a shared [`LiveStorageItem`] so subsequent
+/// in-place `Put` mutations remain visible to open iterators (C# `DataCache.Seek` parity).
+/// Ancestor layers, staged raw arenas, and backing-store rows are immutable clones and
+/// avoid allocating an orphan `Arc<RwLock<StorageItem>>`.
+#[derive(Clone, Debug)]
+pub enum OverlayStorageItem {
+    /// Live mutable cell shared with the active overlay dictionary.
+    Live(LiveStorageItem),
+    /// Immutable owned storage item snapshot (zero lock/Arc overhead).
+    Owned(StorageItem),
+}
+
+impl OverlayStorageItem {
+    /// Borrows the raw storage value bytes without unnecessary cloning or locking.
+    #[inline]
+    pub fn with_value_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Self::Live(cell) => {
+                let guard = cell.read();
+                f(guard.value_bytes().as_ref())
+            }
+            Self::Owned(item) => f(item.value_bytes().as_ref()),
+        }
+    }
+
+    /// Returns a cloned [`StorageItem`] snapshot of the current value.
+    #[inline]
+    #[must_use]
+    pub fn clone_storage_item(&self) -> StorageItem {
+        match self {
+            Self::Live(cell) => cell.read().clone(),
+            Self::Owned(item) => item.clone(),
+        }
+    }
+
+    /// Returns an owned copy of the raw value bytes.
+    #[inline]
+    #[must_use]
+    pub fn to_value(&self) -> Vec<u8> {
+        match self {
+            Self::Live(cell) => cell.read().to_value(),
+            Self::Owned(item) => item.to_value(),
+        }
+    }
+}
+
 /// Fast SwissTable hasher mixing integer fields and `xxh3_64_with_seed` byte slices
 /// using a per-process random seed so attacker-controlled keys cannot cause HashDoS.
 #[derive(Clone, Copy, Default)]
@@ -257,6 +306,16 @@ impl RawWriteArena {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.spans.clear();
+    }
+
+    /// Truncates staged pairs back to `len`, discarding trailing spans and bytes.
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.spans.len() {
+            let byte_len = self.spans[len].0;
+            self.spans.truncate(len);
+            self.bytes.truncate(byte_len);
+        }
     }
 
     /// Reserves space for additional entries and approximate total bytes.

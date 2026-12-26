@@ -218,6 +218,12 @@ impl StorageKey {
         self.id
     }
 
+    #[must_use]
+    #[inline]
+    pub(crate) const fn is_short_raw(&self) -> bool {
+        self.is_short_raw
+    }
+
     /// Returns the key suffix.
     #[must_use]
     #[inline]

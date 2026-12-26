@@ -1,7 +1,7 @@
 //! StorageIterator - matches C# Neo.SmartContract.Iterators.StorageIterator exactly
 
 use neo_primitives::FindOptions;
-use neo_storage::persistence::{LiveStorageItem, PersistenceDataCache, live_storage_item};
+use neo_storage::persistence::{OverlayStorageItem, PersistenceDataCache};
 use neo_storage::{SeekDirection, StorageItem, StorageKey};
 use neo_vm::binary_serializer::BinarySerializer;
 use neo_vm::{ExecutionEngineLimits, StackItem};
@@ -48,7 +48,7 @@ struct LazyFindQuery {
 struct PagedLiveCursor {
     prefix_key: StorageKey,
     direction: SeekDirection,
-    overlay: VecDeque<(StorageKey, Option<LiveStorageItem>)>,
+    overlay: VecDeque<(StorageKey, Option<OverlayStorageItem>)>,
     store_page: VecDeque<(StorageKey, StorageItem)>,
     page_size: usize,
     start_inclusive: Option<StorageKey>,
@@ -85,7 +85,7 @@ impl PagedLiveCursor {
     fn next_entry(
         &mut self,
         snapshot: &PersistenceDataCache,
-    ) -> Option<(StorageKey, LiveStorageItem)> {
+    ) -> Option<(StorageKey, OverlayStorageItem)> {
         loop {
             self.refill_page(snapshot);
             let overlay_head = self.overlay.front();
@@ -99,7 +99,7 @@ impl PagedLiveCursor {
                     match ord {
                         std::cmp::Ordering::Less => {
                             let (k, item) = self.store_page.pop_front().expect("checked front");
-                            return Some((k, live_storage_item(item)));
+                            return Some((k, OverlayStorageItem::Owned(item)));
                         }
                         std::cmp::Ordering::Greater => {
                             let (k, opt_cell) = self.overlay.pop_front().expect("checked front");
@@ -118,7 +118,7 @@ impl PagedLiveCursor {
                 }
                 (Some(_), None) => {
                     let (k, item) = self.store_page.pop_front().expect("checked front");
-                    return Some((k, live_storage_item(item)));
+                    return Some((k, OverlayStorageItem::Owned(item)));
                 }
                 (None, Some(_)) => {
                     let (k, opt_cell) = self.overlay.pop_front().expect("checked front");
@@ -136,13 +136,13 @@ impl PagedLiveCursor {
 #[derive(Debug)]
 pub struct StorageIterator {
     /// Materialized entries holding live tracked item cells where applicable
-    items: Vec<(StorageKey, LiveStorageItem)>,
+    items: Vec<(StorageKey, OverlayStorageItem)>,
     /// Deferred query evaluated on first `next()` (C# lazy `IEnumerable` parity)
     lazy_query: Option<LazyFindQuery>,
     /// Bounded streaming cursor active on seek-capable backing stores (MDBX / MemoryStore)
     paged: Option<PagedLiveCursor>,
     /// Current entry yielded by `paged` streaming cursor
-    paged_current: Option<(StorageKey, LiveStorageItem)>,
+    paged_current: Option<(StorageKey, OverlayStorageItem)>,
     /// Number of entries yielded so far by `paged`
     paged_yielded: usize,
     /// Live snapshot backing deferred materialization and paged streaming
@@ -154,7 +154,7 @@ pub struct StorageIterator {
     /// Current position (for materialized / fallback iteration)
     current: Option<usize>,
     /// Final yielded entry retained when `try_next()` reaches end-of-stream (C# `Current`).
-    last_entry: Option<(StorageKey, LiveStorageItem)>,
+    last_entry: Option<(StorageKey, OverlayStorageItem)>,
     /// Prefix length to remove
     prefix_length: usize,
     /// Find options
@@ -170,12 +170,12 @@ impl StorageIterator {
         prefix_length: usize,
         options: FindOptions,
     ) -> Self {
-        let live_items = items
+        let overlay_items = items
             .into_iter()
-            .map(|(k, v)| (k, live_storage_item(v)))
+            .map(|(k, v)| (k, OverlayStorageItem::Owned(v)))
             .collect();
         Self {
-            items: live_items,
+            items: overlay_items,
             lazy_query: None,
             paged: None,
             paged_current: None,
@@ -320,14 +320,17 @@ impl StorageIterator {
         }
 
         let iter = snapshot.find_live_items(Some(&prefix_key), query.direction);
-        let entries: Vec<(StorageKey, LiveStorageItem)> = match &query.start_suffix {
+        let entries: Vec<(StorageKey, OverlayStorageItem)> = match &query.start_suffix {
             Some(start_suffix) => iter
                 .filter(|(key, _)| match query.direction {
                     SeekDirection::Forward => key.suffix() >= start_suffix.as_slice(),
                     SeekDirection::Backward => key.suffix() <= start_suffix.as_slice(),
                 })
+                .map(|(k, cell)| (k, OverlayStorageItem::Live(cell)))
                 .collect(),
-            None => iter.collect(),
+            None => iter
+                .map(|(k, cell)| (k, OverlayStorageItem::Live(cell)))
+                .collect(),
         };
         self.items = entries;
         if track_rw {
@@ -414,7 +417,7 @@ impl StorageIterator {
     fn value_with_bytes_for_entry(
         &self,
         key: &StorageKey,
-        cell: Option<&LiveStorageItem>,
+        cell: Option<&OverlayStorageItem>,
         owned_raw: Option<Vec<u8>>,
         limits: &ExecutionEngineLimits,
     ) -> Result<(StackItem, i64), String> {
@@ -448,28 +451,20 @@ impl StorageIterator {
         let mut value_item = if self.options.contains(FindOptions::DeserializeValues) {
             let (item, bytes_read) = match owned_raw.as_deref() {
                 Some(bytes) => BinarySerializer::deserialize_with_bytes_read(bytes, limits, None)?,
-                None => {
-                    let guard = cell
-                        .expect("cell must be present when owned_raw is None")
-                        .read();
-                    BinarySerializer::deserialize_with_bytes_read(
-                        guard.value_bytes().as_ref(),
-                        limits,
-                        None,
-                    )?
-                }
+                None => cell
+                    .expect("cell must be present when owned_raw is None")
+                    .with_value_bytes(|bytes| {
+                        BinarySerializer::deserialize_with_bytes_read(bytes, limits, None)
+                    })?,
             };
             bytes_deserialized = bytes_read;
             item
         } else {
             match owned_raw {
                 Some(bytes) => StackItem::from_byte_string(bytes),
-                None => {
-                    let guard = cell
-                        .expect("cell must be present when owned_raw is None")
-                        .read();
-                    StackItem::from_byte_string(guard.value_bytes().as_ref())
-                }
+                None => cell
+                    .expect("cell must be present when owned_raw is None")
+                    .with_value_bytes(|bytes| StackItem::from_byte_string(bytes)),
             }
         };
 
@@ -527,7 +522,7 @@ impl StorageIterator {
                 let mut found = None;
                 while let Some((key, cell)) = cursor.next_entry(snapshot) {
                     if let Some(transform) = self.transform.as_ref() {
-                        let live_item = cell.read().clone();
+                        let live_item = cell.clone_storage_item();
                         match (transform.0)(key.clone(), live_item) {
                             Ok(Some((mapped_key, mapped_item))) => {
                                 found = Some((key, cell, Some((mapped_key, mapped_item))));
@@ -566,7 +561,7 @@ impl StorageIterator {
             let mut next_idx = self.current.map_or(0, |idx| idx + 1);
             while next_idx < self.items.len() {
                 let (key, cell) = &self.items[next_idx];
-                let live_item = cell.read().clone();
+                let live_item = cell.clone_storage_item();
                 if let Some((mapped_key, mapped_item)) = (transform.0)(key.clone(), live_item)? {
                     self.current = Some(next_idx);
                     self.current_mapped = Some((mapped_key, mapped_item));

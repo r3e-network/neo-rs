@@ -77,7 +77,7 @@ impl PersistenceDataCache {
         let (observed_generation, store_token, benefits_from_prewarm) = match &backing {
             StoreBacking::Store(store) => (store.state_generation(), store.store_token(), false),
             StoreBacking::Snapshot(snapshot) => (
-                snapshot.store().state_generation(),
+                snapshot.state_generation(),
                 snapshot.store_token(),
                 snapshot.benefits_from_prewarm(),
             ),
@@ -315,22 +315,29 @@ impl PersistenceDataCache {
                 Some(store.seek_limited(prefix, start, direction, limit))
             }
             Some(StoreBacking::Snapshot(snapshot)) => {
-                let prefix_bytes = prefix.map(|key| key.as_bytes().into_owned());
-                let start_bytes = start.map(|key| key.as_bytes().into_owned());
-                Some(
+                if let Some(rows) =
+                    snapshot.seek_limited_storage_keys(prefix, start, direction, limit)
+                {
+                    return Some(rows);
+                }
+                let run = |p: Option<&[u8]>, s: Option<&[u8]>| {
                     snapshot
-                        .seek_limited_bytes(
-                            prefix_bytes.as_deref(),
-                            start_bytes.as_deref(),
-                            direction,
-                            limit,
-                        )
+                        .seek_limited_bytes(p, s, direction, limit)
                         .into_iter()
                         .map(|(key, value)| {
                             (StorageKey::from_bytes(&key), StorageItem::from_bytes(value))
                         })
-                        .collect(),
-                )
+                        .collect()
+                };
+                let rows = match (prefix, start) {
+                    (Some(pk), Some(sk)) => pk.with_serialized_bytes(|pb| {
+                        sk.with_serialized_bytes(|sb| run(Some(pb), Some(sb)))
+                    }),
+                    (Some(pk), None) => pk.with_serialized_bytes(|pb| run(Some(pb), None)),
+                    (None, Some(sk)) => sk.with_serialized_bytes(|sb| run(None, Some(sb))),
+                    (None, None) => run(None, None),
+                };
+                Some(rows)
             }
             Some(StoreBacking::Callbacks(cb)) => cb
                 .store_seek

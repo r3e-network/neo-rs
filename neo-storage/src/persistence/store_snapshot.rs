@@ -3,7 +3,7 @@ use super::{
     write_store::WriteStore,
 };
 use crate::error::StorageError;
-use crate::types::SeekDirection;
+use crate::types::{SeekDirection, StorageItem, StorageKey};
 use std::sync::Arc;
 
 /// Result type for snapshot commit operations.
@@ -91,6 +91,12 @@ pub trait StoreSnapshot:
     /// Get the underlying store
     fn store(&self) -> Arc<dyn Store>;
 
+    /// Returns the underlying store's monotonic state generation without
+    /// requiring callers to clone an `Arc<dyn Store>`.
+    fn state_generation(&self) -> u64 {
+        self.store().state_generation()
+    }
+
     /// Scans at most `limit` raw entries inside `key_prefix`, starting strictly
     /// after (forward) or before (backward) `start`.
     fn seek_limited_bytes(
@@ -126,6 +132,22 @@ pub trait StoreSnapshot:
             }
         }
         entries
+    }
+
+    /// Scans at most `limit` decoded `(StorageKey, StorageItem)` entries inside
+    /// `key_prefix`, starting strictly after (forward) or before (backward) `start`.
+    ///
+    /// Backends that can decode directly from borrowed storage slices override this
+    /// to avoid allocating intermediate raw `(Vec<u8>, Vec<u8>)` key buffers.
+    fn seek_limited_storage_keys(
+        &self,
+        key_prefix: Option<&StorageKey>,
+        start: Option<&StorageKey>,
+        direction: SeekDirection,
+        limit: usize,
+    ) -> Option<Vec<(StorageKey, StorageItem)>> {
+        let _ = (key_prefix, start, direction, limit);
+        None
     }
 
     /// Scan one bounded reverse page, strictly before `before`, returning only

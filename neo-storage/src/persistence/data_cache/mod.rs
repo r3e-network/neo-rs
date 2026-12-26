@@ -9,6 +9,6 @@ pub use cache::{
 };
 pub(crate) use cache::{StoreFindFn, StoreGetFn};
 pub use trackable::{
-    DataCacheConfig, DataCacheError, DataCacheResult, LiveStorageItem, RawWriteArena, Trackable,
-    TrackableEntry, live_storage_item,
+    DataCacheConfig, DataCacheError, DataCacheResult, LiveStorageItem, OverlayStorageItem,
+    RawWriteArena, Trackable, TrackableEntry, live_storage_item,
 };

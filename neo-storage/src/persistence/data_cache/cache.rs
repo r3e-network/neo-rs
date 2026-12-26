@@ -1,7 +1,8 @@
 use super::storage_watch::log_watched_storage_event;
 use super::trackable::{
-    DataCacheConfig, DataCacheError, DataCacheResult, InnerState, LiveStorageItem, RawWriteArena,
-    RawWriteIndex, SharedCacheState, Trackable, live_storage_item,
+    DataCacheConfig, DataCacheError, DataCacheResult, InnerState, LiveStorageItem,
+    OverlayStorageItem, RawWriteArena, RawWriteIndex, SharedCacheState, Trackable,
+    live_storage_item,
 };
 use crate::persistence::hot_key_cache::{
     HOT_KEY_CACHE_SHARDS, HotKeyCache, HotKeyCacheStatsSnapshot,
@@ -185,6 +186,17 @@ impl std::fmt::Debug for PersistenceDataCache {
 fn key_matches_prefix(key: &StorageKey, prefix: Option<&[u8]>) -> bool {
     // An absent prefix matches every key.
     prefix.is_none_or(|prefix| key.starts_with_serialized(prefix))
+}
+
+#[inline]
+fn key_matches_storage_prefix(key: &StorageKey, prefix: Option<&StorageKey>) -> bool {
+    let Some(p) = prefix else {
+        return true;
+    };
+    if !key.is_short_raw() && !p.is_short_raw() {
+        return key.id == p.id && key.suffix().starts_with(p.suffix());
+    }
+    p.with_serialized_bytes(|prefix_bytes| key.starts_with_serialized(prefix_bytes))
 }
 
 fn visible_trackable_item(trackable: &Trackable) -> Option<StorageItem> {

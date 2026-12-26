@@ -1,17 +1,20 @@
-use super::memory_store::{MemoryStore, MemoryStoreState, bounded_reverse_range, prefix_bounds};
+use super::memory_store::{
+    MemoryStore, MemoryStoreState, PrefixUpperBuf, bounded_reverse_range,
+    compute_slice_seek_bounds, is_empty_slice_range, prefix_bounds, with_opt_serialized_bytes,
+};
 use crate::persistence::{
     read_only_store::ReadOnlyStoreGeneric,
     store::Store,
     store_snapshot::{RawScanRows, StoreSnapshot, finish_filtered_page},
     write_store::WriteStore,
 };
-use crate::types::SeekDirection;
+use crate::types::{SeekDirection, StorageItem, StorageKey};
 use parking_lot::RwLock;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
 /// On-chain write operations on a snapshot cannot be concurrent.
 type WriteBatch = RwLock<BTreeMap<Vec<u8>, Option<Vec<u8>>>>;
@@ -233,11 +236,13 @@ fn collect_sorted_range(
 
 /// Point-in-time writable snapshot over a [`MemoryStore`].
 pub struct MemorySnapshot {
-    store: Arc<dyn Store>,
+    store: MemoryStore,
     state: Arc<RwLock<MemoryStoreState>>,
+    head_pin_count: Arc<AtomicUsize>,
     metadata_id: usize,
     version: u64,
     pin_released: AtomicBool,
+    has_writes: AtomicBool,
     write_batch: WriteBatch,
 }
 
@@ -266,23 +271,29 @@ impl Drop for MemorySnapshot {
 impl MemorySnapshot {
     /// Creates a new MemorySnapshot pinned at `version`.
     pub(super) fn new(
-        store: Arc<dyn Store>,
+        store: MemoryStore,
         state: Arc<RwLock<MemoryStoreState>>,
+        head_pin_count: Arc<AtomicUsize>,
         metadata_id: usize,
         version: u64,
     ) -> Self {
         Self {
             store,
             state,
+            head_pin_count,
             metadata_id,
             version,
             pin_released: AtomicBool::new(false),
+            has_writes: AtomicBool::new(false),
             write_batch: RwLock::new(BTreeMap::new()),
         }
     }
 
     /// Gets the number of items in the write batch.
     pub fn write_batch_length(&self) -> usize {
+        if !self.has_writes.load(AtomicOrdering::Acquire) {
+            return 0;
+        }
         self.write_batch.read().len()
     }
 }
@@ -341,11 +352,13 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MemorySnapshot {
 impl WriteStore<Vec<u8>, Vec<u8>> for MemorySnapshot {
     fn delete(&mut self, key: Vec<u8>) -> crate::error::StorageResult<()> {
         self.write_batch.write().insert(key, None);
+        self.has_writes.store(true, AtomicOrdering::Release);
         Ok(())
     }
 
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> crate::error::StorageResult<()> {
         self.write_batch.write().insert(key, Some(value));
+        self.has_writes.store(true, AtomicOrdering::Release);
         Ok(())
     }
 }
@@ -355,7 +368,7 @@ impl StoreSnapshot for MemorySnapshot {
         if self.metadata_id == 0
             || matches!(self.version, 0 | u64::MAX)
             || self.pin_released.load(AtomicOrdering::Acquire)
-            || !self.write_batch.read().is_empty()
+            || self.has_writes.load(AtomicOrdering::Acquire)
         {
             return None;
         }
@@ -369,7 +382,9 @@ impl StoreSnapshot for MemorySnapshot {
     }
 
     fn try_get_bytes(&self, key: &[u8]) -> Option<Vec<u8>> {
-        if let Some(batch_value) = self.write_batch.read().get(key) {
+        if self.has_writes.load(AtomicOrdering::Acquire)
+            && let Some(batch_value) = self.write_batch.read().get(key)
+        {
             return batch_value.clone();
         }
         let state = self.state.read();
@@ -381,7 +396,7 @@ impl StoreSnapshot for MemorySnapshot {
     }
 
     fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
-        {
+        if self.has_writes.load(AtomicOrdering::Acquire) {
             let batch = self.write_batch.read();
             if let Some(batch_value) = batch.get(key) {
                 return match batch_value.as_deref() {
@@ -410,6 +425,21 @@ impl StoreSnapshot for MemorySnapshot {
     fn try_multi_get_bytes(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
         if keys.is_empty() {
             return Vec::new();
+        }
+        if !self.has_writes.load(AtomicOrdering::Acquire) {
+            let state = self.state.read();
+            let latest = self.version >= state.version;
+            let mut out = Vec::with_capacity(keys.len());
+            if latest {
+                for &key in keys {
+                    out.push(state.data.get(key).cloned());
+                }
+            } else {
+                for &key in keys {
+                    out.push(state.get_at_version(self.version, key));
+                }
+            }
+            return out;
         }
         let batch = self.write_batch.read();
         let state = self.state.read();
@@ -450,6 +480,38 @@ impl StoreSnapshot for MemorySnapshot {
             return Vec::new();
         }
 
+        let has_writes = self.has_writes.load(AtomicOrdering::Acquire);
+        let state = self.state.read();
+        if self.version >= state.version && !has_writes {
+            let prefix_upper = PrefixUpperBuf::for_opt_prefix(key_prefix);
+            let (lower, upper) =
+                compute_slice_seek_bounds(key_prefix, &prefix_upper, start, direction);
+            if is_empty_slice_range(lower, upper) {
+                return Vec::new();
+            }
+            let cap = if limit == usize::MAX {
+                0
+            } else {
+                limit.min(64)
+            };
+            let mut entries = Vec::with_capacity(cap);
+            let range = state.data.range::<[u8], _>((lower, upper));
+            match direction {
+                SeekDirection::Forward => {
+                    for (k, v) in range.take(limit) {
+                        entries.push((k.clone(), v.clone()));
+                    }
+                }
+                SeekDirection::Backward => {
+                    for (k, v) in range.rev().take(limit) {
+                        entries.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            return entries;
+        }
+
+        let batch = self.write_batch.read();
         let (prefix_lower, prefix_upper) =
             key_prefix.map_or((Bound::Unbounded, Bound::Unbounded), prefix_bounds);
         let (lower, upper) = match direction {
@@ -475,9 +537,71 @@ impl StoreSnapshot for MemorySnapshot {
             }
         };
 
-        let state = self.state.read();
-        let batch = self.write_batch.read();
         collect_sorted_range(&state, self.version, &batch, lower, upper, direction, limit)
+    }
+
+    fn seek_limited_storage_keys(
+        &self,
+        key_prefix: Option<&StorageKey>,
+        start: Option<&StorageKey>,
+        direction: SeekDirection,
+        limit: usize,
+    ) -> Option<Vec<(StorageKey, StorageItem)>> {
+        if limit == 0 {
+            return Some(Vec::new());
+        }
+
+        with_opt_serialized_bytes(key_prefix, |prefix_bytes| {
+            with_opt_serialized_bytes(start, |start_bytes| {
+                let has_writes = self.has_writes.load(AtomicOrdering::Acquire);
+                let state = self.state.read();
+                if self.version >= state.version && !has_writes {
+                    let prefix_upper = PrefixUpperBuf::for_opt_prefix(prefix_bytes);
+                    let (lower, upper) = compute_slice_seek_bounds(
+                        prefix_bytes,
+                        &prefix_upper,
+                        start_bytes,
+                        direction,
+                    );
+                    if is_empty_slice_range(lower, upper) {
+                        return Some(Vec::new());
+                    }
+                    let cap = if limit == usize::MAX {
+                        0
+                    } else {
+                        limit.min(64)
+                    };
+                    let mut entries = Vec::with_capacity(cap);
+                    let range = state.data.range::<[u8], _>((lower, upper));
+                    match direction {
+                        SeekDirection::Forward => {
+                            for (k, v) in range.take(limit) {
+                                entries.push((
+                                    StorageKey::from_bytes(k.as_slice()),
+                                    StorageItem::from_bytes(v.clone()),
+                                ));
+                            }
+                        }
+                        SeekDirection::Backward => {
+                            for (k, v) in range.rev().take(limit) {
+                                entries.push((
+                                    StorageKey::from_bytes(k.as_slice()),
+                                    StorageItem::from_bytes(v.clone()),
+                                ));
+                            }
+                        }
+                    }
+                    return Some(entries);
+                }
+                drop(state);
+                Some(
+                    self.seek_limited_bytes(prefix_bytes, start_bytes, direction, limit)
+                        .into_iter()
+                        .map(|(k, v)| (StorageKey::from_bytes(&k), StorageItem::from_bytes(v)))
+                        .collect(),
+                )
+            })
+        })
     }
 
     fn seek_filtered_backward_bytes(
@@ -489,9 +613,9 @@ impl StoreSnapshot for MemorySnapshot {
     ) -> (RawScanRows, bool) {
         // A cursor within the prefix gives a borrowed, exact BTreeMap range.
         // Keep historical and dirty views on the regular overlay merge.
-        if before.starts_with(prefix) {
+        if before.starts_with(prefix) && !self.has_writes.load(AtomicOrdering::Acquire) {
             let state = self.state.read();
-            if self.version >= state.version && self.write_batch.read().is_empty() {
+            if self.version >= state.version {
                 let bounds = (Bound::Included(prefix), Bound::Excluded(before.as_slice()));
                 let mut rows = Vec::new();
                 let mut last = None;
@@ -524,23 +648,33 @@ impl StoreSnapshot for MemorySnapshot {
     }
 
     fn store(&self) -> Arc<dyn Store> {
-        self.store.clone()
+        Arc::new(self.store.clone())
+    }
+
+    fn state_generation(&self) -> u64 {
+        self.store.state_generation()
     }
 
     fn release_read_pin(&self) {
         if !self.pin_released.swap(true, AtomicOrdering::AcqRel) {
+            let state = self.state.read();
+            if self.version == state.version {
+                self.head_pin_count.fetch_sub(1, AtomicOrdering::AcqRel);
+                return;
+            }
+            drop(state);
             self.state.write().release_snapshot(self.version);
         }
     }
 
     fn try_commit(&mut self) -> crate::persistence::store_snapshot::SnapshotCommitResult {
-        {
-            let batch = self.write_batch.read();
-            if let Some(mem) = self.store.as_any().downcast_ref::<MemoryStore>() {
-                mem.apply_batch(&batch);
-            }
+        if self.has_writes.swap(false, AtomicOrdering::AcqRel) {
+            let mut batch = self.write_batch.write();
+            self.store.apply_batch(&batch);
+            batch.clear();
+        } else {
+            self.store.apply_batch(&BTreeMap::new());
         }
-        self.write_batch.write().clear();
         Ok(())
     }
 }

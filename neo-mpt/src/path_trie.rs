@@ -189,14 +189,14 @@ where
         self.root
     }
 
-    /// Flushes all dirty `[0xf1, path...]` nodes and deletions directly into
-    /// caller-owned raw store entry buffers prefixed by `key_prefix` (e.g.
-    /// `[STATE_ROOT_STORAGE_ID(4), PREFIX_TRIE_NODE(1)]`), bypassing store
-    /// snapshot staging and `StorageKey`/`StorageItem` boxing.
-    pub fn flush_dirty_into_raw_entries(
+    /// Flushes all dirty `[0xf1, path...]` nodes and deletions by invoking
+    /// `on_entry(full_key, None)` for deletes followed by `on_entry(full_key, Some(encoded_val))`
+    /// for puts with stack-assembled keys (`key_prefix || [0xf1, path...]`),
+    /// eliminating per-node `Vec<u8>` heap allocations.
+    pub fn flush_dirty_with(
         &mut self,
         key_prefix: &[u8],
-        entries_out: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        mut on_entry: impl FnMut(&[u8], Option<&[u8]>),
     ) -> MptResult<UInt256> {
         let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::Commit);
         self.encoded_writes.clear();
@@ -216,22 +216,54 @@ where
             self.root.hash()
         };
 
-        entries_out.reserve(self.pending_deletes.len() + self.encoded_writes.len());
+        let mut stack_key = [0u8; 128];
+        let mut heap_key = Vec::new();
         for path in self.pending_deletes.drain() {
-            let mut key = Vec::with_capacity(key_prefix.len() + 1 + path.len());
-            key.extend_from_slice(key_prefix);
-            key.push(PATH_NODE_KEY_PREFIX);
-            key.extend_from_slice(&path);
-            entries_out.push((key, None));
+            let total = key_prefix.len() + 1 + path.len();
+            if total <= stack_key.len() {
+                stack_key[..key_prefix.len()].copy_from_slice(key_prefix);
+                stack_key[key_prefix.len()] = PATH_NODE_KEY_PREFIX;
+                stack_key[key_prefix.len() + 1..total].copy_from_slice(&path);
+                on_entry(&stack_key[..total], None);
+            } else {
+                heap_key.clear();
+                heap_key.reserve(total);
+                heap_key.extend_from_slice(key_prefix);
+                heap_key.push(PATH_NODE_KEY_PREFIX);
+                heap_key.extend_from_slice(&path);
+                on_entry(&heap_key, None);
+            }
         }
         for (mpt_key, encoded_val) in self.encoded_writes.iter() {
-            let mut key = Vec::with_capacity(key_prefix.len() + mpt_key.len());
-            key.extend_from_slice(key_prefix);
-            key.extend_from_slice(mpt_key);
-            entries_out.push((key, Some(encoded_val.to_vec())));
+            let total = key_prefix.len() + mpt_key.len();
+            if total <= stack_key.len() {
+                stack_key[..key_prefix.len()].copy_from_slice(key_prefix);
+                stack_key[key_prefix.len()..total].copy_from_slice(mpt_key);
+                on_entry(&stack_key[..total], Some(encoded_val));
+            } else {
+                heap_key.clear();
+                heap_key.reserve(total);
+                heap_key.extend_from_slice(key_prefix);
+                heap_key.extend_from_slice(mpt_key);
+                on_entry(&heap_key, Some(encoded_val));
+            }
         }
         self.encoded_writes.clear();
         Ok(root_hash)
+    }
+
+    /// Flushes all dirty `[0xf1, path...]` nodes and deletions directly into
+    /// caller-owned raw store entry buffers prefixed by `key_prefix` (e.g.
+    /// `[STATE_ROOT_STORAGE_ID(4), PREFIX_TRIE_NODE(1)]`), bypassing store
+    /// snapshot staging and `StorageKey`/`StorageItem` boxing.
+    pub fn flush_dirty_into_raw_entries(
+        &mut self,
+        key_prefix: &[u8],
+        entries_out: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) -> MptResult<UInt256> {
+        self.flush_dirty_with(key_prefix, |key, val| {
+            entries_out.push((key.to_vec(), val.map(<[u8]>::to_vec)));
+        })
     }
 
     /// Attaches an optional bounded compact-node cache used when resolving
