@@ -1614,6 +1614,7 @@ fn handle_exec_blocks(req: &Value, rt: &Runtime) -> Value {
     };
 
     if mode == "batch" {
+        system.set_execution_mode(ExecutionMode::Auto);
         let execs: Vec<ExecutionBlock> = built_blocks.iter().map(|(_, eb)| eb.clone()).collect();
         if let Err(e) = system.persist_block_batch(execs) {
             let _ = rt.block_on(system.shutdown());
