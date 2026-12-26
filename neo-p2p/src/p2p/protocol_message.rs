@@ -514,15 +514,12 @@ impl NetworkMessage {
                 .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))?,
         )
         .map_err(|_| P2PMessageError::InvalidMessage("payload length overflow".into()))?;
-        let max_tx = neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
-        let max_wire_length = if command == MessageCommand::Transaction {
-            if flags.is_compressed() {
-                max_tx + (max_tx / 255) + 64
-            } else {
-                max_tx
-            }
+        let uncompressed_cap =
+            super::framed_codec::command_max_uncompressed_payload_size(command, handshake_complete);
+        let max_wire_length = if command == MessageCommand::Transaction && flags.is_compressed() {
+            uncompressed_cap + (uncompressed_cap / 255) + 64
         } else {
-            super::message::PAYLOAD_MAX_SIZE
+            uncompressed_cap
         };
         if payload_len > max_wire_length {
             return Err(P2PMessageError::InvalidMessage(format!(

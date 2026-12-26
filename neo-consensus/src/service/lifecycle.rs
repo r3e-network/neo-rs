@@ -206,7 +206,14 @@ impl ConsensusService {
         self.context
             .update_last_seen_message(payload.validator_index, payload.block_index);
         // Cache only messages that passed routing and handler validation.
-        self.context.mark_message_seen(&msg_hash);
+        // Exempt `RecoveryMessage` (matching C# v3.11.6 `OnRecoveryMessageReceived`):
+        // recovery packages carry no timestamp, so retransmissions share the exact
+        // same `msg_hash` and must remain reprocessable after a view transition or
+        // after commits clear `not_accepting_payloads_due_to_view_changing()`;
+        // inner recovered payloads remain individually deduplicated.
+        if payload.message_type != ConsensusMessageType::RecoveryMessage {
+            self.context.mark_message_seen(&msg_hash);
+        }
         Ok(())
     }
 

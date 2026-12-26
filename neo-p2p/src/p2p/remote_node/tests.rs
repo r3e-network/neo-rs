@@ -346,10 +346,28 @@ fn rejected_tx_and_extensible_relay_outcomes_release_known_hash() {
             assert!(should_forget_rejected_relay_hash(inv_type, rejected));
         }
     }
-    assert!(!should_forget_rejected_relay_hash(
-        InventoryType::Block,
-        VerifyResult::Invalid
-    ));
+    // Blocks with non-duplicate rejections (e.g., tampered witness or OOM/local failure)
+    // must also be forgotten so TaskManager can re-request the legitimate block.
+    for accepted_or_dup in [
+        VerifyResult::Succeed,
+        VerifyResult::AlreadyExists,
+        VerifyResult::AlreadyInPool,
+    ] {
+        assert!(!should_forget_rejected_relay_hash(
+            InventoryType::Block,
+            accepted_or_dup
+        ));
+    }
+    for rejected in [
+        VerifyResult::Invalid,
+        VerifyResult::OutOfMemory,
+        VerifyResult::LocalFailure,
+    ] {
+        assert!(should_forget_rejected_relay_hash(
+            InventoryType::Block,
+            rejected
+        ));
+    }
 }
 
 #[test]

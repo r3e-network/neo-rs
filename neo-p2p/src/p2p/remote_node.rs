@@ -693,11 +693,16 @@ impl RemoteNode {
     }
 
     /// Scores a fault committed by this peer; bans the address when its
-    /// reputation has fallen below the threshold.
-    async fn record_fault(&self, fault: PeerFault) {
-        self.local_node
+    /// reputation has fallen below the threshold and terminates this session
+    /// immediately once banned.
+    async fn record_fault(&mut self, fault: PeerFault) {
+        if self
+            .local_node
             .penalize(self.endpoint.ip(), fault, self.is_trusted)
-            .await;
+            .await
+        {
+            self.stop_requested = true;
+        }
     }
 
     /// Acts on the verification verdict of an inventory this node relayed.
@@ -725,6 +730,23 @@ impl RemoteNode {
                     result = %outcome.result,
                     error = %err,
                     "failed to release hash from task manager after rejected relay outcome"
+                );
+            }
+            if outcome.inventory_type == InventoryType::Block
+                && let Some(block_index) = outcome.block_index
+                && let Err(err) = self
+                    .system
+                    .task_manager()
+                    .release_block_heights(vec![block_index])
+            {
+                warn!(
+                    target: "neo",
+                    endpoint = %self.endpoint,
+                    block_index,
+                    hash = %outcome.hash,
+                    result = %outcome.result,
+                    error = %err,
+                    "failed to release rejected block height from task manager"
                 );
             }
         }
@@ -796,7 +818,7 @@ fn service_mask(capabilities: &[super::payloads::NodeCapability]) -> u64 {
 fn should_forget_rejected_relay_hash(inventory_type: InventoryType, result: VerifyResult) -> bool {
     matches!(
         inventory_type,
-        InventoryType::Transaction | InventoryType::Extensible
+        InventoryType::Block | InventoryType::Transaction | InventoryType::Extensible
     ) && !matches!(
         result,
         VerifyResult::Succeed | VerifyResult::AlreadyExists | VerifyResult::AlreadyInPool

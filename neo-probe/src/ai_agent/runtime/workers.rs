@@ -383,19 +383,68 @@ impl AiAgentRuntime {
             && !self.inner.config.policy.kill_switch
         {
             let ttl_ms = self.inner.adaptive_thresholds.lock().default_lease_ttl_ms;
-            let applied = self
-                .inner
-                .host
-                .mempool
-                .blacklist_target(&spec, ttl_ms, "toxic_script_burst", now)
-                .is_ok();
-            let _ = self
-                .audit_action(
-                    &request,
-                    std::slice::from_ref(&record),
-                    if applied { "executed" } else { "failed" },
-                    applied,
+            let (pre_sli, connected_peers, latest_snapshot) = {
+                let guard = self.inner.latest_perception.lock();
+                guard.as_ref().map_or(
+                    (
+                        crate::ai_agent::perception::NodeSliScore::default(),
+                        0,
+                        None,
+                    ),
+                    |p| (p.sli, p.p2p.connected_peers, Some(p.clone())),
                 )
+            };
+            let protected = self.inner.host.network_defense.protected_peers();
+            let lease_result = self.inner.defense_leases.lock().try_grant(
+                OperationalAction::BlacklistTransaction,
+                Some(spec.clone()),
+                crate::ai_agent::defense::DecisionOrigin::DeterministicDetector,
+                crate::ai_agent::perception::AnomalyKind::ToxicScriptBurst,
+                vec![record.id.clone()],
+                ttl_ms,
+                now,
+                pre_sli,
+                connected_peers,
+                &protected,
+            );
+            let (status, applied) = match lease_result {
+                Ok(lease) => {
+                    let ok = self
+                        .inner
+                        .host
+                        .mempool
+                        .blacklist_target(
+                            &spec,
+                            lease.expires_at_unix_ms.saturating_sub(now),
+                            "toxic_script_burst",
+                            now,
+                        )
+                        .is_ok();
+                    if ok {
+                        if let Some(snap) = latest_snapshot {
+                            self.inner.outcome_verifier.lock().track(
+                                crate::ai_agent::perception::AnomalyKind::ToxicScriptBurst,
+                                OperationalAction::BlacklistTransaction,
+                                Some(spec.clone()),
+                                snap,
+                                now,
+                                crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                            );
+                        }
+                        ("executed", true)
+                    } else {
+                        let _ = self
+                            .inner
+                            .defense_leases
+                            .lock()
+                            .abort_grant(&lease.lease_id);
+                        ("failed", false)
+                    }
+                }
+                Err(_) => ("rejected_by_lease_budget", false),
+            };
+            let _ = self
+                .audit_action(&request, std::slice::from_ref(&record), status, applied)
                 .await;
         } else {
             let _ = self

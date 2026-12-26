@@ -206,7 +206,34 @@ impl HttpProviderConfig {
 
 fn endpoint_is_allowed(endpoint: &Url) -> bool {
     match endpoint.scheme() {
-        "https" => endpoint.host().is_some(),
+        "https" => match endpoint.host() {
+            Some(url::Host::Ipv4(v4)) => {
+                // Reject link-local / cloud metadata (169.254.0.0/16) even over HTTPS
+                // while preserving self-hosted LAN HTTPS endpoints.
+                let o = v4.octets();
+                !(o[0] == 169 && o[1] == 254)
+            }
+            Some(url::Host::Ipv6(v6)) => {
+                let s = v6.segments();
+                let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+                let is_aws_imds = s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+                let mapped_link_local = v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.octets()[0] == 169 && v4.octets()[1] == 254);
+                !(is_link_local || is_aws_imds || mapped_link_local)
+            }
+            Some(url::Host::Domain(domain)) => {
+                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                !matches!(
+                    lower.as_str(),
+                    "metadata.google.internal"
+                        | "metadata.goog"
+                        | "instance-data"
+                        | "instance-data.ec2.internal"
+                )
+            }
+            None => false,
+        },
         "http" => match endpoint.host() {
             Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
             Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
@@ -417,6 +444,11 @@ impl<P: ModelProvider> ModelProvider for GovernedProvider<P> {
                 break current;
             }
             attempt += 1;
+            // Charge retry attempts against the request/token budget so transient
+            // failures cannot multiply provider spend beyond configured caps.
+            if let Err(budget_err) = self.reserve(&request) {
+                break Err(budget_err);
+            }
             let backoff = self
                 .limits
                 .retry_backoff_ms
@@ -425,6 +457,63 @@ impl<P: ModelProvider> ModelProvider for GovernedProvider<P> {
         };
         self.record_result(&result);
         result
+    }
+}
+
+/// DNS-time guard blocking cloud metadata / link-local IPs (`169.254.0.0/16`,
+/// `fe80::/10`, `fd00:ec2::254`, IPv4-mapped link-local) so DNS rebinding cannot
+/// bypass URL-string host checks while still allowing self-hosted LAN endpoints.
+#[derive(Debug, Default)]
+struct ImdsGuardDnsResolver;
+
+fn is_imds_or_link_local_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 169 && o[1] == 254
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+            let is_aws_imds = s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            let mapped_link_local = v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| v4.octets()[0] == 169 && v4.octets()[1] == 254);
+            is_link_local || is_aws_imds || mapped_link_local
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for ImdsGuardDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut filtered = Vec::new();
+            for addr in addrs {
+                if is_imds_or_link_local_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "blocked link-local / metadata IP {} for model endpoint {host}",
+                            addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                filtered.push(addr);
+            }
+            if filtered.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS returned no addresses for {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(filtered.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -439,6 +528,8 @@ impl HttpTransport {
     fn new(kind: ProviderKind, config: HttpProviderConfig) -> Result<Self, ProviderError> {
         config.validate(kind != ProviderKind::Ollama)?;
         let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(ImdsGuardDnsResolver))
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_millis(config.limits.request_timeout_ms))
@@ -455,20 +546,20 @@ impl HttpTransport {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(reference) = &self.config.credential_env {
-            let credential = reference.resolve()?;
+            let credential = zeroize::Zeroizing::new(reference.resolve()?);
             match self.kind {
                 ProviderKind::OpenAiCompatible | ProviderKind::Ollama | ProviderKind::Hermes => {
-                    let mut value = HeaderValue::from_str(&format!("Bearer {credential}"))
-                        .map_err(|_| {
-                            ProviderError::InvalidConfig(
-                                "credential contains invalid header bytes".to_owned(),
-                            )
-                        })?;
+                    let bearer = zeroize::Zeroizing::new(format!("Bearer {}", credential.as_str()));
+                    let mut value = HeaderValue::from_str(bearer.as_str()).map_err(|_| {
+                        ProviderError::InvalidConfig(
+                            "credential contains invalid header bytes".to_owned(),
+                        )
+                    })?;
                     value.set_sensitive(true);
                     headers.insert(AUTHORIZATION, value);
                 }
                 ProviderKind::Anthropic => {
-                    let mut value = HeaderValue::from_str(&credential).map_err(|_| {
+                    let mut value = HeaderValue::from_str(credential.as_str()).map_err(|_| {
                         ProviderError::InvalidConfig(
                             "credential contains invalid header bytes".to_owned(),
                         )
@@ -577,13 +668,14 @@ impl ModelProvider for HttpTransport {
         let status = response.status();
         let body = read_body_limited(response).await;
         if !status.is_success() {
-            let message = body.as_ref().map_or_else(
+            let raw_message = body.as_ref().map_or_else(
                 |_| "unreadable response".to_owned(),
                 |body| String::from_utf8_lossy(body).into_owned(),
             );
+            let sanitized = crate::ai_agent::taint::redact_secrets_in_text(&raw_message);
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                message: message.chars().take(512).collect(),
+                message: sanitized.chars().take(512).collect(),
             });
         }
         let value: Value = serde_json::from_slice(&body?)
@@ -618,7 +710,7 @@ async fn read_body_limited(response: reqwest::Response) -> Result<Vec<u8>, Provi
         .await
         .map_err(|error| ProviderError::Transport(error.to_string()))?
     {
-        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err(oversized());
         }
         body.extend_from_slice(&chunk);

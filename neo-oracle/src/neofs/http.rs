@@ -71,7 +71,7 @@ async fn read_limited_body(
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| OracleResponseCode::Error)?;
-        if body.len() + chunk.len() > max_len {
+        if body.len().saturating_add(chunk.len()) > max_len {
             return Err(OracleResponseCode::ResponseTooLarge);
         }
         body.extend_from_slice(&chunk);

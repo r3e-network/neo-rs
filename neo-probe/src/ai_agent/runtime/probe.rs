@@ -196,7 +196,8 @@ impl AiAgentRuntime {
                 &record,
             ))
             .await;
-        if self.inner.config.enabled
+        if matches!(res, ActionResult::Executed)
+            && self.inner.config.enabled
             && self.inner.config.policy.allow_tx_blacklist
             && !self.inner.config.policy.observe_only
             && !self.inner.config.policy.kill_switch
@@ -208,12 +209,44 @@ impl AiAgentRuntime {
             } else {
                 format!("tx:{target}")
             };
-            let _ = self.inner.host.mempool.blacklist_target(
-                &spec,
+            let snapshot = self.sample_perception().await;
+            let protected = self.inner.host.network_defense.protected_peers();
+            let grant = self.inner.defense_leases.lock().try_grant(
+                OperationalAction::BlacklistTransaction,
+                Some(spec.clone()),
+                crate::ai_agent::defense::DecisionOrigin::DeterministicDetector,
+                crate::ai_agent::perception::AnomalyKind::ExecutionFaultSpike,
+                vec![record.id.clone()],
                 ttl_ms,
-                "probe_isolation_candidate",
                 now,
+                snapshot.sli,
+                snapshot.p2p.connected_peers,
+                &protected,
             );
+            if let Ok(lease) = grant {
+                if self
+                    .inner
+                    .host
+                    .mempool
+                    .blacklist_target(&spec, ttl_ms, "probe_isolation_candidate", now)
+                    .is_err()
+                {
+                    let _ = self
+                        .inner
+                        .defense_leases
+                        .lock()
+                        .abort_grant(&lease.lease_id);
+                } else {
+                    let bl_req = action_request(
+                        OperationalAction::BlacklistTransaction,
+                        Some(spec),
+                        &record,
+                    );
+                    let _ = self
+                        .audit_action(&bl_req, std::slice::from_ref(&record), "executed", true)
+                        .await;
+                }
+            }
         }
         res
     }

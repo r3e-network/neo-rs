@@ -53,8 +53,10 @@ where
         const MAX_CONCURRENT_ORACLE_REQUESTS: usize = 8;
 
         while !self.cancel.load(Ordering::SeqCst) {
-            let snapshot = self.snapshots.snapshot();
-            let requests = snapshot.get_requests().unwrap_or_default();
+            let requests = {
+                let snapshot = self.snapshots.snapshot();
+                snapshot.get_requests().unwrap_or_default()
+            };
             self.sync_pending_queue_with_requests(&requests);
 
             let mut seen_urls = HashSet::new();
@@ -70,13 +72,18 @@ where
 
                 // Multiple pending requests sharing the same URL are resolved
                 // together inside `process_request` via `get_requests_by_url`.
-                // Check queue/dedup state first so skipped requests never block
-                // another pending request for the same URL.
+                // Check queue and co-URL deduplication BEFORE inserting into
+                // `dedup.in_flight` so skipped co-URL requests never leak in
+                // `in_flight` without an `InFlightCleanupGuard`.
                 let should_process = {
                     let queue = self.pending_queue.lock();
                     queue.get(&request_id).is_none_or(|task| task.tx.is_none())
                 };
                 if !should_process {
+                    continue;
+                }
+
+                if seen_urls.contains(&request.url) {
                     continue;
                 }
 
@@ -90,16 +97,12 @@ where
                     continue;
                 }
 
-                if !seen_urls.insert(request.url.clone()) {
-                    continue;
-                }
-
+                seen_urls.insert(request.url.clone());
                 dispatch.push((request_id, request));
             }
 
             if !dispatch.is_empty() {
                 let this = Arc::clone(&self);
-                let snapshot_ref = &snapshot;
                 stream::iter(dispatch)
                     .for_each_concurrent(MAX_CONCURRENT_ORACLE_REQUESTS, |(request_id, request)| {
                         let this = Arc::clone(&this);
@@ -108,10 +111,7 @@ where
                                 .settings
                                 .enable_deduplication
                                 .then(|| InFlightCleanupGuard(&this.dedup, Some(request_id)));
-                            match this
-                                .process_request(snapshot_ref, request_id, request)
-                                .await
-                            {
+                            match this.process_request(request_id, request).await {
                                 Ok(processed_ids) => {
                                     if let Some(guard) = in_flight_guard.as_mut() {
                                         guard.disarm();
@@ -202,17 +202,21 @@ where
                         queue.remove(request_id);
                     }
                 }
-                if let Some(journal) = self.pending_journal.read().as_ref() {
-                    for request_id in expired_requests {
-                        if let Err(err) = journal.remove(request_id) {
-                            tracing::warn!(
-                                target: "neo::oracle",
-                                request_id,
-                                error = %err,
-                                "failed to remove expired oracle request from journal"
-                            );
+                let journal = self.pending_journal.read().clone();
+                if let Some(journal) = journal {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for request_id in expired_requests {
+                            if let Err(err) = journal.remove(request_id) {
+                                tracing::warn!(
+                                    target: "neo::oracle",
+                                    request_id,
+                                    error = %err,
+                                    "failed to remove expired oracle request from journal"
+                                );
+                            }
                         }
-                    }
+                    })
+                    .await;
                 }
             }
 
@@ -448,9 +452,12 @@ where
     }
 
     /// Processes a single oracle URL batch and returns all matching processed request IDs.
+    ///
+    /// Acquires short-lived snapshots strictly around synchronous ledger reads and
+    /// transaction construction so MDBX MVCC read transactions are never pinned across
+    /// network or signing `.await` points.
     pub(crate) async fn process_request(
         &self,
-        snapshot: &S::Snapshot,
         request_id: u64,
         request: OracleRequest,
     ) -> Result<Vec<u64>, OracleServiceError> {
@@ -461,20 +468,36 @@ where
             "processing oracle request"
         );
 
-        let height = snapshot.ledger_height()?;
-        let oracle_nodes = snapshot
-            .designated_oracles(height)
-            .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
-        if oracle_nodes.is_empty() {
+        let initial_oracles = {
+            let snapshot = self.snapshots.snapshot();
+            let height = snapshot.ledger_height()?;
+            snapshot
+                .designated_oracles(height)
+                .map_err(|err| OracleServiceError::Processing(err.to_string()))?
+        };
+        if initial_oracles.is_empty() {
             return Err(OracleServiceError::Processing(
                 "oracle nodes not designated".to_string(),
             ));
         }
 
         let (code, data) = self.process_url(&request.url).await;
-        let response_pairs = snapshot
-            .get_requests_by_url(&request.url)
-            .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
+        let (oracle_nodes, response_pairs) = {
+            let snapshot = self.snapshots.snapshot();
+            let height = snapshot.ledger_height()?;
+            let oracle_nodes = snapshot
+                .designated_oracles(height)
+                .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
+            if oracle_nodes.is_empty() {
+                return Err(OracleServiceError::Processing(
+                    "oracle nodes not designated".to_string(),
+                ));
+            }
+            let pairs = snapshot
+                .get_requests_by_url(&request.url)
+                .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
+            (oracle_nodes, pairs)
+        };
 
         let mut tasks = Vec::new();
         let mut processed_ids = Vec::with_capacity(response_pairs.len());
@@ -485,27 +508,30 @@ where
 
                 // The builder reports the effective code, which may have been
                 // downgraded to `ResponseTooLarge` or `InsufficientFunds`.
-                let (response_tx, response_code) = self.tx_builder.build_response_tx(
-                    snapshot,
-                    &pending_request,
-                    pending_id,
-                    response_code,
-                    response_result,
-                    &oracle_nodes,
-                    self.settings.network,
-                    false,
-                )?;
-
-                let (backup_tx, _) = self.tx_builder.build_response_tx(
-                    snapshot,
-                    &pending_request,
-                    pending_id,
-                    OracleResponseCode::ConsensusUnreachable,
-                    Vec::new(),
-                    &oracle_nodes,
-                    self.settings.network,
-                    true,
-                )?;
+                let (response_tx, response_code, backup_tx) = {
+                    let snapshot = self.snapshots.snapshot();
+                    let (response_tx, response_code) = self.tx_builder.build_response_tx(
+                        &snapshot,
+                        &pending_request,
+                        pending_id,
+                        response_code,
+                        response_result,
+                        &oracle_nodes,
+                        self.settings.network,
+                        false,
+                    )?;
+                    let (backup_tx, _) = self.tx_builder.build_response_tx(
+                        &snapshot,
+                        &pending_request,
+                        pending_id,
+                        OracleResponseCode::ConsensusUnreachable,
+                        Vec::new(),
+                        &oracle_nodes,
+                        self.settings.network,
+                        true,
+                    )?;
+                    (response_tx, response_code, backup_tx)
+                };
 
                 tracing::debug!(
                     target: "neo::oracle",
@@ -552,15 +578,18 @@ where
                         )
                         .await?;
 
-                    self.add_response_tx_sign(
-                        snapshot,
-                        pending_id,
-                        oracle_pub.clone(),
-                        tx_sign.clone(),
-                        Some(response_tx.clone()),
-                        Some(backup_tx.clone()),
-                        Some(backup_sign),
-                    )?;
+                    {
+                        let snapshot = self.snapshots.snapshot();
+                        self.add_response_tx_sign(
+                            &snapshot,
+                            pending_id,
+                            oracle_pub.clone(),
+                            tx_sign.clone(),
+                            Some(response_tx.clone()),
+                            Some(backup_tx.clone()),
+                            Some(backup_sign),
+                        )?;
+                    }
 
                     item_tasks.push(
                         self.send_response_signature(pending_id, tx_sign, account, oracle_pub)

@@ -123,6 +123,80 @@ impl AiAgentRuntime {
             .await;
     }
 
+    async fn maybe_blacklist_sender_burst(&self, finding: &EvidenceRecord, sender: &str) {
+        if !(self.inner.config.enabled
+            && self.inner.config.policy.enabled
+            && self.inner.config.policy.allow_tx_blacklist
+            && !self.inner.config.policy.observe_only
+            && !self.inner.config.policy.kill_switch)
+        {
+            return;
+        }
+        let now = unix_time_ms();
+        let ttl_ms = self.inner.adaptive_thresholds.lock().default_lease_ttl_ms;
+        let spec = format!("sender:{sender}");
+        let snapshot = self.sample_perception().await;
+        let protected = self.inner.host.network_defense.protected_peers();
+        let grant = self.inner.defense_leases.lock().try_grant(
+            OperationalAction::BlacklistTransaction,
+            Some(spec.clone()),
+            crate::ai_agent::defense::DecisionOrigin::DeterministicDetector,
+            crate::ai_agent::perception::AnomalyKind::SenderAdmissionBurst,
+            vec![finding.id.clone()],
+            ttl_ms,
+            now,
+            snapshot.sli,
+            snapshot.p2p.connected_peers,
+            &protected,
+        );
+        let Ok(lease) = grant else {
+            return;
+        };
+        let effective_ttl_ms = lease.expires_at_unix_ms.saturating_sub(now).max(1);
+        let bl_req = action_request(
+            OperationalAction::BlacklistTransaction,
+            Some(spec.clone()),
+            finding,
+        );
+        if self
+            .inner
+            .host
+            .mempool
+            .blacklist_target(&spec, effective_ttl_ms, "sender_admission_burst", now)
+            .is_err()
+        {
+            let _ = self
+                .inner
+                .defense_leases
+                .lock()
+                .abort_grant(&lease.lease_id);
+            if self
+                .audit_action(
+                    &bl_req,
+                    std::slice::from_ref(finding),
+                    "execution_failed",
+                    false,
+                )
+                .await
+                .is_err()
+            {
+                self.inner
+                    .audit_append_failures
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        if self
+            .audit_action(&bl_req, std::slice::from_ref(finding), "executed", true)
+            .await
+            .is_err()
+        {
+            self.inner
+                .audit_append_failures
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     async fn apply_sender_burst_finding(&self, finding: &EvidenceRecord, sender: &str) {
         let decision = sender_quarantine_decision(&self.inner.config.policy);
         let request = action_request(
@@ -131,20 +205,7 @@ impl AiAgentRuntime {
             finding,
         );
         if decision != OperationalDecision::Execute {
-            if self.inner.config.enabled
-                && self.inner.config.policy.allow_tx_blacklist
-                && !self.inner.config.policy.observe_only
-                && !self.inner.config.policy.kill_switch
-            {
-                let now = unix_time_ms();
-                let ttl_ms = self.inner.adaptive_thresholds.lock().default_lease_ttl_ms;
-                let _ = self.inner.host.mempool.blacklist_target(
-                    &format!("sender:{sender}"),
-                    ttl_ms,
-                    "sender_admission_burst",
-                    now,
-                );
-            }
+            self.maybe_blacklist_sender_burst(finding, sender).await;
             let outcome = decision_code(decision);
             if self
                 .audit_action(&request, std::slice::from_ref(finding), outcome, false)
@@ -157,19 +218,7 @@ impl AiAgentRuntime {
             }
             return;
         }
-        if self.inner.config.policy.allow_tx_blacklist
-            && !self.inner.config.policy.observe_only
-            && !self.inner.config.policy.kill_switch
-        {
-            let now = unix_time_ms();
-            let ttl_ms = self.inner.adaptive_thresholds.lock().default_lease_ttl_ms;
-            let _ = self.inner.host.mempool.blacklist_target(
-                &format!("sender:{sender}"),
-                ttl_ms,
-                "sender_admission_burst",
-                now,
-            );
-        }
+        self.maybe_blacklist_sender_burst(finding, sender).await;
         let _ = self
             .apply_audited_local_effect(request, std::slice::from_ref(finding), |runtime| {
                 let quarantine = SenderQuarantine {
@@ -460,5 +509,73 @@ mod tests {
         }));
         runtime.drain_quarantine_expiry_reviews().await;
         assert_eq!(runtime.status().quarantine_expiries_audited, 1);
+    }
+
+    #[tokio::test]
+    async fn sender_burst_blacklist_requires_policy_enabled_and_acquires_lease() {
+        let mut section = burst_section(1);
+        section.observe_only = false;
+        section.allow_tx_blacklist = true;
+        section.allow_transaction_quarantine = false;
+        let mempool = Arc::new(RecordingMempool::default());
+        let rt = runtime(&section, hosted(&mempool));
+
+        report(&mempool, 0, 1);
+        wait_for_audit(&rt, |event| {
+            event.action.as_deref() == Some("BlacklistTransaction")
+                && event.outcome_code == "executed"
+        })
+        .await;
+        assert_eq!(
+            mempool.blacklisted_targets(),
+            vec![format!("sender:{SENDER}")]
+        );
+        assert_eq!(rt.inner.defense_leases.lock().active_leases().len(), 1);
+
+        // When observe_only or kill_switch is set, blacklisting must not mutate mempool or grant leases.
+        let mut observe_section = burst_section(1);
+        observe_section.observe_only = true;
+        observe_section.allow_tx_blacklist = true;
+        observe_section.allow_transaction_quarantine = true;
+        let mempool_obs = Arc::new(RecordingMempool::default());
+        let rt_obs = runtime(&observe_section, hosted(&mempool_obs));
+        report(&mempool_obs, 10, 1);
+        wait_for_audit(&rt_obs, |event| event.outcome_code == "observe_only").await;
+        assert!(mempool_obs.blacklisted_targets().is_empty());
+        assert!(
+            rt_obs
+                .inner
+                .defense_leases
+                .lock()
+                .active_leases()
+                .is_empty()
+        );
+
+        let mut disabled_section = burst_section(1);
+        disabled_section.enabled = false;
+        disabled_section.observe_only = false;
+        disabled_section.allow_tx_blacklist = true;
+        disabled_section.allow_transaction_quarantine = false;
+        let mempool_disabled = Arc::new(RecordingMempool::default());
+        let rt_disabled = runtime(&disabled_section, hosted(&mempool_disabled));
+        assert!(
+            mempool_disabled.admission_observer.lock().is_none(),
+            "disabled diagnostics section must not install admission tap"
+        );
+        // Directly exercise `apply_sender_burst_finding` with `policy.enabled == false`
+        // to prove blacklisting honors `policy.enabled` as well as `config.enabled`.
+        let sample_finding = sender_findings(&rt)[0].clone();
+        rt_disabled
+            .apply_sender_burst_finding(&sample_finding, SENDER)
+            .await;
+        assert!(mempool_disabled.blacklisted_targets().is_empty());
+        assert!(
+            rt_disabled
+                .inner
+                .defense_leases
+                .lock()
+                .active_leases()
+                .is_empty()
+        );
     }
 }

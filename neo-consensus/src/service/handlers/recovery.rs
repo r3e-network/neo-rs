@@ -167,15 +167,11 @@ impl ConsensusService {
             }
         }
 
-        let commit_sent = self.context.has_sent_commit();
-        if message_view == self.context.view_number
-            && !commit_sent
-            && !self.context.not_accepting_payloads_due_to_view_changing()
-        {
-            if !self.context.prepare_request_received
+        let replay_prepares = |this: &mut Self, recovery: &RecoveryMessage| {
+            if !this.context.prepare_request_received
                 && let Some(ref prep_req) = recovery.prepare_request_message
             {
-                let primary_index = self.context.primary_index();
+                let primary_index = this.context.primary_index();
                 if prep_req.block_index == payload.block_index
                     && prep_req.view_number == message_view
                     && prep_req.validator_index == primary_index
@@ -186,7 +182,7 @@ impl ConsensusService {
                     && let Some(signature) =
                         signature_from_invocation_script(&primary_prep.invocation_script)
                 {
-                    let recovered = self.recovered_payload(
+                    let recovered = this.recovered_payload(
                         prep_req.block_index,
                         prep_req.validator_index,
                         prep_req.view_number,
@@ -194,7 +190,7 @@ impl ConsensusService {
                         prep_req.serialize(),
                         signature,
                     );
-                    self.reprocess_recovery_payload(recovered);
+                    this.reprocess_recovery_payload(recovered);
                 }
             }
 
@@ -203,11 +199,11 @@ impl ConsensusService {
             // only accepts the primary slot after a verified PrepareRequest;
             // setting it here let any single validator poison the expected hash
             // and reject every honest PrepareResponse for the view.
-            let primary_index = self.context.primary_index();
-            let prep_hash = recovery.preparation_hash.or(self.context.preparation_hash);
+            let primary_index = this.context.primary_index();
+            let prep_hash = recovery.preparation_hash.or(this.context.preparation_hash);
             if let Some(prep_hash) = prep_hash {
                 for prep in &recovery.preparation_messages {
-                    if prep.validator_index as usize >= self.context.validator_count() {
+                    if prep.validator_index as usize >= this.context.validator_count() {
                         continue;
                     }
                     if prep.validator_index == primary_index {
@@ -224,7 +220,7 @@ impl ConsensusService {
                         prep.validator_index,
                         prep_hash,
                     );
-                    let recovered = self.recovered_payload(
+                    let recovered = this.recovered_payload(
                         payload.block_index,
                         prep.validator_index,
                         message_view,
@@ -232,8 +228,18 @@ impl ConsensusService {
                         msg.serialize(),
                         signature,
                     );
-                    self.reprocess_recovery_payload(recovered);
+                    this.reprocess_recovery_payload(recovered);
                 }
+            }
+        };
+
+        let commit_sent = self.context.has_sent_commit();
+        let mut skipped_prepare_for_view_change = false;
+        if message_view == self.context.view_number && !commit_sent {
+            if !self.context.not_accepting_payloads_due_to_view_changing() {
+                replay_prepares(self, &recovery);
+            } else {
+                skipped_prepare_for_view_change = true;
             }
         }
 
@@ -262,6 +268,18 @@ impl ConsensusService {
                 );
                 self.reprocess_recovery_payload(recovered);
             }
+        }
+
+        // If commits inside this recovery package raised `count_committed() > F`
+        // and exited `not_accepting_payloads_due_to_view_changing()`, replay the
+        // skipped `PrepareRequest`/`PrepareResponse` payloads immediately so the
+        // node can assemble and commit the block without waiting for a retry.
+        if skipped_prepare_for_view_change
+            && message_view == self.context.view_number
+            && !self.context.has_sent_commit()
+            && !self.context.not_accepting_payloads_due_to_view_changing()
+        {
+            replay_prepares(self, &recovery);
         }
 
         // Check if we can now commit after applying recovery state

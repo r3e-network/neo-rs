@@ -272,7 +272,9 @@ where
         let invocation_script = builder.to_array();
 
         let hashes = tx.signer_accounts();
-        let idx = usize::from(hashes.first() != Some(&contract.script_hash()));
+        let Some(idx) = hashes.iter().position(|h| h == &contract.script_hash()) else {
+            return false;
+        };
 
         let mut tx_mut = tx.clone();
         let mut witnesses = tx_mut.witnesses().to_vec();
@@ -337,13 +339,19 @@ where
                 ]
             });
 
+            let peer_client = match https.peer_client() {
+                Ok(client) => client,
+                Err(err) => {
+                    tracing::warn!(target: "neo::oracle", %err, "failed to initialize peer oracle HTTP client");
+                    return;
+                }
+            };
             for node in &settings.nodes {
                 let Ok(url) = url::Url::parse(node) else {
                     tracing::warn!(target: "neo::oracle", node = %node, "invalid oracle node endpoint");
                     continue;
                 };
-                let res = https
-                    .client()
+                let res = peer_client
                     .post(url)
                     .timeout(SIGNATURE_SEND_TIMEOUT)
                     .json(&payload)

@@ -130,28 +130,34 @@ impl LocalNodeActor {
     }
 
     pub(super) async fn resolve_seed_endpoints(&self) -> Vec<SocketAddr> {
-        let mut endpoints = Vec::with_capacity(self.state.seed_list().len() * 2);
-        for entry in self.state.seed_list() {
-            let seed = entry.trim();
-            if seed.is_empty() {
-                continue;
-            }
-
-            match tokio::time::timeout(std::time::Duration::from_secs(5), lookup_host(seed)).await {
-                Ok(Ok(iter)) => {
-                    for addr in iter {
-                        endpoints.push(addr);
-                    }
-                }
+        let seeds: Vec<String> = self
+            .state
+            .seed_list()
+            .into_iter()
+            .map(|entry| entry.trim().to_string())
+            .filter(|seed| !seed.is_empty())
+            .collect();
+        if seeds.is_empty() {
+            return Vec::new();
+        }
+        // Resolve all seeds concurrently under a single bounded timeout instead
+        // of awaiting 5 s * N seeds sequentially on the LocalNodeActor loop.
+        let lookups = seeds.into_iter().map(|seed| async move {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), lookup_host(&seed)).await
+            {
+                Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
                 Ok(Err(error)) => {
-                    warn!(target: "neo", seed = %entry, error = %error, "failed to resolve seed");
+                    warn!(target: "neo", seed = %seed, error = %error, "failed to resolve seed");
+                    Vec::new()
                 }
                 Err(_) => {
-                    warn!(target: "neo", seed = %entry, "timed out resolving seed endpoint");
+                    warn!(target: "neo", seed = %seed, "timed out resolving seed endpoint");
+                    Vec::new()
                 }
             }
-        }
-        endpoints
+        });
+        let results = futures::future::join_all(lookups).await;
+        results.into_iter().flatten().collect()
     }
 
     pub(super) fn requeue_endpoint(&mut self, endpoint: SocketAddr) {
@@ -234,6 +240,7 @@ impl LocalNodeActor {
             }
         };
         let local_handle = self_handle.clone();
+        let state = Arc::clone(&self.state);
         let listener_cancellation = self.task_cancellation.child_token();
         self.listener_cancellation = Some(listener_cancellation.clone());
         self.spawn_background(async move {
@@ -243,6 +250,13 @@ impl LocalNodeActor {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, remote)) => {
+                                // Drop banned or over-cap TCP sockets immediately in the
+                                // accept loop so a SYN/connect flood cannot fill the
+                                // 65,536-slot shared LocalNode control mailbox or exhaust FDs.
+                                if !state.should_enqueue_inbound(&remote) {
+                                    drop(stream);
+                                    continue;
+                                }
                                 let local = stream.local_addr().unwrap_or(endpoint);
                                 if let Err(err) = stream.set_nodelay(true) {
                                     warn!(target: "neo", endpoint = %remote, error = %err, "failed to enable TCP_NODELAY for inbound connection");

@@ -237,9 +237,13 @@ impl LocalNodeActor {
                 self.state.ban_peer(ip, duration, reason);
                 // Left alone, a session that is already established stays up
                 // and the ban would only bite on the peer's next attempt.
-                let ip = LocalNode::normalize_ip_addr(ip);
+                // Match on the canonical ban key (IPv6 /64 prefix) so sibling
+                // sessions in the same banned /64 are evicted immediately.
+                let banned_key = crate::p2p::peer_policy::ban_key_ip(ip);
                 for entry in self.state.remote_entries() {
-                    if LocalNode::normalize_ip_addr(entry.snapshot.remote_address.ip()) == ip {
+                    if crate::p2p::peer_policy::ban_key_ip(entry.snapshot.remote_address.ip())
+                        == banned_key
+                    {
                         let _ = entry.peer.try_send(RemoteNodeCommand::Disconnect {
                             reason: "banned".to_string(),
                             fault: None,

@@ -171,7 +171,7 @@ fn handle_payload_part(
             if state.offset > total {
                 return Err(OracleResponseCode::ResponseTooLarge);
             }
-            if state.offset + chunk.len() > total {
+            if state.offset.saturating_add(chunk.len()) > total {
                 return Err(OracleResponseCode::Error);
             }
             state.payload[state.offset..state.offset + chunk.len()].copy_from_slice(&chunk);
@@ -206,7 +206,7 @@ fn handle_range_part(
 ) -> Result<(), OracleResponseCode> {
     match body.range_part {
         Some(neofs_v2::object::get_range_response::body::RangePart::Chunk(chunk)) => {
-            if *offset > total || *offset + chunk.len() > total {
+            if *offset > total || (*offset).saturating_add(chunk.len()) > total {
                 return Err(OracleResponseCode::Error);
             }
             payload[*offset..*offset + chunk.len()].copy_from_slice(&chunk);

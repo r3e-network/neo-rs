@@ -86,6 +86,30 @@ pub struct PerceptionTickReport {
     pub rejections: Vec<String>,
 }
 
+fn escalation_allowed_by_policy(
+    policy: &crate::ai_agent::operations::OperationalPolicyConfig,
+    action: OperationalAction,
+) -> bool {
+    match action {
+        OperationalAction::QuarantinePeerIp => policy.allow_peer_quarantine,
+        OperationalAction::TightenRpcShield
+        | OperationalAction::ThrottleRpcClientIp
+        | OperationalAction::TightenRpcRateLimits => policy.allow_rpc_shield,
+        OperationalAction::RaiseMempoolFeeFloor | OperationalAction::EnableMempoolAntiChurn => {
+            policy.allow_mempool_fee_tuning
+        }
+        OperationalAction::BlacklistTransaction => {
+            policy.allow_tx_blacklist || policy.allow_transaction_quarantine
+        }
+        OperationalAction::BreakSyncStall
+        | OperationalAction::RefreshPeerSwarm
+        | OperationalAction::RelieveMemoryPressure
+        | OperationalAction::EmergencyDiskHygiene => policy.allow_self_healing_sre,
+        OperationalAction::RestartConsensus => policy.allow_consensus_restart,
+        _ => false,
+    }
+}
+
 fn execute_defense_action(
     runtime: &AiAgentRuntime,
     action: OperationalAction,
@@ -314,6 +338,121 @@ fn default_action_for_anomaly(
             }
         }
         _ => None,
+    }
+}
+
+fn permitted_actions_for_anomaly(kind: AnomalyKind) -> &'static [OperationalAction] {
+    match kind {
+        AnomalyKind::ConsensusStall => &[
+            OperationalAction::RestartConsensus,
+            OperationalAction::IncreaseSampling,
+        ],
+        AnomalyKind::P2pPeerMisbehavior => &[OperationalAction::QuarantinePeerIp],
+        AnomalyKind::P2pEclipseRisk => &[OperationalAction::RefreshPeerSwarm],
+        AnomalyKind::SyncFrontierStall => &[
+            OperationalAction::BreakSyncStall,
+            OperationalAction::RefreshPeerSwarm,
+        ],
+        AnomalyKind::MemoryPressureHigh => &[
+            OperationalAction::RelieveMemoryPressure,
+            OperationalAction::RaiseMempoolFeeFloor,
+        ],
+        AnomalyKind::DiskSpaceLow => &[OperationalAction::EmergencyDiskHygiene],
+        AnomalyKind::RpcHeavySaturation => &[
+            OperationalAction::TightenRpcShield,
+            OperationalAction::TightenRpcRateLimits,
+        ],
+        AnomalyKind::MempoolSpamFlood => &[
+            OperationalAction::RaiseMempoolFeeFloor,
+            OperationalAction::EnableMempoolAntiChurn,
+        ],
+        AnomalyKind::RpcIpFloodDos => &[
+            OperationalAction::ThrottleRpcClientIp,
+            OperationalAction::TightenRpcRateLimits,
+        ],
+        AnomalyKind::DistributedRpcDos => &[
+            OperationalAction::TightenRpcRateLimits,
+            OperationalAction::TightenRpcShield,
+        ],
+        AnomalyKind::SenderAdmissionBurst | AnomalyKind::ToxicScriptBurst => {
+            &[OperationalAction::BlacklistTransaction]
+        }
+        AnomalyKind::MempoolFeeEscalationDos => &[
+            OperationalAction::BlacklistTransaction,
+            OperationalAction::EnableMempoolAntiChurn,
+            OperationalAction::RaiseMempoolFeeFloor,
+            OperationalAction::RelieveMemoryPressure,
+        ],
+        AnomalyKind::ExecutionFaultSpike => &[
+            OperationalAction::QuarantineTransaction,
+            OperationalAction::BlacklistTransaction,
+        ],
+        AnomalyKind::SubsystemDegraded => &[
+            OperationalAction::RestartAiWorker,
+            OperationalAction::IncreaseSampling,
+        ],
+    }
+}
+
+fn action_requires_bound_target(action: OperationalAction) -> bool {
+    matches!(
+        action,
+        OperationalAction::QuarantinePeerIp
+            | OperationalAction::ThrottleRpcClientIp
+            | OperationalAction::BlacklistTransaction
+            | OperationalAction::QuarantineTransaction
+    )
+}
+
+fn evidence_matches_target(record: &EvidenceRecord, target: &str) -> bool {
+    let fields = record.item.fields();
+    if fields
+        .get("target")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|v| v == target)
+    {
+        return true;
+    }
+    if fields
+        .get("peer_ip")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|v| v == target)
+    {
+        return true;
+    }
+    if fields
+        .get("client_ip")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|v| v == target)
+    {
+        return true;
+    }
+    if let Some(sender) = fields.get("sender").and_then(serde_json::Value::as_str)
+        && (target == sender || target.strip_prefix("sender:") == Some(sender))
+    {
+        return true;
+    }
+    if let Some(script) = fields
+        .get("script_hash")
+        .and_then(serde_json::Value::as_str)
+        && (target == script || target.strip_prefix("script:") == Some(script))
+    {
+        return true;
+    }
+    if let Some(tx) = record.transaction_hash.as_deref().or_else(|| {
+        fields
+            .get("transaction_hash")
+            .and_then(serde_json::Value::as_str)
+    }) && (target == tx || target.strip_prefix("tx:") == Some(tx))
+    {
+        return true;
+    }
+    false
+}
+
+fn prune_expired_cooldowns(cooldowns: &mut std::collections::BTreeMap<String, u64>, now: u64) {
+    if cooldowns.len() > 256 {
+        cooldowns.retain(|_, until| *until > now);
     }
 }
 
@@ -594,7 +733,7 @@ impl AiAgentRuntime {
                 && self.inner.config.enabled
                 && !self.inner.config.policy.kill_switch
                 && !self.inner.config.policy.observe_only
-                && self.inner.config.policy.allow_self_healing_sre
+                && escalation_allowed_by_policy(&self.inner.config.policy, escalated_action)
             {
                 let (lease_ttl_ms, fee_bps) = {
                     let t = self.inner.adaptive_thresholds.lock();
@@ -603,7 +742,7 @@ impl AiAgentRuntime {
                 let protected = self.inner.host.network_defense.protected_peers();
                 let summary = "autonomous escalation after unresolved outcome verification";
                 if crate::ai_agent::defense::inverse_action(escalated_action).is_some() {
-                    if let Ok(lease) = self.inner.defense_leases.lock().try_grant(
+                    let escalated_grant = self.inner.defense_leases.lock().try_grant(
                         escalated_action,
                         outcome.target.clone(),
                         DecisionOrigin::DeterministicDetector,
@@ -614,7 +753,8 @@ impl AiAgentRuntime {
                         snapshot.sli,
                         snapshot.p2p.connected_peers,
                         &protected,
-                    ) {
+                    );
+                    if let Ok(lease) = escalated_grant {
                         if execute_defense_action(
                             self,
                             escalated_action,
@@ -632,6 +772,13 @@ impl AiAgentRuntime {
                                 .lock()
                                 .abort_grant(&lease.lease_id);
                         } else {
+                            let esc_req = OperationalActionRequest {
+                                action: escalated_action,
+                                target: outcome.target.clone(),
+                                evidence: Vec::new(),
+                                model_recommended: false,
+                            };
+                            let _ = self.audit_action(&esc_req, &[], "escalated", true).await;
                             self.inner.outcome_verifier.lock().track(
                                 outcome.anomaly,
                                 escalated_action,
@@ -642,25 +789,50 @@ impl AiAgentRuntime {
                             );
                         }
                     }
-                } else if execute_defense_action(
-                    self,
-                    escalated_action,
-                    outcome.target.as_deref(),
-                    lease_ttl_ms,
-                    fee_bps,
-                    None,
-                    summary,
-                )
-                .is_ok()
-                {
-                    self.inner.outcome_verifier.lock().track(
-                        outcome.anomaly,
-                        escalated_action,
-                        outcome.target.clone(),
-                        snapshot.clone(),
-                        now,
-                        crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                } else {
+                    let cd_key = format!(
+                        "{escalated_action:?}:{}",
+                        outcome.target.as_deref().unwrap_or("*")
                     );
+                    let on_cooldown = self
+                        .inner
+                        .sre_cooldowns
+                        .lock()
+                        .get(&cd_key)
+                        .is_some_and(|&until| now < until);
+                    if !on_cooldown
+                        && execute_defense_action(
+                            self,
+                            escalated_action,
+                            outcome.target.as_deref(),
+                            lease_ttl_ms,
+                            fee_bps,
+                            None,
+                            summary,
+                        )
+                        .is_ok()
+                    {
+                        {
+                            let mut cooldowns = self.inner.sre_cooldowns.lock();
+                            prune_expired_cooldowns(&mut cooldowns, now);
+                            cooldowns.insert(cd_key, now.saturating_add(15_000));
+                        }
+                        let esc_req = OperationalActionRequest {
+                            action: escalated_action,
+                            target: outcome.target.clone(),
+                            evidence: Vec::new(),
+                            model_recommended: false,
+                        };
+                        let _ = self.audit_action(&esc_req, &[], "escalated", true).await;
+                        self.inner.outcome_verifier.lock().track(
+                            outcome.anomaly,
+                            escalated_action,
+                            outcome.target.clone(),
+                            snapshot.clone(),
+                            now,
+                            crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                        );
+                    }
                 }
             }
         }
@@ -776,10 +948,11 @@ impl AiAgentRuntime {
                     ) {
                         rejections.push(format!("{action:?}: {err}"));
                     } else {
-                        self.inner
-                            .sre_cooldowns
-                            .lock()
-                            .insert(cd_key, now.saturating_add(15_000));
+                        {
+                            let mut cooldowns = self.inner.sre_cooldowns.lock();
+                            prune_expired_cooldowns(&mut cooldowns, now);
+                            cooldowns.insert(cd_key, now.saturating_add(15_000));
+                        }
                         self.inner.outcome_verifier.lock().track(
                             anomaly.kind,
                             action,
@@ -917,6 +1090,61 @@ impl AiAgentRuntime {
                 code: "prompt_injection_tainted",
                 reason: "evidence carries prompt-injection taint markers".to_string(),
             });
+        }
+        let now_check = unix_time_ms();
+        let freshness_ms = self.inner.config.event_freshness_ms;
+        if freshness_ms > 0 && now_check.saturating_sub(record.observed_at_unix_ms) > freshness_ms {
+            return Err(DefenseProposalRejection {
+                code: "stale_evidence",
+                reason: format!(
+                    "evidence '{}' is older than event_freshness_ms ({freshness_ms}ms)",
+                    record.id
+                ),
+            });
+        }
+        let recorded_anomaly = record
+            .item
+            .fields()
+            .get("anomaly")
+            .and_then(serde_json::Value::as_str);
+        if recorded_anomaly != Some(proposal.anomaly.as_str()) {
+            return Err(DefenseProposalRejection {
+                code: "anomaly_mismatch",
+                reason: format!(
+                    "evidence anomaly '{recorded_anomaly:?}' does not match proposed anomaly '{}'",
+                    proposal.anomaly.as_str()
+                ),
+            });
+        }
+        if !permitted_actions_for_anomaly(proposal.anomaly).contains(&proposal.action) {
+            return Err(DefenseProposalRejection {
+                code: "action_not_permitted_for_anomaly",
+                reason: format!(
+                    "action {:?} is not permitted for anomaly '{}'",
+                    proposal.action,
+                    proposal.anomaly.as_str()
+                ),
+            });
+        }
+        if action_requires_bound_target(proposal.action) {
+            let Some(ref target) = proposal.target else {
+                return Err(DefenseProposalRejection {
+                    code: "missing_target",
+                    reason: format!(
+                        "action {:?} requires an evidence-bound target",
+                        proposal.action
+                    ),
+                });
+            };
+            if !evidence_matches_target(&record, target) {
+                return Err(DefenseProposalRejection {
+                    code: "target_binding_mismatch",
+                    reason: format!(
+                        "proposed target '{target}' does not match deterministic evidence '{}'",
+                        record.id
+                    ),
+                });
+            }
         }
         let request = OperationalActionRequest {
             action: proposal.action,
@@ -1078,10 +1306,12 @@ impl AiAgentRuntime {
             })?;
         if proposal.evidence_id != anomaly.evidence.id
             || proposal.evidence_hash != anomaly.evidence.content_hash
+            || proposal.anomaly != anomaly.kind
+            || proposal.target != anomaly.target
         {
             return Err(DefenseProposalRejection {
                 code: "evidence_binding_mismatch",
-                reason: "model proposal evidence_id/evidence_hash did not match target anomaly"
+                reason: "model proposal evidence/anomaly/target did not match target anomaly"
                     .to_owned(),
             });
         }
@@ -1123,6 +1353,21 @@ impl AiAgentRuntime {
             return Err("revoke target must be non-empty".to_owned());
         }
         if self.inner.host.mempool.unblacklist_target(trimmed) {
+            // Also revoke any active `BlacklistTransaction` lease matching `trimmed`
+            // so the lease verifier never triggers a stale rollback or negative reward later.
+            let mut mgr = self.inner.defense_leases.lock();
+            let matching_ids: Vec<String> = mgr
+                .active_leases()
+                .into_iter()
+                .filter(|l| {
+                    l.action == OperationalAction::BlacklistTransaction
+                        && l.target.as_deref() == Some(trimmed)
+                })
+                .map(|l| l.lease_id)
+                .collect();
+            for id in matching_ids {
+                let _ = mgr.revoke_lease(&id);
+            }
             return Ok(serde_json::json!({
                 "revoked": true,
                 "kind": "blacklist",
@@ -1135,7 +1380,9 @@ impl AiAgentRuntime {
             .into_iter()
             .find(|l| l.lease_id == trimmed);
         if let Some(lease) = matched {
-            let _ = mgr.abort_grant(&lease.lease_id);
+            // Use `revoke_lease` rather than `abort_grant` so manual revocations
+            // never refund the rolling 60 s constitutional rate budget or erase cooldowns.
+            let _ = mgr.revoke_lease(&lease.lease_id);
             drop(mgr);
             if let Some(inv) = crate::ai_agent::defense::inverse_action(lease.action) {
                 let _ = execute_defense_action(
@@ -1161,7 +1408,8 @@ impl AiAgentRuntime {
     }
 
     /// Directly blocks a pre-consensus target (`tx:`/`sender:`/`script:`/`contract:`)
-    /// under constitutional TTL, policy gates, and active mempool eviction.
+    /// under constitutional TTL, `DefenseLeaseManager` rate/cooldown/kill-switch
+    /// governance, policy gates, and active mempool eviction.
     pub fn block_target_direct(
         &self,
         target: &str,
@@ -1190,14 +1438,50 @@ impl AiAgentRuntime {
         }
         let now = unix_time_ms();
         let clamped_ttl = AiConstitution::clamp_lease_ttl_ms(ttl_ms);
+        let (pre_sli, connected_peers) = self.inner.latest_perception.lock().as_ref().map_or(
+            (crate::ai_agent::perception::NodeSliScore::default(), 0),
+            |p| (p.sli, p.p2p.connected_peers),
+        );
+        let protected = self.inner.host.network_defense.protected_peers();
+        let lease = self
+            .inner
+            .defense_leases
+            .lock()
+            .try_grant(
+                OperationalAction::BlacklistTransaction,
+                Some(trimmed.to_owned()),
+                DecisionOrigin::ExternalHermesMcp,
+                AnomalyKind::ToxicScriptBurst,
+                Vec::new(),
+                clamped_ttl,
+                now,
+                pre_sli,
+                connected_peers,
+                &protected,
+            )
+            .map_err(|rej| format!("defense lease rejected: {rej:?}"))?;
+
         let clean_reason = crate::ai_agent::taint::redact_secrets_in_text(reason);
         let evicted =
-            self.inner
+            match self
+                .inner
                 .host
                 .mempool
-                .blacklist_target(trimmed, clamped_ttl, &clean_reason, now)?;
+                .blacklist_target(trimmed, clamped_ttl, &clean_reason, now)
+            {
+                Ok(evicted) => evicted,
+                Err(err) => {
+                    let _ = self
+                        .inner
+                        .defense_leases
+                        .lock()
+                        .abort_grant(&lease.lease_id);
+                    return Err(err);
+                }
+            };
         Ok(serde_json::json!({
             "blocked": true,
+            "lease_id": lease.lease_id,
             "target": trimmed,
             "evicted_count": evicted,
             "ttl_ms": clamped_ttl,
@@ -1271,39 +1555,132 @@ impl AiAgentRuntime {
                 "mempool_min_bump_bps": mempool_min_bump_bps.map(|b| b.min(5_000)),
             }));
         }
-        let clean_reason = crate::ai_agent::taint::redact_secrets_in_text(reason);
-        if let Some(addr) = parsed_ip {
-            self.inner
-                .host
-                .rpc_shield
-                .throttle_client_ip(addr, clamped_ttl, &clean_reason)?;
+
+        // Acquire constitutional DefenseLeases BEFORE applying any host mutation
+        // so rate limits, cooldowns, TTL expiry, kill-switch revocation, and
+        // SLI auto-rollback govern every direct MCP action.
+        let now = unix_time_ms();
+        let (pre_sli, connected_peers) = self.inner.latest_perception.lock().as_ref().map_or(
+            (crate::ai_agent::perception::NodeSliScore::default(), 0),
+            |p| (p.sli, p.p2p.connected_peers),
+        );
+        let mut granted_leases = Vec::new();
+        {
+            let mut mgr = self.inner.defense_leases.lock();
+            let mut grant = |action: OperationalAction,
+                             target: Option<String>,
+                             anomaly: AnomalyKind|
+             -> Result<(), String> {
+                match mgr.try_grant(
+                    action,
+                    target,
+                    DecisionOrigin::ExternalHermesMcp,
+                    anomaly,
+                    Vec::new(),
+                    clamped_ttl,
+                    now,
+                    pre_sli,
+                    connected_peers,
+                    &protected,
+                ) {
+                    Ok(lease) => {
+                        granted_leases.push(lease);
+                        Ok(())
+                    }
+                    Err(rej) => {
+                        for prev in granted_leases.drain(..) {
+                            let _ = mgr.abort_grant(&prev.lease_id);
+                        }
+                        Err(format!("defense lease rejected for {action:?}: {rej:?}"))
+                    }
+                }
+            };
+            if let Some(addr) = parsed_ip {
+                grant(
+                    OperationalAction::ThrottleRpcClientIp,
+                    Some(addr.to_string()),
+                    AnomalyKind::RpcIpFloodDos,
+                )?;
+            }
+            if cost_multiplier.is_some_and(|m| m.clamp(1, 10) > 1) {
+                grant(
+                    OperationalAction::TightenRpcRateLimits,
+                    None,
+                    AnomalyKind::RpcHeavySaturation,
+                )?;
+            }
+            if mempool_min_bump_bps.is_some_and(|b| b > 0) {
+                grant(
+                    OperationalAction::EnableMempoolAntiChurn,
+                    None,
+                    AnomalyKind::MempoolFeeEscalationDos,
+                )?;
+            }
         }
-        let applied_multiplier = match cost_multiplier {
-            Some(mult) => Some(
+
+        let clean_reason = crate::ai_agent::taint::redact_secrets_in_text(reason);
+        let mut ip_applied = false;
+        let mut multiplier_applied = false;
+        let apply_result: Result<(Option<u32>, Option<u32>), String> = (|| {
+            if let Some(addr) = parsed_ip {
                 self.inner
                     .host
                     .rpc_shield
-                    .set_rate_limit_multiplier(mult.clamp(1, 10))?,
-            ),
-            None => None,
-        };
-        let applied_mempool_bump = match mempool_min_bump_bps {
-            Some(0) => {
-                self.inner.host.mempool.clear_mempool_anti_churn()?;
-                Some(0)
+                    .throttle_client_ip(addr, clamped_ttl, &clean_reason)?;
+                ip_applied = true;
             }
-            Some(bps) => {
-                let clamped = bps.min(5_000);
-                self.inner
-                    .host
-                    .mempool
-                    .set_mempool_anti_churn(clamped, Some(32))?;
-                Some(clamped)
+            let applied_multiplier = match cost_multiplier {
+                Some(mult) => {
+                    let applied = self
+                        .inner
+                        .host
+                        .rpc_shield
+                        .set_rate_limit_multiplier(mult.clamp(1, 10))?;
+                    multiplier_applied = true;
+                    Some(applied)
+                }
+                None => None,
+            };
+            let applied_mempool_bump = match mempool_min_bump_bps {
+                Some(0) => {
+                    self.inner.host.mempool.clear_mempool_anti_churn()?;
+                    Some(0)
+                }
+                Some(bps) => {
+                    let clamped = bps.min(5_000);
+                    self.inner
+                        .host
+                        .mempool
+                        .set_mempool_anti_churn(clamped, Some(32))?;
+                    Some(clamped)
+                }
+                None => None,
+            };
+            Ok((applied_multiplier, applied_mempool_bump))
+        })();
+
+        let (applied_multiplier, applied_mempool_bump) = match apply_result {
+            Ok(vals) => vals,
+            Err(err) => {
+                // Roll back any partial mutations and abort all granted leases.
+                if multiplier_applied {
+                    let _ = self.inner.host.rpc_shield.set_rate_limit_multiplier(1);
+                }
+                if ip_applied && let Some(addr) = parsed_ip {
+                    let _ = self.inner.host.rpc_shield.release_client_ip(addr);
+                }
+                let mut mgr = self.inner.defense_leases.lock();
+                for lease in &granted_leases {
+                    let _ = mgr.abort_grant(&lease.lease_id);
+                }
+                return Err(err);
             }
-            None => None,
         };
+
+        let lease_ids: Vec<String> = granted_leases.into_iter().map(|l| l.lease_id).collect();
         Ok(serde_json::json!({
             "applied": true,
+            "lease_ids": lease_ids,
             "ip": parsed_ip.map(|a| a.to_string()),
             "cost_multiplier": applied_multiplier,
             "mempool_min_bump_bps": applied_mempool_bump,
@@ -1682,7 +2059,10 @@ mod tests {
             EvidenceKind::DetectorFinding,
             EvidenceSource::DeterministicDetector,
             42,
-            BTreeMap::from([("rule_version".to_string(), json!("neo-ai-perception-v1"))]),
+            BTreeMap::from([
+                ("rule_version".to_string(), json!("neo-ai-perception-v1")),
+                ("anomaly".to_string(), json!("rpc_heavy_saturation")),
+            ]),
         )
         .unwrap();
         let rec = EvidenceRecord::new_with_context(

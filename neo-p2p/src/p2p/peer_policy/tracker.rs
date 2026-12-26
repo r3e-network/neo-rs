@@ -117,7 +117,7 @@ impl PeerReputationTracker {
 
     #[inline]
     fn normalize_ip(ip: IpAddr) -> IpAddr {
-        normalize_ip(ip)
+        super::ban_list::ban_key_ip(ip)
     }
 
     fn ensure_capacity(reputations: &mut HashMap<IpAddr, PeerReputation>, max_entries: usize) {

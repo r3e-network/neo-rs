@@ -323,17 +323,32 @@ impl EpisodicMemoryLedger {
         let mut improved_count = 0_u64;
         let mut auto_rollback_count = 0_u64;
         let mut tail_hash = GENESIS_HASH.to_owned();
+        let mut seen_first_record = false;
         let journal = ChainJournal::open::<EpisodeJournalEntry, _>(
             path.as_ref(),
             RotationPolicy::default(),
-            |entry, _pruned| {
+            |entry, pruned| {
                 if let Some(record) = &entry.record {
                     let expected = hash_episode_record(record)?;
-                    if expected != record.episode_hash || record.previous_hash != tail_hash {
+                    let valid_prev_hash = record.previous_hash.len() == 64
+                        && record.previous_hash.bytes().all(|b| b.is_ascii_hexdigit());
+                    if expected != record.episode_hash {
                         return Err(EpisodicError::BrokenJournal(entry.sequence));
                     }
+                    if pruned && !seen_first_record {
+                        // Oldest retained generation starts after a RotationCheckpoint:
+                        // validate link format and re-anchor on this verified record.
+                        if !valid_prev_hash {
+                            return Err(EpisodicError::BrokenJournal(entry.sequence));
+                        }
+                        total_episodes = record.sequence.saturating_add(1);
+                    } else if record.previous_hash != tail_hash {
+                        return Err(EpisodicError::BrokenJournal(entry.sequence));
+                    } else {
+                        total_episodes = total_episodes.saturating_add(1);
+                    }
+                    seen_first_record = true;
                     tail_hash.clone_from(&record.episode_hash);
-                    total_episodes = total_episodes.saturating_add(1);
                     match record.verdict {
                         EpisodeVerdict::Improved => {
                             improved_count = improved_count.saturating_add(1);

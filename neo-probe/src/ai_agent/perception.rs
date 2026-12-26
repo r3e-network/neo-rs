@@ -473,6 +473,9 @@ impl AnomalyDetectorSuite {
             fields.insert("anomaly".to_string(), json!(kind.as_str()));
             fields.insert("summary".to_string(), json!(summary));
             fields.insert("sli_overall_bps".to_string(), json!(snap.sli.overall_bps));
+            if let Some(ref target_val) = target {
+                fields.insert("target".to_string(), json!(target_val));
+            }
             let id = format!("perc-{now}-{suffix}");
             let item = EvidenceItem::new(
                 id,

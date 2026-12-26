@@ -124,7 +124,7 @@ where
     relay: Arc<R>,
     verifier: Arc<V>,
     pending_queue: Mutex<HashMap<u64, OracleTask>>,
-    pending_journal: RwLock<Option<pending_journal::PendingOracleJournal>>,
+    pending_journal: RwLock<Option<Arc<pending_journal::PendingOracleJournal>>>,
     finished_cache: Mutex<ExpiringSet<u64>>,
     dedup: Mutex<OracleDedupState>,
     cancel: AtomicBool,

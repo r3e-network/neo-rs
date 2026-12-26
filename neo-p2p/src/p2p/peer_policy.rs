@@ -16,8 +16,8 @@ mod rate_limiter;
 mod reputation_state;
 mod tracker;
 
-pub(crate) use ban_list::normalize_ip;
 pub use ban_list::{BanEntry, BanList};
+pub(crate) use ban_list::{ban_key_ip, normalize_ip};
 pub use rate_limiter::InboundRateLimiter;
 pub use reputation_state::PeerReputation;
 pub use tracker::{

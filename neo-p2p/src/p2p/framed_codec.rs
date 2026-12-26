@@ -119,7 +119,13 @@ fn command_payload_budget(
                 16 * 1024
             }
         }
-        MessageCommand::Unknown(_) => 4 * 1024,
+        MessageCommand::Unknown(_) => {
+            if handshake_complete {
+                4 * 1024
+            } else {
+                0
+            }
+        }
     };
     if !handshake_complete {
         cap.min(16 * 1024).min(default_max)
@@ -142,9 +148,11 @@ fn command_wire_max_payload(
     handshake_complete: bool,
 ) -> usize {
     let Ok(command) = MessageCommand::from_byte(command_byte) else {
-        // Reject unknown command bytes immediately instead of buffering up to 32 MiB.
         return 0;
     };
+    if !handshake_complete && !command.is_known() {
+        return 0;
+    }
     let compressed = MessageFlags::from_byte(flags_byte).is_compressed();
     let uncompressed_cap = command_payload_budget(command, handshake_complete, default_max);
     if command == MessageCommand::Transaction && compressed {

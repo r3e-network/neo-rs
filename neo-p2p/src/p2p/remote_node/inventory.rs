@@ -582,26 +582,22 @@ impl RemoteNode {
             return Ok(());
         }
 
+        // Matches C# `RemoteNode.OnGetBlockByIndexMessageReceived`: serve up to
+        // `MAX_HASHES_COUNT` (500) blocks per request without suppressing retries
+        // via `sent_hashes` or burning per-block query tokens; outbound channel
+        // backpressure in `send_block` bounds memory and send queue depth.
         for offset in 0..count {
             let index = payload.index_start.saturating_add(offset as u32);
 
             let Some(hash) = self.system.block_hash_at(index) else {
                 break;
             };
-            if self.sent_hashes.contains(&hash) {
-                continue;
-            }
-            if offset > 0 && !self.allow_peer_query_weighted(1.0) {
-                break;
-            }
-
             let Some(block) = self.system.try_get_block(&hash) else {
                 break;
             };
             if !self.send_block(block, hash).await? {
                 return Ok(());
             }
-            self.sent_hashes.try_add(hash);
         }
 
         Ok(())

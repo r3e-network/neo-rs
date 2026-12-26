@@ -69,6 +69,16 @@ impl LocalNode {
             .read()
             .get(&remote_ip)
             .map_or(0, HashSet::len);
+        let subnet_bucket_key = (!remote_ip.is_loopback() && config.max_connections_per_subnet > 0)
+            .then(|| Self::subnet_bucket(remote_ip));
+        let established_for_subnet = subnet_bucket_key.map_or(0, |bucket| {
+            self.peers_by_ip
+                .read()
+                .iter()
+                .filter(|(ip, _)| Self::subnet_bucket(**ip) == bucket)
+                .map(|(_, peers)| peers.len())
+                .sum()
+        });
 
         let mut pending = self.pending_inbound.write();
 
@@ -91,8 +101,32 @@ impl LocalNode {
             }
         }
 
+        if let Some(bucket) = subnet_bucket_key {
+            let reserved_for_subnet = pending
+                .values()
+                .filter(|addr| Self::subnet_bucket(Self::normalize_ip(**addr)) == bucket)
+                .count();
+            if established_for_subnet + reserved_for_subnet >= config.max_connections_per_subnet {
+                return Err("connection limit per subnet reached");
+            }
+        }
+
         pending.insert(key.to_string(), remote);
         Ok(())
+    }
+
+    #[inline]
+    fn subnet_bucket(ip: IpAddr) -> u64 {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                u64::from(u16::from_be_bytes([o[0], o[1]]))
+            }
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                (1u64 << 48) | (u64::from(s[0]) << 32) | (u64::from(s[1]) << 16) | u64::from(s[2])
+            }
+        }
     }
 
     /// Re-keys an inbound reservation once the remote node actor name is known.
@@ -155,6 +189,20 @@ impl LocalNode {
             BASE_BAN_DURATION,
             format!("reputation {} after {}", reputation.score, fault.label()),
         );
+        // Immediately evict all live sessions belonging to the banned address/prefix
+        // (matching `LocalNodeCommand::BanPeer`) so sibling connections cannot stay up.
+        let banned_key = crate::p2p::peer_policy::ban_key_ip(ip);
+        for entry in self.remote_entries() {
+            if crate::p2p::peer_policy::ban_key_ip(entry.snapshot.remote_address.ip()) == banned_key
+            {
+                let _ = entry
+                    .peer
+                    .try_send(crate::p2p::RemoteNodeCommand::Disconnect {
+                        reason: "banned".to_string(),
+                        fault: None,
+                    });
+            }
+        }
         true
     }
 
@@ -255,10 +303,11 @@ impl LocalNode {
             }
         }
 
-        // SECURITY: Enforce the per-address cap during acceptance, not only after
-        // the Version handshake, so pre-Version connections are bounded too.
+        // SECURITY: Enforce the per-address and per-subnet caps during acceptance,
+        // not only after the Version handshake, so pre-Version connections cannot
+        // exhaust inbound slots from a single IPv6 /48 or IPv4 /16 subnet.
+        let remote_ip = Self::normalize_ip(*remote);
         if config.max_connections_per_address > 0 {
-            let remote_ip = Self::normalize_ip(*remote);
             let established = self
                 .peers_by_ip
                 .read()
@@ -270,6 +319,25 @@ impl LocalNode {
                 return Err("connection limit per address reached");
             }
         }
+        if !remote_ip.is_loopback() && config.max_connections_per_subnet > 0 {
+            let bucket = Self::subnet_bucket(remote_ip);
+            let established: usize = self
+                .peers_by_ip
+                .read()
+                .iter()
+                .filter(|(ip, _)| Self::subnet_bucket(**ip) == bucket)
+                .map(|(_, peers)| peers.len())
+                .sum();
+            let reserved = self
+                .pending_inbound
+                .read()
+                .values()
+                .filter(|addr| Self::subnet_bucket(Self::normalize_ip(**addr)) == bucket)
+                .count();
+            if established + reserved >= config.max_connections_per_subnet {
+                return Err("connection limit per subnet reached");
+            }
+        }
 
         // Check rate limit only after rejecting banned/over-cap peers.
         if !self.check_inbound_rate_limit() {
@@ -277,5 +345,31 @@ impl LocalNode {
         }
 
         Ok(())
+    }
+
+    /// Cheap pre-enqueue guard invoked directly in the TCP accept loop before
+    /// placing `InboundTcpAccepted` onto the shared `LocalNode` control mailbox.
+    /// Does not consume rate-limit tokens (which are enforced on handoff).
+    pub fn should_enqueue_inbound(&self, remote: &SocketAddr) -> bool {
+        if self.is_ip_banned(&remote.ip()) {
+            return false;
+        }
+        let config = self.config();
+        if config.max_connections > 0 {
+            if self.occupied_connection_slots() >= config.max_connections {
+                return false;
+            }
+            let established_inbound = self
+                .read_remote_nodes()
+                .values()
+                .filter(|entry| entry.inbound)
+                .count();
+            if established_inbound + self.pending_inbound_count()
+                >= config.max_inbound_connections()
+            {
+                return false;
+            }
+        }
+        true
     }
 }

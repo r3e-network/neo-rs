@@ -233,6 +233,16 @@ fn redact_labeled_secrets(input: &str) -> String {
                     && slice.eq_ignore_ascii_case(label.as_bytes())
                 {
                     let mut j = i + label.len();
+                    // Allow JSON-quoted or escaped-quoted keys such as
+                    // `"password": "secret"` or `\"api_key\": \"sk-123\"`.
+                    if j + 1 < bytes.len()
+                        && bytes[j] == b'\\'
+                        && matches!(bytes[j + 1], b'"' | b'\'')
+                    {
+                        j += 2;
+                    } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                        j += 1;
+                    }
                     while j < bytes.len() && bytes[j] == b' ' {
                         j += 1;
                     }
@@ -252,11 +262,38 @@ fn redact_labeled_secrets(input: &str) -> String {
             if let Some((prefix_end, val_start)) = matched_len {
                 out.push_str(&input[i..prefix_end]);
                 let mut val_end = val_start;
+                if val_start + 1 < bytes.len()
+                    && bytes[val_start] == b'\\'
+                    && matches!(bytes[val_start + 1], b'"' | b'\'')
+                {
+                    let quote = bytes[val_start + 1];
+                    out.push_str(&input[prefix_end..=val_start + 1]);
+                    val_end = val_start + 2;
+                    while val_end < bytes.len() {
+                        if bytes[val_end] == b'\\'
+                            && val_end + 1 < bytes.len()
+                            && bytes[val_end + 1] == quote
+                        {
+                            break;
+                        }
+                        val_end += 1;
+                    }
+                    out.push_str("[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
                 if bytes[val_start] == b'"' || bytes[val_start] == b'\'' {
                     let quote = bytes[val_start];
                     out.push_str(&input[prefix_end..=val_start]);
                     val_end = val_start + 1;
-                    while val_end < bytes.len() && bytes[val_end] != quote {
+                    while val_end < bytes.len() {
+                        if bytes[val_end] == b'\\' && val_end + 1 < bytes.len() {
+                            val_end += 2;
+                            continue;
+                        }
+                        if bytes[val_end] == quote {
+                            break;
+                        }
                         val_end += 1;
                     }
                     out.push_str("[REDACTED]");

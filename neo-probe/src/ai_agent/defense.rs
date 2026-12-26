@@ -166,7 +166,7 @@ impl DefenseLeaseManager {
         }
 
         // Anti-eclipse and protected-peer checks for IP bans and RPC throttles.
-        if matches!(
+        let canonical_target = if matches!(
             action,
             OperationalAction::QuarantinePeerIp | OperationalAction::ThrottleRpcClientIp
         ) {
@@ -188,9 +188,17 @@ impl DefenseLeaseManager {
                     return Err(DefenseRejection::MaxPeerBansReached);
                 }
             }
+            Some(AiConstitution::normalize_ip(ip).to_string())
+        } else {
+            target
+        };
+
+        // Prune expired cooldown entries to bound memory under sustained DDoS.
+        if self.cooldowns.len() > 256 {
+            self.cooldowns.retain(|_, &mut until| until > now_unix_ms);
         }
 
-        let key = format!("{action:?}:{}", target.as_deref().unwrap_or("*"));
+        let key = Self::cooldown_key(action, canonical_target.as_deref());
         if self
             .cooldowns
             .get(&key)
@@ -204,7 +212,7 @@ impl DefenseLeaseManager {
         let lease = DefenseLease {
             lease_id: format!("lease-{}-{}", now_unix_ms, self.next_seq),
             action,
-            target,
+            target: canonical_target,
             origin,
             granted_at_unix_ms: now_unix_ms,
             expires_at_unix_ms: now_unix_ms.saturating_add(ttl_ms),
@@ -220,6 +228,15 @@ impl DefenseLeaseManager {
         self.cooldowns
             .insert(key, now_unix_ms.saturating_add(ttl_ms));
         Ok(lease)
+    }
+
+    fn cooldown_key(action: OperationalAction, target: Option<&str>) -> String {
+        if let Some(raw) = target
+            && let Ok(ip) = raw.parse::<IpAddr>()
+        {
+            return format!("{action:?}:{}", AiConstitution::normalize_ip(ip));
+        }
+        format!("{action:?}:{}", target.unwrap_or("*"))
     }
 
     /// Evaluates active leases for expiry, kill-switch revocation, or SLI regression.
@@ -260,7 +277,15 @@ impl DefenseLeaseManager {
             }
         }
         self.leases = keep;
+        self.cooldowns.retain(|_, &mut until| until > now_unix_ms);
         rollbacks
+    }
+
+    /// Manually revokes an active lease without refunding its rate-budget slot
+    /// or erasing its cooldown, preventing grant-then-revoke rate-limit bypasses.
+    pub fn revoke_lease(&mut self, lease_id: &str) -> Option<DefenseLease> {
+        let pos = self.leases.iter().position(|l| l.lease_id == lease_id)?;
+        Some(self.leases.remove(pos))
     }
 
     /// Aborts a single lease whose host execution failed, restoring rate-budget
@@ -268,11 +293,7 @@ impl DefenseLeaseManager {
     pub fn abort_grant(&mut self, lease_id: &str) -> Option<DefenseLease> {
         let pos = self.leases.iter().position(|l| l.lease_id == lease_id)?;
         let removed = self.leases.remove(pos);
-        let key = format!(
-            "{:?}:{}",
-            removed.action,
-            removed.target.as_deref().unwrap_or("*")
-        );
+        let key = Self::cooldown_key(removed.action, removed.target.as_deref());
         self.cooldowns.remove(&key);
         if let Some(ts_pos) = self
             .recent_grants_ms

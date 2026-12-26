@@ -20,6 +20,10 @@ pub struct OracleHttpsProtocol {
     /// Lazily initialized client used when `allow_private_host == true`.
     /// Still installs [`SsrfGuardDnsResolver`] under [`SsrfHostPolicy::AllowPrivate`].
     private_client: Arc<OnceLock<reqwest::Client>>,
+    /// Lazily initialized client for operator-configured peer oracle `settings.nodes`
+    /// (`submitoracleresponse`), independent of untrusted user-URL SSRF DNS blocks so
+    /// private VPC / Kubernetes / localhost oracle clusters can exchange signatures.
+    peer_client: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl OracleHttpsProtocol {
@@ -30,6 +34,7 @@ impl OracleHttpsProtocol {
         Ok(Self {
             client,
             private_client: Arc::new(OnceLock::new()),
+            peer_client: Arc::new(OnceLock::new()),
         })
     }
 
@@ -42,6 +47,7 @@ impl OracleHttpsProtocol {
     pub fn base_client_builder() -> reqwest::ClientBuilder {
         let version = env!("CARGO_PKG_VERSION");
         reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .no_gzip()
             .no_brotli()
@@ -58,6 +64,19 @@ impl OracleHttpsProtocol {
     /// Returns a reference to the underlying strict SSRF-guarded HTTP client.
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    /// Returns a dedicated HTTP client for operator-configured peer oracle RPC
+    /// endpoints (`settings.nodes`), keeping `Policy::none()` and `.no_proxy()`
+    /// without blocking private/VPC/localhost peer hostnames.
+    pub fn peer_client(&self) -> Result<&reqwest::Client, String> {
+        if let Some(client) = self.peer_client.get() {
+            return Ok(client);
+        }
+        let built = Self::base_client_builder()
+            .build()
+            .map_err(|err| format!("failed to build peer oracle http client: {err}"))?;
+        Ok(self.peer_client.get_or_init(|| built))
     }
 
     fn private_client(&self) -> Result<&reqwest::Client, String> {

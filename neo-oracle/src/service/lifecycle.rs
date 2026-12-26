@@ -97,13 +97,16 @@ where
                     <neo_protocol::payloads::Transaction as neo_primitives::codec::Serializable>::deserialize(
                         &mut reader,
                     );
-                if let Ok(tx) = parsed
+                if let Ok(_tx) = parsed
                     && reader.position() == rec.tx_bytes.len()
                 {
+                    // Insert with `tx: None` so `process_requests_loop` reconstructs both
+                    // main and backup transaction templates cleanly after restart instead
+                    // of wedging with `tx: Some(_), backup_tx: None`.
                     queue
                         .entry(rec.request_id)
                         .or_insert_with(|| super::OracleTask {
-                            tx: Some(tx),
+                            tx: None,
                             backup_tx: None,
                             signs: std::collections::BTreeMap::new(),
                             backup_signs: std::collections::BTreeMap::new(),
@@ -125,7 +128,7 @@ where
                 );
             }
         }
-        *self.pending_journal.write() = Some(journal);
+        *self.pending_journal.write() = Some(Arc::new(journal));
         Ok(recovered_count)
     }
 

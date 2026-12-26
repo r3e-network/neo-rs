@@ -84,6 +84,7 @@ pub(super) struct RecordingMempool {
     pub(super) sender_quarantines: Mutex<Vec<SenderQuarantine>>,
     pub(super) sender_quarantine_outcome: Result<usize, String>,
     pub(super) expiry_reviews: Mutex<Vec<QuarantineExpiryReview>>,
+    pub(super) blacklisted_targets: Mutex<Vec<String>>,
 }
 
 impl Default for RecordingMempool {
@@ -93,6 +94,7 @@ impl Default for RecordingMempool {
             sender_quarantines: Mutex::new(Vec::new()),
             sender_quarantine_outcome: Ok(0),
             expiry_reviews: Mutex::new(Vec::new()),
+            blacklisted_targets: Mutex::new(Vec::new()),
         }
     }
 }
@@ -100,6 +102,10 @@ impl Default for RecordingMempool {
 impl RecordingMempool {
     pub(super) fn sender_quarantines(&self) -> Vec<SenderQuarantine> {
         self.sender_quarantines.lock().clone()
+    }
+
+    pub(super) fn blacklisted_targets(&self) -> Vec<String> {
+        self.blacklisted_targets.lock().clone()
     }
 }
 
@@ -135,6 +141,17 @@ impl MempoolHost for RecordingMempool {
     ) -> Result<usize, String> {
         self.sender_quarantines.lock().push(request);
         self.sender_quarantine_outcome.clone()
+    }
+
+    fn blacklist_target(
+        &self,
+        spec: &str,
+        _ttl_ms: u64,
+        _reason: &str,
+        _now_unix_ms: u64,
+    ) -> Result<usize, String> {
+        self.blacklisted_targets.lock().push(spec.to_owned());
+        Ok(1)
     }
 
     fn take_quarantine_expiry_reviews(

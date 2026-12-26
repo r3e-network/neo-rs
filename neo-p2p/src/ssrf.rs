@@ -3,7 +3,7 @@
 
 use std::error::Error;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Typed error emitted when an outbound host or DNS answer violates SSRF policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +40,58 @@ pub fn is_cloud_metadata_hostname(host: &str) -> bool {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    host_lower == "metadata.google.internal"
+    matches!(
+        host_lower.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    )
+}
+
+/// Returns `true` if `ip` is AWS EC2's IPv6 Instance Metadata Service (`fd00:ec2::254`).
+#[inline]
+fn is_aws_ipv6_imds(ip: Ipv6Addr) -> bool {
+    ip.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+}
+
+/// Extracts an embedded IPv4 address from RFC 2765/6052 SIIT IPv4-translated
+/// addresses (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`),
+/// or IPv4-mapped IPv6 (`::ffff:0:0/96`).
+#[inline]
+fn extract_embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let segments = ip.segments();
+    // Well-known NAT64 prefix `64:ff9b::/96`
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
+        return Some(Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        ));
+    }
+    // SIIT IPv4-translated prefix `::ffff:0:0:0/96` (RFC 2765)
+    if segments[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return Some(Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        ));
+    }
+    // 6to4 prefix `2002::/16`
+    if segments[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (segments[1] >> 8) as u8,
+            segments[1] as u8,
+            (segments[2] >> 8) as u8,
+            segments[2] as u8,
+        ));
+    }
+    None
 }
 
 /// Returns `true` if `host` is a loopback, link-local, or cloud-metadata hostname.
@@ -76,29 +127,14 @@ pub fn is_link_local_ip(ip: IpAddr) -> bool {
             octets[0] == 169 && octets[1] == 254
         }
         IpAddr::V6(ip) => {
+            if is_aws_ipv6_imds(ip) {
+                return true;
+            }
             let segments = ip.segments();
             if (segments[0] & 0xffc0) == 0xfe80 {
                 return true;
             }
-            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
-                let embedded = Ipv4Addr::new(
-                    (segments[6] >> 8) as u8,
-                    segments[6] as u8,
-                    (segments[7] >> 8) as u8,
-                    segments[7] as u8,
-                );
-                return is_link_local_ip(IpAddr::V4(embedded));
-            }
-            if segments[0] == 0x2002 {
-                let embedded = Ipv4Addr::new(
-                    (segments[1] >> 8) as u8,
-                    segments[1] as u8,
-                    (segments[2] >> 8) as u8,
-                    segments[2] as u8,
-                );
-                return is_link_local_ip(IpAddr::V4(embedded));
-            }
-            if let Some(ipv4) = ip.to_ipv4_mapped() {
+            if let Some(ipv4) = extract_embedded_ipv4(ip) {
                 return is_link_local_ip(IpAddr::V4(ipv4));
             }
             false
@@ -125,6 +161,9 @@ pub fn is_permitted_private_destination(ip: IpAddr) -> bool {
             }
         }
         IpAddr::V6(ip) => {
+            if is_aws_ipv6_imds(ip) {
+                return false;
+            }
             if ip.is_loopback() {
                 return true;
             }
@@ -132,25 +171,7 @@ pub fn is_permitted_private_destination(ip: IpAddr) -> bool {
             if (segments[0] & 0xfe00) == 0xfc00 {
                 return true;
             }
-            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
-                let embedded = Ipv4Addr::new(
-                    (segments[6] >> 8) as u8,
-                    segments[6] as u8,
-                    (segments[7] >> 8) as u8,
-                    segments[7] as u8,
-                );
-                return is_permitted_private_destination(IpAddr::V4(embedded));
-            }
-            if segments[0] == 0x2002 {
-                let embedded = Ipv4Addr::new(
-                    (segments[1] >> 8) as u8,
-                    segments[1] as u8,
-                    (segments[2] >> 8) as u8,
-                    segments[2] as u8,
-                );
-                return is_permitted_private_destination(IpAddr::V4(embedded));
-            }
-            if let Some(ipv4) = ip.to_ipv4_mapped() {
+            if let Some(ipv4) = extract_embedded_ipv4(ip) {
                 return is_permitted_private_destination(IpAddr::V4(ipv4));
             }
             false
@@ -211,36 +232,22 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
             if ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
-                || ((segments[0] & 0xfe00) == 0xfc00) // fc00::/7 (unique local)
+                || ((segments[0] & 0xfe00) == 0xfc00) // fc00::/7 (unique local, incl. AWS IMDS fd00:ec2::254)
                 || ((segments[0] & 0xffc0) == 0xfe80) // fe80::/10 (link-local)
                 || ((segments[0] & 0xffc0) == 0xfec0) // fec0::/10 (site-local)
                 || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001) // 64:ff9b:1::/48 (local-use NAT64)
+                || (segments[0] == 0x0100 && segments[1..4] == [0; 3]) // 100::/64 (RFC 6666 discard-only)
+                || (segments[0] == 0x2001 && segments[1] == 0x0000) // 2001::/32 (RFC 4380 Teredo)
+                || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000) // 2001:2::/48 (RFC 5180 benchmarking)
+                || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0010) // 2001:10::/28 (ORCHID)
+                || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0020) // 2001:20::/28 (ORCHIDv2)
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8) // 2001:db8::/32 (RFC 3849 documentation)
                 || (segments[0..6] == [0; 6])
             // ::/96 (deprecated IPv4-compatible, loopback, unspecified)
             {
                 return true;
             }
-            // Handle well-known NAT64 prefix (64:ff9b::/96) embedding an IPv4 address (bytes 12..16).
-            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
-                let embedded = Ipv4Addr::new(
-                    (segments[6] >> 8) as u8,
-                    segments[6] as u8,
-                    (segments[7] >> 8) as u8,
-                    segments[7] as u8,
-                );
-                return is_internal_ip(IpAddr::V4(embedded));
-            }
-            // Handle 6to4 prefix (2002::/16) embedding an IPv4 address (bytes 2..6).
-            if segments[0] == 0x2002 {
-                let embedded = Ipv4Addr::new(
-                    (segments[1] >> 8) as u8,
-                    segments[1] as u8,
-                    (segments[2] >> 8) as u8,
-                    segments[2] as u8,
-                );
-                return is_internal_ip(IpAddr::V4(embedded));
-            }
-            if let Some(ipv4) = ip.to_ipv4_mapped() {
+            if let Some(ipv4) = extract_embedded_ipv4(ip) {
                 return is_internal_ip(IpAddr::V4(ipv4));
             }
             false
@@ -264,12 +271,25 @@ pub fn is_blocked_ipv4_mapped_literal(host: &str) -> bool {
     lower.starts_with("[::ffff:") || lower.starts_with("[0:0:0:0:0:ffff:")
 }
 
-/// Returns `true` when any dot-separated label uses leading-zero octal digits.
+/// Returns `true` when `host` is an all-numeric dot-separated IPv4 notation
+/// with at least one leading-zero (octal) octet (e.g. `0177.0.0.1`), without
+/// false-positiving on legitimate DNS hostnames such as `01.example.com`.
 #[must_use]
 pub fn is_octal_ipv4_notation(host: &str) -> bool {
-    host.split('.').any(|part| {
-        part.len() > 1 && part.starts_with('0') && part.chars().all(|c| c.is_ascii_digit())
-    })
+    let mut parts = host.split('.').peekable();
+    if parts.peek().is_none() {
+        return false;
+    }
+    let mut has_leading_zero = false;
+    for part in parts {
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            has_leading_zero = true;
+        }
+    }
+    has_leading_zero
 }
 
 #[cfg(test)]
