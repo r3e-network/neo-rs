@@ -242,6 +242,23 @@ impl PolicyContract {
             .ok_or_else(|| Error::native_contract("Stored policy value exceeds u32 capacity"))
     }
 
+    pub(super) fn read_u64_setting(
+        &self,
+        engine: &mut ApplicationEngine,
+        key_suffix: &[u8],
+        default: u64,
+    ) -> Result<u64> {
+        let context = crate::application_engine::storage_context::StorageContext {
+            id: Self::ID,
+            is_read_only: false,
+        };
+        let Some(bytes) = engine.get_storage_item(&context, key_suffix) else {
+            return Ok(default);
+        };
+        decode_signed_le_u64(&bytes)
+            .ok_or_else(|| Error::native_contract("Stored policy value exceeds u64 capacity"))
+    }
+
     pub(super) fn read_i64_setting(
         &self,
         engine: &mut ApplicationEngine,
@@ -276,6 +293,24 @@ pub(super) fn decode_signed_le_u32(bytes: &[u8]) -> Option<u32> {
     let len = bytes.len().min(4);
     buffer[..len].copy_from_slice(&bytes[..len]);
     Some(u32::from_le_bytes(buffer))
+}
+
+/// Decodes a signed little-endian two's-complement integer into a `u64`,
+/// matching `BigInt::from_signed_bytes_le(bytes).to_u64()` without allocating.
+pub(super) fn decode_signed_le_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    if (bytes[bytes.len() - 1] & 0x80) != 0 {
+        return None;
+    }
+    if bytes.len() > 8 && bytes[8..].iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let mut buffer = [0u8; 8];
+    let len = bytes.len().min(8);
+    buffer[..len].copy_from_slice(&bytes[..len]);
+    Some(u64::from_le_bytes(buffer))
 }
 
 /// Decodes a signed little-endian two's-complement integer into an `i64`,

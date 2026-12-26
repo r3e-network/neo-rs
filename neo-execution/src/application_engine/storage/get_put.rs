@@ -1,5 +1,5 @@
 use super::*;
-use crate::application_engine::helper::{vm_pop_bytes, vm_push, vm_push_null};
+use crate::application_engine::helper::{vm_push, vm_push_null};
 use neo_cryptography::Hex;
 use std::fmt::Write as _;
 pub(super) fn storage_get_context_handler(
@@ -152,8 +152,7 @@ pub(super) fn storage_delete_local_handler(
     app: &mut ApplicationEngine,
     engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    let key = vm_pop_bytes(engine)
-        .map_err(|e| interop_service_error("System.Storage.Local.Delete", e))?;
+    let key = pop_storage_bytes(engine, "System.Storage.Local.Delete", "key")?;
     app.storage_delete_local(key)
         .map_err(|e| interop_service_error("System.Storage.Local.Delete", e))?;
     Ok(())

@@ -26,6 +26,17 @@ impl ApplicationEngine {
         method: ContractMethodDescriptor,
         call_flags: CallFlags,
     ) -> Result<()> {
+        self.load_contract_method_arc(Arc::new(contract), &method, call_flags)
+    }
+
+    /// Loads a contract method from a shared [`Arc<ContractState>`] without cloning
+    /// the contract record.
+    pub fn load_contract_method_arc(
+        &mut self,
+        contract: Arc<ContractState>,
+        method: &ContractMethodDescriptor,
+        call_flags: CallFlags,
+    ) -> Result<()> {
         let has_return_value = method.return_type != ContractParameterType::Void;
         let previous_context = self.vm_engine.engine().current_context().cloned();
         let previous_hash = if let Some(ref ctx) = previous_context {
@@ -44,8 +55,8 @@ impl ApplicationEngine {
         };
         let param_count = method.parameters.len();
         self.load_contract_context(
-            Arc::new(contract),
-            &method,
+            contract,
+            method,
             call_flags,
             param_count,
             previous_context,
@@ -54,6 +65,25 @@ impl ApplicationEngine {
             false,
         )?;
         Ok(())
+    }
+
+    /// Resolves a deployed contract from the global `ContractMetadataCache` first,
+    /// avoiding repeated NEF CRC32 verification and manifest deserialization on
+    /// custom-contract witness verification.
+    pub(crate) fn resolve_deployed_contract_cached(
+        &mut self,
+        snapshot: &PersistenceDataCache,
+        hash: &UInt160,
+    ) -> Result<Option<Arc<ContractState>>> {
+        if let Some(contract) = self.cached_contract_metadata(hash) {
+            return Ok(Some(contract));
+        }
+        let Some(contract) = self.native_state_reader.contract(snapshot, hash)? else {
+            return Ok(None);
+        };
+        let contract = Arc::new(contract);
+        self.cache_committed_contract(*hash, Arc::clone(&contract));
+        Ok(Some(contract))
     }
     pub(super) fn capture_fault_exception_from_vm(&mut self) {
         // C# `ApplicationEngine.OnFault` clears all accumulated notifications.
@@ -174,9 +204,8 @@ impl ApplicationEngine {
     /// or the VM halts/faults. Intended for native contract helpers that need to run
     /// a nested contract call synchronously.
     pub fn execute_until_invocation_stack_depth(&mut self, target_depth: usize) -> VMState {
-        let saved_whitelisted = self.whitelisted;
         let current = self.vm_engine.engine().state();
-        let state = if current == VMState::HALT || current == VMState::FAULT {
+        if current == VMState::HALT || current == VMState::FAULT {
             if current == VMState::FAULT {
                 self.capture_fault_exception_from_vm();
             }
@@ -193,9 +222,7 @@ impl ApplicationEngine {
                 self.capture_fault_exception_from_vm();
             }
             state
-        };
-        self.whitelisted = saved_whitelisted;
-        state
+        }
     }
     /// Executes instructions using an already-borrowed `vm` until `HALT`, `FAULT`,
     /// or `vm.invocation_stack().len() <= target_depth` (safe re-entrant native calls).
@@ -204,14 +231,12 @@ impl ApplicationEngine {
         vm: &mut ExecutionEngine,
         target_depth: usize,
     ) -> VMState {
-        let saved_whitelisted = self.whitelisted;
         self.sync_cached_vm_state(vm);
         let state = vm.execute_until_invocation_stack_depth_with_host(self, target_depth);
         self.sync_cached_vm_state(vm);
         if state == VMState::FAULT {
             self.capture_fault_exception_from_vm_with_engine(vm);
         }
-        self.whitelisted = saved_whitelisted;
         state
     }
     /// Executes the loaded scripts until the VM halts or faults.

@@ -101,10 +101,13 @@ impl ApplicationEngine {
         self.logs.clear();
         self.fault_exception = None;
         self.unknown_hardfork_fault = None;
+        self.overlays_with_iterator.borrow_mut().clear();
+        self.read_keys_before_find.borrow_mut().clear();
         self.storage_iterators.clear();
         self.iterator_tokens.clear();
         self.next_iterator_id = 1;
         self.invocation_counter.clear();
+        self.stateless_burst.reset_invocations();
         self.pending_native_calls.clear();
         self.pending_native_completions.clear();
         self.native_callback_depths.clear();
@@ -124,6 +127,7 @@ impl ApplicationEngine {
             self.cached_hardfork_mask = OnceLock::new();
             self.native_fee_whitelist.clear();
             self.native_blocked_accounts.clear();
+            self.stateless_burst.invalidate_policy();
             self.native_fee_cache_dirty = false;
             self.refresh_policy_settings();
             self.fee_consumed = 0;
@@ -208,9 +212,6 @@ impl ApplicationEngine {
         self.gas_consumed = 0;
         self.fee_consumed = 0;
         self.fast_gas_cache = None;
-        self.fee_whitelist_context = 0;
-        self.fee_whitelist_flag = false;
-        self.whitelisted = false;
         self.call_flags = CallFlags::ALL;
         self.notifications.clear();
         self.logs.clear();
@@ -221,8 +222,11 @@ impl ApplicationEngine {
         self.contract_query_results.clear();
         self.native_fee_whitelist.clear();
         self.native_blocked_accounts.clear();
+        self.stateless_burst.reset_all();
         self.native_fee_cache_dirty = false;
         self.parsed_contract_scripts.clear();
+        self.overlays_with_iterator.borrow_mut().clear();
+        self.read_keys_before_find.borrow_mut().clear();
         self.storage_iterators.clear();
         self.iterator_tokens.clear();
         self.next_iterator_id = 1;
@@ -232,6 +236,7 @@ impl ApplicationEngine {
         self.native_calling_override = None;
         self.entry_script_hash = None;
         self.invocation_counter.clear();
+        self.stateless_burst.reset_invocations();
         self.pending_native_calls.clear();
         self.pending_native_completions.clear();
         self.native_callback_depths.clear();
@@ -628,7 +633,7 @@ impl ApplicationEngine {
     /// Returns the raw execution fee factor (scaled into picoGAS units)
     /// cached from the Policy contract.
     #[must_use]
-    pub const fn exec_fee_factor_raw(&self) -> u32 {
+    pub const fn exec_fee_factor_raw(&self) -> i64 {
         self.exec_fee_factor
     }
     /// Returns the current storage price (datoshi per byte) cached from the Policy contract.
@@ -765,10 +770,12 @@ impl ApplicationEngine {
     }
     /// Returns how many times the script with the given hash has been invoked.
     pub fn get_invocation_counter(&self, script_hash: &UInt160) -> u32 {
-        self.invocation_counter
+        let base = self
+            .invocation_counter
             .get(script_hash)
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        base.saturating_add(self.stateless_burst.extra_invocations(script_hash))
     }
     pub(super) fn increment_invocation_counter(&mut self, script_hash: &UInt160) -> u32 {
         let counter = self.invocation_counter.entry(*script_hash).or_insert(0);
@@ -824,6 +831,7 @@ impl ApplicationEngine {
             self.native_fee_cache_dirty = true;
             self.native_fee_whitelist.clear();
             self.native_blocked_accounts.clear();
+            self.stateless_burst.invalidate_policy();
             let mut cache = self.native_contract_cache.lock();
             cache.invalidate_fee_whitelist();
             cache.invalidate_policy_hardfork_heights();

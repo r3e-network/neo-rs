@@ -73,7 +73,17 @@ fn contract_call_handler(
     //   CallContract(UInt160 contractHash, string method, CallFlags callFlags, Array args)
     // so we must pop: hash -> method -> flags -> args.
     let result = (|| {
-        let hash_item = engine.pop().map_err(|e| e.to_string())?;
+        let (hash_item, method_item, flags_item, args_item) =
+            if let Some([h, m, f, a]) = engine.try_pop_4().map_err(|e| e.to_string())? {
+                (h, m, f, a)
+            } else {
+                let h = engine.pop().map_err(|e| e.to_string())?;
+                let m = engine.pop().map_err(|e| e.to_string())?;
+                let f = engine.pop().map_err(|e| e.to_string())?;
+                let a = engine.pop().map_err(|e| e.to_string())?;
+                (h, m, f, a)
+            };
+
         let contract_hash = match &hash_item {
             StackItem::ByteString(bytes) => {
                 if bytes.len() != 20 {
@@ -91,7 +101,6 @@ fn contract_call_handler(
             }
         };
 
-        let method_item = engine.pop().map_err(|e| e.to_string())?;
         let method_owned: String;
         let method: &str = match &method_item {
             StackItem::ByteString(bytes) => {
@@ -105,7 +114,6 @@ fn contract_call_handler(
             }
         };
 
-        let flags_item = engine.pop().map_err(|e| e.to_string())?;
         let call_flags_value = match &flags_item {
             StackItem::Integer(i) if i.to_i64().is_some() => i.to_i64().unwrap_or_default(),
             _ => flags_item
@@ -120,7 +128,6 @@ fn contract_call_handler(
         let call_flags = CallFlags::from_bits(call_flags_value as u8)
             .ok_or_else(|| "Call flags contain unsupported bits".to_string())?;
 
-        let args_item = engine.pop().map_err(|e| e.to_string())?;
         let args = match args_item {
             StackItem::Array(arr) => arr.into_items(),
             StackItem::Struct(s) => s.into_items(),

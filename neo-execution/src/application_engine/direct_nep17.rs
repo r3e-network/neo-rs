@@ -55,7 +55,7 @@ pub(super) struct DirectTransferFeeCacheKey {
     entry_opcodes: [u8; fast_path::nep17_parser::MAX_RELAXED_NEP17_ENTRY_INSTRUCTION_COUNT],
     entry_len: u8,
     hardfork_mask: u32,
-    exec_fee_factor: u32,
+    exec_fee_factor: i64,
     storage_price: u32,
     call_flags: u8,
     use_dynamic_pricing: bool,
@@ -197,7 +197,6 @@ impl ApplicationEngine {
             && !crate::GasToken::has_watched_account()
             && self.profiler.is_none()
             && self.diagnostic.is_none()
-            && !self.whitelisted
             && self.notifications().len().saturating_add(notif_headroom) <= MAX_NOTIFICATION_COUNT
             && zero_vm_amount.is_some();
 
@@ -235,18 +234,7 @@ impl ApplicationEngine {
                 }
             }
         }
-        if faun_enabled {
-            let fee_decision = match cached_whitelist {
-                Some(decision) => {
-                    self.record_rw_whitelist_read(&contract_hash);
-                    Ok(decision)
-                }
-                None => self.whitelisted_native_fee(contract_hash, "transfer", 4),
-            };
-            if !matches!(fee_decision, Ok(None)) {
-                return Err(DirectTransferDeclineReason::FixedFeeWhitelist);
-            }
-        }
+        let _ = cached_whitelist;
         let required_instructions =
             params.entry_instruction_count as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
         if self.direct_transfer_instruction_budget() < required_instructions {
@@ -386,7 +374,6 @@ impl ApplicationEngine {
             && !crate::GasToken::has_watched_account()
             && self.profiler.is_none()
             && self.diagnostic.is_none()
-            && !self.whitelisted
             && self.notifications().len().saturating_add(notif_headroom) <= MAX_NOTIFICATION_COUNT
             && zero_vm_amount.is_some();
 
@@ -424,20 +411,7 @@ impl ApplicationEngine {
                 }
             }
         }
-        // Faun fixed-fee whitelisting changes both wrapper and native fees.
-        // The first direct-dispatch version deliberately declines these calls.
-        if faun_enabled {
-            let fee_decision = match cached_whitelist {
-                Some(decision) => {
-                    self.record_rw_whitelist_read(&contract_hash);
-                    Ok(decision)
-                }
-                None => self.whitelisted_native_fee(contract_hash, "transfer", 4),
-            };
-            if !matches!(fee_decision, Ok(None)) {
-                return Err(DirectTransferDeclineReason::FixedFeeWhitelist);
-            }
-        }
+        let _ = cached_whitelist;
         // Canonical execution charges one instruction per entry step plus the
         // native method entry. When the remaining budget cannot cover them the
         // direct path would report a different instruction count, so the
@@ -988,7 +962,6 @@ impl ApplicationEngine {
         };
         if self.profiler.is_some()
             || self.diagnostic.is_some()
-            || self.whitelisted
             || self.notifications().len().saturating_add(max_emitted) > MAX_NOTIFICATION_COUNT
         {
             return None;
@@ -1027,7 +1000,6 @@ impl ApplicationEngine {
     fn try_execute_zero_vm_gas_transfer(&mut self, params: &TransferParams) -> Option<VMState> {
         if self.profiler.is_some()
             || self.diagnostic.is_some()
-            || self.whitelisted
             || self.notifications().len() >= MAX_NOTIFICATION_COUNT
         {
             return None;
@@ -1084,7 +1056,6 @@ impl ApplicationEngine {
             || !self.vm_engine.engine().invocation_stack().is_empty()
             || self.profiler.is_some()
             || self.diagnostic.is_some()
-            || self.whitelisted
         {
             return false;
         }
@@ -1125,9 +1096,8 @@ impl ApplicationEngine {
     /// canonical handler records — only `PACK` and `ASSERT` need non-default
     /// stats in the transfer template.
     fn charge_direct_instruction(&mut self, opcode: OpCode, stats: &RunStats) -> VmResult<()> {
-        self.capture_whitelisted();
         if self.use_dynamic_pricing {
-            let price = self.opcode_v1(i64::from(self.exec_fee_factor), opcode.byte(), stats);
+            let price = self.opcode_v1(self.exec_fee_factor, opcode.byte(), stats);
             self.add_femto_gas(price, true)
                 .map_err(map_core_error_to_vm_error)
         } else {
@@ -1318,7 +1288,7 @@ impl ApplicationEngine {
         // (mirrors `invoke_syscall`).
         if self.is_hardfork_enabled(Hardfork::HfHuyao) {
             let femto_gas = op_code_prices_v1::CONTRACT_CALL_PRICE
-                .checked_mul(i64::from(self.exec_fee_factor))
+                .checked_mul(self.exec_fee_factor)
                 .ok_or_else(|| VmError::invalid_operation_msg("Syscall price overflow"))?;
             self.add_femto_gas(femto_gas, true)
                 .map_err(map_core_error_to_vm_error)?;
@@ -1343,7 +1313,7 @@ impl ApplicationEngine {
     ) -> VmResult<(UInt160, Vec<StackItem>)> {
         if self.is_hardfork_enabled(Hardfork::HfHuyao) {
             let femto_gas = op_code_prices_v1::CONTRACT_CALL_PRICE
-                .checked_mul(i64::from(self.exec_fee_factor))
+                .checked_mul(self.exec_fee_factor)
                 .ok_or_else(|| VmError::invalid_operation_msg("Syscall price overflow"))?;
             self.add_femto_gas(femto_gas, true)
                 .map_err(map_core_error_to_vm_error)?;
@@ -1448,7 +1418,7 @@ fn contract_call_vm_error(error: String) -> VmError {
 
 #[inline]
 fn instruction_femto_gas_for(
-    exec_fee_factor: u32,
+    exec_fee_factor: i64,
     use_dynamic_pricing: bool,
     opcode: OpCode,
     stats: &RunStats,
@@ -1460,7 +1430,7 @@ fn instruction_femto_gas_for(
                 op_code_prices_v1::STATIC_COEFFICIENTS[opcode.byte() as usize],
                 |calc| calc(stats),
             );
-        i128::from(i64::from(exec_fee_factor).saturating_mul(price))
+        i128::from(exec_fee_factor.saturating_mul(price))
     } else {
         let price = ApplicationEngine::get_opcode_price(opcode.byte());
         if price > 0 {
@@ -1476,7 +1446,7 @@ pub fn compute_nep17_transfer_femto(
     params: &TransferParams,
     cpu_fee: i64,
     storage_fee: i64,
-    exec_fee_factor: u32,
+    exec_fee_factor: i64,
     storage_price: u32,
     huyao_enabled: bool,
     use_dynamic_pricing: bool,
@@ -1565,7 +1535,7 @@ pub fn compute_nep17_transfer_femto(
 #[must_use]
 pub fn compute_trivial_ret_femto(
     params: TrivialRetParams,
-    exec_fee_factor: u32,
+    exec_fee_factor: i64,
     use_dynamic_pricing: bool,
 ) -> i128 {
     let default_stats = RunStats::new();
@@ -1595,7 +1565,7 @@ pub fn compute_relaxed_nep17_transfer_femto(
     params: &RelaxedTransferParams,
     cpu_fee: i64,
     storage_fee: i64,
-    exec_fee_factor: u32,
+    exec_fee_factor: i64,
     storage_price: u32,
     huyao_enabled: bool,
     use_dynamic_pricing: bool,

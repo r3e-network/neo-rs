@@ -566,6 +566,36 @@ impl LedgerContext {
         Ok(hash)
     }
 
+    /// Inserts `block` into the ledger cache and re-anchors the sliding window
+    /// if the block jumped past `current_height`, avoiding a speculative deep
+    /// clone of `block` on sequential live blocks.
+    pub fn insert_or_reanchor_block(&self, block: Block) -> IoResult<UInt256> {
+        let index = block.index();
+        let current = self.current_height();
+        if current > 0 && index > current.saturating_add(self.block_capacity as u32) {
+            return self.reanchor_to_tip(block);
+        }
+        let header = block.header.clone();
+        let hash = block.try_hash()?;
+        let indexed = self.hashes_by_index.write().insert(index, hash);
+        if indexed == WindowInsert::TooFarAhead {
+            return self.reanchor_to_tip(block);
+        }
+        self.headers_by_index.write().insert(index, Some(header));
+        if !self.blocks_by_hash.write().insert(hash, block) {
+            tracing::debug!(
+                target: "neo::ledger",
+                index,
+                %hash,
+                "block cache budget cannot hold this block body; not cached"
+            );
+        }
+        if indexed == WindowInsert::Indexed {
+            self.record_tip(index);
+        }
+        Ok(hash)
+    }
+
     /// Re-anchors the bounded height and header windows to a durably persisted
     /// chain tip after an offline archive or fast-sync jump that bypassed
     /// runtime cache insertion.
@@ -579,7 +609,8 @@ impl LedgerContext {
         self.hashes_by_index.write().reanchor(index, hash);
         self.headers_by_index.write().reanchor(index, Some(header));
         let _ = self.blocks_by_hash.write().insert(hash, block);
-        self.record_tip(index);
+        self.best_height.store(index, Ordering::Release);
+        self.best_header.store(index, Ordering::Release);
         Ok(hash)
     }
 

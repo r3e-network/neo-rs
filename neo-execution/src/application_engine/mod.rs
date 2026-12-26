@@ -651,7 +651,7 @@ pub struct ApplicationEngine {
     gas_consumed: i128,
     fee_amount: i128,
     fee_consumed: i128,
-    exec_fee_factor: u32,
+    exec_fee_factor: i64,
     /// Per-opcode dynamic price calculators used since `HF_Huyao`
     /// (C# `ApplicationEngine.DynamicPriceTable`).
     dynamic_price_table: &'static op_code_prices_v1::DynamicPriceTable,
@@ -661,16 +661,7 @@ pub struct ApplicationEngine {
     /// table (C# `_preExecuteInstruction`).
     use_dynamic_pricing: bool,
     /// Per-engine fast-path cache for the static 256-entry femtoGAS opcode table.
-    fast_gas_cache: Option<((u32, bool), &'static [u64; 256])>,
-    /// `ExecutionContext::context_id` whose whitelist flag is cached. Zero means
-    /// the cache is empty. Context ids start at 1 and are never reused.
-    fee_whitelist_context: u64,
-    fee_whitelist_flag: bool,
-    /// Whether the instruction currently executing runs in a whitelisted
-    /// context. Captured before each instruction (C# `_whitelisted`), so a
-    /// charge made later in the same instruction observes the state the
-    /// instruction started with rather than one it may have just changed.
-    whitelisted: bool,
+    fast_gas_cache: Option<((i64, bool), &'static [u64; 256])>,
     storage_price: u32,
     call_flags: CallFlags,
     vm_engine: VmEngineHost,
@@ -729,6 +720,9 @@ pub struct ApplicationEngine {
     native_fee_whitelist: rustc_hash::FxHashMap<(UInt160, u32), HashMap<String, Option<i64>>>,
     /// Per-transaction blocked-account decisions populated once policy state mutates.
     native_blocked_accounts: rustc_hash::FxHashMap<UInt160, bool>,
+    /// Per-transaction readiness, precomputed femtoGAS fee table, and inline
+    /// invocation counters for in-burst stateless native calls (`StdLib` / `CryptoLib`).
+    stateless_burst: interop_host::StatelessBurstCache,
     /// Once contract or policy state changes, this engine must not publish
     /// speculative contract metadata or fee decisions into the block-wide cache.
     native_fee_cache_dirty: bool,
@@ -742,13 +736,14 @@ pub struct ApplicationEngine {
     /// + `IInteroperable.Clone()`). Post-`HF_Huyao`, scope `0` is shared.
     parsed_contract_scripts:
         rustc_hash::FxHashMap<(UInt160, u64), (std::sync::Weak<ContractState>, Arc<Script>)>,
-    /// Tracks whether any `Storage.Find` / iterator syscall has run in this
-    /// execution. While `false`, `Storage.Get` uses lock-free `snapshot_cache.get`
-    /// and records hit keys in `read_keys_before_find` so they are promoted via
-    /// `get_tracked` only if an iterator is later opened (preserving C# live-cell
-    /// aliasing without paying `RwLock::write()` on 99.9%+ of reads).
-    has_storage_iterator: AtomicBool,
-    read_keys_before_find: Mutex<Vec<StorageKey>>,
+    /// Tracks per-overlay (`Arc::as_ptr(&snapshot_cache) as usize`) whether any
+    /// `Storage.Find` / iterator syscall has run on that overlay. While absent,
+    /// `Storage.Get` uses lock-free `snapshot_cache.get` and records `(overlay_ptr, key)`
+    /// in `read_keys_before_find` so ONLY keys read on that overlay are promoted via
+    /// `get_tracked` if an iterator is later opened on the same overlay (preserving
+    /// C# `DataCache` / `ClonedCache` live-cell aliasing across nested write calls).
+    overlays_with_iterator: std::cell::RefCell<Vec<usize>>,
+    read_keys_before_find: std::cell::RefCell<Vec<(usize, StorageKey)>>,
     storage_iterators: rustc_hash::FxHashMap<u32, StorageIterator>,
     iterator_tokens: rustc_hash::FxHashMap<u32, std::sync::Weak<()>>,
     next_iterator_id: u32,
@@ -817,7 +812,6 @@ impl std::fmt::Debug for ApplicationEngine {
             .field("storage_price", &self.storage_price)
             .field("call_flags", &self.call_flags)
             .field("use_dynamic_pricing", &self.use_dynamic_pricing)
-            .field("whitelisted", &self.whitelisted)
             .field("current_script_hash", &self.current_script_hash)
             .field("calling_script_hash", &self.calling_script_hash)
             .field("entry_script_hash", &self.entry_script_hash)

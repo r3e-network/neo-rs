@@ -74,43 +74,37 @@ impl NativeContract for Notary {
         args: &[neo_vm::StackItem],
         huyao_enabled: bool,
     ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use crate::native::helpers::{stack_item_to_byte_arg, stack_item_to_int_arg};
         use neo_vm::StackItem;
         if method == "onNEP17Payment" && args.len() == 3 {
-            let (StackItem::ByteString(from_bytes), StackItem::Integer(amount_int)) =
-                (&args[0], &args[1])
-            else {
-                return None;
-            };
+            let from_bytes = stack_item_to_byte_arg(&args[0])?;
+            let amount = stack_item_to_int_arg(&args[1])?;
             if from_bytes.len() != neo_primitives::UINT160_SIZE {
                 return None;
             }
-            let from = UInt160::from_bytes(from_bytes).ok()?;
+            let from = UInt160::from_bytes(from_bytes.as_ref()).ok()?;
             return Some(
-                self.on_nep17_payment_typed(
-                    engine,
-                    from,
-                    amount_int.to_bigint(),
-                    Some(&args[2]),
-                    None,
-                )
-                .map(|()| StackItem::Null),
+                self.on_nep17_payment_typed(engine, from, amount, Some(&args[2]), None)
+                    .map(|()| StackItem::Null),
             );
         }
         if method == "withdraw" && args.len() == 2 {
-            let StackItem::ByteString(from_bytes) = &args[0] else {
-                return None;
-            };
+            let from_bytes = stack_item_to_byte_arg(&args[0])?;
             if from_bytes.len() != neo_primitives::UINT160_SIZE {
                 return None;
             }
-            let to_bytes = match &args[1] {
+            let to_cow = match &args[1] {
                 StackItem::Null => None,
-                StackItem::ByteString(bytes) => Some(bytes.as_slice()),
-                _ => return None,
+                other => Some(stack_item_to_byte_arg(other)?),
             };
             return Some(
-                self.withdraw_with_vm_typed(engine, Some(vm), from_bytes, to_bytes)
-                    .map(StackItem::Boolean),
+                self.withdraw_with_vm_typed(
+                    engine,
+                    Some(vm),
+                    from_bytes.as_ref(),
+                    to_cow.as_deref(),
+                )
+                .map(StackItem::Boolean),
             );
         }
         self.try_invoke_stack_items(engine, method, args, huyao_enabled)

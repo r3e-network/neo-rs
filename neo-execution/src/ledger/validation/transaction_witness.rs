@@ -1,7 +1,5 @@
-use super::resolver::LedgerWitnessHashResolver;
 use super::witness::load_contract_verification;
 use crate::application_engine::ApplicationEngine;
-use crate::composition::standard_native_services;
 use crate::helper::{Helper, MultiSigContractParameters};
 use neo_cryptography::{CryptoError, Secp256r1Crypto};
 use neo_primitives::{CallFlags, TriggerType, UInt160, Verifiable, VerifyResult};
@@ -108,6 +106,47 @@ fn evaluate_standard_witness(
     )
 }
 
+/// Lock-free 4-slot thread-local cache mapping a canonical 33-byte compressed
+/// single-signature public key to its `Hash160(PUSHDATA1 33 <pk> SYSCALL CheckSig)`
+/// script hash. Because the script layout is completely fixed by `public_key`,
+/// this mapping is mathematically pure and avoids recomputing `SHA-256 + RIPEMD-160`
+/// on freshly deserialized transactions from repeated senders.
+#[inline]
+fn single_sig_script_hash_cached(
+    public_key: &[u8],
+    verification: &[u8],
+    witness_for_hash: Option<&Witness>,
+) -> UInt160 {
+    use std::cell::RefCell;
+    thread_local! {
+        static LOCAL_SIG_HASH: RefCell<([Option<([u8; 33], UInt160)>; 4], usize)> =
+            const { RefCell::new(([None, None, None, None], 0)) };
+    }
+    if let Ok(pk33) = <[u8; 33]>::try_from(public_key) {
+        if let Some(hit) = LOCAL_SIG_HASH.with(|cell| {
+            let borrow = cell.borrow();
+            for (k, h) in borrow.0.iter().flatten() {
+                if *k == pk33 {
+                    return Some(*h);
+                }
+            }
+            None
+        }) {
+            return hit;
+        }
+        let hash = witness_for_hash
+            .map_or_else(|| UInt160::from_script(verification), Witness::script_hash);
+        LOCAL_SIG_HASH.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let idx = borrow.1;
+            borrow.1 = (idx + 1) & 3;
+            borrow.0[idx] = Some((pk33, hash));
+        });
+        return hash;
+    }
+    witness_for_hash.map_or_else(|| UInt160::from_script(verification), Witness::script_hash)
+}
+
 fn evaluate_standard_witness_slices(
     hash: &UInt160,
     invocation: &[u8],
@@ -128,8 +167,7 @@ fn evaluate_standard_witness_slices(
             // R04: a standard contract with a non-quick-format invocation must use the VM path.
             return Ok(StandardWitnessVerification::NonStandard);
         };
-        let actual_hash = witness_for_hash
-            .map_or_else(|| UInt160::from_script(verification), Witness::script_hash);
+        let actual_hash = single_sig_script_hash_cached(public_key, verification, witness_for_hash);
         if actual_hash != *hash {
             return Err(VerifyResult::Invalid);
         }
@@ -282,7 +320,7 @@ pub fn verify_transaction_witness_with_deadline(
         return false;
     }
     let container: Arc<dyn Verifiable> = Arc::new(transaction.clone());
-    let snapshot_clone = Arc::new(snapshot.clone());
+    let snapshot_clone = Arc::new(snapshot.clone_cache());
     let Ok(mut engine) = ApplicationEngine::new(
         TriggerType::Verification,
         Some(container),
@@ -291,7 +329,7 @@ pub fn verify_transaction_witness_with_deadline(
         settings.clone(),
         verification_gas,
         None,
-        standard_native_services(Arc::new(LedgerWitnessHashResolver)),
+        super::witness::ledger_native_services(),
     ) else {
         return false;
     };

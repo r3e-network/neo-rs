@@ -51,11 +51,13 @@ pub use rules::{
 pub use transaction::{
     SnapshotValidationCache, transaction_sign_data, verify_transaction,
     verify_transaction_state_dependent, verify_transaction_state_dependent_at_height,
+    verify_transaction_state_dependent_classified_refs_with_gate,
     verify_transaction_state_dependent_preverified,
     verify_transaction_state_dependent_preverified_refs,
     verify_transaction_state_dependent_preverified_refs_with_deadline,
     verify_transaction_state_dependent_preverified_refs_with_gate,
     verify_transaction_state_dependent_refs, verify_transaction_state_independent,
+    verify_transaction_state_independent_classified,
 };
 pub use transaction_context::TransactionVerificationContext;
 pub use transaction_witness::{

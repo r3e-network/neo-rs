@@ -59,7 +59,7 @@ impl ApplicationEngine {
         if self.is_hardfork_enabled(Hardfork::HfHuyao) {
             let femto = CHECK_SIG_PRICE_SINCE_HUYAO
                 .checked_mul(n as i64)
-                .and_then(|price| price.checked_mul(i64::from(self.exec_fee_factor)))
+                .and_then(|price| price.checked_mul(self.exec_fee_factor))
                 .ok_or_else(|| "CheckMultisig fee overflow".to_string())?;
             self.add_femto_gas(femto, true).map_err(|e| e.to_string())?;
         } else {

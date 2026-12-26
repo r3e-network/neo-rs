@@ -59,8 +59,8 @@ impl NativeContract for StdLib {
 
         match method {
             "serialize" if args.len() == 1 => Some(
-                BinarySerializer::serialize(&args[0], engine.execution_limits())
-                    .map(StackItem::from_byte_string)
+                BinarySerializer::serialize_to_vm_bytes(&args[0], engine.execution_limits())
+                    .map(StackItem::ByteString)
                     .map_err(|e| Error::native_contract(format!("Serialize failed: {e}"))),
             ),
             "deserialize" if args.len() == 1 => {

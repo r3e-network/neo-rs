@@ -20,20 +20,54 @@ impl ApplicationEngine {
         self.get_storage_item_with_key(context, &StorageKey::new(context.id, key))
     }
 
-    /// Promotes any `Storage.Get` keys read prior to the first `Storage.Find`
-    /// into `snapshot_cache`'s live-cell table so C# `DataCache.Seek` aliasing
-    /// stays 100% intact.
+    /// Clears per-overlay deferred read-tracking state when a child overlay is
+    /// created, recycled, or unloaded so recycled `Arc` pointers start fresh.
+    #[inline]
+    pub(crate) fn clear_overlay_read_tracking(&self, overlay_ptr: usize) {
+        {
+            let mut active = self.overlays_with_iterator.borrow_mut();
+            if let Some(pos) = active.iter().position(|&p| p == overlay_ptr) {
+                active.swap_remove(pos);
+            }
+        }
+        {
+            let mut pending = self.read_keys_before_find.borrow_mut();
+            if !pending.is_empty() {
+                pending.retain(|(p, _)| *p != overlay_ptr);
+            }
+        }
+    }
+
+    /// Promotes any `Storage.Get` keys read on the **active** `snapshot_cache`
+    /// overlay prior to its first `Storage.Find` into that overlay's live-cell
+    /// table, leaving parent/sibling overlays untouched so C# `DataCache.Seek`
+    /// and `ClonedCache.SeekInternal` aliasing stays 100% exact.
     #[inline]
     pub(crate) fn promote_reads_for_storage_iterator(&self) {
-        if self.has_storage_iterator.swap(true, Ordering::AcqRel) {
-            return;
+        let cur_ptr = Arc::as_ptr(&self.snapshot_cache) as usize;
+        {
+            let mut active = self.overlays_with_iterator.borrow_mut();
+            if active.contains(&cur_ptr) {
+                return;
+            }
+            active.push(cur_ptr);
         }
-        let keys = {
-            let mut guard = self.read_keys_before_find.lock();
+        let keys: Vec<StorageKey> = {
+            let mut guard = self.read_keys_before_find.borrow_mut();
             if guard.is_empty() {
                 return;
             }
-            std::mem::take(&mut *guard)
+            let mut extracted = Vec::new();
+            let mut keep = Vec::new();
+            for (ptr, key) in guard.drain(..) {
+                if ptr == cur_ptr {
+                    extracted.push(key);
+                } else {
+                    keep.push((ptr, key));
+                }
+            }
+            *guard = keep;
+            extracted
         };
         for key in keys {
             let _ = self.snapshot_cache.get_tracked(&key);
@@ -42,17 +76,23 @@ impl ApplicationEngine {
 
     #[inline]
     fn get_tracked_lazy(&self, storage_key: &StorageKey) -> Option<StorageItem> {
-        if !self.snapshot_cache.has_access_observer()
-            && !self.has_storage_iterator.load(Ordering::Acquire)
-        {
-            let item = self.snapshot_cache.get(storage_key);
-            if item.is_some() {
-                let mut guard = self.read_keys_before_find.lock();
-                if !guard.iter().rev().take(4).any(|k| k == storage_key) {
-                    guard.push(storage_key.clone());
+        if !self.snapshot_cache.has_access_observer() {
+            let cur_ptr = Arc::as_ptr(&self.snapshot_cache) as usize;
+            if !self.overlays_with_iterator.borrow().contains(&cur_ptr) {
+                let item = self.snapshot_cache.get(storage_key);
+                if item.is_some() {
+                    let mut guard = self.read_keys_before_find.borrow_mut();
+                    if !guard
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .any(|(p, k)| *p == cur_ptr && k == storage_key)
+                    {
+                        guard.push((cur_ptr, storage_key.clone()));
+                    }
                 }
+                return item;
             }
-            return item;
         }
         self.snapshot_cache.get_tracked(storage_key)
     }
@@ -488,7 +528,10 @@ impl ApplicationEngine {
                             break;
                         }
                     }
-                    recycled.unwrap_or_else(|| Arc::new(parent_snapshot.clone_cache_from_arc()))
+                    let overlay = recycled
+                        .unwrap_or_else(|| Arc::new(parent_snapshot.clone_cache_from_arc()));
+                    self.clear_overlay_read_tracking(Arc::as_ptr(&overlay) as usize);
+                    overlay
                 } else {
                     parent_snapshot
                 };

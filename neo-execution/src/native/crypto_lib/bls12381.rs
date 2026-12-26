@@ -675,15 +675,20 @@ impl CryptoLib {
 
         for byte in scalar.iter().rev() {
             for bit in (0..8).rev() {
-                // SAFETY: result and base are valid blst_fp12 values.
+                let mut next = blst_fp12::default();
+                // SAFETY: `next` and `result` are distinct valid `blst_fp12` locals,
+                // avoiding simultaneous `&mut` and `&` aliasing into FFI.
                 unsafe {
-                    blst::blst_fp12_sqr(&mut result, &result);
+                    blst::blst_fp12_sqr(&mut next, &result);
                 }
+                result = next;
                 if (byte >> bit) & 1 == 1 {
-                    // SAFETY: result and base are valid blst_fp12 values.
+                    let mut prod = blst_fp12::default();
+                    // SAFETY: `prod`, `result`, and `base` are distinct valid `blst_fp12` locals.
                     unsafe {
-                        blst::blst_fp12_mul(&mut result, &result, &base);
+                        blst::blst_fp12_mul(&mut prod, &result, &base);
                     }
+                    result = prod;
                 }
             }
         }
@@ -760,12 +765,13 @@ impl CryptoLib {
     }
 
     fn compute_pairing(&self, g1: &blst_p1_affine, g2: &blst_p2_affine) -> Result<Vec<u8>> {
+        let mut miller = blst_fp12::default();
         let mut result = blst_fp12::default();
-        // SAFETY: All arguments are valid references to properly initialized blst structures.
-        // The Miller loop and final exponentiation are deterministic operations.
+        // SAFETY: All arguments are distinct valid references to properly initialized
+        // blst structures, avoiding simultaneous `&mut`/`&` aliasing in `blst_final_exp`.
         unsafe {
-            blst::blst_miller_loop(&mut result, g2, g1);
-            blst::blst_final_exp(&mut result, &result);
+            blst::blst_miller_loop(&mut miller, g2, g1);
+            blst::blst_final_exp(&mut result, &miller);
         }
         self.serialize_gt(&result)
     }

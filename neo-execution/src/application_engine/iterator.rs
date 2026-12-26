@@ -44,7 +44,7 @@ fn iterator_value_handler(
                         .checked_mul(bytes_deserialized)?,
                 )
             })
-            .and_then(|value| value.checked_mul(i64::from(app.exec_fee_factor)))
+            .and_then(|value| value.checked_mul(app.exec_fee_factor))
             .ok_or_else(|| {
                 interop_service_error("System.Iterator.Value", "Iterator fee overflow".to_string())
             })?;

@@ -49,15 +49,6 @@ impl ApplicationEngine {
             i128::from(datoshi) * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
         self.add_femto_gas_i128(femto_gas, true)
     }
-    /// Adds datoshis that are payable even when the caller is whitelisted.
-    ///
-    /// Mirrors the whitelist-fee path in C# `LoadContract`:
-    /// `AddFemtoGas(fixedFee * OpcodePriceMultiplier, true, respectWhitelist: false)`.
-    pub(crate) fn add_fee_datoshi_exempt(&mut self, datoshi: i64) -> Result<()> {
-        let femto_gas =
-            i128::from(datoshi) * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
-        self.add_femto_gas_i128(femto_gas, false)
-    }
     /// Adds picoGAS to `FeeConsumed` / `GasConsumed`.
     ///
     /// C# `ApplicationEngine.AddFee(gas)` is `AddFemtoGas(gas * OpcodePriceMultiplier)`;
@@ -84,15 +75,12 @@ impl ApplicationEngine {
     pub(crate) fn add_femto_gas_i128(
         &mut self,
         femto_gas: i128,
-        respect_whitelist: bool,
+        _respect_whitelist: bool,
     ) -> Result<()> {
         if femto_gas < 0 {
             return Err(Error::invalid_operation(
                 "Negative gas fee is not allowed".to_string(),
             ));
-        }
-        if respect_whitelist && self.whitelisted {
-            return Ok(());
         }
         let total = self
             .fee_consumed
@@ -143,59 +131,6 @@ impl ApplicationEngine {
             self.current_block_index(),
             self.fee_amount.saturating_sub(total),
         );
-    }
-
-    /// Reads the current context's whitelist flag into `self.whitelisted`.
-    ///
-    /// Mirrors C# `_whitelisted = CurrentContext?.GetState<ExecutionContextState>()?.WhiteListed ?? false`,
-    /// which runs before every instruction. The per-context cache keeps that
-    /// capture free of state-map lookups on the instruction hot path.
-    #[inline]
-    pub(super) fn capture_whitelisted(&mut self) {
-        self.whitelisted = Self::refresh_fee_whitelist_fields(
-            &mut self.fee_whitelist_context,
-            &mut self.fee_whitelist_flag,
-            self.vm_engine.engine(),
-        );
-    }
-
-    #[inline]
-    pub(super) fn capture_whitelisted_for_engine(&mut self, engine: &ExecutionEngine) {
-        self.whitelisted = Self::refresh_fee_whitelist_fields(
-            &mut self.fee_whitelist_context,
-            &mut self.fee_whitelist_flag,
-            engine,
-        );
-    }
-
-    /// Drops the cached whitelist flag. The next capture reads it again.
-    #[inline]
-    pub(super) fn invalidate_fee_whitelist(&mut self) {
-        self.fee_whitelist_context = 0;
-    }
-
-    /// Reads the current context's whitelist flag and remembers it.
-    #[inline]
-    fn refresh_fee_whitelist_fields(
-        fee_whitelist_context: &mut u64,
-        fee_whitelist_flag: &mut bool,
-        engine: &ExecutionEngine,
-    ) -> bool {
-        let Some(context) = engine.current_context() else {
-            *fee_whitelist_context = 0;
-            return false;
-        };
-        let id = context.context_id();
-        if *fee_whitelist_context == id {
-            return *fee_whitelist_flag;
-        }
-        let flag = context
-            .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new)
-            .lock()
-            .whitelisted;
-        *fee_whitelist_context = id;
-        *fee_whitelist_flag = flag;
-        flag
     }
 
     /// Adds a fee expressed in execution units.
@@ -313,6 +248,7 @@ impl ApplicationEngine {
     pub fn invalidate_blocked_account_cache(&mut self) {
         self.native_fee_cache_dirty = true;
         self.native_blocked_accounts.clear();
+        self.stateless_burst.invalidate_policy();
         self.native_contract_cache
             .lock()
             .invalidate_blocked_accounts();
@@ -328,24 +264,6 @@ impl ApplicationEngine {
         suffix[0] = PREFIX_BLOCKED_ACCOUNT;
         suffix[1..].copy_from_slice(&account.as_bytes());
         self.record_rw_storage_read(self.policy_contract_id, &suffix, blocked);
-    }
-
-    #[inline]
-    pub(super) fn record_rw_whitelist_read(&self, contract_hash: &UInt160) {
-        if !self.rw_set_tracking.load(Ordering::Relaxed) {
-            return;
-        }
-        const PREFIX_CONTRACT: u8 = 8;
-        const PREFIX_WHITELISTED_FEE_CONTRACTS: u8 = 16;
-        let mut contract_suffix = [0u8; 1 + 20];
-        contract_suffix[0] = PREFIX_CONTRACT;
-        contract_suffix[1..].copy_from_slice(&contract_hash.as_bytes());
-        self.record_rw_storage_read(Self::CONTRACT_MANAGEMENT_ID, &contract_suffix, true);
-
-        let mut whitelist_prefix = [0u8; 1 + 20];
-        whitelist_prefix[0] = PREFIX_WHITELISTED_FEE_CONTRACTS;
-        whitelist_prefix[1..].copy_from_slice(&contract_hash.as_bytes());
-        self.record_rw_prefix_read(self.policy_contract_id, &whitelist_prefix);
     }
 
     #[inline]
@@ -419,6 +337,7 @@ impl ApplicationEngine {
         Ok(blocked)
     }
 
+    #[cfg(test)]
     pub(super) fn whitelisted_native_fee(
         &mut self,
         _contract_hash: UInt160,

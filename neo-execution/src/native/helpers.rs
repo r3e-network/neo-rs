@@ -17,7 +17,35 @@ use neo_vm::StackValue;
 use num_bigint::BigInt;
 use num_traits::Zero;
 
+use std::borrow::Cow;
+
 pub use crate::application_engine::NativeChainQueries;
+
+/// Converts a `StackItem` to bytes following C# `ApplicationEngine` /
+/// `marshal_native_argument` rules for `ByteArray` / `String` / `Hash160` /
+/// `Hash256` / `PublicKey` / `Signature` native parameters (zero-copy for
+/// `ByteString`, also accepting `Buffer`, `Integer`, and `Boolean`).
+#[inline]
+pub(crate) fn stack_item_to_byte_arg(item: &StackItem) -> Option<Cow<'_, [u8]>> {
+    match item {
+        StackItem::ByteString(bytes) => Some(Cow::Borrowed(bytes.as_slice())),
+        StackItem::Buffer(_) | StackItem::Integer(_) | StackItem::Boolean(_) => {
+            item.as_bytes().ok().map(Cow::Owned)
+        }
+        _ => None,
+    }
+}
+
+/// Converts a `StackItem` to `BigInt` following C# `marshal_native_argument`
+/// rules for `Integer` native parameters (`Integer`, `Boolean`, `ByteString`).
+#[inline]
+pub(crate) fn stack_item_to_int_arg(item: &StackItem) -> Option<BigInt> {
+    match item {
+        StackItem::Integer(v) => Some(v.to_bigint()),
+        StackItem::Boolean(_) | StackItem::ByteString(_) => item.as_int().ok(),
+        _ => None,
+    }
+}
 
 /// Converts a native-contract Boolean argument (raw ABI bytes) to `bool`.
 ///

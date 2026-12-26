@@ -301,7 +301,7 @@ pub trait NativeContract: Any + Send + Sync {
         _engine: &ApplicationEngine,
         _faun_enabled: bool,
         _on_persist_transition: bool,
-    ) -> Option<(Option<u32>, Option<u32>)> {
+    ) -> Option<(Option<i64>, Option<u32>)> {
         None
     }
 
@@ -314,8 +314,22 @@ pub trait NativeContract: Any + Send + Sync {
         None
     }
 
-    /// Called when the contract is initialized.
+    /// Called when the contract is initialized (genesis or hardfork activation).
     fn initialize(&self, _engine: &mut ApplicationEngine) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called when the contract is initialized for a specific activating hardfork
+    /// (`None` at genesis when `active_in().is_none()`, or `Some(hf)` once per
+    /// hardfork activating at the current block — matching C# `InitializeAsync(engine, hf)`).
+    fn initialize_for_hardfork(
+        &self,
+        engine: &mut ApplicationEngine,
+        hardfork: Option<Hardfork>,
+    ) -> Result<()> {
+        if hardfork == self.active_in() {
+            self.initialize(engine)?;
+        }
         Ok(())
     }
 

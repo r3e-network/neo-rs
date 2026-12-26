@@ -51,7 +51,7 @@ pub(super) struct CachedPolicyFees {
     pub store_generation: u64,
     pub faun_enabled: bool,
     pub on_persist_transition: bool,
-    pub exec_fee_factor: u32,
+    pub exec_fee_factor: i64,
     pub storage_price: u32,
 }
 
@@ -220,7 +220,7 @@ impl NativeContractsCache {
     /// Clears only contract-body caches while retaining wave-clean presence,
     /// blocked-account, and fee-whitelist caches when the previous speculative
     /// transaction neither mutated `ContractManagement` nor `PolicyContract`.
-    pub(crate) fn clear_wave_ephemeral_entries(&mut self) {
+    pub fn clear_wave_ephemeral_entries(&mut self) {
         self.contract_states.clear();
         self.contract_query_results.clear();
     }
@@ -337,7 +337,7 @@ impl NativeContractsCache {
         store_generation: u64,
         faun_enabled: bool,
         on_persist_transition: bool,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<(i64, u32)> {
         self.policy_fees.and_then(|entry| {
             (entry.store_generation == store_generation
                 && entry.faun_enabled == faun_enabled

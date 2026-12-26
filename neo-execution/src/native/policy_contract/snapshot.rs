@@ -135,13 +135,15 @@ impl PolicyContract {
         let key = Self::exec_fee_factor_key();
         match snapshot.try_get(&key) {
             Some(item) => {
-                let value = super::helpers::decode_signed_le_u32(&item.value_bytes())
-                    .ok_or_else(|| Error::native_contract("ExecFeeFactor exceeds u32 capacity"))?;
-                if settings.is_hardfork_enabled(Hardfork::HfFaun, block_height) {
-                    Ok(value / crate::application_engine::FEE_FACTOR as u32)
+                let value = super::helpers::decode_signed_le_u64(&item.value_bytes())
+                    .ok_or_else(|| Error::native_contract("ExecFeeFactor exceeds u64 capacity"))?;
+                let unscaled = if settings.is_hardfork_enabled(Hardfork::HfFaun, block_height) {
+                    value / (crate::application_engine::FEE_FACTOR as u64)
                 } else {
-                    Ok(value)
-                }
+                    value
+                };
+                u32::try_from(unscaled)
+                    .map_err(|_| Error::native_contract("ExecFeeFactor exceeds u32 capacity"))
             }
             None => Ok(Self::DEFAULT_EXEC_FEE_FACTOR),
         }
@@ -167,12 +169,15 @@ impl PolicyContract {
         let key = Self::exec_fee_factor_key();
         match snapshot.try_get(&key) {
             Some(item) => {
-                let value = super::helpers::decode_signed_le_u32(&item.value_bytes())
-                    .ok_or_else(|| Error::native_contract("ExecFeeFactor exceeds u32 capacity"))?;
+                let value = super::helpers::decode_signed_le_u64(&item.value_bytes())
+                    .and_then(|v| i64::try_from(v).ok())
+                    .ok_or_else(|| Error::native_contract("ExecFeeFactor exceeds i64 capacity"))?;
                 if settings.is_hardfork_enabled(Hardfork::HfFaun, block_height) {
-                    Ok(i64::from(value))
+                    Ok(value)
                 } else {
-                    Ok(i64::from(value) * fee_factor)
+                    value
+                        .checked_mul(fee_factor)
+                        .ok_or_else(|| Error::native_contract("Scaled ExecFeeFactor overflow"))
                 }
             }
             None => Ok(i64::from(Self::DEFAULT_EXEC_FEE_FACTOR) * fee_factor),
@@ -335,26 +340,28 @@ impl PolicyContract {
         &self,
         snapshot: &S,
         faun_enabled: bool,
-    ) -> Option<(u32, u32)>
+    ) -> Option<(i64, u32)>
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let fee_factor = crate::application_engine::FEE_FACTOR as u32;
+        let fee_factor = crate::application_engine::FEE_FACTOR;
         let stored_exec = match snapshot.try_get(&Self::exec_fee_factor_key()) {
-            Some(item) => Some(super::helpers::decode_signed_le_u32(&item.value_bytes())?),
+            Some(item) => Some(
+                i64::try_from(super::helpers::decode_signed_le_u64(&item.value_bytes())?).ok()?,
+            ),
             None => None,
         };
         let exec_fee_factor = if faun_enabled {
             match stored_exec {
                 Some(0) => return None,
                 Some(value) => value,
-                None => Self::DEFAULT_EXEC_FEE_FACTOR.checked_mul(fee_factor)?,
+                None => i64::from(Self::DEFAULT_EXEC_FEE_FACTOR).checked_mul(fee_factor)?,
             }
         } else {
             match stored_exec {
                 Some(0) => return None,
                 Some(value) => value.checked_mul(fee_factor)?,
-                None => Self::DEFAULT_EXEC_FEE_FACTOR.checked_mul(fee_factor)?,
+                None => i64::from(Self::DEFAULT_EXEC_FEE_FACTOR).checked_mul(fee_factor)?,
             }
         };
         let storage_price = match snapshot.try_get(&Self::storage_price_key()) {

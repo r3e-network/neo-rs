@@ -74,6 +74,20 @@ impl SnapshotValidationCache {
         Self::try_for_height_with_ledger_index(snapshot, settings, current_index, current_index)
     }
 
+    /// Returns the cached ledger block height this validation cache is bound to.
+    #[inline]
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the cached `MaxTraceableBlocks` policy ceiling at this height.
+    #[inline]
+    #[must_use]
+    pub const fn max_traceable_blocks(&self) -> u32 {
+        self.max_traceable_blocks
+    }
+
     /// Returns the `(ledger_current_index, max_traceable_blocks)` pair used by
     /// transaction-presence checks so callers can prefetch those checks.
     pub(crate) fn presence_params(&self) -> (u32, u32) {
@@ -139,6 +153,27 @@ impl SnapshotValidationCache {
         context: Option<&TransactionVerificationContext>,
         conflicts_list: &[&Transaction],
     ) -> VerifyResult {
+        self.verify_state_dependent_preverified_refs_with_deadline(
+            transaction,
+            settings,
+            snapshot,
+            context,
+            conflicts_list,
+            None,
+        )
+    }
+
+    /// Runs state-dependent verification using cached snapshot parameters with an
+    /// optional wall-clock witness execution deadline.
+    pub fn verify_state_dependent_preverified_refs_with_deadline(
+        &mut self,
+        transaction: &Transaction,
+        settings: &ProtocolSettings,
+        snapshot: &PersistenceDataCache,
+        context: Option<&TransactionVerificationContext>,
+        conflicts_list: &[&Transaction],
+        witness_deadline: Option<std::time::Instant>,
+    ) -> VerifyResult {
         verify_transaction_state_dependent_core(
             transaction,
             settings,
@@ -151,7 +186,7 @@ impl SnapshotValidationCache {
             None,
             None,
             Some(self),
-            None,
+            witness_deadline,
             None,
         )
     }
@@ -183,6 +218,39 @@ impl SnapshotValidationCache {
             Some(self),
             None,
             None,
+        )
+    }
+
+    /// Runs state-dependent verification using cached snapshot parameters,
+    /// optional pre-classified standard witnesses, optional prefetched on-chain
+    /// presence verdict, and an optional pre-custom-witness gate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_state_dependent_classified_refs_with_gate_and_presence(
+        &mut self,
+        transaction: &Transaction,
+        settings: &ProtocolSettings,
+        snapshot: &PersistenceDataCache,
+        classified: Option<&[StandardWitnessVerification]>,
+        prefetched_presence: Option<TransactionPresence>,
+        context: Option<&TransactionVerificationContext>,
+        conflicts_list: &[&Transaction],
+        witness_deadline: Option<std::time::Instant>,
+        before_custom_witness: Option<&dyn Fn() -> Result<(), VerifyResult>>,
+    ) -> VerifyResult {
+        verify_transaction_state_dependent_core(
+            transaction,
+            settings,
+            snapshot,
+            self.height,
+            Some(self.ledger_current_index),
+            context,
+            conflicts_list.iter().copied(),
+            false,
+            classified,
+            prefetched_presence,
+            Some(self),
+            witness_deadline,
+            before_custom_witness,
         )
     }
 
@@ -385,12 +453,52 @@ pub fn verify_transaction_state_dependent_preverified_refs_with_gate(
         settings,
         snapshot,
         height,
-        None,
+        Some(height),
         context,
         conflicts_list.iter().copied(),
         false,
         None,
         None,
+        None,
+        witness_deadline,
+        before_custom_witness,
+    )
+}
+
+/// Variant of [`verify_transaction_state_dependent_preverified_refs_with_gate`]
+/// reusing an already-read ledger `height`, optional pre-classified standard
+/// witness list, and optional prefetched presence verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_transaction_state_dependent_classified_refs_with_gate(
+    transaction: &Transaction,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    known_height: Option<u32>,
+    classified: Option<&[StandardWitnessVerification]>,
+    prefetched_presence: Option<TransactionPresence>,
+    context: Option<&TransactionVerificationContext>,
+    conflicts_list: &[&Transaction],
+    witness_deadline: Option<std::time::Instant>,
+    before_custom_witness: Option<&dyn Fn() -> Result<(), VerifyResult>>,
+) -> VerifyResult {
+    let height = match known_height {
+        Some(h) => h,
+        None => match LedgerContract::new().current_index(snapshot) {
+            Ok(h) => h,
+            Err(_) => return VerifyResult::Invalid,
+        },
+    };
+    verify_transaction_state_dependent_core(
+        transaction,
+        settings,
+        snapshot,
+        height,
+        Some(height),
+        context,
+        conflicts_list.iter().copied(),
+        false,
+        classified,
+        prefetched_presence,
         None,
         witness_deadline,
         before_custom_witness,
@@ -701,7 +809,7 @@ pub fn verify_transaction_state_independent(
 /// Performs state-independent validation and returns the per-witness standard
 /// verification classification so subsequent state-dependent fee checks can
 /// skip re-parsing witness scripts.
-pub(crate) fn verify_transaction_state_independent_classified(
+pub fn verify_transaction_state_independent_classified(
     transaction: &Transaction,
     settings: &ProtocolSettings,
 ) -> Result<Vec<StandardWitnessVerification>, VerifyResult> {

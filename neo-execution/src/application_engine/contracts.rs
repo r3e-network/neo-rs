@@ -39,6 +39,7 @@ impl ApplicationEngine {
             && !self.native_fee_cache_dirty
             && let Some(contract) = self.native_contract_cache.lock().contract_state(hash)
         {
+            self.record_rw_contract_presence_read(hash, true);
             self.contracts.insert(*hash, Arc::clone(&contract));
             self.contracts_dirty = true;
             return Ok(contract);
@@ -110,7 +111,7 @@ impl ApplicationEngine {
         let requires_disk_read = contract.is_none_or(|contract| contract.id >= 0);
         if requires_disk_read {
             let femto = op_code_prices_v1::READ_FROM_DISK_PRICE
-                .checked_mul(i64::from(self.exec_fee_factor))
+                .checked_mul(self.exec_fee_factor)
                 .ok_or_else(|| Error::invalid_operation("Contract call fee overflow"))?;
             self.add_femto_gas(femto, true)?;
         }
@@ -134,7 +135,7 @@ impl ApplicationEngine {
     /// explicit invalidation from the mutation hooks. Engines that already
     /// mutated contract or policy state may hold uncommitted records and never
     /// consult or fill the shared cache.
-    pub(super) fn cached_contract_metadata(&self, hash: &UInt160) -> Option<Arc<ContractState>> {
+    pub(crate) fn cached_contract_metadata(&self, hash: &UInt160) -> Option<Arc<ContractState>> {
         const CONTRACT_MANAGEMENT_ID: i32 = -1;
         if !contract_metadata_cache_enabled()
             || self.native_fee_cache_dirty
@@ -150,6 +151,7 @@ impl ApplicationEngine {
         if let Some((store_token, epoch)) = mvcc_epoch
             && let Some(cached) = cache.get_by_epoch(store_token, epoch, hash)
         {
+            self.record_rw_contract_presence_read(hash, true);
             return Some(cached);
         }
         let (contract_id, update_counter) = self
@@ -165,10 +167,10 @@ impl ApplicationEngine {
         Some(contract)
     }
 
-    fn is_contract_blocked(&mut self, contract_hash: &UInt160) -> Result<bool> {
+    pub(super) fn is_contract_blocked(&mut self, contract_hash: &UInt160) -> Result<bool> {
         self.is_account_blocked_cached(contract_hash)
     }
-    fn cache_committed_contract(&mut self, hash: UInt160, contract: Arc<ContractState>) {
+    pub(super) fn cache_committed_contract(&mut self, hash: UInt160, contract: Arc<ContractState>) {
         const CONTRACT_MANAGEMENT_ID: i32 = -1;
         self.contracts.insert(hash, Arc::clone(&contract));
         self.contracts_dirty = true;
@@ -238,6 +240,7 @@ impl ApplicationEngine {
     /// publish uncommitted contract state to a later transaction.
     pub fn cached_contract_query_result(&self, hash: &UInt160) -> Option<Option<Vec<u8>>> {
         if let Some(cached) = self.contract_query_results.get(hash).cloned() {
+            self.record_rw_contract_presence_read(hash, cached.is_some());
             return Some(cached);
         }
         let can_use_shared = !self.native_fee_cache_dirty
@@ -248,9 +251,14 @@ impl ApplicationEngine {
         if !can_use_shared {
             None
         } else {
-            self.native_contract_cache
+            let cached = self
+                .native_contract_cache
                 .lock()
-                .contract_query_result(hash)
+                .contract_query_result(hash);
+            if let Some(ref entry) = cached {
+                self.record_rw_contract_presence_read(hash, entry.is_some());
+            }
+            cached
         }
     }
 
@@ -278,6 +286,7 @@ impl ApplicationEngine {
         self.native_fee_cache_dirty = true;
         self.native_fee_whitelist.clear();
         self.native_blocked_accounts.clear();
+        self.stateless_burst.invalidate_policy();
         self.native_contract_cache
             .lock()
             .invalidate_contract_states();
@@ -506,31 +515,19 @@ impl ApplicationEngine {
             .ok_or_else(|| Error::invalid_operation("Invalid script hash in execution context"))?;
         if method.safe {
             flags.remove(CallFlags::WRITE_STATES | CallFlags::ALLOW_NOTIFY);
-        } else {
-            let executing_contract = if self.is_hardfork_enabled(Hardfork::HfDomovoi) {
-                executing_contract
-            } else {
-                self.fetch_contract(&previous_hash).ok()
-            };
-            if let Some(executing_contract) = executing_contract
-                && !executing_contract.manifest.can_call(
-                    &contract.manifest,
-                    &contract.hash,
-                    &method.name,
-                )
-            {
-                return Err(Error::invalid_operation(format!(
-                    "Cannot call method {} of contract {} from contract {previous_hash}.",
-                    method.name, contract.hash
-                )));
-            }
+        } else if let Some(executing_contract) = executing_contract
+            && !executing_contract.manifest.can_call(
+                &contract.manifest,
+                &contract.hash,
+                &method.name,
+            )
+        {
+            return Err(Error::invalid_operation(format!(
+                "Cannot call method {} of contract {} from contract {previous_hash}.",
+                method.name, contract.hash
+            )));
         }
         flags &= calling_flags;
-        let whitelisted_fixed_fee = if self.is_hardfork_enabled(Hardfork::HfFaun) {
-            self.whitelisted_native_fee(contract.hash, &method.name, method.parameters.len())?
-        } else {
-            None
-        };
         self.increment_invocation_counter(&contract.hash);
         let new_context = self.load_contract_context_with_vm(
             engine,
@@ -543,17 +540,6 @@ impl ApplicationEngine {
             has_return_value,
             is_dynamic_call,
         )?;
-        if let Some(fixed_fee) = whitelisted_fixed_fee {
-            // The callee's fixed fee is payable even when the caller's execution is
-            // exempt (C# `respectWhitelist: false`).
-            self.add_fee_datoshi_exempt(fixed_fee)?;
-            let state_arc = new_context
-                .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
-            state_arc.lock().whitelisted = true;
-            // The fixed fee above ran before this assignment, so the cached flag
-            // still says "not whitelisted". Drop it so the next capture sees it.
-            self.invalidate_fee_whitelist();
-        }
         {
             let context_mut = engine
                 .current_context_mut()
@@ -680,6 +666,16 @@ impl ApplicationEngine {
             tracing::warn!(target: "neo", block_index = block_idx, %contract_hash, method, offset = method_descriptor.offset, "TRACE: method found, calling internal");
         }
         let has_return_value = method_descriptor.return_type != ContractParameterType::Void;
+        if has_return_value
+            && !diag
+            && self.diagnostic.is_none()
+            && self.profiler.is_none()
+            && matches!(contract.id, -2 | -3)
+            && method_descriptor.safe
+            && self.try_inline_stateless_native_call_with_vm(engine, &contract, method, &args)?
+        {
+            return Ok(());
+        }
         let _context = self.call_contract_internal_with_vm(
             engine,
             &contract,
@@ -691,6 +687,177 @@ impl ApplicationEngine {
             true,
         )?;
         Ok(())
+    }
+
+    /// Zero-frame fast path for pure stateless native contracts (`StdLib` id -2
+    /// and `CryptoLib` id -3) invoked via `System.Contract.Call`.
+    ///
+    /// Executes the method directly without allocating a native stub
+    /// `ExecutionContext`, `Arc<Script>`, or `Mutex<ExecutionContextState>`,
+    /// and without acquiring `native_contract_cache`'s mutex, while charging
+    /// the exact same femtoGAS (`PUSH0 + SYSCALL CallNative + native fee + RET`),
+    /// advancing `instructions_executed` by `+3`, enforcing invocation/stack
+    /// limits and blocked-contract checks, and falling back seamlessly to
+    /// `call_contract_internal_with_vm` on any error, out-of-gas, or unhandled method.
+    fn try_inline_stateless_native_call_with_vm(
+        &mut self,
+        engine: &mut ExecutionEngine,
+        contract: &Arc<ContractState>,
+        method: &str,
+        args: &[StackItem],
+    ) -> Result<bool> {
+        let limits = *engine.limits();
+        if engine.invocation_stack().len() >= limits.max_invocation_stack_size as usize {
+            return Ok(false);
+        }
+        if engine.instructions_executed.saturating_add(3) > limits.max_instructions {
+            return Ok(false);
+        }
+        let max_stack = limits.max_stack_size as usize;
+        if args.len() > 3
+            && engine
+                .reference_counter()
+                .count()
+                .saturating_add(args.len() + 2)
+                > max_stack
+        {
+            return Ok(false);
+        }
+        if self.is_contract_blocked(&contract.hash)? {
+            return Ok(false);
+        }
+        let Some(native) = self.native_registry.get(&contract.hash) else {
+            return Ok(false);
+        };
+        let block_height = self.persisting_index();
+        if !native.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height) {
+            return Ok(false);
+        }
+        // Locate the active static NativeMethod directly without locking `native_contract_cache`.
+        let mut matched: Option<&NativeMethod> = None;
+        for m in native.methods() {
+            if m.name == method
+                && m.parameters.len() == args.len()
+                && m.active_in
+                    .is_none_or(|hf| self.is_hardfork_enabled_at(hf, block_height))
+                && m.deprecated_in
+                    .is_none_or(|hf| !self.is_hardfork_enabled_at(hf, block_height))
+            {
+                matched = Some(m);
+                break;
+            }
+        }
+        let Some(method_meta) = matched else {
+            return Ok(false);
+        };
+        if method_meta.required_call_flags != 0
+            || method_meta.committee_only
+            || method_meta.cpu_fee < 0
+            || method_meta.storage_fee < 0
+        {
+            return Ok(false);
+        }
+
+        let huyao_enabled = self.is_hardfork_enabled(Hardfork::HfHuyao);
+        let factor = i128::from(self.exec_fee_factor);
+        let stub_femto: i128 = if self.use_dynamic_pricing {
+            let static_coeffs = &op_code_prices_v1::STATIC_COEFFICIENTS;
+            let coeff = i128::from(static_coeffs[OpCode::PUSH0.byte() as usize])
+                + i128::from(static_coeffs[OpCode::SYSCALL.byte() as usize])
+                + if huyao_enabled {
+                    i128::from(op_code_prices_v1::CALL_NATIVE_PRICE)
+                } else {
+                    0
+                }
+                + i128::from(static_coeffs[OpCode::RET.byte() as usize]);
+            match coeff.checked_mul(factor) {
+                Some(v) => v,
+                None => return Ok(false),
+            }
+        } else {
+            let units = i128::from(Self::OPCODE_PRICE_TABLE[OpCode::PUSH0.byte() as usize])
+                + i128::from(Self::OPCODE_PRICE_TABLE[OpCode::SYSCALL.byte() as usize])
+                + i128::from(Self::OPCODE_PRICE_TABLE[OpCode::RET.byte() as usize]);
+            let Some(base) = units
+                .checked_mul(factor)
+                .and_then(|v| v.checked_mul(i128::from(OPCODE_PRICE_MULTIPLIER)))
+            else {
+                return Ok(false);
+            };
+            if huyao_enabled {
+                let Some(cn) = i128::from(op_code_prices_v1::CALL_NATIVE_PRICE).checked_mul(factor)
+                else {
+                    return Ok(false);
+                };
+                match base.checked_add(cn) {
+                    Some(v) => v,
+                    None => return Ok(false),
+                }
+            } else {
+                base
+            }
+        };
+
+        let native_femto: i128 = if method_meta.cpu_fee != 0 || method_meta.storage_fee != 0 {
+            let cpu_pico = i128::from(method_meta.cpu_fee).checked_mul(factor);
+            let storage_pico = i128::from(method_meta.storage_fee)
+                .checked_mul(i128::from(self.storage_price))
+                .and_then(|v| v.checked_mul(i128::from(FEE_FACTOR)));
+            let Some(total_pico) =
+                cpu_pico.and_then(|c| storage_pico.and_then(|s| c.checked_add(s)))
+            else {
+                return Ok(false);
+            };
+            match total_pico.checked_mul(i128::from(OPCODE_PRICE_MULTIPLIER)) {
+                Some(v) => v,
+                None => return Ok(false),
+            }
+        } else {
+            0
+        };
+
+        let Some(total_femto) = stub_femto.checked_add(native_femto) else {
+            return Ok(false);
+        };
+        let saved_fee = self.fee_consumed;
+        let saved_gas = self.gas_consumed;
+        if self.add_femto_gas_i128(total_femto, true).is_err() {
+            self.fee_consumed = saved_fee;
+            self.gas_consumed = saved_gas;
+            return Ok(false);
+        }
+
+        let Some(Ok(return_item)) =
+            native.try_invoke_stack_items_with_vm(self, engine, method, args, huyao_enabled)
+        else {
+            self.fee_consumed = saved_fee;
+            self.gas_consumed = saved_gas;
+            return Ok(false);
+        };
+        if !self.pending_native_calls.is_empty() {
+            self.fee_consumed = saved_fee;
+            self.gas_consumed = saved_gas;
+            return Ok(false);
+        }
+
+        // Push the return item onto the caller's evaluation stack. If pushing
+        // exceeds `max_stack_size` (e.g. deserializing a huge compound), undo
+        // and fall back to canonical execution so the exact VM fault fires.
+        if engine.push(return_item).is_err() {
+            self.fee_consumed = saved_fee;
+            self.gas_consumed = saved_gas;
+            return Ok(false);
+        }
+        if engine.reference_counter().count() > max_stack {
+            let _ = engine.pop();
+            self.fee_consumed = saved_fee;
+            self.gas_consumed = saved_gas;
+            return Ok(false);
+        }
+
+        self.increment_invocation_counter(&contract.hash);
+        engine.instructions_executed += 3;
+        Ok(true)
     }
 
     /// Invokes native `NEP-17::transfer` without a pre-loaded entry `ExecutionContext`.
@@ -758,11 +925,6 @@ impl ApplicationEngine {
                 contract.hash
             )));
         }
-        let whitelisted_fixed_fee = if self.is_hardfork_enabled(Hardfork::HfFaun) {
-            self.whitelisted_native_fee(contract.hash, &method_descriptor.name, args.len())?
-        } else {
-            None
-        };
         self.increment_invocation_counter(&contract.hash);
         let new_context = self.load_contract_context(
             Arc::clone(&contract),
@@ -778,9 +940,6 @@ impl ApplicationEngine {
             let state_arc = new_context
                 .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
             let mut state = state_arc.lock();
-            if whitelisted_fixed_fee.is_some() {
-                state.whitelisted = true;
-            }
             if state.owns_snapshot_overlay {
                 state.owns_snapshot_overlay = false;
                 state.snapshot_cache.clone()
@@ -788,10 +947,6 @@ impl ApplicationEngine {
                 None
             }
         };
-        if let Some(fixed_fee) = whitelisted_fixed_fee {
-            self.add_fee_datoshi_exempt(fixed_fee)?;
-            self.invalidate_fee_whitelist();
-        }
         let mut vm = self.vm_engine.take();
         let res: Result<()> = (|| {
             let context_mut = vm

@@ -218,6 +218,10 @@ impl GasToken {
         let caller = engine.calling_script_hash();
 
         if amount.is_zero() {
+            // Match Neo C# `FungibleToken.Transfer`: reads `keyFrom` (never `keyTo`) even on zero-amount transfers.
+            if engine.snapshot_cache().is_observing_reads() {
+                let _ = engine.snapshot_cache().try_get(&Self::account_key(from));
+            }
             self.ft_emit_transfer(engine, Some(from), Some(to), amount)?;
             if call_on_payment {
                 self.ft_queue_nep17_payment(engine, to, Some(from), amount, data_item)?;

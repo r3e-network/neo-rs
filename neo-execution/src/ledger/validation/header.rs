@@ -1,5 +1,4 @@
 use super::header_cache::{HeaderCache, HeaderCacheTip};
-use super::resolver::LedgerWitnessHashResolver;
 use super::rules::{
     BlockValidationError, validate_block_version, validate_primary_index,
     validate_timestamp_progression,
@@ -9,7 +8,7 @@ use super::witness::load_contract_verification;
 use crate::application_engine::ApplicationEngine;
 use crate::error::CoreResult;
 use crate::helper::Helper;
-use crate::{LedgerContract, PolicyContract, composition::standard_native_services};
+use crate::{LedgerContract, PolicyContract};
 use neo_cryptography::Crypto;
 use neo_primitives::codec::IoResult;
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
@@ -261,7 +260,7 @@ fn verify_header_witness_against_hash_with_fee(
         return false;
     }
     let container: Arc<dyn Verifiable> = Arc::new(header.clone());
-    let snapshot_arc = Arc::new(snapshot.clone());
+    let snapshot_arc = Arc::new(snapshot.clone_cache());
     let mut engine = match ApplicationEngine::new(
         TriggerType::Verification,
         Some(container),
@@ -270,7 +269,7 @@ fn verify_header_witness_against_hash_with_fee(
         settings.clone(),
         verification_gas,
         None,
-        standard_native_services(Arc::new(LedgerWitnessHashResolver)),
+        super::witness::ledger_native_services(),
     ) {
         Ok(engine) => engine,
         Err(e) => {
@@ -285,10 +284,7 @@ fn verify_header_witness_against_hash_with_fee(
             return false;
         }
     } else {
-        if standard_native_services(Arc::new(LedgerWitnessHashResolver))
-            .registry
-            .is_native(script_hash)
-        {
+        if engine.is_native_contract_hash(script_hash) {
             tracing::warn!(target: "neo", %script_hash, "native contract witness must use empty verification script");
             return false;
         }
@@ -687,7 +683,7 @@ pub fn verify_header_batch_parallel(
         let prev_prev_owned: Option<Header>;
         let prev_prev: Option<&Header> = if pos >= 2 {
             Some(&run[pos - 2])
-        } else if pos == 1 {
+        } else if pos == 1 && cached_prev.is_some() {
             cached_prev
         } else if header.index() >= 2 {
             prev_prev_owned = header_cache
@@ -794,22 +790,37 @@ pub fn verify_header_batch_parallel(
                         if run[pos].version() == 1 {
                             if let HeaderPlan::Standard {
                                 script_hash,
-                                inherited_script: Some(ref script),
+                                ref inherited_script,
                             } = plans[pos]
                             {
-                                let synthetic = Witness::new_with_scripts(
-                                    run[pos].witness.invocation_script().to_vec(),
-                                    script.to_vec(),
-                                );
-                                verify_header_witness_against_hash_with_fee(
-                                    &run[pos],
-                                    settings,
-                                    snapshot,
-                                    &script_hash,
-                                    &synthetic,
-                                    HEADER_VERIFY_GAS,
-                                    Some((fee_height, exec_fee_factor)),
-                                )
+                                if let Some(script) = inherited_script {
+                                    let synthetic = Witness::new_with_scripts(
+                                        run[pos].witness.invocation_script().to_vec(),
+                                        script.to_vec(),
+                                    );
+                                    verify_header_witness_against_hash_with_fee(
+                                        &run[pos],
+                                        settings,
+                                        snapshot,
+                                        &script_hash,
+                                        &synthetic,
+                                        HEADER_VERIFY_GAS,
+                                        Some((fee_height, exec_fee_factor)),
+                                    )
+                                } else {
+                                    // Phase 1 already validated self, linkage, version progression,
+                                    // and `carries_the_script` using `&run[pos - 2]` before `run`
+                                    // is inserted into `header_cache`.
+                                    verify_header_witness_against_hash_with_fee(
+                                        &run[pos],
+                                        settings,
+                                        snapshot,
+                                        &script_hash,
+                                        &run[pos].witness,
+                                        HEADER_VERIFY_GAS,
+                                        Some((fee_height, exec_fee_factor)),
+                                    )
+                                }
                             } else {
                                 verify_header_after_with_fee_and_cache(
                                     previous,

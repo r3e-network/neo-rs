@@ -207,6 +207,9 @@ impl PolicyContract {
             engine.snapshot_cache().as_ref(),
             hardfork,
         ) {
+            // Encode `Some(0)` as `[0u8]` (`BigInt::from_signed_bytes_le(&[0]) == 0`)
+            // so nullable `decode_native_result` never mistakes height 0 for `Null`.
+            Some(0) => Ok(vec![0u8]),
             Some(height) => Ok(Self::encode_u32(height)),
             None => Ok(Vec::new()),
         }

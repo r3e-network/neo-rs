@@ -71,30 +71,25 @@ impl NativeContract for OracleContract {
         _huyao_enabled: bool,
     ) -> Option<CoreResult<neo_vm::StackItem>> {
         use crate::error::CoreError as Error;
+        use crate::native::helpers::{stack_item_to_byte_arg, stack_item_to_int_arg};
         use neo_vm::StackItem;
+        use num_traits::ToPrimitive as _;
         match method {
             "request" if args.len() == 5 => {
-                let StackItem::ByteString(url_bytes) = &args[0] else {
-                    return None;
-                };
-                let filter_bytes = match &args[1] {
+                let url_bytes = stack_item_to_byte_arg(&args[0])?;
+                let filter_cow = match &args[1] {
                     StackItem::Null => None,
-                    StackItem::ByteString(bytes) => Some(bytes.as_slice()),
-                    _ => return None,
+                    other => Some(stack_item_to_byte_arg(other)?),
                 };
-                let StackItem::ByteString(callback_bytes) = &args[2] else {
-                    return None;
-                };
-                let StackItem::Integer(gas_int) = &args[4] else {
-                    return None;
-                };
+                let callback_bytes = stack_item_to_byte_arg(&args[2])?;
+                let gas_int = stack_item_to_int_arg(&args[4])?;
                 let gas_for_response = gas_int.to_i64()?;
                 Some(
                     self.request_typed(
                         engine,
-                        url_bytes,
-                        filter_bytes,
-                        callback_bytes,
+                        url_bytes.as_ref(),
+                        filter_cow.as_deref(),
+                        callback_bytes.as_ref(),
                         Some(&args[3]),
                         None,
                         gas_for_response,

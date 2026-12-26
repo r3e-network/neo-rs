@@ -20,21 +20,19 @@ impl PolicyContract {
 
     pub(super) fn get_exec_fee_factor(&self, engine: &mut ApplicationEngine) -> Result<Vec<u8>> {
         let faun_enabled = engine.is_hardfork_enabled(Hardfork::HfFaun);
+        let fee_factor = crate::application_engine::FEE_FACTOR as u64;
         let default = if faun_enabled {
-            Self::DEFAULT_EXEC_FEE_FACTOR * crate::application_engine::FEE_FACTOR as u32
+            u64::from(Self::DEFAULT_EXEC_FEE_FACTOR) * fee_factor
         } else {
-            Self::DEFAULT_EXEC_FEE_FACTOR
+            u64::from(Self::DEFAULT_EXEC_FEE_FACTOR)
         };
-        let value = self.read_u32_setting(engine, Self::exec_fee_factor_key().suffix(), default)?;
+        let value = self.read_u64_setting(engine, Self::exec_fee_factor_key().suffix(), default)?;
 
         if faun_enabled {
-            // In Faun and later, value is stored in picoGAS, need to scale down for legacy accessor
-            // FeeFactor is 10000.
-            // value is u32, so division is safe.
-            let scaled = value / crate::application_engine::FEE_FACTOR as u32;
-            Ok(Self::encode_u32(scaled))
+            let scaled = value / fee_factor;
+            Ok(Self::encode_u64(scaled))
         } else {
-            Ok(Self::encode_u32(value))
+            Ok(Self::encode_u64(value))
         }
     }
 
@@ -42,14 +40,13 @@ impl PolicyContract {
         &self,
         engine: &mut ApplicationEngine,
     ) -> Result<Vec<u8>> {
-        let value = self.read_u32_setting(
+        let value = self.read_u64_setting(
             engine,
             Self::exec_fee_factor_key().suffix(),
-            Self::DEFAULT_EXEC_FEE_FACTOR * crate::application_engine::FEE_FACTOR as u32,
+            u64::from(Self::DEFAULT_EXEC_FEE_FACTOR)
+                * (crate::application_engine::FEE_FACTOR as u64),
         )?;
-        // Return raw value (picoGAS)
-        // Return BigInteger bytes for C# compatibility
-        Ok(Self::encode_u32(value))
+        Ok(Self::encode_u64(value))
     }
 
     pub(super) fn get_storage_price(&self, engine: &mut ApplicationEngine) -> Result<Vec<u8>> {

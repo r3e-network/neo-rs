@@ -634,7 +634,7 @@ impl ApplicationEngine {
         } else {
             let femto = op_code_prices_v1::CREATE_MULTISIG_ACCOUNT_PRICE_PER_KEY
                 .checked_mul(count)
-                .and_then(|value| value.checked_mul(i64::from(self.exec_fee_factor)))
+                .and_then(|value| value.checked_mul(self.exec_fee_factor))
                 .ok_or_else(|| Error::invalid_operation("Multisig fee overflow"))?;
             self.add_femto_gas(femto, true)?;
         }
@@ -910,22 +910,22 @@ impl ApplicationEngine {
                 if fee_faun_enabled
                     && let Ok(raw) = policy.invoke(self, "getExecPicoFeeFactor", &[])
                     && !raw.is_empty()
+                    && let Some(val) = num_bigint::BigInt::from_signed_bytes_le(&raw)
+                        .to_u64()
+                        .and_then(|v| i64::try_from(v).ok())
                 {
-                    let mut buffer = [0u8; 4];
-                    let len = raw.len().min(4);
-                    buffer[..len].copy_from_slice(&raw[..len]);
-                    self.exec_fee_factor = u32::from_le_bytes(buffer);
+                    self.exec_fee_factor = val;
                     got_pico = true;
                 }
                 if !got_pico
                     && let Ok(raw) = policy.invoke(self, "getExecFeeFactor", &[])
                     && !raw.is_empty()
+                    && let Some(val) = num_bigint::BigInt::from_signed_bytes_le(&raw)
+                        .to_u64()
+                        .and_then(|v| i64::try_from(v).ok())
+                        .and_then(|v| v.checked_mul(FEE_FACTOR))
                 {
-                    let mut buffer = [0u8; 4];
-                    let len = raw.len().min(4);
-                    buffer[..len].copy_from_slice(&raw[..len]);
-                    let val = u32::from_le_bytes(buffer);
-                    self.exec_fee_factor = val * (FEE_FACTOR as u32);
+                    self.exec_fee_factor = val;
                 }
                 if let Ok(raw) = policy.invoke(self, "getStoragePrice", &[])
                     && !raw.is_empty()

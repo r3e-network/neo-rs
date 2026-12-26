@@ -91,6 +91,16 @@ impl NativeContract for ContractManagement {
                 let hash = UInt160::from_bytes(hash_bytes).ok()?;
                 let method_str = std::str::from_utf8(method_bytes).ok()?;
                 let pcount = pcount_val.to_i64().and_then(|v| i32::try_from(v).ok())?;
+                if let Some(contract) = engine.cached_contract_metadata(&hash) {
+                    if pcount < -1 || pcount > u16::MAX as i32 {
+                        return Some(Err(Error::invalid_argument(
+                            "Parameter count is out of range".to_string(),
+                        )));
+                    }
+                    return Some(Ok(StackItem::Boolean(
+                        contract.manifest.abi.has_method(method_str, pcount),
+                    )));
+                }
                 Some(
                     self.has_method_from_snapshot(
                         engine.snapshot_cache().as_ref(),
@@ -109,6 +119,9 @@ impl NativeContract for ContractManagement {
                     return None;
                 }
                 let hash = UInt160::from_bytes(bytes).ok()?;
+                if let Some(contract) = engine.cached_contract_metadata(&hash) {
+                    return Some(Ok(contract.to_stack_item_direct()));
+                }
                 Some(
                     Self::get_contract_from_snapshot(engine.snapshot_cache().as_ref(), &hash)
                         .map(|opt| opt.map_or(StackItem::Null, |c| c.to_stack_item_direct())),
@@ -119,8 +132,23 @@ impl NativeContract for ContractManagement {
                     return None;
                 };
                 let id = id_val.to_i64().and_then(|v| i32::try_from(v).ok())?;
+                let snapshot = engine.snapshot_cache();
+                let Some(item) = snapshot.as_ref().get(&Self::contract_id_key(id)) else {
+                    return Some(Ok(StackItem::Null));
+                };
+                let hash = match UInt160::from_bytes(&item.value_bytes()) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        return Some(Err(Error::invalid_data(format!(
+                            "Invalid contract hash by id: {e}"
+                        ))));
+                    }
+                };
+                if let Some(contract) = engine.cached_contract_metadata(&hash) {
+                    return Some(Ok(contract.to_stack_item_direct()));
+                }
                 Some(
-                    Self::get_contract_by_id_from_snapshot(engine.snapshot_cache().as_ref(), id)
+                    Self::get_contract_from_snapshot(snapshot.as_ref(), &hash)
                         .map(|opt| opt.map_or(StackItem::Null, |c| c.to_stack_item_direct())),
                 )
             }
@@ -150,19 +178,17 @@ impl NativeContract for ContractManagement {
         args: &[neo_vm::StackItem],
         huyao_enabled: bool,
     ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use crate::native::helpers::stack_item_to_byte_arg;
         use neo_vm::StackItem;
         if method == "deploy" && (args.len() == 2 || args.len() == 3) {
-            let (StackItem::ByteString(nef), StackItem::ByteString(manifest)) =
-                (&args[0], &args[1])
-            else {
-                return None;
-            };
+            let nef = stack_item_to_byte_arg(&args[0])?;
+            let manifest = stack_item_to_byte_arg(&args[1])?;
             return Some(
                 self.deploy_with_vm_and_data_item(
                     engine,
                     Some(vm),
-                    nef.to_vec(),
-                    manifest.to_vec(),
+                    nef.into_owned(),
+                    manifest.into_owned(),
                     Vec::new(),
                     args.get(2),
                 )
@@ -172,13 +198,11 @@ impl NativeContract for ContractManagement {
         if method == "update" && (args.len() == 2 || args.len() == 3) {
             let nef_bytes = match &args[0] {
                 StackItem::Null => None,
-                StackItem::ByteString(bytes) => Some(bytes.to_vec()),
-                _ => return None,
+                other => Some(stack_item_to_byte_arg(other)?.into_owned()),
             };
             let manifest_bytes = match &args[1] {
                 StackItem::Null => None,
-                StackItem::ByteString(bytes) => Some(bytes.to_vec()),
-                _ => return None,
+                other => Some(stack_item_to_byte_arg(other)?.into_owned()),
             };
             return Some(
                 self.update_with_vm_and_data_item(
@@ -260,7 +284,7 @@ impl NativeContract for ContractManagement {
             let native_contracts = engine.native_contracts();
             for contract in native_contracts {
                 let contract_hash = contract.hash();
-                let (should_initialize, _hardforks_now) = contract.is_initialize_block_with(
+                let (should_initialize, hardforks_now) = contract.is_initialize_block_with(
                     &|hf| engine.hardfork_activation_height(hf),
                     block_height,
                 );
@@ -329,7 +353,15 @@ impl NativeContract for ContractManagement {
                 }
 
                 if contract_hash != self.hash {
-                    contract.initialize(engine)?;
+                    // Neo v3.11.6 (`ContractManagement.cs:88-110`): run genesis
+                    // init (`None`) when first deployed for `active_in().is_none()`,
+                    // then run once per activating hardfork in `hardforks_now`.
+                    if is_new && contract.active_in().is_none() {
+                        contract.initialize_for_hardfork(engine, None)?;
+                    }
+                    for hf in hardforks_now {
+                        contract.initialize_for_hardfork(engine, Some(hf))?;
+                    }
                 }
 
                 engine.emit_notification(

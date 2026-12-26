@@ -268,7 +268,7 @@ fn runtime_current_signers_without_container_charges_huyao_null_ref_fee() {
     engine
         .load_script(vec![neo_vm::OpCode::RET.byte()], CallFlags::ALL, None)
         .expect("load script");
-    let exec_fee_factor = i64::from(engine.exec_fee_factor_raw());
+    let exec_fee_factor = engine.exec_fee_factor_raw();
     let before = engine.fee_consumed;
     engine
         .runtime_current_signers()

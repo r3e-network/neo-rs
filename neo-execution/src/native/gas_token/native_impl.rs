@@ -227,6 +227,11 @@ impl GasToken {
             return Ok(None);
         }
         if amount == 0 {
+            // Match Neo C# `FungibleToken.Transfer`: reads `keyFrom` (never `keyTo`) even on zero-amount transfers.
+            if engine.snapshot_cache().is_observing_reads() {
+                let from_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, from);
+                let _ = engine.snapshot_cache().try_get(&from_key);
+            }
             emit_gas_transfer_notification_i128(engine, contract_hash, Some(from), Some(to), 0)?;
             return Ok(Some(true));
         }
@@ -384,6 +389,11 @@ impl GasToken {
 
         let contract_hash = self.hash();
         if amount == 0 {
+            // Match Neo C# `FungibleToken.Transfer`: reads `keyFrom` (never `keyTo`) even on zero-amount transfers.
+            if engine.snapshot_cache().is_observing_reads() {
+                let from_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &from);
+                let _ = engine.snapshot_cache().try_get(&from_key);
+            }
             return Some(
                 self.emit_canonical_transfer_and_callback_i64(
                     engine,
@@ -520,23 +530,18 @@ impl NativeContract for GasToken {
                 if args.len() != 4 {
                     return None;
                 }
-                let (
-                    StackItem::ByteString(from_bytes),
-                    StackItem::ByteString(to_bytes),
-                    StackItem::Integer(amount_int),
-                ) = (&args[0], &args[1], &args[2])
-                else {
-                    return None;
-                };
+                let from_bytes = crate::native::helpers::stack_item_to_byte_arg(&args[0])?;
+                let to_bytes = crate::native::helpers::stack_item_to_byte_arg(&args[1])?;
+                let amount = crate::native::helpers::stack_item_to_int_arg(&args[2])?;
                 if from_bytes.len() != neo_primitives::UINT160_SIZE
                     || to_bytes.len() != neo_primitives::UINT160_SIZE
                 {
                     return None;
                 }
-                let from = UInt160::from_bytes(from_bytes).ok()?;
-                let to = UInt160::from_bytes(to_bytes).ok()?;
+                let from = UInt160::from_bytes(from_bytes.as_ref()).ok()?;
+                let to = UInt160::from_bytes(to_bytes.as_ref()).ok()?;
                 Some(
-                    self.transfer_typed(engine, from, to, amount_int.to_bigint(), args[3].clone())
+                    self.transfer_typed(engine, from, to, amount, args[3].clone())
                         .map(StackItem::from_bool),
                 )
             }
@@ -877,6 +882,9 @@ impl NativeContract for GasToken {
                             buf[..len].to_vec(),
                             acct_existed,
                         )?;
+                        if net_supply_delta == 0 && engine.snapshot_cache().is_observing_reads() {
+                            let _ = engine.snapshot_cache().try_get(&Self::total_supply_key());
+                        }
                         self.flush_total_supply_delta_fast(&context, engine, net_supply_delta)?;
                         emit_gas_transfer_notification_i128(
                             engine,

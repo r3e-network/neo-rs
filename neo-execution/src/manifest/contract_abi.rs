@@ -77,6 +77,23 @@ impl ContractAbi {
         })
     }
 
+    /// Gets the method with the specified name and optional arity (`-1` matches the
+    /// first overload with `name`, matching [`Self::get_method`]) without mutating the ABI cache.
+    pub fn get_method_by_arity(
+        &self,
+        name: &str,
+        pcount: i32,
+    ) -> Option<&ContractMethodDescriptor> {
+        if pcount == -1 {
+            self.methods.iter().find(|method| method.name == name)
+        } else {
+            self.methods
+                .iter()
+                .rev()
+                .find(|method| method.name == name && method.parameters.len() as i32 == pcount)
+        }
+    }
+
     /// Gets the method with the specified name and parameter count without modifying the ABI cache.
     pub fn get_method_ref(
         &self,

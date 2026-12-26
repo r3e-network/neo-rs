@@ -49,6 +49,9 @@ impl ContractManagement {
         if bytes.is_empty() {
             return Ok(None);
         }
+        if let Some((id, _)) = Self::decode_contract_id_and_counter_prefix(&bytes) {
+            return Ok(Some(id));
+        }
         if let Ok(StackValue::Array(fields) | StackValue::Struct(fields)) =
             BinarySerializer::deserialize_stack_value(&bytes)
             && let Some(id_field) = fields.first()
@@ -63,9 +66,32 @@ impl ContractManagement {
         ])))
     }
 
+    /// Extracts only the `id` from a raw serialized `ContractState` storage value
+    /// without parsing NEF bytecode or JSON manifests.
+    #[inline]
+    pub fn decode_contract_id_from_state_bytes(bytes: &[u8]) -> Option<i32> {
+        if bytes.is_empty() {
+            return None;
+        }
+        if let Some((id, _)) = Self::decode_contract_id_and_counter_prefix(bytes) {
+            return Some(id);
+        }
+        if let Ok(StackValue::Array(fields) | StackValue::Struct(fields)) =
+            BinarySerializer::deserialize_stack_value(bytes)
+            && fields.len() >= 5
+            && let Some(id_field) = fields.first()
+        {
+            return id_field.to_bigint().and_then(|v| v.to_i32());
+        }
+        Self::deserialize_contract_state(bytes)
+            .ok()
+            .map(|contract| contract.id)
+    }
+
     /// Reads `(id, update_counter)` from a NeoVM `BinarySerializer`-encoded
-    /// `ContractState` struct (`0x41`/`0x40`, count >= 2, item0 = `id`, item1 =
-    /// `update_counter`) without allocating or deserializing NEF/Manifest bytes.
+    /// `ContractState` struct (`0x41`/`0x40`, `count >= 5`, item0 = `id`,
+    /// item1 = `update_counter`, item2 = 20-byte `hash`) without allocating or
+    /// deserializing NEF/Manifest bytes.
     #[inline]
     fn decode_contract_id_and_counter_prefix(bytes: &[u8]) -> Option<(i32, u16)> {
         let (&tag, rest) = bytes.split_first()?;
@@ -80,7 +106,7 @@ impl ContractManagement {
             }
             _ => return None,
         };
-        if count < 2 {
+        if count < 5 {
             return None;
         }
         let read_small_int = |buf: &mut &[u8]| -> Option<i64> {
@@ -109,6 +135,12 @@ impl ContractManagement {
         };
         let id = i32::try_from(read_small_int(&mut cursor)?).ok()?;
         let counter = u16::try_from(read_small_int(&mut cursor)?).ok()?;
+        // Verify field 2 (`hash`) starts with a 20-byte `ByteString` (`0x28, 20, <20 bytes>`)
+        // followed by at least the remaining NEF + Manifest fields so truncated or
+        // raw legacy `Serializable` payloads fall through to full decoding.
+        if cursor.len() < 2 + 20 + 2 || cursor[0] != 0x28 || cursor[1] != 20 {
+            return None;
+        }
         Some((id, counter))
     }
 

@@ -70,34 +70,12 @@ const fn scalar_dynamic_coefficient(byte: u8) -> Option<i64> {
 
 const MAX_CACHED_FAST_GAS_TABLES: usize = 64;
 
-/// Whitelisted pre-Huyao table: all opcodes cost 0 femtoGAS in fast bursts.
-static WHITELISTED_LEGACY_TABLE: [u64; 256] = [0; 256];
-
-/// Whitelisted post-Huyao table: static opcodes and scalar-guarded fast_loop
-/// dynamic opcodes cost 0 femtoGAS while remaining dynamic opcodes exit to
-/// `post_execute_instruction` for exact `RunStats` parity.
-static WHITELISTED_DYNAMIC_TABLE: OnceLock<[u64; 256]> = OnceLock::new();
-
-static FAST_GAS_TABLE_CACHE: OnceLock<Mutex<HashMap<(u32, bool), &'static [u64; 256]>>> =
+static FAST_GAS_TABLE_CACHE: OnceLock<Mutex<HashMap<(i64, bool), &'static [u64; 256]>>> =
     OnceLock::new();
 
-fn whitelisted_dynamic_table() -> &'static [u64; 256] {
-    WHITELISTED_DYNAMIC_TABLE.get_or_init(|| {
-        let mut table = [0u64; 256];
-        for (byte, slot) in table.iter_mut().enumerate() {
-            if DEFAULT_DYNAMIC_PRICE_TABLE.get(byte as u8).is_some()
-                && scalar_dynamic_coefficient(byte as u8).is_none()
-            {
-                *slot = FAST_GAS_SLOW_OPCODE;
-            }
-        }
-        table
-    })
-}
-
-fn build_fast_opcode_table(exec_fee_factor: u32, use_dynamic_pricing: bool) -> [u64; 256] {
+fn build_fast_opcode_table(exec_fee_factor: i64, use_dynamic_pricing: bool) -> [u64; 256] {
     let mut table = [FAST_GAS_SLOW_OPCODE; 256];
-    let factor = u128::from(exec_fee_factor);
+    let factor = u128::from(exec_fee_factor.max(0) as u64);
 
     if use_dynamic_pricing {
         for (byte, slot) in table.iter_mut().enumerate() {
@@ -142,17 +120,9 @@ fn build_fast_opcode_table(exec_fee_factor: u32, use_dynamic_pricing: bool) -> [
 
 impl ApplicationEngine {
     /// Returns the static `[u64; 256]` femtoGAS lookup table for the current
-    /// `(whitelisted, exec_fee_factor, use_dynamic_pricing)` tuple.
+    /// `(exec_fee_factor, use_dynamic_pricing)` tuple.
     #[inline]
     pub(super) fn fast_opcode_femto_table(&mut self) -> Option<&'static [u64; 256]> {
-        if self.whitelisted {
-            return Some(if self.use_dynamic_pricing {
-                whitelisted_dynamic_table()
-            } else {
-                &WHITELISTED_LEGACY_TABLE
-            });
-        }
-
         let key = (self.exec_fee_factor, self.use_dynamic_pricing);
         if let Some((cached_key, table)) = self.fast_gas_cache
             && cached_key == key

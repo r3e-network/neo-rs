@@ -506,15 +506,23 @@ impl NativeContract for TemporaryStorage {
     ) -> Option<CoreResult<StackItem>> {
         match method {
             "get" | "getExpiration" => {
-                let (hash, key) = match args {
-                    [StackItem::ByteString(key)] => (None, key.as_slice()),
-                    [StackItem::ByteString(hash), StackItem::ByteString(key)]
-                        if hash.len() == neo_primitives::UINT160_SIZE =>
-                    {
-                        (Some(hash.as_slice()), key.as_slice())
+                let (hash_cow, key_cow) = match args {
+                    [key_item] => (
+                        None,
+                        crate::native::helpers::stack_item_to_byte_arg(key_item)?,
+                    ),
+                    [hash_item, key_item] => {
+                        let hash = crate::native::helpers::stack_item_to_byte_arg(hash_item)?;
+                        if hash.len() != neo_primitives::UINT160_SIZE {
+                            return None;
+                        }
+                        let key = crate::native::helpers::stack_item_to_byte_arg(key_item)?;
+                        (Some(hash), key)
                     }
                     _ => return None,
                 };
+                let hash = hash_cow.as_deref();
+                let key = key_cow.as_ref();
                 if key.len() > MAX_STORAGE_KEY_SIZE {
                     return Some(Err(Error::invalid_operation(format!(
                         "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",

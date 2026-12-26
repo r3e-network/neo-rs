@@ -73,13 +73,16 @@ pub use validation::{
     verify_header_after_with_fee_and_cache, verify_header_batch_parallel, verify_header_with_cache,
     verify_header_witness_against_hash, verify_header_witness_v1, verify_standard_witness,
     verify_transaction, verify_transaction_state_dependent,
-    verify_transaction_state_dependent_at_height, verify_transaction_state_dependent_preverified,
+    verify_transaction_state_dependent_at_height,
+    verify_transaction_state_dependent_classified_refs_with_gate,
+    verify_transaction_state_dependent_preverified,
     verify_transaction_state_dependent_preverified_refs,
     verify_transaction_state_dependent_preverified_refs_with_deadline,
     verify_transaction_state_dependent_preverified_refs_with_gate,
     verify_transaction_state_dependent_refs, verify_transaction_state_independent,
-    verify_transaction_witness, verify_transaction_witness_with_deadline, verify_witness,
-    verify_witness_multi_signature, verify_witness_signature, verify_witnesses,
+    verify_transaction_state_independent_classified, verify_transaction_witness,
+    verify_transaction_witness_with_deadline, verify_witness, verify_witness_multi_signature,
+    verify_witness_signature, verify_witnesses,
 };
 
 // Re-export commonly used types from dependencies

@@ -1,5 +1,495 @@
 use super::*;
+use crate::iterators::IteratorInterop;
+use neo_primitives::constants::{MAX_STORAGE_KEY_SIZE, MAX_STORAGE_VALUE_SIZE};
+use neo_vm::{BinarySerializer, InBurstSyscallOutcome};
+
+struct BurstSyscallHashes {
+    contract_call: u32,
+    storage_local_get: u32,
+    storage_local_put: u32,
+    storage_local_delete: u32,
+    storage_local_find: u32,
+    iterator_next: u32,
+    iterator_value: u32,
+    stdlib_hash: UInt160,
+    cryptolib_hash: UInt160,
+}
+
+#[inline(always)]
+fn burst_syscall_hashes() -> &'static BurstSyscallHashes {
+    static HASHES: OnceLock<BurstSyscallHashes> = OnceLock::new();
+    HASHES.get_or_init(|| BurstSyscallHashes {
+        contract_call: neo_vm::interop_hash("System.Contract.Call"),
+        storage_local_get: neo_vm::interop_hash("System.Storage.Local.Get"),
+        storage_local_put: neo_vm::interop_hash("System.Storage.Local.Put"),
+        storage_local_delete: neo_vm::interop_hash("System.Storage.Local.Delete"),
+        storage_local_find: neo_vm::interop_hash("System.Storage.Local.Find"),
+        iterator_next: neo_vm::interop_hash("System.Iterator.Next"),
+        iterator_value: neo_vm::interop_hash("System.Iterator.Value"),
+        stdlib_hash: crate::native::StdLib::new().hash(),
+        cryptolib_hash: crate::native::CryptoLib::new().hash(),
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StatelessBurstCache {
+    flags: u8,
+    hardfork_bits: u8,
+    cached_fee_factor: i64,
+    cached_dynamic_pricing: bool,
+    stdlib_serialize_femto: u64,
+    stdlib_deserialize_femto: u64,
+    stdlib_memcmp_femto: u64,
+    stdlib_strlen_femto: u64,
+    crypto_32768_femto: u64,
+    stdlib_invocations: u32,
+    cryptolib_invocations: u32,
+}
+
+impl StatelessBurstCache {
+    const HF_HUYAO: u8 = 1 << 0;
+    const HF_COCKATRICE: u8 = 1 << 1;
+    const HF_GORGON: u8 = 1 << 2;
+
+    pub(super) const fn new() -> Self {
+        Self {
+            flags: 0,
+            hardfork_bits: 0,
+            cached_fee_factor: -1,
+            cached_dynamic_pricing: false,
+            stdlib_serialize_femto: 0,
+            stdlib_deserialize_femto: 0,
+            stdlib_memcmp_femto: 0,
+            stdlib_strlen_femto: 0,
+            crypto_32768_femto: 0,
+            stdlib_invocations: 0,
+            cryptolib_invocations: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn invalidate_policy(&mut self) {
+        self.flags = 0;
+        self.cached_fee_factor = -1;
+    }
+
+    #[inline(always)]
+    pub(super) fn reset_invocations(&mut self) {
+        self.stdlib_invocations = 0;
+        self.cryptolib_invocations = 0;
+    }
+
+    #[inline(always)]
+    pub(super) fn reset_all(&mut self) {
+        self.flags = 0;
+        self.cached_fee_factor = -1;
+        self.stdlib_invocations = 0;
+        self.cryptolib_invocations = 0;
+    }
+
+    #[inline(always)]
+    pub(super) fn extra_invocations(&self, script_hash: &UInt160) -> u32 {
+        if self.stdlib_invocations == 0 && self.cryptolib_invocations == 0 {
+            return 0;
+        }
+        let hashes = burst_syscall_hashes();
+        if *script_hash == hashes.stdlib_hash {
+            self.stdlib_invocations
+        } else if *script_hash == hashes.cryptolib_hash {
+            self.cryptolib_invocations
+        } else {
+            0
+        }
+    }
+}
+
 impl ApplicationEngine {
+    #[inline]
+    fn ensure_stateless_burst_fees(&mut self) -> Option<u8> {
+        if self.stateless_burst.cached_fee_factor == self.exec_fee_factor
+            && self.stateless_burst.cached_dynamic_pricing == self.use_dynamic_pricing
+        {
+            return Some(self.stateless_burst.hardfork_bits);
+        }
+        let huyao = self.is_hardfork_enabled(Hardfork::HfHuyao);
+        let cockatrice = self.is_hardfork_enabled(Hardfork::HfCockatrice);
+        let gorgon = self.is_hardfork_enabled(Hardfork::HfGorgon);
+        let hf_bits = (if huyao {
+            StatelessBurstCache::HF_HUYAO
+        } else {
+            0
+        }) | (if cockatrice {
+            StatelessBurstCache::HF_COCKATRICE
+        } else {
+            0
+        }) | (if gorgon {
+            StatelessBurstCache::HF_GORGON
+        } else {
+            0
+        });
+        self.stateless_burst.stdlib_serialize_femto =
+            self.compute_stateless_call_femto(1 << 12, huyao)?;
+        self.stateless_burst.stdlib_deserialize_femto =
+            self.compute_stateless_call_femto(1 << 14, huyao)?;
+        self.stateless_burst.stdlib_memcmp_femto =
+            self.compute_stateless_call_femto(1 << 5, huyao)?;
+        self.stateless_burst.stdlib_strlen_femto =
+            self.compute_stateless_call_femto(1 << 8, huyao)?;
+        self.stateless_burst.crypto_32768_femto =
+            self.compute_stateless_call_femto(1 << 15, huyao)?;
+        self.stateless_burst.hardfork_bits = hf_bits;
+        self.stateless_burst.cached_fee_factor = self.exec_fee_factor;
+        self.stateless_burst.cached_dynamic_pricing = self.use_dynamic_pricing;
+        Some(hf_bits)
+    }
+
+    #[inline]
+    fn stateless_native_burst_eligible(
+        &mut self,
+        is_stdlib: bool,
+        contract_hash: &UInt160,
+    ) -> bool {
+        let (checked_bit, ok_bit) = if is_stdlib { (1u8, 2u8) } else { (4u8, 8u8) };
+        if (self.stateless_burst.flags & checked_bit) != 0 {
+            return (self.stateless_burst.flags & ok_bit) != 0;
+        }
+        let eligible = (|| -> bool {
+            if self.fetch_contract(contract_hash).is_err() {
+                return false;
+            }
+            if !matches!(self.is_contract_blocked(contract_hash), Ok(false)) {
+                return false;
+            }
+            let Some(native) = self.native_registry.get(contract_hash) else {
+                return false;
+            };
+            let block_height = self.persisting_index();
+            native.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
+        })();
+        self.stateless_burst.flags |= checked_bit | if eligible { ok_bit } else { 0 };
+        eligible
+    }
+
+    #[inline]
+    fn compute_stateless_call_femto(&self, cpu_fee: i64, huyao: bool) -> Option<u64> {
+        let factor = i128::from(self.exec_fee_factor);
+        let syscall_femto: i128 = if huyao {
+            i128::from(op_code_prices_v1::CONTRACT_CALL_PRICE).checked_mul(factor)?
+        } else {
+            (1i128 << 15)
+                .checked_mul(factor)?
+                .checked_mul(i128::from(OPCODE_PRICE_MULTIPLIER))?
+        };
+        let stub_femto: i128 = if self.use_dynamic_pricing {
+            let sc = &op_code_prices_v1::STATIC_COEFFICIENTS;
+            let coeff = i128::from(sc[OpCode::PUSH0.byte() as usize])
+                + i128::from(sc[OpCode::SYSCALL.byte() as usize])
+                + if huyao {
+                    i128::from(op_code_prices_v1::CALL_NATIVE_PRICE)
+                } else {
+                    0
+                }
+                + i128::from(sc[OpCode::RET.byte() as usize]);
+            coeff.checked_mul(factor)?
+        } else {
+            let units = i128::from(Self::OPCODE_PRICE_TABLE[OpCode::PUSH0.byte() as usize])
+                + i128::from(Self::OPCODE_PRICE_TABLE[OpCode::SYSCALL.byte() as usize])
+                + i128::from(Self::OPCODE_PRICE_TABLE[OpCode::RET.byte() as usize]);
+            let base = units
+                .checked_mul(factor)?
+                .checked_mul(i128::from(OPCODE_PRICE_MULTIPLIER))?;
+            if huyao {
+                base.checked_add(
+                    i128::from(op_code_prices_v1::CALL_NATIVE_PRICE).checked_mul(factor)?,
+                )?
+            } else {
+                base
+            }
+        };
+        let native_femto: i128 = i128::from(cpu_fee)
+            .checked_mul(factor)?
+            .checked_mul(i128::from(OPCODE_PRICE_MULTIPLIER))?;
+        let total = syscall_femto
+            .checked_add(stub_femto)?
+            .checked_add(native_femto)?;
+        u64::try_from(total).ok()
+    }
+
+    #[inline]
+    fn fixed_syscall_femto(&self, legacy_price: i64, huyao_price: Option<i64>) -> Option<u64> {
+        let factor = i128::from(self.exec_fee_factor);
+        let femto =
+            if let Some(hp) = huyao_price.filter(|_| self.is_hardfork_enabled(Hardfork::HfHuyao)) {
+                i128::from(hp).checked_mul(factor)?
+            } else if legacy_price > 0 {
+                i128::from(legacy_price)
+                    .checked_mul(factor)?
+                    .checked_mul(i128::from(OPCODE_PRICE_MULTIPLIER))?
+            } else {
+                0
+            };
+        u64::try_from(femto).ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_in_burst_contract_call(
+        &mut self,
+        hashes: &BurstSyscallHashes,
+        items: &mut Vec<StackItem>,
+        limits: &neo_vm::ExecutionEngineLimits,
+        invocation_depth: usize,
+        ref_count: &mut isize,
+        executed: u64,
+        max_instructions: u64,
+        spent_femto: &mut u64,
+        budget_femto: u64,
+    ) -> Option<InBurstSyscallOutcome> {
+        if !self.has_call_flags(CallFlags::READ_STATES | CallFlags::ALLOW_CALL) {
+            return None;
+        }
+        let len = items.len();
+        if len < 4
+            || invocation_depth >= limits.max_invocation_stack_size as usize
+            || executed.saturating_add(4) > max_instructions
+        {
+            return None;
+        }
+
+        let (is_stdlib, contract_hash) = match &items[len - 1] {
+            StackItem::ByteString(bytes) if bytes.len() == 20 => {
+                let slice = bytes.as_slice();
+                if slice == hashes.stdlib_hash.as_byte_slice() {
+                    (true, hashes.stdlib_hash)
+                } else if slice == hashes.cryptolib_hash.as_byte_slice() {
+                    (false, hashes.cryptolib_hash)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        // Validate call_flags integer identically to `contract_call_handler`.
+        match &items[len - 3] {
+            StackItem::Integer(i) => {
+                let v = i.to_i64()?;
+                let bits = u8::try_from(v).ok()?;
+                CallFlags::from_bits(bits)?;
+            }
+            _ => return None,
+        }
+        if !matches!(&items[len - 2], StackItem::ByteString(_))
+            || !matches!(&items[len - 4], StackItem::Array(_))
+        {
+            return None;
+        }
+
+        if !self.stateless_native_burst_eligible(is_stdlib, &contract_hash) {
+            return None;
+        }
+
+        let hf_bits = self.ensure_stateless_burst_fees()?;
+        let huyao = (hf_bits & StatelessBurstCache::HF_HUYAO) != 0;
+        let cockatrice = (hf_bits & StatelessBurstCache::HF_COCKATRICE) != 0;
+        let gorgon = (hf_bits & StatelessBurstCache::HF_GORGON) != 0;
+        let burst_fees = self.stateless_burst;
+
+        let [args_slot, _flags_slot, method_slot, _hash_slot] = &mut items[len - 4..len] else {
+            return None;
+        };
+        let StackItem::ByteString(method_bs) = method_slot else {
+            return None;
+        };
+        let method_bytes = method_bs.as_slice();
+        let StackItem::Array(args_arr) = args_slot else {
+            return None;
+        };
+
+        let (total_femto, args_len, mut return_item): (u64, usize, StackItem) =
+            if is_stdlib && method_bytes == b"serialize" {
+                // Require unique ownership of `args_arr` (zero mutex held) so a cyclic
+                // args array like `a = [a]` cannot self-deadlock when `BinarySerializer`
+                // locks nested compounds. Shared args fall back to canonical `StdLib`.
+                args_arr.with_items_if_unique(|args| -> Option<(u64, usize, StackItem)> {
+                    if args.len() != 1 {
+                        return None;
+                    }
+                    let bytes =
+                        BinarySerializer::serialize_to_vm_bytes_mut(&mut args[0], limits).ok()?;
+                    Some((
+                        burst_fees.stdlib_serialize_femto,
+                        1,
+                        StackItem::ByteString(bytes),
+                    ))
+                })??
+            } else {
+                const STDLIB_MAX_INPUT_LENGTH: usize = 1024;
+                args_arr.with_items_fast(|args| -> Option<(u64, usize, StackItem)> {
+                let n = args.len();
+                if is_stdlib {
+                    match (method_bytes, n) {
+                        (b"deserialize", 1) => {
+                            let StackItem::ByteString(raw) = &args[0] else {
+                                return None;
+                            };
+                            let item = BinarySerializer::deserialize(raw, limits, None).ok()?;
+                            Some((burst_fees.stdlib_deserialize_femto, 1, item))
+                        }
+                        (b"memoryCompare", 2) => {
+                            let (StackItem::ByteString(lhs), StackItem::ByteString(rhs)) =
+                                (&args[0], &args[1])
+                            else {
+                                return None;
+                            };
+                            if lhs.len() > STDLIB_MAX_INPUT_LENGTH
+                                || rhs.len() > STDLIB_MAX_INPUT_LENGTH
+                            {
+                                return None;
+                            }
+                            let ord = match lhs.cmp(rhs) {
+                                std::cmp::Ordering::Less => -1i64,
+                                std::cmp::Ordering::Equal => 0i64,
+                                std::cmp::Ordering::Greater => 1i64,
+                            };
+                            Some((burst_fees.stdlib_memcmp_femto, 2, StackItem::from_i64(ord)))
+                        }
+                        (b"strLen", 1) if huyao => {
+                            let StackItem::ByteString(data) = &args[0] else {
+                                return None;
+                            };
+                            if data.len() > STDLIB_MAX_INPUT_LENGTH {
+                                return None;
+                            }
+                            let s = std::str::from_utf8(data).ok()?;
+                            Some((
+                                burst_fees.stdlib_strlen_femto,
+                                1,
+                                StackItem::from_i64(s.chars().count() as i64),
+                            ))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    match (method_bytes, n) {
+                        (b"sha256", 1) => {
+                            let StackItem::ByteString(data) = &args[0] else {
+                                return None;
+                            };
+                            Some((
+                                burst_fees.crypto_32768_femto,
+                                1,
+                                StackItem::from_byte_string(neo_cryptography::Crypto::sha256(data)),
+                            ))
+                        }
+                        (b"ripemd160", 1) => {
+                            let StackItem::ByteString(data) = &args[0] else {
+                                return None;
+                            };
+                            Some((
+                                burst_fees.crypto_32768_femto,
+                                1,
+                                StackItem::from_byte_string(neo_cryptography::Crypto::ripemd160(
+                                    data,
+                                )),
+                            ))
+                        }
+                        (b"keccak256", 1) if cockatrice => {
+                            let StackItem::ByteString(data) = &args[0] else {
+                                return None;
+                            };
+                            Some((
+                                burst_fees.crypto_32768_femto,
+                                1,
+                                StackItem::from_byte_string(neo_cryptography::Crypto::keccak256(
+                                    data,
+                                )),
+                            ))
+                        }
+                        (b"verifyWithECDsa", 4) => {
+                            let (
+                                StackItem::ByteString(msg),
+                                StackItem::ByteString(pk),
+                                StackItem::ByteString(sig),
+                                StackItem::Integer(curve_int),
+                            ) = (&args[0], &args[1], &args[2], &args[3])
+                            else {
+                                return None;
+                            };
+                            let curve_u8 = u8::try_from(curve_int.to_i64()?).ok()?;
+                            let curve_hash = neo_cryptography::NamedCurveHash::from_byte(curve_u8)?;
+                            if curve_hash != neo_cryptography::NamedCurveHash::Secp256r1SHA256
+                                || sig.len() != 64
+                                || pk.is_empty()
+                            {
+                                return None;
+                            }
+                            let uncompressed =
+                                match neo_cryptography::Secp256r1Crypto::decompress_uncompressed(pk)
+                                {
+                                    Ok(pt) => pt,
+                                    Err(_) if gorgon => return None,
+                                    Err(_) => {
+                                        return Some((
+                                            burst_fees.crypto_32768_femto,
+                                            4,
+                                            StackItem::Boolean(false),
+                                        ));
+                                    }
+                                };
+                            let mut sig_arr = [0u8; 64];
+                            sig_arr.copy_from_slice(sig);
+                            let valid = neo_cryptography::Secp256r1Crypto::verify_uncompressed(
+                                msg,
+                                &sig_arr,
+                                &uncompressed,
+                            )
+                            .unwrap_or(false);
+                            Some((burst_fees.crypto_32768_femto, 4, StackItem::Boolean(valid)))
+                        }
+                        _ => None,
+                    }
+                }
+            })?
+            };
+
+        if total_femto > budget_femto.saturating_sub(*spent_femto) {
+            return None;
+        }
+
+        let args_released = args_arr.preview_release_call_args_refs()?;
+        let ret_added = match &mut return_item {
+            StackItem::Array(a) => a.preview_activate_fresh_flat_refs()?,
+            StackItem::Struct(s) => s.preview_activate_fresh_flat_refs()?,
+            StackItem::Map(_) => return None,
+            _ => 1isize,
+        };
+        let max_stack = limits.max_stack_size as isize;
+        let post_rc = *ref_count - (3 + args_released) + ret_added;
+        if post_rc > max_stack || (args_len > 3 && (*ref_count + args_len as isize + 2) > max_stack)
+        {
+            return None;
+        }
+
+        // All checks passed — commit atomically.
+        args_arr.commit_release_call_args_refs();
+        match &mut return_item {
+            StackItem::Array(a) => a.commit_activate_fresh_flat_refs(),
+            StackItem::Struct(s) => s.commit_activate_fresh_flat_refs(),
+            _ => {}
+        }
+        items.truncate(len - 4);
+        items.push(return_item);
+        *ref_count = post_rc;
+        *spent_femto += total_femto;
+        if is_stdlib {
+            self.stateless_burst.stdlib_invocations =
+                self.stateless_burst.stdlib_invocations.saturating_add(1);
+        } else {
+            self.stateless_burst.cryptolib_invocations =
+                self.stateless_burst.cryptolib_invocations.saturating_add(1);
+        }
+        Some(InBurstSyscallOutcome { instructions: 4 })
+    }
+
     #[inline]
     fn invoke_syscall_entry(
         &mut self,
@@ -22,7 +512,7 @@ impl ApplicationEngine {
             .filter(|_| self.is_hardfork_enabled(Hardfork::HfHuyao))
         {
             let femto_gas = huyao_price
-                .checked_mul(i64::from(self.exec_fee_factor))
+                .checked_mul(self.exec_fee_factor)
                 .ok_or_else(|| VmError::invalid_operation_msg("Syscall price overflow"))?;
             self.add_femto_gas(femto_gas, true)
                 .map_err(map_core_error_to_vm_error)?;
@@ -62,6 +552,221 @@ impl InteropHost for ApplicationEngine {
         let entry = self.interop_handlers.get(hash)?;
         Some(self.invoke_syscall_entry(engine, hash, entry))
     }
+
+    #[inline]
+    fn try_invoke_in_burst_syscall(
+        &mut self,
+        hash: u32,
+        items: &mut Vec<StackItem>,
+        limits: &neo_vm::ExecutionEngineLimits,
+        invocation_depth: usize,
+        ref_count: &mut isize,
+        executed: u64,
+        max_instructions: u64,
+        spent_femto: &mut u64,
+        budget_femto: &mut u64,
+    ) -> Option<InBurstSyscallOutcome> {
+        if self.diagnostic.is_some()
+            || self.profiler.is_some()
+            || Self::block_tracing_enabled()
+            || !self.pending_native_calls.is_empty()
+        {
+            return None;
+        }
+        let hashes = burst_syscall_hashes();
+        if hash == hashes.contract_call {
+            return self.try_in_burst_contract_call(
+                hashes,
+                items,
+                limits,
+                invocation_depth,
+                ref_count,
+                executed,
+                max_instructions,
+                spent_femto,
+                *budget_femto,
+            );
+        }
+        if executed.saturating_add(1) > max_instructions {
+            return None;
+        }
+        if hash == hashes.iterator_next {
+            let top = items.last()?;
+            let iterator_id = top.as_interface::<IteratorInterop>().ok()?.id();
+            let sys_femto =
+                self.fixed_syscall_femto(1 << 15, Some(op_code_prices_v1::ITERATOR_NEXT_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let has_next = self.iterator_next_internal(iterator_id).ok()?;
+            *items.last_mut().expect("checked non-empty") = StackItem::Boolean(has_next);
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.iterator_value {
+            let top = items.last()?;
+            let iterator_id = top.as_interface::<IteratorInterop>().ok()?.id();
+            let (mut value, bytes_deserialized) =
+                self.iterator_value_with_bytes(iterator_id).ok()?;
+            let ret_added = match &mut value {
+                StackItem::Array(a) => a.preview_activate_fresh_flat_refs()?,
+                StackItem::Struct(s) => s.preview_activate_fresh_flat_refs()?,
+                StackItem::Map(_) => return None,
+                _ => 1isize,
+            };
+            let post_rc = *ref_count - 1 + ret_added;
+            if post_rc > limits.max_stack_size as isize {
+                return None;
+            }
+            let base_femto = self
+                .fixed_syscall_femto(1 << 4, Some(op_code_prices_v1::ITERATOR_VALUE_BASE_PRICE))?;
+            let dyn_femto: u64 = if self.is_hardfork_enabled(Hardfork::HfHuyao) {
+                let dyn_price = op_code_prices_v1::ITERATOR_VALUE_PRICE_PER_REF
+                    .checked_mul(ret_added as i64)?
+                    .checked_add(
+                        op_code_prices_v1::ITERATOR_VALUE_PRICE_PER_BYTE
+                            .checked_mul(bytes_deserialized)?,
+                    )?
+                    .checked_mul(self.exec_fee_factor)?;
+                u64::try_from(dyn_price).ok()?
+            } else {
+                0
+            };
+            let total_femto = base_femto.checked_add(dyn_femto)?;
+            if total_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            match &mut value {
+                StackItem::Array(a) => a.commit_activate_fresh_flat_refs(),
+                StackItem::Struct(s) => s.commit_activate_fresh_flat_refs(),
+                _ => {}
+            }
+            *items.last_mut().expect("checked non-empty") = value;
+            *ref_count = post_rc;
+            *spent_femto += total_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if !self.is_hardfork_enabled(Hardfork::HfFaun)
+            || crate::env_flags::trace_storage_get_enabled()
+            || crate::env_flags::trace_storage_put_enabled()
+        {
+            return None;
+        }
+        if hash == hashes.storage_local_get {
+            if !self.has_call_flags(CallFlags::READ_STATES) {
+                return None;
+            }
+            let sys_femto =
+                self.fixed_syscall_femto(1 << 15, Some(op_code_prices_v1::READ_FROM_DISK_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let StackItem::ByteString(key_bs) = items.last()? else {
+                return None;
+            };
+            let value = self.storage_get_local_stack_item(key_bs.as_slice()).ok()?;
+            *items.last_mut().expect("checked non-empty") = value.unwrap_or(StackItem::Null);
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_local_find {
+            if !self.has_call_flags(CallFlags::READ_STATES) || items.len() < 2 {
+                return None;
+            }
+            let sys_femto =
+                self.fixed_syscall_femto(1 << 15, Some(op_code_prices_v1::STORAGE_FIND_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let len = items.len();
+            let StackItem::ByteString(prefix_bs) = &items[len - 1] else {
+                return None;
+            };
+            let StackItem::Integer(opts_int) = &items[len - 2] else {
+                return None;
+            };
+            let opts_u8 = u8::try_from(opts_int.to_i64()?).ok()?;
+            let options = FindOptions::from_bits(opts_u8)?;
+            options.validate().ok()?;
+            let iterator = self
+                .storage_find_local(prefix_bs.as_slice().to_vec(), options)
+                .ok()?;
+            let iterator_id = self.store_storage_iterator(iterator).ok()?;
+            let interop = IteratorInterop::new(iterator_id);
+            self.track_iterator_token(iterator_id, interop.weak_token());
+            items.truncate(len - 2);
+            items.push(StackItem::from_interface(interop));
+            *ref_count -= 1;
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_local_put {
+            if !self.has_call_flags(CallFlags::WRITE_STATES) || items.len() < 2 {
+                return None;
+            }
+            let len = items.len();
+            let (StackItem::ByteString(key_bs), StackItem::ByteString(val_bs)) =
+                (&items[len - 1], &items[len - 2])
+            else {
+                return None;
+            };
+            if key_bs.len() > MAX_STORAGE_KEY_SIZE || val_bs.len() > MAX_STORAGE_VALUE_SIZE {
+                return None;
+            }
+            let key = key_bs.as_slice().to_vec();
+            let val = val_bs.as_slice().to_vec();
+            let flushed = *spent_femto;
+            if flushed != 0 {
+                let delta = i128::from(flushed);
+                self.fee_consumed += delta;
+                self.gas_consumed += delta;
+                *spent_femto = 0;
+                *budget_femto = budget_femto.saturating_sub(flushed);
+            }
+            let saved_fee = self.fee_consumed;
+            let saved_gas = self.gas_consumed;
+            if self.add_cpu_fee(1 << 15).is_err() || self.storage_put_local(key, val).is_err() {
+                self.fee_consumed = saved_fee;
+                self.gas_consumed = saved_gas;
+                return None;
+            }
+            let charged = u64::try_from((self.fee_consumed - saved_fee).max(0)).unwrap_or(u64::MAX);
+            *budget_femto = budget_femto.saturating_sub(charged);
+            items.truncate(len - 2);
+            *ref_count -= 2;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_local_delete {
+            if !self.has_call_flags(CallFlags::WRITE_STATES) || items.is_empty() {
+                return None;
+            }
+            let StackItem::ByteString(key_bs) = items.last()? else {
+                return None;
+            };
+            let key = key_bs.as_slice().to_vec();
+            let flushed = *spent_femto;
+            if flushed != 0 {
+                let delta = i128::from(flushed);
+                self.fee_consumed += delta;
+                self.gas_consumed += delta;
+                *spent_femto = 0;
+                *budget_femto = budget_femto.saturating_sub(flushed);
+            }
+            let saved_fee = self.fee_consumed;
+            let saved_gas = self.gas_consumed;
+            if self.add_cpu_fee(1 << 15).is_err() || self.storage_delete_local(key).is_err() {
+                self.fee_consumed = saved_fee;
+                self.gas_consumed = saved_gas;
+                return None;
+            }
+            let charged = u64::try_from((self.fee_consumed - saved_fee).max(0)).unwrap_or(u64::MAX);
+            *budget_femto = budget_femto.saturating_sub(charged);
+            items.pop();
+            *ref_count -= 1;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        None
+    }
     fn on_context_loaded(
         &mut self,
         engine: &mut ExecutionEngine,
@@ -71,7 +776,6 @@ impl InteropHost for ApplicationEngine {
         let is_internal_call =
             stack.len() >= 2 && stack[stack.len() - 2].shares_evaluation_stack_with(context);
         if !is_internal_call {
-            self.invalidate_fee_whitelist();
             let state_arc = context
                 .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
             let call_flags = state_arc.lock().call_flags;
@@ -97,7 +801,6 @@ impl InteropHost for ApplicationEngine {
             if is_internal_call {
                 None
             } else {
-                self.invalidate_fee_whitelist();
                 let state_arc = context
                     .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
                 let call_flags = state_arc.lock().call_flags;
@@ -117,7 +820,7 @@ impl InteropHost for ApplicationEngine {
     }
 
     #[inline]
-    fn prepare_fast_gas(&mut self, engine: &ExecutionEngine) -> Option<neo_vm::FastGasPlan> {
+    fn prepare_fast_gas(&mut self, _engine: &ExecutionEngine) -> Option<neo_vm::FastGasPlan> {
         if self.diagnostic.is_some()
             || self.profiler.is_some()
             || Self::block_tracing_enabled()
@@ -125,10 +828,9 @@ impl InteropHost for ApplicationEngine {
         {
             return None;
         }
-        self.capture_whitelisted_for_engine(engine);
         let opcode_femto = self.fast_opcode_femto_table()?;
         let remaining = self.fee_amount - self.fee_consumed;
-        let budget_femto = if self.whitelisted || remaining >= i128::from(u64::MAX) {
+        let budget_femto = if remaining >= i128::from(u64::MAX) {
             u64::MAX
         } else if remaining <= 0 {
             0
@@ -138,9 +840,9 @@ impl InteropHost for ApplicationEngine {
         Some(neo_vm::FastGasPlan {
             opcode_femto,
             budget_femto,
-            exec_fee_factor: self.exec_fee_factor,
+            exec_fee_factor: self.exec_fee_factor.max(0) as u64,
             use_dynamic_pricing: self.use_dynamic_pricing,
-            whitelisted: self.whitelisted,
+            whitelisted: false,
         })
     }
 
@@ -185,7 +887,6 @@ impl InteropHost for ApplicationEngine {
             return Ok(());
         }
 
-        self.invalidate_fee_whitelist();
         // DEADLOCK FIX: When CALL creates a callee context via clone_with_position,
         // caller and callee share the same `states: Arc<RwLock<HashMap>>`. Looking up
         // the same TypeId (ExecutionContextState) returns the same Arc<Mutex<T>>.
@@ -223,6 +924,7 @@ impl InteropHost for ApplicationEngine {
         if is_cross_contract_unload {
             if engine.uncaught_exception().is_none() {
                 if owns_snapshot_overlay && let Some(mut snapshot) = snapshot_cache {
+                    self.clear_overlay_read_tracking(Arc::as_ptr(&snapshot) as usize);
                     // Commit errors must not be swallowed: continuing as if
                     // the callee's state changes were persisted would make
                     // the engine's visible state diverge from storage. The
@@ -281,13 +983,15 @@ impl InteropHost for ApplicationEngine {
                 self.contract_query_results.clear();
                 self.native_fee_whitelist.clear();
                 self.native_blocked_accounts.clear();
-                if owns_snapshot_overlay
-                    && let Some(mut snapshot) = snapshot_cache
-                    && self.recycled_overlays.len() < 8
-                    && let Some(overlay) = Arc::get_mut(&mut snapshot)
-                    && overlay.detach_child_for_reuse()
-                {
-                    self.recycled_overlays.push(snapshot);
+                self.stateless_burst.invalidate_policy();
+                if owns_snapshot_overlay && let Some(mut snapshot) = snapshot_cache {
+                    self.clear_overlay_read_tracking(Arc::as_ptr(&snapshot) as usize);
+                    if self.recycled_overlays.len() < 8
+                        && let Some(overlay) = Arc::get_mut(&mut snapshot)
+                        && overlay.detach_child_for_reuse()
+                    {
+                        self.recycled_overlays.push(snapshot);
+                    }
                 }
             }
         }
@@ -310,10 +1014,6 @@ impl InteropHost for ApplicationEngine {
         engine: &mut ExecutionEngine,
         instruction: &Instruction,
     ) -> VmResult<()> {
-        // C# captures the whitelist flag in `_whitelisted` before every
-        // instruction, so the charges made later in the same instruction see
-        // the state it started with.
-        self.capture_whitelisted_for_engine(engine);
         if !self.use_dynamic_pricing {
             let opcode_price = Self::get_opcode_price(instruction.opcode.byte());
             if opcode_price > 0 {
@@ -354,11 +1054,7 @@ impl InteropHost for ApplicationEngine {
             // C# charges the instruction from the `RunStats` collected while it
             // executed; the implicit RET has no instruction and costs nothing.
             let price = instruction.map_or(0, |instruction| {
-                self.opcode_v1(
-                    i64::from(self.exec_fee_factor),
-                    instruction.opcode.byte(),
-                    run_stats,
-                )
+                self.opcode_v1(self.exec_fee_factor, instruction.opcode.byte(), run_stats)
             });
             self.add_femto_gas(price, true)
                 .map_err(map_core_error_to_vm_error)?;
@@ -480,5 +1176,141 @@ impl ApplicationEngine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod burst_security_tests {
+    use super::*;
+    use crate::application_engine::TEST_MODE_GAS;
+    use crate::native::StdLib;
+    use crate::native::composition::default_native_services;
+    use neo_primitives::{Hardfork, TriggerType};
+    use neo_protocol::ProtocolSettings;
+    use neo_storage::persistence::PersistenceDataCache;
+    use neo_vm::{OpCode, ScriptBuilder, VmState};
+
+    fn run_script(script: Vec<u8>) -> ApplicationEngine {
+        let mut settings = ProtocolSettings::default();
+        for hf in Hardfork::all() {
+            settings.hardforks.insert(hf, 0);
+        }
+        let snapshot = Arc::new(PersistenceDataCache::new(false));
+        let mut engine = ApplicationEngine::new(
+            TriggerType::Application,
+            None,
+            snapshot,
+            None,
+            settings,
+            TEST_MODE_GAS,
+            None,
+            default_native_services(),
+        )
+        .expect("engine");
+        engine
+            .load_script_with_state(script, -1, 0, |state| {
+                state.call_flags = CallFlags::ALL;
+            })
+            .expect("load script");
+        let _ = engine.execute();
+        engine
+    }
+
+    #[test]
+    fn cyclic_args_array_stdlib_serialize_faults_without_deadlock() {
+        // Build `a = [a]` and pass `a` itself as the `args` array to `StdLib.serialize`.
+        let mut sb = ScriptBuilder::new();
+        sb.emit_opcode(OpCode::NEWARRAY0);
+        sb.emit_opcode(OpCode::DUP);
+        sb.emit_opcode(OpCode::DUP);
+        sb.emit_opcode(OpCode::APPEND);
+        sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+        sb.emit_push(b"serialize");
+        sb.emit_push(&StdLib::new().hash().as_bytes());
+        sb.emit_syscall("System.Contract.Call").expect("syscall");
+        sb.emit_opcode(OpCode::RET);
+
+        let engine = run_script(sb.to_array());
+        assert_eq!(engine.state(), VmState::FAULT);
+    }
+
+    #[test]
+    fn stdlib_memory_compare_and_strlen_enforce_max_input_length_in_burst() {
+        let stdlib_hash = StdLib::new().hash();
+
+        // 1024-byte inputs succeed via in-burst StdLib.memoryCompare and StdLib.strLen.
+        {
+            let mut sb = ScriptBuilder::new();
+            let buf = vec![b'a'; 1024];
+            sb.emit_push(&buf);
+            sb.emit_push(&buf);
+            sb.emit_push_int(2);
+            sb.emit_opcode(OpCode::PACK);
+            sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+            sb.emit_push(b"memoryCompare");
+            sb.emit_push(&stdlib_hash.as_bytes());
+            sb.emit_syscall("System.Contract.Call").expect("syscall");
+            sb.emit_opcode(OpCode::RET);
+
+            let engine = run_script(sb.to_array());
+            assert_eq!(engine.state(), VmState::HALT);
+            assert_eq!(
+                engine.result_stack().peek(0).unwrap().as_int().unwrap(),
+                num_bigint::BigInt::from(0)
+            );
+        }
+        {
+            let mut sb = ScriptBuilder::new();
+            let buf = vec![b'a'; 1024];
+            sb.emit_push(&buf);
+            sb.emit_push_int(1);
+            sb.emit_opcode(OpCode::PACK);
+            sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+            sb.emit_push(b"strLen");
+            sb.emit_push(&stdlib_hash.as_bytes());
+            sb.emit_syscall("System.Contract.Call").expect("syscall");
+            sb.emit_opcode(OpCode::RET);
+
+            let engine = run_script(sb.to_array());
+            assert_eq!(engine.state(), VmState::HALT);
+            assert_eq!(
+                engine.result_stack().peek(0).unwrap().as_int().unwrap(),
+                num_bigint::BigInt::from(1024)
+            );
+        }
+
+        // 1025-byte inputs exceed StdLib.MaxInputLength (1024) and must FAULT,
+        // matching Neo C# v3.11.6 (`StdLib.cs:30, 220, 266`).
+        {
+            let mut sb = ScriptBuilder::new();
+            let buf = vec![b'a'; 1025];
+            sb.emit_push(&buf);
+            sb.emit_push(&buf);
+            sb.emit_push_int(2);
+            sb.emit_opcode(OpCode::PACK);
+            sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+            sb.emit_push(b"memoryCompare");
+            sb.emit_push(&stdlib_hash.as_bytes());
+            sb.emit_syscall("System.Contract.Call").expect("syscall");
+            sb.emit_opcode(OpCode::RET);
+
+            let engine = run_script(sb.to_array());
+            assert_eq!(engine.state(), VmState::FAULT);
+        }
+        {
+            let mut sb = ScriptBuilder::new();
+            let buf = vec![b'a'; 1025];
+            sb.emit_push(&buf);
+            sb.emit_push_int(1);
+            sb.emit_opcode(OpCode::PACK);
+            sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+            sb.emit_push(b"strLen");
+            sb.emit_push(&stdlib_hash.as_bytes());
+            sb.emit_syscall("System.Contract.Call").expect("syscall");
+            sb.emit_opcode(OpCode::RET);
+
+            let engine = run_script(sb.to_array());
+            assert_eq!(engine.state(), VmState::FAULT);
+        }
     }
 }

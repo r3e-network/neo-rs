@@ -141,14 +141,11 @@ impl ApplicationEngine {
                 * i128::from(FEE_FACTOR)
                 * i128::from(OPCODE_PRICE_MULTIPLIER),
             fee_consumed: 0,
-            exec_fee_factor: native_services.default_exec_fee_factor * (FEE_FACTOR as u32),
+            exec_fee_factor: i64::from(native_services.default_exec_fee_factor) * FEE_FACTOR,
             dynamic_price_table: &super::op_code_prices_v1::DEFAULT_DYNAMIC_PRICE_TABLE,
             use_dynamic_pricing: false,
             fast_gas_cache: None,
             direct_transfer_fee_cache: None,
-            fee_whitelist_context: 0,
-            fee_whitelist_flag: false,
-            whitelisted: false,
             storage_price: native_services.default_storage_price,
             call_flags: CallFlags::ALL,
             cached_limits: *engine.limits(),
@@ -180,11 +177,12 @@ impl ApplicationEngine {
             contract_query_results: rustc_hash::FxHashMap::default(),
             native_fee_whitelist: rustc_hash::FxHashMap::default(),
             native_blocked_accounts: rustc_hash::FxHashMap::default(),
+            stateless_burst: interop_host::StatelessBurstCache::new(),
             native_fee_cache_dirty: false,
             parsed_contract_scripts: rustc_hash::FxHashMap::default(),
             storage_iterators: rustc_hash::FxHashMap::default(),
-            has_storage_iterator: AtomicBool::new(false),
-            read_keys_before_find: Mutex::new(Vec::new()),
+            overlays_with_iterator: std::cell::RefCell::new(Vec::new()),
+            read_keys_before_find: std::cell::RefCell::new(Vec::new()),
             iterator_tokens: rustc_hash::FxHashMap::default(),
             next_iterator_id: 1,
             current_script_hash: None,
@@ -359,9 +357,6 @@ impl ApplicationEngine {
         self.gas_consumed = 0;
         self.fee_consumed = 0;
         self.fast_gas_cache = None;
-        self.fee_whitelist_context = 0;
-        self.fee_whitelist_flag = false;
-        self.whitelisted = false;
         self.call_flags = CallFlags::ALL;
         self.notifications.clear();
         self.logs.clear();
@@ -380,8 +375,8 @@ impl ApplicationEngine {
             self.parsed_contract_scripts
                 .retain(|(hash, scope), _| *scope == 0 && seeded.contains_key(hash));
         }
-        self.has_storage_iterator.store(false, Ordering::Release);
-        self.read_keys_before_find.lock().clear();
+        self.overlays_with_iterator.borrow_mut().clear();
+        self.read_keys_before_find.borrow_mut().clear();
         self.storage_iterators.clear();
         self.iterator_tokens.clear();
         self.next_iterator_id = 1;
@@ -391,6 +386,7 @@ impl ApplicationEngine {
         self.native_calling_override = None;
         self.entry_script_hash = None;
         self.invocation_counter.clear();
+        self.stateless_burst.reset_all();
         self.pending_native_calls.clear();
         self.pending_native_completions.clear();
         self.native_callback_depths.clear();

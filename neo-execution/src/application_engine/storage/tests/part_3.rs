@@ -474,7 +474,7 @@ fn create_standard_and_multisig_accept_65_byte_uncompressed_pubkeys() {
 }
 
 #[test]
-fn pre_domovoi_call_contract_uses_live_snapshot_not_cached_context_contract() {
+fn call_contract_always_uses_cached_context_contract_permissions() {
     use crate::manifest::{ContractAbi, ContractManifest, ContractMethodDescriptor};
     use crate::{ContractState, NefFile};
 
@@ -537,35 +537,23 @@ fn pre_domovoi_call_contract_uses_live_snapshot_not_cached_context_contract() {
         eng
     };
 
-    // Post-Domovoi: reads cached `state.contract` and enforces permission denial.
-    let mut post = build_engine(0);
-    assert!(
-        post.call_contract_internal(
-            &target,
-            &target_method,
-            CallFlags::ALL,
-            false,
-            Vec::new(),
-            None,
-            false
-        )
-        .is_err()
-    );
-
-    // Pre-Domovoi: ignores cached `state.contract` and reads live snapshot (absent -> allowed).
-    let mut pre = build_engine(u32::MAX);
-    assert!(
-        pre.call_contract_internal(
-            &target,
-            &target_method,
-            CallFlags::ALL,
-            false,
-            Vec::new(),
-            None,
-            false
-        )
-        .is_ok()
-    );
+    // Neo v3.11.6 (PR #4884): CallContractInternal unconditionally checks
+    // `state.contract` permissions regardless of HF_Domovoi height.
+    for domovoi_height in [0, u32::MAX] {
+        let mut eng = build_engine(domovoi_height);
+        assert!(
+            eng.call_contract_internal(
+                &target,
+                &target_method,
+                CallFlags::ALL,
+                false,
+                Vec::new(),
+                None,
+                false
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]

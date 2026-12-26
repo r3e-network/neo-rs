@@ -5,6 +5,7 @@ use neo_storage::persistence::{LiveStorageItem, PersistenceDataCache, live_stora
 use neo_storage::{SeekDirection, StorageItem, StorageKey};
 use neo_vm::binary_serializer::BinarySerializer;
 use neo_vm::{ExecutionEngineLimits, StackItem};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::iterators::iterator::StorageIterator as Iter;
@@ -24,9 +25,13 @@ impl std::fmt::Debug for LazyTransform {
     }
 }
 
-/// Number of backing-store entries prefetched per MDBX/store seek page.
+/// Initial backing-store page size for [`PagedLiveCursor`]; keeps small prefix
+/// probes cheap while avoiding a second seek on 2–4 entry contract scans, and
+/// ramps up (`4 -> 16 -> 64`) on longer scans.
+const STORAGE_ITERATOR_INITIAL_PAGE_SIZE: usize = 4;
+/// Maximum backing-store entries prefetched per MDBX/store seek page.
 /// Bounds per-iterator memory and I/O regardless of total contract prefix size.
-const STORAGE_ITERATOR_PAGE_SIZE: usize = 64;
+const STORAGE_ITERATOR_MAX_PAGE_SIZE: usize = 64;
 
 #[derive(Debug)]
 struct LazyFindQuery {
@@ -38,15 +43,14 @@ struct LazyFindQuery {
 }
 
 /// Two-way streaming merge cursor combining Seek-time dirty overlay cells with
-/// bounded `STORAGE_ITERATOR_PAGE_SIZE`-entry backing-store pages.
+/// adaptive (`4 -> 16 -> 64`) backing-store pages.
 #[derive(Debug)]
 struct PagedLiveCursor {
     prefix_key: StorageKey,
     direction: SeekDirection,
-    overlay: Vec<(StorageKey, Option<LiveStorageItem>)>,
-    overlay_idx: usize,
-    store_page: Vec<(StorageKey, StorageItem)>,
-    store_idx: usize,
+    overlay: VecDeque<(StorageKey, Option<LiveStorageItem>)>,
+    store_page: VecDeque<(StorageKey, StorageItem)>,
+    page_size: usize,
     start_inclusive: Option<StorageKey>,
     last_store_key: Option<StorageKey>,
     store_exhausted: bool,
@@ -54,23 +58,28 @@ struct PagedLiveCursor {
 
 impl PagedLiveCursor {
     fn refill_page(&mut self, snapshot: &PersistenceDataCache) {
-        if self.store_exhausted || self.store_idx < self.store_page.len() {
+        if self.store_exhausted || !self.store_page.is_empty() {
             return;
         }
         let start_inc = self.start_inclusive.take();
+        let req_size = self.page_size;
         let page = snapshot
             .fetch_backing_page(
                 Some(&self.prefix_key),
                 start_inc.as_ref(),
                 self.last_store_key.as_ref(),
                 self.direction,
-                STORAGE_ITERATOR_PAGE_SIZE,
+                req_size,
             )
             .unwrap_or_default();
-        self.store_exhausted = page.len() < STORAGE_ITERATOR_PAGE_SIZE;
-        self.last_store_key = page.last().map(|(k, _)| k.clone());
-        self.store_page = page;
-        self.store_idx = 0;
+        self.store_exhausted = page.len() < req_size;
+        self.last_store_key = if self.store_exhausted {
+            None
+        } else {
+            page.last().map(|(k, _)| k.clone())
+        };
+        self.page_size = (req_size * 4).min(STORAGE_ITERATOR_MAX_PAGE_SIZE);
+        self.store_page = VecDeque::from(page);
     }
 
     fn next_entry(
@@ -79,8 +88,8 @@ impl PagedLiveCursor {
     ) -> Option<(StorageKey, LiveStorageItem)> {
         loop {
             self.refill_page(snapshot);
-            let overlay_head = self.overlay.get(self.overlay_idx);
-            let store_head = self.store_page.get(self.store_idx);
+            let overlay_head = self.overlay.front();
+            let store_head = self.store_page.front();
             match (store_head, overlay_head) {
                 (Some((sk, _)), Some((ok, _))) => {
                     let ord = match self.direction {
@@ -89,21 +98,18 @@ impl PagedLiveCursor {
                     };
                     match ord {
                         std::cmp::Ordering::Less => {
-                            let (k, item) = self.store_page[self.store_idx].clone();
-                            self.store_idx += 1;
+                            let (k, item) = self.store_page.pop_front().expect("checked front");
                             return Some((k, live_storage_item(item)));
                         }
                         std::cmp::Ordering::Greater => {
-                            let (k, opt_cell) = self.overlay[self.overlay_idx].clone();
-                            self.overlay_idx += 1;
+                            let (k, opt_cell) = self.overlay.pop_front().expect("checked front");
                             if let Some(cell) = opt_cell {
                                 return Some((k, cell));
                             }
                         }
                         std::cmp::Ordering::Equal => {
-                            self.store_idx += 1;
-                            let (k, opt_cell) = self.overlay[self.overlay_idx].clone();
-                            self.overlay_idx += 1;
+                            let _ = self.store_page.pop_front();
+                            let (k, opt_cell) = self.overlay.pop_front().expect("checked front");
                             if let Some(cell) = opt_cell {
                                 return Some((k, cell));
                             }
@@ -111,13 +117,11 @@ impl PagedLiveCursor {
                     }
                 }
                 (Some(_), None) => {
-                    let (k, item) = self.store_page[self.store_idx].clone();
-                    self.store_idx += 1;
+                    let (k, item) = self.store_page.pop_front().expect("checked front");
                     return Some((k, live_storage_item(item)));
                 }
                 (None, Some(_)) => {
-                    let (k, opt_cell) = self.overlay[self.overlay_idx].clone();
-                    self.overlay_idx += 1;
+                    let (k, opt_cell) = self.overlay.pop_front().expect("checked front");
                     if let Some(cell) = opt_cell {
                         return Some((k, cell));
                     }
@@ -298,10 +302,9 @@ impl StorageIterator {
             self.paged = Some(PagedLiveCursor {
                 prefix_key,
                 direction: query.direction,
-                overlay,
-                overlay_idx: 0,
-                store_page: Vec::new(),
-                store_idx: 0,
+                overlay: VecDeque::from(overlay),
+                store_page: VecDeque::new(),
+                page_size: STORAGE_ITERATOR_INITIAL_PAGE_SIZE,
                 start_inclusive,
                 last_store_key: None,
                 store_exhausted: false,
@@ -415,16 +418,19 @@ impl StorageIterator {
         owned_raw: Option<Vec<u8>>,
         limits: &ExecutionEngineLimits,
     ) -> Result<(StackItem, i64), String> {
-        // Get key bytes
-        let mut key_bytes = key.suffix().to_vec();
+        let key_slice = {
+            let suffix = key.suffix();
+            if self.options.contains(FindOptions::RemovePrefix)
+                && suffix.len() >= self.prefix_length
+            {
+                &suffix[self.prefix_length..]
+            } else {
+                suffix
+            }
+        };
 
-        // Remove prefix if requested
-        if self.options.contains(FindOptions::RemovePrefix) && key_bytes.len() >= self.prefix_length
-        {
-            key_bytes = key_bytes[self.prefix_length..].to_vec();
-        }
-
-        // Fast path for KeysOnly without value-transform options: avoid cloning raw storage values.
+        // Fast path for KeysOnly without value-transform options: avoid cloning raw storage values
+        // and construct inline VmBytes directly from the borrowed key slice.
         if self.options.contains(FindOptions::KeysOnly)
             && !self.options.intersects(
                 FindOptions::ValuesOnly
@@ -433,27 +439,38 @@ impl StorageIterator {
                     | FindOptions::PickField1,
             )
         {
-            return Ok((StackItem::from_byte_string(key_bytes), 0));
+            return Ok((StackItem::from_byte_string(key_slice), 0));
         }
 
         // Read the StorageItem cell captured at Seek time: updated in-place on Put
         // for keys that were in `_dictionary`, untouched by Delete or newly added keys.
-        let raw_value = match owned_raw {
-            Some(bytes) => bytes,
-            None => cell
-                .expect("cell must be present when owned_raw is None")
-                .read()
-                .value_bytes()
-                .to_vec(),
-        };
         let mut bytes_deserialized = 0i64;
         let mut value_item = if self.options.contains(FindOptions::DeserializeValues) {
-            let (item, bytes_read) =
-                BinarySerializer::deserialize_with_bytes_read(&raw_value, limits, None)?;
+            let (item, bytes_read) = match owned_raw.as_deref() {
+                Some(bytes) => BinarySerializer::deserialize_with_bytes_read(bytes, limits, None)?,
+                None => {
+                    let guard = cell
+                        .expect("cell must be present when owned_raw is None")
+                        .read();
+                    BinarySerializer::deserialize_with_bytes_read(
+                        guard.value_bytes().as_ref(),
+                        limits,
+                        None,
+                    )?
+                }
+            };
             bytes_deserialized = bytes_read;
             item
         } else {
-            StackItem::from_byte_string(raw_value)
+            match owned_raw {
+                Some(bytes) => StackItem::from_byte_string(bytes),
+                None => {
+                    let guard = cell
+                        .expect("cell must be present when owned_raw is None")
+                        .read();
+                    StackItem::from_byte_string(guard.value_bytes().as_ref())
+                }
+            }
         };
 
         // Pick field if requested
@@ -487,14 +504,13 @@ impl StorageIterator {
             };
         }
 
-        // Return based on options
+        // Return based on options (ValuesOnly skips key allocation completely).
         let result = if self.options.contains(FindOptions::KeysOnly) {
-            StackItem::from_byte_string(key_bytes)
+            StackItem::from_byte_string(key_slice)
         } else if self.options.contains(FindOptions::ValuesOnly) {
             value_item
         } else {
-            // Return struct with key and value
-            StackItem::from_struct(vec![StackItem::from_byte_string(key_bytes), value_item])
+            StackItem::from_struct(vec![StackItem::from_byte_string(key_slice), value_item])
         };
         Ok((result, bytes_deserialized))
     }
@@ -1136,7 +1152,7 @@ mod tests {
             StackItem::from_byte_string(0u32.to_le_bytes())
         );
         assert!(
-            seek_rows_returned.load(Ordering::Relaxed) <= STORAGE_ITERATOR_PAGE_SIZE,
+            seek_rows_returned.load(Ordering::Relaxed) <= STORAGE_ITERATOR_MAX_PAGE_SIZE,
             "expected bounded first page, fetched {}",
             seek_rows_returned.load(Ordering::Relaxed)
         );
@@ -1222,7 +1238,7 @@ mod tests {
             StackItem::from_byte_string(0u32.to_le_bytes())
         );
         assert!(
-            seek_rows_returned.load(Ordering::Relaxed) <= STORAGE_ITERATOR_PAGE_SIZE,
+            seek_rows_returned.load(Ordering::Relaxed) <= STORAGE_ITERATOR_MAX_PAGE_SIZE,
             "child overlay first Next() fetched {} rows",
             seek_rows_returned.load(Ordering::Relaxed)
         );

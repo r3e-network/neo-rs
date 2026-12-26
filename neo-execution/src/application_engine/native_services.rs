@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(engine.native_registry.contracts().count(), 1);
         assert_eq!(native.metadata_reads.load(Ordering::SeqCst), 1);
         assert!(reader.height_reads.load(Ordering::SeqCst) > 0);
-        assert_eq!(engine.exec_fee_factor_raw(), 31 * FEE_FACTOR as u32);
+        assert_eq!(engine.exec_fee_factor_raw(), 31 * FEE_FACTOR);
         assert_eq!(engine.storage_price(), 100_001);
         assert_eq!(engine.fee_consumed(), 0);
         assert_eq!(engine.gas_consumed(), 0);

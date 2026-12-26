@@ -393,6 +393,36 @@ impl NativeContract for CryptoLib {
                         return Ok(StackItem::Boolean(false));
                     }
                     let curve = curve_hash.curve();
+                    let hash_algorithm = if cockatrice_enabled {
+                        curve_hash.hash_algorithm()
+                    } else {
+                        HashAlgorithm::Sha256
+                    };
+                    if curve == neo_cryptography::ECCurve::Secp256r1
+                        && hash_algorithm == HashAlgorithm::Sha256
+                    {
+                        let uncompressed =
+                            match neo_cryptography::Secp256r1Crypto::decompress_uncompressed(
+                                public_key,
+                            ) {
+                                Ok(point) => point,
+                                Err(_) if gorgon_enabled => {
+                                    return Err(Error::invalid_argument(
+                                        "Invalid public key for verifyWithECDsa".to_string(),
+                                    ));
+                                }
+                                Err(_) => return Ok(StackItem::Boolean(false)),
+                            };
+                        let mut sig_arr = [0u8; 64];
+                        sig_arr.copy_from_slice(signature);
+                        let is_valid = neo_cryptography::Secp256r1Crypto::verify_uncompressed(
+                            message,
+                            &sig_arr,
+                            &uncompressed,
+                        )
+                        .unwrap_or(false);
+                        return Ok(StackItem::Boolean(is_valid));
+                    }
                     if gorgon_enabled
                         && neo_cryptography::ECPoint::from_bytes_with_curve(curve, public_key)
                             .is_err()
@@ -401,11 +431,6 @@ impl NativeContract for CryptoLib {
                             "Invalid public key for verifyWithECDsa".to_string(),
                         ));
                     }
-                    let hash_algorithm = if cockatrice_enabled {
-                        curve_hash.hash_algorithm()
-                    } else {
-                        HashAlgorithm::Sha256
-                    };
                     let is_valid = Crypto::verify_signature_with_curve(
                         message,
                         signature,

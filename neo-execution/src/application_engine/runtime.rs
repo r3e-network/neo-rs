@@ -74,7 +74,7 @@ impl ApplicationEngine {
         if self.is_hardfork_enabled(Hardfork::HfHuyao) {
             let femto = op_code_prices_v1::LOAD_SCRIPT_PRICE_PER_BYTE
                 .checked_mul(script.len() as i64)
-                .and_then(|value| value.checked_mul(i64::from(self.exec_fee_factor)))
+                .and_then(|value| value.checked_mul(self.exec_fee_factor))
                 .ok_or_else(|| "LoadScript fee overflow".to_string())?;
             self.add_femto_gas(femto, true).map_err(|e| e.to_string())?;
         }
@@ -191,7 +191,7 @@ impl ApplicationEngine {
         if self.is_hardfork_enabled(Hardfork::HfHuyao) && rules_count > 0 {
             let femto = op_code_prices_v1::CHECK_WITNESS_PRICE_PER_RULE
                 .checked_mul(rules_count)
-                .and_then(|value| value.checked_mul(i64::from(self.exec_fee_factor)))
+                .and_then(|value| value.checked_mul(self.exec_fee_factor))
                 .ok_or_else(|| "CheckWitness fee overflow".to_string())?;
             self.add_femto_gas(femto, true).map_err(|e| e.to_string())?;
         }
@@ -370,7 +370,7 @@ impl ApplicationEngine {
         if self.is_hardfork_enabled(Hardfork::HfHuyao) {
             let femto = op_code_prices_v1::NOTIFY_PRICE_PER_ITEM
                 .checked_mul(count)
-                .and_then(|value| value.checked_mul(i64::from(self.exec_fee_factor)))
+                .and_then(|value| value.checked_mul(self.exec_fee_factor))
                 .ok_or_else(|| "Notify fee overflow".to_string())?;
             self.add_femto_gas(femto, true).map_err(|e| e.to_string())?;
         }
@@ -406,7 +406,7 @@ impl ApplicationEngine {
         if self.is_hardfork_enabled(Hardfork::HfHuyao) && matching_count > 0 {
             let femto = op_code_prices_v1::GET_NOTIFICATIONS_PRICE_PER_NOTIFICATION
                 .checked_mul(matching_count as i64)
-                .and_then(|value| value.checked_mul(i64::from(self.exec_fee_factor)))
+                .and_then(|value| value.checked_mul(self.exec_fee_factor))
                 .ok_or_else(|| "GetNotifications fee overflow".to_string())?;
             self.add_femto_gas(femto, true).map_err(|e| e.to_string())?;
         }
@@ -462,7 +462,7 @@ impl ApplicationEngine {
             if refs_delta > 0 {
                 let femto = op_code_prices_v1::CURRENT_SIGNERS_PRICE_PER_REF
                     .checked_mul(refs_delta)
-                    .and_then(|value| value.checked_mul(i64::from(self.exec_fee_factor)))
+                    .and_then(|value| value.checked_mul(self.exec_fee_factor))
                     .ok_or_else(|| "CurrentSigners fee overflow".to_string())?;
                 self.add_femto_gas(femto, true).map_err(|e| e.to_string())?;
             }

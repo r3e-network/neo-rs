@@ -1,19 +1,27 @@
 use super::resolver::{LedgerWitnessHashResolver, VerifiableExt};
-use crate::application_engine::ApplicationEngine;
+use crate::application_engine::{ApplicationEngine, EngineNativeServices, WitnessHashResolver};
+use crate::composition::standard_native_services;
 use crate::error::{CoreError, CoreResult};
 use crate::helper::Helper;
-use crate::{
-    ContractManagement,
-    composition::standard_native_services,
-    contract_management::{ContractVerifyMethod, VerifyMethodError},
+use neo_primitives::{
+    CallFlags, ContractBasicMethod, ContractParameterType, TriggerType, UInt160, UInt256,
+    Verifiable,
 };
-use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::{Witness, WitnessData};
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::VmState;
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Shared ledger-validation native services reusing a single process-wide
+/// `LedgerWitnessHashResolver` allocation.
+pub(super) fn ledger_native_services() -> EngineNativeServices {
+    static RESOLVER: OnceLock<Arc<dyn WitnessHashResolver>> = OnceLock::new();
+    standard_native_services(Arc::clone(
+        RESOLVER.get_or_init(|| Arc::new(LedgerWitnessHashResolver)),
+    ))
+}
 
 /// Verifies all witnesses on `verifiable` within the given `max_gas` budget.
 pub fn verify_witnesses<V: VerifiableExt>(
@@ -102,7 +110,7 @@ pub fn verify_witness<V: VerifiableExt>(
         settings.clone(),
         max_gas,
         None,
-        standard_native_services(Arc::new(LedgerWitnessHashResolver)),
+        ledger_native_services(),
     )?;
     neo_vm::validate_strict_script(witness.invocation_script())
         .map_err(|err| CoreError::invalid_operation(err.clone()))?;
@@ -163,20 +171,30 @@ pub(super) fn load_contract_verification(
     snapshot: &PersistenceDataCache,
     hash: &UInt160,
 ) -> CoreResult<()> {
-    let ContractVerifyMethod { contract, method } =
-        ContractManagement::resolve_verify_method(snapshot, hash).map_err(|error| match error {
-            VerifyMethodError::Lookup(error) => error,
-            VerifyMethodError::ContractNotFound(hash) => {
-                CoreError::invalid_operation(format!("Contract not found for hash {hash}"))
-            }
-            VerifyMethodError::NoVerifyMethod(_) => CoreError::invalid_operation(
-                "Contract does not have a valid Verify method".to_string(),
-            ),
-            VerifyMethodError::NotBoolean(_, _) => {
-                CoreError::invalid_operation("Verify method must return Boolean".to_string())
-            }
-        })?;
-    engine.load_contract_method(contract, method, CallFlags::READ_ONLY)?;
+    let Some(contract) = engine.resolve_deployed_contract_cached(snapshot, hash)? else {
+        return Err(CoreError::invalid_operation(format!(
+            "Contract not found for hash {hash}"
+        )));
+    };
+    let Some(method) = contract
+        .manifest
+        .abi
+        .get_method_by_arity(
+            ContractBasicMethod::VERIFY,
+            ContractBasicMethod::VERIFY_P_COUNT,
+        )
+        .cloned()
+    else {
+        return Err(CoreError::invalid_operation(
+            "Contract does not have a valid Verify method".to_string(),
+        ));
+    };
+    if method.return_type != ContractParameterType::Boolean {
+        return Err(CoreError::invalid_operation(
+            "Verify method must return Boolean".to_string(),
+        ));
+    }
+    engine.load_contract_method_arc(contract, &method, CallFlags::READ_ONLY)?;
     Ok(())
 }
 

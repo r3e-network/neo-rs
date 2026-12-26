@@ -209,6 +209,53 @@ impl LedgerContract {
         )
     }
 
+    /// Single-read transaction existence/conflict check that avoids reading
+    /// `CurrentBlock` and `Policy.MaxTraceableBlocks` unless a persisted
+    /// conflict stub actually exists for `hash` (the rare <0.1% case).
+    pub fn check_transaction_presence_lazy<S>(
+        &self,
+        snapshot: &S,
+        hash: &UInt256,
+        signers: &[UInt160],
+        settings: &ProtocolSettings,
+    ) -> Result<TransactionPresence>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let key = transaction_storage_key(self.id, hash);
+        match self.read_transaction_record(snapshot, &key)? {
+            None => Ok(TransactionPresence::Absent),
+            Some(TransactionStateRecord::Full(_) | TransactionStateRecord::HashOnly { .. }) => {
+                Ok(TransactionPresence::Exists)
+            }
+            Some(TransactionStateRecord::ConflictStub {
+                block_index: stub_index,
+            }) => {
+                let current_index = self.current_index(snapshot)?;
+                let max_traceable_blocks = self
+                    .max_traceable_blocks_snapshot(snapshot, settings)
+                    .unwrap_or(settings.max_traceable_blocks);
+                if !Self::is_traceable_block(current_index, stub_index, max_traceable_blocks) {
+                    return Ok(TransactionPresence::Absent);
+                }
+                for signer in signers {
+                    let signer_key = transaction_conflict_storage_key(self.id, hash, signer);
+                    if let Some(TransactionStateRecord::ConflictStub { block_index }) =
+                        self.read_transaction_record(snapshot, &signer_key)?
+                        && Self::is_traceable_block(
+                            current_index,
+                            block_index,
+                            max_traceable_blocks,
+                        )
+                    {
+                        return Ok(TransactionPresence::Conflicts);
+                    }
+                }
+                Ok(TransactionPresence::Absent)
+            }
+        }
+    }
+
     /// Iterator variant of [`Self::check_transaction_presence`] avoiding caller `Vec` allocation.
     pub fn check_transaction_presence_for_signers<'a, S, I>(
         &self,
@@ -423,6 +470,13 @@ impl LedgerContract {
             "persisting trimmed block to storage"
         );
         put_item(snapshot, block_key, block_item);
+        if header.version() == 1 && !header.witness.verification_script().is_empty() {
+            put_item(
+                snapshot,
+                last_header_with_script_storage_key(self.id),
+                StorageItem::from_slice(block_hash.as_byte_slice()),
+            );
+        }
         tracing::debug!(
             contract_id = self.id,
             block_hash = %block_hash,
