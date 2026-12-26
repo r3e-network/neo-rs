@@ -767,6 +767,7 @@ async fn hermes_mcp_governed_defense_proposal_enforces_zero_trust() {
     // 1. Seed a real deterministic evidence record and a tainted record.
     let mut clean_fields = BTreeMap::new();
     clean_fields.insert("rule_version".to_string(), json!("neo-ai-perception-v1"));
+    clean_fields.insert("anomaly".to_string(), json!("mempool_spam_flood"));
     let clean_item = EvidenceItem::new(
         "ev-clean",
         EvidenceKind::DetectorFinding,

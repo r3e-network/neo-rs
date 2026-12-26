@@ -199,14 +199,19 @@ fn sample_storage_disk(storage_path: Option<&str>) -> (Option<f64>, Option<f64>)
     let Some(storage_path) = storage_path else {
         return (None, None);
     };
-    let storage_path = std::fs::canonicalize(storage_path)
-        .unwrap_or_else(|_| std::path::PathBuf::from(storage_path));
+    let storage_path = crate::ops::doctor::normalize_disk_match_path(
+        &std::fs::canonicalize(storage_path)
+            .unwrap_or_else(|_| std::path::PathBuf::from(storage_path)),
+    );
     let mut system = System::new();
     system.refresh_disks_list();
     let Some(disk) = system
         .disks()
         .iter()
-        .filter(|disk| storage_path.starts_with(disk.mount_point()))
+        .filter(|disk| {
+            let mount = crate::ops::doctor::normalize_disk_match_path(disk.mount_point());
+            storage_path.starts_with(mount)
+        })
         .max_by_key(|disk| disk.mount_point().as_os_str().len())
     else {
         return (None, None);

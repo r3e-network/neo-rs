@@ -94,3 +94,8 @@ pub(crate) fn record_securesign_rpc(duration_ms: u64, ok: bool, slow: bool) {
 pub(crate) fn record_securesign_keepalive(ok: bool) {
     telemetry().record_securesign_keepalive(ok);
 }
+
+/// Records periodic `Inv(Transaction)` rebroadcasts emitted for locally submitted transactions.
+pub(crate) fn record_mempool_rebroadcast(count: u64) {
+    telemetry().record_mempool_rebroadcast(count);
+}

@@ -1,6 +1,6 @@
 //! Flat `neo-node` flags shared by subcommands and legacy top-level options.
 
-use super::commands::{NcspCommand, NodeCommand};
+use super::commands::{NcspCommand, NodeCommand, UpgradeCommand};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -18,6 +18,10 @@ pub(crate) struct NodeCli {
     /// NCSP signing action selected by `neo-node ncsp`.
     #[arg(skip)]
     pub ncsp_command: Option<NcspCommand>,
+
+    /// Self-upgrade action selected by `neo-node upgrade`.
+    #[arg(skip)]
+    pub upgrade_command: Option<UpgradeCommand>,
 
     /// Optional path to a TOML configuration override file.
     ///
@@ -290,6 +294,16 @@ pub(crate) struct NodeCli {
     )]
     pub rpc_allow_origins: Vec<String>,
 
+    /// Override RPC allowed peer IP addresses or CIDR ranges (comma-separated, e.g. `127.0.0.1,10.20.0.0/16`).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IP_OR_CIDR",
+        env = "NEO_RPC_ALLOWED_IPS",
+        help_heading = "RPC Server"
+    )]
+    pub rpc_allowed_ips: Vec<String>,
+
     /// Override RPC disabled methods (comma-separated).
     #[arg(
         long,
@@ -300,16 +314,22 @@ pub(crate) struct NodeCli {
     )]
     pub rpc_disabled_methods: Vec<String>,
 
-    /// Apply hardened RPC defaults (auth required, CORS disabled, common risky methods disabled).
-    #[arg(long, help_heading = "RPC Server")]
+    /// Apply hardened RPC defaults (auth required, CORS disabled, wallet and relay methods disabled).
+    #[arg(long, conflicts_with = "rpc_exchange", help_heading = "RPC Server")]
     pub rpc_hardened: bool,
+
+    /// Apply exchange custody RPC defaults (auth required, CORS disabled, node-side wallet &
+    /// consensus methods disabled, wallet_directory jailed off, while keeping sendrawtransaction
+    /// and deposit/fee read RPCs enabled for offline HSM/MPC signing pipelines).
+    #[arg(long, conflicts_with = "rpc_hardened", help_heading = "RPC Server")]
+    pub rpc_exchange: bool,
 
     /// Enable TEE (Trusted Execution Environment) mode for wallet and mempool protection.
     #[cfg(feature = "tee")]
     #[arg(long, help_heading = "Security & Signers")]
     pub tee: bool,
 
-    /// Automatically enable TEE when available; fall back to ordinary mode if TEE setup fails.
+    /// Automatically detect hardware TEE when available and fail closed if TEE setup fails.
     #[cfg(feature = "tee")]
     #[arg(long, conflicts_with = "tee", help_heading = "Security & Signers")]
     pub tee_auto: bool,
@@ -398,7 +418,7 @@ pub(crate) struct NodeCli {
     )]
     pub import_acc: Option<PathBuf>,
 
-    /// Verify and import an `NCSP v1/v2/v3` compact verifiable sync package (`.ncsp`) before networking.
+    /// Verify and import an `NCSP v3` verifiable sync package (`.ncsp`) before networking.
     #[arg(
         long,
         value_name = "PATH",
@@ -408,7 +428,7 @@ pub(crate) struct NodeCli {
     )]
     pub import_ncsp: Option<PathBuf>,
 
-    /// Export an `NCSP` verifiable sync package (`.ncsp` v1 default, v2 with `--export-ncsp-state`, v3 with `--export-ncsp-cutoff-storage`), then exit.
+    /// Export an `NCSP v3` verifiable sync package (`.ncsp`) — single-store state snapshot by default, or two-store stateful tail package with `--export-ncsp-cutoff-storage` — then exit.
     #[arg(
         long,
         value_name = "PATH",
@@ -417,7 +437,7 @@ pub(crate) struct NodeCli {
     )]
     pub export_ncsp: Option<PathBuf>,
 
-    /// Optional inclusive height range `START..=END` for `--export-ncsp` (defaults to `0..=tip`).
+    /// Optional inclusive height range `0..=TIP` for `--export-ncsp` (defaults to `0..=tip`).
     #[arg(
         long,
         value_name = "START..=END",
@@ -426,7 +446,7 @@ pub(crate) struct NodeCli {
     )]
     pub export_ncsp_range: Option<String>,
 
-    /// Trailing blocks preserved as residual traceable headers for `--export-ncsp`.
+    /// Trailing blocks preserved in the `NCSP v3` cutoff anchor window (defaults to `MaxTraceableBlocks`).
     #[arg(
         long,
         value_name = "BLOCKS",
@@ -434,16 +454,6 @@ pub(crate) struct NodeCli {
         help_heading = "Sync & Maintenance"
     )]
     pub export_ncsp_traceable_window: Option<u32>,
-
-    /// Interval between embedded `StateRoot` epoch anchors for `--export-ncsp` (`0` = tip only).
-    #[arg(
-        long,
-        value_name = "BLOCKS",
-        default_value_t = crate::sync::ncsp::DEFAULT_EPOCH_INTERVAL,
-        requires = "export_ncsp",
-        help_heading = "Sync & Maintenance"
-    )]
-    pub export_ncsp_epoch_interval: u32,
 
     /// Zstd compression level (`1..=22`) for `--export-ncsp`.
     #[arg(
@@ -455,12 +465,9 @@ pub(crate) struct NodeCli {
     )]
     pub export_ncsp_zstd_level: i32,
 
-    /// Write an `NCSP v2` state-first package instead of an `NCSP v1` replay package.
-    #[arg(long, requires = "export_ncsp", help_heading = "Sync & Maintenance")]
-    pub export_ncsp_state: bool,
-
-    /// Storage directory at `cutoff_height` to export a verifiable stateful `NCSP v3` package
-    /// (verified cutoff state + Section 6 token holder hints + full tail blocks `cutoff+1..=tip`).
+    /// Optional storage directory at `cutoff_height` to export a stateful `NCSP v3` package
+    /// with full replayable Section 7 tail blocks (`cutoff+1..=tip`). When omitted, exports
+    /// a single-store `NCSP v3` state snapshot (`cutoff == tip`, zero tail blocks).
     #[arg(
         long,
         value_name = "PATH",
@@ -474,12 +481,12 @@ pub(crate) struct NodeCli {
     #[arg(
         long,
         value_name = "PATH",
-        requires = "export_ncsp_cutoff_storage",
+        requires = "export_ncsp",
         help_heading = "Sync & Maintenance"
     )]
     pub export_ncsp_tokens_storage: Option<String>,
 
-    /// Pinned state root accepted by `NCSP v2/v3` import (`HEIGHT:ROOT`).
+    /// Pinned state root accepted by `NCSP v3` import (`HEIGHT:ROOT`).
     #[arg(
         long,
         value_name = "HEIGHT:ROOT",
@@ -494,10 +501,9 @@ pub(crate) struct NodeCli {
 
     /// Copy every open store into a consistent backup directory, then exit.
     ///
-    /// Each store is flushed and checkpointed by its provider (`MDBX`).
-    /// MDBX + StaticFiles), so the copy is a point in time rather than a
-    /// raw file copy of a live store. The directory must not exist.
-    /// `scripts/restore-backup.sh` puts it back in place.
+    /// Each store is flushed and checkpointed by its provider (`MDBX + StaticFiles`),
+    /// so the copy is a point in time rather than a raw file copy of a live store.
+    /// The directory must not exist. `scripts/restore-backup.sh` puts it back in place.
     #[arg(
         long,
         value_name = "PATH",
@@ -514,8 +520,7 @@ pub(crate) struct NodeCli {
     /// whole store: seconds on a small node, minutes on a large one.
     ///
     /// No node is started: the store is opened read-only, so the report changes
-    /// nothing. It covers the chain store only and supports MDBX / hybrid.
-    /// hybrid backends.
+    /// nothing. It covers the chain store only and supports MDBX / hybrid backends.
     /// A store that a running node holds can be read this way too, though the
     /// figures are then taken while the node writes; the admin console reports
     /// every open store of a running node.
@@ -551,7 +556,7 @@ pub(crate) struct NodeCli {
     #[arg(long, default_value_t = crate::ops::supervisor::DEFAULT_MAX_CRASH_RESTARTS, help_heading = "Sync & Maintenance")]
     pub max_crash_restarts: u32,
 
-    /// Generate a minimal role-tailored TOML config override (`full`, `rpc`, `validator`, `archive`, `dev`), then exit.
+    /// Generate a minimal role-tailored TOML config override (`full`, `rpc`, `validator`, `archive`, `exchange`, `dev`), then exit.
     #[arg(
         long,
         value_name = "ROLE",
@@ -650,7 +655,7 @@ pub(crate) struct NodeCli {
     ///
     /// Equivalent to `[fast_sync] enabled = true` in the profile: when
     /// `--fast-sync-url` is omitted, a MainNet node downloads the signed
-    /// `NCSP v2` catalog and a TestNet node downloads the NGD catalog.
+    /// `NCSP v3` catalog and a TestNet node downloads the NGD catalog.
     /// Pass `--fast-sync-url https://sync.ngd.network/config.json` to use the
     /// NGD package. An explicit `--import-acc` path takes precedence.
     #[arg(long, env = "NEO_FAST_SYNC", help_heading = "Sync & Maintenance")]
@@ -664,7 +669,7 @@ pub(crate) struct NodeCli {
     ///
     /// Passing this flag automatically enables fast sync. An NGD catalog or
     /// `.acc` URL selects the NGD package. Leave unset to use the default
-    /// MainNet `NCSP v2` catalog or the TestNet NGD catalog.
+    /// MainNet `NCSP v3` catalog or the TestNet NGD catalog.
     #[arg(
         long,
         value_name = "URL",
@@ -744,6 +749,51 @@ pub(crate) struct NodeCli {
         help_heading = "Health & Metrics"
     )]
     pub health_max_header_lag: Option<u32>,
+
+    /// Fail /healthz, /readyz when connected P2P peers drop below this quorum
+    /// (prevents eclipse/isolated nodes from passing readiness with lag == 0).
+    /// Defaults to 0 (disabled). Recommended for exchange HA clusters: 3.
+    #[arg(
+        long,
+        value_name = "PEERS",
+        env = "NEO_HEALTH_MIN_PEERS",
+        help_heading = "Health & Metrics"
+    )]
+    pub health_min_peers: Option<u32>,
+
+    /// Fail /healthz, /readyz when the latest committed block timestamp lags
+    /// (or leads, under severe host NTP clock skew) wall clock time by more than
+    /// this many seconds. Defaults to 0 (disabled). Recommended for exchanges: 120.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        env = "NEO_HEALTH_MAX_BLOCK_AGE_SECS",
+        help_heading = "Health & Metrics"
+    )]
+    pub health_max_block_age_secs: Option<u64>,
+
+    /// Graceful load-balancer drain window (seconds) after SIGTERM/upgrade trigger
+    /// before closing RPC listeners. During drain, `/healthz` and `/readyz` return
+    /// 503 while `/live` stays 200 OK and in-flight RPCs complete cleanly.
+    /// Defaults to 0 (instant shutdown). Recommended for zero-downtime HA clusters: 15.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        env = "NEO_SHUTDOWN_DRAIN_SECS",
+        default_value_t = 0,
+        help_heading = "Health & Metrics"
+    )]
+    pub shutdown_drain_secs: u64,
+
+    /// Directory holding staged upgrade plans, binaries, and rollback backups
+    /// for `neo-node upgrade` and `--supervise` live hot-swap.
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_UPGRADE_DIR",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub upgrade_dir: Option<PathBuf>,
 
     /// Enable state root calculation and validation.
     #[arg(

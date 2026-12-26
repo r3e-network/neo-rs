@@ -8,6 +8,7 @@
 
 use neo_keystore::tee::attestation::AttestationService;
 use neo_keystore::tee_mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
+use neo_primitives::codec::Serializable;
 use std::sync::Arc;
 
 pub(crate) use neo_keystore::tee_runtime::{
@@ -82,6 +83,12 @@ impl neo_rpc_server::EncryptedTransactionSubmitter for PrivacySubmitter {
         ciphertext: &neo_rpc_server::MempoolCiphertext,
     ) -> Result<(), String> {
         let tx = self.open_encrypted(tx_hash, ciphertext)?;
+        if tx.size() > neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE {
+            return Err("transaction exceeds MAX_TRANSACTION_SIZE".to_string());
+        }
+        if tx.script().is_empty() {
+            return Err("transaction script must be non-empty".to_string());
+        }
         if tx.signers().is_empty() || tx.witnesses().len() != tx.signers().len() {
             return Err(
                 "transaction signers and witnesses must be non-empty and equal length".to_string(),

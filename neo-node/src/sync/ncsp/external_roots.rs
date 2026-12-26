@@ -130,6 +130,8 @@ fn fetch_one_tip_anchor(
 }
 
 fn post_rpc(client: &reqwest::blocking::Client, endpoint: &str, body: Value) -> Result<Value> {
+    use std::io::Read as _;
+
     let response = client
         .post(endpoint)
         .json(&body)
@@ -142,8 +144,10 @@ fn post_rpc(client: &reqwest::blocking::Client, endpoint: &str, body: Value) -> 
     {
         bail!("RPC response from {endpoint} exceeds {MAX_RPC_RESPONSE_BYTES} bytes");
     }
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    response
+        .take((MAX_RPC_RESPONSE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
         .with_context(|| format!("read RPC response from {endpoint}"))?;
     if bytes.len() > MAX_RPC_RESPONSE_BYTES {
         bail!("RPC response from {endpoint} exceeds {MAX_RPC_RESPONSE_BYTES} bytes");

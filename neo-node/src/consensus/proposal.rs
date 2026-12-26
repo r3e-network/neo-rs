@@ -146,9 +146,11 @@ impl MempoolCandidateSource {
                 continue;
             }
             let Ok(tx) = Transaction::from_bytes(&resolved_bytes) else {
+                let _ = runtime.mempool.remove_transaction(&hash_bytes);
                 continue;
             };
             if tx.hash() != hash || tx.valid_until_block() <= current_height {
+                let _ = runtime.mempool.remove_transaction(&hash_bytes);
                 continue;
             }
             if firewall.check_transaction(&tx, now_ms).is_some() {
@@ -196,7 +198,10 @@ impl ProposalCandidateSource for MempoolCandidateSource {
         let settings = self.system.settings();
         let mut kept = Vec::with_capacity(transactions.len());
         let mut hashes = Vec::with_capacity(transactions.len());
+        let mut benign_evictions: Vec<UInt256> = Vec::new();
         let mut evicted_entries: Vec<(UInt256, [u8; 32])> = Vec::new();
+        #[cfg(feature = "tee")]
+        let mut evicted_tee_hashes: Vec<[u8; 32]> = Vec::new();
         let mut dropped_slow = 0usize;
         let firewall = self.system.tx_firewall();
         let now_unix_ms = ConsensusActor::current_time_ms();
@@ -210,6 +215,7 @@ impl ProposalCandidateSource for MempoolCandidateSource {
             return Vec::new();
         };
         let mut verification_context = TransactionVerificationContext::new();
+        let mut accepted_hashes: HashSet<UInt256> = HashSet::new();
         let mut accepted_conflicts: HashSet<UInt256> = HashSet::new();
         let total = transactions.len();
         for (idx, tx) in transactions.into_iter().enumerate() {
@@ -269,19 +275,17 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                     continue;
                 }
             };
-            let conflicts_with_accepted = accepted_conflicts.contains(&tx_hash)
-                || tx
-                    .attributes()
-                    .iter()
-                    .filter_map(|attr| match attr {
-                        neo_protocol::payloads::transaction_attribute::TransactionAttribute::Conflicts(c) => Some(c.hash),
-                        _ => None,
-                    })
-                    .any(|h| accepted_conflicts.contains(&h));
+            let conflicts_with_accepted = super::policy::conflicts_with_context_indexed(
+                tx.as_ref(),
+                &accepted_hashes,
+                &accepted_conflicts,
+            );
             if already_on_chain || conflicts_with_ledger || conflicts_with_accepted {
                 if in_public_pool_verified {
-                    evicted_entries
-                        .push((tx_hash, neo_system::mempool::script_sha256(tx.script())));
+                    benign_evictions.push(tx_hash);
+                } else {
+                    #[cfg(feature = "tee")]
+                    evicted_tee_hashes.push(tx_hash.to_array());
                 }
                 dropped_slow += 1;
                 continue;
@@ -300,6 +304,8 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                     &[],
                 );
                 if res != VerifyResult::Succeed {
+                    #[cfg(feature = "tee")]
+                    evicted_tee_hashes.push(tx_hash.to_array());
                     dropped_slow += 1;
                     continue;
                 }
@@ -335,15 +341,22 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                     }
                 }
             }
+            accepted_hashes.insert(tx_hash);
             extend_conflict_hashes(tx.as_ref(), &mut accepted_conflicts);
             verification_context.add_transaction(tx.as_ref());
             hashes.push(tx_hash);
             kept.push((tx_hash, tx));
         }
 
-        if !evicted_entries.is_empty() {
+        if !benign_evictions.is_empty() || !evicted_entries.is_empty() {
             let mempool = self.system.mempool();
             let mut pool = mempool.lock();
+            for tx_hash in &benign_evictions {
+                pool.evict_transaction(
+                    tx_hash,
+                    neo_primitives::TransactionRemovalReason::NoLongerValid,
+                );
+            }
             for (tx_hash, script_hash) in &evicted_entries {
                 pool.evict_transaction(
                     tx_hash,
@@ -355,6 +368,15 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                     now_unix_ms,
                     2,
                 );
+            }
+        }
+        #[cfg(feature = "tee")]
+        if !evicted_tee_hashes.is_empty()
+            && let Some(runtime) = crate::keystore::tee_integration::active_runtime()
+            && runtime.privacy_enabled()
+        {
+            for hash_bytes in &evicted_tee_hashes {
+                let _ = runtime.mempool.remove_transaction(hash_bytes);
             }
         }
 

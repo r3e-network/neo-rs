@@ -41,7 +41,7 @@ pub(crate) fn spawn_memory_pressure_monitor(
         "memory pressure monitor",
         crate::startup::tasks::TaskRestartPolicy::default(),
         move |shutdown, hb| async move {
-            let guard = MemoryBudgetGuard::new(budget_bytes);
+            let guard = std::sync::Arc::new(MemoryBudgetGuard::new(budget_bytes));
             let mut last = MemoryPressureLevel::Normal;
             loop {
                 tokio::select! {
@@ -49,12 +49,20 @@ pub(crate) fn spawn_memory_pressure_monitor(
                     () = shutdown.cancelled() => break,
                 }
                 hb.beat();
-                let level = guard.pressure_level();
+                let g = std::sync::Arc::clone(&guard);
+                let Ok((level, rss_mib, recommended)) = tokio::task::spawn_blocking(move || {
+                    let level = g.pressure_level();
+                    let rss_mib = g.sample_rss_bytes().unwrap_or(0) / (1024 * 1024);
+                    let recommended = g.recommended_prefetch_window(64);
+                    (level, rss_mib, recommended)
+                })
+                .await
+                else {
+                    continue;
+                };
                 if level == last {
                     continue;
                 }
-                let rss_mib = guard.sample_rss_bytes().unwrap_or(0) / (1024 * 1024);
-                let recommended = guard.recommended_prefetch_window(64);
                 match level {
                     MemoryPressureLevel::Normal => info!(
                         target: "neo::memory_guard",
@@ -95,7 +103,7 @@ pub(crate) enum MemoryPressureLevel {
     Critical,
 }
 
-/// Adaptive RSS memory budget guard (zero `unsafe`).
+/// Adaptive RSS memory budget guard (uses `/proc/self/status` on Linux and Win32 `GetProcessMemoryInfo` on Windows).
 #[derive(Debug)]
 pub(crate) struct MemoryBudgetGuard {
     budget_bytes: u64,

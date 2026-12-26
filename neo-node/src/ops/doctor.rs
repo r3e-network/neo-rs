@@ -31,14 +31,51 @@ pub(crate) struct DoctorCheck {
     pub(crate) hint: Option<String>,
 }
 
+/// Upper bound on JSONL journal files inspected by `neo-node doctor` (16 MiB).
+const MAX_DOCTOR_JSONL_BYTES: u64 = 16 * 1024 * 1024;
+
 fn validate_jsonl_file(name: &'static str, path: &Path) -> DoctorCheck {
-    let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(path) else {
         return DoctorCheck {
             name,
             severity: CheckSeverity::Warn,
             detail: format!("unreadable journal at {}", path.display()),
             hint: Some("check file permissions or filesystem health".to_string()),
+        };
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_DOCTOR_JSONL_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return DoctorCheck {
+            name,
+            severity: CheckSeverity::Warn,
+            detail: format!("unreadable journal at {}", path.display()),
+            hint: Some("check file permissions or filesystem health".to_string()),
+        };
+    }
+    let bytes = buf.len() as u64;
+    if bytes > MAX_DOCTOR_JSONL_BYTES {
+        return DoctorCheck {
+            name,
+            severity: CheckSeverity::Warn,
+            detail: format!(
+                "journal exceeds {} MiB diagnostic cap at {}",
+                MAX_DOCTOR_JSONL_BYTES / (1024 * 1024),
+                path.display()
+            ),
+            hint: Some("inspect or rotate the oversized journal before starting".to_string()),
+        };
+    }
+    let Ok(raw) = String::from_utf8(buf) else {
+        return DoctorCheck {
+            name,
+            severity: CheckSeverity::Warn,
+            detail: format!("non-UTF-8 journal at {}", path.display()),
+            hint: Some("inspect or truncate the corrupt journal before starting".to_string()),
         };
     };
     let mut valid_lines = 0usize;

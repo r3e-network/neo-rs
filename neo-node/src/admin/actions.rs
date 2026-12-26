@@ -10,7 +10,7 @@ use neo_execution::helper::Helper as ContractHelper;
 use neo_keystore::signing::ALGORITHM_ECDSA_P256_SHA256;
 use neo_p2p::p2p::{BanEntry, DEFAULT_BAN_DURATION};
 use neo_protocol::ProtocolSettings;
-use neo_rpc_server::admin::config_api::{ConfigChange, apply_config_changes, persist_document};
+use neo_rpc_server::admin::config_api::persist_document;
 use neo_rpc_server::admin::{AdminActions, BanInfo, ConfigValidator, JsonValue};
 use neo_system::NeoSystem;
 use neo_wallets::{KeyPair, Nep6Wallet, Wallet as _};
@@ -67,6 +67,8 @@ pub(super) fn admin_actions(
         .config
         .clone()
         .unwrap_or_else(|| PathBuf::from("neo-node.toml"));
+    let allowed_roots: Arc<Vec<PathBuf>> =
+        Arc::new(build_admin_allowed_roots(&profile, cli.storage.as_deref()));
     let attach_validator = validator;
     let rotate_validator = attach_validator.clone();
     let signer_validator = rotate_validator.clone();
@@ -75,15 +77,20 @@ pub(super) fn admin_actions(
     AdminActions {
         create_wallet: Some(Arc::new({
             let settings = settings.clone();
-            move |params: JsonValue| create_wallet_action(params, &settings)
+            let allowed_roots = Arc::clone(&allowed_roots);
+            move |params: JsonValue| create_wallet_action(params, &settings, &allowed_roots)
         })),
         open_wallet: Some(Arc::new({
             let settings = settings.clone();
-            move |params: JsonValue| open_wallet_action(params, &settings)
+            let allowed_roots = Arc::clone(&allowed_roots);
+            move |params: JsonValue| open_wallet_action(params, &settings, &allowed_roots)
         })),
         attach_node_wallet: Some(Arc::new({
             let profile = profile.clone();
-            move |params: JsonValue| attach_node_wallet_action(params, &profile, &attach_validator)
+            let allowed_roots = Arc::clone(&allowed_roots);
+            move |params: JsonValue| {
+                attach_node_wallet_action(params, &profile, &attach_validator, &allowed_roots)
+            }
         })),
         rotate_rpc_credentials: Some(Arc::new({
             let profile = profile.clone();
@@ -92,8 +99,15 @@ pub(super) fn admin_actions(
         configure_signer_service: Some(Arc::new({
             let settings = settings.clone();
             let profile = profile.clone();
+            let allowed_roots = Arc::clone(&allowed_roots);
             move |params: JsonValue| {
-                configure_signer_service_action(params, &settings, &profile, &signer_validator)
+                configure_signer_service_action(
+                    params,
+                    &settings,
+                    &profile,
+                    &signer_validator,
+                    &allowed_roots,
+                )
             }
         })),
         configure_role: Some(Arc::new({
@@ -122,10 +136,13 @@ pub(super) fn admin_actions(
         })),
         #[cfg(not(feature = "ai-diagnostics"))]
         diagnose_ai_agent: None,
-        start_backup: Some(Arc::new(move |params: JsonValue| {
-            let target = required_str(&params, "target")?;
-            let _ = validate_admin_path(&target, "backup target")?;
-            backup.start(&target)
+        start_backup: Some(Arc::new({
+            let allowed_roots = Arc::clone(&allowed_roots);
+            move |params: JsonValue| {
+                let target = required_str(&params, "target")?;
+                let _ = validate_admin_path(&target, "backup target", &allowed_roots)?;
+                backup.start(&target)
+            }
         })),
         measure_storage: Some(Arc::new(move |_params: JsonValue| store_stat.start())),
         set_peer_ban: Some(Arc::new({
@@ -231,9 +248,38 @@ pub(super) fn parse_peer_ban(params: &JsonValue) -> Result<(IpAddr, PeerBan), St
     Ok((ip, command))
 }
 
-/// Rejects Windows device/UNC prefixes and parent-directory traversal outside
-/// the node's working directory on admin filesystem actions.
-fn validate_admin_path(raw: &str, label: &str) -> Result<std::path::PathBuf, String> {
+fn build_admin_allowed_roots(profile: &Path, storage: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_root = |p: &Path| {
+        if let Ok(canon) = std::fs::canonicalize(p)
+            && !roots.contains(&canon)
+        {
+            roots.push(canon);
+        }
+    };
+    if let Ok(cwd) = std::env::current_dir() {
+        push_root(&cwd);
+    }
+    if let Some(parent) = profile.parent().filter(|p| !p.as_os_str().is_empty()) {
+        push_root(parent);
+    }
+    if let Some(storage_dir) = storage {
+        push_root(storage_dir);
+        if let Some(parent) = storage_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_root(parent);
+        }
+    }
+    roots
+}
+
+/// Confines admin filesystem actions to the node's own working/profile/storage
+/// root directories, rejecting Windows device/UNC paths, `..` traversal,
+/// arbitrary absolute paths outside those roots, and symlink escapes.
+fn validate_admin_path(
+    raw: &str,
+    label: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<std::path::PathBuf, String> {
     if raw.starts_with(r"\\.\") || raw.starts_with(r"\\?\") || raw.starts_with(r"\\") {
         return Err(format!("{label} must not use Windows device or UNC paths"));
     }
@@ -246,6 +292,44 @@ fn validate_admin_path(raw: &str, label: &str) -> Result<std::path::PathBuf, Str
             "{label} must not contain parent-directory ('..') traversal"
         ));
     }
+    if let Ok(meta) = std::fs::symlink_metadata(candidate)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("{label} must not be a symbolic link"));
+    }
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| format!("failed to resolve working directory: {err}"))?
+            .join(candidate)
+    };
+    // Canonicalize the nearest existing ancestor so symlinked parent components
+    // cannot escape the configured node roots.
+    let mut probe = absolute.as_path();
+    let canonical_anchor = loop {
+        if probe.exists() {
+            break std::fs::canonicalize(probe)
+                .map_err(|err| format!("failed to resolve {label}: {err}"))?;
+        }
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => {
+                return Err(format!(
+                    "{label} does not resolve under an allowed node directory"
+                ));
+            }
+        }
+    };
+    if !allowed_roots.is_empty()
+        && !allowed_roots
+            .iter()
+            .any(|root| canonical_anchor.starts_with(root))
+    {
+        return Err(format!(
+            "{label} must reside inside the node working, profile, or storage directory"
+        ));
+    }
     Ok(candidate.to_path_buf())
 }
 
@@ -255,6 +339,7 @@ fn validate_admin_path(raw: &str, label: &str) -> Result<std::path::PathBuf, Str
 fn create_wallet_action(
     params: JsonValue,
     settings: &Arc<ProtocolSettings>,
+    allowed_roots: &[PathBuf],
 ) -> Result<JsonValue, String> {
     let path = required_str(&params, "path")?;
     let password = Zeroizing::new(required_str(&params, "password")?);
@@ -263,7 +348,7 @@ fn create_wallet_action(
             "password must be at least {MIN_WALLET_PASSWORD_LEN} characters"
         ));
     }
-    let path_buf = validate_admin_path(&path, "wallet path")?;
+    let path_buf = validate_admin_path(&path, "wallet path", allowed_roots)?;
     if path_buf.exists() {
         return Err(format!("wallet file already exists: {path}"));
     }
@@ -324,9 +409,10 @@ fn create_wallet_action(
 fn open_wallet_action(
     params: JsonValue,
     settings: &Arc<ProtocolSettings>,
+    allowed_roots: &[PathBuf],
 ) -> Result<JsonValue, String> {
     let path = required_str(&params, "path")?;
-    let _ = validate_admin_path(&path, "wallet path")?;
+    let _ = validate_admin_path(&path, "wallet path", allowed_roots)?;
     let password = Zeroizing::new(required_str(&params, "password")?);
     let wallet = Nep6Wallet::open(&path, password.as_str(), settings.clone())
         .map_err(|err| format!("failed to open wallet: {err}"))?;
@@ -368,9 +454,11 @@ fn attach_node_wallet_action(
     params: JsonValue,
     profile: &Path,
     validator: &ConfigValidator,
+    allowed_roots: &[PathBuf],
 ) -> Result<JsonValue, String> {
     let path = required_str(&params, "path")?;
-    if !Path::new(&path).exists() {
+    let validated_path = validate_admin_path(&path, "wallet path", allowed_roots)?;
+    if !validated_path.exists() {
         return Err(format!("wallet file not found: {path}"));
     }
     let original = read_profile(profile)?;
@@ -415,13 +503,13 @@ fn rotate_rpc_credentials_action(
     let password = Zeroizing::new(Hex::encode(pass_bytes));
 
     let original = read_profile(profile)?;
-    let document: toml_edit::DocumentMut = original
+    let mut document: toml_edit::DocumentMut = original
         .parse()
         .map_err(|err| format!("failed to parse profile: {err}"))?;
     let rpc = document
-        .as_table()
-        .get("rpc")
-        .and_then(toml_edit::Item::as_table)
+        .as_table_mut()
+        .get_mut("rpc")
+        .and_then(toml_edit::Item::as_table_mut)
         .ok_or_else(|| "'rpc' section is missing from the profile".to_string())?;
     if !rpc.contains_key("rpc_user") || !rpc.contains_key("rpc_pass") {
         return Err(
@@ -429,27 +517,16 @@ fn rotate_rpc_credentials_action(
         );
     }
 
-    let mut changes = vec![
-        ConfigChange {
-            table: "rpc".to_string(),
-            key: "rpc_user".to_string(),
-            value: json!(user),
-        },
-        ConfigChange {
-            table: "rpc".to_string(),
-            key: "rpc_pass".to_string(),
-            value: json!(password.as_str()),
-        },
-    ];
+    let mut applied = vec!["rpc.rpc_user".to_string(), "rpc.rpc_pass".to_string()];
+    rpc.insert("rpc_user", toml_edit::value(user.clone()));
+    rpc.insert("rpc_pass", toml_edit::value(password.as_str()));
     if rpc.contains_key("auth_enabled") {
-        changes.push(ConfigChange {
-            table: "rpc".to_string(),
-            key: "auth_enabled".to_string(),
-            value: json!(true),
-        });
+        rpc.insert("auth_enabled", toml_edit::value(true));
+        applied.push("rpc.auth_enabled".to_string());
     }
-    let report =
-        apply_config_changes(profile, &changes, Some(validator)).map_err(|err| err.to_string())?;
+    let updated = document.to_string();
+    let report = persist_document(profile, &original, &updated, Some(validator))
+        .map_err(|err| err.to_string())?;
 
     info!(
         target: "neo::admin",
@@ -458,7 +535,7 @@ fn rotate_rpc_credentials_action(
     Ok(json!({
         "user": user,
         "password": password.as_str(),
-        "applied": report.applied,
+        "applied": applied,
         "backup": report.backup,
         "restart_required": true,
         "note": "credentials are shown here only; the previous profile is preserved in the .bak backup",
@@ -475,8 +552,10 @@ fn configure_signer_service_action(
     settings: &Arc<ProtocolSettings>,
     profile: &Path,
     validator: &ConfigValidator,
+    allowed_roots: &[PathBuf],
 ) -> Result<JsonValue, String> {
     let path = required_str(&params, "path")?;
+    let _ = validate_admin_path(&path, "wallet path", allowed_roots)?;
     let password = Zeroizing::new(required_str(&params, "password")?);
     let purposes = parse_purposes(&params)?;
     let state_path = params
@@ -485,6 +564,7 @@ fn configure_signer_service_action(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map_or_else(|| DEFAULT_SIGNER_STATE_PATH.to_string(), str::to_string);
+    let _ = validate_admin_path(&state_path, "signer state_path", allowed_roots)?;
 
     let wallet = Nep6Wallet::open(&path, password.as_str(), settings.clone())
         .map_err(|err| format!("failed to open wallet: {err}"))?;

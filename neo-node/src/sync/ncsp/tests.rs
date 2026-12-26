@@ -1,4 +1,4 @@
-//! Unit and tamper-rejection tests for `NCSP v1` (`.ncsp`).
+//! Unit, stateful-parity, and tamper-rejection tests for `NCSP v3` (`.ncsp`).
 
 use super::*;
 use neo_execution::LedgerContract;
@@ -165,236 +165,68 @@ fn build_hybrid_chain(
 }
 
 #[tokio::test]
-async fn ncsp_hybrid_roundtrip_verifies_state_roots_witness_and_restart_hydration() {
-    let (settings, signing_key, bft_addr) = make_single_validator_settings();
-    let (src, blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let pkg = tmp.path().join("chain.0-60.ncsp");
-
-    let report = export_ncsp_range(
-        src.store().as_ref(),
-        &settings,
-        ExportNcspOptions {
-            start: 0,
-            end: 60,
-            traceable_window: Some(21), // 0..=39 ancient, 40..=60 traceable
-            epoch_interval: 20,
-            zstd_level: 3,
-        },
-        &pkg,
-    )
-    .expect("export ncsp");
-    assert_eq!(report.traceable_window_start, 40);
-    assert!(report.ancient_empty_blocks_folded >= 30);
-    assert_eq!(report.ancient_tx_blocks, 1);
-    assert_eq!(report.traceable_blocks, 21);
-    assert_eq!(report.traceable_tx_blocks, 1);
-    assert!(is_ncsp_file(&pkg).expect("is_ncsp"));
-    verify_ncsp_file_header(&pkg).expect("verify header");
-
-    let expected_root_60 = read_state_root_record(&src.store_cache(), 60)
-        .expect("read src root")
-        .expect("root 60")
-        .root_hash;
-    let expected_hash_60 = blocks.last().unwrap().hash();
-
-    let dst = make_test_system(settings.clone());
-    let summary = import_ncsp_file(&dst, &pkg).expect("import ncsp");
-    assert_eq!(summary.final_height, 60);
-    assert!(summary.tip_witness_verified);
-    assert!(summary.epoch_roots_verified >= 3);
-
-    let actual_root_60 = read_state_root_record(&dst.store_cache(), 60)
-        .expect("read dst root")
-        .expect("root 60")
-        .root_hash;
-    assert_eq!(actual_root_60, expected_root_60);
-
-    let ledger = LedgerContract::new();
-    let dcache = dst.store_cache();
-    assert_eq!(ledger.current_index(&dcache).expect("idx"), 60);
-    assert_eq!(
-        ledger.current_hash(&dcache).expect("hash"),
-        expected_hash_60
-    );
-    assert!(
-        ledger
-            .get_block(&dcache, HashOrIndex::Index(45))
-            .expect("get 45")
-            .is_some()
-    );
-    assert!(
-        ledger
-            .get_block(&dcache, HashOrIndex::Index(60))
-            .expect("get 60")
-            .is_some()
-    );
-
-    // Verify floor-aware trailing-window AND full hydration both succeed cleanly!
-    let ledger_ctx = Arc::new(neo_execution::ledger::LedgerContext::new());
-    let header_cache = Arc::new(neo_execution::ledger::HeaderCache::new());
-    neo_execution::ledger::hydrate_ledger_trailing_window(&dcache, &ledger_ctx, &header_cache)
-        .expect("trailing hydration");
-    let ledger_ctx2 = Arc::new(neo_execution::ledger::LedgerContext::new());
-    let header_cache2 = Arc::new(neo_execution::ledger::HeaderCache::new());
-    neo_execution::ledger::hydrate_ledger(&dcache, &ledger_ctx2, &header_cache2)
-        .expect("full hydration with floor");
-
-    src.shutdown().await.expect("shutdown src");
-    dst.shutdown().await.expect("shutdown dst");
-}
-
-#[tokio::test]
-async fn ncsp_rejects_tampered_nonce_and_tampered_state_root_and_bad_witness() {
-    let (settings, signing_key, bft_addr) = make_single_validator_settings();
-    let (src, _blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let pkg = tmp.path().join("clean.ncsp");
-
-    export_ncsp_range(
-        src.store().as_ref(),
-        &settings,
-        ExportNcspOptions {
-            start: 0,
-            end: 60,
-            traceable_window: Some(21),
-            epoch_interval: 20,
-            zstd_level: 3,
-        },
-        &pkg,
-    )
-    .expect("export clean");
-
-    // 1) Flip 1 byte in Section 3 nonce region (near tail of file) -> digest/chain must reject.
-    let mut raw = std::fs::read(&pkg).expect("read pkg");
-    let tag_pos = raw
-        .windows(1)
-        .enumerate()
-        .skip(format::NCSP_HEADER_SIZE)
-        .find_map(|(i, w)| (w[0] == format::TAG_SECTION3_FRAME && i + 50 < raw.len()).then_some(i))
-        .expect("find section 3 tag");
-    let mut bad_nonce = raw.clone();
-    bad_nonce[tag_pos + 45] ^= 0x01;
-    let bad_nonce_path = tmp.path().join("bad_nonce.ncsp");
-    std::fs::write(&bad_nonce_path, &bad_nonce).expect("write bad nonce");
-    let dst1 = make_test_system(settings.clone());
-    assert!(import_ncsp_file(&dst1, &bad_nonce_path).is_err());
-    dst1.shutdown().await.expect("shutdown dst1");
-
-    // 2) Flip 1 byte inside compressed manifest -> manifest SHA-256 tag must reject.
-    raw[format::NCSP_HEADER_SIZE + 2] ^= 0x80;
-    let bad_manifest_path = tmp.path().join("bad_manifest.ncsp");
-    std::fs::write(&bad_manifest_path, &raw).expect("write bad manifest");
-    let dst2 = make_test_system(settings.clone());
-    assert!(import_ncsp_file(&dst2, &bad_manifest_path).is_err());
-    dst2.shutdown().await.expect("shutdown dst2");
-
-    // 3) Re-export with corrupted EpochRootAnchor root_hash -> fail closed on anchor check.
-    let bad_root_path = tmp.path().join("bad_root.ncsp");
-    let mut f = std::fs::File::open(&pkg).expect("open clean");
-    let (_h, mut manifest) = format::read_manifest(&mut f).expect("read manifest");
-    manifest.epoch_roots[0].root_hash = UInt256::from([0xAA; 32]);
-    let mut rest = Vec::new();
-    std::io::Read::read_to_end(&mut f, &mut rest).expect("read rest");
-    let mut out = std::fs::File::create(&bad_root_path).expect("create bad root");
-    format::write_manifest(
-        &mut out,
-        &manifest,
-        format::FLAG_HAS_ANCIENT_SECTION | format::FLAG_HAS_TRACEABLE_SECTION,
-        3,
-    )
-    .expect("write bad manifest");
-    std::io::Write::write_all(&mut out, &rest).expect("write rest");
-    drop(out);
-    let dst3 = make_test_system(settings.clone());
-    let err = import_ncsp_file(&dst3, &bad_root_path).expect_err("bad anchor must fail");
-    assert!(
-        err.to_string().contains("StateRoot mismatch"),
-        "unexpected err: {err}"
-    );
-    dst3.shutdown().await.expect("shutdown dst3");
-
-    // 4) Re-export with flipped tip_header witness -> fail closed on BFT multi-sig verification.
-    let bad_sig_path = tmp.path().join("bad_sig.ncsp");
-    let mut f = std::fs::File::open(&pkg).expect("open clean");
-    let (_h, mut manifest) = format::read_manifest(&mut f).expect("read manifest");
-    let mut inv = manifest.tip_header.witness.invocation_script().to_vec();
-    let ver = manifest.tip_header.witness.verification_script().to_vec();
-    *inv.last_mut().expect("non-empty sig") ^= 0x01;
-    manifest.tip_header.witness = Witness::new_with_scripts(inv, ver);
-    let mut rest = Vec::new();
-    std::io::Read::read_to_end(&mut f, &mut rest).expect("read rest");
-    let mut out = std::fs::File::create(&bad_sig_path).expect("create bad sig");
-    format::write_manifest(
-        &mut out,
-        &manifest,
-        format::FLAG_HAS_ANCIENT_SECTION | format::FLAG_HAS_TRACEABLE_SECTION,
-        3,
-    )
-    .expect("write bad sig manifest");
-    std::io::Write::write_all(&mut out, &rest).expect("write rest");
-    drop(out);
-    let dst4 = make_test_system(settings.clone());
-    let err = import_ncsp_file(&dst4, &bad_sig_path).expect_err("bad witness must fail");
-    assert!(err.to_string().contains("witness"), "unexpected err: {err}");
-    dst4.shutdown().await.expect("shutdown dst4");
-
-    src.shutdown().await.expect("shutdown src");
-}
-
-#[tokio::test]
-async fn ncsp_v1_rejects_trailing_bytes_after_eof() {
+async fn ncsp_v3_rejects_legacy_v1_and_v2_version_headers() {
     isolate_ncsp_trust_env();
     let (settings, signing_key, bft_addr) = make_single_validator_settings();
     let (src, _) = build_hybrid_chain(&settings, &signing_key, bft_addr);
     let tmp = tempfile::tempdir().expect("tempdir");
-    let pkg = tmp.path().join("valid.ncsp");
-    export_ncsp_range(
+    let pkg = tmp.path().join("valid.v3.ncsp");
+    export_ncsp_v3(
         src.store().as_ref(),
+        src.store().as_ref(),
+        None,
         &settings,
-        ExportNcspOptions {
-            start: 0,
-            end: 60,
-            traceable_window: Some(21),
-            epoch_interval: 20,
+        ExportNcspV3Options {
+            cutoff_height: 60,
+            tip_height: 60,
+            traceable_window: None,
             zstd_level: 3,
+            token_holder_hints: Vec::new(),
         },
         &pkg,
     )
-    .expect("export v1");
+    .expect("export single-store v3");
 
-    let mut bytes = std::fs::read(&pkg).expect("read package");
-    bytes.extend_from_slice(b"trail");
-    let trailed = tmp.path().join("trailed.ncsp");
-    std::fs::write(&trailed, bytes).expect("write trailed package");
-
-    let dst = make_test_system(settings.clone());
-    let err = import_ncsp_file(&dst, &trailed).expect_err("trailing bytes must fail closed");
-    assert!(
-        err.to_string().contains("trailing bytes"),
-        "unexpected error: {err}"
-    );
-    dst.shutdown().await.expect("shutdown dst");
+    let original = std::fs::read(&pkg).expect("read v3 pkg");
+    for legacy_ver in [1u8, 2u8] {
+        let mut raw = original.clone();
+        raw[4] = legacy_ver;
+        let legacy_path = tmp.path().join(format!("legacy_v{legacy_ver}.ncsp"));
+        std::fs::write(&legacy_path, &raw).expect("write legacy header");
+        let dst = make_test_system(settings.clone());
+        let err =
+            import_ncsp_file(&dst, &legacy_path).expect_err("legacy v1/v2 header must be rejected");
+        assert!(
+            err.to_string().contains("unsupported NCSP version"),
+            "unexpected error for v{legacy_ver}: {err}"
+        );
+        assert!(verify_ncsp_file_header(&legacy_path).is_err());
+        dst.shutdown().await.expect("shutdown dst");
+    }
 
     src.shutdown().await.expect("shutdown src");
 }
 
 #[tokio::test]
-async fn ncsp_v2_roundtrip_keeps_traceable_ledger_and_rejects_tampering() {
+async fn ncsp_v3_single_store_roundtrip_keeps_traceable_ledger_and_rejects_tampering() {
     isolate_ncsp_trust_env();
     let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
     settings.max_traceable_blocks = 16;
     let (src, blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
     let tmp = tempfile::tempdir().expect("tempdir");
-    let pkg = tmp.path().join("chain.v2.ncsp");
+    let pkg = tmp.path().join("chain.v3.ncsp");
 
-    let short = export_ncsp_v2(
+    let short = export_ncsp_v3(
         src.store().as_ref(),
+        src.store().as_ref(),
+        None,
         &settings,
-        ExportNcspV2Options {
-            tip: 60,
+        ExportNcspV3Options {
+            cutoff_height: 60,
+            tip_height: 60,
             traceable_window: Some(1),
             zstd_level: 3,
+            token_holder_hints: Vec::new(),
         },
         &pkg,
     );
@@ -403,20 +235,32 @@ async fn ncsp_v2_roundtrip_keeps_traceable_ledger_and_rejects_tampering() {
         "window below MaxTraceableBlocks must be rejected"
     );
 
-    let report = export_ncsp_v2(
+    let report = export_ncsp_v3(
         src.store().as_ref(),
+        src.store().as_ref(),
+        None,
         &settings,
-        ExportNcspV2Options {
-            tip: 60,
+        ExportNcspV3Options {
+            cutoff_height: 60,
+            tip_height: 60,
             traceable_window: None,
             zstd_level: 3,
+            token_holder_hints: Vec::new(),
         },
         &pkg,
     )
-    .expect("export v2");
+    .expect("export single-store v3");
+    assert_eq!(report.cutoff_height, 60);
     assert_eq!(report.tip_height, 60);
+    assert_eq!(report.tail_blocks, 0);
     assert_eq!(report.anchor_window_start, 45);
-    assert!(report.ledger_records >= 2);
+    assert!(report.cutoff_ledger_records >= 2);
+    assert!(is_ncsp_file(&pkg).expect("is_ncsp"));
+    assert_eq!(
+        peek_ncsp_version(&pkg).expect("peek"),
+        Some(format::NCSP_VERSION_V3)
+    );
+    verify_ncsp_file_header(&pkg).expect("verify header");
 
     let expected_root_record = read_state_root_record(&src.store_cache(), 60)
         .expect("read src root")
@@ -425,7 +269,7 @@ async fn ncsp_v2_roundtrip_keeps_traceable_ledger_and_rejects_tampering() {
     let tx10 = blocks[9].transactions[0].hash();
 
     let dst = make_test_system(settings.clone());
-    let summary = import_ncsp_file(&dst, &pkg).expect("import v2");
+    let summary = import_ncsp_file(&dst, &pkg).expect("import single-store v3");
     assert_eq!(summary.final_height, 60);
     assert_eq!(summary.traceable_window_start, 45);
     let actual_root = read_state_root_record(&dst.store_cache(), 60)
@@ -434,7 +278,7 @@ async fn ncsp_v2_roundtrip_keeps_traceable_ledger_and_rejects_tampering() {
         .root_hash;
     assert_eq!(actual_root, expected_root);
     if expected_root_record.witness.is_some() {
-        super::import::verify_tip_state_root_witness(
+        super::verify::verify_tip_state_root_witness(
             &dst,
             &super::format::EpochRootAnchor {
                 height: 60,
@@ -451,7 +295,7 @@ async fn ncsp_v2_roundtrip_keeps_traceable_ledger_and_rejects_tampering() {
         }
         bad = Witness::new_with_scripts(inv, bad.verification_script().to_vec());
         assert!(
-            super::import::verify_tip_state_root_witness(
+            super::verify::verify_tip_state_root_witness(
                 &dst,
                 &super::format::EpochRootAnchor {
                     height: 60,
@@ -471,7 +315,7 @@ async fn ncsp_v2_roundtrip_keeps_traceable_ledger_and_rejects_tampering() {
         ledger
             .contains_transaction(&dcache, &tx10)
             .expect("tx 10 contains"),
-        "historical transaction hashes must survive v2 import"
+        "historical transaction hashes must survive v3 import"
     );
     assert!(
         ledger
@@ -621,32 +465,36 @@ async fn import_without_panic(
             system.shutdown().await.expect("shutdown rejected import");
             Err(err.to_string())
         }
-        Err(_) => panic!("NCSP v2 import panicked on {}", path.display()),
+        Err(_) => panic!("NCSP v3 import panicked on {}", path.display()),
     }
 }
 
 #[tokio::test]
-async fn ncsp_v2_state_matches_source_and_mutated_packages_fail_closed() {
+async fn ncsp_v3_state_matches_source_and_mutated_packages_fail_closed() {
     isolate_ncsp_trust_env();
     let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
     settings.max_traceable_blocks = 16;
     let (src, blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
     let tmp = tempfile::tempdir().expect("tempdir");
     let pkg = tmp.path().join("valid.ncsp");
-    export_ncsp_v2(
+    export_ncsp_v3(
         src.store().as_ref(),
+        src.store().as_ref(),
+        None,
         &settings,
-        ExportNcspV2Options {
-            tip: 60,
+        ExportNcspV3Options {
+            cutoff_height: 60,
+            tip_height: 60,
             traceable_window: None,
             zstd_level: 3,
+            token_holder_hints: Vec::new(),
         },
         &pkg,
     )
-    .expect("export v2");
+    .expect("export v3");
 
     let dst = make_test_system(settings.clone());
-    import_ncsp_file(&dst, &pkg).expect("import valid v2");
+    import_ncsp_file(&dst, &pkg).expect("import valid v3");
     assert_imported_matches_source(&src, &dst, &blocks, 60);
 
     let original = std::fs::read(&pkg).expect("read package");
@@ -699,7 +547,7 @@ async fn ncsp_v2_state_matches_source_and_mutated_packages_fail_closed() {
         "mutation corpus was too weak: rejected={rejected} accepted_equivalent={accepted_equivalent}"
     );
     println!(
-        "ncsp v2 mutation corpus: rejected={rejected} accepted_equivalent={accepted_equivalent}"
+        "ncsp v3 mutation corpus: rejected={rejected} accepted_equivalent={accepted_equivalent}"
     );
 
     src.shutdown().await.expect("shutdown src");
@@ -707,24 +555,28 @@ async fn ncsp_v2_state_matches_source_and_mutated_packages_fail_closed() {
 }
 
 #[tokio::test]
-async fn ncsp_v2_refuses_to_wipe_non_empty_lagging_chain() {
+async fn ncsp_v3_refuses_to_wipe_non_empty_lagging_chain() {
     isolate_ncsp_trust_env();
     let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
     settings.max_traceable_blocks = 16;
     let (src, blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
     let tmp = tempfile::tempdir().expect("tempdir");
     let pkg = tmp.path().join("valid.ncsp");
-    export_ncsp_v2(
+    export_ncsp_v3(
         src.store().as_ref(),
+        src.store().as_ref(),
+        None,
         &settings,
-        ExportNcspV2Options {
-            tip: 60,
+        ExportNcspV3Options {
+            cutoff_height: 60,
+            tip_height: 60,
             traceable_window: None,
             zstd_level: 3,
+            token_holder_hints: Vec::new(),
         },
         &pkg,
     )
-    .expect("export v2");
+    .expect("export v3");
 
     // Advance destination chain to height 3 so it represents a lagging non-empty store.
     let dst = make_test_system(settings.clone());
@@ -735,7 +587,7 @@ async fn ncsp_v2_refuses_to_wipe_non_empty_lagging_chain() {
     let height_3_hash = blocks[2].hash();
 
     let err = import_ncsp_file(&dst, &pkg)
-        .expect_err("NCSP v2 import must refuse to wipe a non-empty lagging chain");
+        .expect_err("NCSP v3 import must refuse to wipe a non-empty lagging chain");
     assert!(
         err.to_string().contains("non-empty chain"),
         "unexpected error: {err}"
@@ -753,37 +605,43 @@ async fn ncsp_v2_refuses_to_wipe_non_empty_lagging_chain() {
 }
 
 #[tokio::test]
-async fn ncsp_v2_rejects_bad_tip_witness_without_wiping_store() {
+async fn ncsp_v3_rejects_bad_tip_witness_without_wiping_store() {
     isolate_ncsp_trust_env();
     let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
     settings.max_traceable_blocks = 16;
     let (src, _blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
     let tmp = tempfile::tempdir().expect("tempdir");
     let pkg = tmp.path().join("valid.ncsp");
-    export_ncsp_v2(
+    export_ncsp_v3(
         src.store().as_ref(),
+        src.store().as_ref(),
+        None,
         &settings,
-        ExportNcspV2Options {
-            tip: 60,
+        ExportNcspV3Options {
+            cutoff_height: 60,
+            tip_height: 60,
             traceable_window: None,
             zstd_level: 3,
+            token_holder_hints: Vec::new(),
         },
         &pkg,
     )
-    .expect("export v2");
+    .expect("export v3");
 
     // Rewrite manifest with a corrupted tip_header BFT witness.
     let bad_witness_pkg = tmp.path().join("bad_tip_witness.ncsp");
     let mut f = std::fs::File::open(&pkg).expect("open valid");
-    let (_hdr, mut manifest) = format::read_v2_manifest(&mut f).expect("read v2 manifest");
+    let (_hdr, mut manifest) = format::read_v3_manifest(&mut f).expect("read v3 manifest");
     let mut inv = manifest.tip_header.witness.invocation_script().to_vec();
     let ver = manifest.tip_header.witness.verification_script().to_vec();
     *inv.last_mut().expect("non-empty tip witness") ^= 0xFF;
-    manifest.tip_header.witness = Witness::new_with_scripts(inv, ver);
+    let bad_witness = Witness::new_with_scripts(inv, ver);
+    manifest.tip_header.witness = bad_witness.clone();
+    manifest.cutoff_header.witness = bad_witness;
     let mut rest = Vec::new();
     std::io::Read::read_to_end(&mut f, &mut rest).expect("read frames");
     let mut out = std::fs::File::create(&bad_witness_pkg).expect("create bad pkg");
-    format::write_v2_manifest(&mut out, &manifest, 3).expect("write v2 manifest");
+    format::write_v3_manifest(&mut out, &manifest, 3).expect("write v3 manifest");
     std::io::Write::write_all(&mut out, &rest).expect("write frames");
     drop(out);
 
@@ -808,7 +666,7 @@ async fn ncsp_v2_rejects_bad_tip_witness_without_wiping_store() {
     );
     assert!(
         dst.store_cache().try_get(&sentinel_key).is_some(),
-        "invalid NCSP v2 package must fail before wiping the store"
+        "invalid NCSP v3 package must fail before wiping the store"
     );
 
     src.shutdown().await.expect("shutdown src");
@@ -816,24 +674,28 @@ async fn ncsp_v2_rejects_bad_tip_witness_without_wiping_store() {
 }
 
 #[tokio::test]
-async fn ncsp_v2_rejects_trailing_bytes_after_eof() {
+async fn ncsp_v3_rejects_trailing_bytes_after_eof() {
     isolate_ncsp_trust_env();
     let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
     settings.max_traceable_blocks = 16;
     let (src, _) = build_hybrid_chain(&settings, &signing_key, bft_addr);
     let tmp = tempfile::tempdir().expect("tempdir");
     let pkg = tmp.path().join("valid.ncsp");
-    export_ncsp_v2(
+    export_ncsp_v3(
         src.store().as_ref(),
+        src.store().as_ref(),
+        None,
         &settings,
-        ExportNcspV2Options {
-            tip: 60,
+        ExportNcspV3Options {
+            cutoff_height: 60,
+            tip_height: 60,
             traceable_window: None,
             zstd_level: 3,
+            token_holder_hints: Vec::new(),
         },
         &pkg,
     )
-    .expect("export v2");
+    .expect("export v3");
 
     let mut bytes = std::fs::read(&pkg).expect("read package");
     bytes.extend_from_slice(b"trail");
@@ -849,7 +711,7 @@ async fn ncsp_v2_rejects_trailing_bytes_after_eof() {
 }
 
 #[tokio::test]
-async fn ncsp_v2_preserves_and_persists_validated_state_root_witness() {
+async fn ncsp_v3_preserves_and_persists_validated_state_root_witness() {
     isolate_ncsp_trust_env();
     let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
     settings.max_traceable_blocks = 16;
@@ -876,9 +738,6 @@ async fn ncsp_v2_preserves_and_persists_validated_state_root_witness() {
             ),
             neo_storage::StorageItem::from_bytes(role_bytes),
         );
-        // Clear old height-0 local state root (PREFIX_STATE_ROOT = 0xf0) so
-        // rebuild_mpt_from_plain_state computes the new height-0 root including
-        // the seeded validator role.
         let mut sr0_key = vec![0xf0u8];
         sr0_key.extend_from_slice(&0u32.to_be_bytes());
         cache.delete(neo_storage::StorageKey::new(i32::MIN, sr0_key));
@@ -946,28 +805,32 @@ async fn ncsp_v2_preserves_and_persists_validated_state_root_witness() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let pkg = tmp.path().join("witnessed.ncsp");
-    export_ncsp_v2(
+    export_ncsp_v3(
         src.store().as_ref(),
+        src.store().as_ref(),
+        None,
         &settings,
-        ExportNcspV2Options {
-            tip: 60,
+        ExportNcspV3Options {
+            cutoff_height: 60,
+            tip_height: 60,
             traceable_window: None,
             zstd_level: 3,
+            token_holder_hints: Vec::new(),
         },
         &pkg,
     )
-    .expect("export witnessed v2");
+    .expect("export witnessed v3");
 
     let mut f = std::fs::File::open(&pkg).expect("open pkg");
-    let (_hdr, manifest) = format::read_v2_manifest(&mut f).expect("read v2 manifest");
+    let (_hdr, manifest) = format::read_v3_manifest(&mut f).expect("read v3 manifest");
     assert!(
-        manifest.state_root.witness.is_some(),
-        "export_ncsp_v2 must embed validated StateRoot witness from PREFIX_VALIDATED_STATE_ROOT"
+        manifest.tip_state_root.witness.is_some(),
+        "export_ncsp_v3 must embed validated StateRoot witness from PREFIX_VALIDATED_STATE_ROOT"
     );
-    assert_eq!(manifest.state_root.root_hash, signed_root.root_hash);
+    assert_eq!(manifest.tip_state_root.root_hash, signed_root.root_hash);
 
     let dst = make_test_system(settings.clone());
-    import_ncsp_file(&dst, &pkg).expect("import witnessed v2");
+    import_ncsp_file(&dst, &pkg).expect("import witnessed v3");
     let dst_validated =
         neo_system::state_service::commit_handlers::read_validated_state_root_record(
             &dst.store_cache(),
@@ -978,7 +841,7 @@ async fn ncsp_v2_preserves_and_persists_validated_state_root_witness() {
     assert_eq!(dst_validated.root_hash, signed_root.root_hash);
     assert!(
         dst_validated.witness.is_some(),
-        "import_ncsp_v2 must persist verified StateRoot witness into PREFIX_VALIDATED_STATE_ROOT"
+        "import_ncsp_v3 must persist verified StateRoot witness into PREFIX_VALIDATED_STATE_ROOT"
     );
 
     src.shutdown().await.expect("shutdown src");
@@ -1702,6 +1565,15 @@ async fn ncsp_v3_rejects_tampered_tip_state_root_and_tampered_tail_block() {
             .contains("does not match manifest tip_state_root"),
         "unexpected error for tampered tip_state_root: {err1}"
     );
+    assert_eq!(
+        dst1.current_block_index(),
+        0,
+        "rejected Phase 4 NCSP v3 import must roll back unverified tail blocks"
+    );
+    assert!(
+        !has_incomplete_ncsp_import(&dst1.store()),
+        "rollback after Phase 4 rejection must clear the in-progress sentinel once wiped"
+    );
 
     // 2. Flip a byte near the end inside a Section 7 tail frame -> SHA-256 tag / hash chain MUST reject!
     let bad_tail_pkg = tmp.path().join("bad_tail.v3.ncsp");
@@ -1716,16 +1588,59 @@ async fn ncsp_v3_rejects_tampered_tip_state_root_and_tampered_tail_block() {
         "corrupted Section 7 tail frame must fail closed"
     );
 
-    // 3. Refuse import into non-empty chain.
+    // 3. Refuse import into non-empty chain, and verify the existing store is NOT wiped.
     let err3 = import_ncsp_file(&cutoff_sys, &pkg).expect_err("non-empty store must be refused");
     assert!(
         err3.to_string()
             .contains("refuses to wipe a non-empty chain"),
         "unexpected error for non-empty chain: {err3}"
     );
+    assert_eq!(
+        cutoff_sys.current_block_index(),
+        4,
+        "preflight refusal must not wipe an existing healthy store"
+    );
+
+    // 4. Exporting tip_height < tip_store_height without a persisted StateRoot at tip_height must fail closed.
+    let tip_no_sr =
+        NeoSystem::new(settings.clone(), None, None).expect("tip without state service");
+    {
+        let mut p = tip_no_sr.genesis_block().hash();
+        let mut t = tip_no_sr.genesis_block().header.timestamp();
+        for h in 1..=8u32 {
+            t += 15_000;
+            let mut b = make_empty_block(p, h, t, bft_addr);
+            if h == 4 || h == 8 {
+                b.header.witness = sign_header_witness(&b.header, settings.network, &signing_key);
+            }
+            p = b.hash();
+            tip_no_sr.persist_block(b).expect("persist no-sr block");
+        }
+    }
+    let bad_export = tmp.path().join("missing_tip_sr.v3.ncsp");
+    let err4 = export_ncsp_v3(
+        cutoff_sys.store().as_ref(),
+        tip_no_sr.store().as_ref(),
+        None,
+        &settings,
+        ExportNcspV3Options {
+            cutoff_height: 4,
+            tip_height: 6,
+            traceable_window: None,
+            zstd_level: 3,
+            token_holder_hints: Vec::new(),
+        },
+        &bad_export,
+    )
+    .expect_err("export at tip_height < tip_store_height without persisted StateRoot must fail");
+    assert!(
+        err4.to_string().contains("no persisted StateRoot record"),
+        "unexpected error for missing historical tip StateRoot: {err4}"
+    );
 
     cutoff_sys.shutdown().await.expect("shutdown cutoff");
     tip_sys.shutdown().await.expect("shutdown tip");
+    tip_no_sr.shutdown().await.expect("shutdown tip_no_sr");
     dst1.shutdown().await.expect("shutdown dst1");
     dst2.shutdown().await.expect("shutdown dst2");
 }

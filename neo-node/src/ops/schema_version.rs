@@ -46,17 +46,19 @@ pub(crate) fn check_or_write_schema_metadata(
     let normalized = canonical_backend(backend);
     let path = dir.join(SCHEMA_METADATA_FILE);
     if path.exists() {
-        let len = std::fs::metadata(&path)
-            .with_context(|| format!("failed to stat schema metadata '{}'", path.display()))?
-            .len();
-        if len > MAX_SCHEMA_METADATA_BYTES {
+        use std::io::Read as _;
+        let file = std::fs::File::open(&path)
+            .with_context(|| format!("failed to open schema metadata '{}'", path.display()))?;
+        let mut raw = Vec::new();
+        file.take(MAX_SCHEMA_METADATA_BYTES + 1)
+            .read_to_end(&mut raw)
+            .with_context(|| format!("failed to read schema metadata '{}'", path.display()))?;
+        if raw.len() as u64 > MAX_SCHEMA_METADATA_BYTES {
             bail!(
-                "schema metadata '{}' exceeds {MAX_SCHEMA_METADATA_BYTES} bytes ({len})",
+                "schema metadata '{}' exceeds {MAX_SCHEMA_METADATA_BYTES} bytes",
                 path.display()
             );
         }
-        let raw = std::fs::read(&path)
-            .with_context(|| format!("failed to read schema metadata '{}'", path.display()))?;
         let meta: SchemaMetadata = serde_json::from_slice(&raw)
             .with_context(|| format!("corrupt schema metadata '{}'", path.display()))?;
         if meta.schema_version > STORAGE_SCHEMA_VERSION {

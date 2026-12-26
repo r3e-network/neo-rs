@@ -27,8 +27,54 @@ use tracing::{info, warn};
 
 /// Read buffer size for streaming `.acc` / `.acc.zip` archives (8 MiB).
 const ACC_STREAM_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum total decompressed bytes accepted from an `.acc.zip` archive (64 GiB).
+const MAX_ACC_ZIP_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Raw payload byte cap for one Producer-Consumer read-ahead chunk (64 MiB).
 const MAX_READ_AHEAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bounded `Read` wrapper that fails closed once total decompressed bytes from
+/// a `.zip` entry exceed `limit`, blocking streaming zip-bomb DoS.
+struct BoundedZipReader<R> {
+    inner: R,
+    read_bytes: u64,
+    limit: u64,
+}
+
+impl<R> BoundedZipReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read_bytes: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedZipReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.read_bytes);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            let extra = self.inner.read(&mut probe)?;
+            if extra > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        ".acc.zip entry decompressed size exceeded safety cap of {} bytes",
+                        self.limit
+                    ),
+                ));
+            }
+            return Ok(0);
+        }
+        let max_chunk = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..max_chunk])?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+}
 /// Maximum transactions coalesced into one mixed write-back batch.
 const MAX_MIXED_BATCH_TXS: usize = 4_096;
 
@@ -72,13 +118,20 @@ fn with_acc_stream<T>(
             .find(|name| name.to_ascii_lowercase().ends_with(".acc"))
             .map(std::borrow::Cow::into_owned)
             .with_context(|| format!("no .acc entry in {}", path.display()))?;
-        let mut entry = archive.by_name(&entry_name).with_context(|| {
+        let entry = archive.by_name(&entry_name).with_context(|| {
             format!(
                 "failed to open .acc entry '{entry_name}' in {}",
                 path.display()
             )
         })?;
-        let entry_read: &mut (dyn Read + Send) = &mut entry;
+        if entry.size() > MAX_ACC_ZIP_DECOMPRESSED_BYTES {
+            bail!(
+                ".acc.zip entry '{entry_name}' declares {} bytes, exceeding safety cap of {MAX_ACC_ZIP_DECOMPRESSED_BYTES} bytes",
+                entry.size()
+            );
+        }
+        let mut bounded_entry = BoundedZipReader::new(entry, MAX_ACC_ZIP_DECOMPRESSED_BYTES);
+        let entry_read: &mut (dyn Read + Send) = &mut bounded_entry;
         let mut stream = AccByteStream::Zip(BufReader::with_capacity(
             ACC_STREAM_BUFFER_BYTES,
             entry_read,

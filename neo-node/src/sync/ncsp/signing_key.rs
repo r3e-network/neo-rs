@@ -179,7 +179,7 @@ fn decrypt_seed(
     if nonce.len() != NONCE_LEN {
         bail!("encrypted signing key nonce must be {NONCE_LEN} bytes");
     }
-    let key = derive_key(password, &salt)?;
+    let key = derive_key_with_params(password, &salt, file.n, file.r, file.p)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_slice())
         .map_err(|e| anyhow::anyhow!("init AES-256-GCM: {e}"))?;
     let plain = cipher
@@ -196,7 +196,40 @@ fn decrypt_seed(
 }
 
 fn derive_key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
-    let params = scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, 32)
+    derive_key_with_params(
+        password,
+        salt,
+        Some(1u32 << SCRYPT_LOG_N),
+        Some(SCRYPT_R),
+        Some(SCRYPT_P),
+    )
+}
+
+fn derive_key_with_params(
+    password: &str,
+    salt: &[u8],
+    n: Option<u32>,
+    r: Option<u32>,
+    p: Option<u32>,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let n_val = n.unwrap_or(1u32 << SCRYPT_LOG_N);
+    if !n_val.is_power_of_two() {
+        bail!("encrypted signing key scrypt n ({n_val}) must be a power of two");
+    }
+    let log_n = u8::try_from(n_val.trailing_zeros())
+        .map_err(|_| anyhow::anyhow!("encrypted signing key scrypt n out of range"))?;
+    if !(12..=20).contains(&log_n) {
+        bail!("encrypted signing key scrypt log_n ({log_n}) is outside safe bounds 12..=20");
+    }
+    let r_val = r.unwrap_or(SCRYPT_R);
+    if !(1..=32).contains(&r_val) {
+        bail!("encrypted signing key scrypt r ({r_val}) is outside safe bounds 1..=32");
+    }
+    let p_val = p.unwrap_or(SCRYPT_P);
+    if !(1..=16).contains(&p_val) {
+        bail!("encrypted signing key scrypt p ({p_val}) is outside safe bounds 1..=16");
+    }
+    let params = scrypt::Params::new(log_n, r_val, p_val, 32)
         .map_err(|e| anyhow::anyhow!("scrypt params: {e}"))?;
     let mut key = Zeroizing::new([0u8; 32]);
     scrypt::scrypt(password.as_bytes(), salt, &params, key.as_mut())
@@ -213,10 +246,14 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     let tmp = path.with_extension("tmp");
     {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(&tmp)
             .with_context(|| format!("write {}", tmp.display()))?;
         file.write_all(bytes)
@@ -225,6 +262,7 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
             .with_context(|| format!("sync {}", tmp.display()))?;
     }
     set_secret_permissions(&tmp)?;
+    #[cfg(windows)]
     if path.exists() {
         fs::remove_file(path).with_context(|| format!("replace {}", path.display()))?;
     }

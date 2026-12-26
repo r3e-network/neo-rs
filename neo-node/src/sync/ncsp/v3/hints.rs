@@ -529,6 +529,9 @@ pub(crate) fn verify_and_seed_token_hints_at_cutoff(
         return Ok(VerifiedTokenHintsReport::default());
     };
     if hints.is_empty() {
+        tracker
+            .write_verified_cutoff_balances(&[], &[], cutoff_header.index())
+            .map_err(|err| anyhow::anyhow!("stamp tokens tracker cutoff watermark: {err}"))?;
         return Ok(VerifiedTokenHintsReport::default());
     }
 

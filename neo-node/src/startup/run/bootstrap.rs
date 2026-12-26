@@ -50,10 +50,13 @@ pub(super) fn resolve_bootstrap_sync_modes(
                 neo_primitives::constants::MAINNET_MAGIC | neo_primitives::constants::TESTNET_MAGIC
             )
         );
-    let fast_sync_requested =
-        (cli.fast_sync || node_config.fast_sync.enabled || custom_fast_sync_url || auto_fast_sync)
-            && cli.import_acc.is_none()
-            && cli.import_ncsp.is_none();
+    let fast_sync_requested = !cli.no_fast_sync
+        && (cli.fast_sync
+            || node_config.fast_sync.enabled
+            || custom_fast_sync_url
+            || auto_fast_sync)
+        && cli.import_acc.is_none()
+        && cli.import_ncsp.is_none();
     if auto_fast_sync && fast_sync_requested {
         tracing::info!(
             target: "neo::fast_sync",

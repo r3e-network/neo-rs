@@ -2,7 +2,7 @@
 //!
 //! One-shot chain bootstrap driven either by a user-specified package/catalog
 //! URL (`--fast-sync-url` / `[fast_sync] url`) or, by default, the signed
-//! MainNet `NCSP v2` catalog. An explicit NGD catalog or `.acc` URL keeps the
+//! MainNet `NCSP v3` catalog. An explicit NGD catalog or `.acc` URL keeps the
 //! NGD package path. When enabled
 //! (via `[fast_sync]` in the profile, `--fast-sync`, or `--fast-sync-url`),
 //! before joining the P2P network the node:
@@ -12,7 +12,7 @@
 //!      `.json`), downloads that package directly (optional `md5` verification
 //!      or archive-header sanity check when `md5` is omitted);
 //!    - otherwise fetches the catalog JSON (`url` if `.json`, else `source_url`,
-//!      else the MainNet `NCSP v2` catalog or the TestNet NGD catalog), maps
+//!      else the MainNet `NCSP v3` catalog or the TestNet NGD catalog), maps
 //!      the network magic to `n3mainnet` / `n3testnet`,
 //!      and picks the smallest package the local chain can resume from;
 //! 2. downloads the package with multi-connection HTTP `Range` segments (8 MiB
@@ -219,6 +219,17 @@ fn fast_sync_ssrf_policy() -> neo_oracle::SsrfHostPolicy {
     }
 }
 
+/// Appends `.sig` to the URL path component while preserving any query string
+/// or fragment (e.g. pre-signed CDN/object-storage URLs).
+fn append_sig_suffix_to_url(url: &str) -> Result<String> {
+    let mut parsed =
+        reqwest::Url::parse(url).with_context(|| format!("invalid URL '{url}' for .sig lookup"))?;
+    let mut new_path = parsed.path().to_string();
+    new_path.push_str(".sig");
+    parsed.set_path(&new_path);
+    Ok(parsed.into())
+}
+
 fn validate_http_url_with_policy(
     raw: &str,
     label: &str,
@@ -383,15 +394,9 @@ pub(crate) fn storage_dir_is_fresh(path: &str) -> bool {
 }
 
 /// Determines whether fast sync must fetch and verify a detached `.sig`
-/// `ML-DSA-65` envelope for a downloaded `.ncsp` package.
-fn fast_sync_requires_ncsp_pqc_sig(
-    version: u8,
-    network: u32,
-    env_pqc_pin: bool,
-    is_test: bool,
-) -> bool {
-    env_pqc_pin
-        || (!is_test && (matches!(version, 2 | 3) || (version == 1 && network == MAINNET_MAGIC)))
+/// `ML-DSA-65` envelope for a downloaded `NCSP v3` package.
+fn fast_sync_requires_ncsp_pqc_sig(version: u8, env_pqc_pin: bool, is_test: bool) -> bool {
+    env_pqc_pin || (!is_test && version == 3)
 }
 
 /// Rejects fast-sync bootstrap of a full-chain `.ncsp` package (`start == 0`)
@@ -443,7 +448,12 @@ pub(crate) async fn run_ngd_fast_sync(
                 .network(network_key)
                 .with_context(|| format!("fast sync: catalog has no '{network_key}' packages"))?;
 
-            let local_height = system.current_block_index();
+            let incomplete_ncsp = crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
+            let local_height = if incomplete_ncsp {
+                0
+            } else {
+                system.current_block_index()
+            };
             let tip = packages.tip();
             if local_height >= tip {
                 info!(
@@ -515,15 +525,21 @@ pub(crate) async fn run_ngd_fast_sync(
             .ok()
             .flatten()
             .unwrap_or(0);
-        if matches!(version, 2 | 3) && system.current_block_index() > 0 {
+        if version != 3 {
             bail!(
-                "fast sync: refusing to wipe existing chain at height {} for NCSP v{version} import; \
+                "fast sync: unsupported NCSP version {version} in '{}' (only NCSP v3 is supported)",
+                package_path.display()
+            );
+        }
+        let incomplete_ncsp = crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
+        if system.current_block_index() > 0 && !incomplete_ncsp {
+            bail!(
+                "fast sync: refusing to wipe existing chain at height {} for NCSP v3 import; \
                  use a fresh --storage directory or remove existing chain data first",
                 system.current_block_index()
             );
         }
-        let require_pqc_sig =
-            fast_sync_requires_ncsp_pqc_sig(version, network, env_pqc_pin, cfg!(test));
+        let require_pqc_sig = fast_sync_requires_ncsp_pqc_sig(version, env_pqc_pin, cfg!(test));
         if !require_pqc_sig && expected_md5.is_some() {
             warn!(
                 target: "neo::fast_sync",
@@ -533,7 +549,7 @@ pub(crate) async fn run_ngd_fast_sync(
             );
         }
         if require_pqc_sig {
-            let sig_url = format!("{download_url}.sig");
+            let sig_url = append_sig_suffix_to_url(&download_url)?;
             validate_http_url(&sig_url, "fast sync NCSP package signature")?;
             let client = fast_sync_http_client_builder()
                 .connect_timeout(Duration::from_secs(30))
@@ -557,12 +573,12 @@ pub(crate) async fn run_ngd_fast_sync(
         info!(
             target: "neo::fast_sync",
             final_height = summary.final_height,
-            ancient_empty_blocks_folded = summary.ancient_empty_blocks_folded,
             traceable_empty_blocks_folded = summary.traceable_empty_blocks_folded,
+            traceable_tx_blocks = summary.traceable_tx_blocks,
             epoch_roots_verified = summary.epoch_roots_verified,
             tip_witness_verified = summary.tip_witness_verified,
             elapsed_secs = summary.elapsed_secs,
-            "fast sync: NCSP import complete"
+            "fast sync: NCSP v3 import complete"
         );
     } else {
         if temp_state_verifier && let Some(handlers) = system.state_commit_handlers() {
@@ -668,7 +684,7 @@ async fn fetch_catalog(source_url: &str) -> Result<NgdCatalog> {
         catalog_source::CatalogSignaturePolicy::IfPubkeyPresent => env_pk,
     };
     if let Some(pinned_pk) = verify_pk {
-        let sig_url = format!("{source_url}.sig");
+        let sig_url = append_sig_suffix_to_url(source_url)?;
         validate_http_url(&sig_url, "fast sync catalog signature")?;
         let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
         let sig_bytes = read_bounded_bytes(
@@ -1267,7 +1283,22 @@ async fn download_attempt_single(
     if !status.is_success() {
         bail!("HTTP {status}");
     }
-    let resuming = status.as_u16() == 206 && resume_from > 0;
+    let resuming = if status.as_u16() == 206 && resume_from > 0 {
+        let expected_prefix = format!("bytes {resume_from}-");
+        let valid_range = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|cr| cr.starts_with(&expected_prefix));
+        if !valid_range {
+            bail!(
+                "HTTP 206 Content-Range mismatch for resume offset {resume_from} (expected prefix '{expected_prefix}')"
+            );
+        }
+        true
+    } else {
+        false
+    };
     let mut file = if resuming {
         tokio::fs::OpenOptions::new()
             .append(true)

@@ -17,3 +17,4 @@ pub(crate) mod storage_dumper;
 pub(crate) mod store_stat;
 pub(crate) mod supervisor;
 pub(crate) mod tui;
+pub(crate) mod upgrade;

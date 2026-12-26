@@ -29,12 +29,12 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 const SYSTEMD_WEBHOOK_CREDENTIAL_NAME: &str = "neo_webhook_secret";
 const DEFAULT_WS_BRIDGE_CAPACITY: usize = 1024;
-const MAX_PENDING_WS_NOTIFS_PER_BLOCK: usize = 1_024;
+const MAX_PENDING_WS_NOTIFS_PER_BLOCK: usize = 8_192;
 const MAX_PENDING_WS_BLOCKS: usize = 256;
 const MAX_WS_NOTIF_ITEM_BYTES: usize = 16_384;
 
@@ -42,6 +42,8 @@ struct PendingWsNotification {
     contract: UInt160,
     event_name: String,
     state: serde_json::Value,
+    tx_hash: Option<UInt256>,
+    notification_index: Option<u32>,
 }
 
 struct WsBlockEventHandler {
@@ -64,7 +66,7 @@ impl CommittingHandler for WsBlockEventHandler {
     }
 
     fn needs_execution_receipts(&self) -> bool {
-        self.bridge.receiver_count() > 0
+        self.bridge.has_listeners()
     }
 
     fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
@@ -78,13 +80,22 @@ impl CommittingHandler for WsBlockEventHandler {
         _snapshot: &PersistenceDataCache,
         application_executed_list: &[ApplicationExecuted],
     ) {
-        if self.bridge.receiver_count() == 0 {
+        if !self.bridge.has_listeners() {
             return;
         }
         let mut captured = Vec::new();
+        let mut truncated = false;
         'outer: for exec in application_executed_list {
-            for notif in &exec.notifications {
+            // Only forward notifications from HALTed executions. FAULTed
+            // executions revert all state mutations and must never trigger
+            // deposit or event alerts on WebSocket/Webhook subscribers.
+            if exec.vm_state != neo_vm::VmState::HALT {
+                continue;
+            }
+            let tx_hash = exec.transaction.as_ref().map(|tx| tx.hash());
+            for (notif_idx, notif) in exec.notifications.iter().enumerate() {
                 if captured.len() >= MAX_PENDING_WS_NOTIFS_PER_BLOCK {
+                    truncated = true;
                     break 'outer;
                 }
                 let state_items: Vec<serde_json::Value> = notif
@@ -96,13 +107,31 @@ impl CommittingHandler for WsBlockEventHandler {
                     contract: notif.script_hash,
                     event_name: notif.event_name.clone().into_owned(),
                     state: serde_json::Value::Array(state_items),
+                    tx_hash,
+                    notification_index: u32::try_from(notif_idx).ok(),
                 });
             }
         }
+        if truncated {
+            warn!(
+                target: "neo::ws",
+                block_index = block.index(),
+                limit = MAX_PENDING_WS_NOTIFS_PER_BLOCK,
+                "block notifications exceeded WebSocket/webhook per-block buffer limit; truncating"
+            );
+        }
         if !captured.is_empty() {
             let mut pending = self.pending.lock();
-            if pending.len() >= MAX_PENDING_WS_BLOCKS {
-                pending.clear();
+            if pending.len() >= MAX_PENDING_WS_BLOCKS
+                && let Some(oldest) = pending.keys().copied().min()
+            {
+                pending.remove(&oldest);
+                warn!(
+                    target: "neo::ws",
+                    evicted_height = oldest,
+                    limit = MAX_PENDING_WS_BLOCKS,
+                    "evicted oldest pending WebSocket notification block at buffer limit"
+                );
             }
             pending.insert(block.index(), captured);
         }
@@ -127,13 +156,17 @@ impl CommittedHandler for WsBlockEventHandler {
 
     fn blockchain_committed_handler(&self, _system: Option<&NeoSystem>, block: &Block) {
         let height = block.index();
-        if let Ok(hash) = block.try_hash() {
-            self.bridge.notify_block_added(&hash, height);
+        let block_hash = block.try_hash().ok();
+        if let Some(hash) = block_hash.as_ref() {
+            self.bridge.notify_block_added(hash, height);
         }
         if let Some(notifs) = self.pending.lock().remove(&height) {
             for notif in notifs {
-                self.bridge.notify_contract_event_at_height(
+                self.bridge.notify_contract_event_detailed(
                     height,
+                    block_hash.as_ref(),
+                    notif.tx_hash.as_ref(),
+                    notif.notification_index,
                     &notif.contract,
                     &notif.event_name,
                     notif.state,
@@ -591,16 +624,36 @@ mod tests {
             "Transfer".to_string(),
             vec![StackItem::from_int(42)],
         );
-        let executed = vec![ApplicationExecuted {
-            transaction: None,
-            trigger: TriggerType::Application,
-            vm_state: VmState::HALT,
-            exception: None,
-            gas_consumed: 100,
-            stack: Vec::new(),
-            notifications: vec![notif],
-            logs: Vec::new(),
-        }];
+        let tx = neo_protocol::payloads::Transaction::new();
+        let expected_tx_hash = tx.hash();
+        let fault_notif = NotifyEventArgs::new_with_optional_container(
+            None,
+            contract,
+            "Transfer".to_string(),
+            vec![StackItem::from_int(999)],
+        );
+        let executed = vec![
+            ApplicationExecuted {
+                transaction: Some(Arc::new(tx)),
+                trigger: TriggerType::Application,
+                vm_state: VmState::HALT,
+                exception: None,
+                gas_consumed: 100,
+                stack: Vec::new(),
+                notifications: vec![notif],
+                logs: Vec::new(),
+            },
+            ApplicationExecuted {
+                transaction: Some(Arc::new(neo_protocol::payloads::Transaction::new())),
+                trigger: TriggerType::Application,
+                vm_state: VmState::FAULT,
+                exception: Some("reverted".to_string()),
+                gas_consumed: 100,
+                stack: Vec::new(),
+                notifications: vec![fault_notif],
+                logs: Vec::new(),
+            },
+        ];
 
         let mut rolled_back = Block::default();
         rolled_back.header.set_index(7);
@@ -620,6 +673,7 @@ mod tests {
 
         let mut committed = Block::default();
         committed.header.set_index(8);
+        let expected_block_hash = committed.try_hash().expect("block hash");
         handler.blockchain_committing_handler(None, &committed, &snapshot, &executed);
         handler.blockchain_committed_handler(None, &committed);
         match rx.try_recv().expect("block added") {
@@ -631,13 +685,42 @@ mod tests {
                 contract: c,
                 event_name,
                 state,
+                tx_hash,
+                block_hash,
+                block_height,
+                notification_index,
             } => {
                 assert_eq!(c, contract.to_string());
                 assert_eq!(event_name, "Transfer");
                 assert!(state.is_array());
+                assert_eq!(tx_hash, Some(expected_tx_hash.to_string()));
+                assert_eq!(block_hash, Some(expected_block_hash.to_string()));
+                assert_eq!(block_height, Some(8));
+                assert_eq!(notification_index, Some(0));
             }
             other => panic!("unexpected event: {other:?}"),
         }
+        assert!(
+            rx.try_recv().is_err(),
+            "FAULT execution notifications must never be emitted to WebSocket/Webhook consumers"
+        );
         assert_eq!(bridge.events_since_block(8).len(), 2);
+
+        // Even after all live WebSocket subscribers disconnect (rolling scanner
+        // deploy), replay buffering stays active so HALT notifications are still
+        // recorded for `from_block` reconnect replay.
+        drop(rx);
+        assert_eq!(bridge.receiver_count(), 0);
+        assert!(bridge.has_listeners());
+        let mut block_during_deploy = Block::default();
+        block_during_deploy.header.set_index(9);
+        handler.blockchain_committing_handler(None, &block_during_deploy, &snapshot, &executed);
+        handler.blockchain_committed_handler(None, &block_during_deploy);
+        let replayed = bridge.events_since_block(9);
+        assert_eq!(
+            replayed.len(),
+            2,
+            "block_added and HALT notification must both survive brief disconnect in replay ring"
+        );
     }
 }

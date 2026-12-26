@@ -120,6 +120,7 @@ fn mempool_max_transactions_override_applies_to_protocol_settings() {
         max_transactions: Some(12_345),
         max_transactions_per_sender: None,
         persistence_path: None,
+        rebroadcast_interval_secs: None,
     });
 
     let settings = config.protocol_settings();

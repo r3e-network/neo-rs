@@ -642,49 +642,13 @@ fn fresh_storage_is_missing_or_empty_directory() {
 }
 
 #[test]
-fn fast_sync_requires_pqc_sig_for_production_mainnet_v1_and_v2() {
-    assert!(super::fast_sync_requires_ncsp_pqc_sig(
-        1,
-        MAINNET_MAGIC,
-        false,
-        false
-    ));
-    assert!(super::fast_sync_requires_ncsp_pqc_sig(
-        2,
-        MAINNET_MAGIC,
-        false,
-        false
-    ));
-    assert!(super::fast_sync_requires_ncsp_pqc_sig(
-        2,
-        TESTNET_MAGIC,
-        false,
-        false
-    ));
-    assert!(!super::fast_sync_requires_ncsp_pqc_sig(
-        1,
-        TESTNET_MAGIC,
-        false,
-        false
-    ));
-    assert!(super::fast_sync_requires_ncsp_pqc_sig(
-        1,
-        TESTNET_MAGIC,
-        true,
-        false
-    ));
-    assert!(!super::fast_sync_requires_ncsp_pqc_sig(
-        1,
-        MAINNET_MAGIC,
-        false,
-        true
-    ));
-    assert!(super::fast_sync_requires_ncsp_pqc_sig(
-        1,
-        MAINNET_MAGIC,
-        true,
-        true
-    ));
+fn fast_sync_requires_pqc_sig_for_production_ncsp_v3() {
+    assert!(super::fast_sync_requires_ncsp_pqc_sig(3, false, false));
+    assert!(super::fast_sync_requires_ncsp_pqc_sig(3, true, false));
+    assert!(!super::fast_sync_requires_ncsp_pqc_sig(3, false, true));
+    assert!(super::fast_sync_requires_ncsp_pqc_sig(3, true, true));
+    assert!(!super::fast_sync_requires_ncsp_pqc_sig(2, false, false));
+    assert!(!super::fast_sync_requires_ncsp_pqc_sig(1, false, false));
 }
 
 #[test]

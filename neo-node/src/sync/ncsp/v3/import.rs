@@ -30,16 +30,18 @@ use crate::sync::ncsp::format::{
     EpochRootAnchor, TAG_EOF, TAG_SECTION4_STATE_FRAME, TAG_SECTION5_ANCHOR_FRAME,
     TAG_SECTION6_TOKEN_HINTS_FRAME, TAG_SECTION7_TAIL_BLOCKS_FRAME, read_v3_manifest,
 };
-use crate::sync::ncsp::import::{
-    ImportNcspSummary, verify_tip_header_witness_with_snapshot,
-    verify_tip_state_root_witness_with_snapshot,
+use crate::sync::ncsp::state_snapshot::bootstrap::{
+    apply_cutoff_import, clear_ncsp_import_in_progress, has_incomplete_ncsp_import,
+    read_frame_after_tag, rollback_incomplete_ncsp_import, verify_window,
 };
-use crate::sync::ncsp::v2::constants::PIPELINE_SHUTDOWN;
-use crate::sync::ncsp::v2::import::{apply_import, read_frame_after_tag, verify_window};
-use crate::sync::ncsp::v2::live_state::{collect_state_entries, compute_state_root};
-use crate::sync::ncsp::v2::record_codec::decode_kv_records;
-use crate::sync::ncsp::v2::trusted_root::trusted_state_root_from_env;
-use crate::sync::ncsp::v2::window_payload::CompactPayload;
+use crate::sync::ncsp::state_snapshot::constants::PIPELINE_SHUTDOWN;
+use crate::sync::ncsp::state_snapshot::live_state::{collect_state_entries, compute_state_root};
+use crate::sync::ncsp::state_snapshot::record_codec::decode_kv_records;
+use crate::sync::ncsp::state_snapshot::trusted_root::trusted_state_root_from_env;
+use crate::sync::ncsp::state_snapshot::window_payload::CompactPayload;
+use crate::sync::ncsp::verify::{
+    verify_tip_header_witness_with_prev, verify_tip_state_root_witness_with_snapshot,
+};
 use anyhow::{Context, Result, bail};
 use neo_cryptography::MerkleTree;
 use neo_primitives::UInt256;
@@ -62,6 +64,19 @@ use tracing::info;
 const TAIL_PERSIST_BATCH_BLOCKS: usize = 512;
 const TAIL_PERSIST_BATCH_TXS: usize = 4_096;
 const STATE_ROOT_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Summary metrics returned by [`import_ncsp_v3`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImportNcspSummary {
+    pub(crate) start_height: u32,
+    pub(crate) final_height: u32,
+    pub(crate) traceable_window_start: u32,
+    pub(crate) traceable_empty_blocks_folded: u64,
+    pub(crate) traceable_tx_blocks: u64,
+    pub(crate) epoch_roots_verified: u64,
+    pub(crate) tip_witness_verified: bool,
+    pub(crate) elapsed_secs: f64,
+}
 
 fn reject_trailing_bytes(reader: &mut impl Read) -> Result<()> {
     let mut extra = [0u8; 1];
@@ -108,7 +123,7 @@ fn verify_tail_block(block: &Block, expected_height: u32, expected_prev: UInt256
 pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
     let started = Instant::now();
     let local_height = system.current_block_index();
-    if local_height > 0 {
+    if local_height > 0 && !crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
         bail!(
             "NCSP v3 import refuses to wipe a non-empty chain at height {local_height}; \
              use a fresh --storage directory or remove existing chain data first"
@@ -173,12 +188,11 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
     )?;
 
     // 2. Stream Sections 4 (cutoff state), 5 (cutoff anchors), 6 (token hints), and 7 (tail blocks).
-    let cutoff_manifest = manifest.as_cutoff_v2_manifest();
+    let cutoff_manifest = manifest.as_cutoff_manifest();
     let mut cutoff_state_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut prev_key: Option<Vec<u8>> = None;
     let mut payload = CompactPayload::new();
     let mut seen_hints: BTreeSet<TokenHolderHint> = BTreeSet::new();
-    let mut token_hints: Vec<TokenHolderHint> = Vec::new();
     let mut tail_blocks: Vec<Block> = Vec::with_capacity(
         usize::try_from(manifest.tail_block_count)
             .unwrap_or(0)
@@ -218,12 +232,11 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             TAG_SECTION6_TOKEN_HINTS_FRAME => {
                 let decoded = decode_token_hints(&raw)?;
                 for hint in decoded {
-                    if !seen_hints.insert(hint.clone()) {
+                    if !seen_hints.insert(hint) {
                         bail!("NCSP v3 Section 6 contains duplicate token holder hint");
                     }
-                    token_hints.push(hint);
                 }
-                if token_hints.len() as u64 > manifest.total_token_holder_hints {
+                if seen_hints.len() as u64 > manifest.total_token_holder_hints {
                     bail!("NCSP v3 Section 6 token hints exceed manifest count");
                 }
             }
@@ -257,13 +270,14 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             manifest.total_cutoff_ledger_records
         );
     }
-    if token_hints.len() as u64 != manifest.total_token_holder_hints {
+    if seen_hints.len() as u64 != manifest.total_token_holder_hints {
         bail!(
             "NCSP v3 Section 6 token hint count {} != manifest {}",
-            token_hints.len(),
+            seen_hints.len(),
             manifest.total_token_holder_hints
         );
     }
+    let token_hints: Vec<TokenHolderHint> = seen_hints.into_iter().collect();
     if tail_blocks.len() as u64 != manifest.tail_block_count {
         bail!(
             "NCSP v3 Section 7 tail block count {} != manifest {}",
@@ -271,246 +285,322 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             manifest.tail_block_count
         );
     }
-    let Some(last_tail) = tail_blocks.last() else {
-        bail!("NCSP v3 Section 7 tail blocks are empty");
-    };
-    if last_tail.index() != manifest.tip_height
-        || last_tail.hash() != manifest.tip_header.hash()
-        || last_tail.header != manifest.tip_header
-    {
-        bail!("NCSP v3 Section 7 final tail block does not match manifest tip_header");
+    if manifest.tail_block_count > 0 {
+        let Some(last_tail) = tail_blocks.last() else {
+            bail!("NCSP v3 Section 7 tail blocks are empty");
+        };
+        if last_tail.index() != manifest.tip_height
+            || last_tail.hash() != manifest.tip_header.hash()
+            || last_tail.header != manifest.tip_header
+        {
+            bail!("NCSP v3 Section 7 final tail block does not match manifest tip_header");
+        }
+        if !cfg!(test)
+            && manifest.tip_state_root.witness.is_none()
+            && external_tip_anchors.iter().all(|a| a.witness.is_none())
+        {
+            bail!(
+                "NCSP v3 import requires a verified committee StateRoot witness at tip height {}",
+                manifest.tip_height
+            );
+        }
     }
 
-    // 3. Phase 1: Cryptographic cutoff state bootstrap (reuses v2 preflight + MPT verify + native token bootstrap).
+    // 3. Phases 1–4 run inside a fail-closed rollback boundary: once
+    // `apply_cutoff_import` writes the durable in-progress sentinel and mutates
+    // the store, any error in cutoff MPT rebuild, token hint verification, tail
+    // replay, or Phase 4 cryptographic verification wipes the unverified chain
+    // state before returning `Err`. The sentinel is cleared only after Phase 4
+    // verification and durable flush succeed.
     let (anchor_blocks, payload) = payload.assemble()?;
     verify_window(&cutoff_manifest, &anchor_blocks)?;
-    apply_import(
-        system,
-        &settings,
-        &cutoff_manifest,
-        &cutoff_state_entries,
-        &anchor_blocks,
-        &payload,
-        &[],
-    )?;
+    let cutoff_external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor] =
+        if manifest.cutoff_height == manifest.tip_height {
+            &external_tip_anchors
+        } else {
+            &[]
+        };
 
-    // 4. Phase 2: Zero-trust NeoVM verification of Section 6 non-native token holder hints at cutoff.
-    let _hints_report =
-        verify_and_seed_token_hints_at_cutoff(system, &manifest.cutoff_header, &token_hints)?;
+    let import_result: Result<ImportNcspSummary> = (|| {
+        apply_cutoff_import(
+            system,
+            &settings,
+            &cutoff_manifest,
+            &cutoff_state_entries,
+            &anchor_blocks,
+            &payload,
+            cutoff_external_anchors,
+        )?;
 
-    // 5. Phase 3: Verified parallel tail replay (`cutoff_height + 1 ..= tip_height`).
-    let min_log_height = system
-        .get_service::<ApplicationLogsService>()
-        .ok()
-        .flatten()
-        .and_then(|svc| svc.retention_blocks())
-        .map_or(0, |w| {
+        // 4. Phase 2: Zero-trust NeoVM verification of Section 6 non-native token holder hints at cutoff.
+        let _hints_report =
+            verify_and_seed_token_hints_at_cutoff(system, &manifest.cutoff_header, &token_hints)?;
+
+        if manifest.tail_block_count == 0 {
+            if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
+                logs.flush();
+            }
+            if let Ok(Some(tracker)) = system.get_service::<TokensTrackerService>() {
+                tracker.flush();
+            }
+            info!(
+                target: "neo::ncsp",
+                tip_height = manifest.tip_height,
+                anchor_window_start = manifest.anchor_window_start,
+                elapsed_secs = started.elapsed().as_secs_f64(),
+                "completed verifiable NCSP v3 state snapshot import"
+            );
+            return Ok(ImportNcspSummary {
+                start_height: 0,
+                final_height: manifest.tip_height,
+                traceable_window_start: manifest.anchor_window_start,
+                traceable_empty_blocks_folded: 0,
+                traceable_tx_blocks: 0,
+                epoch_roots_verified: 1,
+                tip_witness_verified: !manifest.tip_header.witness.invocation_script().is_empty(),
+                elapsed_secs: started.elapsed().as_secs_f64(),
+            });
+        }
+
+        // 5. Phase 3: Verified parallel tail replay (`cutoff_height + 1 ..= tip_height`).
+        let min_log_height = system
+            .get_service::<ApplicationLogsService>()
+            .ok()
+            .flatten()
+            .and_then(|svc| svc.retention_blocks())
+            .map_or(0, |w| {
+                manifest.tip_height.saturating_add(1).saturating_sub(w)
+            });
+        let min_state_reads_height = system.state_reads().retention_blocks().map_or(0, |w| {
             manifest.tip_height.saturating_add(1).saturating_sub(w)
         });
-    let min_state_reads_height = system.state_reads().retention_blocks().map_or(0, |w| {
-        manifest.tip_height.saturating_add(1).saturating_sub(w)
-    });
 
-    let mut parallel_replay =
-        ParallelReplayCoordinator::try_start(system, true, min_log_height, min_state_reads_height);
+        let mut parallel_replay = ParallelReplayCoordinator::try_start(
+            system,
+            true,
+            min_log_height,
+            min_state_reads_height,
+        );
 
-    let mut tail_empty_blocks: u64 = 0;
-    let mut tail_tx_blocks: u64 = 0;
-    let mut batch: Vec<Arc<Block>> = Vec::with_capacity(TAIL_PERSIST_BATCH_BLOCKS);
-    let mut batch_txs: usize = 0;
+        let mut tail_empty_blocks: u64 = 0;
+        let mut tail_tx_blocks: u64 = 0;
+        let mut batch: Vec<Arc<Block>> = Vec::with_capacity(TAIL_PERSIST_BATCH_BLOCKS);
+        let mut batch_txs: usize = 0;
 
-    let flush_tail_batch = |batch: &mut Vec<Arc<Block>>,
-                            parallel: &mut Option<ParallelReplayCoordinator>|
-     -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let first_height = batch[0].index();
-        if let Some(coord) = parallel.as_mut() {
-            coord.ensure_range_started(system, first_height)?;
-        }
-        let to_push = if parallel.is_some() {
-            Some(batch.clone())
+        let flush_tail_batch = |batch: &mut Vec<Arc<Block>>,
+                                parallel: &mut Option<ParallelReplayCoordinator>|
+         -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let first_height = batch[0].index();
+            if let Some(coord) = parallel.as_mut() {
+                coord.ensure_range_started(system, first_height)?;
+            }
+            let to_push = if parallel.is_some() {
+                Some(batch.clone())
+            } else {
+                None
+            };
+            let to_persist = std::mem::take(batch);
+            if to_persist.len() == 1 {
+                system
+                    .persist_block_arc(to_persist.into_iter().next().unwrap())
+                    .map_err(|e| {
+                        anyhow::anyhow!("NCSP v3 tail persist failed at {first_height}: {e}")
+                    })?;
+            } else {
+                system.persist_block_batch_arcs(to_persist).map_err(|e| {
+                    anyhow::anyhow!("NCSP v3 tail batch persist failed at {first_height}: {e}")
+                })?;
+            }
+            if let (Some(coord), Some(committed)) = (parallel.as_mut(), to_push) {
+                coord.push_committed_blocks(committed)?;
+            }
+            Ok(())
+        };
+
+        let prev_tip_nc = if tail_blocks.len() >= 2 {
+            Some(*tail_blocks[tail_blocks.len() - 2].header.next_consensus())
+        } else if manifest.cutoff_height + 1 == manifest.tip_height {
+            Some(*manifest.cutoff_header.next_consensus())
         } else {
             None
         };
-        let to_persist = std::mem::take(batch);
-        if to_persist.len() == 1 {
-            system
-                .persist_block_arc(to_persist.into_iter().next().unwrap())
-                .map_err(|e| {
-                    anyhow::anyhow!("NCSP v3 tail persist failed at {first_height}: {e}")
-                })?;
-        } else {
-            system.persist_block_batch_arcs(to_persist).map_err(|e| {
-                anyhow::anyhow!("NCSP v3 tail batch persist failed at {first_height}: {e}")
-            })?;
-        }
-        if let (Some(coord), Some(committed)) = (parallel.as_mut(), to_push) {
-            coord.push_committed_blocks(committed)?;
-        }
-        Ok(())
-    };
 
-    for block in tail_blocks {
-        if block.transactions.is_empty() {
-            tail_empty_blocks += 1;
-        } else {
-            tail_tx_blocks += 1;
-        }
-        batch_txs = batch_txs.saturating_add(block.transactions.len());
-        batch.push(Arc::new(block));
-        if batch.len() >= TAIL_PERSIST_BATCH_BLOCKS || batch_txs >= TAIL_PERSIST_BATCH_TXS {
-            if let Err(err) = flush_tail_batch(&mut batch, &mut parallel_replay) {
-                if let Some(coord) = parallel_replay.take() {
-                    coord.abort();
-                }
-                return Err(err);
+        for block in tail_blocks {
+            if block.transactions.is_empty() {
+                tail_empty_blocks += 1;
+            } else {
+                tail_tx_blocks += 1;
             }
-            batch_txs = 0;
+            batch_txs = batch_txs.saturating_add(block.transactions.len());
+            batch.push(Arc::new(block));
+            if batch.len() >= TAIL_PERSIST_BATCH_BLOCKS || batch_txs >= TAIL_PERSIST_BATCH_TXS {
+                if let Err(err) = flush_tail_batch(&mut batch, &mut parallel_replay) {
+                    if let Some(coord) = parallel_replay.take() {
+                        coord.abort();
+                    }
+                    return Err(err);
+                }
+                batch_txs = 0;
+            }
         }
-    }
-    if let Err(err) = flush_tail_batch(&mut batch, &mut parallel_replay) {
+        if let Err(err) = flush_tail_batch(&mut batch, &mut parallel_replay) {
+            if let Some(coord) = parallel_replay.take() {
+                coord.abort();
+            }
+            return Err(err);
+        }
         if let Some(coord) = parallel_replay.take() {
-            coord.abort();
+            coord.finish(manifest.tip_height)?;
         }
-        return Err(err);
-    }
-    if let Some(coord) = parallel_replay.take() {
-        coord.finish(manifest.tip_height)?;
-    }
 
-    // 6. Phase 4: Final Tip Cryptographic Seal.
-    let store = system.store();
-    let local_tip_root = if let Some(handlers) = system.state_commit_handlers() {
-        if handlers.is_async_pipeline_enabled() {
-            handlers
-                .wait_until_height(manifest.tip_height, STATE_ROOT_WAIT_TIMEOUT)
-                .map_err(|e| anyhow::anyhow!("wait for NCSP v3 tip StateRoot: {e}"))?;
-            handlers
-                .shutdown_async_pipeline(PIPELINE_SHUTDOWN)
-                .map_err(|e| {
-                    anyhow::anyhow!("stop async state-root pipeline after v3 tail: {e}")
-                })?;
+        // 6. Phase 4: Final Tip Cryptographic Seal.
+        let store = system.store();
+        let local_tip_root = if let Some(handlers) = system.state_commit_handlers()
+            && handlers.is_state_root_enabled()
+        {
+            if handlers.is_async_pipeline_enabled() {
+                handlers
+                    .wait_until_height(manifest.tip_height, STATE_ROOT_WAIT_TIMEOUT)
+                    .map_err(|e| anyhow::anyhow!("wait for NCSP v3 tip StateRoot: {e}"))?;
+                handlers
+                    .shutdown_async_pipeline(PIPELINE_SHUTDOWN)
+                    .map_err(|e| {
+                        anyhow::anyhow!("stop async state-root pipeline after v3 tail: {e}")
+                    })?;
+            }
+            let cache = StoreCache::new_from_snapshot(store.snapshot());
+            read_state_root_record(&cache, manifest.tip_height)
+                .map_err(|e| anyhow::anyhow!("read NCSP v3 computed tip StateRoot: {e}"))?
+                .map(|r| r.root_hash)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "NCSP v3 missing local StateRoot at tip height {}",
+                        manifest.tip_height
+                    )
+                })?
+        } else {
+            let tip_cache = StoreCache::new_from_snapshot(store.snapshot());
+            let tip_entries = collect_state_entries(&tip_cache);
+            compute_state_root(&tip_entries, manifest.tip_height)?
+        };
+
+        if local_tip_root != manifest.tip_state_root.root_hash {
+            bail!(
+                "NCSP v3 post-replay StateRoot {local_tip_root} at tip {} does not match manifest tip_state_root {}",
+                manifest.tip_height,
+                manifest.tip_state_root.root_hash
+            );
         }
-        let cache = StoreCache::new_from_snapshot(store.snapshot());
-        read_state_root_record(&cache, manifest.tip_height)
-            .map_err(|e| anyhow::anyhow!("read NCSP v3 computed tip StateRoot: {e}"))?
-            .map(|r| r.root_hash)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "NCSP v3 missing local StateRoot at tip height {}",
-                    manifest.tip_height
-                )
-            })?
-    } else {
+
         let tip_cache = StoreCache::new_from_snapshot(store.snapshot());
-        let tip_entries = collect_state_entries(&tip_cache);
-        compute_state_root(&tip_entries, manifest.tip_height)?
-    };
+        let tip_witness_verified = verify_tip_state_root_witness_with_snapshot(
+            tip_cache.data_cache(),
+            &manifest.tip_state_root,
+            &settings,
+        )?;
+        let mut external_tip_witness_verified = false;
+        for anchor in &external_tip_anchors {
+            if let Some(witness) = &anchor.witness {
+                verify_tip_state_root_witness_with_snapshot(
+                    tip_cache.data_cache(),
+                    &EpochRootAnchor {
+                        height: manifest.tip_height,
+                        root_hash: anchor.root_hash,
+                        witness: Some(witness.clone()),
+                    },
+                    &settings,
+                )?;
+                external_tip_witness_verified = true;
+            }
+        }
+        if !cfg!(test) && !tip_witness_verified && !external_tip_witness_verified {
+            bail!(
+                "NCSP v3 import requires a verified committee StateRoot witness at tip height {}",
+                manifest.tip_height
+            );
+        }
+        verify_tip_header_witness_with_prev(
+            tip_cache.data_cache(),
+            &manifest.tip_header,
+            prev_tip_nc,
+            &settings,
+        )?;
+        drop(tip_cache);
 
-    if local_tip_root != manifest.tip_state_root.root_hash {
-        bail!(
-            "NCSP v3 post-replay StateRoot {local_tip_root} at tip {} does not match manifest tip_state_root {}",
-            manifest.tip_height,
-            manifest.tip_state_root.root_hash
+        let verified_tip_witness = manifest.tip_state_root.witness.clone().or_else(|| {
+            external_tip_anchors
+                .iter()
+                .find_map(|anchor| anchor.witness.clone())
+        });
+        if let Some(witness) = verified_tip_witness {
+            let mut validated = neo_system::state_service::StateRoot::new_current(
+                manifest.tip_height,
+                manifest.tip_state_root.root_hash,
+            );
+            validated.witness = Some(witness);
+            let mut write_cache = StoreCache::new_from_store(Arc::clone(&store), false);
+            stage_validated_state_root_record(&write_cache, &validated)
+                .map_err(|e| anyhow::anyhow!("stage validated NCSP v3 tip StateRoot: {e}"))?;
+            write_cache
+                .try_commit()
+                .map_err(|e| anyhow::anyhow!("commit validated NCSP v3 tip StateRoot: {e}"))?;
+            if let Some(handlers) = system.state_commit_handlers() {
+                handlers.recover_from_storage().map_err(|e| {
+                    anyhow::anyhow!("refresh state service after v3 tip witness: {e}")
+                })?;
+            }
+        }
+
+        system
+            .reanchor_runtime_caches_to_store_tip()
+            .map_err(|e| anyhow::anyhow!("reanchor runtime caches after NCSP v3 import: {e}"))?;
+
+        if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
+            logs.flush();
+        }
+        if let Ok(Some(tracker)) = system.get_service::<TokensTrackerService>() {
+            tracker.flush();
+        }
+        match store.try_flush_durable() {
+            Ok(()) => {}
+            Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
+            Err(e) => bail!("durable flush after NCSP v3 import: {e}"),
+        }
+
+        info!(
+            target: "neo::ncsp",
+            cutoff_height = manifest.cutoff_height,
+            tip_height = manifest.tip_height,
+            tail_empty_blocks,
+            tail_tx_blocks,
+            elapsed_secs = started.elapsed().as_secs_f64(),
+            "completed verifiable stateful NCSP v3 import"
         );
-    }
+        Ok(ImportNcspSummary {
+            start_height: 0,
+            final_height: manifest.tip_height,
+            traceable_window_start: manifest.anchor_window_start,
+            traceable_empty_blocks_folded: tail_empty_blocks,
+            traceable_tx_blocks: tail_tx_blocks,
+            epoch_roots_verified: 2,
+            tip_witness_verified: !manifest.tip_header.witness.invocation_script().is_empty(),
+            elapsed_secs: started.elapsed().as_secs_f64(),
+        })
+    })();
 
-    let tip_cache = StoreCache::new_from_snapshot(store.snapshot());
-    let tip_witness_verified = verify_tip_state_root_witness_with_snapshot(
-        tip_cache.data_cache(),
-        &manifest.tip_state_root,
-        &settings,
-    )?;
-    let mut external_tip_witness_verified = false;
-    for anchor in &external_tip_anchors {
-        if let Some(witness) = &anchor.witness {
-            verify_tip_state_root_witness_with_snapshot(
-                tip_cache.data_cache(),
-                &EpochRootAnchor {
-                    height: manifest.tip_height,
-                    root_hash: anchor.root_hash,
-                    witness: Some(witness.clone()),
-                },
-                &settings,
-            )?;
-            external_tip_witness_verified = true;
+    match import_result {
+        Ok(summary) => {
+            clear_ncsp_import_in_progress(&system.store())?;
+            Ok(summary)
+        }
+        Err(err) => {
+            if has_incomplete_ncsp_import(&system.store()) {
+                rollback_incomplete_ncsp_import(system);
+            }
+            Err(err)
         }
     }
-    if !cfg!(test) && !tip_witness_verified && !external_tip_witness_verified {
-        bail!(
-            "NCSP v3 import requires a verified committee StateRoot witness at tip height {}",
-            manifest.tip_height
-        );
-    }
-    verify_tip_header_witness_with_snapshot(
-        tip_cache.data_cache(),
-        &manifest.tip_header,
-        &settings,
-    )?;
-    drop(tip_cache);
-
-    let verified_tip_witness = manifest.tip_state_root.witness.clone().or_else(|| {
-        external_tip_anchors
-            .iter()
-            .find_map(|anchor| anchor.witness.clone())
-    });
-    if let Some(witness) = verified_tip_witness {
-        let mut validated = neo_system::state_service::StateRoot::new_current(
-            manifest.tip_height,
-            manifest.tip_state_root.root_hash,
-        );
-        validated.witness = Some(witness);
-        let mut write_cache = StoreCache::new_from_store(Arc::clone(&store), false);
-        stage_validated_state_root_record(&write_cache, &validated)
-            .map_err(|e| anyhow::anyhow!("stage validated NCSP v3 tip StateRoot: {e}"))?;
-        write_cache
-            .try_commit()
-            .map_err(|e| anyhow::anyhow!("commit validated NCSP v3 tip StateRoot: {e}"))?;
-        if let Some(handlers) = system.state_commit_handlers() {
-            handlers
-                .recover_from_storage()
-                .map_err(|e| anyhow::anyhow!("refresh state service after v3 tip witness: {e}"))?;
-        }
-    }
-
-    system
-        .reanchor_runtime_caches_to_store_tip()
-        .map_err(|e| anyhow::anyhow!("reanchor runtime caches after NCSP v3 import: {e}"))?;
-
-    if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
-        logs.flush();
-    }
-    if let Ok(Some(tracker)) = system.get_service::<TokensTrackerService>() {
-        tracker.flush();
-    }
-    match store.try_flush_durable() {
-        Ok(()) => {}
-        Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
-        Err(e) => bail!("durable flush after NCSP v3 import: {e}"),
-    }
-
-    info!(
-        target: "neo::ncsp",
-        cutoff_height = manifest.cutoff_height,
-        tip_height = manifest.tip_height,
-        tail_empty_blocks,
-        tail_tx_blocks,
-        elapsed_secs = started.elapsed().as_secs_f64(),
-        "completed verifiable stateful NCSP v3 import"
-    );
-    Ok(ImportNcspSummary {
-        start_height: 0,
-        final_height: manifest.tip_height,
-        traceable_window_start: manifest.anchor_window_start,
-        ancient_empty_spans: 0,
-        ancient_empty_blocks_folded: 0,
-        ancient_tx_blocks: 0,
-        traceable_empty_blocks_folded: tail_empty_blocks,
-        traceable_tx_blocks: tail_tx_blocks,
-        epoch_roots_verified: 2,
-        tip_witness_verified: !manifest.tip_header.witness.invocation_script().is_empty(),
-        elapsed_secs: started.elapsed().as_secs_f64(),
-    })
 }

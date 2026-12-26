@@ -295,6 +295,10 @@ pub(crate) struct RpcSection {
     pub cors_enabled: Option<bool>,
     #[serde(alias = "AllowOrigins")]
     pub allow_origins: Vec<String>,
+    /// Optional IP/CIDR allowlist enforced fail-closed at the RPC HTTP gate
+    /// (e.g. `["127.0.0.1", "::1", "10.20.0.0/16"]`). Empty allows all peers.
+    #[serde(alias = "AllowedIps")]
+    pub allowed_ips: Vec<String>,
     #[serde(alias = "MaxConcurrentConnections", alias = "MaxConnections")]
     pub max_connections: Option<usize>,
     #[serde(alias = "MaxRequestBodySize")]
@@ -751,6 +755,11 @@ pub(crate) struct MempoolSection {
     /// File the pooled transactions are written to on a clean shutdown and
     /// read back into the unverified set at the next start. Unset: not kept.
     pub persistence_path: Option<String>,
+    /// Optional interval (seconds) for periodically rebroadcasting locally
+    /// submitted (`sendrawtransaction`) pending transactions still in the
+    /// verified mempool. `None` or `0` disables automatic rebroadcasting.
+    #[serde(alias = "RebroadcastIntervalSecs")]
+    pub rebroadcast_interval_secs: Option<u64>,
 }
 
 /// One-shot chain bootstrap from an NGD data package or custom package URL.

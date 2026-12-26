@@ -32,25 +32,43 @@ mod test_support;
 use anyhow::Result;
 use clap::Parser;
 use cli::NodeCli;
-use tracing::info;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
+    // Run CLI parsing and Tokio bootstrap on a thread with an explicit 8 MiB
+    // stack so unoptimized Windows debug builds (1 MiB default OS main stack)
+    // never overflow inside clap's generated parser or startup state machine.
+    std::thread::Builder::new()
+        .name("neo-node-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_main)?
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+fn run_main() -> Result<()> {
     let mut cli = NodeCli::parse();
     cli.normalize_subcommand();
     if let Some(command) = cli.ncsp_command.as_ref() {
         return sync::ncsp::signing_command::run_ncsp_signing_command(command);
     }
+    if let Some(command) = cli.upgrade_command.as_ref() {
+        return ops::upgrade::run_upgrade_command(command);
+    }
     if ops::supervisor::should_run_supervisor(cli.supervise) {
-        let code = ops::supervisor::run_process_supervisor(cli.max_crash_restarts)?;
+        let upgrade_dir = ops::upgrade::resolve_upgrade_dir(cli.upgrade_dir.as_deref(), None);
+        let code = ops::supervisor::run_process_supervisor(
+            cli.max_crash_restarts,
+            Some(&upgrade_dir),
+            cli.shutdown_drain_secs,
+        )?;
         if code != 0 {
             std::process::exit(code);
         }
         return Ok(());
     }
-    maybe_enable_import_batch_profile(&cli);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(num_cpus::get().max(4))
@@ -58,34 +76,15 @@ fn main() -> Result<()> {
         .global_queue_interval(61)
         .enable_all()
         .thread_name("neo-node")
-        .thread_stack_size(2 * 1024 * 1024)
+        .thread_stack_size(4 * 1024 * 1024)
         .build()?;
 
-    rt.block_on(startup::run(cli))
-}
-
-fn maybe_enable_import_batch_profile(cli: &NodeCli) {
-    if cli.import_acc.is_none() && cli.import_ncsp.is_none() {
-        return;
+    let handle = rt.spawn(async move { startup::run(cli).await });
+    let outcome = rt.block_on(handle)??;
+    if outcome == startup::StartupOutcome::UpgradeSwap {
+        std::process::exit(ops::supervisor::EXIT_CODE_UPGRADE_SWAP);
     }
-    if !crate::env::is_set("NEO_MDBX_SYNC_PROFILE") {
-        set_env_var("NEO_MDBX_SYNC_PROFILE", "fast_sync");
-        info!(
-            target: "neo",
-            profile = "fast_sync",
-            "auto-selected MDBX fast_sync sync profile for --import-acc (set NEO_MDBX_SYNC_PROFILE to override)"
-        );
-    }
-}
-
-#[allow(unsafe_code)]
-fn set_env_var<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(key: K, value: V) {
-    // SAFETY: This runs during process startup before the Tokio runtime and
-    // worker threads are created, and only sets neo-node's own default profile.
-    #[allow(unused_unsafe)]
-    unsafe {
-        std::env::set_var(key, value);
-    }
+    Ok(())
 }
 
 #[cfg(test)]

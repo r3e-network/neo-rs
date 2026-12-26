@@ -25,6 +25,14 @@ pub(crate) struct NodeStatusSnapshot {
     pub(crate) errors: Vec<String>,
 }
 
+fn sanitize_terminal_field(raw: &str) -> String {
+    const MAX_DISPLAY_CHARS: usize = 256;
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_DISPLAY_CHARS)
+        .collect()
+}
+
 /// Formats one human-readable dashboard frame without requiring an interactive TTY.
 #[must_use]
 pub(crate) fn render_dashboard_frame(rpc_url: &str, snap: &NodeStatusSnapshot) -> String {
@@ -45,13 +53,15 @@ pub(crate) fn render_dashboard_frame(rpc_url: &str, snap: &NodeStatusSnapshot) -
     let network = snap
         .network
         .map_or_else(|| "n/a".to_string(), |n| format!("0x{n:08x}"));
+    let safe_url = sanitize_terminal_field(rpc_url);
+    let safe_ua = snap
+        .user_agent
+        .as_deref()
+        .map_or_else(|| "n/a".to_string(), sanitize_terminal_field);
     let mut out = String::new();
     out.push_str("=== Neo-RS Node Dashboard ===\n");
-    out.push_str(&format!("RPC Endpoint    : {rpc_url}\n"));
-    out.push_str(&format!(
-        "User Agent      : {}\n",
-        snap.user_agent.as_deref().unwrap_or("n/a")
-    ));
+    out.push_str(&format!("RPC Endpoint    : {safe_url}\n"));
+    out.push_str(&format!("User Agent      : {safe_ua}\n"));
     out.push_str(&format!("Network Magic   : {network}\n"));
     out.push_str(&format!(
         "Chain Tip       : {} (count={})\n",
@@ -75,7 +85,12 @@ pub(crate) fn render_dashboard_frame(rpc_url: &str, snap: &NodeStatusSnapshot) -
         number(snap.validated_root_index)
     ));
     if !snap.errors.is_empty() {
-        out.push_str(&format!("Warnings        : {}\n", snap.errors.join("; ")));
+        let safe_errors: Vec<String> = snap
+            .errors
+            .iter()
+            .map(|e| sanitize_terminal_field(e))
+            .collect();
+        out.push_str(&format!("Warnings        : {}\n", safe_errors.join("; ")));
     }
     out
 }

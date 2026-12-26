@@ -17,6 +17,16 @@ impl NodeCli {
                 storage,
                 backend,
                 health_port,
+                health_max_header_lag,
+                health_min_peers,
+                health_max_block_age_secs,
+                shutdown_drain_secs,
+                upgrade_dir,
+                rpc_user,
+                rpc_pass_file,
+                rpc_allowed_ips,
+                rpc_hardened,
+                rpc_exchange,
                 check_config,
             } => {
                 if network.is_some() {
@@ -33,6 +43,36 @@ impl NodeCli {
                 }
                 if health_port.is_some() {
                     self.health_port = health_port;
+                }
+                if health_max_header_lag.is_some() {
+                    self.health_max_header_lag = health_max_header_lag;
+                }
+                if health_min_peers.is_some() {
+                    self.health_min_peers = health_min_peers;
+                }
+                if health_max_block_age_secs.is_some() {
+                    self.health_max_block_age_secs = health_max_block_age_secs;
+                }
+                if let Some(secs) = shutdown_drain_secs {
+                    self.shutdown_drain_secs = secs;
+                }
+                if upgrade_dir.is_some() {
+                    self.upgrade_dir = upgrade_dir;
+                }
+                if rpc_user.is_some() {
+                    self.rpc_user = rpc_user;
+                }
+                if rpc_pass_file.is_some() {
+                    self.rpc_pass_file = rpc_pass_file;
+                }
+                if !rpc_allowed_ips.is_empty() {
+                    self.rpc_allowed_ips = rpc_allowed_ips;
+                }
+                if rpc_hardened {
+                    self.rpc_hardened = true;
+                }
+                if rpc_exchange {
+                    self.rpc_exchange = true;
                 }
                 if check_config {
                     self.check_config = true;
@@ -55,13 +95,15 @@ impl NodeCli {
                 output,
                 range,
                 traceable_window,
-                epoch_interval,
+                cutoff_storage,
+                tokens_storage,
                 zstd_level,
             } => {
                 self.export_ncsp = Some(output);
                 self.export_ncsp_range = range;
                 self.export_ncsp_traceable_window = traceable_window;
-                self.export_ncsp_epoch_interval = epoch_interval;
+                self.export_ncsp_cutoff_storage = cutoff_storage;
+                self.export_ncsp_tokens_storage = tokens_storage;
                 self.export_ncsp_zstd_level = zstd_level;
             }
             NodeCommand::ImportNcsp { input } => {
@@ -109,13 +151,15 @@ impl NodeCli {
                     output,
                     range,
                     traceable_window,
-                    epoch_interval,
+                    cutoff_storage,
+                    tokens_storage,
                     zstd_level,
                 } => {
                     self.export_ncsp = Some(output);
                     self.export_ncsp_range = range;
                     self.export_ncsp_traceable_window = traceable_window;
-                    self.export_ncsp_epoch_interval = epoch_interval;
+                    self.export_ncsp_cutoff_storage = cutoff_storage;
+                    self.export_ncsp_tokens_storage = tokens_storage;
                     self.export_ncsp_zstd_level = zstd_level;
                 }
                 DbCommand::DumpStorage {
@@ -326,6 +370,9 @@ impl NodeCli {
                 self.snapshot_root_index = Some(root_index);
                 self.snapshot_root_hash = Some(root);
                 self.neofs_snap_workers = workers;
+            }
+            NodeCommand::Upgrade { action } => {
+                self.upgrade_command = Some(action);
             }
         }
     }

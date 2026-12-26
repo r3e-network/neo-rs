@@ -88,6 +88,9 @@ pub(crate) fn validate_node_config_with_wallet(
     if let Some(problem) = config.rpc_auth_problem() {
         anyhow::bail!("{problem}");
     }
+    if let Err(err) = neo_rpc_server::parse_ip_allowlist(&rpc_config.allowed_ips) {
+        anyhow::bail!("Invalid rpc.allowed_ips: {err}");
+    }
 
     // Validate bind address. Unset defaults to loopback (same as the RPC plugin
     // config builder). Non-loopback without auth is refused; `--rpc-hardened`
@@ -147,6 +150,24 @@ pub(crate) fn validate_node_config_with_wallet(
         if max_conn > 10000 {
             warn!("RPC max_connections ({max_conn}) is very high, may impact performance");
         }
+        let mdbx_readers = config.storage.mdbx_max_readers.unwrap_or(1024) as usize;
+        if max_conn > mdbx_readers {
+            warn!(
+                "RPC max_connections ({max_conn}) exceeds storage.mdbx_max_readers ({mdbx_readers}); \
+                 raise storage.mdbx_max_readers to avoid MDBX reader-slot contention under load"
+            );
+        }
+    }
+    if let Some(interval) = config
+        .mempool
+        .as_ref()
+        .and_then(|m| m.rebroadcast_interval_secs)
+        && (1..5).contains(&interval)
+    {
+        warn!(
+            "mempool.rebroadcast_interval_secs ({interval}s) is very aggressive; \
+             use >= 15s (30s recommended) to avoid excessive P2P Inv chatter"
+        );
     }
 
     // Validate storage configuration
@@ -303,7 +324,13 @@ pub(crate) fn validate_node_config_with_wallet(
         let ip = metrics
             .bind_address
             .as_deref()
-            .and_then(|s| s.trim().parse().ok())
+            .and_then(|s| {
+                s.trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse()
+                    .ok()
+            })
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         listeners.push(("telemetry.metrics.port", ip, port));
     }

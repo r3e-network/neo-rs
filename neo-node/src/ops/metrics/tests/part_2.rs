@@ -337,6 +337,11 @@ fn metrics_documentation_matches_the_exposition() {
         local_root_index: Some(100),
         validated_root_index: Some(99),
         deferred_pending: Some(0),
+        application_logs_height: Some(100),
+        application_logs_errors: Some(0),
+        tokens_tracker_height: Some(100),
+        tokens_tracker_errors: Some(0),
+        tracked_local_txs: 0,
         ..NodeMetrics::default()
     };
     full_tel.publish(sample);

@@ -119,6 +119,73 @@ fn subcommands_normalize_into_legacy_cli_fields() {
     doc.normalize_subcommand();
     assert!(doc.doctor);
 
+    let mut run_ex = NodeCli::parse_from([
+        "neo-node",
+        "run",
+        "--network",
+        "mainnet",
+        "--config",
+        "exchange.toml",
+        "--rpc-exchange",
+        "--rpc-user",
+        "custody",
+        "--rpc-pass-file",
+        "/run/secrets/rpc_pass",
+        "--rpc-allowed-ips",
+        "127.0.0.1,10.20.0.0/16",
+        "--health-max-header-lag",
+        "30",
+        "--health-min-peers",
+        "3",
+        "--health-max-block-age-secs",
+        "120",
+        "--shutdown-drain-secs",
+        "15",
+        "--upgrade-dir",
+        "/var/lib/neo/upgrades",
+        "--check-config",
+    ]);
+    run_ex.normalize_subcommand();
+    assert_eq!(run_ex.network.as_deref(), Some("mainnet"));
+    assert_eq!(run_ex.config, Some(PathBuf::from("exchange.toml")));
+    assert!(run_ex.rpc_exchange);
+    assert_eq!(run_ex.rpc_user.as_deref(), Some("custody"));
+    assert_eq!(
+        run_ex.rpc_pass_file,
+        Some(PathBuf::from("/run/secrets/rpc_pass"))
+    );
+    assert_eq!(
+        run_ex.rpc_allowed_ips,
+        vec!["127.0.0.1".to_string(), "10.20.0.0/16".to_string()]
+    );
+    assert_eq!(run_ex.health_max_header_lag, Some(30));
+    assert_eq!(run_ex.health_min_peers, Some(3));
+    assert_eq!(run_ex.health_max_block_age_secs, Some(120));
+    assert_eq!(run_ex.shutdown_drain_secs, 15);
+    assert_eq!(
+        run_ex.upgrade_dir,
+        Some(PathBuf::from("/var/lib/neo/upgrades"))
+    );
+    assert!(run_ex.check_config);
+
+    let mut upg = NodeCli::parse_from([
+        "neo-node",
+        "upgrade",
+        "stage",
+        "--version",
+        "v1.3.0",
+        "--apply-at-height",
+        "16000000",
+    ]);
+    upg.normalize_subcommand();
+    assert!(matches!(
+        upg.upgrade_command,
+        Some(crate::cli::UpgradeCommand::Stage {
+            apply_at_height: Some(16_000_000),
+            ..
+        })
+    ));
+
     let mut dec = NodeCli::parse_from(["neo-node", "decode-id", "0x00"]);
     dec.normalize_subcommand();
     assert_eq!(dec.decode_id.as_deref(), Some("0x00"));

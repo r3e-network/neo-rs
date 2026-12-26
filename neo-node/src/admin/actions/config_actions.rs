@@ -123,10 +123,21 @@ pub(in super::super) fn configure_role_action(
                 let diagnostics = ensure_table(root, "diagnostics")?;
                 let creating = !diagnostics.contains_key("model_provider");
                 let provider_table = ensure_table(diagnostics, "model_provider")?;
+                let has_credential_env = provider_table.contains_key("credential_env");
+                let allowed_fields: &[&str] = if has_credential_env {
+                    // When `credential_env` is configured on the host, also forbid changing
+                    // `endpoint` via web admin so the host Bearer token cannot be redirected
+                    // to an attacker-controlled HTTPS server.
+                    &["kind", "model"]
+                } else {
+                    &["kind", "endpoint", "model"]
+                };
                 apply_fields(
                     provider_table,
                     model,
-                    &["kind", "endpoint", "model", "credential_env"],
+                    // `credential_env` is a host-level secret boundary: never allow a
+                    // web console caller to point the model client at arbitrary host env vars.
+                    allowed_fields,
                     "diagnostics.model_provider",
                     &mut applied,
                 )?;
@@ -180,10 +191,11 @@ pub(in super::super) fn configure_telemetry_action(
     if let Some(metrics) = params.get("metrics") {
         let telemetry = ensure_table(root, "telemetry")?;
         let metrics_table = ensure_table(telemetry, "metrics")?;
+        // `bind_address` is a host-level network boundary and must be edited on disk.
         apply_fields(
             metrics_table,
             metrics,
-            &["enabled", "port", "bind_address"],
+            &["enabled", "port"],
             "telemetry.metrics",
             &mut applied,
         )?;

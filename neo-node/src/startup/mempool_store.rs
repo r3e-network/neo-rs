@@ -64,9 +64,18 @@ pub(crate) fn restore_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
         );
         return;
     }
-    let Some(bytes) = read_bounded(&in_flight, MAX_SNAPSHOT_BYTES, "mempool snapshot") else {
-        let _ = std::fs::remove_file(&in_flight);
-        return;
+    let file = match std::fs::File::open(&in_flight) {
+        Ok(file) => file,
+        Err(error) => {
+            warn!(
+                target: "neo",
+                path = %in_flight.display(),
+                %error,
+                "failed to open mempool snapshot for streaming restore"
+            );
+            let _ = std::fs::remove_file(&in_flight);
+            return;
+        }
     };
     let firewall = Arc::clone(system.tx_firewall());
     let now_ms = neo_primitives::time_provider::unix_millis();
@@ -74,9 +83,18 @@ pub(crate) fn restore_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
     let mempool = system.mempool();
     let (restored, skipped) = {
         let mut pool = mempool.lock();
-        load_with_firewall(&bytes, &mut pool, Some(&firewall), now_ms, current_height)
+        load_reader_with_firewall(
+            file.take(MAX_SNAPSHOT_BYTES),
+            &mut pool,
+            Some(&firewall),
+            now_ms,
+            current_height,
+        )
     };
     let _ = std::fs::remove_file(&in_flight);
+    if restored > 0 {
+        system.schedule_mempool_reverify();
+    }
     info!(
         target: "neo",
         path = %path.display(),
@@ -162,6 +180,7 @@ fn load(bytes: &[u8], pool: &mut MemoryPool) -> (usize, usize) {
     load_with_firewall(bytes, pool, None, 0, 0)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_with_firewall(
     bytes: &[u8],
     pool: &mut MemoryPool,
@@ -169,10 +188,79 @@ fn load_with_firewall(
     now_ms: u64,
     current_height: u32,
 ) -> (usize, usize) {
-    let text = String::from_utf8_lossy(bytes);
-    let (mut restored, mut skipped) = (0, 0);
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    for line in lines.by_ref() {
+    load_reader_with_firewall(
+        std::io::Cursor::new(bytes),
+        pool,
+        firewall,
+        now_ms,
+        current_height,
+    )
+}
+
+fn load_reader_with_firewall<R: Read>(
+    reader: R,
+    pool: &mut MemoryPool,
+    firewall: Option<&neo_system::mempool::TxAnomalyFirewall>,
+    now_ms: u64,
+    current_height: u32,
+) -> (usize, usize) {
+    use std::io::BufRead;
+
+    // A serialized transaction is at most `MAX_TRANSACTION_SIZE` bytes -> 2x hex chars.
+    const MAX_HEX_LINE_BYTES: usize = neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE * 2;
+    let mut buf_reader = std::io::BufReader::new(reader);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let (mut restored, mut skipped) = (0usize, 0usize);
+    let mut pool_full = false;
+
+    loop {
+        line_buf.clear();
+        let mut oversized = false;
+        // Read one line without allocating more than `MAX_HEX_LINE_BYTES + 16` bytes.
+        loop {
+            let available = match buf_reader.fill_buf() {
+                Ok([]) => break,
+                Ok(b) => b,
+                Err(_) => return (restored, skipped),
+            };
+            let newline_pos = available.iter().position(|&b| b == b'\n');
+            let take = newline_pos.map_or(available.len(), |pos| pos + 1);
+            if !oversized {
+                if line_buf.len().saturating_add(take) <= MAX_HEX_LINE_BYTES + 16 {
+                    line_buf.extend_from_slice(&available[..take]);
+                } else {
+                    oversized = true;
+                    line_buf.clear();
+                }
+            }
+            buf_reader.consume(take);
+            if newline_pos.is_some() {
+                break;
+            }
+        }
+        if !oversized && line_buf.is_empty() {
+            break;
+        }
+        if oversized {
+            skipped += 1;
+            continue;
+        }
+        let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+            skipped += 1;
+            continue;
+        };
+        let line = line_str.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if pool_full {
+            skipped += 1;
+            continue;
+        }
+        if line.len() > MAX_HEX_LINE_BYTES {
+            skipped += 1;
+            continue;
+        }
         let decoded = Hex::decode(line)
             .ok()
             .and_then(|raw| Transaction::from_bytes(&raw).ok());
@@ -197,10 +285,11 @@ fn load_with_firewall(
             continue;
         }
         if !pool.insert_unverified(transaction) {
-            // Only a full pool refuses a transaction. The rest of the file is
-            // neither decoded nor hashed: it stays for the next start.
-            skipped += 1 + lines.count();
-            break;
+            // Only a full pool refuses a transaction. Count remaining non-empty lines
+            // without decoding or allocating per line.
+            skipped += 1;
+            pool_full = true;
+            continue;
         }
         restored += 1;
     }

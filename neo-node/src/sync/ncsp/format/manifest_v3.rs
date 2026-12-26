@@ -2,23 +2,36 @@
 
 use super::codec::read_uint256;
 use super::header::EpochRootAnchor;
-use super::manifest_v2::NcspV2Manifest;
 use anyhow::{Result, bail};
 use neo_primitives::UInt256;
 use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::Header;
 use neo_protocol::witness::Witness;
 
+/// Cutoff state snapshot view projected from [`NcspV3Manifest`] for Phase 1
+/// preflight validation, anchor window assembly, and MPT state bootstrap.
+#[derive(Debug, Clone)]
+pub(crate) struct CutoffManifest {
+    pub(crate) genesis_hash: UInt256,
+    pub(crate) cutoff_height: u32,
+    pub(crate) cutoff_header: Header,
+    pub(crate) state_root: EpochRootAnchor,
+    pub(crate) anchor_window_start: u32,
+    pub(crate) window_prev_hash: UInt256,
+}
+
 /// `NCSP v3` Section 1 manifest.
 ///
-/// Combines a cryptographically verified `NCSP v2` cutoff state snapshot at
+/// Combines a cryptographically verified cutoff state snapshot at
 /// `cutoff_height` with:
-/// - Section 6: untrusted non-native NEP-17/NEP-11 holder hints at `cutoff_height`
-///   (zero trusted amounts; re-verified locally in NeoVM against the verified
-///   cutoff state root), and
-/// - Section 7: full replayable blocks `cutoff_height + 1 ..= tip_height`
+/// - Section 6: optional untrusted non-native NEP-17/NEP-11 holder hints at
+///   `cutoff_height` (zero trusted amounts; re-verified locally in NeoVM
+///   against the verified cutoff state root), and
+/// - Section 7: optional full replayable blocks `cutoff_height + 1 ..= tip_height`
 ///   authenticated end-to-end by hash chain, Merkle roots, and local execution
 ///   terminating at the committee-signed `tip_state_root` and BFT-signed `tip_header`.
+///   When `cutoff_height == tip_height` (`tail_block_count == 0`), the package
+///   represents a pure state-first `NCSP v3` snapshot.
 #[derive(Debug, Clone)]
 pub(crate) struct NcspV3Manifest {
     pub(crate) network_magic: u32,
@@ -38,20 +51,16 @@ pub(crate) struct NcspV3Manifest {
 }
 
 impl NcspV3Manifest {
-    /// Projects the cutoff portion of this v3 manifest into an equivalent
-    /// [`NcspV2Manifest`] so Phase 1 can reuse v2's preflight validation,
-    /// window assembly, and MPT state bootstrap without duplication.
-    pub(crate) fn as_cutoff_v2_manifest(&self) -> NcspV2Manifest {
-        NcspV2Manifest {
-            network_magic: self.network_magic,
+    /// Projects the cutoff portion of this v3 manifest into a [`CutoffManifest`]
+    /// for Phase 1 preflight validation, window assembly, and MPT state bootstrap.
+    pub(crate) fn as_cutoff_manifest(&self) -> CutoffManifest {
+        CutoffManifest {
             genesis_hash: self.genesis_hash,
-            tip_height: self.cutoff_height,
-            tip_header: self.cutoff_header.clone(),
+            cutoff_height: self.cutoff_height,
+            cutoff_header: self.cutoff_header.clone(),
             state_root: self.cutoff_state_root.clone(),
             anchor_window_start: self.anchor_window_start,
             window_prev_hash: self.window_prev_hash,
-            total_state_entries: self.total_cutoff_state_entries,
-            total_ledger_records: self.total_cutoff_ledger_records,
         }
     }
 
@@ -134,9 +143,14 @@ impl NcspV3Manifest {
         if cutoff_height == 0 {
             bail!("NCSP v3 cutoff_height must be > 0");
         }
-        if cutoff_height >= tip_height {
+        if cutoff_height > tip_height {
+            bail!("NCSP v3 cutoff_height {cutoff_height} must not exceed tip_height {tip_height}");
+        }
+        if cutoff_height == tip_height
+            && (cutoff_header != tip_header || cutoff_state_root != tip_state_root)
+        {
             bail!(
-                "NCSP v3 cutoff_height {cutoff_height} must be strictly less than tip_height {tip_height}"
+                "NCSP v3 single-height package (cutoff_height == tip_height == {tip_height}) must carry matching cutoff and tip headers and state roots"
             );
         }
         if cutoff_header.index() != cutoff_height {
@@ -172,6 +186,30 @@ impl NcspV3Manifest {
         if anchor_window_start == 0 || anchor_window_start > cutoff_height {
             bail!(
                 "NCSP v3 anchor_window_start {anchor_window_start} is outside 1..={cutoff_height}"
+            );
+        }
+        const MAX_V3_CUTOFF_STATE_ENTRIES: u64 = 100_000_000;
+        const MAX_V3_CUTOFF_LEDGER_RECORDS: u64 = 200_000_000;
+        const MAX_V3_TOKEN_HOLDER_HINTS: u64 = 50_000_000;
+        const MAX_V3_TAIL_BLOCKS: u64 = 5_000_000;
+        if total_cutoff_state_entries > MAX_V3_CUTOFF_STATE_ENTRIES {
+            bail!(
+                "NCSP v3 total_cutoff_state_entries {total_cutoff_state_entries} exceeds sanity cap {MAX_V3_CUTOFF_STATE_ENTRIES}"
+            );
+        }
+        if total_cutoff_ledger_records > MAX_V3_CUTOFF_LEDGER_RECORDS {
+            bail!(
+                "NCSP v3 total_cutoff_ledger_records {total_cutoff_ledger_records} exceeds sanity cap {MAX_V3_CUTOFF_LEDGER_RECORDS}"
+            );
+        }
+        if total_token_holder_hints > MAX_V3_TOKEN_HOLDER_HINTS {
+            bail!(
+                "NCSP v3 total_token_holder_hints {total_token_holder_hints} exceeds sanity cap {MAX_V3_TOKEN_HOLDER_HINTS}"
+            );
+        }
+        if tail_block_count > MAX_V3_TAIL_BLOCKS {
+            bail!(
+                "NCSP v3 tail_block_count {tail_block_count} exceeds sanity cap {MAX_V3_TAIL_BLOCKS}"
             );
         }
         Ok(Self {

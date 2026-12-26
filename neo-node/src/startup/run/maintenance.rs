@@ -72,28 +72,25 @@ pub(super) async fn handle_post_genesis_maintenance(
 
     if let Some(import_path) = cli.import_ncsp.as_ref() {
         let summary = crate::sync::ncsp::import_ncsp_file(system, import_path)
-            .context("failed to verify and import NCSP package")?;
+            .context("failed to verify and import NCSP v3 package")?;
         info!(
             target: "neo",
             start_height = summary.start_height,
             final_height = summary.final_height,
             traceable_window_start = summary.traceable_window_start,
-            ancient_empty_spans = summary.ancient_empty_spans,
-            ancient_empty_blocks_folded = summary.ancient_empty_blocks_folded,
-            ancient_tx_blocks = summary.ancient_tx_blocks,
             traceable_empty_blocks_folded = summary.traceable_empty_blocks_folded,
             traceable_tx_blocks = summary.traceable_tx_blocks,
             epoch_roots_verified = summary.epoch_roots_verified,
             tip_witness_verified = summary.tip_witness_verified,
             elapsed_secs = format_args!("{:.2}", summary.elapsed_secs),
-            "NCSP import completed"
+            "NCSP v3 import completed"
         );
         if cli.import_only {
             info!(
                 target: "neo",
-                "NCSP import completed and --import-only is set; shutting down"
+                "NCSP v3 import completed and --import-only is set; shutting down"
             );
-            shut_down(Arc::clone(system), "after NCSP import").await?;
+            shut_down(Arc::clone(system), "after NCSP v3 import").await?;
             return Ok(true);
         }
     }
@@ -101,16 +98,16 @@ pub(super) async fn handle_post_genesis_maintenance(
     if let Some(import_path) = cli.import_acc.as_ref() {
         if crate::sync::ncsp::is_ncsp_file(import_path)? {
             let summary = crate::sync::ncsp::import_ncsp_file(system, import_path)
-                .context("failed to verify and import NCSP v1 package")?;
+                .context("failed to verify and import NCSP v3 package")?;
             info!(
                 target: "neo",
                 final_height = summary.final_height,
-                ancient_empty_blocks_folded = summary.ancient_empty_blocks_folded,
                 traceable_empty_blocks_folded = summary.traceable_empty_blocks_folded,
+                traceable_tx_blocks = summary.traceable_tx_blocks,
                 epoch_roots_verified = summary.epoch_roots_verified,
                 tip_witness_verified = summary.tip_witness_verified,
                 elapsed_secs = format_args!("{:.2}", summary.elapsed_secs),
-                "NCSP v1 import completed (auto-detected via --import-acc)"
+                "NCSP v3 import completed (auto-detected via --import-acc)"
             );
         } else {
             let summary =

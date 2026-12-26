@@ -381,7 +381,7 @@ pub(crate) fn maybe_enable_tee_wallet(
     if let Some(provider) = wallet_provider {
         provider.set_wallet(Some(wallet_arc.clone()));
     }
-    if !cli.rpc_hardened
+    if !crate::startup::cli::rpc_wallet_disabled(cli)
         && let Some(server) = rpc_server
     {
         server.write().set_wallet(Some(wallet_arc));

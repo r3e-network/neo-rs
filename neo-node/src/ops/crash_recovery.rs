@@ -332,11 +332,20 @@ pub(crate) fn write_running_lock(storage_dir: &Path, boot_height: u32) {
     }
 }
 
-/// Removes `<storage>/RUNNING.lock` during a clean shutdown.
+/// Removes `<storage>/RUNNING.lock` during a clean shutdown and archives any
+/// `crash-latest.json` left by a caught/recovered non-fatal panic so the next
+/// clean boot does not misclassify it as an unrecovered crash.
 pub(crate) fn clear_running_lock(storage_dir: &Path) {
     let path = storage_dir.join(RUNNING_LOCK_FILE);
     if path.exists() {
         let _ = std::fs::remove_file(&path);
+    }
+    let latest_crash = storage_dir.join(CRASH_LATEST_FILE);
+    if latest_crash.exists() {
+        let archived = storage_dir.join(CRASH_RECOVERED_FILE);
+        if std::fs::rename(&latest_crash, &archived).is_err() {
+            let _ = std::fs::remove_file(&latest_crash);
+        }
     }
 }
 

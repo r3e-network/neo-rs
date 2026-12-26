@@ -23,13 +23,43 @@ pub(crate) enum NodeCommand {
         /// Overrides the health/metrics HTTP port.
         #[arg(long, value_name = "PORT")]
         health_port: Option<u16>,
+        /// Fail /healthz when header or indexer lag exceeds this many blocks (0 disables).
+        #[arg(long, value_name = "BLOCKS")]
+        health_max_header_lag: Option<u32>,
+        /// Fail /healthz when connected P2P peers drop below this quorum (0 disables).
+        #[arg(long, value_name = "PEERS")]
+        health_min_peers: Option<u32>,
+        /// Fail /healthz when latest block age or host NTP skew exceeds this many seconds (0 disables).
+        #[arg(long, value_name = "SECONDS")]
+        health_max_block_age_secs: Option<u64>,
+        /// Graceful load-balancer drain seconds on SIGTERM before closing RPC listeners (0 disables).
+        #[arg(long, value_name = "SECONDS")]
+        shutdown_drain_secs: Option<u64>,
+        /// Directory holding staged upgrade plans and rollback backups (`neo-node upgrade`).
+        #[arg(long, value_name = "PATH")]
+        upgrade_dir: Option<PathBuf>,
+        /// Override RPC basic auth username.
+        #[arg(long, value_name = "USER")]
+        rpc_user: Option<String>,
+        /// Path to a file containing the RPC basic auth password.
+        #[arg(long, value_name = "PATH")]
+        rpc_pass_file: Option<PathBuf>,
+        /// Override RPC allowed peer IP addresses or CIDR ranges (comma-separated).
+        #[arg(long, value_delimiter = ',', value_name = "IP_OR_CIDR")]
+        rpc_allowed_ips: Vec<String>,
+        /// Apply hardened RPC defaults (auth required, CORS disabled, wallet & relay disabled).
+        #[arg(long, conflicts_with = "rpc_exchange", default_value_t = false)]
+        rpc_hardened: bool,
+        /// Apply exchange custody RPC defaults (zero-wallet hardened mode keeping sendrawtransaction enabled).
+        #[arg(long, conflicts_with = "rpc_hardened", default_value_t = false)]
+        rpc_exchange: bool,
         /// Validate configuration and exit without starting the node.
         #[arg(long, default_value_t = false)]
         check_config: bool,
     },
     /// Generate a minimal role-tailored TOML config override.
     Init {
-        /// Node profile role (`full`, `rpc`, `validator`, `archive`, or `dev`).
+        /// Node profile role (`full`, `rpc`, `validator`, `archive`, `exchange`, or `dev`).
         #[arg(long, default_value = "full", value_name = "ROLE")]
         role: String,
         /// Optional destination path (prints to stdout when omitted).
@@ -56,25 +86,28 @@ pub(crate) enum NodeCommand {
         #[arg(long, value_name = "START..=END")]
         range: String,
     },
-    /// Export an `NCSP v1` compact verifiable sync package (`.ncsp`).
+    /// Export an `NCSP v3` verifiable sync package (`.ncsp`).
     ExportNcsp {
         /// Output `.ncsp` file path.
         #[arg(long, value_name = "PATH")]
         output: PathBuf,
-        /// Optional inclusive height range `START..=END` (defaults to `0..=tip`).
+        /// Optional inclusive height range `0..=TIP` (defaults to `0..=tip`).
         #[arg(long, value_name = "START..=END")]
         range: Option<String>,
-        /// Trailing blocks retained as residual traceable headers (defaults to `max_traceable_blocks`).
+        /// Trailing blocks retained in the cutoff anchor window (defaults to `MaxTraceableBlocks`).
         #[arg(long, value_name = "BLOCKS")]
         traceable_window: Option<u32>,
-        /// Interval between embedded `StateRoot` epoch anchors (`0` = tip only).
-        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_EPOCH_INTERVAL, value_name = "BLOCKS")]
-        epoch_interval: u32,
+        /// Optional cutoff storage directory for two-store stateful tail export (`cutoff+1..=tip`).
+        #[arg(long, value_name = "PATH")]
+        cutoff_storage: Option<String>,
+        /// Optional `TokensTracker` storage directory for Section 6 non-native holder hints.
+        #[arg(long, value_name = "PATH")]
+        tokens_storage: Option<String>,
         /// Zstd compression level (`1..=22`).
         #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_ZSTD_LEVEL, value_name = "LEVEL")]
         zstd_level: i32,
     },
-    /// Verify and import an `NCSP v1` compact verifiable sync package (`.ncsp`).
+    /// Verify and import an `NCSP v3` verifiable sync package (`.ncsp`).
     ImportNcsp {
         /// Input `.ncsp` file path.
         #[arg(long, value_name = "PATH")]
@@ -267,6 +300,11 @@ pub(crate) enum NodeCommand {
         #[arg(long, default_value_t = 8, value_name = "COUNT")]
         workers: usize,
     },
+    /// Check, stage, apply, or roll back `neo-node` binary upgrades with SHA-256 verification.
+    Upgrade {
+        #[command(subcommand)]
+        action: UpgradeCommand,
+    },
 }
 
 /// Grouped database maintenance subcommands (`neo-node db <ACTION>`).
@@ -281,20 +319,23 @@ pub(crate) enum DbCommand {
         #[arg(long, value_name = "START..=END")]
         range: String,
     },
-    /// Export an `NCSP v1` compact verifiable sync package (`.ncsp`).
+    /// Export an `NCSP v3` verifiable sync package (`.ncsp`).
     ExportNcsp {
         /// Output `.ncsp` file path.
         #[arg(long, value_name = "PATH")]
         output: PathBuf,
-        /// Optional inclusive height range `START..=END` (defaults to `0..=tip`).
+        /// Optional inclusive height range `0..=TIP` (defaults to `0..=tip`).
         #[arg(long, value_name = "START..=END")]
         range: Option<String>,
-        /// Trailing blocks retained as residual traceable headers (defaults to `max_traceable_blocks`).
+        /// Trailing blocks retained in the cutoff anchor window (defaults to `MaxTraceableBlocks`).
         #[arg(long, value_name = "BLOCKS")]
         traceable_window: Option<u32>,
-        /// Interval between embedded `StateRoot` epoch anchors (`0` = tip only).
-        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_EPOCH_INTERVAL, value_name = "BLOCKS")]
-        epoch_interval: u32,
+        /// Optional cutoff storage directory for two-store stateful tail export (`cutoff+1..=tip`).
+        #[arg(long, value_name = "PATH")]
+        cutoff_storage: Option<String>,
+        /// Optional `TokensTracker` storage directory for Section 6 non-native holder hints.
+        #[arg(long, value_name = "PATH")]
+        tokens_storage: Option<String>,
         /// Zstd compression level (`1..=22`).
         #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_ZSTD_LEVEL, value_name = "LEVEL")]
         zstd_level: i32,
@@ -554,5 +595,76 @@ pub(crate) enum WalletCommand {
         /// `$CREDENTIALS_DIRECTORY/neo_wallet_password` and then `NEO_WALLET_PASSWORD`.
         #[arg(long, value_name = "PATH")]
         password_file: Option<PathBuf>,
+    },
+}
+
+/// Self-upgrade management subcommands (`neo-node upgrade <ACTION>`).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum UpgradeCommand {
+    /// Check GitHub Releases for a newer `neo-node` version and compare storage schema.
+    Check {
+        /// GitHub repository (`owner/repo`).
+        #[arg(long, default_value = crate::ops::upgrade::DEFAULT_UPGRADE_REPO, value_name = "OWNER/REPO")]
+        repo: String,
+        /// Optional persistent storage directory to inspect `neo_schema.json`.
+        #[arg(long, value_name = "DIR")]
+        storage: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Download (or copy local), SHA-256 verify, and preflight-test an upgrade binary offline.
+    Stage {
+        /// Release tag to download (defaults to `latest`; ignored when `--binary` is used unless labeling).
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
+        /// Stage a locally built or air-gapped binary instead of downloading from GitHub.
+        #[arg(long, value_name = "PATH")]
+        binary: Option<PathBuf>,
+        /// Optional expected lowercase/uppercase hex SHA-256 when staging a local `--binary`.
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
+        /// Optional block height at which a supervised node automatically drains and swaps binaries.
+        #[arg(long, value_name = "HEIGHT")]
+        apply_at_height: Option<u32>,
+        /// Optional TOML config file validated via `staged/neo-node --config <PATH> --check-config`.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Managed upgrade directory (defaults to `NEO_UPGRADE_DIR` or `~/.neo-node/upgrades`).
+        #[arg(long, env = "NEO_UPGRADE_DIR", value_name = "DIR")]
+        upgrade_dir: Option<PathBuf>,
+        /// GitHub repository (`owner/repo`).
+        #[arg(long, default_value = crate::ops::upgrade::DEFAULT_UPGRADE_REPO, value_name = "OWNER/REPO")]
+        repo: String,
+    },
+    /// Atomically promote a staged upgrade binary into place (zero `ETXTBSY` on live Linux nodes).
+    Apply {
+        /// Managed upgrade directory (defaults to `NEO_UPGRADE_DIR` or `~/.neo-node/upgrades`).
+        #[arg(long, env = "NEO_UPGRADE_DIR", value_name = "DIR")]
+        upgrade_dir: Option<PathBuf>,
+        /// Target executable path to replace (defaults to the running `neo-node` path).
+        #[arg(long, value_name = "PATH")]
+        install_path: Option<PathBuf>,
+    },
+    /// Atomically roll back to the verified previous known-good binary backup.
+    Rollback {
+        /// Managed upgrade directory (defaults to `NEO_UPGRADE_DIR` or `~/.neo-node/upgrades`).
+        #[arg(long, env = "NEO_UPGRADE_DIR", value_name = "DIR")]
+        upgrade_dir: Option<PathBuf>,
+        /// Target executable path to restore (defaults to the running `neo-node` path).
+        #[arg(long, value_name = "PATH")]
+        install_path: Option<PathBuf>,
+    },
+    /// Show current version, staged upgrade plan, rollback backup, and storage schema status.
+    Status {
+        /// Managed upgrade directory (defaults to `NEO_UPGRADE_DIR` or `~/.neo-node/upgrades`).
+        #[arg(long, env = "NEO_UPGRADE_DIR", value_name = "DIR")]
+        upgrade_dir: Option<PathBuf>,
+        /// Optional persistent storage directory to inspect `neo_schema.json`.
+        #[arg(long, value_name = "DIR")]
+        storage: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }

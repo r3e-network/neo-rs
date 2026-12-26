@@ -98,7 +98,11 @@ pub(crate) fn start_health_endpoint_if_enabled(
         });
     let cli_listener = cli.health_port.map(|port| (cli.health_bind.clone(), port));
 
-    let max_lag = crate::ops::health::max_header_lag(cli.health_max_header_lag);
+    let thresholds = crate::ops::health::HealthThresholds {
+        max_header_lag: crate::ops::health::max_header_lag(cli.health_max_header_lag),
+        min_peers: cli.health_min_peers.unwrap_or(0),
+        max_block_age_secs: cli.health_max_block_age_secs.unwrap_or(0),
+    };
     let rpc_enabled_for_health = node_config.rpc.enabled;
 
     for (address, port) in crate::ops::health::listener_addresses(cli_listener, metrics) {
@@ -121,9 +125,9 @@ pub(crate) fn start_health_endpoint_if_enabled(
         let health_state = health_state.clone();
         let shutdown = tasks.cancellation_token();
         tasks.spawn("health endpoint", async move {
-            if let Err(e) = crate::ops::health::serve_health_with_state(
+            if let Err(e) = crate::ops::health::serve_health_with_thresholds(
                 bind,
-                max_lag,
+                thresholds,
                 rpc_enabled_for_health,
                 health_state,
                 async move {
@@ -160,6 +164,7 @@ pub(crate) fn spawn_metrics_pump(
     storage_path: Option<String>,
     health_state: Arc<RwLock<crate::ops::health::HealthState>>,
     crash_height_atomic: Option<Arc<std::sync::atomic::AtomicU32>>,
+    crash_fatal_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) {
     if let Some(ref crash_height) = crash_height_atomic {
         crash_height.store(
@@ -195,6 +200,7 @@ pub(crate) fn spawn_metrics_pump(
             let metrics_system = Arc::clone(&system);
             let pump_health_state = Arc::clone(&health_state);
             let pump_crash_height = crash_height_atomic.clone();
+            let pump_crash_fatal = crash_fatal_flag.clone();
             async move {
                 if let Some(ref crash_height) = pump_crash_height {
                     crash_height.store(
@@ -214,6 +220,8 @@ pub(crate) fn spawn_metrics_pump(
                 });
                 let disk_system = std::sync::Arc::new(parking_lot::Mutex::new(System::new()));
                 let mut last_storage_sample: Option<Instant> = None;
+                let mut last_block_time_height: Option<u32> = None;
+                let mut last_block_time_ms: Option<u64> = None;
                 loop {
                     tokio::select! {
                         () = tokio::time::sleep(tick) => {}
@@ -236,6 +244,12 @@ pub(crate) fn spawn_metrics_pump(
                         state.block_height = block_height;
                         state.header_height = header_height;
                         state.height_sampled_at = Some(sampled_at);
+                        if pump_crash_fatal
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            state.fatal_error = true;
+                        }
                     }
                     let (max_peer_height, sampled_count) =
                         sample_peer_height_and_count(&metrics_system).await;
@@ -350,6 +364,13 @@ pub(crate) fn spawn_metrics_pump(
                         if let Some(mdbx_stats) = metrics_system.store().mdbx_stats() {
                             crate::ops::metrics::update_mdbx_metrics(&mdbx_stats);
                         }
+                        if metrics_system.tracked_local_tx_count() > 0 {
+                            let prune_sys = Arc::clone(&metrics_system);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                prune_sys.prune_tracked_local_transactions();
+                            })
+                            .await;
+                        }
                         last_storage_sample = Some(Instant::now());
                     }
 
@@ -415,6 +436,24 @@ pub(crate) fn spawn_metrics_pump(
                         .ok()
                         .flatten()
                         .map(|svc| svc.len() as u64);
+                    let app_logs_health = metrics_system
+                        .get_service::<neo_rpc_server::application_logs::ApplicationLogsService>()
+                        .ok()
+                        .flatten()
+                        .map(|svc| crate::ops::health::IndexerHealth {
+                            disabled: svc.is_disabled(),
+                            indexed_height: svc.last_indexed_height(),
+                            error_count: svc.error_count(),
+                        });
+                    let tokens_tracker_health = metrics_system
+                        .get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
+                        .ok()
+                        .flatten()
+                        .map(|svc| crate::ops::health::IndexerHealth {
+                            disabled: svc.is_disabled(),
+                            indexed_height: svc.last_indexed_height(),
+                            error_count: svc.error_count(),
+                        });
                     crate::ops::metrics::update_node_metrics(NodeMetrics {
                         block_height,
                         header_height,
@@ -424,16 +463,114 @@ pub(crate) fn spawn_metrics_pump(
                         local_root_index: state_local_root_index,
                         validated_root_index: state_validated_root_index,
                         deferred_pending: deferred_relay_pending,
+                        application_logs_height: app_logs_health
+                            .and_then(|h| h.indexed_height.map(u64::from)),
+                        application_logs_errors: app_logs_health.map(|h| h.error_count),
+                        tokens_tracker_height: tokens_tracker_health
+                            .and_then(|h| h.indexed_height.map(u64::from)),
+                        tokens_tracker_errors: tokens_tracker_health.map(|h| h.error_count),
+                        tracked_local_txs: metrics_system.tracked_local_tx_count() as u64,
                     });
+
+                    if last_block_time_height != Some(block_height) {
+                        let ts_sys = Arc::clone(&metrics_system);
+                        if let Ok(Some(ts)) = tokio::task::spawn_blocking(move || {
+                            let snap = ts_sys.try_read_snapshot().ok()?;
+                            let ledger = neo_execution::native::LedgerContract::new();
+                            let hash =
+                                ledger.get_block_hash_by_index(&snap, block_height).ok()??;
+                            let trimmed = ledger.get_trimmed_block(&snap, &hash).ok()??;
+                            Some(trimmed.header.timestamp())
+                        })
+                        .await
+                        {
+                            last_block_time_height = Some(block_height);
+                            last_block_time_ms = Some(ts);
+                        }
+                    }
 
                     {
                         let mut state = pump_health_state.write().await;
                         state.peer_count = peer_count as u32;
+                        state.latest_block_time_ms = last_block_time_ms;
+                        state.state_root_validated_index =
+                            state_validated_root_index.and_then(|v| u32::try_from(v).ok());
                         if let Some((verified, unverified)) = mempool_counts {
                             state.mempool_size = (verified + unverified) as u32;
                         }
                         state.is_syncing =
                             metrics_system.context().is_fast_sync_mode() || header_lag > 0;
+                        state.application_logs = app_logs_health;
+                        state.tokens_tracker = tokens_tracker_health;
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// Spawns a periodic rebroadcaster for locally submitted (`sendrawtransaction`)
+/// transactions when `[mempool] rebroadcast_interval_secs > 0`.
+pub(crate) fn spawn_local_tx_rebroadcaster_if_enabled(
+    tasks: &BackgroundTasks,
+    node_config: &NodeConfig,
+    system: Arc<NeoSystem>,
+) {
+    let interval_secs = node_config
+        .mempool
+        .as_ref()
+        .and_then(|m| m.rebroadcast_interval_secs)
+        .unwrap_or(0);
+    if interval_secs == 0 {
+        return;
+    }
+    let interval = Duration::from_secs(interval_secs);
+    info!(
+        target: "neo",
+        interval_secs,
+        "local transaction rebroadcaster enabled"
+    );
+    tasks.spawn_supervised(
+        "local tx rebroadcaster",
+        crate::startup::tasks::TaskRestartPolicy::default(),
+        move |shutdown, hb| {
+            let rebroadcast_system = Arc::clone(&system);
+            async move {
+                const MAX_REBROADCAST_BATCH: usize = 256;
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep(interval) => {}
+                        () = shutdown.cancelled() => break,
+                    }
+                    hb.beat();
+                    let hashes = rebroadcast_system
+                        .collect_pending_local_txs_for_rebroadcast(MAX_REBROADCAST_BATCH);
+                    if hashes.is_empty() {
+                        continue;
+                    }
+                    let peers = rebroadcast_system.peer_count().await.unwrap_or(0);
+                    if peers == 0 {
+                        continue;
+                    }
+                    let count = hashes.len() as u64;
+                    if let Err(err) = rebroadcast_system
+                        .local_node_handle()
+                        .broadcast_inv(neo_p2p::p2p::payloads::InventoryType::Transaction, hashes)
+                    {
+                        warn!(
+                            target: "neo",
+                            error = %err,
+                            count,
+                            "failed to rebroadcast locally submitted transactions"
+                        );
+                    } else {
+                        crate::ops::metrics::record_mempool_rebroadcast(count);
+                        info!(
+                            target: "neo::rpc::tx_audit",
+                            count,
+                            peers,
+                            "rebroadcasted pending locally submitted transactions"
+                        );
                     }
                 }
             }
@@ -640,6 +777,7 @@ mod tests {
             None,
             health_state,
             Some(Arc::clone(&crash_height)),
+            None,
         );
 
         assert!(tasks.shutdown(Duration::from_secs(1)).await);

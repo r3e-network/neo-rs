@@ -189,7 +189,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .and_then(|ext| ext.to_str())
             .unwrap_or("sig")
     ));
-    std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
+    {
+        let mut file =
+            std::fs::File::create(&tmp).with_context(|| format!("write {}", tmp.display()))?;
+        std::io::Write::write_all(&mut file, bytes)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync {}", tmp.display()))?;
+    }
+    #[cfg(windows)]
     if path.exists() {
         std::fs::remove_file(path).with_context(|| format!("replace {}", path.display()))?;
     }

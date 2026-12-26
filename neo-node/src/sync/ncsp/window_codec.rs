@@ -1,4 +1,4 @@
-//! Columnar `NCSP v2` window headers and compact ledger records.
+//! Columnar `NCSP v3` window headers and compact ledger records.
 
 use anyhow::{Result, bail};
 use neo_cryptography::MerkleTree;
@@ -35,10 +35,10 @@ pub(crate) fn encode_header_columns(
     tx_hashes: &[Vec<UInt256>],
 ) -> Result<Vec<u8>> {
     if headers.is_empty() || headers.len() != tx_hashes.len() {
-        bail!("NCSP v2 header column count mismatch");
+        bail!("NCSP v3 header column count mismatch");
     }
     if headers.len() > WINDOW_FRAME_BLOCKS {
-        bail!("NCSP v2 header frame exceeds {WINDOW_FRAME_BLOCKS} blocks");
+        bail!("NCSP v3 header frame exceeds {WINDOW_FRAME_BLOCKS} blocks");
     }
     let mut bw = BinaryWriter::with_capacity(headers.len().saturating_mul(16));
     bw.write_u32(headers[0].index())?;
@@ -111,7 +111,7 @@ pub(crate) fn encode_header_columns(
         if hashes.is_empty() {
             if header.merkle_root() != &UInt256::zero() {
                 bail!(
-                    "NCSP v2 empty block {} has a non-zero merkle root",
+                    "NCSP v3 empty block {} has a non-zero merkle root",
                     header.index()
                 );
             }
@@ -134,18 +134,25 @@ pub(crate) fn decode_header_columns(
     let start = r.read_u32()?;
     let count = r.read_u32()? as usize;
     if count == 0 || count > WINDOW_FRAME_BLOCKS {
-        bail!("NCSP v2 header frame count {count} is invalid");
+        bail!("NCSP v3 header frame count {count} is invalid");
     }
     let first_timestamp = r.read_u64()?;
     let version_runs = r.read_var_uint()? as usize;
+    if version_runs > count {
+        bail!("NCSP v3 version run count {version_runs} exceeds block count {count}");
+    }
     let mut versions = Vec::with_capacity(count);
     for _ in 0..version_runs {
-        let run = r.read_var_uint()? as usize;
+        let run = usize::try_from(r.read_var_uint()?)
+            .map_err(|_| anyhow::anyhow!("NCSP v3 version run length overflow"))?;
+        if run == 0 || run > count.saturating_sub(versions.len()) {
+            bail!("NCSP v3 version run length {run} exceeds remaining block count");
+        }
         let version = r.read_u32()?;
         versions.extend(std::iter::repeat_n(version, run));
     }
     if versions.len() != count {
-        bail!("NCSP v2 version column length mismatch");
+        bail!("NCSP v3 version column length mismatch");
     }
     let mut timestamps = Vec::with_capacity(count);
     timestamps.push(first_timestamp);
@@ -165,16 +172,23 @@ pub(crate) fn decode_header_columns(
         primary.push(primary[primary.len() - 1].wrapping_add(delta));
     }
     let consensus_runs = r.read_var_uint()? as usize;
+    if consensus_runs > count {
+        bail!("NCSP v3 next-consensus run count {consensus_runs} exceeds block count {count}");
+    }
     let mut consensus = Vec::with_capacity(count);
     for _ in 0..consensus_runs {
-        let run = r.read_var_uint()? as usize;
+        let run = usize::try_from(r.read_var_uint()?)
+            .map_err(|_| anyhow::anyhow!("NCSP v3 next-consensus run length overflow"))?;
+        if run == 0 || run > count.saturating_sub(consensus.len()) {
+            bail!("NCSP v3 next-consensus run length {run} exceeds remaining block count");
+        }
         let bytes = r.read_bytes(20)?;
         let next =
             UInt160::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("next consensus: {e}"))?;
         consensus.extend(std::iter::repeat_n(next, run));
     }
     if consensus.len() != count {
-        bail!("NCSP v2 next-consensus column length mismatch");
+        bail!("NCSP v3 next-consensus column length mismatch");
     }
     let bitmap = r.read_bytes(count.div_ceil(8))?;
     let mut prev = parent_hash;
@@ -183,7 +197,12 @@ pub(crate) fn decode_header_columns(
         let nonempty = bitmap[i / 8] & (1 << (i % 8)) != 0;
         let (merkle, hashes) = if nonempty {
             let merkle = read_hash(&mut r)?;
-            let n = r.read_var_uint()? as usize;
+            let n = usize::try_from(r.read_var_uint()?)
+                .map_err(|_| anyhow::anyhow!("NCSP v3 tx hash count overflow"))?;
+            let max_possible = raw.len().saturating_sub(r.position()) / 32;
+            if n > max_possible {
+                bail!("NCSP v3 tx hash count {n} exceeds remaining frame bytes");
+            }
             let mut hashes = Vec::with_capacity(n);
             for _ in 0..n {
                 hashes.push(read_hash(&mut r)?);
@@ -192,13 +211,16 @@ pub(crate) fn decode_header_columns(
         } else {
             (UInt256::zero(), Vec::new())
         };
+        let height = start
+            .checked_add(u32::try_from(i).map_err(|_| anyhow::anyhow!("block height overflow"))?)
+            .ok_or_else(|| anyhow::anyhow!("NCSP v3 block height overflow"))?;
         let header = Header::from_parts(
             versions[i],
             prev,
             merkle,
             timestamps[i],
             nonces[i],
-            start + i as u32,
+            height,
             primary[i],
             consensus[i],
             Witness::empty(),
@@ -208,7 +230,7 @@ pub(crate) fn decode_header_columns(
         out.push((header, hashes));
     }
     if r.position() != raw.len() {
-        bail!("trailing bytes in NCSP v2 header columns");
+        bail!("trailing bytes in NCSP v3 header columns");
     }
     Ok(out)
 }
@@ -227,7 +249,13 @@ pub(crate) fn encode_window_txs(txs: &[WindowTx]) -> Result<Vec<u8>> {
 
 pub(crate) fn decode_window_txs(raw: &[u8]) -> Result<Vec<WindowTx>> {
     let mut r = MemoryReader::new(raw);
-    let count = r.read_var_uint()? as usize;
+    let count = usize::try_from(r.read_var_uint()?)
+        .map_err(|_| anyhow::anyhow!("NCSP v3 window tx count overflow"))?;
+    // Each record needs at least 32 (hash) + 4 (height) + 1 (vm_state) + 1 (var_bytes len) = 38 bytes.
+    let max_possible = raw.len().saturating_sub(r.position()) / 38;
+    if count > max_possible {
+        bail!("NCSP v3 window tx count {count} exceeds remaining frame bytes");
+    }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let hash = read_hash(&mut r)?;
@@ -243,7 +271,7 @@ pub(crate) fn decode_window_txs(raw: &[u8]) -> Result<Vec<WindowTx>> {
         });
     }
     if r.position() != raw.len() {
-        bail!("trailing bytes in NCSP v2 window transactions");
+        bail!("trailing bytes in NCSP v3 window transactions");
     }
     Ok(out)
 }
@@ -260,7 +288,12 @@ pub(crate) fn encode_historical_hashes(records: &[HistoricalHash]) -> Result<Vec
 
 pub(crate) fn decode_historical_hashes(raw: &[u8]) -> Result<Vec<HistoricalHash>> {
     let mut r = MemoryReader::new(raw);
-    let count = r.read_var_uint()? as usize;
+    let count = usize::try_from(r.read_var_uint()?)
+        .map_err(|_| anyhow::anyhow!("NCSP v3 historical hash count overflow"))?;
+    let max_possible = raw.len().saturating_sub(r.position()) / 36;
+    if count > max_possible {
+        bail!("NCSP v3 historical hash count {count} exceeds remaining frame bytes");
+    }
     let mut out = Vec::with_capacity(count);
     let mut prev: Option<UInt256> = None;
     for _ in 0..count {
@@ -268,7 +301,7 @@ pub(crate) fn decode_historical_hashes(raw: &[u8]) -> Result<Vec<HistoricalHash>
         if let Some(prev_val) = prev
             && hash <= prev_val
         {
-            bail!("NCSP v2 historical hashes are not strictly ascending");
+            bail!("NCSP v3 historical hashes are not strictly ascending");
         }
         prev = Some(hash);
         out.push(HistoricalHash {
@@ -277,7 +310,7 @@ pub(crate) fn decode_historical_hashes(raw: &[u8]) -> Result<Vec<HistoricalHash>
         });
     }
     if r.position() != raw.len() {
-        bail!("trailing bytes in NCSP v2 historical hashes");
+        bail!("trailing bytes in NCSP v3 historical hashes");
     }
     Ok(out)
 }
@@ -295,7 +328,12 @@ pub(crate) fn encode_conflict_stubs(stubs: &[ConflictStub]) -> Result<Vec<u8>> {
 
 pub(crate) fn decode_conflict_stubs(raw: &[u8]) -> Result<Vec<ConflictStub>> {
     let mut r = MemoryReader::new(raw);
-    let count = r.read_var_uint()? as usize;
+    let count = usize::try_from(r.read_var_uint()?)
+        .map_err(|_| anyhow::anyhow!("NCSP v3 conflict stub count overflow"))?;
+    let max_possible = raw.len().saturating_sub(r.position()) / 56;
+    if count > max_possible {
+        bail!("NCSP v3 conflict stub count {count} exceeds remaining frame bytes");
+    }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let hash = read_hash(&mut r)?;
@@ -309,7 +347,7 @@ pub(crate) fn decode_conflict_stubs(raw: &[u8]) -> Result<Vec<ConflictStub>> {
         });
     }
     if r.position() != raw.len() {
-        bail!("trailing bytes in NCSP v2 conflict stubs");
+        bail!("trailing bytes in NCSP v3 conflict stubs");
     }
     Ok(out)
 }
@@ -324,7 +362,7 @@ pub(crate) fn transaction_from_unsigned(
         .try_hash()
         .map_err(|e| anyhow::anyhow!("hash unsigned transaction: {e}"))?;
     if &hash != expected {
-        bail!("NCSP v2 unsigned transaction hash mismatch");
+        bail!("NCSP v3 unsigned transaction hash mismatch");
     }
     let witnesses = tx.signers().len();
     tx.set_witnesses(vec![Witness::empty(); witnesses]);
@@ -345,7 +383,7 @@ pub(crate) fn block_from_header(header: Header, txs: Vec<Transaction>) -> Result
         MerkleTree::compute_root(&hashes).unwrap_or_else(UInt256::zero)
     };
     if header.merkle_root() != &merkle {
-        bail!("NCSP v2 merkle root mismatch at height {}", header.index());
+        bail!("NCSP v3 merkle root mismatch at height {}", header.index());
     }
     Ok(Block::from_parts(header, txs))
 }

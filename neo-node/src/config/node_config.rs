@@ -322,16 +322,16 @@ impl NodeConfig {
     /// RPC jail can canonicalize. Returns `None` only when neither is set
     /// (RPC then refuses `openwallet` outside unit tests).
     fn resolve_rpc_wallet_directory(&self) -> Option<String> {
-        if let Some(configured) = self
-            .rpc
-            .wallet_directory
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-        {
-            let path = PathBuf::from(configured);
-            let _ = fs::create_dir_all(&path);
-            return Some(configured.to_string());
+        match self.rpc.wallet_directory.as_deref().map(str::trim) {
+            // Explicit `wallet_directory = ""` permanently jails off `openwallet`
+            // (used by `--rpc-exchange` and zero-wallet custody profiles).
+            Some("") => return None,
+            Some(configured) => {
+                let path = PathBuf::from(configured);
+                let _ = fs::create_dir_all(&path);
+                return Some(configured.to_string());
+            }
+            None => {}
         }
 
         let storage = self.storage.path.as_deref()?.trim();
@@ -622,6 +622,9 @@ impl NodeConfig {
         );
         if !self.rpc.allow_origins.is_empty() {
             server.insert("allow_origins".into(), json!(self.rpc.allow_origins));
+        }
+        if !self.rpc.allowed_ips.is_empty() {
+            server.insert("allowed_ips".into(), json!(self.rpc.allowed_ips));
         }
         server.insert(
             "max_concurrent_connections".into(),

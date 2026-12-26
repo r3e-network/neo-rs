@@ -323,10 +323,14 @@ pub(super) fn flush_and_verify_checkpoint_with_features(
         persisted,
     )?;
 
-    // Fail closed: when the state service is enabled, its durable local root
-    // index must have reached the imported height, otherwise the computed roots
-    // would be silently unservable after a restart.
-    if let Some(state_root_index) = state_root_index
+    // Fail closed: when the state service is actively computing state roots, its
+    // durable local root index must have reached the imported height, otherwise
+    // the computed roots would be silently unservable after a restart.
+    let state_root_active = system
+        .state_commit_handlers()
+        .is_some_and(|handlers| handlers.is_state_root_enabled());
+    if state_root_active
+        && let Some(state_root_index) = state_root_index
         && state_root_index < u64::from(expected_height)
     {
         bail!(

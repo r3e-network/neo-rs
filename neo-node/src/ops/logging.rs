@@ -328,13 +328,20 @@ fn move_aside(path: &Path, keep_files: u32) -> io::Result<()> {
         }
         1 => fs::remove_file(path),
         _ => {
+            // Rename the active log to a staging sibling FIRST so a failed
+            // rename (e.g. open reader handle on Windows) never shifts and
+            // deletes historical `.1..keep_files` archives on retry.
+            let mut staging_name = path.as_os_str().to_os_string();
+            staging_name.push(".rotating");
+            let staging = PathBuf::from(staging_name);
+            fs::rename(path, &staging)?;
             // Descending, so no file is moved onto one not moved yet.
             for index in (1..keep_files).rev() {
                 if numbered(index).exists() {
                     fs::rename(numbered(index), numbered(index + 1))?;
                 }
             }
-            fs::rename(path, numbered(1))
+            fs::rename(&staging, numbered(1))
         }
     }
 }

@@ -61,7 +61,7 @@ pub(super) fn write_state_entries(
             let storage_key = StorageKey::from_bytes(key);
             if storage_key.id == LEDGER_ID || storage_key.id == STATE_SERVICE_ID {
                 bail!(
-                    "NCSP v2 state entry uses excluded contract id {}",
+                    "NCSP v3 state entry uses excluded contract id {}",
                     storage_key.id
                 );
             }

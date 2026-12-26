@@ -165,6 +165,17 @@ fn install_mempool_filter(system: &Arc<neo_system::NeoSystem>, max_block_system_
     }));
 }
 
+/// Runs a short blocking wait without stalling a Tokio multi-thread worker.
+pub(super) fn run_blocking_wait<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 /// Consensus signer bridge backed by [`crate::keystore::signing_provider::NodeSignerRuntime`].
 ///
 /// Runs async `TrustedSignerClient::resume_or_start` calls on a dedicated OS
@@ -318,7 +329,7 @@ impl ConsensusSigner for UnifiedConsensusSigner {
                     "unified consensus signer worker thread terminated",
                 )
             })?;
-        reply_rx.recv().map_err(|_| {
+        run_blocking_wait(|| reply_rx.recv()).map_err(|_| {
             neo_consensus::ConsensusError::state_error(
                 "unified consensus signer worker dropped reply channel",
             )
@@ -351,7 +362,7 @@ impl WalletConsensusSigner {
         }
     }
 
-    fn watermark_slot(
+    pub(super) fn watermark_slot(
         network_id: u32,
         context: &neo_consensus::ConsensusSignContext,
     ) -> Option<WatermarkSlot> {
@@ -359,11 +370,14 @@ impl WalletConsensusSigner {
         // and `RecoveryRequest` legitimately accumulate newer votes or retry
         // timestamps at the same `(height, view)`, and `ChangeView` may carry
         // retry timestamps; locking those would risk false liveness halts.
-        let phase = match context.message_type {
-            ConsensusMessageType::PrepareRequest => "prepare_request",
-            ConsensusMessageType::PrepareResponse => "prepare_response",
-            ConsensusMessageType::Commit if context.commit_block_hash => "commit_block",
-            ConsensusMessageType::Commit => "commit_envelope",
+        let (view_number, phase) = match context.message_type {
+            ConsensusMessageType::PrepareRequest => (context.view_number, "prepare_request"),
+            ConsensusMessageType::PrepareResponse => (context.view_number, "prepare_response"),
+            // In dBFT 2.0, `Commit` is height-sticky across ALL views: once a
+            // validator commits a block hash at height `H`, it must never commit
+            // a conflicting block at height `H` in any view `v' != v`.
+            ConsensusMessageType::Commit if context.commit_block_hash => (0, "commit_block"),
+            ConsensusMessageType::Commit => (0, "commit_envelope"),
             ConsensusMessageType::ChangeView
             | ConsensusMessageType::RecoveryRequest
             | ConsensusMessageType::RecoveryMessage => return None,
@@ -371,7 +385,7 @@ impl WalletConsensusSigner {
         Some(WatermarkSlot::consensus(
             network_id,
             context.block_index,
-            context.view_number,
+            view_number,
             phase,
         ))
     }

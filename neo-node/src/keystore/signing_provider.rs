@@ -277,15 +277,19 @@ fn watermark_slot_for_fields(
             // Only lock equivocation-sensitive dBFT 2.0 slots. `change_view`,
             // `recovery_request`, and `recovery_message` legitimately carry
             // retry timestamps or newer votes at the same `(height, view)`.
+            // `commit_block` and `commit_envelope` are height-sticky across ALL
+            // views in dBFT 2.0 (`view_number = 0`) so a cross-view failover can
+            // never double-sign a conflicting block at the same height.
             match phase.as_str() {
-                "prepare_request" | "prepare_response" | "commit_block" | "commit_envelope" => {
-                    Some(WatermarkSlot::consensus(
-                        network,
-                        block_height,
-                        view_number,
-                        phase,
-                    ))
+                "commit_block" | "commit_envelope" => {
+                    Some(WatermarkSlot::consensus(network, block_height, 0, phase))
                 }
+                "prepare_request" | "prepare_response" => Some(WatermarkSlot::consensus(
+                    network,
+                    block_height,
+                    view_number,
+                    phase,
+                )),
                 "change_view" | "recovery_request" | "recovery_message" => None,
                 _ => Some(WatermarkSlot::consensus(
                     network,

@@ -26,9 +26,11 @@ pub(crate) fn build_consensus_signer(
     let signer: Arc<dyn ConsensusSigner> = if let Some(section) =
         settings.remote_signer.as_ref().filter(|s| s.enabled)
     {
+        let guard = open_watermark_guard(settings, network)?;
         Arc::new(
             SecureSignGrpcConsensusSigner::new(network, section)
-                .context("failed to initialize SecureSign consensus signer bridge")?,
+                .context("failed to initialize SecureSign consensus signer bridge")?
+                .with_watermark(guard),
         )
     } else if let Some(runtime) =
         signer_runtime.filter(|rt| rt.has_purpose(&SignPurpose::Consensus))

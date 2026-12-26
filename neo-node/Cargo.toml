@@ -96,6 +96,7 @@ percent-encoding = { workspace = true }
 # package ZIP extraction and MD5 verification.
 zip = { workspace = true }
 md-5 = { workspace = true }
+sha2 = { workspace = true }
 rayon = { workspace = true }
 
 # Async channels

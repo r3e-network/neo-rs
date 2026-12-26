@@ -182,6 +182,20 @@ impl FlightRecorder {
             }
         };
         let seq = dump_seq?;
+        // Offload durable black-box snapshot writes off Tokio async worker threads
+        // when running inside an async runtime so consensus/P2P actors never stall
+        // on synchronous disk fsync.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let output_dir = self.output_dir.clone();
+            let max_retained_files = self.max_retained_files;
+            let path = output_dir.join(format!("flight-snapshot-{now_ms:013}-{seq:06}.jsonl"));
+            let path_ret = path.clone();
+            handle.spawn_blocking(move || {
+                let _ =
+                    write_snapshot_to_dir(&output_dir, max_retained_files, now_ms, seq, &snapshot);
+            });
+            return Some(path_ret);
+        }
         self.write_snapshot(now_ms, seq, &snapshot).ok()
     }
 
@@ -233,44 +247,17 @@ impl FlightRecorder {
         seq: u64,
         events: &[FlightEvent],
     ) -> std::io::Result<PathBuf> {
-        let mut buf = Vec::with_capacity(events.len().saturating_mul(128));
-        for ev in events {
-            let line = serde_json::to_vec(ev)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            buf.extend_from_slice(&line);
-            buf.push(b'\n');
-        }
-        let path: PathBuf = self
-            .output_dir
-            .join(format!("flight-snapshot-{trigger_ms:013}-{seq:06}.jsonl"));
-        write_file_durable(&path, &buf)?;
-        self.prune_old_snapshots();
-        Ok(path)
+        write_snapshot_to_dir(
+            &self.output_dir,
+            self.max_retained_files,
+            trigger_ms,
+            seq,
+            events,
+        )
     }
 
     fn prune_old_snapshots(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.output_dir) else {
-            return;
-        };
-        let mut files: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                if name.starts_with("flight-snapshot-") && name.ends_with(".jsonl") {
-                    Some((name, entry.path()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if files.len() <= self.max_retained_files {
-            return;
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        let remove_count = files.len() - self.max_retained_files;
-        for (_, path) in files.into_iter().take(remove_count) {
-            let _ = std::fs::remove_file(path);
-        }
+        prune_old_snapshots_in_dir(&self.output_dir, self.max_retained_files);
     }
 
     /// Reads back a previously dumped snapshot file (for diagnostics and tests).
@@ -283,6 +270,53 @@ impl FlightRecorder {
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
             })
             .collect()
+    }
+}
+
+fn write_snapshot_to_dir(
+    output_dir: &Path,
+    max_retained_files: usize,
+    trigger_ms: u64,
+    seq: u64,
+    events: &[FlightEvent],
+) -> std::io::Result<PathBuf> {
+    let mut buf = Vec::with_capacity(events.len().saturating_mul(128));
+    for ev in events {
+        let line = serde_json::to_vec(ev)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        buf.extend_from_slice(&line);
+        buf.push(b'\n');
+    }
+    let path: PathBuf = output_dir.join(format!("flight-snapshot-{trigger_ms:013}-{seq:06}.jsonl"));
+    write_file_durable(&path, &buf)?;
+    prune_old_snapshots_in_dir(output_dir, max_retained_files);
+    Ok(path)
+}
+
+fn prune_old_snapshots_in_dir(output_dir: &Path, max_retained_files: usize) {
+    let Ok(entries) = std::fs::read_dir(output_dir) else {
+        return;
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if (name.starts_with("flight-snapshot-") || name.starts_with("flight-crash-"))
+                && name.ends_with(".jsonl")
+            {
+                Some((name, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() <= max_retained_files {
+        return;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let remove_count = files.len() - max_retained_files;
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
     }
 }
 

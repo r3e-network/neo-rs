@@ -1,4 +1,4 @@
-//! `NCSP v2` ledger prefixes, frame kinds, and batch sizes.
+//! `NCSP v3` cutoff state ledger prefixes, frame kinds, and batch sizes.
 
 use std::time::Duration;
 
@@ -16,6 +16,13 @@ pub(in crate::sync::ncsp) const ANCHOR_KIND_HISTORY: u8 = 4;
 pub(in crate::sync::ncsp) const ANCHOR_KIND_STUB: u8 = 5;
 pub(super) const RECORD_KIND_HASH_ONLY: u8 = 0x03;
 pub(in crate::sync::ncsp) const WINDOW_FRAME_BLOCKS: usize = 65_536;
+/// Soft uncompressed payload budget for Section 4 & Section 5 frames so large
+/// contract values or window transactions never overflow the 64 MiB frame cap.
+pub(in crate::sync::ncsp) const SECTION_FRAME_SOFT_BYTES: usize = 16 * 1024 * 1024;
+/// Durable sentinel key under `STATE_SERVICE_ID` (`i32::MIN`, excluded from MPT
+/// plain state) marking an in-flight NCSP v3 import until Phase 4 cryptographic
+/// verification and durable flush succeed.
+pub(in crate::sync::ncsp) const PREFIX_NCSP_IMPORT_IN_PROGRESS: u8 = 0xFD;
 pub(super) const HASH_KEY_SUFFIX: usize = 1 + 32;
 pub(super) const STUB_KEY_SUFFIX: usize = 1 + 32 + 20;
 pub(in crate::sync::ncsp) const PIPELINE_SHUTDOWN: Duration = Duration::from_secs(30);

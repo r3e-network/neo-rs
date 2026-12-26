@@ -1,4 +1,4 @@
-//! Operator-pinned `HEIGHT:ROOT` trust anchor for `NCSP v2` import.
+//! Operator-pinned `HEIGHT:ROOT` trust anchor for `NCSP v3` import.
 
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
@@ -19,7 +19,7 @@ pub(super) fn parse_trusted_state_root(raw: &str) -> Result<(u32, UInt256)> {
 
 static TRUSTED_STATE_ROOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Records the operator-pinned state root used by `NCSP v2` import.
+/// Records the operator-pinned state root used by `NCSP v3` import.
 pub(crate) fn set_trusted_state_root(value: &str) {
     let trimmed = value.trim();
     if !trimmed.is_empty() {

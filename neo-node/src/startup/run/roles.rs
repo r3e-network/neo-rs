@@ -165,7 +165,9 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
         active_signer_backend,
     )
     .context("failed to initialize unified signer service")?;
-    if let Some(server) = ctx.rpc_server.as_ref() {
+    if let Some(server) = ctx.rpc_server.as_ref()
+        && !super::super::cli::rpc_wallet_disabled(ctx.cli)
+    {
         server
             .write()
             .set_signer_runtime(signer_runtime.as_ref().map(|runtime| RpcSignerRuntime {
@@ -262,6 +264,8 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
 
 pub(super) struct ShutdownContext<'a> {
     pub(super) live_stop_height: Option<u32>,
+    pub(super) shutdown_drain_secs: u64,
+    pub(super) upgrade_watch_dir: Option<std::path::PathBuf>,
     pub(super) node_config: &'a NodeConfig,
     pub(super) storage_dir: Option<&'a std::path::Path>,
     pub(super) system: Arc<NeoSystem>,
@@ -275,21 +279,119 @@ pub(super) struct ShutdownContext<'a> {
     pub(super) tee_runtime: Option<&'a Arc<crate::keystore::tee_integration::TeeRuntime>>,
 }
 
-pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
-    if let Some(stop_height) = ctx.live_stop_height {
-        tokio::select! {
-            () = wait_for_shutdown_signal() => {}
-            () = wait_for_live_stop_height(ctx.system.clone(), stop_height) => {}
+async fn wait_for_staged_upgrade_plan(system: Arc<NeoSystem>, upgrade_dir: std::path::PathBuf) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_rejected: Option<(u64, String)> = None;
+    loop {
+        ticker.tick().await;
+        let current_height = system.current_block_index();
+        let dir = upgrade_dir.clone();
+        let prev_rejected = last_rejected.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let Ok(Some(plan)) = crate::ops::upgrade::read_upgrade_plan(&dir) else {
+                return Ok(None);
+            };
+            if !crate::ops::upgrade::should_trigger_plan_at_height(&plan, current_height) {
+                return Ok(None);
+            }
+            let key = (plan.staged_at_ms, plan.sha256.clone());
+            if prev_rejected.as_ref() == Some(&key) {
+                return Ok(None);
+            }
+            match crate::ops::upgrade::verify_staged_plan(&plan) {
+                Ok(()) => Ok(Some(plan)),
+                Err(err) => Err((key, err)),
+            }
+        })
+        .await;
+        match outcome {
+            Ok(Ok(Some(plan))) => {
+                info!(
+                    target: "neo::upgrade",
+                    target_version = %plan.target_version,
+                    apply_at_height = ?plan.apply_at_height,
+                    current_height,
+                    "staged upgrade trigger reached; beginning graceful drain and live swap"
+                );
+                return;
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err((key, err))) => {
+                warn!(
+                    target: "neo::upgrade",
+                    error = %err,
+                    "ignoring staged upgrade plan that failed SHA-256 verification (will retry only if plan changes)"
+                );
+                last_rejected = Some(key);
+            }
+            Err(err) => {
+                warn!(target: "neo::upgrade", error = %err, "upgrade plan watcher task failed");
+            }
         }
-    } else {
-        wait_for_shutdown_signal().await;
+    }
+}
+
+pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super::StartupOutcome> {
+    let upgrade_triggered = match (ctx.live_stop_height, ctx.upgrade_watch_dir.clone()) {
+        (Some(stop_height), Some(upgrade_dir)) => {
+            tokio::select! {
+                () = wait_for_shutdown_signal() => false,
+                () = wait_for_live_stop_height(ctx.system.clone(), stop_height) => false,
+                () = wait_for_staged_upgrade_plan(ctx.system.clone(), upgrade_dir) => true,
+            }
+        }
+        (Some(stop_height), None) => {
+            tokio::select! {
+                () = wait_for_shutdown_signal() => false,
+                () = wait_for_live_stop_height(ctx.system.clone(), stop_height) => false,
+            }
+        }
+        (None, Some(upgrade_dir)) => {
+            tokio::select! {
+                () = wait_for_shutdown_signal() => false,
+                () = wait_for_staged_upgrade_plan(ctx.system.clone(), upgrade_dir) => true,
+            }
+        }
+        (None, None) => {
+            wait_for_shutdown_signal().await;
+            false
+        }
+    };
+
+    // 0. Graceful load-balancer drain window: flip `/healthz` and `/readyz` to
+    // 503 immediately while keeping `/live` at 200 OK and RPC serving in-flight
+    // requests so active-active HA clusters shift traffic with zero drops.
+    ctx.system.set_draining(true);
+    if let Some(health) = ctx.health_state.as_ref() {
+        health.write().await.is_draining = true;
+    }
+    let drain_grace_usec = ctx
+        .shutdown_drain_secs
+        .saturating_add(90)
+        .saturating_mul(1_000_000);
+    super::super::signal::notify_systemd(&format!(
+        "STOPPING=1\nEXTEND_TIMEOUT_USEC={drain_grace_usec}"
+    ));
+    if ctx.shutdown_drain_secs > 0 {
+        info!(
+            target: "neo",
+            drain_secs = ctx.shutdown_drain_secs,
+            upgrade_triggered,
+            "entering graceful load-balancer drain window (/healthz and /readyz now 503; RPC stays live for in-flight traffic)"
+        );
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_secs(ctx.shutdown_drain_secs)) => {}
+            () = wait_for_shutdown_signal() => {
+                warn!(target: "neo", "second shutdown signal received; skipping remaining drain window");
+            }
+        }
     }
 
-    // 1. Flip readiness to 503 immediately and extend systemd watchdog grace.
+    // 1. Flip liveness/shutdown state after LB drain completes.
     if let Some(health) = ctx.health_state.as_ref() {
         health.write().await.is_shutting_down = true;
     }
-    super::super::signal::notify_systemd("STOPPING=1\nEXTEND_TIMEOUT_USEC=90000000");
 
     // 2. Stop consensus and oracle producers before draining external listeners.
     if let Ok(Some(controller)) = ctx
@@ -352,8 +454,21 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
     let shutdown_result =
         tokio::time::timeout(std::time::Duration::from_secs(60), ctx.system.shutdown()).await;
 
-    // 6. Flush storage, state store, application logs, and token tracker.
+    // 6. Shut down Stage-B async MPT pipeline and flush all stores durably.
     info!(target: "neo", "flushing storage after actor shutdown");
+    if let Some(handlers) = system_for_tip.state_commit_handlers() {
+        if handlers.is_async_pipeline_enabled()
+            && let Err(err) = handlers.shutdown_async_pipeline(std::time::Duration::from_secs(30))
+        {
+            warn!(target: "neo", %err, "failed shutting down async MPT pipeline during shutdown");
+        }
+        if let Err(err) = handlers.sync_flat_history() {
+            warn!(target: "neo", %err, "failed syncing flat history store during shutdown");
+        }
+    }
+    if let Err(err) = system_for_tip.state_reads().try_flush_durable() {
+        warn!(target: "neo", %err, "failed flushing state-reads store during shutdown");
+    }
     store.flush();
     if let Some(state_store) = state_store {
         state_store.flush();
@@ -407,6 +522,10 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
     if let Some(dir) = ctx.storage_dir {
         crate::ops::crash_recovery::clear_running_lock(dir);
     }
-    info!(target: "neo", "shutdown complete");
-    Ok(())
+    info!(target: "neo", upgrade_triggered, "shutdown complete");
+    Ok(if upgrade_triggered {
+        super::StartupOutcome::UpgradeSwap
+    } else {
+        super::StartupOutcome::CleanExit
+    })
 }

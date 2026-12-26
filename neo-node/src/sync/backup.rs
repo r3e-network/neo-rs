@@ -78,6 +78,24 @@ pub(crate) fn create_backup(
     target: &Path,
 ) -> Result<BackupReport, String> {
     let target = absolute_target(target)?;
+    if let Some(storage_str) = storage_path {
+        let storage_abs = absolute_target(Path::new(storage_str))?;
+        let resolved_storage = fs::canonicalize(&storage_abs).unwrap_or(storage_abs);
+        let resolved_target = target
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .and_then(|parent| target.file_name().map(|name| parent.join(name)))
+            .unwrap_or_else(|| target.clone());
+        if resolved_target.starts_with(&resolved_storage)
+            || resolved_storage.starts_with(&resolved_target)
+        {
+            return Err(format!(
+                "backup target {} must not overlap active storage directory {}",
+                target.display(),
+                resolved_storage.display()
+            ));
+        }
+    }
     if target.exists() {
         return Err(format!(
             "backup target {} already exists; a backup is never merged into an existing directory",
@@ -114,11 +132,24 @@ pub(crate) fn create_backup(
     };
     let height_at_end = system.current_block_index();
 
+    // Flush any live FlatHistoryStore before snapshotting sidecar files so
+    // `history_head.meta` and segment/index files are durable and consistent.
+    if let Some(handlers) = system.state_commit_handlers()
+        && let Some(history) = handlers.flat_history()
+        && let Err(err) = history.sync_durable()
+    {
+        let _ = fs::remove_dir_all(target);
+        return Err(format!(
+            "failed to flush flat history before backup sidecar copy: {err}"
+        ));
+    }
+
     let primary = primary_store(&stores, storage_path);
     if let Some((_, primary_path)) = primary
         && let Err(err) = copy_store_side_files(storage_path, primary_path)
     {
-        warn!(target: "neo", error = %err, "storage marker and journal sidecar files were not fully copied");
+        let _ = fs::remove_dir_all(target);
+        return Err(err);
     }
 
     let mut fields = manifest_fields(
@@ -469,6 +500,17 @@ pub(crate) fn read_manifest(
     Ok(fields)
 }
 
+fn validate_store_name(name: &str) -> Result<(), String> {
+    let mut components = Path::new(name).components();
+    let Some(std::path::Component::Normal(_)) = components.next() else {
+        return Err(format!("unsafe store name in backup manifest: '{name}'"));
+    };
+    if components.next().is_some() || name.contains('/') || name.contains('\\') {
+        return Err(format!("unsafe store name in backup manifest: '{name}'"));
+    }
+    Ok(())
+}
+
 /// Validates a backup directory's manifest, MDBX database presence, and every
 /// recorded `sha256.*` file checksum. Returns the number of verified files.
 pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
@@ -490,7 +532,9 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
         .map(String::as_str)
         .filter(|s| !s.is_empty());
 
+    let mut required_mdbx_keys = Vec::new();
     for name in stores_raw.split(',').filter(|s| !s.is_empty()) {
+        validate_store_name(name)?;
         let store_dir = backup_dir.join(name);
         if !store_dir.is_dir() {
             return Err(format!(
@@ -498,21 +542,35 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
                 store_dir.display()
             ));
         }
-        if primary.is_none_or(|p| p == name) && !store_dir.join("mdbx.dat").is_file() {
-            return Err(format!(
-                "backup store '{}' is missing mdbx.dat at {}",
-                name,
-                store_dir.display()
-            ));
+        if primary.is_none_or(|p| p == name) {
+            if !store_dir.join("mdbx.dat").is_file() {
+                return Err(format!(
+                    "backup store '{}' is missing mdbx.dat at {}",
+                    name,
+                    store_dir.display()
+                ));
+            }
+            required_mdbx_keys.push(format!("sha256.{name}/mdbx.dat"));
+        } else if store_dir.join("mdbx.dat").is_file() {
+            required_mdbx_keys.push(format!("sha256.{name}/mdbx.dat"));
         }
     }
 
     let mut verified = 0usize;
+    let mut verified_keys = std::collections::HashSet::new();
     for (key, expected_hex) in &fields {
         let Some(rel) = key.strip_prefix("sha256.") else {
             continue;
         };
-        if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
+        let mut has_component = false;
+        let is_safe_rel = !rel.is_empty()
+            && !rel.contains('\\')
+            && Path::new(rel).components().all(|c| {
+                has_component = true;
+                matches!(c, std::path::Component::Normal(_))
+            })
+            && has_component;
+        if !is_safe_rel {
             return Err(format!("unsafe path in backup checksum key '{key}'"));
         }
         let file_path = backup_dir.join(rel);
@@ -529,7 +587,18 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
                 file_path.display()
             ));
         }
+        verified_keys.insert(key.as_str());
         verified += 1;
+    }
+    if verified == 0 {
+        return Err("backup manifest contains no sha256.* checksum entries".to_string());
+    }
+    for required in &required_mdbx_keys {
+        if !verified_keys.contains(required.as_str()) {
+            return Err(format!(
+                "backup manifest is missing required checksum entry '{required}'"
+            ));
+        }
     }
     Ok(verified)
 }
@@ -597,6 +666,7 @@ pub(crate) fn restore_backup(
 
     let mut plan = Vec::new();
     for name in stores_raw.split(',').filter(|s| !s.is_empty()) {
+        validate_store_name(name)?;
         let orig = fields
             .get(&format!("store.{name}"))
             .ok_or_else(|| format!("manifest missing original path for store '{name}'"))?;
@@ -653,8 +723,15 @@ pub(crate) fn restore_backup(
         } else {
             None
         };
-        copy_dir_recursive(&src, &dst)
-            .map_err(|err| format!("failed to restore store '{name}': {err}"))?;
+        if let Err(err) = copy_dir_recursive(&src, &dst) {
+            // Roll back partial destination and restore previous live store directory
+            // so ENOSPC/I/O failures never leave a half-copied store in place.
+            let _ = fs::remove_dir_all(&dst);
+            if let Some(ref old_dir) = backup_existing {
+                let _ = fs::rename(old_dir, &dst);
+            }
+            return Err(format!("failed to restore store '{name}': {err}"));
+        }
         if let Some(old_dir) = backup_existing
             && let Ok(entries) = fs::read_dir(&old_dir)
         {

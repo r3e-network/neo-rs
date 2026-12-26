@@ -87,7 +87,7 @@ pub(crate) async fn maybe_enable_hsm_wallet(
         if let Some(provider) = wallet_provider {
             provider.set_wallet(Some(wallet_arc.clone()));
         }
-        if !cli.rpc_hardened
+        if !crate::startup::cli::rpc_wallet_disabled(cli)
             && let Some(server) = rpc_server
         {
             server.write().set_wallet(Some(wallet_arc));
@@ -114,9 +114,16 @@ pub(crate) fn read_labeled_secret_file(
     path: &std::path::Path,
     label: &str,
 ) -> Result<zeroize::Zeroizing<String>> {
+    use std::io::Read as _;
     use zeroize::Zeroizing;
-    let meta = std::fs::metadata(path)
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open {label} {}", path.display()))?;
+    let meta = file
+        .metadata()
         .with_context(|| format!("failed to stat {label} {}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("{label} {} must be a regular file", path.display());
+    }
     if meta.len() > MAX_CREDENTIAL_FILE_BYTES {
         anyhow::bail!(
             "{label} {} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
@@ -124,9 +131,19 @@ pub(crate) fn read_labeled_secret_file(
         );
     }
     refuse_insecure_secret_file_permissions(path, &meta, label)?;
+    let mut raw_bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .with_context(|| format!("failed to read {label} {}", path.display()))?;
+    if raw_bytes.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        anyhow::bail!(
+            "{label} {} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
+            path.display()
+        );
+    }
     let raw = Zeroizing::new(
-        std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read {label} {}", path.display()))?,
+        String::from_utf8(std::mem::take(&mut *raw_bytes))
+            .with_context(|| format!("{label} {} is not valid UTF-8", path.display()))?,
     );
     let trimmed = raw
         .strip_suffix("\r\n")
@@ -210,11 +227,8 @@ pub(crate) fn resolve_wallet_config(
         // $CREDENTIALS_DIRECTORY/neo_wallet_password, or NEO_WALLET_PASSWORD
         // instead of persisting a secret to disk.
         let cli_password = resolve_cli_or_systemd_password(cli)?;
-        let password = node_config
-            .unlock_wallet
-            .password
-            .clone()
-            .or(cli_password)
+        let password = cli_password
+            .or_else(|| node_config.unlock_wallet.password.clone())
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "unlock_wallet.password must be set when enabled (or provided \
@@ -256,13 +270,13 @@ pub(crate) fn maybe_open_wallet(
     if let Some(provider) = wallet_provider {
         provider.set_wallet(Some(wallet_arc.clone()));
     }
-    if !cli.rpc_hardened
+    if !crate::startup::cli::rpc_wallet_disabled(cli)
         && let Some(server) = rpc_server
     {
         server.write().set_wallet(Some(wallet_arc.clone()));
     }
 
-    if !cli.rpc_hardened && rpc_server.is_some() {
+    if !crate::startup::cli::rpc_wallet_disabled(cli) && rpc_server.is_some() {
         info!(
             target: "neo",
             path = %wallet_path.display(),

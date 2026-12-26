@@ -12,6 +12,11 @@ pub(crate) struct NodeMetrics {
     pub(crate) local_root_index: Option<u64>,
     pub(crate) validated_root_index: Option<u64>,
     pub(crate) deferred_pending: Option<u64>,
+    pub(crate) application_logs_height: Option<u64>,
+    pub(crate) application_logs_errors: Option<u64>,
+    pub(crate) tokens_tracker_height: Option<u64>,
+    pub(crate) tokens_tracker_errors: Option<u64>,
+    pub(crate) tracked_local_txs: u64,
 }
 
 /// Simple telemetry collector for node metrics
@@ -39,6 +44,7 @@ pub(crate) struct Telemetry {
     securesign_duration_ms_sum: AtomicU64,
     securesign_last_duration_ms: AtomicU64,
     securesign_keepalive_ok: std::sync::atomic::AtomicBool,
+    mempool_rebroadcasts_total: AtomicU64,
 }
 
 impl Telemetry {
@@ -67,7 +73,13 @@ impl Telemetry {
             securesign_duration_ms_sum: AtomicU64::new(0),
             securesign_last_duration_ms: AtomicU64::new(0),
             securesign_keepalive_ok: std::sync::atomic::AtomicBool::new(false),
+            mempool_rebroadcasts_total: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn record_mempool_rebroadcast(&self, count: u64) {
+        self.mempool_rebroadcasts_total
+            .fetch_add(count, Ordering::Relaxed);
     }
 
     pub(crate) fn record_consensus_commit(&self, block_index: u32, view: u8, now_unix_secs: u64) {
@@ -266,6 +278,49 @@ neo_mdbx_num_readers {num_r}\n"
 neo_deferred_relay_pending {pending}\n"
             ));
         }
+        if let Some(app_h) = node.application_logs_height {
+            let _ = writeln!(
+                text,
+                "\n# HELP neo_application_logs_height Highest block height durably indexed by ApplicationLogs\n\
+# TYPE neo_application_logs_height gauge\n\
+neo_application_logs_height {app_h}"
+            );
+        }
+        if let Some(app_errs) = node.application_logs_errors {
+            let _ = writeln!(
+                text,
+                "\n# HELP neo_application_logs_errors_total Total ApplicationLogs handler errors or panics since startup\n\
+# TYPE neo_application_logs_errors_total counter\n\
+neo_application_logs_errors_total {app_errs}"
+            );
+        }
+        if let Some(tok_h) = node.tokens_tracker_height {
+            let _ = writeln!(
+                text,
+                "\n# HELP neo_tokens_tracker_height Highest block height indexed by TokensTracker\n\
+# TYPE neo_tokens_tracker_height gauge\n\
+neo_tokens_tracker_height {tok_h}"
+            );
+        }
+        if let Some(tok_errs) = node.tokens_tracker_errors {
+            let _ = writeln!(
+                text,
+                "\n# HELP neo_tokens_tracker_errors_total Total TokensTracker handler errors or panics since startup\n\
+# TYPE neo_tokens_tracker_errors_total counter\n\
+neo_tokens_tracker_errors_total {tok_errs}"
+            );
+        }
+        let rebroadcasts = self.mempool_rebroadcasts_total.load(Ordering::Relaxed);
+        let tracked_local = node.tracked_local_txs;
+        let _ = writeln!(
+            text,
+            "\n# HELP neo_mempool_tracked_local_txs Locally submitted pending transactions tracked for automatic rebroadcast\n\
+# TYPE neo_mempool_tracked_local_txs gauge\n\
+neo_mempool_tracked_local_txs {tracked_local}\n\
+\n# HELP neo_mempool_rebroadcasts_total Total periodic Inv(Transaction) rebroadcasts emitted for locally submitted pending transactions\n\
+# TYPE neo_mempool_rebroadcasts_total counter\n\
+neo_mempool_rebroadcasts_total {rebroadcasts}"
+        );
         let commits = self.consensus_commits_total.load(Ordering::Relaxed);
         let last_commit = self.consensus_last_commit_unix_secs.load(Ordering::Relaxed);
         let proposals = self
@@ -366,6 +421,11 @@ mod tests {
                 local_root_index: Some(u64::from(block - 2)),
                 validated_root_index: Some(u64::from(block - 5)),
                 deferred_pending: Some(u64::from(block - 3)),
+                application_logs_height: None,
+                application_logs_errors: None,
+                tokens_tracker_height: None,
+                tokens_tracker_errors: None,
+                tracked_local_txs: 0,
             });
         };
         publish(100);

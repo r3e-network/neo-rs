@@ -69,9 +69,18 @@ async fn shut_down(system: Arc<NeoSystem>, tail: &'static str) -> Result<()> {
         .context(format!("failed to shut down NeoSystem {tail}"))
 }
 
-pub(crate) async fn run(cli: NodeCli) -> Result<()> {
+/// Terminal lifecycle outcome returned by [`run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupOutcome {
+    /// Normal graceful shutdown (exit code `0`).
+    CleanExit,
+    /// Graceful drain & flush completed for a staged binary swap (exit code `75`).
+    UpgradeSwap,
+}
+
+pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
     if handle_offline_cli_commands(&cli).await? {
-        return Ok(());
+        return Ok(StartupOutcome::CleanExit);
     }
 
     let live_stop_height =
@@ -84,6 +93,11 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         (None, Some(path)) => NodeConfig::load(path)?,
         (None, None) => NodeConfig::built_in_profile("mainnet")?,
     };
+    if cli.rpc_hardened && cli.rpc_exchange {
+        anyhow::bail!(
+            "--rpc-hardened and --rpc-exchange are mutually exclusive; choose one RPC profile"
+        );
+    }
     apply_cli_overrides(&cli, &mut node_config);
     apply_rpc_secret_files(&cli, &mut node_config)?;
 
@@ -135,12 +149,18 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     let read_only_storage = node_config.storage.read_only.unwrap_or(false);
 
     let has_cli_wallet = cli_supplies_wallet(&cli);
+    if cli.rpc_exchange && (has_cli_wallet || node_config.unlock_wallet.is_active) {
+        anyhow::bail!(
+            "--rpc-exchange enforces a zero-wallet custody node; remove --wallet / --hsm / \
+             [unlock_wallet] is_active = true so private keys remain strictly in external HSM/MPC"
+        );
+    }
     validate_node_config_with_wallet(
         &node_config,
         storage_path.as_deref(),
         backend_name.as_deref(),
         &protocol_settings,
-        cli.rpc_hardened,
+        cli.rpc_hardened || cli.rpc_exchange,
         has_cli_wallet,
     )?;
 
@@ -151,7 +171,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         read_only_storage,
         &protocol_settings,
     )? {
-        return Ok(());
+        return Ok(StartupOutcome::CleanExit);
     }
 
     log_startup_banner(
@@ -279,13 +299,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         );
     }
 
-    if let Some(mode) = cli.execution_mode.as_deref() {
-        node_config.execution.mode = mode.to_string();
-    }
-    if cli.execution_serial {
-        node_config.execution.parallel_enabled = false;
-    }
-
     let system = initialize_neo_system(
         &node_config,
         &protocol_settings,
@@ -410,7 +423,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         persistent_storage_dir.clone(),
         node_flight_recorder,
         Arc::clone(&crash_height_atomic),
-        crash_fatal_flag,
+        Arc::clone(&crash_fatal_flag),
     );
 
     #[cfg(feature = "ai-diagnostics")]
@@ -526,6 +539,16 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         }
     }
 
+    if crate::sync::ncsp::has_incomplete_ncsp_import(&system.store())
+        && !importing_ncsp
+        && !fast_sync_requested
+    {
+        anyhow::bail!(
+            "storage contains an incomplete or cryptographically rejected NCSP v3 import; \
+             wipe --storage or re-run with --import-ncsp / --fast-sync before booting"
+        );
+    }
+
     system
         .persist_genesis_if_absent()
         .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -546,7 +569,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     )
     .await?
     {
-        return Ok(());
+        return Ok(StartupOutcome::CleanExit);
     }
 
     crate::ops::memory_guard::spawn_memory_pressure_monitor(&background_tasks, rss_budget_bytes);
@@ -561,6 +584,13 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         state_verifier_is_temporary,
     )
     .await?;
+
+    if crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
+        anyhow::bail!(
+            "storage still contains an incomplete NCSP v3 import after bootstrap; \
+             refusing to enter live P2P/RPC mode"
+        );
+    }
 
     if state_verifier_is_temporary && let Some(handlers) = system.state_commit_handlers() {
         // Silence the temporary bootstrap MPT verifier before joining P2P so a
@@ -588,7 +618,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             .shutdown(std::time::Duration::from_secs(5))
             .await;
         shut_down(Arc::clone(&system), "after bootstrap import").await?;
-        return Ok(());
+        return Ok(StartupOutcome::CleanExit);
     }
 
     let oracle_service = maybe_enable_oracle_service(&node_config, &protocol_settings, &system)
@@ -734,6 +764,12 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         storage_path.clone(),
         health_state.clone(),
         Some(Arc::clone(&crash_height_atomic)),
+        Some(Arc::clone(&crash_fatal_flag)),
+    );
+    super::health_metrics::spawn_local_tx_rebroadcaster_if_enabled(
+        &background_tasks,
+        &node_config,
+        system.clone(),
     );
 
     // Web admin console: opt-in via --admin-port / NEO_ADMIN_PORT. The facts
@@ -820,8 +856,14 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     super::signal::spawn_systemd_watchdog(&background_tasks);
     info!(target: "neo", "node running, press Ctrl+C to stop");
 
+    let upgrade_watch_dir = (std::env::var_os(crate::ops::supervisor::SUPERVISED_CHILD_ENV)
+        .is_some())
+    .then(|| crate::ops::upgrade::resolve_upgrade_dir(cli.upgrade_dir.as_deref(), None));
+
     wait_and_shutdown(ShutdownContext {
         live_stop_height,
+        shutdown_drain_secs: cli.shutdown_drain_secs,
+        upgrade_watch_dir,
         node_config: &node_config,
         storage_dir: persistent_storage_dir.as_deref(),
         system,

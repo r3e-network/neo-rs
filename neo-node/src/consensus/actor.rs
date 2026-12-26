@@ -384,9 +384,10 @@ impl ConsensusActor {
 
     fn on_persist_completed(&mut self, block: Block) {
         let now_inst = std::time::Instant::now();
-        let duration_us = self
-            .last_persist_instant
-            .map_or(0, |prev| prev.elapsed().as_micros() as u64);
+        // Record actual persistence execution latency rather than the ~15s inter-block
+        // interval (measuring inter-block elapsed time triggered a slow-block flight-recorder
+        // snapshot fsync on every single normal block).
+        let duration_us = self.system.execution_stats().last_block_persist_us();
         self.last_persist_instant = Some(now_inst);
         let next_index = block.index().saturating_add(1);
         let hash = block.hash();
@@ -486,6 +487,9 @@ impl ConsensusActor {
                 {
                     return;
                 }
+                if !self.check_shadow_canary(block_index).await {
+                    return;
+                }
                 if !self.authorize_block_commit(&block_data) {
                     return;
                 }
@@ -516,47 +520,101 @@ impl ConsensusActor {
         }
     }
 
-    pub(super) async fn broadcast_consensus_message(&mut self, payload: ConsensusPayload) {
-        if !self.authorize_consensus_payload(&payload) {
-            return;
-        }
-        if matches!(
-            payload.message_type,
-            ConsensusMessageType::PrepareRequest | ConsensusMessageType::Commit
-        ) {
-            match self.shadow_canary.as_ref() {
-                Err(err) => {
+    async fn check_shadow_canary(&self, block_index: u32) -> bool {
+        match self.shadow_canary.as_ref() {
+            Err(err) => {
+                tracing::error!(
+                    target: "neo::consensus",
+                    error = %err,
+                    block_index,
+                    "shadow canary guard unavailable; withholding dBFT broadcast/commit"
+                );
+                false
+            }
+            Ok(Some(canary)) => {
+                if block_index > 0
+                    && let Some(prev_hash) = self.current_prev_hash
+                    && let Err(err) = canary.verify_block_hash(block_index - 1, &prev_hash).await
+                {
                     tracing::error!(
                         target: "neo::consensus",
                         error = %err,
-                        block_index = payload.block_index,
-                        "shadow canary guard unavailable; withholding dBFT broadcast"
+                        block_index,
+                        "shadow canary check failed; withholding dBFT broadcast/commit"
                     );
-                    return;
+                    return false;
                 }
-                Ok(Some(canary)) => {
-                    if payload.block_index > 0
-                        && let Some(prev_hash) = self.current_prev_hash
-                        && let Err(err) = canary
-                            .verify_block_hash(payload.block_index - 1, &prev_hash)
-                            .await
-                    {
-                        tracing::error!(
-                            target: "neo::consensus",
-                            error = %err,
-                            block_index = payload.block_index,
-                            "shadow canary check failed; withholding dBFT broadcast"
-                        );
-                        return;
-                    }
-                }
-                Ok(None) => {}
+                true
             }
+            Ok(None) => true,
+        }
+    }
+
+    pub(super) async fn broadcast_consensus_message(&mut self, payload: ConsensusPayload) {
+        if matches!(
+            payload.message_type,
+            ConsensusMessageType::PrepareRequest
+                | ConsensusMessageType::Commit
+                | ConsensusMessageType::RecoveryMessage
+        ) && !self.check_shadow_canary(payload.block_index).await
+        {
+            return;
+        }
+        if !self.authorize_consensus_payload(&payload) {
+            return;
         }
 
         let Some(extensible) = self.build_extensible_payload(&payload) else {
             return;
         };
+
+        // Before broadcasting a Primary PrepareRequest containing sealed TEE privacy
+        // transactions, publish their revealed bodies into the standard verified pool
+        // so fast non-TEE backups sending immediate GetData(Transaction) never race
+        // against missing bodies and trigger ChangeView(TxNotFound).
+        let mut prepare_reveal_public_hashes = Vec::new();
+        let mut prepare_reveal_txs = Vec::new();
+        if payload.message_type == neo_consensus::ConsensusMessageType::PrepareRequest
+            && let Ok(req) = neo_consensus::messages::PrepareRequestMessage::deserialize_body(
+                &payload.data,
+                payload.block_index,
+                payload.view_number,
+                payload.validator_index,
+            )
+            && !req.transaction_hashes.is_empty()
+        {
+            {
+                let pool = self.system.mempool();
+                let pool_guard = pool.lock();
+                for hash in req.transaction_hashes {
+                    if pool_guard.contains_key(&hash) {
+                        prepare_reveal_public_hashes.push(hash);
+                    } else if let Some(tx) = self.proposal_transactions.get(&hash) {
+                        prepare_reveal_txs.push(tx.clone());
+                    } else {
+                        prepare_reveal_public_hashes.push(hash);
+                    }
+                }
+            }
+            if !prepare_reveal_txs.is_empty() {
+                let store_cache = self.system.store_cache();
+                let snapshot = store_cache.data_cache();
+                let settings = self.system.settings();
+                let pool = self.system.mempool();
+                let mut pool_guard = pool.lock();
+                for tx in &prepare_reveal_txs {
+                    let res = pool_guard.try_add_preverified(tx.clone(), snapshot, settings);
+                    if res != neo_execution::ledger::VerifyResult::Succeed {
+                        warn!(
+                            target: "neo::consensus",
+                            tx_hash = %tx.hash(),
+                            result = ?res,
+                            "revealed privacy transaction was not inserted into standard pool"
+                        );
+                    }
+                }
+            }
+        }
 
         if let Err(err) = self
             .system
@@ -585,56 +643,9 @@ impl ConsensusActor {
             _ => {}
         }
 
-        if payload.message_type == neo_consensus::ConsensusMessageType::PrepareRequest
-            && let Ok(req) = neo_consensus::messages::PrepareRequestMessage::deserialize_body(
-                &payload.data,
-                payload.block_index,
-                payload.view_number,
-                payload.validator_index,
-            )
-            && !req.transaction_hashes.is_empty()
-        {
-            // Transactions proposed from the isolated TEE privacy mempool are absent
-            // from the public MemoryPool / RelayCache. Push their revealed bodies
-            // directly when broadcasting PrepareRequest so backups do not deadlock
-            // waiting on GetData(Transaction) and ChangeView(TxNotFound).
-            let mut public_hashes = Vec::with_capacity(req.transaction_hashes.len());
-            let mut reveal_txs = Vec::new();
-            {
-                let pool = self.system.mempool();
-                let pool_guard = pool.lock();
-                for hash in req.transaction_hashes {
-                    if pool_guard.contains_key(&hash) {
-                        public_hashes.push(hash);
-                    } else if let Some(tx) = self.proposal_transactions.get(&hash) {
-                        reveal_txs.push(tx.clone());
-                    } else {
-                        public_hashes.push(hash);
-                    }
-                }
-            }
-            if !reveal_txs.is_empty() {
-                // Once Primary has signed PrepareRequest, transaction order is locked:
-                // publish the revealed transactions into the standard verified pool so
-                // normal non-TEE validators can also satisfy late GetData(Transaction)
-                // requests over the standard Neo N3 P2P protocol.
-                let store_cache = self.system.store_cache();
-                let snapshot = store_cache.data_cache();
-                let settings = self.system.settings();
-                let pool = self.system.mempool();
-                let mut pool_guard = pool.lock();
-                for tx in &reveal_txs {
-                    let res = pool_guard.try_add_preverified(tx.clone(), snapshot, settings);
-                    if res != neo_execution::ledger::VerifyResult::Succeed {
-                        warn!(
-                            target: "neo::consensus",
-                            tx_hash = %tx.hash(),
-                            result = ?res,
-                            "revealed privacy transaction was not inserted into standard pool"
-                        );
-                    }
-                }
-            }
+        if !prepare_reveal_txs.is_empty() || !prepare_reveal_public_hashes.is_empty() {
+            let public_hashes = prepare_reveal_public_hashes;
+            let reveal_txs = prepare_reveal_txs;
             #[cfg(feature = "tee")]
             if let Some(runtime) = crate::keystore::tee_integration::active_runtime()
                 && runtime.privacy_enabled()
@@ -707,7 +718,18 @@ impl ConsensusActor {
                 res = persist_rx.recv() => match res {
                     Ok(message) => self.on_persist_completed((*message.block).clone()),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(target: "neo::consensus", skipped, "consensus persist_completed receiver lagged");
+                        warn!(
+                            target: "neo::consensus",
+                            skipped,
+                            "consensus persist_completed receiver lagged; checking chain tip to re-anchor"
+                        );
+                        let expected_next = self.system.current_block_index().saturating_add(1);
+                        if self
+                            .current_block_index
+                            .is_none_or(|cur| cur < expected_next)
+                        {
+                            self.start_from_chain();
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },

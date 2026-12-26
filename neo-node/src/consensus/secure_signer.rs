@@ -1,15 +1,18 @@
 //! SecureSign (workload-HMAC gRPC) bridge for dBFT consensus signing.
 
+use super::controller::{WalletConsensusSigner, run_blocking_wait};
 use crate::config::DbftRemoteSignerSection;
 use neo_consensus::{ConsensusError, ConsensusResult, ConsensusSignContext, ConsensusSigner};
-use neo_cryptography::{ECCurve, ECPoint, Hex};
+use neo_cryptography::{Crypto, ECCurve, ECPoint, Hex};
 use neo_execution::contract::Contract;
 use neo_keystore::securesign::{
     BlockSignFields, SecureSignClientConfig, SecureSignWorkloadClient, WorkloadIdentity,
     extensible_sign_data, extensible_unsigned,
 };
+use neo_keystore::signing::DoubleSignGuard;
 use neo_primitives::UInt160;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -30,6 +33,7 @@ pub(super) struct SecureSignGrpcConsensusSigner {
     script_hash: UInt160,
     timeout: Duration,
     tx: std::sync::mpsc::Sender<(SecureSignJob, SignReply)>,
+    watermark: Option<Arc<DoubleSignGuard>>,
 }
 
 enum SecureSignJob {
@@ -228,7 +232,13 @@ impl SecureSignGrpcConsensusSigner {
             script_hash,
             timeout,
             tx,
+            watermark: None,
         })
+    }
+
+    pub(super) fn with_watermark(mut self, guard: Arc<DoubleSignGuard>) -> Self {
+        self.watermark = Some(guard);
+        self
     }
 }
 
@@ -310,15 +320,25 @@ impl ConsensusSigner for SecureSignGrpcConsensusSigner {
             }
         };
 
+        if let Some(ref guard) = self.watermark
+            && let Some(slot) = WalletConsensusSigner::watermark_slot(self.network, context)
+        {
+            let digest = Crypto::sha256(data);
+            guard.check_and_record(slot, digest).map_err(|err| {
+                ConsensusError::state_error(format!(
+                    "dBFT double-sign protection refused remote SecureSign for {script_hash}: {err}"
+                ))
+            })?;
+        }
+
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         self.tx
             .send((job, reply_tx))
             .map_err(|_| ConsensusError::state_error("SecureSign worker thread terminated"))?;
-        reply_rx
-            .recv_timeout(self.timeout + Duration::from_secs(2))
-            .map_err(|_| {
-                ConsensusError::state_error("SecureSign signing timed out or worker dropped reply")
-            })?
+        let wait_timeout = self.timeout + Duration::from_secs(2);
+        run_blocking_wait(|| reply_rx.recv_timeout(wait_timeout)).map_err(|_| {
+            ConsensusError::state_error("SecureSign signing timed out or worker dropped reply")
+        })?
     }
 }
 
@@ -344,6 +364,7 @@ mod tests {
                 script_hash,
                 timeout: Duration::from_millis(100),
                 tx,
+                watermark: None,
             },
             rx,
             script_hash,

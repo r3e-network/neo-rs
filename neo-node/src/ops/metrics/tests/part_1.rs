@@ -30,6 +30,11 @@ fn update_metrics_exports_prometheus_format() {
         local_root_index: Some(99),
         validated_root_index: Some(98),
         deferred_pending: Some(9),
+        application_logs_height: None,
+        application_logs_errors: None,
+        tokens_tracker_height: None,
+        tokens_tracker_errors: None,
+        tracked_local_txs: 0,
     };
     update_node_metrics(sample);
     let exported = gather_prometheus();

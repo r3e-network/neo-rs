@@ -34,9 +34,43 @@ const HARDENED_DISABLED_METHODS: &[&str] = &[
     "sendmany",
     "canceltransaction",
     "sendrawtransaction",
+    "relay",
+    "submitblock",
+    "sign",
+    "signmsg",
     "startconsensus",
 ];
 
+/// RPC methods that `--rpc-exchange` adds to `rpc.disabled_methods`.
+///
+/// Disables all node-side wallet, signing, plugin-inspection, consensus, and
+/// block-submission methods while keeping `sendrawtransaction`,
+/// `calculatenetworkfee`, `invokescript`, `invokefunction`, and all read /
+/// indexer RPCs available for offline HSM/MPC exchange custody pipelines.
+const EXCHANGE_DISABLED_METHODS: &[&str] = &[
+    "openwallet",
+    "closewallet",
+    "listplugins",
+    "dumpprivkey",
+    "importprivkey",
+    "getnewaddress",
+    "getwalletbalance",
+    "getwalletunclaimedgas",
+    "listaddress",
+    "sendfrom",
+    "sendtoaddress",
+    "sendmany",
+    "canceltransaction",
+    "sign",
+    "signmsg",
+    "startconsensus",
+    "submitblock",
+];
+
+/// Returns `true` when CLI flags prohibit attaching any wallet to the RPC server.
+pub(crate) const fn rpc_wallet_disabled(cli: &NodeCli) -> bool {
+    cli.rpc_hardened || cli.rpc_exchange
+}
 /// Legacy memtable auto-tuning hook retained as a no-op now that
 /// `MDBX + StaticFiles` is the sole persistent storage backend.
 pub(crate) fn apply_import_memtable_default(
@@ -122,6 +156,9 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
             .allow_origins
             .clone_from(&cli.rpc_allow_origins);
     }
+    if !cli.rpc_allowed_ips.is_empty() {
+        node_config.rpc.allowed_ips.clone_from(&cli.rpc_allowed_ips);
+    }
     if !cli.rpc_disabled_methods.is_empty() {
         node_config
             .rpc
@@ -132,6 +169,7 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
         node_config.rpc.cors_enabled = Some(false);
         node_config.rpc.auth_enabled = true;
         node_config.rpc.allow_origins.clear();
+        node_config.rpc.wallet_directory = Some(String::new());
         let mut disabled = node_config.rpc.disabled_methods.clone();
         for &method in HARDENED_DISABLED_METHODS {
             if !disabled.iter().any(|m| m.eq_ignore_ascii_case(method)) {
@@ -140,19 +178,52 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
         }
         node_config.rpc.disabled_methods = disabled;
     }
-    if cli.fast_sync {
+    if cli.rpc_exchange {
+        node_config.rpc.cors_enabled = Some(false);
+        node_config.rpc.auth_enabled = true;
+        node_config.rpc.allow_origins.clear();
+        node_config.rpc.wallet_directory = Some(String::new());
+        let mut disabled = node_config.rpc.disabled_methods.clone();
+        for &method in EXCHANGE_DISABLED_METHODS {
+            if !disabled.iter().any(|m| m.eq_ignore_ascii_case(method)) {
+                disabled.push(method.to_string());
+            }
+        }
+        node_config.rpc.disabled_methods = disabled;
+    }
+    if cli.fast_sync && !cli.no_fast_sync {
         node_config.fast_sync.enabled = true;
     }
     if cli.no_fast_sync {
         node_config.fast_sync.auto = false;
         node_config.fast_sync.enabled = false;
     }
-    if let Some(url) = cli.fast_sync_url.as_deref() {
+    if !cli.no_fast_sync
+        && let Some(url) = cli.fast_sync_url.as_deref()
+    {
         let trimmed = url.trim();
         if !trimmed.is_empty() {
             node_config.fast_sync.url = Some(trimmed.to_string());
             node_config.fast_sync.enabled = true;
         }
+    }
+    if cli.state_root || cli.state_root_path.is_some() || cli.state_root_full_state {
+        let state = node_config
+            .state_service
+            .get_or_insert_with(Default::default);
+        state.enabled = true;
+        if let Some(path) = cli.state_root_path.as_ref() {
+            state.path = Some(path.to_string_lossy().to_string());
+        }
+        if cli.state_root_full_state {
+            state.full_state = Some(true);
+        }
+    }
+    if let Some(mode) = cli.execution_mode.as_deref() {
+        node_config.execution.mode = mode.to_string();
+    }
+    if cli.execution_serial {
+        node_config.execution.parallel_enabled = false;
     }
     if let Some(md5) = cli.fast_sync_md5.as_deref() {
         let trimmed = md5.trim();
@@ -225,10 +296,11 @@ pub(crate) fn apply_rpc_secret_files(cli: &NodeCli, node_config: &mut NodeConfig
 /// Returns deprecated plaintext secret flags present literally in `args`
 /// (ignoring values supplied safely via environment variables or credential files).
 pub(crate) fn detect_plaintext_cli_secret_flags(args: &[OsString]) -> Vec<&'static str> {
-    const FLAGS: [(&str, &str); 3] = [
+    const FLAGS: [(&str, &str); 4] = [
         ("--rpc-pass", "--rpc-pass-file"),
         ("--rpc-tls-cert-password", "--rpc-tls-cert-password-file"),
         ("--wallet-password", "--wallet-password-file"),
+        ("--admin-token", "NEO_ADMIN_TOKEN"),
     ];
     let mut found = Vec::new();
     for arg in args {
@@ -296,6 +368,49 @@ mod tests {
             unknown.is_empty(),
             "--rpc-hardened disables names that no RPC handler is registered under: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn exchange_disabled_methods_are_registrable_and_allow_sendrawtransaction() {
+        let registrable = registrable_rpc_methods();
+        let unknown: Vec<&str> = EXCHANGE_DISABLED_METHODS
+            .iter()
+            .copied()
+            .filter(|name| !registrable.contains(&name.to_ascii_lowercase()))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "--rpc-exchange disables names that no RPC handler is registered under: {unknown:?}"
+        );
+        assert!(
+            !EXCHANGE_DISABLED_METHODS
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("sendrawtransaction")),
+            "--rpc-exchange must keep sendrawtransaction enabled for offline HSM/MPC withdrawals"
+        );
+        assert!(
+            EXCHANGE_DISABLED_METHODS
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("openwallet"))
+                && EXCHANGE_DISABLED_METHODS
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case("signmsg")),
+            "--rpc-exchange must disable node-side wallet and signing RPCs"
+        );
+
+        let cli = NodeCli::parse_from([
+            "neo-node",
+            "--rpc-exchange",
+            "--rpc-allowed-ips",
+            "127.0.0.1,10.20.0.0/16",
+        ]);
+        let mut cfg = NodeConfig::default();
+        apply_cli_overrides(&cli, &mut cfg);
+        assert!(cfg.rpc.auth_enabled);
+        assert_eq!(cfg.rpc.cors_enabled, Some(false));
+        assert_eq!(cfg.rpc.wallet_directory.as_deref(), Some(""));
+        assert_eq!(cfg.rpc.allowed_ips, vec!["127.0.0.1", "10.20.0.0/16"]);
+        assert!(rpc_wallet_disabled(&cli));
     }
 
     #[test]

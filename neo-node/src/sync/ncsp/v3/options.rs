@@ -7,7 +7,8 @@ use super::hints::TokenHolderHint;
 pub(crate) struct ExportNcspV3Options {
     /// Cutoff height whose verified plain state + anchor window are embedded.
     pub(crate) cutoff_height: u32,
-    /// Final tip height to export (`tip_height > cutoff_height`).
+    /// Final tip height to export (`tip_height >= cutoff_height`; when equal,
+    /// exports a pure state-first `NCSP v3` snapshot with zero tail blocks).
     pub(crate) tip_height: u32,
     /// Optional wider ledger anchor window at `cutoff_height` (defaults to
     /// `MaxTraceableBlocks` at `cutoff_height`).

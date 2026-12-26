@@ -534,37 +534,20 @@ impl neo_rpc_server::mcp::McpAiOpsBridge for NodeMcpAiOpsBridge {
         let parsed: neo_probe::ai_agent::DefenseProposal = serde_json::from_value(proposal)
             .map_err(|err| format!("invalid defense proposal: {err}"))?;
         let rt = Arc::clone(&self.runtime);
-        let outcome = std::thread::scope(|s| {
-            s.spawn(move || {
-                let tokio_rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|err| format!("failed to build proposal runtime: {err}"))?;
-                tokio_rt
-                    .block_on(rt.submit_defense_proposal(parsed))
-                    .map_err(|rej| format!("{}: {}", rej.code, rej.reason))
-            })
-            .join()
-            .map_err(|_| "defense proposal worker panicked".to_owned())?
+        let outcome = run_async_bridge(async move {
+            rt.submit_defense_proposal(parsed)
+                .await
+                .map_err(|rej| format!("{}: {}", rej.code, rej.reason))
         })?;
         serde_json::to_value(outcome).map_err(|err| format!("serialization error: {err}"))
     }
 
     fn diagnose_node(&self) -> serde_json::Value {
         let rt = Arc::clone(&self.runtime);
-        std::thread::scope(|s| {
-            s.spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()
-                    .and_then(|tokio_rt| tokio_rt.block_on(rt.diagnose_now()).ok())
-                    .and_then(|rep| serde_json::to_value(rep).ok())
-                    .unwrap_or_else(|| serde_json::json!({ "error": "diagnosis failed" }))
-            })
-            .join()
-            .unwrap_or_else(|_| serde_json::json!({ "error": "diagnosis worker panicked" }))
-        })
+        run_async_bridge(async move { rt.diagnose_now().await.map_err(|e| e.to_string()) })
+            .ok()
+            .and_then(|rep| serde_json::to_value(rep).ok())
+            .unwrap_or_else(|| serde_json::json!({ "error": "diagnosis failed" }))
     }
 
     fn self_heal_status(&self) -> serde_json::Value {
@@ -611,6 +594,47 @@ impl neo_rpc_server::mcp::McpAiOpsBridge for NodeMcpAiOpsBridge {
             reason,
         )
     }
+}
+
+/// Executes an async MCP bridge future without spawning a new OS thread and
+/// Tokio reactor per request: reuses the active multi-threaded Tokio runtime
+/// via `block_in_place` when available, or a single lazily initialized fallback
+/// runtime otherwise.
+fn run_async_bridge<T, F>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return tokio::task::block_in_place(|| handle.block_on(fut));
+    }
+    static FALLBACK_RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    let rt = FALLBACK_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("neo-mcp-ai-bridge")
+                .enable_all()
+                .build()
+                .map_err(|err| format!("failed to build MCP bridge runtime: {err}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    if tokio::runtime::Handle::try_current().is_ok() {
+        // Inside a `current_thread` Tokio runtime, calling `rt.block_on` on the
+        // same thread panics; dispatch onto the shared bridge worker instead.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        return rx
+            .recv()
+            .map_err(|_| "MCP bridge runtime task dropped before completing".to_owned())?;
+    }
+    rt.block_on(fut)
 }
 
 fn block_hash(hash: UInt256) -> ChainBlockHash {
