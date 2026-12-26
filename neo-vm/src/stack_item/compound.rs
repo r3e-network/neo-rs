@@ -677,6 +677,36 @@ impl Compound {
         }
     }
 
+    /// Previews whether a single compound argument popped directly off the
+    /// evaluation stack (without an outer `PACK` args array) can release its
+    /// stack reference in-burst without touching `ReferenceCounter`'s work queue.
+    /// Returns `Some(total_refs_released)` without mutating state.
+    #[inline]
+    pub(crate) fn preview_release_direct_arg_refs(&mut self) -> Option<isize> {
+        let check = |inner: &CompoundInner| -> Option<isize> {
+            if inner.stack_references <= 0 {
+                return None;
+            }
+            if inner.stack_references > 1 {
+                return Some(1);
+            }
+            if inner.items.iter().any(|s| {
+                matches!(
+                    s,
+                    StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                )
+            }) {
+                return None;
+            }
+            Some(1 + inner.items.len() as isize)
+        };
+        if let Some(mutex) = self.inner.as_mut().and_then(Arc::get_mut) {
+            check(mutex.get_mut())
+        } else {
+            check(&self.inner_arc().lock())
+        }
+    }
+
     #[inline]
     pub(crate) fn decrement_stack_references_fast(&mut self, count: usize) {
         if let Some(mutex) = self.inner.as_mut().and_then(Arc::get_mut) {
@@ -1005,6 +1035,20 @@ macro_rules! compound_wrapper {
             #[inline]
             pub fn commit_release_call_args_refs(&mut self) {
                 self.state.commit_release_call_args_refs();
+            }
+
+            /// Previews in-burst stack-reference release for a single compound argument
+            /// popped directly off the evaluation stack (fused `PACK -> Contract.Call`).
+            #[inline]
+            pub fn preview_release_direct_arg_refs(&mut self) -> Option<isize> {
+                self.state.preview_release_direct_arg_refs()
+            }
+
+            /// Commits in-burst stack-reference release previously validated by
+            /// [`Self::preview_release_direct_arg_refs`].
+            #[inline]
+            pub fn commit_release_direct_arg_refs(&mut self) {
+                self.state.decrement_stack_references_fast(1);
             }
 
             /// Previews in-burst activation of a fresh flat primitive compound (`stack_references == 0`).

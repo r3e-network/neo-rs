@@ -298,6 +298,37 @@ pub trait InteropHost {
     ) -> Option<InBurstSyscallOutcome> {
         None
     }
+
+    /// Executes a fused `PACK(arg_count) -> PUSH(call_flags) -> PUSHDATA1(method) ->
+    /// PUSHDATA1(contract_hash) -> SYSCALL(syscall_hash)` stateless native call
+    /// directly over the top `arg_count` arguments on `items` (just below the
+    /// unpopped `Integer(arg_count)` on top of stack), avoiding temporary `Array`
+    /// allocation and intermediate `flags`/`method`/`hash` stack pushes.
+    ///
+    /// `prefix_femto` is the exact sum of opcode femtoGAS for `PACK` through
+    /// `SYSCALL`. Implementations MUST leave `items`, `*ref_count`, `*spent_femto`,
+    /// and visible host state unchanged whenever returning `None`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn try_invoke_in_burst_packed_contract_call(
+        &mut self,
+        _syscall_hash: u32,
+        _arg_count: usize,
+        _call_flags_raw: i64,
+        _method: &[u8],
+        _contract_hash: &[u8; 20],
+        _items: &mut Vec<crate::StackItem>,
+        _limits: &crate::ExecutionEngineLimits,
+        _invocation_depth: usize,
+        _ref_count: &mut isize,
+        _executed: u64,
+        _max_instructions: u64,
+        _prefix_femto: u64,
+        _spent_femto: &mut u64,
+        _budget_femto: u64,
+    ) -> Option<InBurstSyscallOutcome> {
+        None
+    }
 }
 
 /// `InteropService` manages syscall descriptors and dispatches them just like the C# implementation.

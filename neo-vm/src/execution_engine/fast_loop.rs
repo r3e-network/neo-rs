@@ -2631,6 +2631,99 @@ impl ExecutionEngine {
                         else {
                             break;
                         };
+                        // Fuse `PACK(1..=4) -> PUSH(flags) -> PUSHDATA1(method) ->
+                        // PUSHDATA1(hash20) -> SYSCALL(Contract.Call)` directly into
+                        // the host's stateless native call fast path, bypassing both
+                        // the temporary `Array` allocation and the three scalar pushes.
+                        if !has_vm_callbacks
+                            && step == 1
+                            && (1..=4).contains(&count)
+                            && max_instructions - executed >= 8
+                            && ref_count + 3 <= max_stack
+                            && let (Some(h), Some(p)) = (host.as_deref_mut(), plan.as_ref())
+                        {
+                            let ip1 = ip + 1;
+                            if ip1 < packed_len {
+                                // SAFETY: `ip1 < packed_len == packed.len()`.
+                                let i1 = unsafe { *packed.get_unchecked(ip1) };
+                                if let Some(flags_val) = packed_push_int_value(i1) {
+                                    let ip2 = ip1 + usize::from(i1.size);
+                                    if ip2 < packed_len {
+                                        // SAFETY: `ip2 < packed_len == packed.len()`.
+                                        let i2 = unsafe { *packed.get_unchecked(ip2) };
+                                        let s2 = usize::from(i2.size);
+                                        if i2.opcode == op::PUSHDATA1
+                                            && s2 >= 2
+                                            && ip2 + s2 <= script_bytes.len()
+                                        {
+                                            let method_len = usize::from(script_bytes[ip2 + 1]);
+                                            let ip3 = ip2 + s2;
+                                            if s2 == 2 + method_len
+                                                && method_len <= max_item_size
+                                                && 20 <= max_item_size
+                                                && ip3 < packed_len
+                                            {
+                                                // SAFETY: `ip3 < packed_len == packed.len()`.
+                                                let i3 = unsafe { *packed.get_unchecked(ip3) };
+                                                let ip4 = ip3 + 22;
+                                                if i3.opcode == op::PUSHDATA1
+                                                    && i3.size == 22
+                                                    && ip4 < packed_len
+                                                    && ip3 + 22 <= script_bytes.len()
+                                                    && script_bytes[ip3 + 1] == 20
+                                                {
+                                                    // SAFETY: `ip4 < packed_len == packed.len()`.
+                                                    let i4 = unsafe { *packed.get_unchecked(ip4) };
+                                                    if i4.opcode == op::SYSCALL
+                                                        && i4.size == 5
+                                                        && let Some(prefix_femto) = fused_cost_after(
+                                                            plan,
+                                                            [
+                                                                i1.opcode,
+                                                                op::PUSHDATA1,
+                                                                op::PUSHDATA1,
+                                                                op::SYSCALL,
+                                                            ],
+                                                            dyn_cost,
+                                                            remaining_budget,
+                                                        )
+                                                    {
+                                                        let method = &script_bytes
+                                                            [ip2 + 2..ip2 + 2 + method_len];
+                                                        let contract_hash: &[u8; 20] =
+                                                            (&script_bytes[ip3 + 2..ip3 + 22])
+                                                                .try_into()
+                                                                .expect("20-byte PUSHDATA1 slice");
+                                                        if let Some(outcome) = h
+                                                            .try_invoke_in_burst_packed_contract_call(
+                                                                i4.imm as u32,
+                                                                count,
+                                                                flags_val,
+                                                                method,
+                                                                contract_hash,
+                                                                items,
+                                                                &limits,
+                                                                invocation_depth,
+                                                                &mut ref_count,
+                                                                executed,
+                                                                max_instructions,
+                                                                prefix_femto,
+                                                                &mut spent_femto,
+                                                                p.budget_femto,
+                                                            )
+                                                        {
+                                                            executed += outcome.instructions;
+                                                            ip = ip4 + 5;
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         items.pop();
                         let split = items.len() - count;
                         let arr = crate::stack_item::Array::new_from_builder_with_stack_ref(
