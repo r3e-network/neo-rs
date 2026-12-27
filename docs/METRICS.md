@@ -135,6 +135,7 @@ cannot. Readiness alone does not establish a network quorum.
 | `neo_mempool_tracked_local_txs` | gauge | Locally submitted (`sendrawtransaction`) pending transactions tracked for automatic rebroadcast |
 | `neo_mempool_rebroadcasts_total` | counter | Total periodic `Inv(Transaction)` rebroadcasts emitted for locally submitted pending transactions |
 | `neo_mempool_admission_witness_timeouts_total` | counter | Admission attempts that reached the local witness verification deadline |
+| `neo_mempool_witness_ban_hits_total` | counter | Firewall checks deferred by an active witness cooldown, including preflight checks |
 | `neo_mempool_witness_bans_active` | gauge | Signed transaction versions on local cooldown at the last poll |
 | `neo_mempool_witness_bans_total` | counter | New cooldowns by `stage` (`admission`, `reverification` or `proposal`) |
 
@@ -147,7 +148,12 @@ The first admission timeout allows a retry. A second timeout on the same
 signed version while the first observation is retained (less than 60 seconds)
 starts a cooldown. Reverification and primary proposal selection can each
 start one on the first full witness timeout. Only new cooldowns increment
-the stage counters. Both counter families reset on restart.
+the stage counters. A manual extension retains the existing stage and hit count.
+
+The hit counter counts matching checks even when a busy node cannot update
+the individual record. A single transaction can account for many hits.
+An explicit operator rule takes precedence and does not increment this
+counter. All three counters reset on restart.
 
 The gauge counts witness versions of the same transaction separately and
 excludes manual holds and other quarantine policies. Release, expiry and

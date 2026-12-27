@@ -306,6 +306,7 @@ pub struct TxAnomalyFirewall {
     revision: AtomicU64,
     review_id_origin: u64,
     hits_total: AtomicU64,
+    witness_hits: AtomicU64,
     auto_strike_enabled: AtomicBool,
     state: RwLock<FirewallState>,
 }
@@ -326,6 +327,7 @@ impl TxAnomalyFirewall {
             revision: AtomicU64::new(0),
             review_id_origin: neo_primitives::random::random_u64(),
             hits_total: AtomicU64::new(0),
+            witness_hits: AtomicU64::new(0),
             auto_strike_enabled: AtomicBool::new(true),
             state: RwLock::new(FirewallState::default()),
         }

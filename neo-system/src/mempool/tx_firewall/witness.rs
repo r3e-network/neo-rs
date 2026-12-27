@@ -83,12 +83,15 @@ fn fingerprint(tx: &Transaction) -> Option<String> {
     Some(Hex::encode(Crypto::sha256(writer.as_bytes())))
 }
 
-/// New witness cooldowns since this firewall was created, by originating stage.
+/// Cumulative local witness cooldown creations and matching checks.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WitnessBanTotals {
     admission: u64,
     reverification: u64,
     proposal: u64,
+    /// Checks stopped by an active witness cooldown. Includes preflight
+    /// checks and repeated submissions of the same signed encoding.
+    pub hits: u64,
 }
 
 impl WitnessBanTotals {
@@ -384,7 +387,10 @@ impl TxAnomalyFirewall {
         let bans = &state.witness_bans;
         (
             bans.iter().filter(|e| e.active(now_ms)).count(),
-            bans.created,
+            WitnessBanTotals {
+                hits: self.witness_hits.load(Ordering::Relaxed),
+                ..bans.created
+            },
         )
     }
 
@@ -448,6 +454,7 @@ impl TxAnomalyFirewall {
 
     pub(super) fn witness_hit(&self, matched: WitnessBan) -> BlacklistMatch {
         self.hits_total.fetch_add(1, Ordering::Relaxed);
+        self.witness_hits.fetch_add(1, Ordering::Relaxed);
         if let Some(mut state) = self.state.try_write()
             && let Some(bucket) = state.witness_bans.entries.get_mut(&matched.tx_hash)
             && let Some(item) = bucket.iter_mut().find(|e| e.id == matched.id)
@@ -669,6 +676,7 @@ mod tests {
         assert_eq!(counts(104), (2, [1, 1, 0]));
         assert!(fw.release_witness_ban(&first.tx_hash, first.id, 105));
         assert_eq!(counts(105), (1, [1, 1, 0]));
+        assert_eq!(fw.witness_ban_metrics(105).1.hits, 1);
         fw.record_witness_timeout(&tx, WitnessPhase::Proposal, 106)
             .unwrap();
         assert_eq!(counts(other.expires_at_ms - 1), (2, [1, 1, 1]));
@@ -677,6 +685,7 @@ mod tests {
         assert_eq!(counts(expired), (0, [1, 1, 1]));
         assert_eq!(fw.prune_expired(expired), 2);
         assert_eq!(counts(expired), (0, [1, 1, 1]));
+        assert_eq!(fw.witness_ban_metrics(expired).1.hits, 1);
         fw.record_witness_timeout(&tx, WitnessPhase::Proposal, expired)
             .unwrap();
         assert_eq!(counts(expired), (1, [1, 1, 2]));
@@ -837,6 +846,7 @@ mod tests {
             fw.check_transaction(&a, 4).unwrap().admission_result(),
             VerifyResult::PolicyFail
         );
+        assert_eq!(fw.witness_ban_metrics(4).1.hits, 0);
         assert!(fw.unblacklist(&target));
         assert_eq!(
             fw.check_transaction(&a, 5).unwrap().admission_result(),

@@ -42,6 +42,18 @@ groups:
           description: "{{ $labels.instance }} lags the headers by {{ $value }} blocks. This exceeds the default readiness limit of 300."
           runbook: "Expected while importing a snapshot. Otherwise look at the MPT stage and native hook shares on the Latency dashboard."
 
+      - alert: SustainedWitnessDeferrals
+        # Compare the two-minute count directly to avoid rounding a rate at 1/s.
+        expr: (increase(neo_mempool_witness_ban_hits_total[2m]) >= 120) and (up == 1)
+        for: 2m
+        labels:
+          severity: warning
+          component: mempool
+        annotations:
+          summary: "Sustained retries of locally isolated witness versions"
+          description: "{{ $labels.instance }} has deferred at least one matching check per second on average for two minutes."
+          runbook: "Check admission timeouts, peer traffic and preflight retry intervals. Review the exact witness records locally. A timeout does not establish invalidity."
+
       - alert: MempoolSaturation
         expr: neo_mempool_verified + neo_mempool_unverified > 5000
         for: 10m

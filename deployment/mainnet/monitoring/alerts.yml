@@ -31,6 +31,18 @@ groups:
           description: "For five minutes, {{ $labels.instance }} has reported a height at or below its height ten minutes earlier."
           runbook: "Compare heights with another node on this network. Check the block interval, peers, recent restarts and storage or verification errors."
 
+      - alert: SustainedWitnessDeferrals
+        # Compare the two-minute count directly to avoid rounding a rate at 1/s.
+        expr: (increase(neo_mempool_witness_ban_hits_total[2m]) >= 120) and (up == 1)
+        for: 2m
+        labels:
+          severity: warning
+          component: mempool
+        annotations:
+          summary: "Sustained retries of locally isolated witness versions"
+          description: "{{ $labels.instance }} has deferred at least one matching check per second on average for two minutes."
+          runbook: "Check admission timeouts, peer traffic and preflight retry intervals. Review the exact witness records locally. A timeout does not establish invalidity."
+
       - alert: HeaderLagHigh
         expr: neo_header_height - neo_block_height > 300
         for: 10m

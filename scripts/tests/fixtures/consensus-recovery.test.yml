@@ -4,6 +4,34 @@ rule_files: [alerts.yml]
 evaluation_interval: 15s
 
 tests:
+  - name: A sustained witness hit rate warns once per reachable target
+    interval: 15s
+    input_series:
+      - {series: 'neo_mempool_witness_ban_hits_total{job="neo-node",instance="repeated"}', values: '0+15x18 270x12'}
+      - {series: 'up{job="neo-node",instance="repeated"}', values: '1x31'}
+      - {series: 'neo_mempool_witness_ban_hits_total{job="neo-node",instance="below"}', values: '0+14x31'}
+      - {series: 'up{job="neo-node",instance="below"}', values: '1x31'}
+      - {series: 'neo_mempool_witness_ban_hits_total{job="neo-node",instance="short"}', values: '0x8 400x22'}
+      - {series: 'up{job="neo-node",instance="short"}', values: '1x31'}
+      - {series: 'neo_mempool_witness_ban_hits_total{job="neo-node",instance="offline"}', values: '0+30x7 _ _ _'}
+      - {series: 'up{job="neo-node",instance="offline"}', values: '1x7 0x23'}
+    promql_expr_test:
+      - expr: increase(neo_mempool_witness_ban_hits_total{instance="repeated"}[2m])
+        eval_time: 2m
+        exp_samples:
+          - {labels: '{job="neo-node",instance="repeated"}', value: 120}
+    alert_rule_test:
+      - {alertname: SustainedWitnessDeferrals, eval_time: 3m30s, exp_alerts: []}
+      - alertname: SustainedWitnessDeferrals
+        eval_time: 4m
+        exp_alerts:
+          - exp_labels: {job: neo-node, instance: repeated, severity: warning, component: mempool}
+            exp_annotations:
+              summary: "Sustained retries of locally isolated witness versions"
+              description: "repeated has deferred at least one matching check per second on average for two minutes."
+              runbook: "Check admission timeouts, peer traffic and preflight retry intervals. Review the exact witness records locally. A timeout does not establish invalidity."
+      - {alertname: SustainedWitnessDeferrals, eval_time: 5m, exp_alerts: []}
+
   - name: Compare height gauges per online target across a restart
     interval: 15s
     input_series:

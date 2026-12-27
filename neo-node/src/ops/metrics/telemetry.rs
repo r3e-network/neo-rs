@@ -323,20 +323,23 @@ neo_mempool_tracked_local_txs {tracked_local}\n\
 # TYPE neo_mempool_rebroadcasts_total counter\n\
 neo_mempool_rebroadcasts_total {rebroadcasts}"
         );
-        let (active, created) = node.witness_bans;
+        let (active, bans) = node.witness_bans;
         let _ = writeln!(
             text,
             "\n# HELP neo_mempool_admission_witness_timeouts_total Admission attempts that reached the local witness verification deadline\n\
 # TYPE neo_mempool_admission_witness_timeouts_total counter\n\
 neo_mempool_admission_witness_timeouts_total {}\n\
+\n# HELP neo_mempool_witness_ban_hits_total Checks deferred by an active local witness cooldown including preflight\n\
+# TYPE neo_mempool_witness_ban_hits_total counter\n\
+neo_mempool_witness_ban_hits_total {}\n\
 \n# HELP neo_mempool_witness_bans_active Signed transaction encodings currently on local witness cooldown\n\
 # TYPE neo_mempool_witness_bans_active gauge\n\
 neo_mempool_witness_bans_active {active}\n\
 \n# HELP neo_mempool_witness_bans_total New local witness cooldowns by verification stage\n\
 # TYPE neo_mempool_witness_bans_total counter",
-            node.admission_witness_timeouts
+            node.admission_witness_timeouts, bans.hits
         );
-        for (stage, total) in created.by_stage() {
+        for (stage, total) in bans.by_stage() {
             let _ = writeln!(
                 text,
                 "neo_mempool_witness_bans_total{{stage=\"{stage}\"}} {total}"
@@ -444,6 +447,9 @@ mod tests {
             tx.set_nonce(nonce as u32);
             firewall.record_witness_timeout(&tx, phase, 100).unwrap();
         }
+        for _ in 0..3 {
+            assert!(firewall.check_transaction(&tx, 100).is_some());
+        }
         for (now, active) in [(100, 6), (100 + WITNESS_BAN_TTL_MS, 0)] {
             tel.publish(NodeMetrics {
                 admission_witness_timeouts: 4,
@@ -451,6 +457,8 @@ mod tests {
                 ..Default::default()
             });
             let text = tel.export_prometheus();
+            assert!(text.contains("# TYPE neo_mempool_witness_ban_hits_total counter\n"));
+            assert!(text.contains("\nneo_mempool_witness_ban_hits_total 3\n"));
             assert!(text.contains("# TYPE neo_mempool_witness_bans_active gauge\n"));
             assert!(text.contains(&format!("\nneo_mempool_witness_bans_active {active}\n")));
             assert!(text.contains("# TYPE neo_mempool_admission_witness_timeouts_total counter\n"));
