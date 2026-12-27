@@ -111,6 +111,7 @@ rand = { workspace = true, features = ["std", "getrandom"] }
 clap = { workspace = true, features = ["derive"] }
 semver = "1.0"
 tempfile.workspace = true
+same-file = "1.0.6"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls"] }

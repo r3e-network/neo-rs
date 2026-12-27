@@ -8,11 +8,13 @@
 //! puts a backup directory back in place.
 
 use std::{
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
 
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
+use neo_primitives::durable_fs::JournalLease;
 use neo_primitives::time_provider::unix_secs;
 use neo_storage::persistence::StoreCheckpoint;
 use neo_system::NeoSystem;
@@ -602,6 +604,79 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
     Ok(verified)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum StoreKind {
+    Local,
+    Snapshot,
+    RecoverySnapshot,
+}
+
+/// Only top-level consensus watermarks have a merge rule. A renamed directory
+/// would strand any other signer journal, including its local ownership marker.
+/// Inspect every store before moving the first one. Never acquire a missing
+/// sidecar: older snapshots and dry runs must not create leases.
+fn check_signing_records(
+    root: &Path,
+    store: StoreKind,
+    leases: &mut Vec<(OsString, JournalLease)>,
+) -> Result<(), String> {
+    let inspect = |err| {
+        format!(
+            "cannot inspect signing state under {}: {err}",
+            root.display()
+        )
+    };
+    let snapshot = store != StoreKind::Local;
+    if !snapshot && !root.try_exists().map_err(inspect)? {
+        return Ok(());
+    }
+    if !fs::symlink_metadata(root).map_err(inspect)?.is_dir() {
+        return Err(format!(
+            "restore store must be a real directory: {}",
+            root.display()
+        ));
+    }
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).map_err(inspect)? {
+            let entry = entry.map_err(inspect)?;
+            let kind = entry.file_type().map_err(inspect)?;
+            let path = entry.path();
+            if snapshot && !kind.is_file() && !kind.is_dir() {
+                return Err(format!("unsupported backup file type: {}", path.display()));
+            }
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            let journal = name.strip_suffix(".lease").unwrap_or(&name);
+            let watermark =
+                journal.starts_with("consensus-watermark-") && journal.ends_with(".jsonl");
+            if journal.ends_with(".watermark.jsonl")
+                || journal == "double-sign-watermark.jsonl"
+                || (watermark
+                    && (dir != root || store == StoreKind::RecoverySnapshot || !kind.is_file()))
+                || (name.ends_with(".lease") && (!watermark || snapshot || !kind.is_file()))
+            {
+                return Err(format!(
+                    "cannot replace or import signing state at {}. Restore chain data separately with --to and preserve the original signer directory",
+                    path.display()
+                ));
+            }
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if name.ends_with(".lease") {
+                let lease = JournalLease::acquire(&path.with_extension("")).map_err(|err| {
+                    format!("cannot lock signing watermark {}: {err}. Stop the signer and check its original journal", path.display())
+                })?;
+                if !lease.initialized() {
+                    return Err(format!("incomplete signing lease at {}", path.display()));
+                }
+                leases.push((file_name, lease));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Merges lines from `existing_wm` into `restored_wm` without deleting any
 /// pre-existing watermark records, ensuring a restore never rolls back a
 /// higher local dBFT/StateRoot double-sign watermark.
@@ -646,105 +721,44 @@ fn preserve_higher_watermark_file(existing_wm: &Path, restored_wm: &Path) -> Res
     })
 }
 
-/// Verifies and restores a backup directory into `to/<store>` (or original
-/// manifest paths when `to` is `None`). Existing destinations are preserved as
-/// `<dest>.pre-restore-<timestamp>`, and any higher local
-/// `consensus-watermark-*.jsonl` files are merged forward so watermarks never
-/// regress.
-pub(crate) fn restore_backup(
-    backup_dir: &Path,
-    to: Option<&Path>,
-    dry_run: bool,
-) -> Result<usize, String> {
-    let source = absolute_target(backup_dir)?;
-    let verified = verify_backup(&source)?;
-    let fields = read_manifest(&source.join(BACKUP_MANIFEST))?;
-    let stores_raw = fields
-        .get("stores")
-        .ok_or_else(|| "backup manifest lists no stores".to_string())?;
-
-    let mut plan = Vec::new();
-    for name in stores_raw.split(',').filter(|s| !s.is_empty()) {
-        validate_store_name(name)?;
-        let orig = fields
-            .get(&format!("store.{name}"))
-            .ok_or_else(|| format!("manifest missing original path for store '{name}'"))?;
-        let dest = match to {
-            Some(root) => absolute_target(&root.join(name))?,
-            None => absolute_target(Path::new(orig))?,
-        };
-        if dest.starts_with(&source) || source.starts_with(&dest) {
-            return Err(format!(
-                "refusing to restore store '{name}' overlapping backup directory ({} <-> {})",
-                dest.display(),
-                source.display()
-            ));
-        }
-        plan.push((name.to_string(), source.join(name), dest));
-    }
-
-    if dry_run {
-        for (name, src, dst) in &plan {
-            info!(
-                target: "neo",
-                store = %name,
-                from = %src.display(),
-                to = %dst.display(),
-                "restore dry-run plan"
-            );
-        }
-        return Ok(verified);
-    }
-
-    let stamp = unix_secs();
-    for (name, src, dst) in plan {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create parent directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
-        let backup_existing = if dst.exists() {
-            let old = dst.with_file_name(format!(
-                "{}.pre-restore-{stamp}",
-                dst.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            fs::rename(&dst, &old).map_err(|err| {
-                format!(
-                    "failed to move existing {} to {}: {err}",
-                    dst.display(),
-                    old.display()
-                )
-            })?;
-            Some(old)
-        } else {
-            None
-        };
-        if let Err(err) = copy_dir_recursive(&src, &dst) {
-            // Roll back partial destination and restore previous live store directory
-            // so ENOSPC/I/O failures never leave a half-copied store in place.
-            let _ = fs::remove_dir_all(&dst);
-            if let Some(ref old_dir) = backup_existing {
-                let _ = fs::rename(old_dir, &dst);
-            }
-            return Err(format!("failed to restore store '{name}': {err}"));
-        }
-        if let Some(old_dir) = backup_existing
-            && let Ok(entries) = fs::read_dir(&old_dir)
-        {
-            for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                let name_str = file_name.to_string_lossy();
-                if name_str.starts_with("consensus-watermark-") && name_str.ends_with(".jsonl") {
-                    preserve_higher_watermark_file(&entry.path(), &dst.join(&file_name))?;
-                }
-            }
+/// Merge from the directory that actually moved, including writes completed
+/// after the initial inspection. Never skip an unreadable entry.
+fn merge_signing_records(
+    old: &Path,
+    staged: &Path,
+    leases: &[(OsString, JournalLease)],
+) -> Result<(), String> {
+    let inspect = |err| {
+        format!(
+            "cannot inspect signing watermarks at {}: {err}",
+            old.display()
+        )
+    };
+    for entry in fs::read_dir(old).map_err(inspect)? {
+        let entry = entry.map_err(inspect)?;
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with("consensus-watermark-") && name.ends_with(".jsonl") {
+            preserve_higher_watermark_file(&entry.path(), &staged.join(file_name))?;
         }
     }
-    Ok(verified)
+    // Preserve the local missing-journal check even before the next startup.
+    // Recreate only validated, held markers. Never copy an ownership handle
+    // or manufacture a marker from an older or imported journal alone.
+    for (name, _lease) in leases {
+        let journal = staged.join(name).with_extension("");
+        if !old.join(name).with_extension("").is_file() || !journal.is_file() {
+            return Err("missing local signing watermark during restore".into());
+        }
+        JournalLease::acquire(&journal)
+            .and_then(|mut replacement| replacement.mark_initialized())
+            .map_err(|err| format!("cannot renew local signing lease: {err}"))?;
+    }
+    Ok(())
 }
+
+mod restore;
+pub(crate) use restore::restore_backup;
 
 /// Reports the state of the node's backup job to the admin console.
 ///
@@ -915,6 +929,9 @@ fn status_json(job: &BackupJob, storage_path: &Option<String>) -> Value {
         "manifest": BACKUP_MANIFEST,
     })
 }
+
+#[cfg(test)]
+mod signing_tests;
 
 #[cfg(test)]
 mod tests {

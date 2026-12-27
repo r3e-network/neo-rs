@@ -19,13 +19,15 @@ set -euo pipefail
 # --to/--store the stores go back to the directories they were taken from.
 #
 # A directory that already sits at a destination is renamed to
-# <dir>.pre-restore-<timestamp>; nothing is deleted and the backup itself is
-# never modified.
+# <dir>.pre-restore-<timestamp>. All copies are staged before publishing.
+# On failure the script tries to restore each original in reverse order.
 #
-# Refuses to run while a neo-node process is running. Stop the service first.
+# Stop the node and signer first. Keep signer journals outside restored stores.
+# A local consensus lease requires Linux flock or the native db restore command.
+# Use separate targets except for the original primary/ConsensusState layout.
 
 usage() {
-  sed -n '4,26p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '4,27p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -76,7 +78,7 @@ MANIFEST="$SOURCE/BACKUP_MANIFEST"
 # Prints the value of a manifest key; fails when the key is absent.
 manifest_value() {
   local key="$1" line
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     if [[ "$line" == "$key="* ]]; then
       printf '%s\n' "${line#*=}"
@@ -92,18 +94,44 @@ STORE_NAMES=()
 IFS=',' read -r -a STORE_NAMES <<<"$(manifest_value stores)"
 [[ ${#STORE_NAMES[@]} -gt 0 && -n "${STORE_NAMES[0]}" ]] || die "the manifest lists no store"
 
-# Absolute spelling without resolving symlinks, to compare locations.
+# Resolve existing directory aliases as well as . and .. in not-yet-created
+# paths. Planning and dry runs must not create destination parents.
 absolute() {
-  local path="$1"
-  path="${path%/}"
-  if [[ "$path" == /* ]]; then printf '%s' "$path"; else printf '%s/%s' "$PWD" "$path"; fi
+  local input="$1" path="" part parts=()
+  [[ "$input" == /* ]] || input="$PWD/$input"
+  IFS=/ read -r -a parts <<<"$input"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      ""|.) continue ;;
+      ..) path="${path%/*}" ;;
+      *)
+        path="$path/$part"
+        if [[ -L "$path" ]]; then
+          path="$(cd -P -- "$path" && pwd -P)" || die "cannot resolve directory: $path"
+          path="${path%/}"
+        elif [[ -e "$path" && ! -d "$path" ]]; then
+          die "not a directory: $path"
+        fi
+        ;;
+    esac
+  done
+  printf '%s' "${path:-/}"
 }
+
+overlap() {
+  [[ "${1%/}/" == "${2%/}/"* || "${2%/}/" == "${1%/}/"* ]]
+}
+
+vacant() { [[ ! -e "$1" && ! -L "$1" ]]; }
+
 SOURCE_ABS="$(absolute "$SOURCE")"
+PRIMARY="$(manifest_value primary_store || true)"
+RECOVERY_INDEX=""
 
 DEST_NAMES=()
 DEST_PATHS=()
 plan() {
-  local index name copy dest dest_abs source_path i
+  local index name copy dest dest_abs source_path i original originals=()
   if [[ ${#OVERRIDE_NAMES[@]} -gt 0 ]]; then
     for index in "${!OVERRIDE_NAMES[@]}"; do
       manifest_value "store.${OVERRIDE_NAMES[$index]}" >/dev/null ||
@@ -111,30 +139,46 @@ plan() {
     done
   fi
   for name in "${STORE_NAMES[@]}"; do
+    case "$name" in ""|.|..|*/*|*\\*) die "invalid store name: $name" ;; esac
     source_path="$(manifest_value "store.$name")" ||
       die "the manifest lists store '$name' but not where it came from"
     copy="$SOURCE/$name"
+    [[ ! -L "$copy" ]] || die "unsupported backup file type: $copy"
     [[ -f "$copy/mdbx.dat" ]] || die "the copy of store '$name' is missing mdbx.dat: $copy"
-    if [[ -n "$TO" ]]; then dest="$TO/$name"; else dest="$source_path"; fi
+    dest="$source_path"
+    original=1
+    if [[ -n "$TO" ]]; then dest="$TO/$name"; original=0; fi
     if [[ ${#OVERRIDE_NAMES[@]} -gt 0 ]]; then
       for i in "${!OVERRIDE_NAMES[@]}"; do
-        if [[ "${OVERRIDE_NAMES[$i]}" == "$name" ]]; then dest="${OVERRIDE_PATHS[$i]}"; fi
+        if [[ "${OVERRIDE_NAMES[$i]}" == "$name" ]]; then dest="${OVERRIDE_PATHS[$i]}"; original=0; fi
       done
     fi
     [[ -n "$dest" ]] || die "store '$name' has no destination"
     dest_abs="$(absolute "$dest")"
-    case "$dest_abs/" in
-      "$SOURCE_ABS/"*) die "store '$name' would be restored inside the backup: $dest" ;;
-    esac
-    case "$SOURCE_ABS/" in
-      "$dest_abs/"*) die "store '$name' would be restored over the backup: $dest" ;;
-    esac
-    for i in "${DEST_PATHS[@]}"; do
-      [[ "$(absolute "$i")" != "$dest_abs" ]] || die "two stores would be restored to $dest"
+    overlap "$dest_abs" "$SOURCE_ABS" && die "store '$name' overlaps the backup: $dest"
+    for i in "${!DEST_PATHS[@]}"; do
+      overlap "${DEST_PATHS[$i]}" "$dest_abs" || continue
+      # The default dBFT recovery store is part of the live primary tree.
+      # Only fold this layout when both paths came from the manifest.
+      if [[ -n "$PRIMARY" && "$original" == 1 && "${originals[$i]}" == 1 ]]; then
+        if [[ "$name" == "$PRIMARY" && "${DEST_PATHS[$i]}" == "$dest_abs/ConsensusState" ]]; then
+          RECOVERY_INDEX="$i"
+          continue
+        elif [[ "${DEST_NAMES[$i]}" == "$PRIMARY" && "$dest_abs" == "${DEST_PATHS[$i]}/ConsensusState" ]]; then
+          RECOVERY_INDEX="${#DEST_PATHS[@]}"
+          continue
+        fi
+      fi
+      die "store targets overlap: ${DEST_PATHS[$i]} and $dest. Use --to for separate directories"
     done
+    [[ ! -L "${dest%/}" ]] || die "use the actual destination directory, not a symlink: $dest"
     DEST_NAMES+=("$name")
-    DEST_PATHS+=("$dest")
+    DEST_PATHS+=("$dest_abs")
+    originals+=("$original")
   done
+  if [[ -n "$RECOVERY_INDEX" ]]; then
+    vacant "$SOURCE/$PRIMARY/ConsensusState" || die "primary snapshot already contains ConsensusState"
+  fi
 }
 plan
 
@@ -159,29 +203,76 @@ if command -v fuser >/dev/null 2>&1; then
   done
 fi
 
-# Verify SHA-256 checksums recorded in BACKUP_MANIFEST when a hash tool is available.
-HASH_CMD=""
-if command -v sha256sum >/dev/null 2>&1; then
-  HASH_CMD="sha256sum"
-elif command -v shasum >/dev/null 2>&1; then
-  HASH_CMD="shasum -a 256"
-fi
-if [[ -n "$HASH_CMD" ]]; then
-  while IFS= read -r line; do
-    line="${line%$'\r'}"
-    if [[ "$line" == sha256.*=* ]]; then
-      rel="${line#sha256.}"
-      rel="${rel%%=*}"
-      expected="${line#*=}"
-      case "$rel" in
-        ""|/*|*..*|*\\*) die "unsafe checksum path in manifest: $rel" ;;
-      esac
-      [[ -f "$SOURCE/$rel" ]] || die "missing backup file for checksum: $SOURCE/$rel"
-      actual="$($HASH_CMD "$SOURCE/$rel" | awk '{print $1}')"
-      [[ "$actual" == "$expected" ]] || die "SHA-256 mismatch for $SOURCE/$rel (expected $expected, got $actual)"
+# Only a root consensus watermark can be merged. Never strand another signer
+# journal in the renamed directory, or transfer a lease from a snapshot.
+LEASE_MARKER='neo-rs journal lease v1'
+LOCAL_LEASES=()
+check_signing_records() {
+  local root kind="$2" path name journal fd
+  root="$(absolute "$1")"
+  [[ -d "$root" ]] || return 0
+  while IFS= read -r -d '' path; do
+    [[ -n "$path" ]] || return 0
+    if [[ "$kind" != destination && ( -L "$path" || ! -f "$path" ) ]]; then
+      die "unsupported backup file type: $path"
     fi
-  done <"$MANIFEST"
+    name="${path##*/}"
+    journal="${name%.lease}"
+    if [[ "$kind" == nested || "$journal" == *.watermark.jsonl || "$journal" == double-sign-watermark.jsonl ||
+          "$journal" != consensus-watermark-*.jsonl || "${path%/*}" != "$root" ||
+          -L "$path" || ! -f "$path" ]]; then
+      die "cannot replace or import signing state at $path. Restore separately with --to and preserve the signer directory"
+    fi
+    [[ "$name" == *.lease ]] || continue
+    [[ "$kind" == destination ]] || die "a backup must not import signing leases: $path"
+    [[ -f "$root/$journal" && ! -L "$root/$journal" ]] ||
+      die "missing original signing watermark: $root/$journal"
+    [[ "$OSTYPE" == linux* ]] && command -v flock >/dev/null 2>&1 ||
+      die "checking a signing lease needs Linux flock. Use neo-node db restore instead"
+    # Keep every descriptor open through the rename. An inherited read-only
+    # descriptor also ensures that a dry run never creates a missing lease.
+    exec {fd}< "$path" || die "cannot open signing lease: $path"
+    flock -n "$fd" || die "cannot lock signing watermark: $path. Stop the signer first"
+    cmp -s "$path" <(printf '%s\n' "$LEASE_MARKER") ||
+      die "incomplete or unrecognized signing lease: $path"
+    LOCAL_LEASES+=("$path")
+  done < <(find "$root" \( \( ! -type f ! -type d \) -o -name '*.lease' -o -name '*.watermark.jsonl' -o \
+    -name double-sign-watermark.jsonl -o -name 'consensus-watermark-*.jsonl' \) -print0 && printf '\0')
+  die "cannot inspect signing state under $root"
+}
+for index in "${!DEST_NAMES[@]}"; do
+  kind=snapshot
+  if [[ "$index" == "$RECOVERY_INDEX" ]]; then kind=nested; fi
+  check_signing_records "$SOURCE/${DEST_NAMES[$index]}" "$kind"
+  check_signing_records "${DEST_PATHS[$index]}" destination
+done
+
+# Match the native restore contract. Every MDBX copy needs a checksum.
+if command -v sha256sum >/dev/null 2>&1; then
+  hash_cmd=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  hash_cmd=(shasum -a 256)
+else
+  die "cannot verify SHA-256 without sha256sum or shasum. Use neo-node db restore instead"
 fi
+for name in "${STORE_NAMES[@]}"; do
+  manifest_value "sha256.$name/mdbx.dat" >/dev/null ||
+    die "missing database checksum for $name/mdbx.dat"
+done
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"
+  [[ "$line" == sha256.*=* ]] || continue
+  rel="${line#sha256.}"
+  rel="${rel%%=*}"
+  expected="${line#*=}"
+  case "/$rel/" in
+    *//*|*/../*|*/./*|*\\*) die "unsafe checksum path in manifest: $rel" ;;
+  esac
+  [[ -f "$SOURCE/$rel" ]] || die "missing backup file for checksum: $SOURCE/$rel"
+  actual="$("${hash_cmd[@]}" < "$SOURCE/$rel")" || die "cannot read $SOURCE/$rel"
+  actual="${actual%% *}"
+  [[ "$actual" == "$expected" ]] || die "SHA-256 mismatch for $SOURCE/$rel (expected $expected, got $actual)"
+done <"$MANIFEST"
 
 echo "restoring from backup: $SOURCE"
 echo "  network: $(manifest_value network || echo '?') (magic $(manifest_value network_magic || echo '?')), chain at height $(manifest_value block_height_at_start || echo '?') when the copy started"
@@ -200,34 +291,151 @@ if [[ "$YES" -ne 1 ]]; then
   case "$answer" in y|Y|yes|YES) ;; *) echo "aborted"; exit 1 ;; esac
 fi
 
+# Matching device and inode lets rollback distinguish our published copy
+# from a different directory that appeared at the same path.
+directory_id() {
+  local id
+  [[ -d "$1" && ! -L "$1" ]] || return 1
+  case "$OSTYPE" in
+    darwin*|*bsd*) id="$(stat -f '%d:%i' "$1")" || return 1 ;;
+    *) id="$(stat -c '%d:%i' "$1")" || return 1 ;;
+  esac
+  [[ "$id" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  printf '%s' "$id"
+}
+
+same_directory() {
+  [[ -n "$2" && "$(directory_id "$1")" == "$2" ]]
+}
+
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+ORIGINAL_IDS=()
+SCRATCH=()
+SCRATCH_IDS=()
+STAGED_IDS=()
+PUBLISHING=()
+
+rollback_store() {
+  local dest="${DEST_PATHS[$1]}" scratch="${SCRATCH[$1]}" original="${ORIGINAL_IDS[$1]}"
+  local previous="$dest.pre-restore-$TIMESTAMP"
+  if same_directory "$dest" "${STAGED_IDS[$1]}"; then
+    # Withdraw our copy, including when there was no original to put back.
+    same_directory "$scratch" "${SCRATCH_IDS[$1]}" && vacant "$scratch/store" &&
+      mv "$dest" "$scratch/store" || return 1
+  fi
+  if [[ -z "$original" ]]; then
+    vacant "$dest"
+  elif ! same_directory "$dest" "$original"; then
+    vacant "$dest" && same_directory "$previous" "$original" &&
+      mv "$previous" "$dest" && same_directory "$dest" "$original"
+  fi
+}
+
+finish() {
+  local status=$? pos i dest scratch
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  if (( status != 0 )); then
+    for ((pos=${#PUBLISHING[@]}-1; pos>=0; --pos)); do
+      i="${PUBLISHING[$pos]}"
+      dest="${DEST_PATHS[$i]}"
+      rollback_store "$i" ||
+        echo "restore-backup: rollback failed. Keep the node stopped. Check $dest and $dest.pre-restore-$TIMESTAMP" >&2
+    done
+  fi
+  for i in "${!SCRATCH_IDS[@]}"; do
+    dest="${DEST_PATHS[$i]}"
+    scratch="${SCRATCH[$i]}"
+    # Never recursively remove a live or historical path. Only remove this
+    # invocation's verified private scratch tree, beside its intended target.
+    if [[ "$scratch" != "${dest%/*}/.neo-restore-"?????????? ]] ||
+       ! same_directory "$scratch" "${SCRATCH_IDS[$i]}" ||
+       { ! vacant "$scratch/store" && [[ -n "${STAGED_IDS[$i]-}" ]] && ! same_directory "$scratch/store" "${STAGED_IDS[$i]}"; }; then
+      echo "restore-backup: temporary directory changed, left in place: $scratch" >&2
+      continue
+    fi
+    rm -rf -- "$scratch/store" && rm -f -- "$scratch/merged" && rmdir "$scratch" ||
+      echo "restore-backup: could not remove temporary copy $scratch" >&2
+  done
+  exit "$status"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Prepare every store before moving the first live directory.
 for index in "${!DEST_NAMES[@]}"; do
+  [[ "$index" != "$RECOVERY_INDEX" ]] || continue
   name="${DEST_NAMES[$index]}"
   dest="${DEST_PATHS[$index]}"
-  mkdir -p "$(dirname "$dest")"
-  if [[ -e "$dest" ]]; then
-    echo "  keeping $dest as $dest.pre-restore-$TIMESTAMP"
-    mv "$dest" "$dest.pre-restore-$TIMESTAMP"
+  previous="$dest.pre-restore-$TIMESTAMP"
+  vacant "$previous" || die "previous restore already exists: $previous"
+  for target in "${DEST_PATHS[@]}"; do
+    overlap "$previous" "$target" && die "store target overlaps rollback directory: $previous"
+  done
+  ORIGINAL_IDS[$index]=""
+  if ! vacant "$dest"; then
+    ORIGINAL_IDS[$index]="$(directory_id "$dest")" || die "cannot identify original directory $dest"
   fi
-  echo "  copying $name ..."
-  cp -a "$SOURCE/$name" "$dest" ||
-    die "failed to copy store '$name'; the stores before it were already replaced"
-  # Preserve any higher local consensus double-sign watermark records.
-  if [[ -d "$dest.pre-restore-$TIMESTAMP" ]]; then
-    for wm in "$dest.pre-restore-$TIMESTAMP"/consensus-watermark-*.jsonl; do
+  mkdir -p "$(dirname "$dest")"
+  # Stage alongside the destination while holding the original leases. A
+  # failed copy or watermark merge must not publish a stale signing state.
+  scratch="$(mktemp -d "$(dirname "$dest")/.neo-restore-XXXXXXXXXX")"
+  SCRATCH[$index]="$scratch"
+  SCRATCH_IDS[$index]="$(directory_id "$scratch")" || die "cannot identify temporary directory $scratch"
+  staged="$scratch/store"
+  echo "  copying $name to $staged ..."
+  cp -a "$SOURCE/$name" "$staged" || die "failed to stage store '$name'"
+  STAGED_IDS[$index]="$(directory_id "$staged")" || die "cannot identify staged store '$name'"
+  if [[ "$name" == "$PRIMARY" && -n "$RECOVERY_INDEX" ]]; then
+    vacant "$staged/ConsensusState" || die "primary snapshot already contains ConsensusState"
+    cp -a "$SOURCE/${DEST_NAMES[$RECOVERY_INDEX]}" "$staged/ConsensusState" ||
+      die "failed to stage ConsensusState for '$name'"
+  fi
+  if [[ -e "$dest" ]]; then
+    for wm in "$dest"/consensus-watermark-*.jsonl; do
       [[ -f "$wm" ]] || continue
       wm_base="$(basename "$wm")"
-      if [[ -f "$dest/$wm_base" ]]; then
-        awk '!seen[$0]++ && NF' "$dest/$wm_base" "$wm" >"$dest/$wm_base.merged" &&
-          mv "$dest/$wm_base.merged" "$dest/$wm_base"
+      if [[ -f "$staged/$wm_base" ]]; then
+        awk '!seen[$0]++ && NF' "$staged/$wm_base" "$wm" >"$scratch/merged" ||
+          die "cannot merge signing watermark $wm. Keep the node stopped"
+        mv "$scratch/merged" "$staged/$wm_base"
       else
-        cp -p "$wm" "$dest/$wm_base"
+        cp -p "$wm" "$staged/$wm_base"
       fi
+    done
+    # A previously initialized local watermark must still be recognized if
+    # it disappears before the next node startup. Use a new, unlocked file.
+    root="$(absolute "$dest")"
+    for marker in "${LOCAL_LEASES[@]}"; do
+      [[ "${marker%/*}" == "$root" ]] || continue
+      lease_name="${marker##*/}"
+      [[ -f "${marker%.lease}" && -f "$staged/${lease_name%.lease}" ]] ||
+        die "missing local signing watermark during restore"
+      printf '%s\n' "$LEASE_MARKER" >"$staged/$lease_name"
     done
   fi
 done
 
-PRIMARY="$(manifest_value primary_store || true)"
+for index in "${!STAGED_IDS[@]}"; do
+  dest="${DEST_PATHS[$index]}"
+  previous="$dest.pre-restore-$TIMESTAMP"
+  staged="${SCRATCH[$index]}/store"
+  same_directory "$staged" "${STAGED_IDS[$index]}" || die "staged directory changed: $staged"
+  # Register before rename so a signal between the two moves is recoverable.
+  PUBLISHING+=("$index")
+  if [[ -n "${ORIGINAL_IDS[$index]}" ]]; then
+    echo "  keeping $dest as $previous"
+    vacant "$previous" && same_directory "$dest" "${ORIGINAL_IDS[$index]}" &&
+      mv "$dest" "$previous" || die "failed to preserve original store $dest"
+  fi
+  vacant "$dest" && mv "$staged" "$dest" && same_directory "$dest" "${STAGED_IDS[$index]}" ||
+    die "failed to publish store '${DEST_NAMES[$index]}'. Keep the node stopped and check $dest"
+done
+PUBLISHING=()
+
 echo "restore complete."
 if [[ ( -n "$TO" || ${#OVERRIDE_NAMES[@]} -gt 0 ) && ${#DEST_NAMES[@]} -gt 1 ]]; then
   echo "Before restarting, point each plugin and recovery store at its restored path above."
