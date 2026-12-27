@@ -10,7 +10,7 @@ use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::validate_strict_script;
 use std::sync::Arc;
 
-mod workers;
+use super::transaction_workers as workers;
 pub use workers::{WitnessWorkerStatus, witness_worker_status};
 
 /// The result of the state-independent standard-witness check (the C#

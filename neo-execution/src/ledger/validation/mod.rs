@@ -16,6 +16,8 @@ pub mod transaction;
 pub mod transaction_context;
 /// Standard signature/multi-signature quick checks and VM witness verification.
 pub mod transaction_witness;
+/// Worker admission for local transaction checks and disposable trials.
+pub mod transaction_workers;
 /// Generic VM witness verification for headers, blocks, and transactions.
 pub mod witness;
 /// Low-level cryptographic signature verification helpers for witnesses.
