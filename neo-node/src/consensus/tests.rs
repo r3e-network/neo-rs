@@ -825,8 +825,16 @@ async fn primary_prepare_request_broadcasts_inv_for_proposed_transactions() {
 }
 
 fn idle_consensus_actor(settings: &ProtocolSettings, dir: &tempfile::TempDir) -> ConsensusActor {
-    use neo_primitives::UnhandledExceptionPolicy;
     let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    idle_actor_on(system, dir)
+}
+
+pub(super) fn idle_actor_on(
+    system: Arc<neo_system::NeoSystem>,
+    dir: &tempfile::TempDir,
+) -> ConsensusActor {
+    use neo_primitives::UnhandledExceptionPolicy;
+    let settings = system.settings().clone();
     let wallet: Arc<dyn Wallet> = Arc::new(Nep6Wallet::create(
         Some("consensus-event-fence".to_string()),
         None,

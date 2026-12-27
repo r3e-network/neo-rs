@@ -3,6 +3,7 @@ use super::*;
 #[cfg(test)]
 use super::controller::WalletConsensusSigner;
 use super::policy::fetch_block_timestamp;
+use super::proposal::PREPARATION_LEAD;
 use super::recovery::{accept_recovery_context, open_recovery_store, resolve_recovery_path};
 
 use neo_consensus::{
@@ -94,6 +95,7 @@ impl ConsensusActor {
     }
 
     pub(super) fn reset_round_state(&mut self) {
+        self.candidate_template = None;
         self.proposal_transactions.clear();
         self.pending_block = None;
         self.missing_transactions = None;
@@ -242,7 +244,6 @@ impl ConsensusActor {
             _ => None,
         };
         self.current_prev_hash = None;
-        self.candidate_template = None;
         self.reset_round_state();
     }
 
@@ -615,7 +616,6 @@ impl ConsensusActor {
             warn!(target: "neo", %err, ?reason, "failed to process consensus timer");
         }
         self.sync_view_from_service();
-        self.prewarm_candidate_template();
         self.export_consensus_snapshot("timer");
     }
 
@@ -892,26 +892,37 @@ impl ConsensusActor {
         );
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Keep the existing one-second watchdog for retries and backups.
-        // A primary gets one additional wake at its actual deadline, independent
-        // of the watchdog phase. Do not rearm it for every relay message.
+        // Schedule one candidate selection and one proposal per primary round.
+        // Keep the original proposal wake armed while preparing transactions.
         let mut proposal_timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let mut preparation_timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
         let mut armed_for = None;
+        let mut prepare_pending = false;
 
         if self.settings.auto_start || manual_start {
             self.start_from_chain();
         }
 
         loop {
-            let deadline = self
-                .service
-                .as_ref()
-                .and_then(ConsensusService::primary_deadline_ms);
+            let deadline = self.service.as_ref().and_then(|service| {
+                let ctx = service.context();
+                Some((
+                    ctx.block_index,
+                    ctx.view_number,
+                    service.primary_deadline_ms()?,
+                ))
+            });
             if deadline != armed_for {
-                armed_for = deadline.and_then(|at| {
+                prepare_pending = false;
+                armed_for = deadline.and_then(|key @ (_, _, at)| {
                     let delay = Duration::from_millis(at.saturating_sub(Self::current_time_ms()));
                     let wake = tokio::time::Instant::now().checked_add(delay)?;
                     proposal_timer.as_mut().reset(wake);
-                    Some(at)
+                    if delay >= PREPARATION_LEAD {
+                        preparation_timer.as_mut().reset(wake - PREPARATION_LEAD);
+                        prepare_pending = true;
+                    }
+                    Some(key)
                 });
             }
             #[cfg(feature = "ai-diagnostics")]
@@ -959,7 +970,12 @@ impl ConsensusActor {
                 // and round and remains the sole dispatcher of proposals.
                 () = &mut proposal_timer, if armed_for.is_some() => {
                     armed_for = None;
+                    prepare_pending = false;
                     self.on_timer_tick();
+                }
+                () = &mut preparation_timer, if prepare_pending => {
+                    prepare_pending = false;
+                    self.prewarm_candidate_template();
                 }
                 res = relay_rx.recv() => match res {
                     Ok(outcome) => self.on_relay_result(outcome),
