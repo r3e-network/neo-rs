@@ -19,6 +19,25 @@ impl ConsensusService {
         &self.context
     }
 
+    /// First local millisecond at which a pending primary proposal is due.
+    /// The context uses a strict timeout, so equality is still too early.
+    #[must_use]
+    pub fn primary_deadline_ms(&self) -> Option<u64> {
+        let ctx = &self.context;
+        if !self.running || self.finalization_pending || !self.primary_proposal_pending() {
+            return None;
+        }
+        ctx.view_start_time
+            .checked_add(ctx.get_timeout())?
+            .checked_add(1)
+    }
+
+    pub(super) fn primary_proposal_pending(&self) -> bool {
+        self.context.is_primary()
+            && !self.context.proposal_requested()
+            && !self.context.prepare_request_received
+    }
+
     /// Records a transaction this validator rejected during proposal checking.
     ///
     /// The hash is included in this node's next `ChangeView(TxInvalid/

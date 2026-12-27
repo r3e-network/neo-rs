@@ -159,6 +159,230 @@ fn fixture_with_witness(script: Vec<u8>, admission_network: u32) -> (Arc<NeoSyst
     (system, tx)
 }
 
+fn primary_with_transaction(
+    dir: &tempfile::TempDir,
+    delay_ms: u64,
+) -> (
+    ConsensusActor,
+    Transaction,
+    tokio::sync::mpsc::Receiver<neo_consensus::ConsensusEvent>,
+) {
+    let (system, tx) = fixture();
+    let mut actor = crate::consensus::tests::idle_actor_on(system, dir);
+    let validators = ProtocolSettings::testnet()
+        .standby_validators()
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| ValidatorInfo {
+            index: index as u8,
+            script_hash: NativeHelpers::get_bft_address(std::slice::from_ref(&key)),
+            public_key: key,
+        })
+        .collect();
+    let (out, rx) = tokio::sync::mpsc::channel(8);
+    let mut service = ConsensusService::new(TEST_NETWORK, validators, Some(1), vec![], out);
+    service.set_expected_block_time(delay_ms);
+    service.set_max_transactions_per_block(
+        actor.system.settings().max_transactions_per_block as usize,
+    );
+    let parent = actor.system.context().genesis_block().hash();
+    service
+        .start(1, ConsensusActor::current_time_ms(), parent, 0)
+        .unwrap();
+    actor.service = Some(service);
+    actor.current_prev_hash = Some(parent);
+    actor.my_index = Some(1);
+    actor.current_block_index = Some(1);
+    (actor, tx, rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn prewarm_runs_before_a_subsecond_deadline_without_proposing() {
+    // Observe the actual selection loop via removal of a blocked candidate.
+    // No PrepareRequest, signature or relay should be needed to observe it.
+    let dir = tempfile::tempdir().unwrap();
+    let (actor, tx, mut requests) = primary_with_transaction(&dir, 950);
+    let system = actor.system.clone();
+    let (sender, mut removed) = tokio::sync::mpsc::unbounded_channel();
+    system.mempool().lock().transaction_removed = Some(Box::new(move |_, args| {
+        let _ = sender.send(args.reason);
+    }));
+    system.tx_firewall().blacklist(
+        BlacklistDimension::ScriptHash(script_sha256(tx.script())),
+        60_000,
+        "test",
+        "manual",
+        false,
+        ConsensusActor::current_time_ms(),
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let start = tokio::time::Instant::now();
+    let watch = async {
+        let result = tokio::time::timeout(Duration::from_millis(825), removed.recv()).await;
+        cancel.cancel();
+        assert!(start.elapsed() <= Duration::from_millis(455));
+        assert_eq!(
+            result.unwrap(),
+            Some(TransactionRemovalReason::NoLongerValid)
+        );
+        assert!(requests.try_recv().is_err());
+    };
+    tokio::join!(actor.run(cancel.clone(), false), watch);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prewarm_reuses_the_transaction_allocation_only_if_still_valid() {
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, tx, mut events) = primary_with_transaction(&dir, 3_000);
+        actor.prewarm_candidate_template();
+        let template = actor.candidate_template.as_ref().unwrap();
+        let max_count = template.max_count;
+        assert_eq!(template.hashes, [tx.hash()]);
+        let allocation = std::ptr::from_ref(template.transactions.get(&tx.hash()).unwrap());
+        assert!(events.try_recv().is_err());
+        actor.propose_transactions(max_count);
+        assert!(actor.proposal_transactions.is_empty());
+        assert!(actor.candidate_template.is_some());
+        let service = actor.service.as_mut().unwrap();
+        let due = service.primary_deadline_ms().unwrap();
+        assert!(!service.context().proposal_requested());
+        assert!(!service.context().prepare_request_received);
+        if changed {
+            actor.system.tx_firewall().blacklist(
+                BlacklistDimension::ScriptHash(script_sha256(tx.script())),
+                60_000,
+                "test",
+                "manual",
+                false,
+                ConsensusActor::current_time_ms(),
+            );
+        }
+        service.on_timer_tick(due).unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(neo_consensus::ConsensusEvent::RequestTransactions { block_index: 1, .. })
+        ));
+        actor.propose_transactions(max_count);
+        assert!(actor.candidate_template.is_none());
+        if changed {
+            assert!(actor.proposal_transactions.is_empty());
+        } else {
+            assert_eq!(
+                std::ptr::from_ref(actor.proposal_transactions.get(&tx.hash()).unwrap()),
+                allocation
+            );
+        }
+        actor.system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prewarm_reorders_a_full_block_for_a_late_priority_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, base, mut events) = primary_with_transaction(&dir, 30_000);
+    let system = actor.system.clone();
+    let count = system.settings().max_transactions_per_block;
+    let limit = count as usize;
+    let add = |nonce, fee| {
+        let mut tx = base.clone();
+        tx.set_nonce(nonce);
+        tx.set_network_fee(fee);
+        let hash = tx.hash();
+        assert_eq!(
+            system.mempool().lock().try_add(
+                tx,
+                system.store_cache().data_cache(),
+                system.settings(),
+            ),
+            VerifyResult::Succeed
+        );
+        hash
+    };
+    // The first transaction is already in the fixture pool. Keep all fees
+    // within the sender's balance, including the two late arrivals.
+    for nonce in 1..count {
+        add(nonce, 500_000);
+    }
+    actor.prewarm_candidate_template();
+    let first = actor.candidate_template.as_ref().unwrap();
+    assert_eq!(first.hashes.len(), limit);
+    let previous = first.hashes.clone();
+    let tail = add(count, 300_000);
+    let unchanged = actor
+        .take_or_build_template(limit, HashSet::new(), TemplateUse::Dispatch)
+        .unwrap();
+    assert_eq!(unchanged.hashes, previous);
+    actor.candidate_template = Some(unchanged);
+
+    let priority = add(count + 1, 110_000_000);
+    assert!(events.try_recv().is_err());
+    let refreshed = actor
+        .take_or_build_template(limit, HashSet::new(), TemplateUse::Dispatch)
+        .unwrap();
+    let fresh = actor
+        .take_or_build_template(limit, HashSet::new(), TemplateUse::Dispatch)
+        .unwrap();
+    assert_eq!(refreshed.hashes, fresh.hashes);
+    assert_eq!(refreshed.hashes.len(), limit);
+    assert_eq!(refreshed.hashes.first(), Some(&priority));
+    assert!(!refreshed.hashes.contains(&tail));
+    assert!(events.try_recv().is_err());
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prewarm_disarms_on_reset_or_short_round_and_refreshes_after_pool_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, tx, mut requests) = primary_with_transaction(&dir, 3_000);
+    actor.prewarm_candidate_template();
+    assert!(actor.candidate_template.is_some());
+    actor.reset_round_state();
+    assert!(actor.candidate_template.is_none());
+    actor.prewarm_candidate_template();
+    let limit = actor.candidate_template.as_ref().unwrap().max_count;
+    let pool = actor.system.mempool();
+    assert!(
+        pool.lock()
+            .evict_transaction(&tx.hash(), TransactionRemovalReason::CapacityExceeded)
+    );
+    let empty = actor
+        .take_or_build_template(limit, HashSet::new(), TemplateUse::Dispatch)
+        .unwrap();
+    assert!(empty.hashes.is_empty());
+    actor.candidate_template = Some(empty);
+    let cache = actor.system.store_cache();
+    assert_eq!(
+        pool.lock()
+            .try_add(tx.clone(), cache.data_cache(), actor.system.settings()),
+        VerifyResult::Succeed
+    );
+    let restored = actor
+        .take_or_build_template(limit, HashSet::new(), TemplateUse::Dispatch)
+        .unwrap();
+    assert_eq!(restored.hashes, [tx.hash()]);
+    actor.candidate_template = Some(restored);
+    let rejected = actor
+        .take_or_build_template(limit, HashSet::from([tx.hash()]), TemplateUse::Dispatch)
+        .unwrap();
+    assert!(rejected.hashes.is_empty());
+    let service = actor.service.as_mut().unwrap();
+    service.set_expected_block_time(100);
+    service
+        .start(
+            1,
+            ConsensusActor::current_time_ms(),
+            actor.current_prev_hash.unwrap(),
+            0,
+        )
+        .unwrap();
+    actor.prewarm_candidate_template();
+    assert!(actor.candidate_template.is_none());
+    assert!(requests.try_recv().is_err());
+    actor.system.shutdown().await.unwrap();
+}
+
 fn expired_witness(source: &mut MempoolCandidateSource, remaining: Duration) {
     let end = Instant::now();
     let mut clock = [
@@ -281,15 +505,17 @@ async fn busy_witness_skips_only_one_primary_candidate_and_does_not_cache_the_ga
     );
     let mut actor = proposal_actor(&system, None);
     DEFER_ONCE.set(true);
-    let (selected, _) = actor
-        .select_or_reuse_candidate_template(2, &HashSet::new())
-        .unwrap();
+    let selected = actor
+        .take_or_build_template(2, HashSet::new(), TemplateUse::Dispatch)
+        .unwrap()
+        .hashes;
     assert_eq!(selected, [second.hash()]);
     assert!(system.mempool().lock().contains_key(&first.hash()));
     assert!(actor.candidate_template.is_none());
-    let (selected, _) = actor
-        .select_or_reuse_candidate_template(2, &HashSet::new())
-        .unwrap();
+    let selected = actor
+        .take_or_build_template(2, HashSet::new(), TemplateUse::Dispatch)
+        .unwrap()
+        .hashes;
     assert_eq!(selected, [first.hash(), second.hash()]);
     assert!(
         system
@@ -435,10 +661,10 @@ async fn proposal_snapshot_pressure_waits_for_readers_and_retries_only_the_activ
     // A view transition can invalidate a request even before the actor sees
     // the next timer. Only the still-current primary should announce a block.
     stale.current_view += 1;
-    stale.prewarm_candidate_template();
+    stale.on_timer_tick();
     assert!(stale.event_rx.as_mut().unwrap().try_recv().is_err());
     assert!(stale.pending_proposal_request.is_none());
-    primary.prewarm_candidate_template();
+    primary.on_timer_tick();
     assert!(
         primary
             .service
@@ -452,7 +678,7 @@ async fn proposal_snapshot_pressure_waits_for_readers_and_retries_only_the_activ
         ConsensusEvent::BroadcastMessage(payload)
             if payload.message_type == neo_consensus::ConsensusMessageType::PrepareRequest)
     );
-    primary.prewarm_candidate_template();
+    primary.on_timer_tick();
     assert!(primary.event_rx.as_mut().unwrap().try_recv().is_err());
     assert!(primary.pending_proposal_request.is_none());
     backup.try_prepare_response(ConsensusActor::current_time_ms());
@@ -466,6 +692,56 @@ async fn proposal_snapshot_pressure_waits_for_readers_and_retries_only_the_activ
     system.shutdown().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn pending_primary_retries_on_the_actor_timer_without_a_second_prewarm() {
+    use neo_consensus::ConsensusEvent;
+    let (system, tx) = fixture();
+    let mut actor = proposal_actor(&system, None);
+    let parent = actor.current_prev_hash.unwrap();
+    actor
+        .service
+        .as_mut()
+        .unwrap()
+        .on_timer_tick(u64::MAX)
+        .unwrap();
+    let mut events = actor.event_rx.take().unwrap();
+    let request = events.try_recv().unwrap();
+    set_snapshot_parent(&system, 0, UInt256::from([0xA7; 32]));
+    actor.on_service_event(request).await;
+    assert!(actor.pending_proposal_request.is_some());
+    assert!(
+        actor
+            .service
+            .as_ref()
+            .unwrap()
+            .primary_deadline_ms()
+            .is_none()
+    );
+    set_snapshot_parent(&system, 0, parent);
+    actor.prewarm_candidate_template();
+    assert!(actor.pending_proposal_request.is_some());
+    assert!(events.try_recv().is_err());
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let start = tokio::time::Instant::now();
+    let watch = async {
+        let event = tokio::time::timeout(Duration::from_millis(800), events.recv()).await;
+        cancel.cancel();
+        assert!((25..=26).contains(&start.elapsed().as_millis()));
+        let Some(ConsensusEvent::BroadcastMessage(payload)) = event.unwrap() else {
+            panic!("expected a single primary proposal before the watchdog tick");
+        };
+        assert_eq!(
+            payload.message_type,
+            neo_consensus::ConsensusMessageType::PrepareRequest
+        );
+        assert_eq!(prepare_message(&payload).transaction_hashes, [tx.hash()]);
+        assert!(events.try_recv().is_err());
+    };
+    tokio::join!(actor.run(cancel.clone(), false), watch);
+    system.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proposal_parent_mismatch_defers_cached_primary_until_original_view_returns() {
     let (system, tx) = fixture();
@@ -475,25 +751,32 @@ async fn proposal_parent_mismatch_defers_cached_primary_until_original_view_retu
     service.on_timer_tick(u64::MAX).unwrap();
     let count = service.context().max_transactions_per_block;
     let request = actor.event_rx.as_mut().unwrap().try_recv().unwrap();
-    let (hashes, _) = actor
-        .select_or_reuse_candidate_template(count, &HashSet::new())
+    let template = actor
+        .take_or_build_template(count, HashSet::new(), TemplateUse::Prewarm)
         .unwrap();
-    assert_eq!(hashes, [tx.hash()]);
-    assert!(actor.candidate_template.is_some());
+    assert_eq!(template.hashes, [tx.hash()]);
+    actor.candidate_template = Some(template);
 
     set_snapshot_parent(&system, 0, UInt256::from([0xA7; 32]));
     actor.on_service_event(request).await;
-    assert_eq!(actor.pending_proposal_request, Some(count));
+    assert_eq!(
+        actor.pending_proposal_request.map(|p| p.max_count),
+        Some(count)
+    );
     assert!(actor.candidate_template.is_none());
     assert!(actor.event_rx.as_mut().unwrap().try_recv().is_err());
     set_snapshot_parent(&system, 1, parent);
-    actor.prewarm_candidate_template();
-    assert_eq!(actor.pending_proposal_request, Some(count));
+    actor.on_timer_tick();
+    assert!(actor.pending_proposal_request.unwrap().retry_at.is_none());
+    assert_eq!(
+        actor.pending_proposal_request.map(|p| p.max_count),
+        Some(count)
+    );
     assert!(actor.event_rx.as_mut().unwrap().try_recv().is_err());
     assert!(system.mempool().lock().contains_key(&tx.hash()));
 
     set_snapshot_parent(&system, 0, parent);
-    actor.prewarm_candidate_template();
+    actor.on_timer_tick();
     let ctx = actor.service.as_ref().unwrap().context();
     assert!(ctx.prepare_request_received);
     assert_eq!(ctx.proposed_tx_hashes, [tx.hash()]);
@@ -507,11 +790,13 @@ async fn full_proposal_template_follows_replaced_witnesses_on_an_unchanged_hash(
     let mut actor = proposal_actor(&system, None);
     let hash = original.hash();
     let select = |actor: &mut ConsensusActor| {
-        let (hashes, mut bodies) = actor
-            .select_or_reuse_candidate_template(1, &HashSet::new())
+        let template = actor
+            .take_or_build_template(1, HashSet::new(), TemplateUse::Prewarm)
             .unwrap();
-        assert_eq!(hashes, [hash]);
-        bodies.remove(&hash).unwrap()
+        assert_eq!(template.hashes, [hash]);
+        let body = template.transactions[&hash].clone();
+        actor.candidate_template = Some(template);
+        body
     };
     assert_eq!(select(&mut actor).witnesses(), original.witnesses());
 
@@ -554,12 +839,11 @@ async fn proposal_parent_change_invalidates_same_height_template_even_without_po
     let (system, tx) = fixture();
     let mut actor = proposal_actor(&system, None);
     let select = |actor: &mut ConsensusActor| {
-        actor
-            .select_or_reuse_candidate_template(1, &HashSet::new())
-            .unwrap()
-            .0
+        actor.take_or_build_template(1, HashSet::new(), TemplateUse::Prewarm)
     };
-    assert_eq!(select(&mut actor), [tx.hash()]);
+    let template = select(&mut actor).unwrap();
+    assert_eq!(template.hashes, [tx.hash()]);
+    actor.candidate_template = Some(template);
     let other = UInt256::from([0x26; 32]);
     set_snapshot_parent(&system, 0, other);
     actor.current_prev_hash = Some(other);
@@ -571,8 +855,9 @@ async fn proposal_parent_change_invalidates_same_height_template_even_without_po
         .unwrap();
     // A fresh check will see the busy gate. A cached answer cannot.
     DEFER_ONCE.set(true);
-    assert!(select(&mut actor).is_empty());
-    assert_eq!(select(&mut actor), [tx.hash()]);
+    assert!(select(&mut actor).is_none());
+    assert!(actor.candidate_template.is_none());
+    assert_eq!(select(&mut actor).unwrap().hashes, [tx.hash()]);
     system.shutdown().await.unwrap();
 }
 
@@ -653,7 +938,7 @@ async fn proposal_parent_ledger_read_error_defers_selection_and_response_until_r
         store.try_delete(key).unwrap();
         store.try_commit().unwrap();
     }
-    primary.prewarm_candidate_template();
+    primary.on_timer_tick();
     backup.try_prepare_response(ConsensusActor::current_time_ms());
     assert_eq!(
         primary

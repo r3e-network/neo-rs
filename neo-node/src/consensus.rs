@@ -165,6 +165,14 @@ pub(crate) fn ensure_wallet_can_validate(
     Ok(())
 }
 
+/// The first missed snapshot gets one quick retry. Prolonged read pressure
+/// falls back to the existing watchdog cadence, without a busy loop.
+#[derive(Clone, Copy)]
+struct PendingProposalRequest {
+    max_count: usize,
+    retry_at: Option<tokio::time::Instant>,
+}
+
 /// Cached proposal candidate selection invalidated on parent change, verified
 /// mempool revision, selection cap, or validator-rejected set changes.
 #[derive(Debug, Clone)]
@@ -263,7 +271,7 @@ struct ConsensusActor {
     event_rx: Option<tokio::sync::mpsc::Receiver<neo_consensus::ConsensusEvent>>,
     proposal_transactions: HashMap<UInt256, Transaction>,
     candidate_template: Option<CandidateBlockTemplate>,
-    pending_proposal_request: Option<usize>,
+    pending_proposal_request: Option<PendingProposalRequest>,
     pending_authorization: Option<actor::BlockRetry>,
     pending_block: Option<BlockData>,
     missing_transactions: Option<HashSet<UInt256>>,

@@ -56,7 +56,7 @@ impl Network {
             while let Ok(event) = self.queues[i].try_recv() {
                 match event {
                     ConsensusEvent::RequestTransactions { .. } => {
-                        self.nodes[i].on_transactions_received(vec![]).unwrap()
+                        self.nodes[i].on_transactions_received(vec![]).unwrap();
                     }
                     ConsensusEvent::BroadcastMessage(payload) => messages.push(payload),
                     ConsensusEvent::BlockCommitted { .. } => self.finalized[i] += 1,
@@ -101,9 +101,8 @@ fn prepared_minority_rejoins_via_an_ordinary_view_change() {
     for n in [4, 7] {
         let mut net = Network::prepared_minority(n);
         let m = net.quorum;
-        for i in 1..m {
-            net.nodes[i]
-                .request_change_view(ChangeViewReason::Timeout, 42_000)
+        for node in &mut net.nodes[1..m] {
+            node.request_change_view(ChangeViewReason::Timeout, 42_000)
                 .unwrap();
         }
         // Vote retries can reach seat 0 later, in either order relative to recovery.
@@ -173,9 +172,8 @@ fn prepared_minority_still_helps_up_to_f_timeouts() {
         let mut net = Network::prepared_minority(n);
         let m = net.quorum;
         let f = net.nodes[1].context.f();
-        for i in 1..=f {
-            net.nodes[i]
-                .request_change_view(ChangeViewReason::Timeout, 42_000)
+        for node in &mut net.nodes[1..=f] {
+            node.request_change_view(ChangeViewReason::Timeout, 42_000)
                 .unwrap();
         }
         let changes = net.take(1..m);
@@ -200,9 +198,8 @@ fn prepared_minority_preserves_evidence_if_a_commit_has_already_arrived() {
     let mut commits = net.take(0..1);
     commits.retain(|p| p.message_type == ConsensusMessageType::Commit);
     assert_eq!(commits.len(), 1);
-    for i in 1..3 {
-        net.nodes[i]
-            .request_change_view(ChangeViewReason::Timeout, 42_000)
+    for node in &mut net.nodes[1..3] {
+        node.request_change_view(ChangeViewReason::Timeout, 42_000)
             .unwrap();
     }
     let changes = net.take(1..3);
