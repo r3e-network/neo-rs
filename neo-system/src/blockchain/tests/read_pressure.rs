@@ -1,0 +1,266 @@
+use super::*;
+use crate::mempool::tx_firewall::WitnessPhase;
+use neo_storage::error::{StorageError, StorageResult};
+use neo_storage::persistence::{
+    ReadOnlyStore, ReadOnlyStoreGeneric, SeekDirection, Store, StoreSnapshot, WriteStore,
+    providers::memory_store::MemoryStore, store::OnNewSnapshotDelegate,
+    store_provider::StoreProvider,
+};
+use std::sync::atomic::AtomicUsize;
+use tokio::sync::{mpsc, oneshot};
+
+/// Fail only the fallible reader. An accidental live-view or infallible
+/// snapshot fallback would still succeed, making the pressure cases fail.
+#[derive(Clone)]
+struct ReaderGate {
+    inner: MemoryStore,
+    busy: Arc<AtomicBool>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl StoreProvider for ReaderGate {
+    fn name(&self) -> &str {
+        "ReaderGate"
+    }
+
+    fn get_store(&self, _: &str) -> StorageResult<Arc<dyn Store>> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for ReaderGate {
+    fn try_get(&self, key: &StorageKey) -> Option<StorageItem> {
+        self.inner.try_get(key)
+    }
+
+    fn find(
+        &self,
+        prefix: Option<&StorageKey>,
+        direction: SeekDirection,
+    ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
+        self.inner.find(prefix, direction)
+    }
+}
+
+impl ReadOnlyStore for ReaderGate {}
+
+impl WriteStore<Vec<u8>, Vec<u8>> for ReaderGate {
+    fn delete(&mut self, key: Vec<u8>) -> StorageResult<()> {
+        self.inner.delete(key)
+    }
+
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> StorageResult<()> {
+        self.inner.put(key, value)
+    }
+}
+
+impl Store for ReaderGate {
+    fn try_snapshot(&self) -> StorageResult<Arc<dyn StoreSnapshot>> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if self.busy.load(Ordering::Relaxed) {
+            return Err(StorageError::backend("test readers exhausted"));
+        }
+        Ok(self.snapshot())
+    }
+
+    fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
+        self.inner.snapshot()
+    }
+
+    fn on_new_snapshot(&self, handler: OnNewSnapshotDelegate) {
+        self.inner.on_new_snapshot(handler);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn is_in_memory(&self) -> bool {
+        true
+    }
+}
+
+fn fixture() -> (Arc<NeoSystem>, Blockchain, ReaderGate, [Transaction; 2]) {
+    let gate = ReaderGate {
+        inner: MemoryStore::new(),
+        busy: Arc::default(),
+        requests: Arc::default(),
+    };
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings.clone(), Some(Arc::new(gate.clone())), None).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut cache = system.store_cache();
+    seed_gas_balance(&mut cache, key.get_script_hash(), 50_0000_0000);
+    seed_gas_total_supply(&mut cache, settings.initial_gas_distribution);
+    let mut actor = Blockchain::new(system.ledger_context());
+    actor.system_context = Some(system.context());
+    let txs = [20, 21].map(|end| build_signed_transaction_with_attrs(&settings, &key, end, vec![]));
+    (system, actor, gate, txs)
+}
+
+#[tokio::test]
+async fn reader_pressure_defers_admission_and_fill_without_mutating_the_pool() {
+    let (system, actor, gate, [old, new]) = fixture();
+    let context = system.context();
+    let pool = system.mempool();
+    let expected = context
+        .try_read_snapshot_cache()
+        .unwrap()
+        .data_cache()
+        .immutable_backing_view()
+        .unwrap();
+    pool.lock().new_transaction = Some(Box::new(move |_, event| {
+        assert_eq!(event.snapshot.immutable_backing_view(), Some(expected));
+        assert!(event.snapshot.detached_pinned_read().is_some());
+    }));
+    assert_eq!(actor.on_new_transaction(&old), VerifyResult::Succeed);
+    let revision = pool.lock().verified_revision();
+    let failures = context.admission_failures_total();
+    gate.busy.store(true, Ordering::Relaxed);
+    assert_eq!(actor.on_new_transaction(&new), VerifyResult::UnableToVerify);
+    assert_eq!(
+        actor.on_preverified_transaction(&new),
+        VerifyResult::UnableToVerify
+    );
+    assert_eq!(context.admission_failures_total(), failures + 2);
+    assert_eq!(context.witness_timeouts_total(), 0);
+
+    let (sender, mut pending) = mpsc::channel(2);
+    let fill = || {
+        let (reply, mut receiver) = oneshot::channel();
+        actor.handle_fill_memory_pool(
+            FillMemoryPool {
+                transactions: vec![old.clone(), new.clone()],
+                reply: Some(reply),
+            },
+            &sender,
+        );
+        receiver.try_recv()
+    };
+    assert!(matches!(fill(), Err(oneshot::error::TryRecvError::Closed)));
+    assert_eq!(pool.lock().verified_revision(), revision);
+    assert_eq!(pool.lock().verified_hashes(), [old.hash()]);
+    assert_eq!(pool.lock().unverified_count(), 0);
+    assert!(pending.try_recv().is_err());
+
+    gate.busy.store(false, Ordering::Relaxed);
+    gate.requests.store(0, Ordering::Relaxed);
+    fill().unwrap();
+    assert_eq!(gate.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.lock().verified_count(), 2);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fill_only_restores_an_eligible_previous_witness_as_unverified() {
+    let (system, actor, _, [same, original]) = fixture();
+    let pool = system.mempool();
+    for tx in [&same, &original] {
+        assert_eq!(actor.on_new_transaction(tx), VerifyResult::Succeed);
+    }
+    let epoch = pool.lock().witness_tickets().current_epoch();
+    let mut alternate = original.clone();
+    alternate.set_witnesses(vec![Witness::empty()]);
+    assert_eq!(alternate.hash(), original.hash());
+    let now = neo_primitives::time_provider::unix_millis();
+    for banned in [&same, &alternate] {
+        system
+            .tx_firewall()
+            .record_witness_timeout(banned, WitnessPhase::Admission, now)
+            .unwrap();
+    }
+    let (sender, mut pending) = mpsc::channel(2);
+    let (reply, mut receiver) = oneshot::channel();
+    actor.handle_fill_memory_pool(
+        FillMemoryPool {
+            transactions: vec![same.clone(), alternate],
+            reply: Some(reply),
+        },
+        &sender,
+    );
+    // A complete fill signals that each input was attempted, not admitted.
+    receiver.try_recv().unwrap();
+    assert!(!pool.lock().contains_key(&same.hash()));
+    let (saved, verified) = pool.lock().try_get_with_verified(&original.hash()).unwrap();
+    assert!(!verified);
+    assert_eq!(saved.witnesses(), original.witnesses());
+    assert!(pool.lock().witness_tickets().current_epoch() > epoch);
+    assert_eq!(system.tx_firewall().witness_ban_metrics(now).1.hits, 2);
+    assert!(pending.try_recv().is_err());
+    actor.handle_idle(&sender);
+    assert_eq!(pool.lock().verified_hashes(), [original.hash()]);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn persisted_blocks_under_reader_pressure_prune_and_defer_until_idle() {
+    for count in [1, 2] {
+        let (system, actor, gate, [confirmed, survivor]) = fixture();
+        let pool = system.mempool();
+        for tx in [&confirmed, &survivor] {
+            assert_eq!(actor.on_new_transaction(tx), VerifyResult::Succeed);
+        }
+        let mut previous = system.genesis_block();
+        let mut blocks = Vec::new();
+        for index in 1..=count {
+            let mut block = PayloadBlock::new();
+            block.header.set_index(index);
+            block.header.set_prev_hash(previous.hash());
+            block.header.set_timestamp(previous.header.timestamp() + 1);
+            if index == 1 {
+                block.transactions.push(confirmed.clone());
+                block.rebuild_merkle_root();
+            }
+            system.persist_block(block.clone()).unwrap();
+            previous = Arc::new(block);
+            blocks.push(Arc::clone(&previous));
+        }
+        gate.busy.store(true, Ordering::Relaxed);
+        gate.requests.store(0, Ordering::Relaxed);
+        if count == 1 {
+            actor
+                .handle_persist_completed(PersistCompleted { block: previous })
+                .await;
+        } else {
+            actor.handle_persist_completed_batch(&blocks).await;
+        }
+        assert_eq!(gate.requests.load(Ordering::Relaxed), 1);
+        assert!(!pool.lock().contains_key(&confirmed.hash()));
+        assert_eq!(pool.lock().unverified_hashes(), [survivor.hash()]);
+        let (sender, mut pending) = mpsc::channel(2);
+        actor.handle_idle(&sender);
+        assert_eq!(pool.lock().unverified_hashes(), [survivor.hash()]);
+        assert!(pending.try_recv().is_err());
+        gate.busy.store(false, Ordering::Relaxed);
+        actor.handle_idle(&sender);
+        assert_eq!(pool.lock().verified_hashes(), [survivor.hash()]);
+        system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn header_backlog_skips_readers_except_for_genesis_persist() {
+    let (system, actor, gate, [tx, _]) = fixture();
+    let pool = system.mempool();
+    assert_eq!(actor.on_new_transaction(&tx), VerifyResult::Succeed);
+    let mut header = Header::new();
+    header.set_index(2);
+    system.context().header_cache().reset_to_tip(Some(header));
+    gate.requests.store(0, Ordering::Relaxed);
+    actor
+        .handle_persist_completed(PersistCompleted {
+            block: system.genesis_block(),
+        })
+        .await;
+    assert_eq!(gate.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.lock().verified_hashes(), [tx.hash()]);
+    let mut first = PayloadBlock::new();
+    first.header.set_index(1);
+    actor
+        .handle_persist_completed_batch(&[Arc::new(first)])
+        .await;
+    actor.handle_idle(&mpsc::channel(1).0);
+    assert_eq!(gate.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.lock().unverified_hashes(), [tx.hash()]);
+    system.shutdown().await.unwrap();
+}

@@ -53,10 +53,15 @@ impl Blockchain {
 
     pub(super) fn handle_idle(&self, self_tx: &mpsc::Sender<BlockchainCommand>) {
         if let Some(system_context) = &self.system_context {
-            let store_cache = system_context.store_cache();
+            if self.has_header_backlog(system_context) {
+                return;
+            }
+            let Ok(store_cache) = system_context.try_read_snapshot_cache() else {
+                // Let the actor's drain timer retry instead of spinning on Idle.
+                return;
+            };
             let settings = system_context.settings();
             let snapshot = store_cache.data_cache();
-            let header_backlog = self.has_header_backlog(system_context);
             let more_pending = system_context
                 .memory_pool()
                 .lock()
@@ -64,7 +69,7 @@ impl Blockchain {
                     MAX_TX_TO_REVERIFY_PER_IDLE,
                     snapshot,
                     &settings,
-                    header_backlog,
+                    false,
                 );
 
             if more_pending && let Err(error) = self_tx.try_send(BlockchainCommand::Idle) {

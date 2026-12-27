@@ -649,6 +649,64 @@ fn sender_counts_and_try_get_with_verified_stay_consistent() {
 }
 
 #[test]
+fn persisted_batch_without_snapshot_removes_both_conflict_directions_and_retires_tickets() {
+    let settings = ProtocolSettings::default();
+    let snapshot = PersistenceDataCache::new(false);
+    let mut pool = test_balance_pool(&settings);
+    let committed = signed_tx(&settings, 1, 25_000_000);
+    let survivor = signed_tx(&settings, 2, 25_000_000);
+    let target = signed_tx(&settings, 3, 25_000_000);
+    let pending_conflict = build_signed_transaction(
+        &settings,
+        [1; 32],
+        25_000_000,
+        0,
+        vec![conflict_attribute(&committed)],
+    );
+    for tx in [&committed, &survivor, &target] {
+        assert_eq!(
+            pool.try_add(tx.clone(), &snapshot, &settings),
+            VerifyResult::Succeed
+        );
+    }
+    assert!(pool.insert_unverified(pending_conflict));
+    let epoch = pool.witness_tickets().current_epoch();
+    assert!(
+        pool.lookup_witness_ticket(&survivor.hash(), epoch, 0)
+            .is_some()
+    );
+
+    let mut first = Block::new();
+    first.header.set_index(1);
+    first.transactions = vec![committed];
+    let mut last = Block::new();
+    last.header.set_index(2);
+    last.transactions = vec![build_signed_transaction(
+        &settings,
+        [3; 32],
+        25_000_000,
+        0,
+        vec![conflict_attribute(&target)],
+    )];
+    assert!(!pool.update_pool_after_persist(
+        &[Arc::new(first), Arc::new(last)],
+        None,
+        &settings,
+        false,
+    ));
+    assert_eq!(pool.count(), 1);
+    assert!(matches!(
+        pool.try_get_with_verified(&survivor.hash()),
+        Some((_, false))
+    ));
+    assert!(pool.witness_tickets().current_epoch() > epoch);
+    assert!(
+        pool.lookup_witness_ticket(&survivor.hash(), epoch, 0)
+            .is_none()
+    );
+}
+
+#[test]
 fn try_add_preverified_admits_valid_tx_and_rejects_tampered_witness() {
     let settings = ProtocolSettings::default();
     let snapshot = PersistenceDataCache::new(false);

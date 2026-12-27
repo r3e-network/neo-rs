@@ -29,6 +29,67 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 #[test]
+fn busy_witness_preserves_unverified_entry_and_yields_to_the_next_transaction() {
+    let settings = ProtocolSettings::default();
+    let mut pool = test_balance_pool(&settings);
+    let snapshot = PersistenceDataCache::new(false);
+    let firewall = Arc::new(crate::mempool::TxAnomalyFirewall::new());
+    pool.set_tx_firewall(Some(Arc::clone(&firewall)));
+    let removed = Arc::new(AtomicBool::new(false));
+    let event = Arc::clone(&removed);
+    pool.transaction_removed = Some(Box::new(move |_, _| {
+        event.store(true, AtomicOrdering::Relaxed);
+    }));
+    let witness = Witness::new_with_scripts(vec![], vec![OpCode::PUSH1.byte()]);
+    let mut high = Transaction::new();
+    high.set_signers(vec![Signer::new(witness.script_hash(), WitnessScope::NONE)]);
+    high.set_witnesses(vec![witness]);
+    high.set_network_fee(200_000_000);
+    high.set_valid_until_block(42);
+    high.set_script(vec![OpCode::PUSH1.byte()]);
+    let mut low = high.clone();
+    low.set_network_fee(100_000_000);
+    let mut tail = low.clone();
+    tail.set_network_fee(90_000_000);
+    for tx in [&high, &low, &tail] {
+        assert!(pool.insert_unverified(tx.clone()));
+    }
+    let budget = Duration::from_secs(2);
+    let first = std::cell::Cell::new(true);
+    let gate = || {
+        if first.replace(false) {
+            Err(VerifyResult::UnableToVerify)
+        } else {
+            Ok(())
+        }
+    };
+    // Even the one-item throttle should let the next transaction progress.
+    assert!(pool.reverify_with_witness_budget(1, &snapshot, &settings, None, budget, Some(&gate)));
+    assert!(pool.unverified.contains_key(&high.hash()));
+    assert!(pool.verified.contains_key(&low.hash()));
+    assert!(pool.unverified.contains_key(&tail.hash()));
+    // Without progress, the five-second maintenance tick will retry. Do not
+    // schedule an immediate loop, expire a ticket, or penalize the transaction.
+    assert!(!pool.reverify_with_witness_budget(
+        2,
+        &snapshot,
+        &settings,
+        None,
+        budget,
+        Some(&|| Err(VerifyResult::UnableToVerify))
+    ));
+    assert_eq!(pool.unverified_count(), 2);
+    assert!(!removed.load(AtomicOrdering::Relaxed));
+    assert!(
+        firewall
+            .witness_bans(neo_primitives::time_provider::unix_millis())
+            .is_empty()
+    );
+    assert!(!pool.reverify_with_witness_budget(2, &snapshot, &settings, None, budget, None));
+    assert_eq!(pool.verified_count(), 3);
+}
+
+#[test]
 fn reverify_local_timeout_releases_capacity_without_invalidating_the_transaction() {
     let settings = ProtocolSettings::default();
     let mut pool = test_balance_pool(&settings);
@@ -53,7 +114,14 @@ fn reverify_local_timeout_releases_capacity_without_invalidating_the_transaction
     let valid = transaction(OpCode::PUSH1);
     let invalid = transaction(OpCode::PUSH0);
     assert!(pool.insert_unverified(valid.clone()));
-    assert!(!pool.reverify_with_witness_budget(1, &snapshot, &settings, None, Duration::ZERO));
+    assert!(!pool.reverify_with_witness_budget(
+        1,
+        &snapshot,
+        &settings,
+        None,
+        Duration::ZERO,
+        None
+    ));
     assert_eq!(pool.count(), 0);
     assert!(pool.insert_unverified(valid.clone()));
     assert!(pool.insert_unverified(invalid.clone()));
@@ -62,7 +130,8 @@ fn reverify_local_timeout_releases_capacity_without_invalidating_the_transaction
         &snapshot,
         &settings,
         None,
-        Duration::from_secs(2)
+        Duration::from_secs(2),
+        None
     ));
     assert_eq!(pool.verified_count(), 1);
     assert!(pool.contains_key(&valid.hash()));
@@ -90,7 +159,14 @@ fn witness_timeout_defers_the_same_tx_and_allows_other_transactions_to_advance()
     tx.set_valid_until_block(42);
     tx.set_script(vec![OpCode::PUSH1.byte()]);
     assert!(pool.insert_unverified(tx.clone()));
-    assert!(!pool.reverify_with_witness_budget(1, &snapshot, &settings, None, Duration::ZERO));
+    assert!(!pool.reverify_with_witness_budget(
+        1,
+        &snapshot,
+        &settings,
+        None,
+        Duration::ZERO,
+        None
+    ));
     let ban = fw
         .witness_bans(neo_primitives::time_provider::unix_millis())
         .pop()

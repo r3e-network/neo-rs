@@ -123,7 +123,12 @@ impl Blockchain {
 
         // Pin a consistent read snapshot so state-dependent validation and
         // view-scoped snapshot caching cannot observe torn mid-commit state.
-        let store_cache = context.read_snapshot_cache();
+        let Ok(store_cache) = context.try_read_snapshot_cache() else {
+            context
+                .admission_failures_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return VerifyResult::UnableToVerify;
+        };
         let settings = context.protocol_settings();
         let chain = PersistedChain::new(&store_cache, &settings);
         let memory_pool = context.memory_pool_handle();

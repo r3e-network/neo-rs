@@ -98,6 +98,33 @@ impl Blockchain {
         Some((left, hash))
     }
 
+    fn update_mempool_after_persist(&self, context: &NeoSystemContext, blocks: &[Arc<Block>]) {
+        let Some(last) = blocks.last() else {
+            return;
+        };
+        let pool = context.memory_pool();
+        if pool.lock().count() == 0 {
+            return;
+        }
+        let backlog = self.has_header_backlog(context);
+        // Genesis still gets a pass with a header lead. Even when no reader is
+        // available, committed transactions and conflicts must leave the pool.
+        let view = if last.index() == 0 || !backlog {
+            context.try_read_snapshot_cache().ok()
+        } else {
+            None
+        };
+        let more = pool.lock().update_pool_after_persist(
+            blocks,
+            view.as_ref().map(StoreCache::data_cache),
+            &context.settings(),
+            backlog,
+        );
+        if !backlog && more {
+            let _ = context.blockchain.try_send(BlockchainCommand::Idle);
+        }
+    }
+
     async fn complete_persist(&self, persist: PersistCompleted) {
         let PersistCompleted { block } = persist;
         let Some((index, hash)) = Self::block_hash_with_warn(
@@ -155,27 +182,7 @@ impl Blockchain {
             // live tip block does not falsely look like a header backlog and strand
             // surviving mempool transactions in `unverified`.
             context.header_cache().remove_up_to(index);
-            let pool_non_empty = context.memory_pool().lock().count() > 0;
-            if pool_non_empty {
-                let store_cache = context.store_cache();
-                let snapshot = store_cache.data_cache();
-                let settings = context.settings();
-                let header_backlog_present = self.has_header_backlog(context);
-                let has_unverified = {
-                    let mempool = context.memory_pool();
-                    let mut pool = mempool.lock();
-                    pool.update_pool_for_block_persisted(
-                        block.as_ref(),
-                        snapshot,
-                        settings.as_ref(),
-                        header_backlog_present,
-                    );
-                    pool.unverified_count() > 0
-                };
-                if !header_backlog_present && has_unverified {
-                    let _ = context.blockchain.try_send(BlockchainCommand::Idle);
-                }
-            }
+            self.update_mempool_after_persist(context, std::slice::from_ref(&block));
             context.forget_rejections();
             context
                 .tx_firewall()
@@ -253,27 +260,7 @@ impl Blockchain {
             // Remove persisted headers before querying `has_header_backlog` so the
             // final block of a synced batch triggers mempool reverification.
             context.header_cache().remove_up_to(last_index);
-            let pool_non_empty = context.memory_pool().lock().count() > 0;
-            if pool_non_empty {
-                let store_cache = context.store_cache();
-                let snapshot = store_cache.data_cache();
-                let settings = context.settings();
-                let header_backlog_present = self.has_header_backlog(context);
-                let has_unverified = {
-                    let mempool = context.memory_pool();
-                    let mut pool = mempool.lock();
-                    pool.update_pool_for_block_batch_persisted(
-                        blocks,
-                        snapshot,
-                        settings.as_ref(),
-                        header_backlog_present,
-                    );
-                    pool.unverified_count() > 0
-                };
-                if !header_backlog_present && has_unverified {
-                    let _ = context.blockchain.try_send(BlockchainCommand::Idle);
-                }
-            }
+            self.update_mempool_after_persist(context, blocks);
             context.forget_rejections();
             context.tx_firewall().prune_committed_blocks(blocks);
             let bus = context.event_bus();

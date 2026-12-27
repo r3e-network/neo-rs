@@ -13,10 +13,9 @@ impl MemoryPool {
         settings: &ProtocolSettings,
         header_backlog_present: bool,
     ) {
-        self.update_pool_for_blocks_inner(
-            std::slice::from_ref(&block),
-            block.index(),
-            snapshot,
+        self.update_pool_after_persist(
+            std::slice::from_ref(block),
+            Some(snapshot),
             settings,
             header_backlog_present,
         );
@@ -32,33 +31,27 @@ impl MemoryPool {
         settings: &ProtocolSettings,
         header_backlog_present: bool,
     ) {
-        let Some(last) = blocks.last() else {
-            return;
-        };
-        let refs: Vec<&neo_protocol::payloads::block::Block> =
-            blocks.iter().map(Arc::as_ref).collect();
-        self.update_pool_for_blocks_inner(
-            &refs,
-            last.index(),
-            snapshot,
-            settings,
-            header_backlog_present,
-        );
+        self.update_pool_after_persist(blocks, Some(snapshot), settings, header_backlog_present);
     }
 
-    fn update_pool_for_blocks_inner(
+    /// Always apply canonical removals and invalidate tickets. A missing reader
+    /// defers only revalidation until the next timer tick. Return whether to
+    /// schedule another immediate idle pass.
+    pub(crate) fn update_pool_after_persist(
         &mut self,
-        blocks: &[&neo_protocol::payloads::block::Block],
-        last_block_index: u32,
-        snapshot: &PersistenceDataCache,
+        blocks: &[impl std::borrow::Borrow<neo_protocol::payloads::block::Block>],
+        snapshot: Option<&PersistenceDataCache>,
         settings: &ProtocolSettings,
         header_backlog_present: bool,
-    ) {
+    ) -> bool {
+        let Some(last) = blocks.last() else {
+            return false;
+        };
         if self.verified.is_empty() && self.unverified.is_empty() {
             if !self.conflicts.is_empty() {
                 self.conflicts.clear();
             }
-            return;
+            return false;
         }
 
         let mut conflicting_items = Vec::new();
@@ -67,7 +60,7 @@ impl MemoryPool {
         let mut persisted: hashbrown::HashSet<UInt256> = hashbrown::HashSet::new();
 
         for block in blocks {
-            for tx in &block.transactions {
+            for tx in &block.borrow().transactions {
                 let tx_hash = tx.hash();
                 persisted.insert(tx_hash);
                 if self.try_remove_verified(tx_hash).is_none() {
@@ -139,9 +132,12 @@ impl MemoryPool {
             );
         }
 
-        if last_block_index > 0 && header_backlog_present {
-            return;
+        if last.borrow().index() > 0 && header_backlog_present {
+            return false;
         }
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
 
         let time_budget = reverify_time_budget(self._max_milliseconds_to_reverify_tx);
 
@@ -150,7 +146,7 @@ impl MemoryPool {
             snapshot,
             settings,
             time_budget,
-        );
+        )
     }
 
     /// Invalidates all verified transactions by moving them back into the
@@ -205,7 +201,8 @@ impl MemoryPool {
     }
 
     /// Re-verifies a limited number of unverified transactions, promoting valid ones back into the
-    /// verified set. Returns `true` if unverified entries still remain afterwards.
+    /// verified set. Returns `true` when the actor should continue immediately.
+    /// If progress is blocked the next maintenance tick retries the pending set.
     pub fn reverify_top_unverified_transactions(
         &mut self,
         max_to_verify: usize,
@@ -253,6 +250,7 @@ impl MemoryPool {
             settings,
             time_budget,
             neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
+            None,
         )
     }
 
@@ -263,11 +261,13 @@ impl MemoryPool {
         settings: &ProtocolSettings,
         time_budget: Option<Duration>,
         witness_budget: Duration,
+        before_custom_witness: Option<&dyn Fn() -> Result<(), VerifyResult>>,
     ) -> bool {
         if max_to_verify == 0 || self.unverified.is_empty() {
             return !self.unverified.is_empty();
         }
 
+        let pending_before = self.unverified.len();
         let verify_count = max_to_verify.min(self.unverified.sorted_len());
         if verify_count == 0 {
             return !self.unverified.is_empty();
@@ -275,10 +275,14 @@ impl MemoryPool {
 
         let start_instant = Instant::now();
 
+        // Look past a small number of busy checks even when the pool's
+        // throttle permits just one verdict. Keep inspection bounded under
+        // sustained pressure and leave the normal verification limit intact.
+        const BUSY_LOOKAHEAD: usize = 4;
         let candidates: Vec<PoolItem> = self
             .unverified
             .by_priority_descending()
-            .take(verify_count)
+            .take(verify_count.saturating_add(BUSY_LOOKAHEAD))
             .cloned()
             .collect();
 
@@ -288,12 +292,14 @@ impl MemoryPool {
         let parallel_si = if time_budget.is_none_or(|budget| budget >= Duration::from_millis(10))
             && candidates
                 .iter()
+                .take(verify_count)
                 .filter(|item| !item.state_independent_verified)
                 .count()
                 >= 4
         {
             candidates
                 .par_iter()
+                .take(verify_count)
                 .map(|item| {
                     if item.state_independent_verified {
                         None
@@ -312,11 +318,11 @@ impl MemoryPool {
         let Ok(mut validation_cache) = SnapshotValidationCache::try_new(snapshot, settings) else {
             // Corrupt ledger tip / policy integers: cannot reverify safely.
             // Leave candidates in unverified until the store is healthy.
-            return !self.unverified.is_empty();
+            return false;
         };
         let required_fee_per_byte = if self.ai_fee_floor_bps > 10_000 {
             let Ok(base_fee) = PolicyContract::new().get_fee_per_byte_snapshot(snapshot) else {
-                return !self.unverified.is_empty();
+                return false;
             };
             let base_fee = base_fee.max(0) as u128;
             Some((base_fee * u128::from(self.ai_fee_floor_bps)).div_ceil(10_000))
@@ -327,7 +333,11 @@ impl MemoryPool {
         let mut invalidated = Vec::new();
         let mut capacity_evicted = Vec::new();
 
+        let mut busy = 0;
         for (idx, mut item) in candidates.into_iter().enumerate() {
+            if idx - busy >= verify_count {
+                break;
+            }
             if let Some(budget) = time_budget
                 && start_instant.elapsed() > budget
             {
@@ -391,30 +401,29 @@ impl MemoryPool {
             // transactions as `NoLongerValid`.
             let per_tx_deadline = std::time::Instant::now() + witness_budget;
             let witness_deadline = Some(per_tx_deadline);
-            let verify_result = if conflicts.is_empty() {
-                validation_cache.verify_state_dependent_preverified_refs_with_deadline(
+            let conflict_txs: Vec<&Transaction> = conflicts
+                .iter()
+                .map(|pool_item| pool_item.transaction.as_ref())
+                .collect();
+            let verify_result = validation_cache
+                .verify_state_dependent_classified_refs_with_gate_and_presence(
                     &item.transaction,
                     settings,
                     snapshot,
-                    Some(&self.verification_context),
-                    &[],
-                    witness_deadline,
-                )
-            } else {
-                let conflict_txs: Vec<&Transaction> = conflicts
-                    .iter()
-                    .map(|pool_item| pool_item.transaction.as_ref())
-                    .collect();
-                validation_cache.verify_state_dependent_preverified_refs_with_deadline(
-                    &item.transaction,
-                    settings,
-                    snapshot,
+                    None,
+                    None,
                     Some(&self.verification_context),
                     &conflict_txs,
                     witness_deadline,
-                )
-            };
+                    before_custom_witness,
+                );
 
+            if verify_result == VerifyResult::UnableToVerify {
+                // No witness verdict. Preserve the entry and conflict indexes
+                // without emitting a removal event, ticket or timeout strike.
+                busy += 1;
+                continue;
+            }
             if verify_result == VerifyResult::Succeed {
                 self.unverified.remove(&hash);
                 self.unregister_unverified_conflicts(&hash, &item.transaction);
@@ -484,7 +493,7 @@ impl MemoryPool {
         self.emit_removed(capacity_evicted, TransactionRemovalReason::CapacityExceeded);
         self.emit_removed(invalidated, TransactionRemovalReason::NoLongerValid);
 
-        !self.unverified.is_empty()
+        !self.unverified.is_empty() && self.unverified.len() < pending_before
     }
 
     pub(super) fn try_remove_verified(&mut self, hash: UInt256) -> Option<PoolItem> {

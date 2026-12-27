@@ -8,19 +8,40 @@ impl Blockchain {
         self_tx: &mpsc::Sender<BlockchainCommand>,
     ) {
         if let Some(context) = &self.system_context {
-            let store_cache = context.store_cache();
+            // Pin before touching either queue. A closed reply tells the caller
+            // the command did not run; FillCompleted carries no error variant.
+            let Ok(store_cache) = context.try_read_snapshot_cache() else {
+                return;
+            };
             let settings = context.settings();
             let chain = PersistedChain::new(&store_cache, &settings);
             let memory_pool = context.memory_pool();
             let mut pool = memory_pool.lock();
             pool.invalidate_all_transactions();
+            let mut deferred = false;
             for tx in fill.transactions {
-                pool.try_remove_unverified_tx(&tx.hash());
-                let _ =
+                let hash = tx.hash();
+                let previous = pool.try_get_with_verified(&hash);
+                pool.try_remove_unverified_tx(&hash);
+                let verdict =
                     crate::mempool::admit_transaction_unobserved(&mut pool, &tx, &chain, &settings);
+                // A busy verifier and a witness cooldown share this verdict.
+                // Preserve only an eligible original encoding for a later pass.
+                if verdict == VerifyResult::UnableToVerify
+                    && let Some((original, false)) = previous
+                    && context
+                        .tx_firewall()
+                        .inspect_transaction(
+                            &original,
+                            neo_primitives::time_provider::unix_millis(),
+                        )
+                        .is_none()
+                {
+                    deferred |= pool.insert_unverified(Arc::unwrap_or_clone(original));
+                }
             }
 
-            let needs_idle = pool.unverified_count() > 0;
+            let needs_idle = !deferred && pool.unverified_count() > 0;
             drop(pool);
 
             if needs_idle && let Err(error) = self_tx.try_send(BlockchainCommand::Idle) {
