@@ -20,6 +20,21 @@ type Task = Box<dyn FnOnce() + Send>;
 static WORKERS: OnceLock<Workers> = OnceLock::new();
 static TRIALS: OnceLock<Workers> = OnceLock::new();
 
+thread_local! {
+    static IN_DISPOSABLE_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Used by the node panic hook, which runs *before* the unwind boundary.
+/// Only jobs on these dedicated threads may discard their entire snapshot
+/// and reply. Never use a thread name or a general RPC scope for this test.
+#[must_use]
+pub fn in_disposable_transaction_job() -> bool {
+    cfg!(panic = "unwind")
+        && IN_DISPOSABLE_JOB
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(false)
+}
+
 /// A local simulation that produced no usable VM result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrialFailure {
@@ -143,7 +158,7 @@ impl Workers {
         Self::with_name(limit, "witness", MAX_START_DELAY)
     }
 
-    fn with_name(limit: usize, group: &str, max_start_delay: Duration) -> Self {
+    fn with_name(limit: usize, group: &'static str, max_start_delay: Duration) -> Self {
         let mut senders = Vec::with_capacity(limit);
         for index in 0..limit {
             // A slot is reserved until that particular worker finishes. The
@@ -153,10 +168,19 @@ impl Workers {
                 .name(format!("neo-{group}-{index}"))
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
+                    let mut last_error: Option<Instant> = None;
                     while let Ok(job) = jobs.recv() {
-                        // Only an isolated read is inside this boundary. The
-                        // process panic hook still reports any unexpected panic.
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        IN_DISPOSABLE_JOB.set(true);
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        IN_DISPOSABLE_JOB.set(false);
+                        if outcome.is_err()
+                            && last_error.is_none_or(|time| time.elapsed() >= Duration::from_secs(30))
+                        {
+                            last_error = Some(Instant::now());
+                            // Never print the panic payload or transaction bytes.
+                            tracing::error!(target: "neo::ledger", group, index,
+                                "local transaction job panicked and was discarded without a verdict");
+                        }
                     }
                 });
             match worker {

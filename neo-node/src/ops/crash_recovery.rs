@@ -240,6 +240,12 @@ pub(crate) fn install_crash_panic_hook(
     CRASH_HOOK_INSTALLED.get_or_init(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // A local witness read or simulation can unwind into its own
+            // worker. It reports the error there, without exposing the panic
+            // payload. Never clear a fatal flag set by a different task.
+            if neo_execution::ledger::validation::transaction_workers::in_disposable_transaction_job() {
+                return;
+            }
             let message_raw = if let Some(s) = info.payload().downcast_ref::<&str>() {
                 (*s).to_owned()
             } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -445,6 +451,94 @@ pub(crate) fn reconcile_previous_boot(
 mod tests {
     use super::*;
     use neo_protocol::ProtocolSettings;
+
+    // The panic hook is process-global. Run just this case in a child so
+    // parallel tests still use the harness's original diagnostics.
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn a_caught_trial_does_not_disable_node_health() {
+        use neo_execution::ledger::validation::transaction_workers::{
+            TrialFailure, run_transaction_trial,
+        };
+        use neo_protocol::payloads::Transaction;
+        use neo_storage::persistence::{Store, StoreCache, providers::memory_store::MemoryStore};
+        use neo_storage::{StorageItem, StorageKey};
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "NEO_RS_TEST_ISOLATED_TRIAL_HOOK";
+        const DONE: &str = "isolated trial hook assertions completed";
+        const PRIVATE: &str = "disposable trial detail";
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(dir.path())
+                .args([
+                    "--exact",
+                    "ops::crash_recovery::tests::a_caught_trial_does_not_disable_node_health",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains(DONE),
+                "{stdout}\n{stderr}"
+            );
+            assert!(!stdout.contains(PRIVATE) && !stderr.contains(PRIVATE));
+            return;
+        }
+
+        let store = MemoryStore::new();
+        let snapshot = || StoreCache::new_from_snapshot(store.snapshot());
+        let mut writer = snapshot();
+        writer.update(StorageKey::create(-7, 1), StorageItem::from_bytes(vec![0]));
+        writer.try_commit().unwrap();
+        drop(writer);
+        let fatal = Arc::new(AtomicBool::new(false));
+        install_crash_panic_hook(
+            Some(dir.path().to_path_buf()),
+            None,
+            Arc::new(AtomicU32::new(7)),
+            fatal.clone(),
+        );
+        let latest = dir.path().join(CRASH_LATEST_FILE);
+        let run = |nonce, fail: bool| {
+            let mut tx = Transaction::new();
+            tx.set_nonce(nonce);
+            tx.set_script(vec![neo_vm::OpCode::PUSH1.byte()]);
+            run_transaction_trial(
+                &tx,
+                snapshot(),
+                Instant::now() + Duration::from_secs(5),
+                move |_, _| {
+                    assert!(!fail, "{PRIVATE}");
+                    42
+                },
+            )
+        };
+        assert_eq!(run(1, true), Err(TrialFailure::Busy));
+        assert!(
+            !fatal.load(Ordering::Acquire),
+            "isolated read marked the node fatal"
+        );
+        assert!(!latest.exists() && !dir.path().join(CRASH_HISTORY_FILE).exists());
+        assert_eq!(run(2, false), Ok(42));
+
+        // A name lookalike outside the worker boundary must still be fatal.
+        let thread = std::thread::Builder::new()
+            .name("neo-trial-0".into())
+            .spawn(|| panic!("ordinary node failure"))
+            .unwrap();
+        assert!(thread.join().is_err());
+        assert!(fatal.load(Ordering::Acquire));
+        let original = std::fs::read(&latest).unwrap();
+        assert_eq!(run(3, true), Err(TrialFailure::Busy));
+        assert!(fatal.load(Ordering::Acquire));
+        assert_eq!(std::fs::read(latest).unwrap(), original);
+        println!("{DONE}");
+    }
 
     #[test]
     fn breadcrumb_tracks_and_clears_per_thread() {
