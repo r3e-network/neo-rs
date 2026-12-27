@@ -15,8 +15,31 @@ except ImportError:
 DIRECTORY = Path(__file__).resolve().parents[2] / "deployment/k8s"
 
 
-@unittest.skipUnless(yaml and shutil.which("kubectl"), "requires kubectl, Python 3.11+ and PyYAML")
+@unittest.skipUnless(yaml, "requires Python 3.11+ and PyYAML")
 class KubernetesExample(unittest.TestCase):
+    def check_lifecycle(self, pod):
+        with self.subTest(phase="shutdown"):
+            self.assertGreaterEqual(pod["terminationGracePeriodSeconds"], 180)
+        node, = pod["containers"]
+        self.assertIn("startupProbe", node)
+        startup = node["startupProbe"]
+        self.assertGreaterEqual(startup["periodSeconds"] * startup["failureThreshold"], 12 * 3600)
+
+    def test_base_allows_bootstrap_before_the_health_listener_opens(self):
+        base = yaml.safe_load((DIRECTORY / "statefulset.yaml").read_text(encoding="utf-8"))
+        pod = base["spec"]["template"]["spec"]
+        self.check_lifecycle(pod)
+        node, = pod["containers"]
+        ports = {port["name"]: port["containerPort"] for port in node["ports"]}
+        env = {e["name"]: e["value"] for e in node["env"]}
+        self.assertEqual(env["NEO_HEALTH_BIND"], "0.0.0.0")
+        self.assertEqual(ports["health"], int(env["NEO_HEALTH_PORT"]))
+        for name, path in (("startup", "/live"), ("liveness", "/live"), ("readiness", "/readyz")):
+            probe = node[name + "Probe"]
+            self.assertNotIn("exec", probe)
+            self.assertEqual(probe["httpGet"], {"path": path, "port": "health"})
+
+    @unittest.skipUnless(shutil.which("kubectl"), "requires kubectl")
     def test_config_ports_and_probes_in_rendered_pod(self):
         rendered = subprocess.check_output(
             ["kubectl", "kustomize", str(DIRECTORY)],
@@ -29,6 +52,7 @@ class KubernetesExample(unittest.TestCase):
         stateful = by_kind["StatefulSet"]["spec"]
         template = stateful["template"]
         pod = template["spec"]
+        self.check_lifecycle(pod)
         self.assertEqual(stateful["replicas"], 1)
         self.assertEqual(stateful["serviceName"], service["metadata"]["name"])
         self.assertEqual(service["spec"]["clusterIP"], "None")

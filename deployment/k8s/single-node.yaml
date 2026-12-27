@@ -15,7 +15,6 @@ spec:
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.io/arch: amd64
-      terminationGracePeriodSeconds: 180
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -31,13 +30,11 @@ spec:
             - name: p2p
               containerPort: 10333
               protocol: TCP
-          # Bootstrap can run before the HTTP listener starts. Allow 12 h.
+          # Keep the base startup budget but probe the loopback listener.
           startupProbe:
+            httpGet: null
             exec:
               command: ["/usr/bin/curl", "-qfsS", "--noproxy", "*", "--max-time", "4", "-o", "/dev/null", "http://127.0.0.1:9090/livez"]
-            periodSeconds: 30
-            failureThreshold: 1440
-            timeoutSeconds: 5
           livenessProbe:
             $patch: replace
             exec:

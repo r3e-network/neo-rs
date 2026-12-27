@@ -16,6 +16,7 @@ services:
       dockerfile: deployment/mainnet/Dockerfile
     container_name: neo-mainnet-node
     restart: unless-stopped
+    stop_grace_period: 180s
 
     # The container's non-loopback listener requires both Basic auth and TLS.
     command:

@@ -8,8 +8,30 @@ import subprocess
 import tempfile
 import unittest
 
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
 
 ENTRYPOINT = Path(__file__).resolve().parents[1] / "docker-entrypoint.sh"
+
+
+@unittest.skipUnless(yaml, "requires PyYAML")
+class DockerComposeTests(unittest.TestCase):
+    def test_node_containers_allow_time_to_drain_and_flush(self):
+        for relative, names in (
+            ("docker-compose.yml", ("neo-node",)),
+            ("deployment/mainnet/docker-compose.yml", ("neo-node",)),
+            ("deployment/exchange/docker-compose.yml", ("neo-exchange-a", "neo-exchange-b")),
+        ):
+            path = ENTRYPOINT.parents[1] / relative
+            services = yaml.safe_load(path.read_text(encoding="utf-8"))["services"]
+            for name in names:
+                with self.subTest(template=relative, service=name):
+                    node = services[name]
+                    self.assertEqual(node.get("stop_grace_period"), "180s")
+                    self.assertEqual(node["restart"], "unless-stopped")
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires POSIX Bash")

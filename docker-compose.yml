@@ -11,6 +11,8 @@ services:
     image: neo-rust-node:latest
     container_name: neo-rust-node
     restart: unless-stopped
+    # Leave time after SIGTERM for the node to drain and flush its stores.
+    stop_grace_period: 180s
     
     # NEO_RPC_BIND controls host publication only. The built-in RPC listener
     # uses container loopback. See docs/DEPLOYMENT.md for authenticated access

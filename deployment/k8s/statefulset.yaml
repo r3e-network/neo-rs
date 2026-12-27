@@ -22,7 +22,7 @@ spec:
         prometheus.io/port: "9090"
         prometheus.io/path: "/metrics"
     spec:
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: 180
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -56,6 +56,15 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          # Snapshot import can precede the HTTP listener. Allow 12 h before
+          # treating an unopened listener as a failed start.
+          startupProbe:
+            httpGet:
+              path: /live
+              port: health
+            periodSeconds: 30
+            failureThreshold: 1440
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /live

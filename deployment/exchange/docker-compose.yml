@@ -6,6 +6,8 @@
 # CIDR IP allowlisting, and local withdrawal transaction auto-rebroadcast.
 # Supply an external load balancer to route requests based on readiness.
 # A second host is needed to tolerate failure of the Docker host.
+# The stop grace covers both the load balancer drain and storage flush.
+# Extend it on both gateways if you configure a long NEO_SHUTDOWN_DRAIN_SECS.
 #
 # First start on Linux (see docs/EXCHANGE_DEPLOYMENT.md for PEM preparation):
 #   cp -n .env.example .env
@@ -20,7 +22,7 @@ services:
     image: ${NEO_IMAGE:-ghcr.io/r3e-network/neo-rs:latest}
     container_name: neo-exchange-a
     restart: unless-stopped
-    stop_grace_period: 90s
+    stop_grace_period: 180s
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -91,7 +93,7 @@ services:
     image: ${NEO_IMAGE:-ghcr.io/r3e-network/neo-rs:latest}
     container_name: neo-exchange-b
     restart: unless-stopped
-    stop_grace_period: 90s
+    stop_grace_period: 180s
     read_only: true
     security_opt:
       - no-new-privileges:true
