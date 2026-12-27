@@ -54,13 +54,25 @@ Practical checks and routines for running the `neo-node` daemon in production.
   open store (`POST /api/storage/measure`, report at `GET /api/storage`).
   Schedule this scan during a quiet period. Reading all entries may take
   minutes. A read error fails the measurement.
-- Stop the node before using `scripts/restore-backup.sh`, even with
-  `--dry-run`. Run it as the node account. By default it restores to the
-  paths from the manifest and keeps replaced directories as
-  `<dir>.pre-restore-<timestamp>`. With `--to <dir>`, update all store
-  paths before restarting. See [Restore from backup](DEPLOYMENT.md#restore-from-backup).
-  The manual [backup drill](../.github/workflows/backup-drill.yml)
-  exercises the console gate, extra backup directory, restore and reboot.
+- [Restore from backup](DEPLOYMENT.md#restore-from-backup) offline. Stop the
+  service, supervisor and signers, including automatic restarts. Isolate the
+  old host before failover. As the service account, verify the unpacked
+  directory with `neo-node db verify-backup DIR`. Check the network, height
+  range and paths, then preview `neo-node db restore DIR --dry-run` or
+  `scripts/restore-backup.sh DIR --dry-run`. Without `--dry-run` the native
+  command writes immediately and the script prompts by default.
+  - Keep destinations separate from the backup and one another. The original
+    primary and its direct `ConsensusState` store can be restored together.
+    With `--to ROOT`, update every ledger, index and recovery path.
+  - An older ledger must never roll back signing history. Only consensus
+    watermarks at the destination root are merged. Check the latest signer
+    records separately after relocation. Never transfer a local `.lease` or
+    clear a legacy `.lock` to start a replacement signer.
+  - On interruption or failed rollback, keep all writers stopped and inspect
+    every target, `.pre-restore-<timestamp>` directory and log. Resume one
+    instance only after checking the stores and signing history.
+  - The manual [backup drill](../.github/workflows/backup-drill.yml)
+    exercises the console gate, extra backup directory, restore and reboot.
 - Disk space: keep at least 20% free where MDBX data and StaticFiles reside; monitor SSD space and inode usage.
 - Network markers: on first boot the node writes `network.meta` (the network magic) into the storage directory; a later boot refuses a directory that is marked for another network, so use a matching directory per network. A directory without a marker is not trusted: before the marker is written, the node opens the store read-only and refuses to start when its block 0 is not the genesis block of the configured network (`Storage genesis mismatch ... holds the chain of another network`). Nothing is written in that case. Fix it by starting with the network the store belongs to, or by moving the store aside; deleting a marker does not turn a store into a first boot. An empty directory is still a first boot.
 - Catch-up batching: while the node lags by more than 5,000 blocks the chain store runs in catch-up mode (batched MDBX commits without per-block sync). Leaving catch-up mode below a lag of 500 blocks returns the store to durable per-block commit semantics.

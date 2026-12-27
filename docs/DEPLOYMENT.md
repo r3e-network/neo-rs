@@ -1330,35 +1330,103 @@ in the same shell.
 
 #### Restore from Backup
 
-Run `scripts/restore-backup.sh` from the extracted archive or source tree. It refuses to run
-while a `neo-node` process is up. The stores go back to the paths recorded in
-the manifest. Replaced directories are kept as `<dir>.pre-restore-<timestamp>`.
+**Keep all writers stopped throughout the restore, including the dry run.**
+Check the remaining quorum before taking the node out of rotation. Suspend
+external restarts and stop the service, supervisor and signers. Before
+failover, isolate the old host so it cannot resume signing, even after reboot.
+Preserve current stores, logs and the **latest** signing records separately.
+Check that the service account can create and rename directories in each
+target's parent and that there is room for a full staged copy.
+
+Use a trusted, unpacked directory containing `BACKUP_MANIFEST` (the mainnet
+package uses `data/`). Run as the service account in the original working
+directory so relative paths resolve correctly. For the manual systemd example
+above, replace the snapshot name and stop on any error.
 
 ```bash
-# Stop the node
-sudo systemctl stop neo-node
-
-# Unpack an archive first
-tar -xzf /backups/neo-node-20260128.tar.gz -C /backups
-
-# Show the plan, then restore
-sudo -u neo scripts/restore-backup.sh /backups/neo-node-20260128 --dry-run
-sudo -u neo scripts/restore-backup.sh /backups/neo-node-20260128
-
-# Start node
-sudo systemctl start neo-node
+backup=/backups/neo-node-20260128
+cd /var/neo &&
+  sudo systemctl stop neo-node &&
+  sudo -u neo /opt/neo/neo-node db verify-backup "$backup" &&
+  sudo -u neo grep -E '^(network|network_magic|block_height_at_(start|end)|stores|primary_store|store\.[^=]+)=' \
+    "$backup/BACKUP_MANIFEST" &&
+  sudo -u neo /opt/neo/neo-node db restore "$backup" --dry-run
 ```
 
-`--to <dir>` restores each copy under `<dir>/<store name>`. Use
-`--store name=path` to override an individual destination. Before starting
-the restored node, point the profile at **every** restored store. For
-example, set `[application_logs] path` to the absolute path of the restored
-application log store. Relative plugin paths resolve under the plugin's
-data directory. Check the dBFT recovery location on a validator and keep
-other signers for the same key stopped.
-`.github/workflows/backup-drill.yml` runs the whole path (online backup, restore,
-node boot on the restored stores, offline backup) on every change to the backup
-code.
+Check the network magic, height range and **every** store path against the
+service configuration. Each store is a separate checkpoint. Restoring an older
+snapshot can rewind the ledger and indexes. Reconcile any later external
+transactions before resuming deposits or withdrawals. Both restore tools check
+the recorded SHA-256 sums and require one for each `mdbx.dat`. Neither proves
+the snapshot is current or that it belongs to the intended network.
+
+**Check the layout.** Both tools default to the manifest paths. Use real
+directories, with no overlap between the backup and any target. Targets must
+neither coincide nor contain one another. The only nesting exception is when
+the manifest names the `primary_store` and another store maps directly to
+its `ConsensusState` child. Both are staged and published together, in either
+manifest order. The primary snapshot must have that child slot free.
+Overriding either path removes this exception.
+
+With `--to ROOT`, both tools create separate `ROOT/<store name>`
+destinations. Use the same options for preview and restore. Point `--storage`,
+all plugin paths and `[dbft] recovery_logs` at the resulting stores. Use an
+absolute path for the restored log store in `[application_logs] path`.
+Relative application log paths resolve under the plugin directory.
+
+**Preserve signing history independently of chain height.** Only top-level
+`consensus-watermark-*.jsonl` records in the actual destination are merged
+with the snapshot. A new `--to` tree cannot recover later votes from another
+directory. Wallet and dedicated SecureSign consensus guards look beside the
+dBFT recovery database. After relocation, check that exact directory for the
+latest watermark, even if the primary copy also contains one. Keep unified
+signer journals and signer-server data outside stores being replaced.
+
+An initialized local `.lease` marker is renewed only after the restore tool
+can lock it and merge the corresponding watermark. A legacy watermark without
+a lease can still be merged. On Windows the native tool must release the lock
+for the rename and reacquire it on the saved directory. No local lock can
+exclude a signer on another host.
+
+Restore refuses snapshot leases, nested consensus watermarks and signer-specific
+`*.watermark.jsonl` or `double-sign-watermark.jsonl`. Keep the latest
+`[signer_service] state_path` journal and its signing history together.
+Never delete an old `.lock`, transplant a lease or reset a journal to
+force startup. If ownership or the latest signed height and round are
+uncertain, leave signing disabled and reconcile with the authoritative
+signer records.
+
+**Choose one restore tool.** The native command runs before loading the node
+profile and **does not prompt**. For the in-place plan reviewed above, run
+
+```bash
+sudo -u neo /opt/neo/neo-node db restore "$backup"
+```
+
+Alternatively, preview the Bash script shipped with the distribution or
+source tree, substituting its actual path. Repeat without `--dry-run` to
+confirm interactively. The script's `--yes` option skips confirmation.
+
+```bash
+sudo -u neo bash /opt/neo/scripts/restore-backup.sh "$backup" --dry-run
+```
+
+Only the script supports repeated `--store NAME=PATH` overrides, which take
+precedence over `--to`. It requires `sha256sum` or `shasum`, and Linux `flock`
+for existing consensus leases. Its process and open-file checks depend on host
+tools. Verify shutdown yourself.
+
+Both tools stage all stores before replacing any and keep originals as
+`<dir>.pre-restore-<timestamp>`. On a reported handoff failure they attempt
+rollback in reverse order. After a power loss, forced termination or failed
+rollback, keep the service stopped. Preserve the backup, remaining staged
+trees, original directories and logs. Check every destination and watermark
+before proceeding. Once consistent, start only the chosen instance and check
+`/readyz`, advancing height, index coverage and the expected signing role.
+
+The [backup drill](../.github/workflows/backup-drill.yml) runs **manually**
+through GitHub Actions. It exercises online backup, script restore, startup on
+the restored stores and offline backup.
 
 #### Rolling Back
 
