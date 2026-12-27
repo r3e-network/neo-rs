@@ -468,6 +468,109 @@
       "targets": [
         { "refId": "A", "expr": "rate(neo_native_hook_seconds_total[5m])", "legendFormat": "{{phase}}" }
       ]
+    },
+    {
+      "id": 25,
+      "type": "stat",
+      "title": "Worker capacity and overdue counts",
+      "description": "Threads per instance for custom witness verification and local application simulation. Not started means zero threads. Before first use this is normal. If deferrals rise, check worker startup logs. Overdue counts appear only when positive. Offline means a failed scrape. No metric means a reachable node lacks that series.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 10, "x": 0, "y": 64 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short", "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "mappings": [{ "type": "value", "options": { "0": { "text": "Not started", "color": "blue" } } }]
+        },
+        "overrides": [
+          { "matcher": { "id": "byFrameRefID", "options": "C" }, "properties": [
+            { "id": "mappings", "value": [{ "type": "value", "options": { "0": { "text": "Offline", "color": "red" } } }] }
+          ] },
+          { "matcher": { "id": "byFrameRefID", "options": "D" }, "properties": [
+            { "id": "mappings", "value": [{ "type": "value", "options": { "1": { "text": "No metric", "color": "orange" } } }] }
+          ] },
+          { "matcher": { "id": "byFrameRefID", "options": "E" }, "properties": [
+            { "id": "mappings", "value": [{ "type": "value", "options": { "1": { "text": "No metric", "color": "orange" } } }] }
+          ] },
+          { "matcher": { "id": "byRegexp", "options": ".* overdue$" }, "properties": [
+            { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }
+          ] }
+        ]
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "text": { "titleSize": 14, "valueSize": 16 },
+        "colorMode": "value", "graphMode": "none", "textMode": "value_and_name", "orientation": "horizontal"
+      },
+      "targets": [
+        { "refId": "A", "expr": "neo_witness_worker_capacity and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} witness", "instant": true, "range": false },
+        { "refId": "B", "expr": "neo_trial_worker_capacity and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} simulation", "instant": true, "range": false },
+        { "refId": "C", "expr": "up{job=\"neo-node\"} == 0", "legendFormat": "{{instance}}", "instant": true, "range": false },
+        { "refId": "D", "expr": "(up{job=\"neo-node\"} == 1) unless neo_witness_worker_capacity", "legendFormat": "{{instance}} witness", "instant": true, "range": false },
+        { "refId": "E", "expr": "(up{job=\"neo-node\"} == 1) unless neo_trial_worker_capacity", "legendFormat": "{{instance}} simulation", "instant": true, "range": false },
+        { "refId": "F", "expr": "(neo_witness_worker_overdue > 0) and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} witness overdue", "instant": true, "range": false },
+        { "refId": "G", "expr": "(neo_trial_worker_overdue > 0) and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} simulation overdue", "instant": true, "range": false }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Worker occupancy",
+      "description": "Reserved slots divided by initialized threads in each pool. Work still finishing after a deadline occupies a slot. Offline targets and pools with no threads have no occupancy ratio.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 14, "x": 10, "y": 64 },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1, "decimals": 0, "custom": { "spanNulls": false, "lineInterpolation": "stepAfter" } } },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "(neo_witness_worker_in_flight / (neo_witness_worker_capacity > 0)) and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} witness" },
+        { "refId": "B", "expr": "(neo_trial_worker_in_flight / (neo_trial_worker_capacity > 0)) and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} simulation" }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Longest worker overrun (30s warning)",
+      "description": "Seconds past the oldest outstanding deadline in each pool. WitnessWorkerOverdue and TrialWorkerOverdue warn independently at 30 seconds. Check CPU and storage pressure. Block execution uses neither pool.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 73 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s", "min": 0,
+          "custom": { "spanNulls": false, "axisSoftMax": 35, "thresholdsStyle": { "mode": "dashed" } },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 30 }]
+          }
+        }
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "neo_witness_worker_oldest_overdue_seconds and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} witness" },
+        { "refId": "B", "expr": "neo_trial_worker_oldest_overdue_seconds and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} simulation" }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "Deferred jobs (5m estimate)",
+      "description": "Estimated increase over five minutes, adjusted for counter resets. Duplicate work or unavailable threads can defer checks and simulations without a verdict. Offline intervals appear as gaps.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 73 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "custom": { "spanNulls": false } } },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "increase(neo_witness_worker_deferred_total[5m]) and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} witness" },
+        { "refId": "B", "expr": "increase(neo_trial_worker_deferred_total[5m]) and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} simulation" }
+      ]
     }
   ],
   "refresh": "30s",

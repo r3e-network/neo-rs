@@ -186,6 +186,15 @@ seconds past its deadline. Short delays do not add up. Check CPU pressure,
 database readers, storage latency and the affected pool's workload.
 Neither warning triggers a restart or a blacklist entry.
 
+The Blockchain and Mainnet Node dashboards use the bundled `neo-node`
+scrape job. If you renamed the job, update the selectors in the worker
+panels. `Not started` means zero worker threads. This is expected before
+first use. If deferrals increase with zero capacity, check thread startup
+errors. `Offline` indicates a failed scrape and `No metric` a reachable
+target without the capacity series. Occupancy requires nonzero capacity.
+The deferral graph estimates the increase over five minutes. It includes
+duplicates and does not count unique transactions.
+
 Each StateService lag gauge is omitted if either input is missing or the
 subtraction would be negative. Equal observed heights produce a real zero.
 Block and header heights, peer count, mempool counts, StateService roots

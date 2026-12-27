@@ -236,7 +236,7 @@ jobs:
       run: |
         kubectl version --client
         python -m pip install --only-binary=:all: PyYAML==6.0.3
-        python -B -m unittest scripts.tests.test_kubernetes scripts.tests.test_exchange_monitoring
+        python -B -m unittest scripts.tests.test_kubernetes scripts.tests.test_exchange_monitoring scripts.tests.test_worker_dashboards
     - name: Verify per-instance alert timing and recovery
       working-directory: deployment/exchange/monitoring
       env:
