@@ -89,7 +89,11 @@ fn command(root: &Path, base: u16, size: usize) -> Command {
 }
 
 fn isolated_command() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_neo-node"));
+    // A staged test suite can run outside its build tree. The wrapper passes
+    // the absolute path of the same node it uses for the Python checks.
+    let binary = std::env::var_os("NEO_TEST_NODE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_neo-node").into());
+    let mut cmd = Command::new(binary);
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()

@@ -33,8 +33,8 @@ GROUPS = {
 
 
 def build():
-    # The test harness embeds CARGO_BIN_EXE_neo-node. Use the executable paths
-    # from this exact Cargo invocation, including a custom target or target-dir.
+    # Use the executable paths from this exact Cargo invocation, including a
+    # custom target or target-dir. The staged pair can run in a different tree.
     command = [
         "cargo",
         "test",
@@ -87,7 +87,7 @@ def run(node, suite, group=None):
     subprocess.run(
         [suite, "--ignored", "--test-threads=1", *selection],
         cwd=ROOT,
-        env={**env, "NEO_TEST_AGENT_PYTHON": sys.executable},
+        env={**env, "NEO_TEST_AGENT_PYTHON": sys.executable, "NEO_TEST_NODE_BINARY": str(node)},
         check=True,
     )
     if group in (None, "network"):
@@ -120,14 +120,19 @@ def main():
     if args.stage and args.group:
         parser.error("--stage only builds binaries, omit --group")
     if args.prepared:
-        run(args.prepared / NODE, args.prepared / SUITE, args.group)
+        directory = args.prepared.resolve()
+        for name in (NODE, SUITE):
+            path = directory / name
+            if not path.is_file() or not os.access(path, os.X_OK):
+                parser.error(f"--prepared requires an executable {path}")
+        run(directory / NODE, directory / SUITE, args.group)
         return
     binaries = build()
     if args.stage:
         args.stage.mkdir()
         for name, source in binaries.items():
             shutil.copy2(source, args.stage / name)
-        # CI mounts this pair at the original node location on its second worker.
+        # Keep the original mount hint for existing CI callers.
         print(binaries[NODE].parent)
     else:
         run(binaries[NODE], binaries[SUITE], args.group)
