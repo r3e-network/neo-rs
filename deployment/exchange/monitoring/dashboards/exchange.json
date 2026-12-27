@@ -1,0 +1,73 @@
+{
+  "uid": "neo-exchange",
+  "title": "Neo Exchange Gateways",
+  "schemaVersion": 39,
+  "version": 2,
+  "refresh": "15s",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "Metrics reachable",
+      "description": "1 means the scrape succeeded. Check /readyz before routing traffic.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 7 },
+      "targets": [
+        { "refId": "A", "expr": "up{job=\"neo-node\"}", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Exchange role and sample freshness",
+      "description": "Ready requires fresh local data and both indexes at the sampled block. A missing role can indicate a configuration change. Check /readyz for complete traffic readiness.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 8, "y": 0, "w": 8, "h": 7 },
+      "fieldConfig": { "defaults": { "min": 0, "max": 1, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "neo_node_role_ready{job=\"neo-node\",role=\"exchange\"}", "legendFormat": "{{instance}} ready" },
+        { "refId": "B", "expr": "neo_node_role_sample_current{job=\"neo-node\",role=\"exchange\"}", "legendFormat": "{{instance}} current" }
+      ]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Connected peers",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 7 },
+      "targets": [
+        { "refId": "A", "expr": "neo_connections", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Committed block height",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 7, "w": 12, "h": 8 },
+      "targets": [
+        { "refId": "A", "expr": "neo_block_height", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "Header and index lag in blocks",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 7, "w": 12, "h": 8 },
+      "targets": [
+        { "refId": "A", "expr": "neo_header_height - neo_block_height", "legendFormat": "{{instance}} headers" },
+        { "refId": "B", "expr": "neo_block_height - neo_application_logs_height", "legendFormat": "{{instance}} logs" },
+        { "refId": "C", "expr": "neo_block_height - neo_tokens_tracker_height", "legendFormat": "{{instance}} tokens" }
+      ]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "Pending local transactions tracked for rebroadcast",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 15, "w": 12, "h": 7 },
+      "targets": [
+        { "refId": "A", "expr": "neo_mempool_tracked_local_txs", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Indexer errors in five minutes",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 15, "w": 12, "h": 7 },
+      "targets": [
+        { "refId": "A", "expr": "increase(neo_application_logs_errors_total[5m])", "legendFormat": "{{instance}} logs" },
+        { "refId": "B", "expr": "increase(neo_tokens_tracker_errors_total[5m])", "legendFormat": "{{instance}} tokens" }
+      ]
+    }
+  ]
+}

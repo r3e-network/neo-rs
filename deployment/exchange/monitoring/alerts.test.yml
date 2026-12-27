@@ -1,0 +1,217 @@
+# Run with promtool test rules alerts.test.yml. The scrape and evaluation
+# intervals match prometheus.yml. A value followed by xN repeats N more times.
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: Two gateway outages overlap and resolve independently
+    interval: 15s
+    input_series:
+      - series: 'up{job="neo-node",instance="neo-exchange-a:9090"}'
+        values: '0x11 1x3'
+      - series: 'up{job="neo-node",instance="neo-exchange-b:9090"}'
+        values: '1x1 0x11 1x1'
+      - series: 'up{job="other",instance="other:9090"}'
+        values: '0x15'
+    alert_rule_test:
+      - {alertname: NeoExchangeMetricsDown, eval_time: 1m45s, exp_alerts: []}
+      - alertname: NeoExchangeMetricsDown
+        eval_time: 2m
+        exp_alerts:
+          - &down_a
+            exp_labels: &critical_a {instance: 'neo-exchange-a:9090', job: neo-node, severity: critical}
+            exp_annotations:
+              summary: "Prometheus could not scrape neo-exchange-a:9090 for two minutes"
+      - alertname: NeoExchangeMetricsDown
+        eval_time: 2m30s
+        exp_alerts:
+          - *down_a
+          - &down_b
+            exp_labels: &critical_b {instance: 'neo-exchange-b:9090', job: neo-node, severity: critical}
+            exp_annotations:
+              summary: "Prometheus could not scrape neo-exchange-b:9090 for two minutes"
+      - {alertname: NeoExchangeMetricsDown, eval_time: 3m, exp_alerts: [*down_b]}
+      - {alertname: NeoExchangeMetricsDown, eval_time: 3m30s, exp_alerts: []}
+
+  - name: Scrape succeeds but exchange reports zero, a different role or no role
+    interval: 15s
+    input_series:
+      - {series: 'up{job="neo-node",instance="neo-exchange-a:9090"}', values: '1x15'}
+      - {series: 'up{job="neo-node",instance="neo-exchange-b:9090"}', values: '1x15'}
+      - {series: 'up{job="neo-node",instance="down:9090"}', values: '0x15'}
+      - {series: 'up{job="other",instance="other:9090"}', values: '1x15'}
+      - {series: 'neo_node_role_ready{job="neo-node",instance="neo-exchange-a:9090",role="exchange"}', values: '0x8 1x6'}
+      - {series: 'neo_node_role_ready{job="neo-node",instance="neo-exchange-b:9090",role="exchange"}', values: '1x1 stale _x8 1x3'}
+      - {series: 'neo_node_role_ready{job="neo-node",instance="neo-exchange-b:9090",role="rpc"}', values: '_x2 1x8 stale _x1'}
+    alert_rule_test:
+      - {alertname: NeoExchangeRoleUnavailable, eval_time: 1m45s, exp_alerts: []}
+      - alertname: NeoExchangeRoleUnavailable
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: *critical_a
+            exp_annotations:
+              summary: "neo-exchange-a:9090 has not reported a ready exchange role for two minutes. Check /readyz and both indexers."
+      - {alertname: NeoExchangeRoleUnavailable, eval_time: 2m15s, exp_alerts: []}
+      - alertname: NeoExchangeRoleUnavailable
+        eval_time: 2m30s
+        exp_alerts:
+          - exp_labels: *critical_b
+            exp_annotations:
+              summary: "neo-exchange-b:9090 has not reported a ready exchange role for two minutes. Check /readyz and both indexers."
+      - {alertname: NeoExchangeRoleUnavailable, eval_time: 3m, exp_alerts: []}
+
+  - name: Compare heights within each gateway and clear at the exact thresholds
+    interval: 15s
+    input_series:
+      # A is at height 1000 and B at 2000. The two indexers cross their
+      # threshold on different replicas. The other indexer is right at 5.
+      - {series: 'neo_block_height{job="neo-node",instance="neo-exchange-a:9090"}', values: '1000x21'}
+      - {series: 'neo_block_height{job="neo-node",instance="neo-exchange-b:9090"}', values: '2000x21'}
+      - {series: 'neo_header_height{job="neo-node",instance="neo-exchange-a:9090"}', values: '1021x8 1020x12'}
+      - {series: 'neo_header_height{job="neo-node",instance="neo-exchange-b:9090"}', values: '2020x21'}
+      - {series: 'neo_application_logs_height{job="neo-node",instance="neo-exchange-a:9090"}', values: '994x8 995x12'}
+      - {series: 'neo_application_logs_height{job="neo-node",instance="neo-exchange-b:9090"}', values: '1995x21'}
+      - {series: 'neo_tokens_tracker_height{job="neo-node",instance="neo-exchange-a:9090"}', values: '995x21'}
+      - {series: 'neo_tokens_tracker_height{job="neo-node",instance="neo-exchange-b:9090"}', values: '1994x9 1995x11'}
+      - {series: 'neo_state_validated_root_index{job="neo-node",instance="neo-exchange-a:9090"}', values: '950x21'}
+      - {series: 'neo_state_validated_root_index{job="neo-node",instance="neo-exchange-b:9090"}', values: '1949x20 1950'}
+      - {series: 'neo_connections{job="neo-node",instance="neo-exchange-a:9090"}', values: '5x21'}
+      - {series: 'neo_connections{job="neo-node",instance="neo-exchange-b:9090"}', values: '4x8 5x12'}
+      - {series: 'neo_mempool_tracked_local_txs{job="neo-node",instance="neo-exchange-a:9090"}', values: '501x12 500x8'}
+      - {series: 'neo_mempool_tracked_local_txs{job="neo-node",instance="neo-exchange-b:9090"}', values: '500x21'}
+    alert_rule_test:
+      - {alertname: NeoNodeHeaderLagHigh, eval_time: 1m45s, exp_alerts: []}
+      - alertname: NeoNodeHeaderLagHigh
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: *critical_a
+            exp_annotations:
+              summary: "neo-exchange-a:9090 is 21 blocks behind its headers"
+      - {alertname: NeoNodeHeaderLagHigh, eval_time: 2m15s, exp_alerts: []}
+
+      - {alertname: NeoIndexerLagHigh, eval_time: 1m45s, exp_alerts: []}
+      - alertname: NeoIndexerLagHigh
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: *critical_a
+            exp_annotations:
+              summary: "ApplicationLogs or TokensTracker on neo-exchange-a:9090 is behind the ledger"
+          - &lag_b
+            exp_labels: *critical_b
+            exp_annotations:
+              summary: "ApplicationLogs or TokensTracker on neo-exchange-b:9090 is behind the ledger"
+      - {alertname: NeoIndexerLagHigh, eval_time: 2m15s, exp_alerts: [*lag_b]}
+      - {alertname: NeoIndexerLagHigh, eval_time: 2m30s, exp_alerts: []}
+
+      - {alertname: NeoPeersCriticallyLow, eval_time: 1m45s, exp_alerts: []}
+      - alertname: NeoPeersCriticallyLow
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: &warning_b {instance: 'neo-exchange-b:9090', job: neo-node, severity: warning}
+            exp_annotations:
+              summary: "neo-exchange-b:9090 has only 4 connected peers"
+      - {alertname: NeoPeersCriticallyLow, eval_time: 2m15s, exp_alerts: []}
+
+      - {alertname: NeoWithdrawalBacklogHigh, eval_time: 2m45s, exp_alerts: []}
+      - alertname: NeoWithdrawalBacklogHigh
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels: &warning_a {instance: 'neo-exchange-a:9090', job: neo-node, severity: warning}
+            exp_annotations:
+              summary: "neo-exchange-a:9090 tracks 501 pending local transactions"
+      - {alertname: NeoWithdrawalBacklogHigh, eval_time: 3m15s, exp_alerts: []}
+
+      - {alertname: NeoStateRootValidationStalled, eval_time: 4m45s, exp_alerts: []}
+      - alertname: NeoStateRootValidationStalled
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: *warning_b
+            exp_annotations:
+              summary: "Validated state root on neo-exchange-b:9090 trails by 51 blocks"
+      - {alertname: NeoStateRootValidationStalled, eval_time: 5m15s, exp_alerts: []}
+
+  - name: Independent five-minute counter windows and one-minute holds
+    interval: 15s
+    input_series:
+      # A jump at 5m has its last earlier sample at 4m45s. The open left
+      # edge of the five-minute range excludes that sample at 9m45s.
+      - {series: 'neo_application_logs_errors_total{job="neo-node",instance="neo-exchange-a:9090"}', values: '0x19 1x20'}
+      - {series: 'neo_application_logs_errors_total{job="neo-node",instance="neo-exchange-b:9090"}', values: '0x40'}
+      - {series: 'neo_tokens_tracker_errors_total{job="neo-node",instance="neo-exchange-a:9090"}', values: '0x40'}
+      - {series: 'neo_tokens_tracker_errors_total{job="neo-node",instance="neo-exchange-b:9090"}', values: '0x20 1x19'}
+      - {series: 'neo_rpc_cidr_denied_total{job="neo-node",instance="neo-exchange-a:9090"}', values: '0x40'}
+      - {series: 'neo_rpc_cidr_denied_total{job="neo-node",instance="neo-exchange-b:9090"}', values: '0x19 1x20'}
+      - {series: 'neo_rpc_disabled_method_denied_total{job="neo-node",instance="neo-exchange-a:9090"}', values: '0x19 1x20'}
+      - {series: 'neo_rpc_disabled_method_denied_total{job="neo-node",instance="neo-exchange-b:9090"}', values: '0x40'}
+      - {series: 'neo_rpc_auth_failed_total{job="neo-node",instance="neo-exchange-a:9090"}', values: '0x19 5x20'}
+      - {series: 'neo_rpc_auth_failed_total{job="neo-node",instance="neo-exchange-b:9090"}', values: '0x19 6x20'}
+      - {series: 'neo_rpc_tx_rejected_total{job="neo-node",instance="neo-exchange-a:9090"}', values: '0x19 6x20'}
+      - {series: 'neo_rpc_tx_rejected_total{job="neo-node",instance="neo-exchange-b:9090"}', values: '0x19 5x20'}
+    # Check the observed increases themselves. A counter delta can be
+    # extrapolated, so a raw delta of five alone would not prove equality.
+    promql_expr_test:
+      - expr: increase(neo_rpc_auth_failed_total[5m])
+        eval_time: 6m
+        exp_samples:
+          - {labels: '{job="neo-node",instance="neo-exchange-a:9090"}', value: 5}
+          - {labels: '{job="neo-node",instance="neo-exchange-b:9090"}', value: 6}
+      - expr: increase(neo_rpc_tx_rejected_total[5m])
+        eval_time: 6m
+        exp_samples:
+          - {labels: '{job="neo-node",instance="neo-exchange-a:9090"}', value: 6}
+          - {labels: '{job="neo-node",instance="neo-exchange-b:9090"}', value: 5}
+    alert_rule_test:
+      - {alertname: NeoIndexerErrorDetected, eval_time: 4m45s, exp_alerts: []}
+      - alertname: NeoIndexerErrorDetected
+        eval_time: 5m
+        exp_alerts:
+          - &error_a
+            exp_labels: *critical_a
+            exp_annotations:
+              summary: "neo-exchange-a:9090 reported an indexer error"
+      - alertname: NeoIndexerErrorDetected
+        eval_time: 5m15s
+        exp_alerts:
+          - *error_a
+          - &error_b
+            exp_labels: *critical_b
+            exp_annotations:
+              summary: "neo-exchange-b:9090 reported an indexer error"
+      - {alertname: NeoIndexerErrorDetected, eval_time: 9m45s, exp_alerts: [*error_b]}
+      - {alertname: NeoIndexerErrorDetected, eval_time: 10m, exp_alerts: []}
+
+      - {alertname: NeoRpcUnauthorizedCidrProbe, eval_time: 4m45s, exp_alerts: []}
+      - alertname: NeoRpcUnauthorizedCidrProbe
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: *warning_b
+            exp_annotations:
+              summary: "RPC allowlist rejected a request to neo-exchange-b:9090"
+      - {alertname: NeoRpcUnauthorizedCidrProbe, eval_time: 9m45s, exp_alerts: []}
+
+      - {alertname: NeoRpcDisabledMethodProbe, eval_time: 4m45s, exp_alerts: []}
+      - alertname: NeoRpcDisabledMethodProbe
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: *critical_a
+            exp_annotations:
+              summary: "A client attempted a disabled RPC method on neo-exchange-a:9090"
+      - {alertname: NeoRpcDisabledMethodProbe, eval_time: 9m45s, exp_alerts: []}
+
+      - {alertname: NeoRpcAuthFailureSpike, eval_time: 5m45s, exp_alerts: []}
+      - alertname: NeoRpcAuthFailureSpike
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: *critical_b
+            exp_annotations:
+              summary: "Repeated RPC authentication failures on neo-exchange-b:9090"
+      - {alertname: NeoRpcAuthFailureSpike, eval_time: 9m45s, exp_alerts: []}
+
+      - {alertname: NeoWithdrawalRejectionSpike, eval_time: 5m45s, exp_alerts: []}
+      - alertname: NeoWithdrawalRejectionSpike
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: *warning_a
+            exp_annotations:
+              summary: "neo-exchange-a:9090 rejected more than five transactions in five minutes"
+      - {alertname: NeoWithdrawalRejectionSpike, eval_time: 9m45s, exp_alerts: []}

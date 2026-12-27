@@ -93,9 +93,23 @@ construction, so the exposition cannot grow with chain activity.
 
 ### Node and chain
 
+Role series carry only the `role` label from a fixed set. An absent worker
+or pending series means no current observation is available. Check the local
+threshold and the progress of validated roots or delivered responses separately.
+Use `/readyz` for traffic routing, which includes the other node checks.
+For a current election sample on a signing candidate or consensus node,
+both this endpoint and `/readyz` check the live dBFT controller for H+1.
+A candidate in standby can be ready. A fixed consensus seat in standby
+cannot. Readiness alone does not establish a network quorum.
+
 | Metric | Type | Meaning |
 |--------|------|---------|
 | `neo_node_info` | gauge | Constant `1`; carries the node name and version as the labels `name` and `version` |
+| `neo_node_role_ready` | gauge | Local role check. Expires with the health sample. Exchange and archive also require both indexes and the role observation at this height. |
+| `neo_node_role_sample_current` | gauge | Fresh role observation at the sampled block height |
+| `neo_node_role_worker_running` | gauge | Local Oracle or state validator worker running, only when sampled at that height |
+| `neo_node_role_required_signatures` | gauge | Threshold for the sampled designation, including other members |
+| `neo_node_role_pending` | gauge | Pending local Oracle responses or state roots when reported by a current worker sample |
 | `neo_block_height` | gauge | Highest block persisted |
 | `neo_header_height` | gauge | Highest header seen |
 | `neo_verified_height` | gauge | Reserved for a verified-height tracker. Remains zero when uncollected |

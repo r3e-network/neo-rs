@@ -1,0 +1,85 @@
+# Operational signals per gateway. Route traffic using the node's /readyz.
+groups:
+  - name: neo-exchange-custody
+    rules:
+      - alert: NeoExchangeMetricsDown
+        expr: up{job="neo-node"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Prometheus could not scrape {{ $labels.instance }} for two minutes"
+
+      # Report zero, absent or wrong-role samples only for reachable targets.
+      - alert: NeoExchangeRoleUnavailable
+        expr: (up{job="neo-node"} == 1) unless on(job, instance) (neo_node_role_ready{job="neo-node",role="exchange"} == 1)
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} has not reported a ready exchange role for two minutes. Check /readyz and both indexers."
+
+      - alert: NeoNodeHeaderLagHigh
+        expr: (neo_header_height - neo_block_height) > 20
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} is {{ $value }} blocks behind its headers"
+
+      - alert: NeoIndexerErrorDetected
+        expr: increase(neo_application_logs_errors_total[5m]) > 0 or increase(neo_tokens_tracker_errors_total[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} reported an indexer error"
+
+      - alert: NeoIndexerLagHigh
+        expr: (neo_block_height - neo_application_logs_height) > 5 or (neo_block_height - neo_tokens_tracker_height) > 5
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "ApplicationLogs or TokensTracker on {{ $labels.instance }} is behind the ledger"
+
+      - alert: NeoPeersCriticallyLow
+        expr: neo_connections < 5
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has only {{ $value }} connected peers"
+
+      - alert: NeoWithdrawalBacklogHigh
+        expr: neo_mempool_tracked_local_txs > 500
+        for: 3m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} tracks {{ $value }} pending local transactions"
+
+      - alert: NeoStateRootValidationStalled
+        expr: (neo_block_height - neo_state_validated_root_index) > 50
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Validated state root on {{ $labels.instance }} trails by {{ $value }} blocks"
+
+      - alert: NeoRpcUnauthorizedCidrProbe
+        expr: increase(neo_rpc_cidr_denied_total[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "RPC allowlist rejected a request to {{ $labels.instance }}"
+
+      - alert: NeoRpcAuthFailureSpike
+        expr: increase(neo_rpc_auth_failed_total[5m]) > 5
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Repeated RPC authentication failures on {{ $labels.instance }}"
+
+      - alert: NeoRpcDisabledMethodProbe
+        expr: increase(neo_rpc_disabled_method_denied_total[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "A client attempted a disabled RPC method on {{ $labels.instance }}"
+
+      - alert: NeoWithdrawalRejectionSpike
+        expr: increase(neo_rpc_tx_rejected_total[5m]) > 5
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} rejected more than five transactions in five minutes"

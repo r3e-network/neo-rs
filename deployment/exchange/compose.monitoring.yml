@@ -1,0 +1,53 @@
+# Optional second file for the exchange project. Use it after docker-compose.yml.
+# Keep both existing gateways, volumes and host port mappings unchanged.
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9092:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/exchange-alerts.yml:ro
+      - exchange-prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+    networks:
+      - exchange-internal
+      - exchange-monitoring
+
+  grafana:
+    image: grafana/grafana:11.5.3
+    user: "472:0"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - exchange-grafana-data:/var/lib/grafana
+      - ../../monitoring/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ../../monitoring/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./monitoring/dashboards:/var/lib/grafana/dashboards:ro
+      - type: bind
+        source: ./secrets/grafana_admin_password
+        target: /run/secrets/grafana_admin_password
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - exchange-monitoring
+    depends_on:
+      - prometheus
+
+networks:
+  exchange-monitoring:
+
+volumes:
+  exchange-prometheus-data:
+  exchange-grafana-data:
