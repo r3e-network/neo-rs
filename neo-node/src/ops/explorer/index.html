@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 40'%3E%3Cpath fill='%2300cc63' d='M2 39 6 8 17 3 31 21 33 6 46 1 42 32 30 37 16 19 14 34Z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/explorer.css">
+  <script type="module" src="/explorer.js"></script>
+  <title>区块浏览器 · neo-rs</title>
+</head>
+<body>
+  <header><nav>
+    <a class="brand" href="#blocks/latest" aria-label="neo-rs">
+      <svg viewBox="0 0 48 40" aria-hidden="true"><path fill="#00b753" d="M6 8 17 3 42 32 30 37Z"/>
+        <path fill="#17e777" d="M2 39 6 8 17 3 14 34Z"/><path fill="#0ada6a" d="M30 37 33 6 46 1 42 32Z"/></svg>
+      neo-rs</a>
+    <a class="heading" href="#blocks/latest" data-en="Block explorer">区块浏览器</a>
+    <span id="network"></span>
+    <div class="languages"><button data-lang="zh">中文</button> / <button data-lang="en">EN</button></div>
+    <button id="theme"></button>
+  </nav></header>
+  <main>
+    <section class="search">
+      <div class="title"><h1 data-en="Block explorer">区块浏览器</h1><button id="live"></button></div>
+      <form role="search" autocomplete="off">
+        <label><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="m16 16 6 6"/></svg>
+          <input type="search" maxlength="66" spellcheck="false" required inputmode="text">
+        </label>
+        <button data-en="Search">搜索</button>
+      </form>
+      <svg class="chain" aria-hidden="true" viewBox="0 0 242 148">
+        <defs><g id="cube"><path d="M1 17 34 1 67 17V57L34 74 1 57Z M1 17 34 34 67 17 M34 34V74"/></g></defs>
+        <path d="m54 83 40-23m50-3 42 24"/>
+        <use href="#cube" x="87" y="3"/><use href="#cube" x="6" y="67"/><use href="#cube" x="174" y="67"/>
+      </svg>
+    </section>
+    <p id="alert" role="alert" hidden></p>
+    <section id="stats" class="panel" hidden></section>
+    <section id="records" class="panel" aria-busy="true">
+      <div class="topline"><h2 tabindex="-1" data-en="Latest blocks">最新区块</h2>
+        <span id="updated"></span><button id="refresh" class="bordered"></button></div>
+      <div id="content"></div>
+    </section>
+    <noscript>请启用 JavaScript。JavaScript is required for this explorer.</noscript>
+  </main>
+  <div role="status" id="toast" hidden></div>
+</body>
+</html>
