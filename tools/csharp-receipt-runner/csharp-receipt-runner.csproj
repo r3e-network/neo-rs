@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreSources>$(MSBuildProjectDirectory)</RestoreSources>
+    <OracleDir Condition="'$(OracleDir)' == ''">$(MSBuildThisFileDirectory)../parity-oracle/csharp-oracle/bin/Release/net10.0</OracleDir>
+    <DefineConstants Condition="'$(EnableRocksDb)' == 'true'">$(DefineConstants);ROCKSDB</DefineConstants>
+  </PropertyGroup>
+  <Target Name="CheckOracle" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(OracleDir)/csharp-oracle.dll') or !Exists('$(OracleDir)/Neo.dll')"
+           Text="Provide the local Release build of tools/parity-oracle/csharp-oracle or specify -p:OracleDir=..."/>
+  </Target>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Reference Include="$(OracleDir)/*.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(EnableRocksDb)' == 'true'">
+    <Reference Include="$(NuGetPackageRoot)/neo.plugins.storage.rocksdbstore/3.11.6/lib/net10.0/RocksDBStore.dll" />
+    <PackageReference Include="RocksDB" Version="[11.14.0.8969]" />
+  </ItemGroup>
+</Project>
