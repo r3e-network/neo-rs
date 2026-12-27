@@ -286,6 +286,8 @@ print(status["network_magic"], status["current_height"], status["reason"])
 
 `neo_get_mempool` 的 `counts.witness_bans` 给出本机当前隔离的见证版本数。超时本身不能证明无效或恶意。Agent 的读写令牌都不能列举、延长或解除这些隔离。遇到重复超时，先核对链上结果和节点负载，再请管理员从[见证超时列表](admin-console.md#witness-timeouts)复核。
 
+同一响应的 `witness_workers` 反映进程共享的自定义见证验证负载，不随筛选或分页改变范围。查看 `in_flight` 占用的线程数与总容量 `capacity`，其中 `overdue` 项已过调用方的截止时间，最长超出 `oldest_overdue_ms` 毫秒。`deferred_total` 累计本次启动以来暂缓验证的次数，含同一见证仍在验证时的重复请求。未初始化时五项均为零。比较连续采样可判断负载变化，无法据此识别交易或统计隔离数。
+
 升级交接后，用 `neo_get_upgrade_status` 核对运行版本 `version`、上次升级时间 `last_upgraded_at_ms` 和回滚时间 `last_rollback_at_ms`。`autoupgrade.result=staged` 仅说明已交接。`rollback_available=true` 表示记录中的备份文件存在，且记录的备份摘要与当前程序摘要不同。查询不校验文件内容或剩余空间。回滚成功后两份摘要可能相同，即使备份仍在也会返回 `false`。子进程未能启动时，Agent 和 Web 均无法用于恢复，请按[主机恢复步骤](UPGRADE_GUIDE.md#failed-swap)处理。
 
 `council` 节点通过 `role_status` 报告 `observer` 或 `committee_member`。两种状态都可以[只读核对委员会交易](#council-review)。人工审批见[委员会治理](COUNCIL.md)。
@@ -558,6 +560,8 @@ Web 返回单笔结果和 `tip_hash`，不返回发送方、异常原文或 `loc
 | `neo_reconcile_nep17_balances` | `addresses` 含 1–200 个地址或脚本哈希。需开启 NEP-17 跟踪。 |
 | `neo_get_fee_info` | 参数 `{}`。精确执行费系数使用 `exec_fee_factor_with_decimals` 和 `exec_fee_factor_scale`，池内费率是另一次采样。 |
 | `neo_validate_raw_transaction` | `tx` 为 Base64 编码的已签名原始交易，`simulate` 默认 `true`。本地预检不保留池容量。检查 `verify_result`、`firewall_blocked` 和 `simulation.execution_outcome`，`unknown` 需要复核。 |
+
+预检返回 `reason=preflight_witness_busy` 表示本机验证暂忙，未执行应用模拟，未增加隔离记录。`retry_after_ms=250` 是重试建议。先核对交易状态和有效期，限制重试次数，持续繁忙时通知值班人员。
 
 预检返回 `reason=preflight_witness_timeout` 或 `preflight_simulation_timeout` 时，节点会对同一高度、同一签名版本的相应检查退避 5 秒。`reason=witness_timeout` 和 `firewall_blocked=true` 表示该签名版本已被节点临时隔离。三种情况都应先查询交易状态，仍未确认时至少等 `retry_after_ms`，复查有效期后再预检。`simulation=null` 表示本次没有执行模拟。禁止仅凭超时另签一笔付款。已确认的交易以链上执行记录为准。
 

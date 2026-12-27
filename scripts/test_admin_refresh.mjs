@@ -2575,6 +2575,32 @@ test('exact hash lookup expires its displayed result with the watched entry and 
 });
 
 for (const lang of ['zh','en']) {
+  test(lang+' process witness load follows the pool sample independently of local isolations',async()=>{
+    const ui=open('pool',lang), page=ui.module.pool(ui.root);
+    const sample=async witness_workers=>{
+      ui.replies.set('/mempool?status=all&q=&offset=0&limit=15',
+        {items:[],counts:{total:0,witness_bans:1},filtered:0,limit:15,offset:0,witness_workers});
+      await page.tick();
+      return ui.element('#pool-info').textContent;
+    };
+    const idle={capacity:4,in_flight:0,overdue:0,oldest_overdue_ms:0,deferred_total:15};
+    const busy=await sample({...idle,in_flight:3,overdue:2,oldest_overdue_ms:27});
+    assert.match(busy,lang==='zh'?/本进程见证线程占用 3 \/ 4/:/Process witness workers in use 3 \/ 4/);
+    assert.match(busy,lang==='zh'?/超期未完成 2（最长 27 ms）/:/Overdue 2 \(longest delay 27 ms\)/);
+    assert.match(ui.element('#filters').innerHTML,lang==='zh'?/见证超时 1/:/Witness timeouts 1/);
+    assert.match(await sample({...idle,in_flight:4,overdue:1}),/<1 ms/);
+    const recovered=await sample(idle);
+    assert.match(recovered,/0 \/ 4/);
+    assert.match(recovered,lang==='zh'?/累计暂缓验证 15 次/:/Checks deferred since start 15/);
+    assert.doesNotMatch(recovered,/27 ms|超期未完成|Overdue/);
+    const empty=await sample({...idle,capacity:0,deferred_total:0});
+    assert.match(empty,lang==='zh'?/本进程暂无见证线程/:/No witness workers in this process/);
+    assert.doesNotMatch(empty,/0 \/ 0|暂缓验证|Checks deferred/);
+    for (const absent of [undefined,{...idle,overdue:1},{...idle,in_flight:5},{...idle,capacity:false}]) {
+      assert.doesNotMatch(await sample(absent),/见证线程|witness workers|暂缓验证|Checks deferred/);
+    }
+  });
+
   test(lang+' witness timeouts stay separate from the pool and release only the selected record',async()=>{
     const ui=open('pool',lang), page=ui.module.pool(ui.root);
     const id='18446744073709551611', hash='0x'+'b'.repeat(64), digest='c'.repeat(64);

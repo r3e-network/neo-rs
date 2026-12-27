@@ -233,6 +233,22 @@ function pagination(data) {
     <div class="actions">${link(page-1,'‹')}${Array.from({length:Math.min(pages,5)},(_,i) => link(start+i,start+i+1)).join('')}${link(page+1,'›')}</div></div>`;
 }
 
+function witnessWorkerInfo(sample) {
+  if (!sample) return [];
+  const {capacity, in_flight, overdue, oldest_overdue_ms, deferred_total} = sample;
+  if (![capacity,in_flight,overdue,oldest_overdue_ms,deferred_total].every(n => Number.isSafeInteger(n) && n >= 0)
+    || overdue > in_flight || in_flight > capacity) return [];
+  const info = [capacity
+    ? t('本进程见证线程占用 ','Process witness workers in use ') + fmt(in_flight) + ' / ' + fmt(capacity)
+    : t('本进程暂无见证线程','No witness workers in this process')];
+  if (overdue) {
+    const delay = oldest_overdue_ms ? fmt(oldest_overdue_ms) : '<1';
+    info.push(t('超期未完成 ','Overdue ') + fmt(overdue) + t('（最长 ',' (longest delay ') + delay + t(' ms）',' ms)'));
+  }
+  if (deferred_total) info.push(t('累计暂缓验证 ','Checks deferred since start ') + fmt(deferred_total) + t(' 次',''));
+  return info;
+}
+
 export function pool(root,arg) {
   let filter = 'all', query = '', offset = 0, tx = null, selected = arg || '', data;
   let stage = '', ban = null, banDeadline, banTimer, sampledFrom;
@@ -287,6 +303,7 @@ export function pool(root,arg) {
       ...['verified','unverified','held','quarantined'].map(id => filters[id] + ' ' + fmt(c[id])),
       t('发送方上限 ','Sender limit ') + (data.sender_limit === null ? t('不限','Unlimited') : fmt(data.sender_limit)),
       t('费率下限 ','Fee floor ') + fmt(data.fee_floor_bps) + ' bps',
+      ...witnessWorkerInfo(data.witness_workers),
       ...(data.witness_timeouts_total > 0
         ? [t('本次启动以来入池见证超时 ', 'Admission witness timeouts since start ') + fmt(data.witness_timeouts_total)]
         : []),

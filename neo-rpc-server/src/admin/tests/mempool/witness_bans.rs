@@ -1,6 +1,21 @@
 use super::*;
 use neo_system::mempool::tx_firewall::{WITNESS_BAN_TTL_MS, WitnessPhase};
 
+fn assert_worker_summary(page: &Value) {
+    // Other tests can use this process-wide pool concurrently. Assert the
+    // public shape and relationships within one sample, not an idle process.
+    let workers = &page["witness_workers"];
+    assert_eq!(workers.as_object().unwrap().len(), 5);
+    let count = |field: &str| workers[field].as_u64().unwrap();
+    assert!(count("in_flight") <= count("capacity"));
+    assert!(count("overdue") <= count("in_flight"));
+    let oldest = count("oldest_overdue_ms");
+    if count("overdue") == 0 {
+        assert_eq!(oldest, 0);
+    }
+    assert!(workers["deferred_total"].is_u64());
+}
+
 #[tokio::test]
 async fn timeouts_have_a_separate_paged_metadata_view_and_watch() {
     let system = test_system();
@@ -25,6 +40,7 @@ async fn timeouts_have_a_separate_paged_metadata_view_and_watch() {
         unreachable!()
     };
     let normal = ok(read("/api/mempool"), &app).await;
+    assert_worker_summary(&normal);
     for name in ["total", "held", "quarantined"] {
         assert_eq!(normal["counts"][name], 0);
     }
@@ -33,6 +49,7 @@ async fn timeouts_have_a_separate_paged_metadata_view_and_watch() {
     assert!(normal.get("watched_ban").is_none());
     let page = |query: &str| read(&format!("/api/mempool?status=witness_bans&limit=1&{query}"));
     let latest = ok(page(&format!("watch_ban={}", first.id)), &app).await;
+    assert_worker_summary(&latest);
     assert_eq!(latest["filtered"], 3);
     assert_eq!(
         latest["items"],
@@ -394,6 +411,7 @@ async fn agent_can_only_see_the_aggregate_timeout_count() {
     for scope in [AgentScope::Read, AgentScope::Control] {
         let list = |args| agent.call(&access, scope, "neo_get_mempool", args);
         let summary = list(json!({})).await.unwrap();
+        assert_worker_summary(&summary);
         assert_eq!(summary["counts"]["witness_bans"], 1);
         assert!(!summary.to_string().contains(&ban.witness_digest));
         for args in [

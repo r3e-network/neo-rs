@@ -87,6 +87,7 @@ neo-node --config lab/node.toml --web
    池内交易有提案隔离标记时，先核实并 **解除自动隔离**。**重新验证** 仅适用于池内待验证交易。
    处置只影响本节点，无法强制打包。状态变化后点 **重新读取** 会清空草稿。
    暂扣到期或节点重启会清除暂扣，不会自动重提。详见[交易处置结果](#mempool-review)。
+   **交易池** 列表下方显示本进程的见证线程占用。超期未完成的检查仍占线程，累计暂缓次数也包括同一见证正在验证时的重复请求。请比较连续采样，勿据此认定某笔交易超时。
    **交易池 → 见证超时** 单列本机隔离的签名版本。首次入池验证超时允许重试，同一版本在 60 秒内再次超时才隔离 60 秒。池内复验或提案验证耗尽完整单笔预算时可直接隔离。
    核对交易哈希、见证摘要、阶段和隔离编号，填写原因，选择 **解除见证隔离** 或 **延长本机隔离至 15 分钟** 并确认。已绑定验证器时需输入新验证码。
    每条记录只能延长一次，从批准时起算。本机同时最多保留 128 条人工延长记录，同一交易哈希最多 3 条。隔离到期或重启即清。
@@ -1058,6 +1059,15 @@ select a current record. Agent `neo_get_mempool` exposes only counts for
 these isolations, even with a control token. `counts.witness_bans` is the
 active count across stages. `witness_timeouts_total` counts admission
 timeouts since startup, excluding simulations, pool rechecks and proposals.
+
+The summary below the list shows process-wide custom witness load. Both
+`GET /api/mempool` and `neo_get_mempool` return `witness_workers` regardless
+of the page or filter. `in_flight` counts occupied slots out of `capacity`,
+including `overdue` checks still running past their caller's deadline.
+`oldest_overdue_ms` measures time past the earliest outstanding deadline.
+`deferred_total` counts checks deferred since startup, including repeated
+requests for work already in progress. All five fields are zero before
+the first use. Sampling starts no workers and identifies no transaction.
 
 Check the hash, digest and stage. Enter a reason and confirm the action,
 with a fresh authenticator code when enrolled. For `POST /api/mempool/review`
