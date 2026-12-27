@@ -382,6 +382,7 @@ impl SystemEnginePort {
             observer: Some(self.stats.as_ref() as &dyn ExecutionStrategyObserver),
         };
         let engine = self.engine.as_mut().expect("engine present");
+        let _activity = self.stats.track_block_vm(engine);
         let ExecutionReport {
             state,
             strategy,

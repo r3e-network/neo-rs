@@ -19,7 +19,7 @@ use neo_vm::{OpCode, ScriptBuilder};
 use num_bigint::BigInt;
 use std::any::Any;
 
-fn transfer_block(
+pub(super) fn transfer_block(
     system: &NeoSystem,
     from: UInt160,
     recipient: UInt160,

@@ -48,6 +48,7 @@ use neo_vm::VmState;
 use parking_lot::Mutex;
 
 mod block_flow;
+mod block_vm;
 mod empty_fast_path;
 mod empty_span_folder;
 mod engine_port;
@@ -65,6 +66,7 @@ mod verification_overlay;
 mod write_back;
 
 pub(crate) use block_flow::install_state_root_profile_sink;
+pub use block_vm::BlockVmActivity;
 pub(crate) use empty_fast_path::SingleEmptyFastCache;
 pub use empty_span_folder::NcspBatchItem;
 pub use parallel_replay::NonStateHandlersSuspendGuard;

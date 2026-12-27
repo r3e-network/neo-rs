@@ -209,6 +209,7 @@ pub struct ParallelExecutionSnapshot {
 /// Process-local execution counters. These are observability data, never consensus state.
 #[derive(Debug)]
 pub struct ExecutionStats {
+    pub(super) block_vm: std::sync::OnceLock<super::block_vm::Monitor>,
     direct_transfers: AtomicU64,
     fast_path_declines: AtomicU64,
     decline_engine_state: AtomicU64,
@@ -243,6 +244,7 @@ pub struct ExecutionStats {
 impl Default for ExecutionStats {
     fn default() -> Self {
         Self {
+            block_vm: std::sync::OnceLock::new(),
             direct_transfers: AtomicU64::default(),
             fast_path_declines: AtomicU64::default(),
             decline_engine_state: AtomicU64::default(),

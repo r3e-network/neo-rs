@@ -518,9 +518,9 @@ async fn transaction_state_persistence_uses_configured_huyao_even_with_a_differe
 #[tokio::test(flavor = "multi_thread")]
 async fn huyao_hardfork_gates_and_publishes_tx_vm_state_for_same_block_readers() {
     let sender = account(0x11);
-    let mut results_by_parallel = Vec::new();
+    let mut observations_by_mode = Vec::new();
 
-    for parallel in [false, true] {
+    for (parallel, monitor) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut settings = ProtocolSettings::default();
         settings.hardforks.clear();
         settings
@@ -530,6 +530,10 @@ async fn huyao_hardfork_gates_and_publishes_tx_vm_state_for_same_block_readers()
         let system = NeoSystem::new(settings, None, None).expect("system");
         system.set_parallel_execution(parallel);
         mint_gas(&system, sender);
+
+        if monitor {
+            system.execution_stats().enable_block_vm_monitor();
+        }
 
         // Block 1 (pre-HF_Huyao): VMState must remain NONE after persist.
         let pre_tx = transaction_with_script(1, sender, pure_script());
@@ -653,14 +657,20 @@ async fn huyao_hardfork_gates_and_publishes_tx_vm_state_for_same_block_readers()
 
         let mut all_obs = observations(&block2_executions);
         all_obs.extend(observations(&block3_executions));
-        results_by_parallel.push(all_obs);
+        observations_by_mode.push(all_obs);
+        assert_eq!(
+            system.execution_stats().block_vm_activity(),
+            monitor.then(crate::BlockVmActivity::default)
+        );
         system.shutdown().await.expect("shutdown");
     }
 
-    assert_eq!(
-        results_by_parallel[0], results_by_parallel[1],
-        "serial and parallel HF_Huyao intra-block VMState observations must match"
-    );
+    for observed in &observations_by_mode[1..] {
+        assert_eq!(
+            &observations_by_mode[0], observed,
+            "monitoring and parallel execution must preserve HF_Huyao VMState observations"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

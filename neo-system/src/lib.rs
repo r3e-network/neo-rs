@@ -40,9 +40,9 @@ pub use neo_system::persistence::stateless::{
     BlockExecutionWitness, StatelessBlockOutput, StatelessError, execute_block_stateless,
 };
 pub use neo_system::{
-    BlockStmTransactionLoop, DagPartition, EmptyBlockProfileSnapshot, ExecutionMode,
-    ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot, MvMemory, NcspBatchItem,
-    NeoSystem, NeoSystemBuilder, NeoSystemContext, NonStateHandlersSuspendGuard,
+    BlockStmTransactionLoop, BlockVmActivity, DagPartition, EmptyBlockProfileSnapshot,
+    ExecutionMode, ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot, MvMemory,
+    NcspBatchItem, NeoSystem, NeoSystemBuilder, NeoSystemContext, NonStateHandlersSuspendGuard,
     PERSISTENCE_STAGE_NESTING, ParallelExecutionSnapshot, ReadinessStatus,
     TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, TransactionExecutionExceptionCategory,
