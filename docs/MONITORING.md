@@ -78,11 +78,15 @@ Provisioned into the `Neo N3` folder (deployment stack: `Neo-RS`):
 
 | Dashboard | Panels |
 |-----------|--------|
-| Neo-RS Blockchain | Block and header height, sync lag, peers, blocks per second, mempool, P2P timeouts |
+| Neo-RS Blockchain | Block and header height, sync lag, peers, blocks per second, mempool, P2P timeouts, dBFT recovery, witness cooldowns |
 | Neo Node - Execution Latency | Profiling on/off, fast path mode, MPT stage and native hook time, speculative vs serial time, write-buffer flushes |
 | Neo Node - Resource Utilization | Storage volume free/used, read cache and state root cache entries, host CPU/memory/filesystem |
 | Neo Node - Throughput | Blocks per second, header lag, fast path eligibility, read cache hit ratio, write-buffer throughput, speculative execution |
 | Neo-RS Cache Performance | Block read cache and state-root node cache hit ratios, resident entries, prefetch, warm state root |
+
+The blockchain dashboards in both stacks show [dBFT recovery](NODE_ROLES.md#consensus-recovery) and [local witness cooldowns](admin-console.md#witness-timeouts). Check the target's `up` series first. An unreachable node contributes no current values to the two status panels. A candidate can be healthy while it waits for election. Compare heartbeat age with block height and peer count before restarting a worker.
+
+The five-minute plots estimate events from cumulative counters. A repeated check of an already isolated version counts as a hit without another VM timeout. One unsigned transaction can have multiple signed versions. Read-only preflight delays do not create isolations.
 
 Dashboards are read-only in the UI (`allowUiUpdates: false`); edit the JSON in
 `monitoring/grafana/dashboards/` so the change survives. Grafana reloads the

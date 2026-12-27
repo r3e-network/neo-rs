@@ -160,8 +160,104 @@
       "targets": [
         { "refId": "A", "expr": "rate(neo_timeouts_total[5m])", "legendFormat": "timeouts/s" }
       ]
+    },
+    {
+      "id": 21,
+      "type": "stat",
+      "title": "dBFT worker status",
+      "description": "Current watchdog sample for each consensus or candidate node. A healthy worker can be on standby. Check peers when disconnected, height when stalled, and worker logs when unresponsive or exhausted.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 8, "x": 0, "y": 20 },
+      "fieldConfig": {
+        "defaults": { "color": { "mode": "fixed", "fixedColor": "text" } },
+        "overrides": [
+          { "matcher": { "id": "byRegexp", "options": ".* (healthy|standby)$" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byRegexp", "options": ".* (disconnected|stalled|backoff|stopped)$" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] },
+          { "matcher": { "id": "byRegexp", "options": ".* (unresponsive|exhausted)$" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] }
+        ]
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "value", "graphMode": "none", "textMode": "name", "orientation": "horizontal"
+      },
+      "targets": [
+        { "refId": "A", "expr": "(neo_consensus_recovery_state == 1) and ignoring(role, state) (up == 1)", "legendFormat": "{{instance}} {{role}} {{state}}", "instant": true, "range": false },
+        { "refId": "B", "expr": "(neo_consensus_recovery_enabled == 1) and ignoring(role) (up == 1)", "legendFormat": "{{instance}} auto recovery on", "instant": true, "range": false },
+        { "refId": "C", "expr": "(neo_consensus_recovery_enabled == 0) and ignoring(role) (up == 1)", "legendFormat": "{{instance}} auto recovery off", "instant": true, "range": false },
+        { "refId": "D", "expr": "(neo_consensus_candidate_standby == 1) and ignoring(role) (up == 1)", "legendFormat": "{{instance}} candidate standby", "instant": true, "range": false }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "dBFT heartbeat and recovery",
+      "description": "Left axis shows heartbeat age and time until retry during backoff. Right axis estimates worker restarts and queued requests over five minutes. Check worker status and height progress to confirm recovery.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 16, "x": 8, "y": 20 },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "min": 0, "custom": { "spanNulls": false, "axisPlacement": "left" } },
+        "overrides": [
+          { "matcher": { "id": "byFrameRefID", "options": "C" }, "properties": [
+            { "id": "unit", "value": "short" },
+            { "id": "custom.axisPlacement", "value": "right" },
+            { "id": "custom.axisLabel", "value": "Actions / 5m" }
+          ] }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "neo_consensus_heartbeat_age_seconds", "legendFormat": "{{instance}} heartbeat age" },
+        { "refId": "B", "expr": "neo_consensus_recovery_retry_in_seconds", "legendFormat": "{{instance}} retry in" },
+        { "refId": "C", "expr": "increase(neo_consensus_recovery_actions_total[5m])", "legendFormat": "{{instance}} {{action}}" }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "stat",
+      "title": "Active local witness cooldowns",
+      "description": "Signed versions on cooldown at the last poll. Versions of the same transaction count separately. Manual holds are excluded. Review exact matches in the local admin console.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 8, "x": 0, "y": 29 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "color": { "mode": "fixed", "fixedColor": "text" } } },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "value", "graphMode": "none", "textMode": "value_and_name"
+      },
+      "targets": [
+        { "refId": "A", "expr": "neo_mempool_witness_bans_active and (up == 1)", "legendFormat": "{{instance}}", "instant": true, "range": false }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Local witness timeouts, new cooldowns and hits (5m)",
+      "description": "Estimated events per five minutes. Left axis shows admission timeouts. Each stage label counts new cooldowns at that stage. Right axis counts every exact-version hit, including preflight and repeated checks. A local timeout alone cannot establish that a transaction is invalid.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 16, "x": 8, "y": 29 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "min": 0, "custom": { "spanNulls": false, "axisPlacement": "left" } },
+        "overrides": [
+          { "matcher": { "id": "byFrameRefID", "options": "C" }, "properties": [
+            { "id": "custom.axisPlacement", "value": "right" },
+            { "id": "custom.axisLabel", "value": "Hits / 5m" }
+          ] }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "increase(neo_mempool_admission_witness_timeouts_total[5m])", "legendFormat": "{{instance}} timeouts" },
+        { "refId": "B", "expr": "increase(neo_mempool_witness_bans_total[5m])", "legendFormat": "{{instance}} {{stage}}" },
+        { "refId": "C", "expr": "increase(neo_mempool_witness_ban_hits_total[5m])", "legendFormat": "{{instance}} hits" }
+      ]
     }
   ],
+  "refresh": "30s",
   "schemaVersion": 39,
   "tags": ["neo", "blockchain"],
   "templating": { "list": [] },
