@@ -46,6 +46,21 @@ fn test_add_and_retrieve_transactions() {
 }
 
 #[test]
+fn late_removal_preserves_another_signed_version_under_the_same_hash() {
+    let (_dir, pool) = setup_mempool();
+    let hash = [3; 32];
+    pool.add_transaction(hash, vec![1], 10, 1, [4; 20]).unwrap();
+    let old = pool.get_resolved_transaction(&hash).unwrap();
+    assert!(pool.remove_transaction(&hash));
+    pool.add_transaction(hash, vec![2], 20, 1, [4; 20]).unwrap();
+    assert!(!pool.remove_resolved_if_unchanged(&hash, &old));
+    assert_eq!(pool.get_ordered_transactions(1), vec![(hash, vec![2])]);
+    assert!(pool.remove_resolved_if_unchanged(&hash, &[2]));
+    assert!(pool.get_ordered_transactions(1).is_empty());
+    assert!(!pool.contains(&hash));
+}
+
+#[test]
 fn test_fair_ordering() {
     let (_temp, mempool) = setup_mempool();
     let sender = [0xABu8; 20];
@@ -338,6 +353,8 @@ fn test_tee_sealed_mode_round_trip() {
         .unwrap();
 
     let stored_a = mempool.get_transaction(&hash_a).unwrap();
+    assert!(!mempool.remove_resolved_if_unchanged(&hash_a, &stored_a));
+    assert!(!mempool.remove_resolved_if_unchanged(&hash_a, &payload_a));
     assert_ne!(stored_a, payload_a);
     assert!(
         !stored_a

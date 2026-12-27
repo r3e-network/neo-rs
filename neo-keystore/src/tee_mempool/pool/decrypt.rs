@@ -124,17 +124,20 @@ impl TeeMempool {
     /// Returns `None` for `Encrypted` and `Rejected` entries (fail-closed).
     /// In plaintext mode the stored bytes ARE the resolved payload.
     pub fn get_resolved_transaction(&self, tx_hash: &[u8; 32]) -> Option<Vec<u8>> {
-        self.transactions.read().get(tx_hash).and_then(|entry| {
-            if entry.content_state != ContentState::Resolved {
-                return None;
-            }
-            match (&entry.resolved_data, self.content_encryption.is_none()) {
-                (Some(data), _) => Some(data.clone()),
-                // Plaintext mode: the stored data is the payload itself.
-                (None, true) => Some(entry.data.clone()),
-                (None, false) => None,
-            }
-        })
+        let transactions = self.transactions.read();
+        self.resolved_bytes(transactions.get(tx_hash)?)
+            .map(<[u8]>::to_vec)
+    }
+
+    pub(super) fn resolved_bytes<'a>(&self, entry: &'a TeeMempoolEntry) -> Option<&'a [u8]> {
+        if entry.content_state != ContentState::Resolved {
+            return None;
+        }
+        match (&entry.resolved_data, self.content_encryption.is_none()) {
+            (Some(data), _) => Some(data.as_slice()),
+            (None, true) => Some(entry.data.as_slice()),
+            (None, false) => None,
+        }
     }
 
     /// Hashes of all `Rejected` entries (decryption/decapsulation failed).

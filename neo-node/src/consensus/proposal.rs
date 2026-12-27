@@ -13,12 +13,17 @@ use neo_consensus::{
 };
 use neo_cryptography::MerkleTree;
 use neo_execution::LedgerContract;
-use neo_execution::ledger::{TransactionVerificationContext, verify_transaction};
+use neo_execution::ledger::{
+    DEFAULT_MEMPOOL_WITNESS_TIMEOUT, TransactionVerificationContext,
+    verify_transaction_state_dependent_classified_refs_with_gate,
+    verify_transaction_state_independent_classified_inline,
+};
 use neo_p2p::p2p::payloads::InvPayload;
 use neo_primitives::codec::Serializable;
 use neo_primitives::{InventoryType, TransactionRemovalReason, VerifyResult};
 use neo_protocol::payloads::extensible::Extensible as ExtensiblePayload;
 use neo_protocol::payloads::{Block, Header, Witness};
+use neo_system::mempool::tx_firewall::WitnessPhase;
 use neo_vm::ScriptBuilder;
 #[cfg(feature = "tee")]
 use parking_lot::Mutex;
@@ -150,11 +155,15 @@ impl MempoolCandidateSource {
                 continue;
             }
             let Ok(tx) = Transaction::from_bytes(&resolved_bytes) else {
-                let _ = runtime.mempool.remove_transaction(&hash_bytes);
+                let _ = runtime
+                    .mempool
+                    .remove_resolved_if_unchanged(&hash_bytes, &resolved_bytes);
                 continue;
             };
             if tx.hash() != hash || tx.valid_until_block() <= current_height {
-                let _ = runtime.mempool.remove_transaction(&hash_bytes);
+                let _ = runtime
+                    .mempool
+                    .remove_resolved_if_unchanged(&hash_bytes, &resolved_bytes);
                 continue;
             }
             if firewall.check_transaction(&tx, now_ms).is_some() {
@@ -193,6 +202,48 @@ impl TransactionSummarySource for MempoolCandidateSource {
 /// Excess slow candidates are dropped from this round's proposal instead of risking `ChangeView`.
 const PROPOSAL_BUILD_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
 
+fn evict_reviewed(
+    pool: &mut neo_system::mempool::MemoryPool,
+    tx: &Transaction,
+    reason: TransactionRemovalReason,
+) {
+    let hash = tx.hash();
+    if pool
+        .try_get_with_verified(&hash)
+        .is_some_and(|(current, _)| current.witnesses() == tx.witnesses())
+    {
+        pool.evict_transaction(&hash, reason);
+    }
+}
+
+// Locally timed work stays separate from canonical block verification.
+// Non-pool and unverified candidates need the complete state-independent
+// pass (including standard witnesses) before running custom witnesses.
+fn verify_candidate(
+    tx: &Transaction,
+    settings: &neo_protocol::ProtocolSettings,
+    snapshot: &neo_storage::persistence::PersistenceDataCache,
+    context: &TransactionVerificationContext,
+    deadline: Instant,
+) -> VerifyResult {
+    let classified = match verify_transaction_state_independent_classified_inline(tx, settings) {
+        Ok(classified) => classified,
+        Err(result) => return result,
+    };
+    verify_transaction_state_dependent_classified_refs_with_gate(
+        tx,
+        settings,
+        snapshot,
+        None,
+        Some(classified.as_slice()),
+        None,
+        Some(context),
+        &[],
+        Some(deadline),
+        None,
+    )
+}
+
 impl ProposalCandidateSource for MempoolCandidateSource {
     fn proposal_candidate_hashes(&mut self, limit: usize) -> Vec<UInt256> {
         self.collect_candidate_hashes(limit, Instant::now)
@@ -215,7 +266,7 @@ impl MempoolCandidateSource {
         let mut unscored_evictions = Vec::new();
         let mut witness_failures = Vec::new();
         #[cfg(feature = "tee")]
-        let mut evicted_tee_hashes: Vec<[u8; 32]> = Vec::new();
+        let mut evicted_tee = Vec::new();
         let mut dropped_slow = 0usize;
         let firewall = self.system.tx_firewall();
         let now_unix_ms = ConsensusActor::current_time_ms();
@@ -239,13 +290,15 @@ impl MempoolCandidateSource {
                 break;
             }
             let tx_hash = tx.hash();
-            if firewall
-                .check_transaction(tx.as_ref(), now_unix_ms)
-                .is_some()
-            {
+            if let Some(rule) = firewall.check_transaction(tx.as_ref(), now_unix_ms) {
                 // Enforcing an existing rule provides no new evidence about
                 // the witness or the application script.
-                unscored_evictions.push((tx_hash, TransactionRemovalReason::NoLongerValid));
+                let reason = if rule.admission_result() == VerifyResult::UnableToVerify {
+                    TransactionRemovalReason::CapacityExceeded
+                } else {
+                    TransactionRemovalReason::NoLongerValid
+                };
+                unscored_evictions.push((tx, reason));
                 dropped_slow += 1;
                 continue;
             }
@@ -255,7 +308,9 @@ impl MempoolCandidateSource {
                 .mempool()
                 .lock()
                 .try_get_with_verified(&tx_hash)
-                .is_some_and(|(_, verified)| verified);
+                .is_some_and(|(entry, verified)| {
+                    verified && (Arc::ptr_eq(&entry, &tx) || entry.witnesses() == tx.witnesses())
+                });
 
             // Reject already-persisted, ledger-conflicting, or intra-proposal
             // conflicting transactions before proposing them (essential for
@@ -298,10 +353,10 @@ impl MempoolCandidateSource {
             );
             if already_on_chain || conflicts_with_ledger || conflicts_with_accepted {
                 if in_public_pool_verified {
-                    unscored_evictions.push((tx_hash, TransactionRemovalReason::NoLongerValid));
+                    unscored_evictions.push((tx, TransactionRemovalReason::NoLongerValid));
                 } else {
                     #[cfg(feature = "tee")]
-                    evicted_tee_hashes.push(tx_hash.to_array());
+                    evicted_tee.push(tx);
                 }
                 dropped_slow += 1;
                 continue;
@@ -312,16 +367,27 @@ impl MempoolCandidateSource {
                 // verification, ValidUntilBlock, fees, and sender balance via
                 // `verification_context`) for candidates not pre-verified by the
                 // public mempool (e.g. sealed TEE privacy transactions).
-                let res = verify_transaction(
-                    tx.as_ref(),
+                let full_deadline = clock() + DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
+                let res = verify_candidate(
+                    &tx,
                     settings,
                     snapshot,
-                    Some(&verification_context),
-                    &[],
+                    &verification_context,
+                    deadline.min(full_deadline),
                 );
                 if res != VerifyResult::Succeed {
+                    let timeout = res == VerifyResult::LocalFailure;
+                    if timeout && full_deadline <= deadline {
+                        firewall.record_witness_timeout(
+                            &tx,
+                            WitnessPhase::Proposal,
+                            ConsensusActor::current_time_ms(),
+                        );
+                    }
                     #[cfg(feature = "tee")]
-                    evicted_tee_hashes.push(tx_hash.to_array());
+                    if !timeout || full_deadline <= deadline {
+                        evicted_tee.push(tx);
+                    }
                     dropped_slow += 1;
                     continue;
                 }
@@ -339,8 +405,7 @@ impl MempoolCandidateSource {
                         )
                     });
                 if has_non_standard_witness {
-                    let full_deadline =
-                        now + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
+                    let full_deadline = clock() + DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
                     let res = neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_deadline(
                         tx.as_ref(),
                         settings,
@@ -355,12 +420,16 @@ impl MempoolCandidateSource {
                             // After a full local budget, free the slot so the same
                             // candidate cannot consume every subsequent proposal.
                             if full_deadline <= deadline {
+                                firewall.record_witness_timeout(
+                                    &tx,
+                                    WitnessPhase::Proposal,
+                                    ConsensusActor::current_time_ms(),
+                                );
                                 unscored_evictions
-                                    .push((tx_hash, TransactionRemovalReason::CapacityExceeded));
+                                    .push((tx, TransactionRemovalReason::CapacityExceeded));
                             }
                         } else {
-                            witness_failures
-                                .push((tx_hash, neo_system::mempool::script_sha256(tx.script())));
+                            witness_failures.push(tx);
                         }
                         dropped_slow += 1;
                         continue;
@@ -377,11 +446,14 @@ impl MempoolCandidateSource {
         if !unscored_evictions.is_empty() || !witness_failures.is_empty() {
             let mempool = self.system.mempool();
             let mut pool = mempool.lock();
-            for (tx_hash, reason) in unscored_evictions {
-                pool.evict_transaction(&tx_hash, reason);
+            // The pool was unlocked for VM work. The reviewed encoding might
+            // already have been replaced by a different witness for the same ID.
+            for (tx, reason) in unscored_evictions {
+                evict_reviewed(&mut pool, &tx, reason);
             }
-            for (tx_hash, script_hash) in witness_failures {
-                pool.evict_transaction(&tx_hash, TransactionRemovalReason::NoLongerValid);
+            for tx in witness_failures {
+                evict_reviewed(&mut pool, &tx, TransactionRemovalReason::NoLongerValid);
+                let script_hash = neo_system::mempool::script_sha256(tx.script());
                 let _ = firewall.record_script_anomaly_strike(
                     script_hash,
                     "proposal_witness_failure",
@@ -391,12 +463,16 @@ impl MempoolCandidateSource {
             }
         }
         #[cfg(feature = "tee")]
-        if !evicted_tee_hashes.is_empty()
+        if !evicted_tee.is_empty()
             && let Some(runtime) = crate::keystore::tee_integration::active_runtime()
             && runtime.privacy_enabled()
         {
-            for hash_bytes in &evicted_tee_hashes {
-                let _ = runtime.mempool.remove_transaction(hash_bytes);
+            for tx in evicted_tee {
+                if let Ok(bytes) = tx.try_to_bytes() {
+                    let _ = runtime
+                        .mempool
+                        .remove_resolved_if_unchanged(&tx.hash().to_array(), &bytes);
+                }
             }
         }
 
@@ -750,8 +826,29 @@ impl ConsensusActor {
             }
 
             if !already_verified {
-                let result =
-                    verify_transaction(tx, settings, snapshot, Some(&verification_context), &[]);
+                let result = verify_candidate(
+                    tx,
+                    settings,
+                    snapshot,
+                    &verification_context,
+                    Instant::now() + DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
+                );
+                if result == VerifyResult::LocalFailure {
+                    // A local deadline says nothing about the proposed block.
+                    // Await fresh data and let dBFT's normal timers decide.
+                    self.system.tx_firewall().record_witness_timeout(
+                        tx,
+                        WitnessPhase::Reverification,
+                        ConsensusActor::current_time_ms(),
+                    );
+                    evict_reviewed(
+                        &mut pool.lock(),
+                        tx,
+                        TransactionRemovalReason::CapacityExceeded,
+                    );
+                    missing.insert(hash);
+                    continue;
+                }
                 if result != VerifyResult::Succeed {
                     warn!(
                         target: "neo::consensus",

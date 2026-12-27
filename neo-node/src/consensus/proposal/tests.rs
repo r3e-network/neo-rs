@@ -1,5 +1,5 @@
 use super::*;
-use neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
+use neo_execution::ledger::verify_transaction;
 use neo_execution::native::{
     AccountState, GasToken, NativeContract, fungible_token::PREFIX_ACCOUNT,
 };
@@ -64,7 +64,12 @@ fn fixture_with_witness(script: Vec<u8>, admission_network: u32) -> (Arc<NeoSyst
 
 fn expired_witness(source: &mut MempoolCandidateSource, remaining: Duration) {
     let end = Instant::now();
-    let mut clock = [end - PROPOSAL_BUILD_TIME_BUDGET, end - remaining].into_iter();
+    let mut clock = [
+        end - PROPOSAL_BUILD_TIME_BUDGET,
+        end - remaining,
+        end - remaining,
+    ]
+    .into_iter();
     assert!(
         source
             .collect_candidate_hashes(1, || clock.next().unwrap())
@@ -81,6 +86,12 @@ async fn truncated_proposal_deadline_only_skips_the_current_round() {
         DEFAULT_MEMPOOL_WITNESS_TIMEOUT - Duration::from_nanos(1),
     );
     assert!(system.mempool().lock().contains_key(&tx.hash()));
+    assert!(
+        system
+            .tx_firewall()
+            .witness_bans(ConsensusActor::current_time_ms())
+            .is_empty()
+    );
     assert_eq!(source.proposal_candidate_hashes(1), vec![tx.hash()]);
     assert_no_script_strike(&system, &tx);
     system.shutdown().await.unwrap();
@@ -102,8 +113,112 @@ async fn full_witness_budget_evicts_once_without_a_script_strike() {
         *removed.lock().unwrap(),
         [TransactionRemovalReason::CapacityExceeded]
     );
-    // Local eviction is final for this pool entry. A fresh submission still
-    // gets normal admission and the same per-transaction deadline.
+    // A duplicate must be refused before repeating the same expensive work.
+    assert_eq!(
+        system.mempool().lock().try_add(
+            tx.clone(),
+            system.store_cache().data_cache(),
+            system.settings()
+        ),
+        VerifyResult::UnableToVerify
+    );
+    // The original local deadline says nothing about the application script.
+    assert_no_script_strike(&system, &tx);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_timeout_does_not_exclude_the_next_good_candidate_in_the_same_proposal() {
+    let (system, first) = fixture();
+    let mut other = first.clone();
+    other.set_nonce(first.nonce().wrapping_add(1));
+    other.set_network_fee(first.network_fee() - 1000);
+    assert_eq!(
+        system.mempool().lock().try_add(
+            other.clone(),
+            system.store_cache().data_cache(),
+            system.settings()
+        ),
+        VerifyResult::Succeed
+    );
+    let mut source = MempoolCandidateSource::new(Arc::clone(&system));
+    let now = Instant::now();
+    let mut clock = [
+        now - Duration::from_millis(100),
+        now - DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
+        now - DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
+        now,
+        now,
+    ]
+    .into_iter();
+    assert_eq!(
+        source.collect_candidate_hashes(2, || clock.next().unwrap()),
+        vec![other.hash()]
+    );
+    assert_eq!(
+        system
+            .tx_firewall()
+            .witness_bans(ConsensusActor::current_time_ms())[0]
+            .tx_hash,
+        first.hash()
+    );
+    assert_eq!(source.proposal_candidate_hashes(2), vec![other.hash()]);
+    assert!(!system.mempool().lock().contains_key(&first.hash()));
+    assert_no_script_strike(&system, &first);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unverified_candidates_obey_the_vm_budget_but_canonical_checks_remain_untimed() {
+    let (system, tx) = fixture();
+    let snapshot = system.store_cache();
+    assert_eq!(
+        verify_candidate(
+            &tx,
+            system.settings(),
+            snapshot.data_cache(),
+            &TransactionVerificationContext::new(),
+            Instant::now()
+        ),
+        VerifyResult::LocalFailure
+    );
+    assert_eq!(
+        verify_transaction(&tx, system.settings(), snapshot.data_cache(), None, &[]),
+        VerifyResult::Succeed
+    );
+    drop(snapshot);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_timeout_allows_retry_only_after_a_local_release() {
+    let (system, tx) = fixture();
+    let mut source = MempoolCandidateSource::new(system.clone());
+    assert_eq!(source.proposal_candidate_hashes(1), vec![tx.hash()]);
+    expired_witness(
+        &mut source,
+        DEFAULT_MEMPOOL_WITNESS_TIMEOUT + Duration::from_nanos(1),
+    );
+    assert!(!system.mempool().lock().contains_key(&tx.hash()));
+    let fw = system.tx_firewall();
+    let now = ConsensusActor::current_time_ms();
+    let ban = fw.witness_bans(now).pop().unwrap();
+    assert_eq!(ban.stage, "proposal");
+    assert_eq!(ban.tx_hash, tx.hash());
+    assert!(!fw.is_tx_hash_blacklisted(&tx.hash(), now));
+    // Canonical verification is independent of this node's private cooldown.
+    assert_eq!(
+        verify_transaction(
+            &tx,
+            system.settings(),
+            system.store_cache().data_cache(),
+            None,
+            &[]
+        ),
+        VerifyResult::Succeed
+    );
+    assert!(fw.release_witness_ban(&tx.hash(), ban.id, now));
+    assert!(!system.mempool().lock().contains_key(&tx.hash()));
     assert_eq!(
         system.mempool().lock().try_add(
             tx.clone(),
@@ -112,15 +227,23 @@ async fn full_witness_budget_evicts_once_without_a_script_strike() {
         ),
         VerifyResult::Succeed
     );
-    expired_witness(
-        &mut source,
-        DEFAULT_MEMPOOL_WITNESS_TIMEOUT + Duration::from_nanos(1),
-    );
-    assert_eq!(
-        *removed.lock().unwrap(),
-        [TransactionRemovalReason::CapacityExceeded; 2]
-    );
+    assert_eq!(source.proposal_candidate_hashes(1), vec![tx.hash()]);
     assert_no_script_strike(&system, &tx);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_eviction_does_not_drop_a_replacement_with_different_witnesses() {
+    let (system, tx) = fixture();
+    let mut stale = tx.clone();
+    stale.set_witnesses(vec![Witness::new()]);
+    assert_eq!(tx.hash(), stale.hash());
+    evict_reviewed(
+        &mut system.mempool().lock(),
+        &stale,
+        TransactionRemovalReason::CapacityExceeded,
+    );
+    assert!(system.mempool().lock().contains_key(&tx.hash()));
     system.shutdown().await.unwrap();
 }
 

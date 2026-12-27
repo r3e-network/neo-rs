@@ -312,7 +312,26 @@ impl TeeMempool {
 
     /// Remove a transaction from the mempool
     pub fn remove_transaction(&self, tx_hash: &[u8; 32]) -> bool {
+        self.remove_if(tx_hash, |_| true)
+    }
+
+    /// Remove only the resolved bytes inspected by a proposal worker. An N3
+    /// transaction ID alone cannot identify the reviewed witnesses.
+    pub fn remove_resolved_if_unchanged(&self, tx_hash: &[u8; 32], reviewed: &[u8]) -> bool {
+        self.remove_if(tx_hash, |entry| {
+            self.resolved_bytes(entry) == Some(reviewed)
+        })
+    }
+
+    fn remove_if(
+        &self,
+        tx_hash: &[u8; 32],
+        predicate: impl FnOnce(&TeeMempoolEntry) -> bool,
+    ) -> bool {
         let mut transactions = self.transactions.write();
+        if !transactions.get(tx_hash).is_some_and(predicate) {
+            return false;
+        }
         let mut ordered = self.ordered.write();
 
         if let Some(entry) = transactions.remove(tx_hash) {
