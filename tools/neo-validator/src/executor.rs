@@ -1,5 +1,6 @@
 //! Real neo-rs block execution and incremental state-root verification.
 
+use crate::state::VerifiedPoint;
 use crate::upstream::ExecutionReceipt;
 use anyhow::{Context, Result, bail};
 use neo_execution::ledger::ApplicationExecuted;
@@ -34,7 +35,7 @@ pub trait BlockExecutor: Send + Sync {
     /// Returns the highest persisted block height, or `None` if genesis has not run.
     fn height(&self) -> Result<Option<u32>>;
     /// Returns the latest persisted block hash and state root checkpoint, if available.
-    fn checkpoint(&self) -> Result<Option<crate::state::VerifiedPoint>>;
+    fn checkpoint(&self) -> Result<Option<VerifiedPoint>>;
     /// Executes `block` locally and returns its hash, state root, and execution receipts.
     fn execute(&self, block: Block) -> Result<ExecutionOutcome>;
 }
@@ -43,7 +44,7 @@ pub trait BlockExecutor: Send + Sync {
 pub struct NeoExecutor {
     system: Arc<NeoSystem>,
     state_handlers: Arc<StateServiceCommitHandlers>,
-    /// Set after any speculative empty-block batch failure. Physical storage may
+    /// Set after any speculative batch failure. Physical storage may
     /// still be at the pre-batch checkpoint while committed callbacks advanced
     /// process-local MPT/root state, so only a fresh executor may continue.
     poisoned: std::sync::atomic::AtomicBool,
@@ -190,92 +191,146 @@ impl NeoExecutor {
 
     fn ensure_live(&self) -> Result<()> {
         if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
-            bail!(
-                "validator executor is poisoned after an empty-block batch failure; reopen storage"
-            )
+            bail!("validator executor is poisoned after a batch failure; reopen storage")
         }
         Ok(())
     }
 
-    /// Executes a bounded run of empty blocks with one final atomic database commit.
-    /// No outcome is returned until every root record is readable from global storage.
-    pub fn execute_empty_blocks(&self, mut blocks: Vec<Block>) -> Result<Vec<ExecutionOutcome>> {
+    // The ledger persistence API accepts already validated imports. Check the
+    // boundary with durable storage here, including the first block after resume.
+    fn validate_next_block(&self, block: &Block) -> Result<()> {
+        match self.height()? {
+            None => {
+                let genesis = neo_execution::ledger::create_genesis_block(self.system.settings());
+                if block.index() != 0 || block.hash() != genesis.hash() {
+                    bail!("first block is not the configured genesis");
+                }
+            }
+            Some(height) => {
+                let expected = height.checked_add(1).context("block height overflow")?;
+                if block.index() != expected {
+                    bail!(
+                        "non-contiguous block {}; expected {expected}",
+                        block.index()
+                    );
+                }
+                let tip = LedgerContract::new()
+                    .current_hash(&self.system.store_cache())
+                    .context("failed to read current block hash")?;
+                if block.prev_hash() != &tip {
+                    bail!("block {expected} does not extend the persisted tip");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a bounded run of empty blocks and collects local receipts.
+    pub fn execute_empty_blocks(&self, blocks: Vec<Block>) -> Result<Vec<ExecutionOutcome>> {
+        if blocks.iter().any(|block| !block.transactions.is_empty()) {
+            bail!("empty-block execution requires transaction-free blocks");
+        }
+        let (points, receipts) = self.persist_batch(blocks, |blocks| {
+            let count = blocks.len();
+            let executions = self
+                .system
+                .persist_consecutive_empty_blocks_without_runtime_cache(blocks)
+                .map_err(|error| anyhow::anyhow!("neo-rs empty-block batch failed: {error}"))?;
+            if executions.len() != count {
+                bail!("empty-block batch returned the wrong receipt count");
+            }
+            Ok(executions)
+        })?;
+        Ok(points
+            .into_iter()
+            .zip(receipts)
+            .map(|(point, executed)| ExecutionOutcome {
+                block_hash: point.block_hash,
+                state_root: point.state_root,
+                executions: Some(local_receipts(&executed)),
+            })
+            .collect())
+    }
+
+    /// Replays a contiguous, possibly transaction-bearing batch through the node's
+    /// offline import path. Each point is checked against storage after commit.
+    /// This path deliberately omits receipts and is only for state-root comparisons.
+    pub fn execute_root_batch(&self, blocks: Vec<Block>) -> Result<Vec<VerifiedPoint>> {
+        let (points, ()) = self.persist_batch(blocks, |blocks| {
+            let count = blocks.len();
+            let persisted = self
+                .system
+                .persist_block_batch_arcs_without_runtime_cache(
+                    blocks.into_iter().map(Arc::new).collect(),
+                )
+                .map_err(|error| anyhow::anyhow!("neo-rs import batch failed: {error}"))?;
+            if persisted != count {
+                bail!("import batch persisted {persisted} of {count} blocks");
+            }
+            Ok(())
+        })?;
+        Ok(points)
+    }
+
+    fn persist_batch<T>(
+        &self,
+        blocks: Vec<Block>,
+        persist: impl FnOnce(Vec<Block>) -> Result<T>,
+    ) -> Result<(Vec<VerifiedPoint>, T)> {
         self.ensure_live()?;
-        if !(2..=NeoSystem::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS).contains(&blocks.len())
-            || blocks.iter().any(|block| !block.transactions.is_empty())
-        {
+        if !(2..=NeoSystem::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS).contains(&blocks.len()) {
             bail!(
-                "empty-block execution requires 2..={} transaction-free blocks",
+                "batch execution requires 2..={} blocks",
                 NeoSystem::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS
             );
         }
 
-        // Reject malformed input before starting speculative execution. These
-        // validation failures do not poison an otherwise unchanged executor.
-        let mut expected_height = match self.height()? {
-            Some(height) => height
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("block height overflow"))?,
-            None => 0,
-        };
-        let mut previous_hash = None;
-        let mut block_hashes = Vec::with_capacity(blocks.len());
-        for block in &mut blocks {
-            if block.index() != expected_height {
-                bail!(
-                    "non-contiguous empty block {}; expected {expected_height}",
-                    block.index()
-                );
-            }
-            if previous_hash
-                .as_ref()
-                .is_some_and(|hash| block.prev_hash() != hash)
+        // Input errors precede speculation and leave the executor usable.
+        self.validate_next_block(&blocks[0])?;
+        for pair in blocks.windows(2) {
+            if pair[0].index().checked_add(1) != Some(pair[1].index())
+                || pair[1].prev_hash() != &pair[0].hash()
             {
-                bail!(
-                    "empty block {} does not extend its predecessor",
-                    block.index()
-                );
+                bail!("block {} does not extend its predecessor", pair[1].index());
             }
-            expected_height = expected_height
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("block height overflow"))?;
-            previous_hash = Some(block.hash());
-            block_hashes.push(previous_hash.expect("hash was just assigned"));
         }
-
+        let expected: Vec<_> = blocks
+            .iter()
+            .map(|block| (block.index(), block.hash()))
+            .collect();
         let result = (|| {
-            let executions = self
-                .system
-                .persist_consecutive_empty_blocks_without_runtime_cache(blocks.clone())
-                .map_err(|error| anyhow::anyhow!("neo-rs empty-block batch failed: {error}"))?;
-            if executions.len() != blocks.len() {
-                bail!("empty-block batch returned the wrong receipt count");
+            let output = persist(blocks)?;
+            if self.height()? != expected.last().map(|(height, _)| *height) {
+                bail!("batch did not advance persistent height to its final block");
             }
-            if self.height()? != blocks.last().map(neo_execution::ledger::Block::index) {
-                bail!("empty-block batch did not advance persistent height to its final block");
-            }
-
-            let mut outcomes = Vec::with_capacity(blocks.len());
-            for ((block, block_hash), executed) in blocks.iter().zip(block_hashes).zip(executions) {
+            let cache = self.system.store_cache();
+            let ledger = LedgerContract::new();
+            let mut points = Vec::with_capacity(expected.len());
+            for (height, block_hash) in expected {
+                if ledger
+                    .get_block_hash_by_index(&cache, height)
+                    .with_context(|| format!("failed to read persisted block hash at {height}"))?
+                    != Some(block_hash)
+                {
+                    bail!("batch persisted an unexpected block hash at {height}");
+                }
                 let state_root = self
                     .state_handlers
-                    .get_state_root(block.index())
+                    .get_state_root(height)
                     .map(|root| root.root_hash)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("empty-block batch did not persist root {}", block.index())
-                    })?;
-                outcomes.push(ExecutionOutcome {
+                    .with_context(|| format!("batch did not persist root {height}"))?;
+                points.push(VerifiedPoint {
+                    height,
                     block_hash,
                     state_root,
-                    executions: Some(local_receipts(&executed)),
                 });
             }
             if self.state_handlers.current_root_hash()
-                != outcomes.last().map(|outcome| outcome.state_root)
+                != points.last().map(|point| point.state_root)
             {
-                bail!("empty-block batch final in-memory and persisted roots differ");
+                bail!("batch final in-memory and persisted roots differ");
             }
-            Ok(outcomes)
+            Ok((points, output))
         })();
         if result.is_err() {
             self.poisoned
@@ -379,7 +434,7 @@ impl BlockExecutor for NeoExecutor {
             .map_err(|error| anyhow::anyhow!("failed to read validator height: {error}"))
     }
 
-    fn checkpoint(&self) -> Result<Option<crate::state::VerifiedPoint>> {
+    fn checkpoint(&self) -> Result<Option<VerifiedPoint>> {
         let Some(height) = self.height()? else {
             return Ok(None);
         };
@@ -393,7 +448,7 @@ impl BlockExecutor for NeoExecutor {
             .get_state_root(height)
             .map(|root| root.root_hash)
             .ok_or_else(|| anyhow::anyhow!("checkpoint state root is missing"))?;
-        Ok(Some(crate::state::VerifiedPoint {
+        Ok(Some(VerifiedPoint {
             height,
             block_hash: block.hash(),
             state_root,
@@ -416,15 +471,7 @@ impl BlockExecutor for NeoExecutor {
             }
             None
         } else {
-            let expected = match self.height()? {
-                Some(index) => index
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("block height overflow"))?,
-                None => 0,
-            };
-            if height != expected {
-                bail!("non-contiguous block {height}; expected {expected}");
-            }
+            self.validate_next_block(&block)?;
             let executed = self
                 .system
                 .persist_block_without_runtime_cache(block)

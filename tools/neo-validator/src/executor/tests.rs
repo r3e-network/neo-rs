@@ -1,6 +1,57 @@
 use super::*;
 use neo_storage::persistence::providers::memory_store_provider::MemoryStoreProvider;
 
+fn next_block(parent: &Block) -> Block {
+    let mut header = neo_protocol::payloads::Header::new();
+    header.set_index(parent.index() + 1);
+    header.set_prev_hash(parent.hash());
+    header.set_timestamp(parent.header.timestamp() + 1_000);
+    header.set_next_consensus(*parent.header.next_consensus());
+    Block {
+        header,
+        transactions: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_rejects_a_disconnected_first_block_before_speculation() {
+    let settings = ProtocolSettings::default();
+    let genesis = neo_execution::ledger::create_genesis_block(&settings);
+    let temp = tempfile::tempdir().unwrap();
+    let executor = NeoExecutor::open_with_provider(
+        settings,
+        Arc::new(MemoryStoreProvider::new()),
+        temp.path(),
+    )
+    .unwrap();
+    let mut wrong_genesis = genesis.clone();
+    wrong_genesis.header.set_timestamp(genesis.timestamp() + 1);
+    assert!(executor.execute(wrong_genesis).is_err());
+    assert_eq!(executor.checkpoint().unwrap(), None);
+    executor.execute(genesis.clone()).unwrap();
+    let checkpoint = executor.checkpoint().unwrap();
+
+    let first = next_block(&genesis);
+    let mut disconnected = first.clone();
+    disconnected.header.set_prev_hash(UInt256::zero());
+    let pair = vec![disconnected.clone(), next_block(&disconnected)];
+    assert!(executor.execute(disconnected).is_err());
+    assert!(executor.execute_empty_blocks(pair.clone()).is_err());
+    assert!(executor.execute_root_batch(pair).is_err());
+
+    let mut second = next_block(&first);
+    second.header.set_prev_hash(genesis.hash());
+    assert!(
+        executor
+            .execute_root_batch(vec![first.clone(), second])
+            .is_err()
+    );
+    assert!(executor.execute_root_batch(vec![first.clone()]).is_err());
+    assert_eq!(executor.checkpoint().unwrap(), checkpoint);
+    executor.execute(first).unwrap();
+    executor.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn real_genesis_execution_is_persistent_and_idempotent() {
     let settings = ProtocolSettings::default();
