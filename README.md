@@ -178,6 +178,9 @@ cargo build --release --locked -p neo-node --features full,ai-first,tee
 ### Running a Node
 
 #### Simple Usage
+
+Use one launch command at a time. The examples assume `neo-node` is on your `PATH`. For a local build, use `./target/release/neo-node` or `.\target\release\neo-node.exe` in PowerShell.
+
 ```bash
 # MainNet node (built-in profile)
 neo-node --network mainnet
@@ -185,9 +188,33 @@ neo-node --network mainnet
 # TestNet node
 neo-node --network testnet
 
+# Inspect deployment profiles without starting a node
+neo-node roles
+neo-node --role exchange --show-role
+
+# Local private N3 network, optional management console and read-only explorer
+neo-node devnet --nodes 4 --web --explorer
+
+# Opt in to supervised release checks and automatic updates
+neo-node --network testnet --autoupgrade --upgrade-dir ./upgrades
+
+# Local read-only Agent on 127.0.0.1:49342 (prepare a private token file first)
+neo-node --network testnet --agent --agent-token-file /run/secrets/neo-read
+
 # Or run with a custom TOML config and validate it before starting
 neo-node --config config/config.example.toml --check-config
 ```
+
+The [management console](docs/admin-console.md) starts only with `--web`.
+The [block explorer](docs/DEVNET.md) has its own `--explorer` switch. For a
+single-node or seven-validator private network, change `--nodes` to `1` or `7`.
+
+Native archives include five read-only [Agent clients](docs/AGENT_GUIDE.md)
+for monitoring, consensus, receipts, deposits and Council review. The separate
+[exchange outbox](docs/EXCHANGE_INTEGRATION.md) persists verified candidates
+and can deliver webhooks. Run `python3 -B scripts/agent_monitor.py --help` in
+the extracted directory. These scripts use the Python standard library.
+The `mcp` subcommand also works without Python.
 
 #### Advanced Usage
 ```bash
@@ -255,7 +282,14 @@ what is trusted and how to embed the module.
 | [Plugin System](./docs/PLUGIN_SYSTEM.md) | Plugin architecture and adding new services |
 | [CLI Usage](./docs/CLI_USAGE.md) | `neo-node` subcommands, flags, TEE modes, and RPC queries |
 | [Deployment](./docs/DEPLOYMENT.md) | Production deployment guide |
-| [Zero-Downtime Upgrades](./docs/UPGRADE_GUIDE.md) | `neo-node upgrade`, `--supervise` height-triggered live swap + canary rollback, and dual-node rolling upgrades |
+| [Node upgrades](./docs/UPGRADE_GUIDE.md) | `--autoupgrade` for official stable releases, `--supervise` for staged swaps and canary rollback, and rolling upgrades |
+| [Node roles](./docs/NODE_ROLES.md) | Role defaults, election and designation requirements, and NeoFS storage |
+| [System integration](./docs/SYSTEM_INTEGRATION.md) | Service plans, installation, health checks and deployment |
+| [Private network](./docs/DEVNET.md) | Local 1, 4 and 7 validator networks, the management console and block explorer |
+| [Administration](./docs/admin-console.md) | Access policy, key configuration, transaction review and operator controls |
+| [Council transactions](./docs/COUNCIL.md) | Manual transaction import, Neo3Scan proposals, local review, AI analysis and signature handoff |
+| [Exchange integration](./docs/EXCHANGE_INTEGRATION.md) | Deposit scans, receipt checks, durable outbox and webhook delivery |
+| [Agent access](./docs/AGENT_GUIDE.md) | Local MCP over HTTP or stdio, read-only monitoring, exchange reconciliation and restricted operations |
 | [Exchange Custody Deployment](./docs/EXCHANGE_DEPLOYMENT.md) | Active-active dual-node HA exchange custody blueprint, `--rpc-exchange`, DEPOSafe deposit scan, PoR reconciliation |
 | [Operations](./docs/OPERATIONS.md) | Day-to-day operations and maintenance |
 | [Light Client](./docs/light-client.md) | Neo light client in the browser (`neo-light-client`, `neo-web`): what it verifies, the RPC peer, embedding |
@@ -456,13 +490,16 @@ Environment overrides:
 - `/live` is the liveness probe (always 200 while the process runs); `/healthz` (alias `/readyz`) is readiness and answers 503 while the header lag is over the limit.
 - `/metrics` in Prometheus text format is served on the same listener; the same listener is opened by `[telemetry.metrics] enabled = true` in the profile (default port 9090, loopback).
 - A ready-made Prometheus/Alertmanager/Grafana stack lives in `monitoring/` (see [Monitoring](docs/MONITORING.md)).
-- `NEO_ADMIN_PORT` starts the web admin console ([docs/admin-console.md](docs/admin-console.md)), `NEO_ADMIN_TOKEN` sets its bearer token (at least 16 characters).
+- Only `--web` starts the [management console](docs/admin-console.md). `NEO_ADMIN_PORT` changes its port. Use `--admin-token-file` to supply a persistent login token.
+- With `--role council --web`, [Council members and observers](docs/COUNCIL.md) can review a pasted N3 transaction or load proposals from Neo3Scan. Review local governance effects and optionally request AI suggestions before signing. Signing requires `--admin-signing`, a dedicated account and a fresh second factor. The console returns a copyable transaction without broadcasting it.
+- On any N3 node, use the [pool inspector](docs/COUNCIL.md#mempool-review) or [read-only Agent](docs/AGENT_GUIDE.md#council-review) to review a fully signed local Council transaction. The hash and witness revision must still match.
+- `--explorer` starts the read-only block explorer independently. When both interfaces run, the console links to the transaction or common block on that network. See [node roles](docs/NODE_ROLES.md) and [private networks with 1, 4 or 7 validators](docs/DEVNET.md).
 - `NEO_BACKUP_DIR` writes a consistent storage backup (MDBX + StaticFiles snapshot of every open store) into that new directory and exits.
 
 Hardened & exchange RPC presets:
 
 - Use `--rpc-hardened` (or set via CLI) to disable CORS, require auth, and disable `openwallet`, `closewallet`, `listplugins`, `dumpprivkey`, `importprivkey`, `getnewaddress`, `getwalletbalance`, `getwalletunclaimedgas`, `listaddress`, `sendfrom`, `sendtoaddress`, `sendmany`, `canceltransaction`, `sendrawtransaction`, and `startconsensus` by default; combine with `NEO_RPC_USER/NEO_RPC_PASS`.
-- For self-hosted **exchange custody nodes** (internal deposit scanning + offline HSM/MPC withdrawal relay), use `--rpc-exchange` + `--rpc-allowed-ips` (or `neo-node init --role exchange`) with PEM client-CA mTLS, indexer-aware fail-closed `/healthz`, atomic `HALT`-only `/api/v1/blocks/{id}/transfers`, unified `/api/v1/transactions/{hash}/status`, and `[mempool] rebroadcast_interval_secs`. See [docs/EXCHANGE_DEPLOYMENT.md](docs/EXCHANGE_DEPLOYMENT.md) and [`deployment/exchange/`](deployment/exchange/).
+- For self-hosted **exchange custody nodes** (internal deposit scanning + offline HSM/MPC withdrawal relay), use `--role exchange` or `neo-node init --role exchange`. This enables the required indexes and checks their progress. The standalone `--rpc-exchange` option only restricts RPC methods. See [docs/EXCHANGE_DEPLOYMENT.md](docs/EXCHANGE_DEPLOYMENT.md) and [`deployment/exchange/`](deployment/exchange/) for authentication, allowed IPs, mTLS, readiness, deposit scans and rebroadcast settings.
 
 Example hardened run:
 
@@ -479,11 +516,13 @@ Build an image and run on TestNet with a persistent data volume:
 ```bash
 docker build -t neo-rs .
 docker run -d --name neo-node \
-  -p 20332:20332 -p 20333:20333 \
-  -v $(pwd)/data:/data \
+  -p 20333:20333 \
+  -v neo-testnet-data:/data \
   -e NEO_NETWORK=testnet \
   neo-rs
 ```
+
+This publishes only the TestNet P2P port. See the [Docker deployment guide](docs/DEPLOYMENT.md) for authenticated RPC access.
 
 Key environment knobs:
 
@@ -573,9 +612,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Configuration
 
 - Built-in golden profiles: `--network mainnet` and `--network testnet` work with zero config files.
-- `config/config.example.toml`: canonical starter override template, or generate a role-tailored config with `neo-node init --role <full|rpc|validator|archive|exchange|dev> --output config.toml`.
+- Use `config/config.example.toml` as a starter template or run `neo-node roles` and `neo-node init --role <role> --output config.toml`. The [role guide](docs/NODE_ROLES.md) covers `full`, `rpc`, `exchange`, `archive`, `candidate`, `consensus` (alias `validator`), `council` (alias `committee`), `oracle`, `state-validator`, `neofs` and `dev`.
 - `NEO_PLUGINS_DIR`: set this env var to move plugin state/config to a writable, persistent path.
-- Config files are strict (`deny_unknown_fields`): unknown keys/tables fail parsing. Supported sections include `[network]`, `[p2p]`, `[storage]`, `[execution]`, `[blockchain]`, `[mempool]`, `[rpc]`, `[state_service]`, `[application_logs]`, `[tokens_tracker]`, `[state_reads]`, `[dbft]` / `[dbft.remote_signer]`, `[privacy]`, `[fast_sync]`, `[neofs_sync]`, `[oracle]`, `[telemetry.metrics]`, `[diagnostics]`, `[logging]`, and `[unlock_wallet]`.
+- Config files reject unknown keys and tables (`deny_unknown_fields`). Supported sections include `[network]`, `[p2p]`, `[storage]`, `[execution]`, `[blockchain]`, `[mempool]`, `[rpc]`, `[state_service]`, `[application_logs]`, `[tokens_tracker]`, `[state_reads]`, `[dbft]` / `[dbft.remote_signer]`, `[privacy]`, `[fast_sync]`, `[neofs_sync]`, `[neofs_node]`, `[oracle_service]`, `[signer_service]`, `[telemetry.metrics]`, `[diagnostics]`, `[logging]`, and `[unlock_wallet]`.
 - Validate configs without starting the node via `neo-node --check-config --config <path>`.
 - Logging defaults to `/data/Logs/neo-node.log` in Docker and can be moved via `[logging] path`.
 - See `docs/RPC_HARDENING.md` for reverse-proxy and RPC security guidance.

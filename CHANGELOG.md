@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Node operations
+
+- Added [deployment roles](docs/NODE_ROLES.md) for exchanges, validators, candidates, council, Oracle, state voting, archive, RPC, development and NeoFS storage alongside the full node. NeoFS storage uses a separately installed native node.
+- Added [one-, four- and seven-member private networks](docs/DEVNET.md) and independent `--web`, `--explorer` and `--agent` switches. The [console](docs/admin-console.md) connects live role checks, local pool review, optional AI guidance, account selection and per-operation authentication.
+- Added [Council governance](docs/COUNCIL.md) with N3 transaction import, Neo3Scan lookup, local simulation, optional AI review and manual multisignature handoff. Signing, returning a signature to a site and on-chain confirmation are separate steps.
+- Added [service management](docs/SYSTEM_INTEGRATION.md), [Agent clients](docs/AGENT_GUIDE.md) and [opt-in upgrades](docs/UPGRADE_GUIDE.md). The control token has separate permissions. The read-only clients can check validator rounds, worker readiness, transaction outcomes and deposit evidence.
+
+### Correctness and compatibility
+
+- Fixed snapshot isolation, replay and recovery boundaries, hardfork-specific persistence and transaction tracking. See the [review and validation limits](docs/OPTIMIZATION_REVIEW.md).
+- Aligned exchange, Web and Agent results with committed transaction state. A conflicting execution record cannot establish a successful deposit. Reads leave pending transaction tracking intact.
+- The root [container entrypoint](docs/DEPLOYMENT.md) honors network, storage and backend declarations and rejects conflicting explicit networks. Verify the old volume path and `network.meta` before upgrading an existing deployment.
+
 ## [1.2.0] - 2026-12-25
 
 **Full-Stack Release Optimizations, Verifiable Stateful Fast Sync (`NCSP v3`), Bounded `TokensTracker` History & Deep Neo C# `v3.11.6` RPC/Indexer Parity** — Delivers verified full-stack speedups across primitives, cryptography, MPT/MDBX storage, NeoVM/execution, P2P, and direct raw-JSON RPC (**468 Release ABBA runs, 100% checksum parity**), introduces zero-trust verifiable stateful fast sync (**`NCSP v3`**) and per-account transfer retention caps (`max_transfers_per_account`), and closes deep Neo C# `v3.11.6` RPC, wallet, indexer, reliability, and reader-isolation edge cases.
