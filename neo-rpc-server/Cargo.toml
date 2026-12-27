@@ -92,6 +92,10 @@ toml_edit = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
+ipnet = { version = "2.12", optional = true }
+qrcode = { version = "0.14", default-features = false, optional = true }
+totp-rs = { version = "6.0", default-features = false, features = ["alloc", "otpauth", "zeroize"], optional = true }
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
@@ -105,7 +109,8 @@ rcgen = "0.12"
 
 [features]
 default = []
-admin = ["dep:toml", "dep:toml_edit", "dep:sha2", "dep:subtle", "dep:hex"]
+admin = ["axum/query", "neo-system/quarantine", "dep:toml", "dep:toml_edit", "dep:sha2", "dep:subtle", "dep:hex",
+    "dep:ipnet", "dep:qrcode", "dep:totp-rs", "dep:tempfile"]
 mcp = []
 
 [lints]

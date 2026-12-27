@@ -27,7 +27,7 @@ mdbx = ["neo-storage/mdbx"]
 sqlite-wallet = ["neo-wallets/sqlite"]
 exex-wasm = ["neo-system/exex-wasm"]
 tss = ["neo-keystore/signer-server", "neo-keystore/tss"]
-admin = ["neo-rpc-server/admin"]
+admin = ["neo-rpc-server/admin", "dep:nix", "dep:neo-neofs", "neo-neofs/neofs-grpc"]
 mcp = ["neo-rpc-server/mcp"]
 # Opt-in AI diagnostics runtime and mempool sender quarantine integration.
 ai-diagnostics = ["dep:neo-probe", "neo-system/quarantine"]
@@ -109,6 +109,8 @@ rand = { workspace = true, features = ["std", "getrandom"] }
 
 # CLI and configuration
 clap = { workspace = true, features = ["derive"] }
+semver = "1.0"
+tempfile.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls"] }
@@ -153,7 +155,12 @@ dashmap = { workspace = true }
 # Tracing layers of `profiling-full`
 tracing-flame = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# Forward shutdown to the native NeoFS process when the console supervises it.
+nix = { version = "0.32", features = ["signal"], optional = true }
+
 [target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_ProcessStatus",
@@ -161,12 +168,15 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# Exercise sampler rescheduling against Tokio's virtual clock.
+tokio = { workspace = true, features = ["test-util"] }
+# Private-network acceptance test enrolls a disposable authenticator.
+totp-rs = { version = "6.0", default-features = false, features = ["alloc", "otpauth", "zeroize"] }
 # Test-only: the `tee` suites initialise the neo-tee enclave on the software
 # sealing key. This must stay a dev-dependency so the feature never reaches a
 # non-test build (resolver 2 does not unify dev-dependency features into
 # normal builds).
 neo-keystore = { workspace = true, features = ["tee", "tee-sgx-sim"] }
-tempfile.workspace = true
 sha2 = { workspace = true }
 toml.workspace = true
 
