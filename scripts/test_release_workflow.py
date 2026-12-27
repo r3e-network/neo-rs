@@ -1,0 +1,273 @@
+"""Run release.yml's Bash steps offline with fake GitHub and Cargo responses."""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import textwrap
+import unittest
+import zipfile
+from pathlib import Path
+
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+BASH = "bash"
+if os.name == "nt":
+    BASH = str(Path(shutil.which("git")).parents[1] / "bin/bash.exe")
+TAG = "v1.2.3"
+RESOLVE = "Resolve release tag and checkout ref"
+VERSION = "Match the tag to the neo-node package before building any assets"
+PACKAGE = "Package release archive and SHA-256"
+BUNDLE = "Bundle installer scripts and generate unified SHA256SUMS.txt"
+UPLOAD = "Upload assets to GitHub Release"
+
+# Bash functions take precedence over any installed gh or cargo. jq and
+# sha256sum are the local tools used by the Ubuntu release runner.
+SHIMS = r"""
+if [[ "$OSTYPE" == msys* ]]; then jq() { command jq -b "$@"; }; fi
+cargo() {
+  [[ "$1" == metadata ]] || return 1
+  printf '{"packages":[{"name":"neo-node","version":"%s"}]}\n' "$VERSION"
+}
+gh() {
+  echo "$*" >> calls
+  case "$1 $2 $3" in
+    "api --paginate "*)
+      if [[ "${4:-}" == --jq ]]; then jq -r "$5" <<< "$RELEASES"; else printf '%s\n' "$RELEASES"; fi
+      ;;
+    "api --method POST") echo "${POST_ID:-17}" ;;
+    "release upload "*) [[ "$FAIL_AT" != upload ]] ;;
+    "api --method PATCH")
+      [[ "$FAIL_AT" != patch ]] || return 1
+      printf '{"draft":%s,"tag_name":"%s","name":"neo-rs %s"}\n' "$STILL_DRAFT" "$TAG" "$TAG"
+      ;;
+    *) return 1 ;;
+  esac
+}
+"""
+
+
+class ReleaseWorkflow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "release-assets").mkdir()
+
+    def step(self, name, *, success=True, **overrides):
+        yaml = WORKFLOW.read_text(encoding="utf-8")
+        tail = yaml.split(f"- name: {name}\n", 1)[1].split("        run: |\n", 1)[1]
+        script = textwrap.dedent(re.split(r"\n {0,9}\S", tail, maxsplit=1)[0])
+        env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+        env.update(TAG=TAG, TAG_INPUT="", GITHUB_REF=f"refs/tags/{TAG}", GITHUB_SHA="abcdef123",
+                   GITHUB_OUTPUT="outputs", GITHUB_REPOSITORY="test/repo", GITHUB_EVENT_NAME="push",
+                   GITHUB_RUN_ID="321", GITHUB_RUN_ATTEMPT="1", VERSION="1.2.3", PRERELEASE="false",
+                   REGISTRY="registry.local", IMAGE_NAME="sample/neo-rs", RELEASE_TAG=TAG,
+                   PUBLISH_RELEASE="true", RELEASES="[]", FAIL_AT="", STILL_DRAFT="false")
+        env.update(overrides)
+        result = self.root / ("calls" if name == UPLOAD else "outputs")
+        result.unlink(missing_ok=True)
+        proc = subprocess.run([BASH, "--noprofile", "--norc", "-c", SHIMS + script],
+                              cwd=self.root, env=env, text=True, capture_output=True,
+                              # This step also launches the native PowerShell ZIP writer on Windows.
+                              timeout=240 if os.name == "nt" and name == PACKAGE else 90)
+        self.assertEqual(proc.returncode == 0, success, (name, overrides, proc.stdout, proc.stderr))
+        return result.read_text(encoding="utf-8") if result.exists() else ""
+
+    def test_release_tag_and_package_version(self):
+        for tag in ["V1.2.3", "1.2.3", "v1.2", "v01.2.3", "v1.2.3-01", "v1.2.3\nx=y", "v1.2.3/x"]:
+            self.assertEqual(self.step(RESOLVE, TAG_INPUT=tag, success=False), "")
+        self.assertEqual(self.step(RESOLVE, GITHUB_REF="refs/tags/vbad", success=False), "")
+        self.assertIn("publish_release=false", self.step(RESOLVE, GITHUB_REF="refs/heads/dev"))
+        self.assertIn(f"checkout_ref=refs/tags/{TAG}", self.step(RESOLVE))
+        longest = TAG + "+" + "x" * 57
+        self.assertIn(f"release_tag={longest}", self.step(RESOLVE, TAG_INPUT=longest))
+        self.assertEqual(self.step(RESOLVE, TAG_INPUT=longest + "x", success=False), "")
+        self.assertIn("prerelease=false", self.step(VERSION))
+        self.assertEqual(self.step(VERSION, VERSION="1.2.4", success=False), "")
+        version = "1.2.3-rc.2+test.0001"
+        self.assertIn(f"release_tag=v{version}", self.step(RESOLVE, TAG_INPUT=f"v{version}"))
+        self.assertIn("prerelease=true", self.step(VERSION, TAG=f"v{version}", VERSION=version))
+
+    def test_only_stable_push_moves_latest_image(self):
+        step = "Prepare tags"
+        image = "registry.local/sample/neo-rs:"
+        self.assertEqual(self.step(step), f"tags={image}{TAG},{image}latest\n")
+        self.assertEqual(self.step(step, PRERELEASE="true", RELEASE_TAG="v1.2.3-rc.1+x"),
+                         f"tags={image}v1.2.3-rc.1_x\n")
+        manual = {"GITHUB_EVENT_NAME": "workflow_dispatch"}
+        self.assertEqual(self.step(step, **manual), f"tags={image}{TAG}\n")
+        dev = {**manual, "PUBLISH_RELEASE": "false", "RELEASE_TAG": "dev-abcdef1"}
+        self.assertEqual(self.step(step, **dev), f"tags={image}dev-abcdef1\n")
+        self.assertEqual(self.step(step, **dev, TAG_INPUT="lab.1"), f"tags={image}lab.1\n")
+        for tag in ("latest", "-test", "bad repo", "a,b", "a\nb", "x" * 129):
+            self.assertEqual(self.step(step, **dev, TAG_INPUT=tag, success=False), "")
+        self.step(step, **manual, TAG_INPUT="latest", success=False)
+        self.step(step, TAG_INPUT="latest", PRERELEASE="true", success=False)
+
+    def test_native_package_includes_standalone_agent_clients(self):
+        # Exercise the actual native archive command with disposable binaries.
+        # Only copy listed public files from the checkout into the isolated staging area.
+        windows = os.name == "nt"
+        target = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-gnu"
+        archive, ext = ("zip", ".exe") if windows else ("tar.gz", "")
+        pkg = f"neo-rs-{TAG}-{target}"
+        src = WORKFLOW.parents[2]
+        docs = ["AGENT_GUIDE", "NODE_ROLES", "EXCHANGE_DEPLOYMENT", "UPGRADE_GUIDE",
+                "CLI_USAGE", "DEVNET", "admin-console", "SYSTEM_INTEGRATION",
+                "EXCHANGE_INTEGRATION", "DEPLOYMENT", "COUNCIL", "RPC_HARDENING",
+                "fast-sync", "ncsp-v3", "ncsp-modules", "ncsp-signing", "OPERATIONS", "MONITORING"]
+        clients = [f"scripts/agent_{name}.py" for name in ("monitor", "consensus", "receipt", "scan", "outbox", "council")]
+        assets = ["config/config.example.toml", "config/mainnet-full-validation.toml",
+                  "LICENSE", "README.md", *clients,
+                  "scripts/backup-rocksdb.sh", "scripts/restore-backup.sh",
+                  "deployment/windows/install-service.ps1", "deployment/systemd/neo-node.service",
+                  "scripts/rolling-upgrade.sh", "deployment/neofs/neofs-storage.toml",
+                  *(f"docs/{name}.md" for name in docs),
+                  "deployment/k8s/README.md", "deployment/k8s/config.toml",
+                  *(f"deployment/k8s/{name}.yaml" for name in
+                    ("kustomization", "service", "single-node", "statefulset")),
+                  "deployment/exchange/.env.example", "deployment/exchange/.gitignore",
+                  "deployment/exchange/compose.monitoring.yml", "deployment/exchange/docker-compose.yml",
+                  "deployment/exchange/compose.agent.yml",
+                  "deployment/exchange/exchange.toml", "deployment/exchange/monitoring/alerts.yml",
+                  "deployment/exchange/monitoring/README.md", "deployment/exchange/monitoring/alerts.test.yml",
+                  "deployment/exchange/monitoring/prometheus.yml",
+                  "deployment/exchange/monitoring/dashboards/exchange.json",
+                  "monitoring/grafana/datasources.yml", "monitoring/grafana/dashboards.yml", "docs/METRICS.md"]
+        # Compare the archive with the exact bytes supplied to the workflow.
+        # The checkout may change while the archive and checksums are built.
+        inputs = {name: (src / name).read_bytes() for name in assets}
+        for path, contents in inputs.items():
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_bytes(contents)
+        binaries = self.root / "target" / target / "release"
+        binaries.mkdir(parents=True)
+        for name in ["neo-node", "neo-anvil", "neo-validator"]:
+            (binaries / (name + ext)).write_bytes(b"fixture")
+        (self.root / "scripts/ignore.py").write_bytes(b"not for distribution")
+        (self.root / "deployment/neofs/neofs-wallet.json").write_text("local wallet fixture")
+        (self.root / "deployment/neofs/local-storage.toml").write_text("local config fixture")
+        extra = self.root / "deployment/exchange"
+        (extra / "secrets").mkdir()
+        for credential in ["rpc_pass", "rpc-a.pem", "rpc-b.pem", "grafana_admin_password",
+                           "agent-a.token", "agent-b.token"]:
+            (extra / "secrets" / credential).write_text("fixture only")
+        (extra / ".env").write_text("fixture only")
+        self.step(PACKAGE, TARGET=target, ARCHIVE=archive,
+                  RUNNER_OS="Windows" if windows else "Linux", EXT=ext)
+        path = self.root / "dist" / f"{pkg}.{archive}"
+        digest, filename = path.with_name(path.name + ".sha256").read_text().split()
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+        self.assertIn(filename, (path.name, "*" + path.name))
+        if windows:
+            with zipfile.ZipFile(path) as z:
+                files = {k.replace("\\", "/"): z.read(k) for k in z.namelist() if not k.endswith("/")}
+        else:
+            with tarfile.open(path) as t:
+                files = {k.name: t.extractfile(k).read() for k in t if k.isfile()}
+        self.assertEqual(set(files), {f"{pkg}/{path}" for path in
+                                      [*assets, *[f"{name}{ext}" for name in ("neo-node", "neo-anvil", "neo-validator")]]})
+        standalone = self.root / "extracted"
+        (standalone / "scripts").mkdir(parents=True)
+        for name in assets:
+            self.assertIn(f"{pkg}/{name}", list(files))
+            self.assertEqual(files[f"{pkg}/{name}"], inputs[name], name)
+            if name in clients or name.endswith(".sh"):
+                (standalone / name).write_bytes(files[f"{pkg}/{name}"])
+        for script in ("backup-rocksdb.sh", "restore-backup.sh"):
+            result = subprocess.run([BASH, "scripts/" + script, "--help"], cwd=standalone,
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"--help", result.stdout)
+        for client in clients:
+            command = ["sync"] if client.endswith("agent_outbox.py") else []
+            proc = subprocess.run([sys.executable, "-E", "-B", client, *command, "--help"], cwd=standalone,
+                                  capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(b"--network-magic", proc.stdout)
+
+    def write_release_archives(self):
+        targets = ["x86_64-unknown-linux-gnu.tar.gz", "aarch64-unknown-linux-gnu.tar.gz",
+                   "x86_64-apple-darwin.tar.gz", "aarch64-apple-darwin.tar.gz",
+                   "x86_64-pc-windows-msvc.zip", "wasm32-web-light-client.tar.gz",
+                   "wasm32-web-light-client.zip"]
+        assets = self.root / "release-assets"
+        for target in targets:
+            name = f"neo-rs-{TAG}-{target}"
+            data = name.encode()
+            (assets / name).write_bytes(data)
+            # Git Bash normally writes a binary marker for the Windows ZIP.
+            marker = "*" if "windows" in target else " "
+            (assets / f"{name}.sha256").write_bytes(
+                f"{hashlib.sha256(data).hexdigest()} {marker}{name}\n".encode()
+            )
+        return assets, targets
+
+    def test_all_platforms_and_browser_archives_required(self):
+        assets, targets = self.write_release_archives()
+        self.step(BUNDLE)
+        self.assertEqual(len((assets / "SHA256SUMS.txt").read_text().splitlines()), len(targets))
+        (assets / f"neo-rs-{TAG}-{targets[0]}").write_bytes(b"changed")
+        self.step(BUNDLE, success=False)
+        (assets / f"neo-rs-{TAG}-{targets[0]}").unlink()
+        self.step(BUNDLE, success=False)
+
+    def test_bundle_requires_one_matching_checksum_per_archive(self):
+        assets, _ = self.write_release_archives()
+        first, second = sorted(assets.glob("*.sha256"))[:2]
+        correct = first.read_bytes()
+        for invalid in [second.read_bytes(), correct + second.read_bytes()]:
+            with self.subTest(lines=invalid.count(b"\n")):
+                first.write_bytes(invalid)
+                self.step(BUNDLE, success=False)
+        first.write_bytes(correct)
+        self.step(BUNDLE)
+
+    def test_fresh_prerelease_requires_successful_upload_and_publication(self):
+        calls = self.step(UPLOAD, TAG="v1.2.3-rc.1", PRERELEASE="true")
+        self.assertIn("draft=true -F prerelease=true", calls)
+        self.assertIn("make_latest=false", calls)
+        self.assertLess(calls.index("POST"), calls.index("release upload"))
+        self.assertLess(calls.index("release upload"), calls.index("PATCH"))
+        self.assertNotIn("release upload", self.step(UPLOAD, POST_ID="null", success=False))
+
+    def test_failed_publish_resumes_only_its_own_draft(self):
+        title = f"neo-rs {TAG} (run 321)"
+        for fail in ("upload", "patch"):
+            calls = self.step(UPLOAD, FAIL_AT=fail, success=False)
+            self.assertIn(f"name={title}", calls)
+            self.assertEqual("PATCH" in calls, fail == "patch")
+        draft = json.dumps([{"tag_name": TAG, "draft": True, "name": title, "id": 17}])
+        self.step(UPLOAD, RELEASES=draft, success=False)
+        retry = dict(RELEASES="[]\n" + draft, GITHUB_RUN_ATTEMPT="2")
+        calls = self.step(UPLOAD, **retry)
+        self.assertNotIn("POST", calls)
+        self.assertIn("--clobber", calls)
+        self.assertLess(calls.index("release upload"), calls.index("PATCH"))
+        self.assertIn(f"releases/17 -f name=neo-rs {TAG} -F draft=false", calls)
+        self.assertIn("make_latest=true", calls)
+        self.assertIn("make_latest=false", self.step(UPLOAD, GITHUB_EVENT_NAME="workflow_dispatch"))
+        self.step(UPLOAD, **retry, STILL_DRAFT="true", success=False)
+        for event in ("push", "workflow_dispatch"):
+            calls = self.step(UPLOAD, **retry, GITHUB_RUN_ID="322", GITHUB_EVENT_NAME=event, success=False)
+            self.assertEqual(len(calls.splitlines()), 1)
+        self.step(UPLOAD, RELEASES=draft + "\n" + draft, GITHUB_RUN_ATTEMPT="2", success=False)
+
+    def test_only_manual_backfill_can_replace_published_assets(self):
+        release = json.dumps([{"tag_name": TAG, "draft": False, "prerelease": True, "id": 17}])
+        self.assertEqual(len(self.step(UPLOAD, RELEASES=release).splitlines()), 1)
+        calls = self.step(UPLOAD, RELEASES=release, GITHUB_EVENT_NAME="workflow_dispatch")
+        self.assertIn("release upload", calls)
+        self.assertIn("--clobber", calls)
+        self.assertNotIn("PATCH", calls)
+        self.assertNotIn("POST", calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

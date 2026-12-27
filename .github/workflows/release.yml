@@ -16,7 +16,7 @@ on:
         default: false
         type: boolean
       image_tag:
-        description: 'Override Docker image tag (default: ref name or latest)'
+        description: 'Single image tag, excluding latest (default: release version or dev-SHA)'
         required: false
         type: string
 
@@ -35,8 +35,10 @@ jobs:
     timeout-minutes: 5
     outputs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
-      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      checkout_ref: ${{ steps.checkout.outputs.commit || steps.resolve.outputs.checkout_ref }}
       publish_release: ${{ steps.resolve.outputs.publish_release }}
+      node_version: ${{ steps.version.outputs.node_version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - name: Resolve release tag and checkout ref
         id: resolve
@@ -45,25 +47,65 @@ jobs:
           TAG_INPUT: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          if [ -n "${TAG_INPUT}" ]; then
-            echo "release_tag=${TAG_INPUT}" >> "$GITHUB_OUTPUT"
-            echo "checkout_ref=${TAG_INPUT}" >> "$GITHUB_OUTPUT"
-            echo "publish_release=true" >> "$GITHUB_OUTPUT"
-          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            REF_NAME="${GITHUB_REF##*/}"
-            echo "release_tag=${REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "checkout_ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
-            echo "publish_release=true" >> "$GITHUB_OUTPUT"
+          if [[ -n "$TAG_INPUT" ]]; then
+            tag=$TAG_INPUT
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag=${GITHUB_REF#refs/tags/}
           else
             SHORT_SHA="${GITHUB_SHA::7}"
             echo "release_tag=dev-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-            echo "checkout_ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+            echo "checkout_ref=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
             echo "publish_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          # Validate SemVer and the updater's tag length before exporting a ref.
+          export LC_ALL=C
+          n='(0|[1-9][0-9]*)'
+          pre="($n|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          build='[0-9A-Za-z-]+'
+          pattern="^v$n\\.$n\\.$n(-$pre(\\.$pre)*)?(\\+$build(\\.$build)*)?$"
+          if (( ${#tag} > 64 )) || [[ ! $tag =~ $pattern ]]; then
+            echo "::error::Expected a release tag like v1.2.3 or v1.2.3-rc.1 (64 characters maximum)"
+            exit 1
+          fi
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+          echo "publish_release=true" >> "$GITHUB_OUTPUT"
+      - name: Check out the release tag
+        if: steps.resolve.outputs.publish_release == 'true'
+        id: checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.checkout_ref }}
+      - name: Match the tag to the neo-node package before building any assets
+        if: steps.resolve.outputs.publish_release == 'true'
+        id: version
+        shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          # Cargo resolves workspace inheritance even for targets we cannot run here.
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "neo-node") | .version')
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::Release tag $TAG does not match neo-node $version"
+            exit 1
+          fi
+          prerelease=false
+          if [[ "${version%%+*}" == *-* ]]; then prerelease=true; fi
+          echo "node_version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
   docker-release:
-    needs: resolve-tag
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_docker }}
+    # A tag may move the image channel only after the matching native and WASM
+    # assets have been published. A branch build deliberately skips publication.
+    needs: [resolve-tag, publish-assets]
+    if: >-
+      ${{ !cancelled() && needs.resolve-tag.result == 'success' &&
+          (github.event_name != 'workflow_dispatch' || !inputs.skip_docker) &&
+          (needs.publish-assets.result == 'success' ||
+           (needs.resolve-tag.outputs.publish_release == 'false' && needs.publish-assets.result == 'skipped')) }}
     runs-on: ubuntu-latest
     # The one job that may run past fifteen minutes, and only on a tag: a cold
     # fat-LTO build of the whole workspace does not fit the cap, and a release
@@ -96,14 +138,22 @@ jobs:
           TAG_INPUT: ${{ inputs.image_tag }}
           PUBLISH_RELEASE: ${{ needs.resolve-tag.outputs.publish_release }}
           RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+          PRERELEASE: ${{ needs.resolve-tag.outputs.prerelease }}
         run: |
-          if [ -n "$TAG_INPUT" ]; then
-            echo "tags=${REGISTRY}/${IMAGE_NAME}:${TAG_INPUT}" >> "$GITHUB_OUTPUT"
-          elif [ "${PUBLISH_RELEASE}" = "true" ]; then
-            echo "tags=${REGISTRY}/${IMAGE_NAME}:${RELEASE_TAG},${REGISTRY}/${IMAGE_NAME}:latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "tags=${REGISTRY}/${IMAGE_NAME}:latest" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          export LC_ALL=C
+          # Manual branch builds and backfills must never retarget deployments.
+          tag=${TAG_INPUT:-${RELEASE_TAG//+/_}}
+          if [[ "$tag" == latest || ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Expected a single Docker image tag other than latest"
+            exit 1
           fi
+          tags="${REGISTRY}/${IMAGE_NAME}:$tag"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$PUBLISH_RELEASE" == true &&
+                "$PRERELEASE" == false && -z "$TAG_INPUT" ]]; then
+            tags+=",${REGISTRY}/${IMAGE_NAME}:latest"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -186,11 +236,18 @@ jobs:
       - name: Smoke-test binaries
         if: ${{ !(matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64') }}
         shell: bash
+        env:
+          NODE_VERSION: ${{ needs.resolve-tag.outputs.node_version }}
         run: |
           set -euo pipefail
           BIN_DIR="target/${{ matrix.target }}/release"
           EXT="${{ matrix.ext }}"
-          "${BIN_DIR}/neo-node${EXT}" --version
+          reported=$("${BIN_DIR}/neo-node${EXT}" --version)
+          echo "$reported"
+          if [[ -n "$NODE_VERSION" && "${reported%$'\r'}" != "neo-node $NODE_VERSION" ]]; then
+            echo "::error::Expected neo-node $NODE_VERSION from the release binary"
+            exit 1
+          fi
           "${BIN_DIR}/neo-anvil${EXT}" --help >/dev/null
           "${BIN_DIR}/neo-validator${EXT}" --help >/dev/null
       - name: Package release archive and SHA-256
@@ -206,8 +263,9 @@ jobs:
           BIN_DIR="target/${TARGET}/release"
           STAGE_DIR="dist/${PKG_NAME}"
 
-          rm -rf dist
-          mkdir -p "${STAGE_DIR}/config"
+          mkdir -p dist
+          mkdir "${STAGE_DIR}"
+          mkdir "${STAGE_DIR}/config"
           cp "${BIN_DIR}/neo-node${EXT}" "${STAGE_DIR}/"
           cp "${BIN_DIR}/neo-anvil${EXT}" "${STAGE_DIR}/"
           cp "${BIN_DIR}/neo-validator${EXT}" "${STAGE_DIR}/"
@@ -216,6 +274,66 @@ jobs:
           fi
           cp LICENSE README.md "${STAGE_DIR}/"
           cp config/config.example.toml "${STAGE_DIR}/config/config.example.toml"
+          # Historical backfills can predate Agent or system integration.
+          # Keep the client, service scripts and operator documentation in sync.
+          if [[ -f docs/AGENT_GUIDE.md || -f scripts/agent_monitor.py ]]; then
+            mkdir "${STAGE_DIR}/scripts" "${STAGE_DIR}/docs"
+            cp scripts/agent_{monitor,consensus,receipt,scan}.py "${STAGE_DIR}/scripts/"
+            cp docs/{AGENT_GUIDE,NODE_ROLES,EXCHANGE_DEPLOYMENT,UPGRADE_GUIDE,CLI_USAGE,DEVNET,admin-console}.md "${STAGE_DIR}/docs/"
+            if [[ -f docs/COUNCIL.md ]]; then
+              cp docs/COUNCIL.md "${STAGE_DIR}/docs/"
+              if [[ -f scripts/agent_council.py ]]; then
+                cp scripts/agent_council.py "${STAGE_DIR}/scripts/"
+              fi
+            fi
+            if [[ -f docs/SYSTEM_INTEGRATION.md || -f scripts/agent_outbox.py ]]; then
+              cp scripts/agent_outbox.py "${STAGE_DIR}/scripts/"
+              # Native operators can follow the bounded import and recovery
+              # guides from the unpacked tree. Older release tags lack some
+              # of these files, so backfill only the named public assets.
+              for asset in config/mainnet-full-validation.toml \
+                docs/{fast-sync,ncsp-v3,ncsp-modules,ncsp-signing,OPERATIONS,MONITORING}.md \
+                scripts/{backup-rocksdb,restore-backup}.sh; do
+                if [[ -f "$asset" ]]; then
+                  cp "$asset" "${STAGE_DIR}/$asset"
+                fi
+              done
+              if [[ -f scripts/rolling-upgrade.sh ]]; then
+                cp scripts/rolling-upgrade.sh "${STAGE_DIR}/scripts/"
+              fi
+              if [[ -f deployment/neofs/neofs-storage.toml ]]; then
+                mkdir -p "${STAGE_DIR}/deployment/neofs"
+                cp deployment/neofs/neofs-storage.toml "${STAGE_DIR}/deployment/neofs/"
+              fi
+              cp docs/{SYSTEM_INTEGRATION,EXCHANGE_INTEGRATION,DEPLOYMENT}.md "${STAGE_DIR}/docs/"
+              mkdir -p "${STAGE_DIR}/deployment/"{systemd,windows}
+              cp deployment/systemd/neo-node.service "${STAGE_DIR}/deployment/systemd/"
+              cp deployment/windows/install-service.ps1 "${STAGE_DIR}/deployment/windows/"
+              # List public files explicitly. A working deployment can contain
+              # local credentials, overrides and private .env files.
+              if [[ -f deployment/k8s/kustomization.yaml ]]; then
+                mkdir "${STAGE_DIR}/deployment/k8s"
+                cp deployment/k8s/{README.md,kustomization.yaml,config.toml,service.yaml,single-node.yaml,statefulset.yaml} "${STAGE_DIR}/deployment/k8s/"
+              fi
+              if [[ -f deployment/exchange/compose.monitoring.yml ]]; then
+                mkdir -p "${STAGE_DIR}/deployment/exchange/monitoring/dashboards" "${STAGE_DIR}/monitoring/grafana"
+                cp deployment/exchange/{.env.example,.gitignore,compose.monitoring.yml,docker-compose.yml,exchange.toml} "${STAGE_DIR}/deployment/exchange/"
+                if [[ -f deployment/exchange/compose.agent.yml ]]; then
+                  cp deployment/exchange/compose.agent.yml "${STAGE_DIR}/deployment/exchange/"
+                fi
+                cp deployment/exchange/monitoring/{alerts,prometheus}.yml "${STAGE_DIR}/deployment/exchange/monitoring/"
+                cp deployment/exchange/monitoring/dashboards/exchange.json "${STAGE_DIR}/deployment/exchange/monitoring/dashboards/"
+                cp monitoring/grafana/{datasources,dashboards}.yml "${STAGE_DIR}/monitoring/grafana/"
+                cp docs/METRICS.md "${STAGE_DIR}/docs/"
+                if [[ -f deployment/exchange/monitoring/alerts.test.yml ]]; then
+                  cp deployment/exchange/monitoring/{README.md,alerts.test.yml} "${STAGE_DIR}/deployment/exchange/monitoring/"
+                fi
+                if [[ -f docs/RPC_HARDENING.md ]]; then
+                  cp docs/RPC_HARDENING.md "${STAGE_DIR}/docs/"
+                fi
+              fi
+            fi
+          fi
 
           OUT_FILE="dist/${PKG_NAME}.${ARCHIVE}"
           if [ "${ARCHIVE}" = "tar.gz" ]; then
@@ -309,7 +427,7 @@ jobs:
 
   publish-assets:
     needs: [resolve-tag, build-binaries, build-wasm]
-    if: ${{ always() && needs.resolve-tag.outputs.publish_release == 'true' }}
+    if: ${{ success() && needs.resolve-tag.outputs.publish_release == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -331,6 +449,8 @@ jobs:
           path: release-assets
       - name: Bundle installer scripts and generate unified SHA256SUMS.txt
         shell: bash
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.release_tag }}
         run: |
           set -euo pipefail
           for f in install.sh install.ps1; do
@@ -339,30 +459,86 @@ jobs:
             fi
           done
           cd release-assets
-          shopt -s nullglob
-          archives=( *.tar.gz *.zip )
-          if [ "${#archives[@]}" -eq 0 ]; then
-            echo "::error::No release archives were downloaded"
-            exit 1
-          fi
+          archives=(
+            "neo-rs-$TAG-"{x86_64,aarch64}-unknown-linux-gnu.tar.gz
+            "neo-rs-$TAG-"{x86_64,aarch64}-apple-darwin.tar.gz
+            "neo-rs-$TAG-x86_64-pc-windows-msvc.zip"
+            "neo-rs-$TAG-wasm32-web-light-client."{tar.gz,zip}
+          )
+          for archive in "${archives[@]}"; do
+            if [[ ! -s "$archive" || ! -s "$archive.sha256" ]]; then
+              echo "::error::Missing release archive or checksum for $archive"
+              exit 1
+            fi
+            # Bind the sidecar to this archive, as the node updater does.
+            # Linux and macOS write a space, Git Bash can write a binary '*'.
+            mapfile -t records < "$archive.sha256"
+            if (( ${#records[@]} != 1 )); then
+              echo "::error::Expected one checksum for $archive"
+              exit 1
+            fi
+            actual=$(sha256sum -- "$archive")
+            digest=${actual%% *}
+            record=${records[0]%$'\r'}
+            if [[ "$record" != "$digest  $archive" && "$record" != "$digest *$archive" ]]; then
+              echo "::error::Checksum or archive name mismatch for $archive"
+              exit 1
+            fi
+          done
           LC_ALL=C sha256sum "${archives[@]}" | sort -k2 > SHA256SUMS.txt
+          sha256sum SHA256SUMS.txt > SHA256SUMS.txt.sha256
           cat SHA256SUMS.txt
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+          PRERELEASE: ${{ needs.resolve-tag.outputs.prerelease }}
         shell: bash
         run: |
           set -euo pipefail
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --generate-notes --title "neo-rs $TAG"
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          title="neo-rs $TAG"
+          marker="$title (run $GITHUB_RUN_ID)"
+          # This ID is stable across re-runs. Match every page, including drafts.
+          existing=$(gh api --paginate "$releases?per_page=100" |
+            jq -r --arg tag "$TAG" --arg marker "$marker" '
+              .[] | select(.tag_name == $tag) | [.id, .draft, (.name == $marker)] | @tsv')
+          if [[ "$existing" == *$'\n'* ]]; then
+            echo "::error::Multiple releases match $TAG. Resolve them before uploading assets."
+            exit 1
+          fi
+          if [[ -n "$existing" ]]; then
+            read -r id draft owned <<< "$existing"
+            if [[ "$draft" == false ]]; then
+              # Only an explicit backfill may replace published assets.
+              if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+                gh release upload "$TAG" release-assets/* --clobber
+              else
+                echo "$TAG is already published. Leaving its assets unchanged."
+              fi
+              exit 0
+            fi
+            if [[ "$draft" != true || "$owned" != true || "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+              echo "::error::An existing draft for $TAG belongs to another release. Resume the original run or review that draft."
+              exit 1
+            fi
+          else
+            id=$(gh api --method POST "$releases" --jq '.id' \
+              -f tag_name="$TAG" -f name="$marker" -F generate_release_notes=true \
+              -F draft=true -F prerelease="$PRERELEASE")
+          fi
+          if [[ ! "$id" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::GitHub did not return a release ID for $TAG"
+            exit 1
           fi
           gh release upload "$TAG" release-assets/* --clobber
-      - name: Assert all build jobs succeeded
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ needs.build-binaries.result }}" != "success" ] || [ "${{ needs.build-wasm.result }}" != "success" ]; then
-            echo "::error::build-binaries=${{ needs.build-binaries.result }}, build-wasm=${{ needs.build-wasm.result }}"
+          # Keep the marker until every upload succeeds and publication is confirmed.
+          # The API otherwise promotes a newly published historical backfill.
+          latest=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$PRERELEASE" == false ]]; then latest=true; fi
+          if ! gh api --method PATCH "$releases/$id" -f name="$title" -F draft=false -f make_latest="$latest" |
+              jq -e --arg tag "$TAG" --arg name "$title" \
+                '.tag_name == $tag and .draft == false and .name == $name' >/dev/null; then
+            echo "::error::Could not confirm publication of $TAG. Re-run this workflow to resume its draft."
             exit 1
           fi
