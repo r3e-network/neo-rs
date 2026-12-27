@@ -88,7 +88,7 @@ impl LocalNodeActor {
         let requested = count;
 
         if self.peer.connected_count() > 0 {
-            // When we already have connected peers, rely on GetAddr only.
+            // Keep normal address discovery, including its intranet filters.
             trace!(target: "neo", requested, "requesting additional peers from network");
             let message = NetworkMessage::new(ProtocolMessage::GetAddr).with_shared_wire_cache();
             for entry in self.state.remote_entries() {
@@ -104,6 +104,15 @@ impl LocalNodeActor {
                     );
                 }
             }
+            // An anchor may be our only connection after a restart. GetAddr
+            // cannot supply other loopback ports. Only use numeric endpoints
+            // explicitly configured here, never hostnames or peer adverts.
+            let numeric_seeds = self
+                .state
+                .seed_list()
+                .into_iter()
+                .filter_map(|s| s.trim().parse::<SocketAddr>().ok());
+            self.peer.replenish_loopback_seeds(numeric_seeds, requested);
             return Ok(());
         }
 

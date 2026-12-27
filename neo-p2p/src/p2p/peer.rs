@@ -161,8 +161,37 @@ impl PeerState {
     where
         I: IntoIterator<Item = SocketAddr>,
     {
+        self.queue_unconnected_peers(endpoints, usize::MAX);
+    }
+
+    /// Restored anchors can skip the initial seed resolution. Remember the
+    /// configured local ports for the normal seed cooldown in that case too.
+    pub(crate) fn replenish_loopback_seeds(
+        &mut self,
+        seeds: impl IntoIterator<Item = SocketAddr>,
+        limit: usize,
+    ) {
+        let seeds: Vec<_> = seeds
+            .into_iter()
+            .map(normalize_endpoint)
+            .filter(|addr| addr.ip().is_loopback())
+            .collect();
+        if seeds.is_empty() {
+            return;
+        }
+        // A full resolution can also contain other addresses (e.g. localhost).
+        // Keep their cooldowns until the next full seed-list refresh.
+        self.seed_endpoints.extend(seeds.iter().copied());
+        self.queue_unconnected_peers(seeds, limit);
+    }
+
+    fn queue_unconnected_peers(
+        &mut self,
+        endpoints: impl IntoIterator<Item = SocketAddr>,
+        mut remaining: usize,
+    ) {
         let cap = self.unconnected_max();
-        if cap == 0 {
+        if cap == 0 || remaining == 0 {
             return;
         }
         self.ensure_local_addresses();
@@ -214,8 +243,15 @@ impl PeerState {
                 self.decrement_unconnected_subnet(&evicted);
             }
 
-            if self.unconnected_peers.insert(endpoint) && !is_loopback {
-                *self.unconnected_subnet_counts.entry(bucket).or_insert(0) += 1;
+            // Only eligible new endpoints consume the requested batch.
+            if self.unconnected_peers.insert(endpoint) {
+                if !is_loopback {
+                    *self.unconnected_subnet_counts.entry(bucket).or_insert(0) += 1;
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
     }
@@ -968,6 +1004,19 @@ mod upnp_tests {
 
         let mapped_public_v4: HashSet<IpAddr> = ["::ffff:8.8.8.8".parse().unwrap()].into();
         assert!(!upnp_eligible(&mapped_public_v4));
+    }
+
+    #[test]
+    fn replenishing_local_seeds_preserves_resolved_seed_cooldowns() {
+        let mut peer = PeerState::new(10333);
+        let resolved = "127.0.0.1:10334".parse().unwrap();
+        let literal = "127.0.0.1:10335".parse().unwrap();
+        peer.set_seed_endpoints([resolved]);
+        peer.replenish_loopback_seeds([literal], 1);
+        assert_eq!(peer.cooldown_duration(&resolved), SEED_COOLDOWN_DURATION);
+        assert_eq!(peer.cooldown_duration(&literal), SEED_COOLDOWN_DURATION);
+        let other = "127.0.0.1:10336".parse().unwrap();
+        assert_eq!(peer.cooldown_duration(&other), DEFAULT_COOLDOWN_DURATION);
     }
 
     #[test]
