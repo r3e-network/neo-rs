@@ -149,9 +149,11 @@ counts again if verification runs and times out. Read-only preflight,
 simulation, hits on an existing cooldown, pool rechecks and proposal selection
 do not increment this counter.
 
-The first admission timeout allows a retry. A second timeout on the same
-signed version while the first observation is retained (less than 60 seconds)
-starts a cooldown. Reverification and primary proposal selection can each
+The first admission timeout allows a retry after the original job finishes.
+A second timeout on that signed version within 60 seconds starts a cooldown.
+If the original job is still running at least five seconds after timeout,
+a maintenance tick can start the cooldown without a retry. Both cases count
+as `admission`. Reverification and primary proposal selection can each
 start one on the first full witness timeout. Only new cooldowns increment
 the stage counters. A manual extension retains the existing stage and hit count.
 

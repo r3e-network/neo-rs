@@ -12,6 +12,18 @@ use neo_cryptography::{Crypto, Hex};
 use neo_primitives::codec::{BinaryWriter, Serializable, serializable::helper::serialize_array};
 use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
 use serde::Serialize;
+use std::sync::Weak;
+use std::time::{Duration, Instant};
+
+const STALLED_ADMISSION_GRACE: Duration = Duration::from_secs(5);
+type WorkerWatch = (Instant, Weak<()>);
+
+#[derive(Debug)]
+struct AdmissionTimeout {
+    digest: String,
+    observed_ms: u64,
+    worker: Option<WorkerWatch>,
+}
 
 /// An identical retry must wait for this local lease to expire. Replaying
 /// the transaction during the interval does not extend its lifetime.
@@ -137,7 +149,7 @@ pub(super) struct WitnessBans {
     created: WitnessBanTotals,
     // One isolated slow admission may be scheduler pressure. Permit a single
     // real retry (also used by the Oracle), not an unbounded replay loop.
-    pending: FxHashMap<UInt256, Vec<(String, u64)>>,
+    pending: FxHashMap<UInt256, Vec<AdmissionTimeout>>,
 }
 
 impl WitnessBans {
@@ -157,7 +169,7 @@ impl WitnessBans {
         let Some(observations) = self.pending.get_mut(hash) else {
             return false;
         };
-        let Some(index) = observations.iter().position(|(d, _)| d == digest) else {
+        let Some(index) = observations.iter().position(|event| event.digest == digest) else {
             return false;
         };
         observations.remove(index);
@@ -169,15 +181,21 @@ impl WitnessBans {
 
     fn prune_pending(&mut self, now: u64) {
         self.pending.retain(|_, variants| {
-            variants.retain(|(_, at)| {
-                now.checked_sub(*at)
+            variants.retain(|event| {
+                now.checked_sub(event.observed_ms)
                     .is_some_and(|elapsed| elapsed < WITNESS_BAN_TTL_MS)
             });
             !variants.is_empty()
         });
     }
 
-    fn observe(&mut self, hash: UInt256, digest: &str, now: u64) -> bool {
+    fn observe(
+        &mut self,
+        hash: UInt256,
+        digest: &str,
+        now: u64,
+        worker: Option<WorkerWatch>,
+    ) -> bool {
         self.prune_pending(now);
         if self.forget(&hash, digest) {
             return true;
@@ -188,7 +206,7 @@ impl WitnessBans {
             && let Some(oldest) = self
                 .pending
                 .iter()
-                .min_by_key(|(_, v)| v[0].1)
+                .min_by_key(|(_, v)| v[0].observed_ms)
                 .map(|(h, _)| *h)
         {
             self.pending.remove(&oldest);
@@ -197,7 +215,11 @@ impl WitnessBans {
         if versions.len() == MAX_VARIANTS {
             versions.remove(0);
         }
-        versions.push((digest.to_owned(), now));
+        versions.push(AdmissionTimeout {
+            digest: digest.to_owned(),
+            observed_ms: now,
+            worker,
+        });
         false
     }
 
@@ -325,8 +347,62 @@ impl TxAnomalyFirewall {
         }
     }
 
-    pub(crate) fn observe_admission_timeout(&self, tx: &Transaction, now_ms: u64) {
-        self.witness_timeout(tx, WitnessPhase::Admission, now_ms, true);
+    pub(crate) fn observe_admission_timeout(
+        &self,
+        tx: &Transaction,
+        now_ms: u64,
+        worker: Option<WorkerWatch>,
+    ) {
+        self.witness_timeout(tx, WitnessPhase::Admission, now_ms, true, worker);
+    }
+
+    /// A first timeout normally permits a retry. A job still occupying its
+    /// original slot after a full grace period cannot complete a second check.
+    /// Promote that observation once, under the same lock as confirmation and
+    /// release. No worker ever receives a reference to the pool or firewall.
+    pub(crate) fn isolate_stalled_admissions(&self, now_ms: u64, now: Instant) -> usize {
+        if !self.pending_witness.load(Ordering::Acquire) {
+            return 0;
+        }
+        let Some(expires_at_ms) = now_ms.checked_add(WITNESS_BAN_TTL_MS) else {
+            return 0;
+        };
+        let mut state = self.state.write();
+        state.witness_bans.prune_pending(now_ms);
+        let mut stalled = Vec::new();
+        for (&hash, events) in &state.witness_bans.pending {
+            for event in events {
+                if let Some((start, worker)) = &event.worker
+                    && now.saturating_duration_since(*start) >= STALLED_ADMISSION_GRACE
+                    && worker.strong_count() > 0
+                {
+                    stalled.push((hash, event.digest.clone()));
+                }
+            }
+        }
+        if !stalled.is_empty() {
+            state.witness_bans.prune_leases(now_ms);
+            for (tx_hash, witness_digest) in &stalled {
+                state.witness_bans.forget(tx_hash, witness_digest);
+                let lease = self.new_witness_ban(
+                    *tx_hash,
+                    witness_digest.clone(),
+                    WitnessPhase::Admission,
+                    now_ms,
+                    expires_at_ms,
+                );
+                state.witness_bans.insert(lease, WitnessPhase::Admission);
+            }
+            self.active_entries
+                .store(state.total_len(), Ordering::Release);
+        }
+        self.pending_witness
+            .store(state.witness_bans.has_pending(), Ordering::Release);
+        drop(state);
+        for (tx_hash, _) in &stalled {
+            tracing::warn!(target:"neo::mempool", %tx_hash, expires_at_ms, "admission witness is still running after the grace period, identical signed retries deferred");
+        }
+        stalled.len()
     }
 
     /// Register a local deadline, never a consensus verdict or a short batch tail.
@@ -336,7 +412,7 @@ impl TxAnomalyFirewall {
         phase: WitnessPhase,
         now_ms: u64,
     ) -> Option<WitnessBan> {
-        self.witness_timeout(tx, phase, now_ms, false)
+        self.witness_timeout(tx, phase, now_ms, false, None)
     }
 
     fn witness_timeout(
@@ -345,6 +421,7 @@ impl TxAnomalyFirewall {
         phase: WitnessPhase,
         now_ms: u64,
         require_repeat: bool,
+        worker: Option<WorkerWatch>,
     ) -> Option<WitnessBan> {
         let tx_hash = tx.try_hash().ok()?;
         let witness_digest = fingerprint(tx)?;
@@ -357,19 +434,15 @@ impl TxAnomalyFirewall {
         }) {
             return existing.active(now_ms).then(|| existing.clone());
         }
-        if require_repeat && !state.witness_bans.observe(tx_hash, &witness_digest, now_ms) {
+        if require_repeat
+            && !state
+                .witness_bans
+                .observe(tx_hash, &witness_digest, now_ms, worker)
+        {
             self.pending_witness.store(true, Ordering::Release);
             return None;
         }
-        let lease = WitnessBan {
-            id: self.next_review_id(),
-            stage: phase.label(),
-            tx_hash,
-            witness_digest,
-            created_at_ms: now_ms,
-            expires_at_ms,
-            hits: 0,
-        };
+        let lease = self.new_witness_ban(tx_hash, witness_digest, phase, now_ms, expires_at_ms);
         state.witness_bans.prune(now_ms);
         state.witness_bans.forget(&tx_hash, &lease.witness_digest);
         self.pending_witness
@@ -380,6 +453,25 @@ impl TxAnomalyFirewall {
         drop(state);
         tracing::warn!(target:"neo::mempool", %tx_hash, stage=lease.stage, expires_at_ms, "local witness verification deadline reached, identical signed retries deferred");
         Some(lease)
+    }
+
+    fn new_witness_ban(
+        &self,
+        tx_hash: UInt256,
+        witness_digest: String,
+        phase: WitnessPhase,
+        now_ms: u64,
+        expires_at_ms: u64,
+    ) -> WitnessBan {
+        WitnessBan {
+            id: self.next_review_id(),
+            stage: phase.label(),
+            tx_hash,
+            witness_digest,
+            created_at_ms: now_ms,
+            expires_at_ms,
+            hits: 0,
+        }
     }
 
     /// Active signed encodings, newest first. No transaction bytes are retained.
@@ -704,9 +796,9 @@ mod tests {
             assert_eq!(active, fw.witness_ban_count(now));
             (active, totals.by_stage().map(|(_, total)| total))
         };
-        fw.observe_admission_timeout(&tx, 100);
+        fw.observe_admission_timeout(&tx, 100, None);
         assert_eq!(counts(100), (0, [0, 0, 0]));
-        fw.observe_admission_timeout(&tx, 101);
+        fw.observe_admission_timeout(&tx, 101, None);
         assert_eq!(counts(101), (1, [1, 0, 0]));
         assert!(fw.check_transaction(&tx, 102).is_some());
         let first = fw
@@ -742,10 +834,10 @@ mod tests {
         let corrected = sample(1, 2);
         assert_eq!(slow.hash(), corrected.hash());
         let before = fw.revision();
-        fw.observe_admission_timeout(&slow, 123);
+        fw.observe_admission_timeout(&slow, 123, None);
         assert_eq!(fw.revision(), before);
         assert!(fw.check_transaction(&slow, 125).is_none());
-        fw.observe_admission_timeout(&slow, 130);
+        fw.observe_admission_timeout(&slow, 130, None);
         assert!(fw.revision() > before);
         assert_eq!(fw.witness_ban_count(130), 1);
         assert!(!fw.is_tx_hash_blacklisted(&slow.hash(), 130));
@@ -814,6 +906,79 @@ mod tests {
     }
 
     #[test]
+    fn a_single_stalled_admission_is_isolated_once_after_a_full_grace_period() {
+        let fw = TxAnomalyFirewall::new();
+        let tx = sample(42, 3);
+        let started = Instant::now();
+        let running = std::sync::Arc::new(());
+        let watch = Some((started, std::sync::Arc::downgrade(&running)));
+        fw.observe_admission_timeout(&tx, 100, watch);
+        let limit = started + STALLED_ADMISSION_GRACE;
+        assert_eq!(
+            fw.isolate_stalled_admissions(5100, limit - Duration::from_nanos(1)),
+            0
+        );
+        assert!(fw.check_transaction(&tx, 5100).is_none());
+        assert_eq!(fw.isolate_stalled_admissions(5100, limit), 1);
+        let ban = fw.witness_bans(5100).pop().unwrap();
+        assert_eq!(ban.stage, "admission");
+        assert_eq!(ban.expires_at_ms, 5100 + WITNESS_BAN_TTL_MS);
+        assert!(fw.check_transaction(&sample(42, 4), 5101).is_none());
+        assert_eq!(
+            fw.check_transaction(&tx, 5101).unwrap().admission_result(),
+            VerifyResult::UnableToVerify
+        );
+        assert_eq!(
+            fw.isolate_stalled_admissions(6000, limit + Duration::from_secs(1)),
+            0
+        );
+        assert_eq!(fw.witness_ban_metrics(6000).1.admission, 1);
+        assert!(fw.release_witness_ban(&tx.hash(), ban.id, 6001));
+        assert_eq!(
+            fw.isolate_stalled_admissions(7000, limit + Duration::from_secs(2)),
+            0
+        );
+        assert!(fw.check_transaction(&tx, 7000).is_none());
+        assert_eq!(std::sync::Arc::strong_count(&running), 1);
+    }
+
+    #[test]
+    fn completed_cleared_and_expired_admissions_cannot_escalate_later() {
+        let started = Instant::now();
+        let limit = started + STALLED_ADMISSION_GRACE;
+        let fw = TxAnomalyFirewall::new();
+        let running = std::sync::Arc::new(());
+        let done = std::sync::Arc::new(());
+        let txs = [1, 2, 3, 4].map(|nonce| sample(nonce, 1));
+        for tx in &txs {
+            let activity = if tx.nonce() == 1 { &done } else { &running };
+            fw.observe_admission_timeout(
+                tx,
+                100,
+                Some((started, std::sync::Arc::downgrade(activity))),
+            );
+        }
+        drop(done);
+        fw.prune_committed_hashes([&txs[1].hash()]);
+        fw.forget_admission_timeout(&txs[2].hash(), &txs[2]);
+        let ban = fw
+            .record_witness_timeout(&txs[3], WitnessPhase::Proposal, 101)
+            .unwrap();
+        assert!(fw.release_witness_ban(&txs[3].hash(), ban.id, 102));
+        assert_eq!(fw.isolate_stalled_admissions(5100, limit), 0);
+        let watch = Some((started, std::sync::Arc::downgrade(&running)));
+        fw.observe_admission_timeout(&txs[1], 5101, watch.clone());
+        assert_eq!(
+            fw.isolate_stalled_admissions(5101 + WITNESS_BAN_TTL_MS, limit),
+            0
+        );
+        fw.observe_admission_timeout(&txs[2], 100_000, watch);
+        assert_eq!(fw.isolate_stalled_admissions(99_999, limit), 0);
+        assert!(fw.witness_bans(100_001).is_empty());
+        assert_eq!(fw.active_count(), 0);
+    }
+
+    #[test]
     fn incomplete_evidence_and_expired_observations_do_not_create_bans() {
         let fw = TxAnomalyFirewall::new();
         let tx = sample(1, 0);
@@ -825,9 +990,9 @@ mod tests {
             fw.record_witness_timeout(&Transaction::new(), WitnessPhase::Proposal, 0)
                 .is_none()
         );
-        fw.observe_admission_timeout(&tx, 0);
-        fw.observe_admission_timeout(&tx, WITNESS_BAN_TTL_MS);
-        fw.observe_admission_timeout(&sample(1, 1), WITNESS_BAN_TTL_MS + 1);
+        fw.observe_admission_timeout(&tx, 0, None);
+        fw.observe_admission_timeout(&tx, WITNESS_BAN_TTL_MS, None);
+        fw.observe_admission_timeout(&sample(1, 1), WITNESS_BAN_TTL_MS + 1, None);
         assert_eq!(fw.witness_ban_count(WITNESS_BAN_TTL_MS + 2), 0);
         assert_eq!(fw.active_count(), 0);
     }
@@ -838,15 +1003,15 @@ mod tests {
         let a = sample(9, 1);
         let b = sample(9, 2);
         for (i, tx) in [&a, &b, &a, &b].into_iter().enumerate() {
-            fw.observe_admission_timeout(tx, 100 + i as u64);
+            fw.observe_admission_timeout(tx, 100 + i as u64, None);
         }
         assert_eq!(fw.witness_ban_count(103), 2);
         fw.prune_committed_hashes([&a.hash()]);
-        fw.observe_admission_timeout(&a, 105);
+        fw.observe_admission_timeout(&a, 105, None);
         assert_eq!(fw.prune_committed_hashes([&a.hash()]), 0);
-        fw.observe_admission_timeout(&a, 110);
+        fw.observe_admission_timeout(&a, 110, None);
         assert_eq!(fw.witness_ban_count(110), 0);
-        fw.observe_admission_timeout(&a, 90);
+        fw.observe_admission_timeout(&a, 90, None);
         assert_eq!(
             fw.witness_ban_count(90),
             0,
@@ -859,17 +1024,17 @@ mod tests {
         let fw = TxAnomalyFirewall::new();
         let tx = sample(8, 1);
         for version in 0..=MAX_VARIANTS {
-            fw.observe_admission_timeout(&sample(8, version as u8), 1 + version as u64);
+            fw.observe_admission_timeout(&sample(8, version as u8), 1 + version as u64, None);
         }
         assert_eq!(
             fw.state.read().witness_bans.pending[&tx.hash()].len(),
             MAX_VARIANTS
         );
         fw.forget_admission_timeout(&tx.hash(), &tx);
-        fw.observe_admission_timeout(&tx, 10);
-        fw.observe_admission_timeout(&sample(8, 0), 11);
+        fw.observe_admission_timeout(&tx, 10, None);
+        fw.observe_admission_timeout(&sample(8, 0), 11, None);
         assert_eq!(fw.witness_ban_count(12), 0);
-        fw.observe_admission_timeout(&sample(8, 4), 13);
+        fw.observe_admission_timeout(&sample(8, 4), 13, None);
         assert_eq!(fw.witness_ban_count(13), 1);
         fw.prune_expired(13 + WITNESS_BAN_TTL_MS);
         assert!(!fw.pending_witness.load(Ordering::Acquire));

@@ -819,8 +819,13 @@ impl MemoryPool {
             if result == VerifyResult::LocalFailure
                 && let Some(firewall) = &self.tx_firewall
             {
-                firewall
-                    .observe_admission_timeout(&tx, neo_primitives::time_provider::unix_millis());
+                let watch = neo_execution::ledger::validation::transaction_witness::outstanding_witness_check(&tx, snapshot)
+                    .map(|worker| (std::time::Instant::now(), worker));
+                firewall.observe_admission_timeout(
+                    &tx,
+                    neo_primitives::time_provider::unix_millis(),
+                    watch,
+                );
             }
             return result;
         }

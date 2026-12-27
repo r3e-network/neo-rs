@@ -334,6 +334,18 @@ pub fn verify_transaction_witness_with_deadline(
     }
 }
 
+/// After a local admission timeout, watch only the caller's original job.
+/// A nonzero strong count means its slot is still occupied. Never upgrade
+/// this notification to a strong reference or use it to extend a job.
+pub fn outstanding_witness_check(
+    transaction: &Transaction,
+    snapshot: &PersistenceDataCache,
+) -> Option<std::sync::Weak<()>> {
+    let (store, _) = snapshot.immutable_backing_view()?;
+    let bytes = transaction.try_to_bytes().ok()?;
+    workers::watch_overdue((store, neo_cryptography::Crypto::sha256(&bytes)))
+}
+
 /// Preserve the local failure classification for admission and proposal policy.
 /// The public boolean API above still rejects every unsuccessful verification.
 pub(super) fn check_transaction_witness(

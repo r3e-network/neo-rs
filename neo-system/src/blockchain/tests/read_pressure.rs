@@ -16,6 +16,69 @@ struct ReaderGate {
     inner: MemoryStore,
     busy: Arc<AtomicBool>,
     requests: Arc<AtomicUsize>,
+    delay: Arc<std::sync::Mutex<Option<SlowRead>>>,
+}
+
+// Park one background read on a clean snapshot. This deliberately leaves
+// the submitting thread and unrelated readers free to service more work.
+struct SlowRead {
+    caller: std::thread::ThreadId,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+struct SlowSnapshot {
+    inner: Arc<dyn StoreSnapshot>,
+    gate: std::sync::Mutex<Option<SlowRead>>,
+}
+
+impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for SlowSnapshot {
+    fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
+        let gate = self
+            .gate
+            .lock()
+            .unwrap()
+            .take_if(|read| read.caller != std::thread::current().id());
+        if let Some(read) = gate {
+            let _ = read.entered.send(());
+            let _ = read
+                .release
+                .recv_timeout(std::time::Duration::from_secs(20));
+        }
+        self.inner.try_get(key)
+    }
+
+    fn find(
+        &self,
+        prefix: Option<&Vec<u8>>,
+        direction: SeekDirection,
+    ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
+        self.inner.find(prefix, direction)
+    }
+}
+
+impl WriteStore<Vec<u8>, Vec<u8>> for SlowSnapshot {
+    fn delete(&mut self, _: Vec<u8>) -> StorageResult<()> {
+        unreachable!("read-only snapshot")
+    }
+
+    fn put(&mut self, _: Vec<u8>, _: Vec<u8>) -> StorageResult<()> {
+        unreachable!("read-only snapshot")
+    }
+}
+
+impl StoreSnapshot for SlowSnapshot {
+    fn pinned_rpc_view(&self) -> Option<(usize, u64)> {
+        self.inner.pinned_rpc_view()
+    }
+
+    fn store(&self) -> Arc<dyn Store> {
+        self.inner.store()
+    }
+
+    fn try_commit(&mut self) -> StorageResult<()> {
+        unreachable!("read-only snapshot")
+    }
 }
 
 impl StoreProvider for ReaderGate {
@@ -60,7 +123,14 @@ impl Store for ReaderGate {
         if self.busy.load(Ordering::Relaxed) {
             return Err(StorageError::backend("test readers exhausted"));
         }
-        Ok(self.snapshot())
+        let inner = self.snapshot();
+        if let Some(gate) = self.delay.lock().unwrap().take() {
+            return Ok(Arc::new(SlowSnapshot {
+                inner,
+                gate: std::sync::Mutex::new(Some(gate)),
+            }));
+        }
+        Ok(inner)
     }
 
     fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
@@ -85,6 +155,7 @@ fn fixture() -> (Arc<NeoSystem>, Blockchain, ReaderGate, [Transaction; 2]) {
         inner: MemoryStore::new(),
         busy: Arc::default(),
         requests: Arc::default(),
+        delay: Arc::default(),
     };
     let settings = ProtocolSettings::default();
     let system = NeoSystem::new(settings.clone(), Some(Arc::new(gate.clone())), None).unwrap();
@@ -96,6 +167,79 @@ fn fixture() -> (Arc<NeoSystem>, Blockchain, ReaderGate, [Transaction; 2]) {
     actor.system_context = Some(system.context());
     let txs = [20, 21].map(|end| build_signed_transaction_with_attrs(&settings, &key, end, vec![]));
     (system, actor, gate, txs)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_store_read_releases_admission_and_only_its_exact_witness_is_isolated() {
+    use std::time::{Duration, Instant};
+    let (system, actor, gate, [payment, _]) = fixture();
+    let witness = Witness::new_with_scripts(vec![], vec![OpCode::PUSH1.byte()]);
+    let mut slow = Transaction::new();
+    slow.set_signers(vec![Signer::new(witness.script_hash(), WitnessScope::NONE)]);
+    slow.set_witnesses(vec![witness]);
+    slow.set_network_fee(100_000_000);
+    slow.set_valid_until_block(42);
+    slow.set_script(vec![OpCode::PUSH1.byte()]);
+    seed_gas_balance(
+        &mut system.store_cache(),
+        slow.sender().unwrap(),
+        50_0000_0000,
+    );
+
+    // Let NeoSystem's actual blockchain task arm the maintenance interval.
+    tokio::task::yield_now().await;
+    let (entered, parked) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *gate.delay.lock().unwrap() = Some(SlowRead {
+        caller: std::thread::current().id(),
+        entered,
+        release: wait,
+    });
+    let start = Instant::now();
+    let verdict = actor.on_new_transaction(&slow);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    parked.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(verdict, VerifyResult::LocalFailure);
+    assert_eq!(system.context().witness_timeouts_total(), 1);
+    let firewall = system.tx_firewall();
+    let now_ms = neo_primitives::time_provider::unix_millis();
+    assert_eq!(firewall.witness_ban_count(now_ms), 0);
+    assert_eq!(
+        actor.on_new_transaction(&slow),
+        VerifyResult::UnableToVerify
+    );
+    assert_eq!(actor.on_new_transaction(&payment), VerifyResult::Succeed);
+    let mut other = slow.clone();
+    other.set_nonce(slow.nonce().wrapping_add(1));
+    assert_eq!(actor.on_new_transaction(&other), VerifyResult::Succeed);
+    assert_eq!(system.mempool().lock().verified_count(), 2);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    let now_ms = neo_primitives::time_provider::unix_millis();
+    assert_eq!(firewall.witness_ban_count(now_ms), 1);
+    assert_eq!(
+        actor.on_new_transaction(&slow),
+        VerifyResult::UnableToVerify
+    );
+    let ban = firewall.witness_bans(now_ms).pop().unwrap();
+    assert_eq!(ban.tx_hash, slow.hash());
+    assert_eq!(ban.hits, 1);
+    assert_eq!(system.context().witness_timeouts_total(), 1);
+    release.send(()).unwrap();
+    // The late result cannot admit a transaction. Following a deliberate
+    // release, only a fresh verification may insert it.
+    assert!(firewall.release_witness_ban(&slow.hash(), ban.id, now_ms));
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(!system.mempool().lock().contains_key(&slow.hash()));
+        match actor.on_new_transaction(&slow) {
+            VerifyResult::Succeed => break,
+            VerifyResult::UnableToVerify if Instant::now() < end => std::thread::yield_now(),
+            result => panic!("unexpected fresh verification result {result:?}"),
+        }
+    }
+    assert_eq!(system.mempool().lock().verified_count(), 3);
+    system.shutdown().await.unwrap();
 }
 
 #[tokio::test]

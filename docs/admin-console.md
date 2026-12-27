@@ -88,7 +88,7 @@ neo-node --config lab/node.toml --web
    处置只影响本节点，无法强制打包。状态变化后点 **重新读取** 会清空草稿。
    暂扣到期或节点重启会清除暂扣，不会自动重提。详见[交易处置结果](#mempool-review)。
    **交易池** 列表下方显示本进程的见证线程占用。超期未完成的检查仍占线程，累计暂缓次数也包括同一见证正在验证时的重复请求。请比较连续采样，勿据此认定某笔交易超时。
-   **交易池 → 见证超时** 单列本机隔离的签名版本。首次入池验证超时允许重试，同一版本在 60 秒内再次超时才隔离 60 秒。池内复验或提案验证耗尽完整单笔预算时可直接隔离。
+   **交易池 → 见证超时** 单列本机隔离的签名版本。首次入池验证超时后，原任务结束即可重试。同一版本在 60 秒内再次超时，或维护轮询发现首次超时后至少 5 秒仍占用原线程，都会隔离 60 秒。池内复验或提案验证耗尽完整单笔预算时可直接隔离。
    核对交易哈希、见证摘要、阶段和隔离编号，填写原因，选择 **解除见证隔离** 或 **延长本机隔离至 15 分钟** 并确认。已绑定验证器时需输入新验证码。
    每条记录只能延长一次，从批准时起算。本机同时最多保留 128 条人工延长记录，同一交易哈希最多 3 条。隔离到期或重启即清。
    超时不能判定交易无效。解除后不自动重提，后续提交仍须正常验证。对这类记录，Agent 只能查[见证超时计数](#witness-timeouts)。
@@ -1041,9 +1041,12 @@ can still be checked. A local timeout does not establish invalidity.
 The node keeps metadata only. These records do not occupy pool slots or
 appear in `counts.total`.
 
-The first local 15 ms witness timeout at admission permits a normal retry.
-If the same signed version times out again within 60 seconds, the node
-isolates it for 60 seconds. Successful admission verification clears the
+After the first 15 ms admission timeout, a normal retry can run once the
+original check ends. The node isolates the same signed version for 60 seconds
+if it times out again within 60 seconds. An admission check still occupying
+its original slot at least five seconds after timeout can also trigger this
+isolation at the next maintenance tick. A manual release cannot interrupt
+a running check or start a duplicate. Successful admission clears the
 first observation. The internal timeout result is `LocalFailure`. A timeout
 during pool reverification frees the slot as `CapacityExceeded`.
 A full-budget timeout during reverification or proposal

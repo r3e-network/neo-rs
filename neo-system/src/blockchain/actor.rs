@@ -35,15 +35,20 @@ pub(super) async fn run_blockchain(
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
-                cmd = rx.recv() => {
-                    let Some(cmd) = cmd else { break };
-                    cmd
-                }
-                _ = drain_timer.tick() => {
+                // A continuously nonempty mailbox must not starve the tick
+                // that detects a still-running first admission and retries
+                // deferred pool work. Shutdown keeps highest priority.
+                scheduled = drain_timer.tick() => {
                     if state.system_context.is_none() {
                         state.system_context = shared_ctx.get().cloned();
                     }
                     let started = std::time::Instant::now();
+                    if let Some(context) = &state.system_context {
+                        context.tx_firewall().isolate_stalled_admissions(
+                            neo_primitives::time_provider::unix_millis(),
+                            tokio::time::Instant::now().into_std(),
+                        );
+                    }
                     state.handle_drain_unverified(&self_tx).await;
                     if let Some(context) = state.system_context.as_ref()
                         && context.memory_pool().lock().unverified_count() > 0
@@ -52,7 +57,15 @@ pub(super) async fn run_blockchain(
                     }
                     state.pipeline_perf.handled(started.elapsed());
                     state.pipeline_perf.report_due(state.ledger.current_height());
+                    // A very slow drain must give the mailbox a turn, too.
+                    if scheduled.elapsed() >= DRAIN_TIMER_INTERVAL {
+                        drain_timer.reset();
+                    }
                     continue;
+                }
+                cmd = rx.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    cmd
                 }
             }
         };
