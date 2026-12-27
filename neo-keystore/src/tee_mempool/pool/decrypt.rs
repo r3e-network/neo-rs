@@ -1,5 +1,8 @@
 use super::*;
 use neo_cryptography::Hex;
+
+type Resolution = ([u8; 32], u64, TeeResult<Vec<u8>>);
+
 impl TeeMempool {
     /// Phase A decrypt stage: resolve every `Encrypted` entry through the
     /// fail-closed [`ContentState`] state machine.
@@ -32,36 +35,46 @@ impl TeeMempool {
             return ResolveSummary::default();
         }
 
+        self.apply_resolutions(self.pending_resolutions(kem))
+    }
+
+    fn pending_resolutions(&self, kem: &KeyEncapsulation) -> Vec<Resolution> {
         // Snapshot encrypted ciphertexts under a short read lock so decryption / KEM
         // opening never stalls mempool writers under global write locks.
-        let pending: Vec<([u8; 32], Vec<u8>)> = {
+        let pending: Vec<_> = {
             let transactions = self.transactions.read();
             transactions
                 .iter()
                 .filter(|(_, entry)| entry.content_state == ContentState::Encrypted)
-                .map(|(hash, entry)| (*hash, entry.data.clone()))
+                .map(|(hash, entry)| (*hash, entry.timing.sequence_number, entry.data.clone()))
                 .collect()
         };
 
-        let outcomes: Vec<([u8; 32], TeeResult<Vec<u8>>)> = pending
+        pending
             .into_iter()
-            .map(|(hash, data)| {
+            .map(|(hash, sequence, data)| {
                 let res = MempoolCiphertext::decode(&data).and_then(|ciphertext| {
                     ContentCipher::open(&ciphertext, &hash, kem).map(|plaintext| plaintext.to_vec())
                 });
-                (hash, res)
+                (hash, sequence, res)
             })
-            .collect();
+            .collect()
+    }
 
+    fn apply_resolutions(&self, outcomes: Vec<Resolution>) -> ResolveSummary {
         let mut transactions = self.transactions.write();
         let mut ordered = self.ordered.write();
         let mut summary = ResolveSummary::default();
 
-        for (hash, outcome) in outcomes {
+        for (hash, sequence, outcome) in outcomes {
             let Some(entry) = transactions.get_mut(&hash) else {
                 continue;
             };
-            if entry.content_state != ContentState::Encrypted {
+            // A resubmission with different witnesses can share the unsigned
+            // transaction hash. Only resolve the entry from this snapshot.
+            if entry.timing.sequence_number != sequence
+                || entry.content_state != ContentState::Encrypted
+            {
                 continue;
             }
 
@@ -172,4 +185,39 @@ impl TeeMempool {
 
         rejected.len()
     }
+}
+
+#[test]
+fn late_resolution_does_not_replace_a_new_envelope_under_the_same_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let enclave = Arc::new(TeeEnclave::new(crate::tee::enclave::EnclaveConfig {
+        backend: crate::tee::TeeBackend::Software,
+        sealed_data_path: dir.path().to_path_buf(),
+        ..Default::default()
+    }));
+    enclave.initialize().unwrap();
+    let pool = TeeMempool::new(
+        enclave,
+        TeeMempoolConfig {
+            encrypt_contents: true,
+            ordering_policy: FairOrderingPolicy::ThresholdEncryption,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hash = [1; 32];
+    let first = pool.add_transaction(hash, vec![1], 10, 1, [3; 20]).unwrap();
+    let outcomes = pool.pending_resolutions(&pool.content_encryption.as_ref().unwrap().kem);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].2.as_ref().unwrap(), &[1]);
+
+    // Deterministically replace the entry while the resolution lock is released.
+    assert!(pool.remove_transaction(&hash));
+    let next = pool.add_transaction(hash, vec![2], 10, 1, [3; 20]).unwrap();
+    assert_ne!(first, next);
+    assert_eq!(pool.apply_resolutions(outcomes), ResolveSummary::default());
+    assert_eq!(pool.content_state(&hash), Some(ContentState::Encrypted));
+    assert!(pool.get_ordered_transactions(1).is_empty());
+    assert_eq!(pool.resolve_pending().resolved, 1);
+    assert_eq!(pool.get_ordered_transactions(1), vec![(hash, vec![2])]);
 }
