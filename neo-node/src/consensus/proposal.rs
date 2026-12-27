@@ -18,7 +18,7 @@ use neo_execution::ledger::{
     verify_transaction_state_dependent_classified_refs_with_gate,
     verify_transaction_state_independent_classified_inline,
 };
-use neo_p2p::p2p::payloads::InvPayload;
+use neo_p2p::p2p::payloads::{InvPayload, inv_payload::MAX_HASHES_COUNT};
 use neo_primitives::codec::Serializable;
 use neo_primitives::{InventoryType, TransactionRemovalReason, VerifyResult};
 use neo_protocol::payloads::extensible::Extensible as ExtensiblePayload;
@@ -27,11 +27,21 @@ use neo_system::mempool::tx_firewall::WitnessPhase;
 use neo_vm::ScriptBuilder;
 #[cfg(feature = "tee")]
 use parking_lot::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 #[cfg(test)]
 mod tests;
+
+// BroadcastRestartTasks cancels outstanding requests for these hashes. Allow
+// neo-p2p's 60s inventory timeout and one maintenance tick before reissuing.
+const INVENTORY_RETRY_DELAY: Duration = Duration::from_secs(61);
+const MAX_FETCH_ATTEMPTS: u8 = 4;
+
+pub(super) struct ProposalFetch {
+    attempts: u8,
+    retry_at: tokio::time::Instant,
+}
 
 /// Node adapter for [`ProposalCandidateSource`].
 ///
@@ -686,6 +696,97 @@ impl ConsensusActor {
         }
     }
 
+    // A recovered Commit identifies a proposal but does not restore its
+    // transaction bodies. Even successful enqueue can precede the first peer.
+    // Remember attempts per hash so partial delivery never restarts other work.
+    fn request_missing_transactions(&mut self, missing: &HashSet<UInt256>, now_ms: u64) {
+        let Some(service) = &self.service else {
+            return;
+        };
+        let ctx = service.context();
+        let active = if service.is_running() {
+            !ctx.transactions_available && !ctx.not_accepting_payloads_due_to_view_changing()
+        } else {
+            // A stopped service may still have an authorized block to assemble.
+            self.pending_block.as_ref().is_some_and(|block| {
+                block.block_index == ctx.block_index
+                    && block.transaction_hashes == ctx.proposed_tx_hashes
+            })
+        };
+        if !active
+            || self.proposal_rejected
+            || !ctx.prepare_request_received
+            || ctx.proposed_tx_hashes.len() > ctx.max_transactions_per_block
+            || self.my_index.is_none()
+            || self.my_index != ctx.my_index
+            || self.current_block_index != Some(ctx.block_index)
+            || self.current_prev_hash != Some(ctx.prev_hash)
+            || self.current_view != ctx.view_number
+        {
+            return;
+        }
+
+        let now = tokio::time::Instant::now();
+        let mut due: Vec<_> = missing
+            .iter()
+            .copied()
+            .filter(|hash| {
+                self.proposal_fetches.get(hash).is_none_or(|fetch| {
+                    fetch.attempts < MAX_FETCH_ATTEMPTS && now >= fetch.retry_at
+                })
+            })
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        {
+            // A body may have arrived during proposal checks. Respect local
+            // holds, but keep exact witness cooldowns scoped to that encoding.
+            let pool = self.system.mempool();
+            let pool = pool.lock();
+            due.retain(|hash| {
+                !pool.contains_key(hash)
+                    && !pool.has_live_quarantine(hash, now_ms)
+                    && !self
+                        .system
+                        .tx_firewall()
+                        .is_tx_hash_blacklisted(hash, now_ms)
+            });
+        }
+
+        let tasks = self.system.task_manager_handle();
+        for hashes in due.chunks(MAX_HASHES_COUNT) {
+            if self.stopping.is_cancelled()
+                || self.system.is_draining()
+                || self.system.is_persistence_poisoned()
+                || tasks.sender().is_closed()
+                || !at_signing_tip(&self.system, ctx.block_index)
+            {
+                break;
+            }
+            let inv = InvPayload::create(InventoryType::Transaction, hashes);
+            let queued = tasks.broadcast_restart_tasks(inv);
+            if let Err(err) = &queued {
+                debug!(target: "neo", %err, "failed to request missing transactions");
+            }
+            let sent_at = tokio::time::Instant::now();
+            for hash in hashes {
+                let fetch = self.proposal_fetches.entry(*hash).or_insert(ProposalFetch {
+                    attempts: 0,
+                    retry_at: sent_at,
+                });
+                let delay = if queued.is_ok() {
+                    INVENTORY_RETRY_DELAY
+                } else {
+                    // No request was queued. Retry after 1, 2 or 4 seconds.
+                    Duration::from_secs(1 << fetch.attempts)
+                };
+                fetch.attempts += 1;
+                fetch.retry_at = sent_at + delay;
+            }
+        }
+    }
+
     pub(super) fn try_prepare_response(&mut self, now: u64) {
         let Some(service) = self.service.as_mut() else {
             return;
@@ -885,22 +986,8 @@ impl ConsensusActor {
         }
 
         if !missing.is_empty() {
-            let should_request = self
-                .missing_transactions
-                .as_ref()
-                .is_none_or(|prev| prev != &missing);
-            if should_request {
-                let hashes: Vec<UInt256> = missing.iter().copied().collect();
-                let inv = InvPayload::create(InventoryType::Transaction, &hashes);
-                if let Err(err) = self
-                    .system
-                    .task_manager_handle()
-                    .broadcast_restart_tasks(inv)
-                {
-                    debug!(target: "neo", %err, "failed to request missing transactions");
-                }
-                self.missing_transactions = Some(missing);
-            }
+            self.request_missing_transactions(&missing, now);
+            self.missing_transactions = Some(missing);
             return;
         }
 
@@ -924,7 +1011,7 @@ impl ConsensusActor {
         let _ = service.on_transactions_received(proposed_hashes);
     }
 
-    pub(super) fn try_finalize_pending_block(&mut self, _now: u64) {
+    pub(super) fn try_finalize_pending_block(&mut self, now: u64) {
         let Some(block_data) = self.pending_block.clone() else {
             return;
         };
@@ -935,7 +1022,7 @@ impl ConsensusActor {
             return;
         }
 
-        let mut missing = Vec::new();
+        let mut missing = HashSet::new();
         let mut transactions = Vec::with_capacity(block_data.transaction_hashes.len());
 
         for hash in &block_data.transaction_hashes {
@@ -947,18 +1034,11 @@ impl ConsensusActor {
                 transactions.push(tx);
                 continue;
             }
-            missing.push(*hash);
+            missing.insert(*hash);
         }
 
         if !missing.is_empty() {
-            let inv = InvPayload::create(InventoryType::Transaction, &missing);
-            if let Err(err) = self
-                .system
-                .task_manager_handle()
-                .broadcast_restart_tasks(inv)
-            {
-                debug!(target: "neo", %err, "failed to request block transactions");
-            }
+            self.request_missing_transactions(&missing, now);
             return;
         }
 

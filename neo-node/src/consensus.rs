@@ -263,6 +263,7 @@ struct ConsensusActor {
     pending_authorization: Option<actor::BlockRetry>,
     pending_block: Option<BlockData>,
     missing_transactions: Option<HashSet<UInt256>>,
+    proposal_fetches: HashMap<UInt256, proposal::ProposalFetch>,
     proposal_rejected: bool,
     current_block_index: Option<u32>,
     current_view: u8,

@@ -87,6 +87,7 @@ impl ConsensusActor {
             pending_authorization: None,
             pending_block: None,
             missing_transactions: None,
+            proposal_fetches: HashMap::new(),
             proposal_rejected: false,
             current_block_index: None,
             current_view: 0,
@@ -116,6 +117,7 @@ impl ConsensusActor {
         self.pending_authorization = None;
         self.pending_block = None;
         self.missing_transactions = None;
+        self.proposal_fetches.clear();
         self.proposal_rejected = false;
     }
 

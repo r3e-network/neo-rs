@@ -4,11 +4,20 @@ use neo_protocol::ProtocolSettings;
 use neo_wallets::{KeyPair, Nep6Wallet};
 use std::time::Instant;
 
+mod missing;
+
 // Produce the actual H1 event from a one-seat private round, without delivering
 // the earlier broadcasts. An ordinary file in place of the destination's parent
 // makes the durable commit fail on both Windows and Unix, including under root.
 fn blocked_finalization(
     dir: &tempfile::TempDir,
+) -> (ConsensusActor, ConsensusEvent, tempfile::NamedTempFile) {
+    blocked_finalization_with_hashes(dir, Vec::new())
+}
+
+fn blocked_finalization_with_hashes(
+    dir: &tempfile::TempDir,
+    hashes: Vec<UInt256>,
 ) -> (ConsensusActor, ConsensusEvent, tempfile::NamedTempFile) {
     let settings = ProtocolSettings {
         network: 42,
@@ -43,7 +52,7 @@ fn blocked_finalization(
     actor.start_from_chain();
     let service = actor.service.as_mut().unwrap();
     service.on_timer_tick(u64::MAX).unwrap();
-    service.on_transactions_received(Vec::new()).unwrap();
+    service.on_transactions_received(hashes).unwrap();
     assert!(!service.is_running());
     let rx = actor.event_rx.as_mut().unwrap();
     let event = loop {
