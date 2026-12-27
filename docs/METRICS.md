@@ -66,12 +66,18 @@ The metrics pump records the persisted and header heights together every second.
 `sample_status` is `unavailable` before the first sample (`sample_age_ms: null`),
 `fresh` through 5,000 ms, and `stale` after that. Only fresh values establish
 the current lag. A sampled genesis height of zero is valid. With
-`--health-max-header-lag 0`, `max_lag` is `null` and the sample age and lag are
-informational. Shutdown and fatal errors still fail readiness. When
-`ApplicationLogs` or `TokensTracker` is enabled, `/healthz` also includes an
-`"indexers"` object and fails closed (`503`) if an enabled indexer is disabled,
-has recorded any write/commit error (`error_count > 0`), or trails `current_height`
-beyond `max_lag`. Every route is GET only.
+`--health-max-header-lag 0`, `max_lag` is `null` and the header lag check is
+disabled. A monitored role, a nonzero `--health-min-peers` or a nonzero
+`--health-max-block-age-secs` still requires a fresh sample. A readiness
+pause (`readiness_pause_ms`), draining, shutdown or a fatal error also
+returns `503`.
+
+When `ApplicationLogs` or `TokensTracker` is enabled, `/healthz` includes
+an `indexers` object. Readiness fails if a configured indexer reports
+that it is disabled, has recorded a write or commit error, or trails
+`current_height` beyond the configured lag limit. Exchange and archive
+roles require both indexes at the sampled height even when the lag
+limit is disabled. Every route is GET only.
 
 The RPC port has separate `/livez` and `/readyz` routes. They enforce RPC
 authentication and rate limits and return `503` when the RPC service is
@@ -150,9 +156,10 @@ cannot. Readiness alone does not establish a network quorum.
 | `neo_trial_worker_deferred_total` | counter | Simulations deferred without a result, including duplicates and capacity pressure |
 
 The admission counter matches the console's `witness_timeouts_total`. A retry
-counts again if verification runs and times out. Read-only preflight,
-simulation, hits on an existing cooldown, pool rechecks and proposal selection
-do not increment this counter.
+counts again if verification runs and times out, including fresh admission
+after an operator requests `release` or `recheck`. Read-only preflight,
+simulation, hits on an existing cooldown, routine pool reverification and
+proposal selection do not increment this counter.
 
 The first admission timeout allows a retry after the original job finishes.
 A second timeout on that signed version within 60 seconds starts a cooldown.

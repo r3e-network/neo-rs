@@ -82,9 +82,9 @@ neo-node --config lab/node.toml --web
    普通 N3 节点可在 **交易池** 搜索完整交易哈希，点 **查本机交易结果**。交易已离池也能查，无需启动浏览器服务或 RPC。
    只输入哈希不会查询账本。查到已入块后，还要核对执行状态与实际转账或治理结果。见[本机交易查询](#check-a-local-transaction)。
    发送方上限显示采样时实际生效的限制。诊断摘要分别列出共识判定与同步情况，同步已追平仍需检查席位和轮次。
-   填写原因并选择 **暂扣时长**，可设为 **至交易到期**。点击 **暂扣交易** 核对并确认。
-   要放行，选 **解除暂扣并复验**，再核对入池结果。
-   池内交易有提案隔离标记时，先核实并 **解除自动隔离**。**重新验证** 仅适用于池内待验证交易。
+   填写原因并选择 **暂扣时长**，可设为 **至交易到期**。点击 **暂扣交易** 核对并确认。已有提案隔离的交易也可以直接暂扣。
+   要放行，选 **解除暂扣并复验**，再核对入池结果。未到期的自动隔离仍有效。
+   **重新验证** 只适用于池内待验证交易。如果提案隔离仍有效，先单独核实原因。只有确认应恢复提案资格时才选择 **解除自动隔离**。
    处置只影响本节点，无法强制打包。状态变化后点 **重新读取** 会清空草稿。
    暂扣到期或节点重启会清除暂扣，不会自动重提。详见[交易处置结果](#mempool-review)。
    **交易池** 列表下方显示本进程的见证线程占用。应用模拟使用独立线程，首次使用后另起一行显示。超期未完成的任务仍占线程，累计暂缓次数也包括同一任务执行期间的重复请求。请分别比较两组连续采样，勿据此认定某笔交易超时。
@@ -1061,7 +1061,8 @@ digest and `stage=admission`, `reverification` or `proposal`. Use
 select a current record. Agent `neo_get_mempool` exposes only counts for
 these isolations, even with a control token. `counts.witness_bans` is the
 active count across stages. `witness_timeouts_total` counts admission
-timeouts since startup, excluding simulations, pool rechecks and proposals.
+timeouts since startup, including a new timeout after `release` or `recheck`.
+Simulations, routine pool reverification and proposal selection are excluded.
 
 The summary below the list shows process-wide custom witness load and a
 separate line for application simulations after first use. These pools
