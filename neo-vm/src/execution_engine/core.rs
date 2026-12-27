@@ -4,8 +4,8 @@
 
 use super::{
     CallFlags, DEFAULT_GAS_LIMIT, EvaluationStack, ExecutionContext, ExecutionEngine,
-    ExecutionEngineLimits, InteropService, JumpTable, ReferenceCounter, RunStats, StackAllocator,
-    StackAllocatorLimits, StackAllocatorStats, StackItem, VMState, VmError,
+    ExecutionEngineLimits, FaultKind, InteropService, JumpTable, ReferenceCounter, RunStats,
+    StackAllocator, StackAllocatorLimits, StackAllocatorStats, StackItem, VMState, VmError,
 };
 use std::borrow::Cow;
 
@@ -52,7 +52,7 @@ impl ExecutionEngine {
             run_stats: RunStats::default(),
             uncaught_exception: None,
             retained_exception: None,
-            unhandled_vm_exception: false,
+            fault_kind: FaultKind::Other,
             instructions_executed: 0,
             gas_consumed: 0,
             gas_limit: DEFAULT_GAS_LIMIT,
@@ -85,7 +85,7 @@ impl ExecutionEngine {
             run_stats: RunStats::default(),
             uncaught_exception: None,
             retained_exception: None,
-            unhandled_vm_exception: false,
+            fault_kind: FaultKind::Other,
             instructions_executed: 0,
             gas_consumed: 0,
             gas_limit: DEFAULT_GAS_LIMIT,
@@ -147,7 +147,11 @@ impl ExecutionEngine {
     pub(crate) fn on_fault(&mut self, err: VmError) {
         #[cfg(debug_assertions)]
         tracing::trace!(target: "neo::vm", error = ?err, "ExecutionEngine fault");
-        self.unhandled_vm_exception = matches!(&err, VmError::UnhandledException(_));
+        self.fault_kind = match &err {
+            VmError::UnhandledException(_) => FaultKind::UnhandledException,
+            VmError::ExecutionTimeout { .. } => FaultKind::ExecutionTimeout,
+            _ => FaultKind::Other,
+        };
         if self.uncaught_exception.is_none() {
             let message = match err {
                 VmError::CatchableException { message } => message,
@@ -339,14 +343,21 @@ impl ExecutionEngine {
     #[inline]
     #[must_use]
     pub const fn has_unhandled_vm_exception(&self) -> bool {
-        self.unhandled_vm_exception
+        matches!(self.fault_kind, FaultKind::UnhandledException)
+    }
+
+    /// Whether execution faulted because the host's local deadline elapsed.
+    #[inline]
+    #[must_use]
+    pub const fn execution_timed_out(&self) -> bool {
+        matches!(self.fault_kind, FaultKind::ExecutionTimeout)
     }
 
     /// Sets the uncaught exception.
     #[inline]
     pub fn set_uncaught_exception(&mut self, exception: Option<StackItem>) {
         self.uncaught_exception = exception;
-        self.unhandled_vm_exception = false;
+        self.fault_kind = FaultKind::Other;
     }
 
     /// Gets the uncaught exception (matches C# `UncaughtException` property exactly).
@@ -421,7 +432,7 @@ impl ExecutionEngine {
             self.reference_counter = rc;
         }
         self.run_stats = RunStats::default();
-        self.unhandled_vm_exception = false;
+        self.fault_kind = FaultKind::Other;
         self.instructions_executed = 0;
         self.gas_consumed = 0;
         self.gas_limit = DEFAULT_GAS_LIMIT;

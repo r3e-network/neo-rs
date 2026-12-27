@@ -83,6 +83,14 @@ pub const DEFAULT_GAS_LIMIT: u64 = 20_0000_0000; // 20 GAS
 
 use crate::{ExecutionEngineLimits, VmState as VMState};
 
+// Keep terminal causes needed by the host separate from exception text.
+// A contract controls the text of a THROW, never this classification.
+enum FaultKind {
+    Other,
+    UnhandledException,
+    ExecutionTimeout,
+}
+
 /// The execution engine for the Neo VM.
 pub struct ExecutionEngine {
     /// The current state of the VM
@@ -138,8 +146,7 @@ pub struct ExecutionEngine {
     /// exited a pending `finally` block via `RET` (`neo-vm` v3.11.5 PR #607).
     pub(crate) retained_exception: Option<StackItem>,
 
-    /// Whether the terminal fault was a VMUnhandledException rather than a host fault.
-    pub(crate) unhandled_vm_exception: bool,
+    fault_kind: FaultKind,
 
     /// Number of instructions executed during this execution session.
     pub instructions_executed: u64,

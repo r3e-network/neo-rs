@@ -19,6 +19,28 @@ mod execution_engine_tests {
     }
 
     #[test]
+    fn execution_timeout_is_typed_and_resets_with_the_engine() {
+        let mut engine = ExecutionEngine::new(None);
+        let script = Script::new_relaxed(vec![OpCode::PUSH1.byte()]);
+        engine.load_script(script.clone(), -1, 0).unwrap();
+        engine.set_execution_deadline(Some(std::time::Instant::now()));
+        assert_eq!(engine.execute(), VMState::FAULT);
+        assert!(engine.execution_timed_out());
+        assert!(!engine.has_unhandled_vm_exception());
+
+        engine.reset_for_reuse();
+        assert!(!engine.execution_timed_out());
+        assert!(engine.execution_deadline().is_none());
+        engine.load_script(script, -1, 0).unwrap();
+        assert_eq!(engine.execute(), VMState::HALT);
+
+        engine.reset_for_reuse();
+        let message = VmError::ExecutionTimeout { timeout_ms: 0 }.to_string();
+        engine.set_uncaught_exception(Some(StackItem::from_byte_string(message.into_bytes())));
+        assert!(!engine.execution_timed_out());
+    }
+
+    #[test]
     fn test_load_script() {
         let mut engine = ExecutionEngine::new(None);
 
