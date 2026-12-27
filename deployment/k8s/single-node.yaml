@@ -1,0 +1,54 @@
+# Strategic merge patch for the bundled one-node deployment.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: neo-node
+spec:
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: null
+        prometheus.io/port: null
+        prometheus.io/path: null
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      terminationGracePeriodSeconds: 180
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: neo-node
+          env:
+            - name: NEO_HEALTH_BIND
+              value: "127.0.0.1"
+            - name: NEO_HEALTH_MIN_PEERS
+              value: "1"
+          ports:
+            - $patch: replace
+            - name: p2p
+              containerPort: 10333
+              protocol: TCP
+          # Bootstrap can run before the HTTP listener starts. Allow 12 h.
+          startupProbe:
+            exec:
+              command: ["/usr/bin/curl", "-qfsS", "--noproxy", "*", "--max-time", "4", "-o", "/dev/null", "http://127.0.0.1:9090/livez"]
+            periodSeconds: 30
+            failureThreshold: 1440
+            timeoutSeconds: 5
+          livenessProbe:
+            $patch: replace
+            exec:
+              command: ["/usr/bin/curl", "-qfsS", "--noproxy", "*", "--max-time", "4", "-o", "/dev/null", "http://127.0.0.1:9090/livez"]
+            periodSeconds: 15
+            failureThreshold: 5
+            timeoutSeconds: 5
+          readinessProbe:
+            $patch: replace
+            exec:
+              command: ["/usr/bin/curl", "-qfsS", "--noproxy", "*", "--max-time", "4", "-o", "/dev/null", "http://127.0.0.1:9090/readyz"]
+            periodSeconds: 10
+            failureThreshold: 2
+            timeoutSeconds: 5

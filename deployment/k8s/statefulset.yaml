@@ -1,3 +1,6 @@
+# For existing deployments supplying neo-node-config and a governing Service.
+# Render this directory with Kustomize for the self-contained example with
+# loopback probes instead of this base's Pod-wide metrics listener.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

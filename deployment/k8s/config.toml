@@ -1,0 +1,16 @@
+# Public settings only. The StatefulSet selects MainNet and /data/mainnet.
+role = "full"
+
+[p2p]
+listen_address = "0.0.0.0"
+
+[rpc]
+enabled = false
+
+[fast_sync]
+auto = true
+cache_dir = "/data/bootstrap"
+
+# The image entrypoint already enables a loopback health/metrics listener.
+[telemetry.metrics]
+enabled = false
