@@ -79,7 +79,8 @@ impl SignerServerHandle {
         self.service.clone()
     }
 
-    /// Stops the listener and waits for the accept loop to finish.
+    /// Stops the listener and drains its client connections. Explicitly retained
+    /// service handles and unfinished blocking work still own their leases.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.handle.await;
@@ -124,7 +125,9 @@ pub async fn spawn_signer_server_with(
     let connections = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_CONNECTIONS));
 
     let handle = tokio::spawn(async move {
+        let mut clients = tokio::task::JoinSet::new();
         loop {
+            while clients.try_join_next().is_some() {}
             let permit = tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 permit = Arc::clone(&connections).acquire_owned() => match permit {
@@ -146,15 +149,16 @@ pub async fn spawn_signer_server_with(
             };
             let acceptor = tls_acceptor.clone();
             let service = service.clone();
-            tokio::spawn(async move {
+            let mut stopping = shutdown_rx.clone();
+            clients.spawn(async move {
                 // The permit lives as long as the connection.
                 let _permit = permit;
-                let tls_stream = match tokio::time::timeout(
-                    DEFAULT_TLS_HANDSHAKE_TIMEOUT,
-                    acceptor.accept(socket),
-                )
-                .await
-                {
+                let handshake = tokio::select! {
+                    biased;
+                    _ = stopping.changed() => return,
+                    result = tokio::time::timeout(DEFAULT_TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)) => result,
+                };
+                let tls_stream = match handshake {
                     Ok(Ok(stream)) => stream,
                     Ok(Err(error)) => {
                         // Non-TLS or certificate-less clients die here: the
@@ -194,13 +198,31 @@ pub async fn spawn_signer_server_with(
                 let handler = service_fn(move |request| {
                     handle_request(service.clone(), identity.clone(), request)
                 });
-                if let Err(error) = http
-                    .serve_connection(TokioIo::new(tls_stream), handler)
-                    .await
-                {
+                let connection = http.serve_connection(TokioIo::new(tls_stream), handler);
+                tokio::pin!(connection);
+                let completed = tokio::select! {
+                    biased;
+                    _ = stopping.changed() => {
+                        connection.as_mut().graceful_shutdown();
+                        connection.await
+                    }
+                    completed = &mut connection => completed,
+                };
+                if let Err(error) = completed {
                     warn!("signer connection failed from {peer}: {error}");
                 }
             });
+        }
+        drop(listener);
+        // Do not leave idle keep-alive sockets retaining the old watermark.
+        // A blocked client cannot indefinitely extend server shutdown.
+        if tokio::time::timeout(DEFAULT_REQUEST_READ_TIMEOUT, async {
+            while clients.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            clients.shutdown().await;
         }
     });
 

@@ -119,6 +119,31 @@ fn signer_journal_path_preflight_allows_an_existing_distinct_lock() {
     assert_eq!(std::fs::read(&lock).unwrap(), b"running");
 }
 
+#[test]
+fn signer_journal_path_preflight_checks_lease_paths_without_acquiring_them() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("signer.jsonl");
+    let key = KeyPair::generate().unwrap();
+    let provider = provider_section(&key.public_key(), &key.get_script_hash().to_string());
+    let config = service_section(provider.clone(), state.to_str().unwrap());
+    for name in ["signer.jsonl.lease", "signer.jsonl.watermark.jsonl.lease"] {
+        let lease = root.path().join(name);
+        assert!(
+            validate_service_config(&service_section(provider.clone(), lease.to_str().unwrap()))
+                .is_err()
+        );
+        assert!(!lease.exists());
+        std::fs::create_dir(&lease).unwrap();
+        assert!(validate_service_config(&config).is_err());
+        std::fs::remove_dir(lease).unwrap();
+    }
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    let store = DurableSigningStore::open(&state).unwrap();
+    validate_service_config(&config).unwrap();
+    assert!(DurableSigningStore::open(&state).is_err());
+    drop(store);
+}
+
 fn signing_request(account: &str) -> SignRequest {
     SignRequest {
         schema_version: SIGNING_SCHEMA_VERSION,
@@ -625,6 +650,9 @@ async fn guarded_remote_provider_blocks_equivocation_across_reopen() {
     assert_eq!(stub1.inner.calls.load(Ordering::SeqCst), 1);
 
     // Reopen watermark ledger to simulate process restart, then attempt conflicting root at height 42.
+    drop(client1);
+    assert!(DoubleSignGuard::open(&wm_path).is_err());
+    drop(stub1);
     let wm2 = Arc::new(DoubleSignGuard::open(&wm_path).expect("reopen wm2"));
     let (client2, stub2) = make_client(wm2, &[9, 9, 9]);
     let err = client2

@@ -11,10 +11,11 @@ use super::store::{
 };
 use super::types::SignResponse;
 use async_trait::async_trait;
-use neo_primitives::durable_fs::{AppendError, JsonlJournal, OpenError};
+use neo_primitives::durable_fs::{AppendError, JournalLease, JsonlJournal, OpenError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,19 +42,93 @@ enum JournalEvent {
 struct DurableInner {
     journal: JsonlJournal,
     state: SigningState,
+    // A cancelled caller can leave a blocking journal operation in flight.
+    // The last worker closes the journal before releasing either fence.
+    _fence: SigningFence,
+}
+
+/// Older binaries use create_new on the .lock path and leave the file empty.
+/// Keep that path occupied, but only recover our exact marker under the OS lock.
+#[derive(Debug)]
+struct SigningFence {
+    lease: JournalLease,
+    path: PathBuf,
+    marker: Vec<u8>,
+    remove_on_drop: bool,
+}
+
+impl SigningFence {
+    fn acquire(journal: &Path, path: PathBuf) -> io::Result<Self> {
+        let lease = JournalLease::acquire(journal)?;
+        // The parent is now present. Resolve directory aliases, but the journal
+        // itself may not exist yet. Copying a crash marker to a different
+        // directory or changing the journal extension must not authorize recovery.
+        let mut marker = b"neo-rs signing fence v1\n".to_vec();
+        let name = journal.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing signing journal filename",
+            )
+        })?;
+        let parent = journal
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let identity = parent.canonicalize()?.join(name);
+        marker.extend_from_slice(identity.as_os_str().as_encoded_bytes());
+        marker.push(b'\n');
+        let mut fence = Self {
+            lease,
+            path,
+            marker,
+            remove_on_drop: false,
+        };
+        match File::create_new(&fence.path) {
+            Ok(mut file) => {
+                file.write_all(&fence.marker)?;
+                file.sync_all()?;
+                fence.remove_on_drop = true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !fence.lease.initialized() || !fence.marker_matches()? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "legacy or unrecognized .lock file; verify the previous signer is stopped and check its journal before manual recovery",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(fence)
+    }
+
+    fn marker_matches(&self) -> io::Result<bool> {
+        if !fs::symlink_metadata(&self.path)?.is_file() {
+            return Ok(false);
+        }
+        let mut file = File::open(&self.path)?;
+        if file.metadata()?.len() != self.marker.len() as u64 {
+            return Ok(false);
+        }
+        let mut bytes = vec![0; self.marker.len()];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes == self.marker)
+    }
+}
+
+impl Drop for SigningFence {
+    fn drop(&mut self) {
+        if self.remove_on_drop && self.marker_matches().unwrap_or(false) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Append-only signing store that synchronizes every state transition before returning.
-///
-/// A companion process lock is held for the lifetime of the store. If a process exits
-/// uncleanly the lock remains, deliberately requiring operator verification before the
-/// signer can be restarted. This conservative behavior prevents accidental dual-active
-/// use of one signing journal.
+/// The journal's kernel lease spans replay and all outstanding worker operations.
 #[derive(Debug)]
 pub struct DurableSigningStore {
     inner: Arc<Mutex<DurableInner>>,
-    lock_path: PathBuf,
-    _lock_file: File,
 }
 
 impl DurableSigningStore {
@@ -80,33 +155,12 @@ impl DurableSigningStore {
     pub fn open(path: impl AsRef<Path>) -> SignResult<Self> {
         let path = path.as_ref();
         let lock_path = Self::checked_lock_path(path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|error| {
-                storage_error(format!("failed to create signing state directory: {error}"))
-            })?;
-        }
-
-        let lock_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-            .map_err(|error| {
-                storage_error(format!(
-                    "failed to acquire exclusive signing store fence '{}': {error}; verify no signer process is active before removing a stale fence",
-                    lock_path.display()
-                ))
-            })?;
-
-        let result = Self::open_fenced(path, lock_path.clone(), lock_file);
-        if result.is_err() {
-            let _ = fs::remove_file(lock_path);
-        }
-        result
-    }
-
-    fn open_fenced(path: &Path, lock_path: PathBuf, lock_file: File) -> SignResult<Self> {
+        let mut fence = SigningFence::acquire(path, lock_path).map_err(|error| {
+            storage_error(format!(
+                "failed to acquire exclusive signing store fence for '{}': {error}",
+                path.display()
+            ))
+        })?;
         let mut state = SigningState::default();
         let journal =
             JsonlJournal::open(path, |event| replay_event(&mut state, event)).map_err(|error| {
@@ -122,10 +176,17 @@ impl DurableSigningStore {
                 }
             })?;
 
+        fence.lease.mark_initialized().map_err(|error| {
+            storage_error(format!("failed to record signing store lease: {error}"))
+        })?;
+        // Keep a recovered marker in place if validation or replay failed.
+        fence.remove_on_drop = true;
         Ok(Self {
-            inner: Arc::new(Mutex::new(DurableInner { journal, state })),
-            lock_path,
-            _lock_file: lock_file,
+            inner: Arc::new(Mutex::new(DurableInner {
+                journal,
+                state,
+                _fence: fence,
+            })),
         })
     }
 
@@ -140,13 +201,6 @@ impl DurableSigningStore {
             _ => storage_error("failed to append signing state: unknown append error"),
         })?;
         Ok(())
-    }
-}
-
-impl Drop for DurableSigningStore {
-    fn drop(&mut self) {
-        let _ = self._lock_file.sync_all();
-        let _ = fs::remove_file(&self.lock_path);
     }
 }
 
@@ -330,7 +384,7 @@ mod tests {
         SignPurpose, SignRequest,
     };
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io::Write;
+    use std::fs::OpenOptions;
     use tempfile::tempdir;
 
     fn begin_request(id: &str) -> BeginSigningRequest {
@@ -586,6 +640,160 @@ mod tests {
         let _first = DurableSigningStore::open(&path).expect("first");
         let error = DurableSigningStore::open(&path).expect_err("second must fail");
         assert_eq!(error.code, SignErrorCode::StorageFailure);
+    }
+
+    #[test]
+    fn signing_fence_outlives_the_store_while_a_worker_owns_the_journal() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("signing.jsonl");
+        let marker = path.with_extension("lock");
+        let store = DurableSigningStore::open(&path).unwrap();
+        // An abandoned spawn_blocking operation retains exactly this Arc.
+        let pending = Arc::clone(&store.inner);
+        drop(store);
+        assert!(
+            File::create_new(&marker).is_err(),
+            "an old signer could start"
+        );
+        assert!(DurableSigningStore::open(&path).is_err());
+        drop(pending);
+        assert!(!marker.exists());
+        DurableSigningStore::open(&path).unwrap();
+    }
+
+    #[test]
+    fn signing_fence_preserves_legacy_and_unrecognized_markers() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("signing.jsonl");
+        let marker = path.with_extension("lock");
+        for contents in [b"".as_slice(), b"unexpected fence\n"] {
+            fs::write(&marker, contents).unwrap();
+            let error = DurableSigningStore::open(&path).unwrap_err();
+            assert_eq!(error.code, SignErrorCode::StorageFailure);
+            assert!(error.message.contains("legacy"), "{error}");
+            assert_eq!(fs::read(&marker).unwrap(), contents);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn signing_fence_rejects_misplaced_or_incomplete_marker() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("signing.jsonl");
+        let marker = path.with_extension("lock");
+        let store = DurableSigningStore::open(&path).unwrap();
+        let original = fs::read(&marker).unwrap();
+        assert!(!original.is_empty());
+        drop(store);
+        let other = path.with_extension("log");
+        drop(DurableSigningStore::open(&other).unwrap());
+        fs::write(&marker, &original).unwrap();
+        assert!(DurableSigningStore::open(&other).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), original);
+        fs::remove_file(&path).unwrap();
+        assert!(DurableSigningStore::open(&path).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&marker).unwrap(), original);
+        fs::write(&path, b"").unwrap();
+        let partial = &original[..original.len() - 1];
+        fs::write(&marker, partial).unwrap();
+        assert!(DurableSigningStore::open(&path).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), partial);
+    }
+
+    #[test]
+    fn signing_fence_requires_local_lease_and_valid_replay_for_recovery() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("signing.jsonl");
+        let marker = path.with_extension("lock");
+        let store = DurableSigningStore::open(&path).unwrap();
+        let original = fs::read(&marker).unwrap();
+        let copy = tempdir().unwrap();
+        let backup = copy.path().join("signing.jsonl");
+        fs::write(&backup, b"").unwrap();
+        fs::write(backup.with_extension("lock"), &original).unwrap();
+        assert!(DurableSigningStore::open(&backup).is_err());
+        assert_eq!(fs::read(backup.with_extension("lock")).unwrap(), original);
+        drop(store);
+        fs::copy(
+            path.with_added_extension("lease"),
+            backup.with_added_extension("lease"),
+        )
+        .unwrap();
+        assert!(DurableSigningStore::open(&backup).is_err());
+        assert_eq!(fs::read(backup.with_extension("lock")).unwrap(), original);
+        fs::write(&path, b"invalid record\n").unwrap();
+        fs::write(&marker, &original).unwrap();
+        let err = DurableSigningStore::open(&path).unwrap_err();
+        assert!(err.message.contains("corrupt"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"invalid record\n");
+        assert_eq!(fs::read(&marker).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signing_fence_resolves_directory_aliases_but_rejects_linked_files() {
+        let directory = tempdir().unwrap();
+        let alias = directory.path().join("alias");
+        let real = directory.path().join("directory");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let path = real.join("signing.jsonl");
+        let other = alias.join("signing.jsonl");
+        let store = DurableSigningStore::open(&other).unwrap();
+        assert!(DurableSigningStore::open(&path).is_err());
+        let marker = path.with_extension("lock");
+        let original = fs::read(&marker).unwrap();
+        drop(store);
+        fs::write(&marker, original).unwrap();
+        let reopened = DurableSigningStore::open(&path).unwrap();
+        let linked = real.join("linked.jsonl");
+        std::os::unix::fs::symlink(&path, &linked).unwrap();
+        assert!(DurableSigningStore::open(&linked).is_err());
+        drop(reopened);
+        assert!(!marker.exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn signing_fence_recovers_after_exit_without_drop() {
+        use crate::signing::{DoubleSignError, DoubleSignGuard, WatermarkSlot};
+        const CHILD: &str = "NEO_TEST_SIGNING_FENCE_CHILD";
+        let slot = WatermarkSlot::consensus(7, 123, 0, "COMMIT");
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            let watermark = DoubleSignGuard::open(&dir.join("wm.jsonl")).unwrap();
+            watermark.check_and_record(slot, [1; 32]).unwrap();
+            let store = DurableSigningStore::open(dir.join("signing.jsonl")).unwrap();
+            store.begin(begin_request("pending")).await.unwrap();
+            // Skip every destructor. The OS alone releases the file handles.
+            std::process::exit(59);
+        }
+        let directory = tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "signing::durable_store::tests::signing_fence_recovers_after_exit_without_drop",
+            ])
+            .env(CHILD, directory.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(59));
+        let path = directory.path().join("signing.jsonl");
+        let marker = path.with_extension("lock");
+        assert!(marker.is_file());
+        let store = DurableSigningStore::open(&path).unwrap();
+        assert!(File::create_new(&marker).is_err());
+        assert!(DurableSigningStore::open(&path).is_err());
+        let error = store.begin(begin_request("pending")).await.unwrap_err();
+        assert_eq!(error.code, SignErrorCode::RequestInProgress);
+        let watermark = DoubleSignGuard::open(&directory.path().join("wm.jsonl")).unwrap();
+        assert!(matches!(
+            watermark.check_and_record(slot, [2; 32]),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+        drop(store);
+        assert!(!marker.exists());
     }
 
     #[tokio::test]

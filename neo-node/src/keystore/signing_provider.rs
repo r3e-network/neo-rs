@@ -16,6 +16,7 @@ use neo_keystore::signing::{
     WatermarkSlot, validate_remote_provider_config,
 };
 use neo_primitives::UInt160;
+use neo_primitives::durable_fs::JournalLease;
 #[cfg(test)]
 use neo_primitives::time_provider::unix_millis;
 use neo_wallets::{Wallet, WalletProvider};
@@ -609,18 +610,30 @@ fn signer_watermark_path(config: &SignerServiceSection) -> String {
 /// Startup creates missing parent directories. Check the nearest existing
 /// component without creating a journal or taking the running signer's lock.
 fn validate_signer_journal_path(raw: &str) -> Result<()> {
-    use std::io::ErrorKind;
     let path = std::path::Path::new(raw);
     if path.file_name().is_none()
         || matches!(raw.rsplit(std::path::is_separator).next(), Some("" | "."))
     {
         bail!("signer_service.state_path must name a journal file");
     }
+    let lease = JournalLease::checked_path(path)
+        .context("signer_service.state_path cannot use the reserved .lease or .lock extension")?;
+    validate_signer_file(path)?;
+    validate_signer_file(&lease).context("invalid .lease path for signer_service.state_path")
+}
+
+fn validate_signer_file(path: &std::path::Path) -> Result<()> {
+    use std::io::ErrorKind;
     for component in path.ancestors() {
         if component.as_os_str().is_empty() {
             break;
         }
-        match component.metadata() {
+        let metadata = if component == path {
+            component.symlink_metadata()
+        } else {
+            component.metadata()
+        };
+        match metadata {
             Ok(meta) if component == path && !meta.is_file() => {
                 bail!("signer_service.state_path must name a regular file");
             }
@@ -649,8 +662,9 @@ pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<(
         );
     }
     validate_signer_journal_path(&config.state_path)?;
-    DurableSigningStore::checked_lock_path(&config.state_path)
+    let marker = DurableSigningStore::checked_lock_path(&config.state_path)
         .context("signer_service.state_path must differ from its .lock file")?;
+    validate_signer_file(&marker).context("invalid .lock path for signer_service.state_path")?;
     validate_signer_journal_path(&signer_watermark_path(config))
         .context("invalid watermark journal for signer_service.state_path")?;
     let enabled: Vec<_> = config
@@ -1047,6 +1061,13 @@ fn initialize_signer(
         None
     };
 
+    // Acquire the fence recognized by older signers before opening (and
+    // potentially repairing) the shared double-sign watermark.
+    let store: Arc<dyn SigningStore> = Arc::new(
+        DurableSigningStore::open(&config.state_path)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+    );
+
     // Always enforce durable double-sign watermark locking and shadow canary
     // cross-checking for BOTH local and remote signer backends.
     let wm_path = signer_watermark_path(config);
@@ -1236,10 +1257,6 @@ fn initialize_signer(
         }
     }
 
-    let store: Arc<dyn SigningStore> = Arc::new(
-        DurableSigningStore::open(&config.state_path)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?,
-    );
     let service: Arc<dyn SignerService> = Arc::new(DefaultSignerService::with_registry(
         Arc::new(registry),
         store,

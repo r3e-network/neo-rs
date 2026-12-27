@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use neo_primitives::durable_fs::{JsonlJournal, OpenError};
+use neo_primitives::durable_fs::{JournalLease, JsonlJournal, OpenError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -455,6 +455,8 @@ impl GuardState {
 /// Durable fail-closed double-sign guard shared across local and remote signers.
 pub struct DoubleSignGuard {
     inner: Mutex<(JsonlJournal, GuardState)>,
+    // Drop the open journal before releasing the lease on its stable sibling.
+    _lease: JournalLease,
 }
 
 impl std::fmt::Debug for DoubleSignGuard {
@@ -478,14 +480,21 @@ impl DoubleSignGuard {
     /// Opens (or creates) the durable watermark ledger with an explicit
     /// sliding-window retention height count per network.
     pub fn open_with_window(path: &Path, slot_window: u32) -> Result<Self, DoubleSignError> {
+        let mut lease = JournalLease::acquire(path).map_err(|e| {
+            DoubleSignError::Journal(format!("cannot exclusively lock {}: {e}", path.display()))
+        })?;
         let mut state = GuardState::with_window(slot_window);
         let journal = JsonlJournal::open(path, |line: JournalLine| state.apply_line(line))
             .map_err(|e| match e {
                 OpenError::Replay(err) => err,
                 other => DoubleSignError::Journal(format!("open {}: {other}", path.display())),
             })?;
+        lease.mark_initialized().map_err(|e| {
+            DoubleSignError::Journal(format!("cannot record lease for {}: {e}", path.display()))
+        })?;
         Ok(Self {
             inner: Mutex::new((journal, state)),
+            _lease: lease,
         })
     }
 
@@ -700,6 +709,64 @@ fn to_hex(bytes: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watermark_fence_survives_compaction_until_the_last_owner_exits() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watermark.jsonl");
+        let guard = Arc::new(DoubleSignGuard::open(&path).unwrap());
+        let worker = Arc::clone(&guard);
+        assert!(DoubleSignGuard::open(&path).is_err());
+        let slot = WatermarkSlot::consensus(7, 21, 0, "COMMIT");
+        guard.check_and_record(slot.clone(), [1; 32]).unwrap();
+        guard.compact().unwrap();
+        drop(guard);
+        let snapshot = std::fs::read(&path).unwrap();
+        assert!(DoubleSignGuard::open_with_window(&path, 10).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+        drop(worker);
+        let reopened = DoubleSignGuard::open(&path).unwrap();
+        assert!(matches!(
+            reopened.check_and_record(slot, [2; 32]),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+    }
+
+    #[test]
+    fn watermark_fence_rejects_an_occupied_lease_path_without_replaying() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watermark.jsonl");
+        let lease = path.with_added_extension("lease");
+        std::fs::write(&lease, b"other data").unwrap();
+        std::fs::write(&path, b"torn tail").unwrap();
+        assert!(DoubleSignGuard::open(&path).is_err());
+        assert!(DoubleSignGuard::open(&lease).is_err());
+        assert_eq!(std::fs::read(&lease).unwrap(), b"other data");
+        assert_eq!(std::fs::read(&path).unwrap(), b"torn tail");
+    }
+
+    #[test]
+    fn watermark_fence_refuses_to_create_a_replacement_for_a_missing_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watermark.jsonl");
+        let guard = DoubleSignGuard::open(&path).unwrap();
+        guard
+            .check_and_record(WatermarkSlot::state_root(7, 12), [3; 32])
+            .unwrap();
+        drop(guard);
+        let previous = path.with_extension("previous");
+        std::fs::rename(&path, &previous).unwrap();
+        assert!(DoubleSignGuard::open(&path).is_err());
+        assert!(!path.exists());
+        std::fs::rename(previous, &path).unwrap();
+        assert_eq!(
+            DoubleSignGuard::open(&path)
+                .unwrap()
+                .highest_state_root_index(7),
+            Some(12)
+        );
+    }
 
     #[test]
     fn state_messages_have_independent_slots_and_one_durable_floor() {

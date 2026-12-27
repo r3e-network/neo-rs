@@ -461,6 +461,7 @@ async fn an_http2_connection_is_refused() {
 async fn sealed_signing_key_survives_a_server_restart() {
     let first = start_signer(FaultPolicy::default()).await;
     let first_public_key = first.server.service().public_key();
+    let owner = std::sync::Arc::downgrade(&first.server.service());
 
     // Sign once on the first boot.
     {
@@ -485,7 +486,15 @@ async fn sealed_signing_key_survives_a_server_restart() {
         ));
     }
     assert_eq!(first.server.service().signatures_issued(), 1);
-    first.server.shutdown().await;
+    // An idle socket still negotiating TLS must not pin the old instance.
+    let _idle = tokio::net::TcpStream::connect(first.server.local_addr())
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), first.server.shutdown())
+        .await
+        .expect("drains idle clients on shutdown");
+    assert!(owner.upgrade().is_none(), "all old service owners released");
 
     // Restart on the same sealed-data directory and sealed-key file: the
     // SealedKey must unseal to the same signing key (rollback floor intact).

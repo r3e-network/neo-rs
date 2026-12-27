@@ -161,8 +161,15 @@ async fn attest_refuses_a_challenge_at_the_edge_of_the_time_range() {
 async fn sealed_key_is_reused_across_service_instances() {
     let (dir, config) = service_dir("restart");
     let first = SignerService::new(config.clone()).expect("first boot");
+    let public_key = first.public_key();
+    let grpc = first.double_sign_guard();
+    drop(first);
+    // A gRPC backend can outlive the HTTP service that created the guard.
+    let err = SignerService::new(config.clone()).unwrap_err();
+    assert!(err.to_string().contains("watermark"), "{err}");
+    drop(grpc);
     let second = SignerService::new(config).expect("second boot");
-    assert_eq!(first.public_key(), second.public_key());
+    assert_eq!(public_key, second.public_key());
     let _ = dir; // keeps the tempdir alive
 }
 

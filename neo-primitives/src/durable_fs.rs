@@ -15,8 +15,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 mod journal;
+mod lease;
 
 pub use journal::{AppendError, JsonlJournal, OpenError, TailRepair};
+pub use lease::JournalLease;
 
 /// Creates the directory that will hold `path`, when it has one.
 pub fn create_parent_dir(path: &Path) -> io::Result<()> {

@@ -15,6 +15,14 @@ impl SignerService {
         config: SignerServerConfig,
         authorization: ClientAuthorizationPolicy,
     ) -> anyhow::Result<Self> {
+        // Fence the directory before first-boot key creation or journal replay.
+        // Both transports keep this same guard alive.
+        let double_sign_guard = std::sync::Arc::new(
+            crate::signing::DoubleSignGuard::open(
+                &config.sealed_data_dir.join("double-sign-watermark.jsonl"),
+            )
+            .context("failed to open the shared anti-double-sign watermark guard")?,
+        );
         let label = format!("{}:{}", config.key_ref.provider, config.key_ref.key_id);
         let key = std::sync::Arc::new(SealedSigningKey::load_or_generate_with_backend(
             &config.sealed_data_dir,
@@ -32,12 +40,6 @@ impl SignerService {
         let attestation = AttestationService::with_config(enclave, attestation_config)?;
         let journal = Journal::open(&config.sealed_data_dir)
             .context("failed to open the durable operation journal")?;
-        let double_sign_guard = std::sync::Arc::new(
-            crate::signing::DoubleSignGuard::open(
-                &config.sealed_data_dir.join("double-sign-watermark.jsonl"),
-            )
-            .context("failed to open the shared anti-double-sign watermark guard")?,
-        );
         Ok(Self {
             config,
             key,
