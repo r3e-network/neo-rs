@@ -585,6 +585,26 @@ def role_sample(state):
     return dict(sample, state=label(role["state"]))
 
 
+def project_recovery(sample, source):
+    # Process diagnostics are independent of the signing seat and vote totals.
+    data = source.get("consensus_recovery")
+    if data is None or sample["sample_status"] != "fresh":
+        return
+    state = choice(data["state"], ("starting", "healthy", "disconnected", "stalled", "unresponsive",
+                                   "backoff", "restarting", "exhausted", "stopped"))
+    action = choice(data.get("last_action"), (None, "retry_peers", "request_recovery",
+                                             "restart_actor", "stop_unresponsive"))
+    row = dict(enabled=flag(data["enabled"]), state=state, last_action=action)
+    for name in ("restarts", "recovery_requests", "peer_retries"):
+        row[name] = unsigned(data[name])
+    for name in ("height", "heartbeat_age_ms", "height_age_ms", "retry_in_ms"):
+        value = data.get(name)
+        row[name] = None if value is None else unsigned(value, 32 if name == "height" else 64)
+    if state == "healthy" and None in (row["heartbeat_age_ms"], row["height"], row["height_age_ms"]):
+        raise ValueError
+    sample["consensus_recovery"] = row
+
+
 def sample_status(state, now):
     # Agent calls sample independently. Include time spent waiting for other
     # calls after this health observation, even if the chain did not advance.
@@ -633,6 +653,7 @@ def expire_samples(out, now, clock_changed):
         if sample["sample_status"] != "fresh":
             sample["role_status"] = None
             sample.pop("indexers", None)
+            sample.pop("consensus_recovery", None)
             if name == "consensus":
                 sample.update(round=None, dbft_state="unavailable")
             issue = name + "_sample"
@@ -641,6 +662,14 @@ def expire_samples(out, now, clock_changed):
         elif name == "consensus" and round_stale(sample["round"], observed, now):
             sample["round"] = None
             out["uncertain"].append("round_stale")
+        recovery = sample.get("consensus_recovery")
+        # A late reply can no longer establish a healthy heartbeat. Preserve
+        # the overdue heartbeat reported by a worker already marked unresponsive.
+        if (recovery and recovery["state"] == "healthy"
+                and recovery["heartbeat_age_ms"] + now - observed > MAX_AGE_MS):
+            sample.pop("consensus_recovery")
+            if "recovery_sample" not in out["uncertain"]:
+                out["uncertain"].append("recovery_sample")
     if "integrations" in out:
         expire_readiness(out, now, clock_changed)
     node, second = out.get("node"), out.get("consensus")
@@ -691,11 +720,14 @@ def consensus_sample(state, magic, tip, uncertain):
                 raise MonitorError("round_mismatch")
     elif state["dbft_state"] == "validating":
         uncertain.append("round_unavailable")
-    return {**fields(state, "observed_at_unix_ms sample_age_ms"),
-            "current_height": h, "tip_hash": block, "same_tip": same_tip,
-            "role": label(state["role"]), "role_status": role,
-            "sample_status": label(state["sample_status"]), "reason": label(state["reason"]),
-            "dbft_state": label(state["dbft_state"]), "round": progress}
+    sample = {**fields(state, "observed_at_unix_ms sample_age_ms"),
+              "current_height": h, "tip_hash": block, "same_tip": same_tip,
+              "role": label(state["role"]), "role_status": role,
+              "sample_status": label(state["sample_status"]), "reason": label(state["reason"]),
+              "dbft_state": label(state["dbft_state"]), "round": progress}
+    if same_tip:
+        project_recovery(sample, state)
+    return sample
 
 
 def supervisor_fresh(report, started_ms, received_ms, now_ms, *, allow_legacy=False):
@@ -865,6 +897,7 @@ def snapshot(agent, args, expected):
     )
     node.update(tip_hash=tip, sample_status=label(data["sample_status"]), role=label(data["role"]),
                 reason=label(data["reason"]), role_status=role_sample(data))
+    project_recovery(node, data)
     if node["role"] in INDEX_ROLES and node["role_status"] and data.get("indexers") is not None:
         node["indexers"] = indexer_sample(data["indexers"], node["role_status"])
     if "local_rebroadcast" in data:

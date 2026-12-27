@@ -14,6 +14,13 @@ fn check_endpoint(text: &JsonValue) -> Result<(), String> {
     }
 }
 
+/// Disabled dBFT cannot retain a recovery policy, even an explicit false.
+pub(super) fn clear_auto_recover(dbft: &mut toml_edit::Table, applied: &mut Vec<String>) {
+    if dbft.remove("auto_recover").is_some() {
+        applied.push("dbft.auto_recover".into());
+    }
+}
+
 /// Writes a node-role TOML section from a whitelisted set of fields. Section
 /// tables are created when missing, so a card can enable a role the profile
 /// never mentioned; every write goes through the validate/backup/atomic
@@ -26,6 +33,10 @@ pub(super) fn configure_role_action(
 ) -> Result<JsonValue, String> {
     let role = required_str(&params, "role")?;
     let original = read_for_change(profile, &params)?;
+    let recovery = params.get("auto_recover");
+    if recovery.is_some_and(|flag| role != "consensus" || !flag.is_boolean()) {
+        return Err("dbft.auto_recover requires a boolean on the consensus service".into());
+    }
     let mut document: toml_edit::DocumentMut = original
         .parse()
         .map_err(|_| "failed to parse profile".to_string())?;
@@ -91,6 +102,7 @@ pub(super) fn configure_role_action(
             // both sections in legacy profiles that already contain both.
             let dbft = root.contains_key("dbft")
                 || params.get("min_sync_peers").is_some()
+                || recovery.is_some()
                 || params.get("dbft") == Some(&JsonValue::Bool(true));
             if dbft
                 && !root.contains_key("dbft")
@@ -112,10 +124,13 @@ pub(super) fn configure_role_action(
                 apply_fields(
                     dbft,
                     &params,
-                    &["enabled", "auto_start", "min_sync_peers"],
+                    &["enabled", "auto_start", "min_sync_peers", "auto_recover"],
                     "dbft",
                     &mut applied,
                 )?;
+                if params["enabled"] == false && recovery.is_none() {
+                    clear_auto_recover(dbft, &mut applied);
+                }
             }
         }
         "state_service" => {
@@ -281,7 +296,19 @@ pub(super) fn configure_role_action(
     let updated = document.to_string();
     // Re-parse with the node's loader so an invalid write never reaches the
     // profile; persist_document re-validates through the validator as well.
-    let config = load_profile_text(&updated)?;
+    let config = if let Some(flag) = recovery {
+        // Resolve the CLI role and omitted enabled flag just as startup does.
+        let config = NodeConfig::parse_deployment(&updated, None, identity.role)
+            .map_err(|_| "invalid deployment profile for dbft.auto_recover".to_owned())?;
+        if crate::admin::reports::dbft_auto_recover(&config) != flag.as_bool() {
+            return Err(
+                "dbft.auto_recover requires enabled dBFT with role consensus or candidate".into(),
+            );
+        }
+        config
+    } else {
+        load_profile_text(&updated)?
+    };
     if role == "signer_service" {
         identity.check_signer_toggle(&load_profile_text(&original)?, &config)?;
     }

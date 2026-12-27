@@ -52,6 +52,8 @@ enabled = false
 [dbft]
 enabled = true
 auto_start = true
+# Set false to monitor dBFT without automatic recovery actions.
+auto_recover = true
 ignore_recovery_logs = false
 "#
         }
@@ -63,6 +65,7 @@ ignore_recovery_logs = false
 # [dbft]
 # enabled = true
 # auto_start = true
+# auto_recover = true
 
 [rpc]
 enabled = false
@@ -235,6 +238,22 @@ pub(crate) fn write_role_config(role: NodeRole, output_path: &Path) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dbft_auto_recover_templates_preserve_candidate_observation() {
+        let consensus = render_role_config(NodeRole::Consensus);
+        let profile: crate::config::NodeConfig = toml::from_str(&consensus).unwrap();
+        let dbft = profile.dbft.unwrap();
+        assert!(dbft.enabled);
+        assert_eq!(dbft.auto_recover, Some(true));
+
+        let candidate = render_role_config(NodeRole::Candidate);
+        assert!(candidate.contains("# auto_recover = true"));
+        let profile = crate::config::NodeConfig::parse_deployment(&candidate, None, None).unwrap();
+        let dbft = profile.dbft.unwrap();
+        assert!(!dbft.enabled);
+        assert_eq!(dbft.auto_recover, None);
+    }
 
     #[test]
     fn archive_template_enables_both_token_standards() {

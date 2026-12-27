@@ -586,6 +586,65 @@ class AgentMonitorTests(unittest.TestCase):
         role["votes"] = PRIVATE
         self.run_cli(error="invalid_response")
 
+    @staticmethod
+    def recovery(**changes):
+        data = dict(enabled=True, state="healthy", heartbeat_age_ms=12, height=10,
+                    height_age_ms=320, restarts=2, recovery_requests=3, peer_retries=4,
+                    retry_in_ms=None, last_action="request_recovery")
+        data.update(changes)
+        return data
+
+    def test_consensus_recovery_is_process_evidence_not_an_election_change(self):
+        self.assertNotIn("consensus_recovery", self.run_cli()[0]["node"])
+        self.node["consensus_recovery"] = self.recovery(extra=PRIVATE)
+        second = self.recovery(state="stalled", recovery_requests=4, height_age_ms=90_000)
+        self.consensus["consensus_recovery"] = second
+        line, = self.run_cli("--consensus")
+        self.assertEqual(line["node"]["consensus_recovery"], self.recovery())
+        self.assertEqual(line["consensus"]["consensus_recovery"], second)
+        self.assertEqual(line["uncertain"], [])
+        self.assertEqual(line["consensus"]["round"]["height"], 11)
+        self.assertEqual(self.calls[-2:], [(monitor.NODE, {}), (monitor.CONSENSUS, {})])
+
+    def test_consensus_recovery_reports_stopped_and_overdue_workers_without_live_votes(self):
+        for state, action in (("starting", None), ("disconnected", "retry_peers"),
+                              ("unresponsive", "stop_unresponsive"), ("backoff", "restart_actor"),
+                              ("restarting", "restart_actor"), ("exhausted", None), ("stopped", None)):
+            with self.subTest(state=state):
+                recovery = self.recovery(state=state, last_action=action, enabled=False, height=None,
+                                         height_age_ms=None, heartbeat_age_ms=None, retry_in_ms=None)
+                if state == "unresponsive":
+                    recovery.update(heartbeat_age_ms=6000, height=9, height_age_ms=7500)
+                if state == "backoff":
+                    recovery.update(enabled=True, retry_in_ms=1500)
+                self.node.update(consensus_recovery=recovery, role_status=None)
+                self.assertEqual(self.run_cli()[0]["node"]["consensus_recovery"], recovery)
+
+    def test_consensus_recovery_expires_without_claiming_a_stalled_actor_has_recovered(self):
+        for source in (self.node, self.consensus):
+            source["consensus_recovery"] = self.recovery(heartbeat_age_ms=4900)
+        line = self.delayed_cli(monitor.CONSENSUS, 100, "--consensus")
+        self.assertEqual(line["node"]["consensus_recovery"]["state"], "healthy")
+        line = self.delayed_cli(monitor.CONSENSUS, 101, "--consensus")
+        self.assertIn("recovery_sample", line["uncertain"])
+        for key in ("node", "consensus"):
+            self.assertNotIn("consensus_recovery", line[key])
+        line = self.delayed_cli(monitor.CONSENSUS, 5000, "--consensus")
+        self.assertNotIn("consensus_recovery", line["node"])
+        self.assertNotIn("consensus_recovery", line["consensus"])
+        self.consensus["tip_hash"] = HASHES[0]
+        line = self.delayed_cli(monitor.CONSENSUS, 0, "--consensus")
+        self.assertNotIn("consensus_recovery", line["consensus"])
+
+    def test_consensus_recovery_rejects_invalid_numbers_and_free_form_actions(self):
+        for invalid in (dict(enabled=1), dict(state=PRIVATE), dict(last_action=PRIVATE),
+                        dict(restarts=True), dict(heartbeat_age_ms=-1), dict(heartbeat_age_ms=None),
+                        dict(height=2**32), dict(height=None), dict(height_age_ms=0.5),
+                        dict(recovery_requests=2**64), dict(peer_retries=None), dict(retry_in_ms=False)):
+            with self.subTest(invalid=invalid):
+                self.node["consensus_recovery"] = self.recovery(**invalid)
+                self.run_cli(error="invalid_response")
+
     def test_initial_sync_peer_counts_are_observations_not_identity_changes(self):
         for name in ("candidate", "consensus"):
             for n, data in enumerate((self.node, self.consensus)):

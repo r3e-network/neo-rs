@@ -387,7 +387,7 @@ for (const lang of ['zh','en']) {
     for(const role of ['consensus','candidate']) {
       html=await show(role,{dbft_running:true,state:'validating',signing_height:43,validator_for_next_block:true});
       assert.match(html,/H43/);
-      assert.match(html,lang==='zh'?/核对共识轮次/:/Inspect round/);
+      assert.match(html,lang==='zh'?/核对共识轮次与恢复/:/Inspect round and recovery/);
       for(const change of [{signing_height:42},{dbft_running:false},{validator_for_next_block:false},{ready:false}]) {
         const before={...health.role_status};
         Object.assign(health.role_status,change);
@@ -2238,6 +2238,85 @@ test('pinned service fields stay read only and cannot be posted as defaults', as
   assert.equal(ui.changes[0].body.max_connections,undefined);
 });
 
+for (const lang of ['en','zh']) {
+  test(lang+' consensus recovery distinguishes connectivity, block progress and worker failures without actions',async()=>{
+    const ui = open('config',lang), page = ui.module.roles(ui.root);
+    Object.assign(ui.S.overview,{snapshot:{block_height:14},freshUntil:20000});
+    const report = {deployment:{role:'consensus',rpc:{}},roles:[],
+      live:{state:'waiting_for_round',ready:false,observed_height:14,signing_height:null}};
+    ui.replies.set('/roles',report);
+    const heading = lang==='zh' ? /共识恢复/ : /Consensus recovery/;
+    const show = async () => {
+      await page.tick();
+      return ui.element('#role-state').innerHTML;
+    };
+    assert.doesNotMatch(await show(),heading);
+    const recovery = report.consensus_recovery = {enabled:false,state:'starting',height:null,
+      heartbeat_age_ms:null,height_age_ms:null,restarts:2,recovery_requests:3,peer_retries:4,
+      last_action:null,retry_in_ms:null,diagnostic:'private-error'};
+    const first = await show();
+    assert.match(first,heading);
+    assert.match(first,lang==='zh' ? /仅监控/ : /Monitor only/);
+    assert.match(first,lang==='zh' ? /重启次数不能证明/ : /Restarts do not prove/);
+    Object.assign(recovery,{enabled:true,height:14,heartbeat_age_ms:100,height_age_ms:7000});
+    for(const [state,action,zh,en] of [
+      ['disconnected','retry_peers',/对等连接中断/,/Peers disconnected/],
+      ['stalled','request_recovery',/高度停滞/,/Height stalled/],
+      ['unresponsive','stop_unresponsive',/共识任务无响应/,/Consensus worker unresponsive/],
+      ['backoff','restart_actor',/等待重试/,/Waiting to retry/],
+      ['restarting','restart_actor',/重启中/,/Restarting/],
+      ['exhausted',null,/重试已耗尽/,/Retries exhausted/],
+      ['stopped',null,/已停止/,/Stopped/],
+    ]) {
+      Object.assign(recovery,{state,last_action:action,retry_in_ms:state==='backoff'?800:null,
+        heartbeat_age_ms:state==='unresponsive'?6000:100});
+      const html=await show();
+      assert.match(html,lang==='zh'?zh:en);
+      assert.match(html,/H14/);
+      if (state==='backoff') assert.match(html,/800 ms/);
+      assert.doesNotMatch(html,/private-error|<button/);
+    }
+    assert.deepEqual([...new Set(ui.calls)],['/roles']);
+    assert.deepEqual(ui.changes,[]);
+    assert.deepEqual(ui.dialogs,[]);
+  });
+}
+
+test('consensus recovery and votes expire independently without replacing the service editor',async()=>{
+  const ui = open('config','en'), page = ui.module.roles(ui.root);
+  Object.assign(ui.S.overview,{snapshot:{block_height:14},freshUntil:20000});
+  const recovery = {enabled:true,state:'healthy',height:14,heartbeat_age_ms:4800,
+    height_age_ms:4900,restarts:0,recovery_requests:0,peer_retries:0,last_action:null,retry_in_ms:null};
+  const report = {deployment:{role:'consensus',rpc:{}},roles:[],consensus_recovery:recovery,
+    live:{state:'validating',ready:true,observed_height:14,signing_height:15},
+    consensus:{...waitingRound,sample_age_ms:4500}};
+  ui.replies.set('/roles',report);
+  const state = ui.element('#role-state'), pending=page.tick();
+  ui.advance(200);
+  await pending;
+  assert.match(state.innerHTML,/Heartbeat current/);
+  ui.root.innerHTML = 'unsaved changes';
+  ui.timeout(1);
+  assert.doesNotMatch(state.innerHTML,/Consensus recovery/);
+  assert.match(state.innerHTML,/Local consensus progress/);
+  ui.timeout(300);
+  assert.doesNotMatch(state.innerHTML,/Local consensus progress/);
+  assert.equal(ui.root.innerHTML,'unsaved changes');
+  recovery.heartbeat_age_ms=0;
+  await page.tick();
+  ui.timeout(501);
+  assert.match(state.innerHTML,/Heartbeat current/);
+  assert.doesNotMatch(state.innerHTML,/Local consensus progress/);
+  page.expire();
+  assert.doesNotMatch(state.innerHTML,/Consensus recovery/);
+  assert.equal(ui.pendingTimer(),undefined);
+  for (const invalid of [{state:'private-error'},{heartbeat_age_ms:null},{restarts:true},{height:-1}]) {
+    report.consensus_recovery={...recovery,...invalid};
+    await page.tick();
+    assert.doesNotMatch(state.innerHTML,/Consensus recovery|private-error/);
+  }
+});
+
 test('a stale or unavailable role sample stops reporting an active signing height', async () => {
   const ui = open('config','en'), page = ui.module.roles(ui.root);
   const service = {dataset:{running:'consensus'}};
@@ -2493,6 +2572,147 @@ test('exact hash lookup expires its displayed result with the watched entry and 
     assert.doesNotMatch(box.innerHTML,/previous result/);
   }
   assert.ok(ui.calls.every(path=>path===query));
+});
+
+for (const lang of ['zh','en']) {
+  test(lang+' witness timeouts stay separate from the pool and release only the selected record',async()=>{
+    const ui=open('pool',lang), page=ui.module.pool(ui.root);
+    const id='18446744073709551611', hash='0x'+'b'.repeat(64), digest='c'.repeat(64);
+    const ban={id,tx_hash:hash,witness_digest:digest,stage:'proposal',hits:3,
+      created_at_ms:100000,expires_at_ms:200000};
+    const url='/mempool?status=witness_bans&q=&offset=0&limit=15';
+    const list={items:[ban],counts:{total:0,quarantined:0,held:0,witness_bans:2},
+      limit:15,offset:0,filtered:2,sampled_at_ms:120000,attention:0};
+    ui.replies.set(url,list);
+    await ui.tab('witness_bans');
+    assert.match(ui.element('#filters').innerHTML,lang==='zh'?/见证超时 2/:/Witness timeouts 2/);
+    assert.match(ui.element('#page-status').innerHTML,/>0</);
+    const area=ui.element('#queue-items');
+    assert.ok(area.innerHTML.includes('data-ban="'+id+'"'));
+    assert.doesNotMatch(area.innerHTML,/data-tx=/);
+    assert.match(area.innerHTML,lang==='zh'?/提案验证/:/Block proposal/);
+    await ui.event('click','[data-ban]',{dataset:{ban:id}});
+    const panel=ui.element('#inspection');
+    assert.ok(panel.innerHTML.includes(hash) && panel.innerHTML.includes(digest));
+    assert.match(panel.innerHTML,lang==='zh'?/不代表恶意/:/does not establish malicious intent/);
+    assert.doesNotMatch(panel.innerHTML,/id="(?:simulate|advise|inspect-council)"|value="(?:hold|recheck|release)"/);
+    const form={elements:{reason:{value:'reviewed locally'}}};
+    await ui.event('submit','#review',form,{});
+    assert.equal(ui.changes.length,0);
+    ui.replies.set('/mempool/review',{outcome:'witness_ban_released',hash,id,local_only:true});
+    ui.replies.set(url,{...list,items:[],filtered:0});
+    await ui.event('submit','#review',form,{submitter:{value:'release_witness_ban'}});
+    assert.equal(ui.changes.length,1);
+    const change=ui.changes[0];
+    assert.equal(change.path,'/mempool/review');
+    assert.deepEqual(JSON.parse(JSON.stringify(change.body)),{hash,reason:'reviewed locally',
+      decision:{action:'release_witness_ban',id}});
+    assert.equal(change.options.sensitive,true);
+    assert.ok(change.options.confirm.includes(hash) && change.options.confirm.includes(digest));
+    assert.match(change.options.confirm,lang==='zh'?/不会重新入池/:/will not resubmit/);
+    assert.equal(panel.hidden,true);
+    assert.deepEqual(ui.calls,[url,url]);
+  });
+}
+
+test('witness review follows the record across filters and stops on replacement or expiry',async()=>{
+  const ui=open('pool','en'), page=ui.module.pool(ui.root);
+  const hash='0x'+'a'.repeat(64), digest='c'.repeat(64);
+  const ban={id:'9',tx_hash:hash,witness_digest:digest,stage:'admission',hits:2,
+    created_at_ms:1000,expires_at_ms:7000};
+  const url=(offset,q='',extra='')=>'/mempool?status=witness_bans&q='+q+'&offset='+offset+'&limit=15'+extra;
+  const data={counts:{total:2,witness_bans:18},limit:15,offset:0,filtered:18,items:[ban],sampled_at_ms:2000};
+  ui.replies.set(url(0),data);
+  await ui.tab('witness_bans');
+  const choose=()=>ui.event('click','[data-ban]',{dataset:{ban:'9'}});
+  await choose();
+  const form={elements:{reason:{value:'reviewed'}}};
+  const submit=()=>ui.event('submit','#review',form,{submitter:{value:'release_witness_ban'}});
+  const watch='&watch_ban=9';
+  ui.replies.set(url(15,'',watch),{...data,offset:15,items:[],watched_ban:{...ban,hits:4}});
+  await ui.event('click','[data-index]',{dataset:{index:1}});
+  assert.equal(ui.element('#ban-hits').textContent,'4');
+  ui.element('input').value=digest;
+  ui.replies.set(url(0,digest,watch),{...data,watched_ban:ban});
+  await ui.event('submit','#query',ui.root);
+  assert.equal(ui.element('#queue-outcome').innerHTML,'');
+  ui.replies.set(url(0,digest,'&stage=admission'+watch),{...data,watched_ban:ban});
+  await ui.event('change','[name=witness_stage]',{value:'admission'});
+  assert.ok(!ui.element('#review fieldset').disabled);
+  ui.replies.set(url(0,digest,'&stage=admission'+watch),{...data,
+    items:[{...ban,id:'10'}],watched_ban:null});
+  await page.tick();
+  assert.equal(ui.element('#review fieldset').disabled,true);
+  await submit();
+  assert.equal(ui.changes.length,0);
+  ui.replies.set(url(0,digest,'&stage=admission'),data);
+  await page.tick();
+  await choose();
+  ui.advance(5000);
+  await submit();
+  assert.equal(ui.changes.length,0);
+  assert.match(ui.element('#review-update').innerHTML,/expired/);
+});
+
+test('witness confirmation expires while open and a late result cannot close another signed version',async()=>{
+  const ui=open('pool','en'), page=ui.module.pool(ui.root), hash='0x'+'a'.repeat(64);
+  const first={id:'7',tx_hash:hash,witness_digest:'b'.repeat(64),stage:'admission',
+    created_at_ms:1000,expires_at_ms:61000,hits:0};
+  const second={...first,id:'8',witness_digest:'c'.repeat(64),stage:'reverification',
+    created_at_ms:1900,expires_at_ms:61900};
+  const url='/mempool?status=witness_bans&q=&offset=0&limit=15';
+  const data={counts:{total:0,witness_bans:2},items:[second,first],sampled_at_ms:2000,
+    offset:0,filtered:2,limit:15};
+  ui.replies.set(url,data);
+  await ui.tab('witness_bans');
+  const choose=record=>ui.event('click','[data-ban]',{dataset:{ban:record.id}});
+  const submit=()=>ui.event('submit','#review',{elements:{reason:{value:'checked'}}},
+    {submitter:{value:'release_witness_ban'}});
+  await choose(first);
+  let done;
+  ui.replies.set('/mempool/review',new Promise(resolve=>{ done=resolve; }));
+  const request=submit();
+  const change=ui.changes[0];
+  assert.equal(change.body.decision.id,'7');
+  assert.equal(change.options.stillCurrent(),true);
+  ui.advance(58999);
+  assert.equal(change.options.stillCurrent(),true);
+  ui.advance(1);
+  assert.equal(change.options.stillCurrent(),false);
+  const next={...data,counts:{total:0,witness_bans:1},filtered:1,sampled_at_ms:61000,items:[second]};
+  ui.replies.set(url,next);
+  await page.tick();
+  await choose(second);
+  assert.equal(change.options.stillCurrent(),false);
+  ui.replies.set(url+'&watch_ban=8',{...next,watched_ban:{...second,hits:5}});
+  done({outcome:'witness_ban_released',hash,id:first.id,local_only:true});
+  await request;
+  const panel=ui.element('#inspection');
+  assert.equal(panel.hidden,false);
+  assert.ok(panel.innerHTML.includes(second.witness_digest));
+  assert.equal(ui.element('#ban-hits').textContent,'5');
+  assert.equal(ui.changes.length,1);
+});
+
+test('a server-side witness conflict disables that decision and never retries',async()=>{
+  const ui=open('pool','en'), page=ui.module.pool(ui.root);
+  const ban={id:'9',tx_hash:'0x'+'b'.repeat(64),witness_digest:'c'.repeat(64),
+    stage:'admission',created_at_ms:1000,expires_at_ms:61000,hits:0};
+  const url='/mempool?status=witness_bans&q=&offset=0&limit=15';
+  const list={counts:{total:0,witness_bans:1},items:[ban],offset:0,filtered:1,limit:15,sampled_at_ms:2000};
+  ui.replies.set(url,list);
+  await ui.tab('witness_bans');
+  await ui.event('click','[data-ban]',{dataset:{ban:'9'}});
+  const submit=()=>ui.event('submit','#review',{elements:{reason:{value:'reviewed'}}},
+    {submitter:{value:'release_witness_ban'}});
+  ui.replies.set('/mempool/review',Object.assign(new Error('changed or expired'),{status:409}));
+  await assert.rejects(submit(),/expired/);
+  assert.equal(ui.element('#review fieldset').disabled,true);
+  ui.replies.set(url,{...list,items:[],filtered:0});
+  await page.tick();
+  await submit();
+  assert.equal(ui.changes.length,1);
+  assert.equal(ui.notices.length,0);
 });
 
 test('a local pool refresh updates the navigation count even for an empty filter',async()=>{
@@ -2846,4 +3066,67 @@ test('hold and release invalidate the displayed receipt before the queue refresh
     assert.equal(ui.calls.filter(path=>path===query||path===watched).length,2);
     assert.ok(!ui.calls.some(path=>path.startsWith('/transactions/')));
   }
+});
+
+async function recoveryEditor(role, dbft, startup = dbft) {
+  const ui = open('config','en'), page = ui.module.roles(ui.root);
+  ui.S.overview.role = role;
+  const deployment = {role,rpc:{},dbft:dbft.enabled,dbft_auto_start:dbft.auto_start};
+  const service = {id:'consensus',config:{dbft},startup_config:{dbft:startup}};
+  ui.replies.set('/roles',{deployment,next_boot:deployment,editable:true,revision:'r1',roles:[service]});
+  await page.refresh();
+  const edit = () => ui.event('click','[data-edit-role]',{dataset:{editRole:'consensus'}});
+  await assert.rejects(edit(),/cancelled by test/);
+  const save = async values => {
+    const form = new FormData();
+    for (const [key,value] of Object.entries(values)) form.set(key,String(value));
+    ui.replies.set(ui.dialogs[0],form);
+    await edit();
+  };
+  return {ui,save};
+}
+
+test('dBFT recovery changes preserve false in the pending restart review and service request', async () => {
+  for (const role of ['consensus','candidate']) {
+    const dbft = {present:true,enabled:true,auto_start:true,min_sync_peers:2,auto_recover:false};
+    const {ui,save} = await recoveryEditor(role,dbft,{...dbft,auto_recover:true});
+    assert.match(ui.root.innerHTML,/Pending restart/);
+    assert.match(ui.root.innerHTML,/Automatic dBFT recovery/);
+    assert.match(ui.forms[0],/name="auto_recover".*value="false" selected/);
+    await save({auto_recover:true});
+    assert.equal(ui.changes[0].body.auto_recover,true);
+    dbft.auto_recover = true;
+    await save({auto_recover:false});
+    const {path,body,options} = ui.changes[1];
+    assert.equal(path,'/roles/configure');
+    assert.equal(body.role,'consensus');
+    assert.equal(body.dbft,true);
+    assert.equal(body.auto_recover,false);
+    assert.equal(body.revision,'r1');
+    assert.match(options.confirm,/Automatic dBFT recovery/);
+    await save({auto_recover:true,min_sync_peers:4});
+    assert.equal(ui.changes[2].body.min_sync_peers,4);
+    assert.ok(!('auto_recover' in ui.changes[2].body));
+  }
+});
+
+test('dBFT recovery edits are unavailable to observers, legacy nodes and unsupported profiles', async () => {
+  for (const [role,enabled,recovery] of [['candidate',false,null],['full',true,true],
+    [null,true,true],['consensus',true,undefined]]) {
+    const dbft = {present:true,enabled,auto_start:enabled,min_sync_peers:2,auto_recover:recovery};
+    const {ui,save} = await recoveryEditor(role,dbft);
+    assert.doesNotMatch(ui.forms[0],/name="auto_recover"/);
+    await save({auto_recover:false,min_sync_peers:3});
+    assert.equal(ui.changes[0].body.enabled,enabled);
+    assert.equal(ui.changes[0].body.auto_start,enabled);
+    assert.ok(!('auto_recover' in ui.changes[0].body));
+  }
+});
+
+test('dBFT recovery clearing is reviewed when a candidate disables the service', async () => {
+  const {ui,save} = await recoveryEditor('candidate',{present:true,enabled:true,auto_start:true,auto_recover:false});
+  await save({enabled:false,auto_start:false,auto_recover:false});
+  assert.match(ui.changes[0].options.confirm,/Automatic dBFT recovery/);
+  assert.match(ui.changes[0].options.confirm,/defaults to on/i);
+  assert.ok(!('auto_recover' in ui.changes[0].body));
 });

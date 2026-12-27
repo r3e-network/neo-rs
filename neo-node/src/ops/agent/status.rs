@@ -27,11 +27,11 @@ const COUNT: &str = "neo_get_block_count";
 const TOOLS: [(&str, &str); 4] = [
     (
         NODE,
-        "Read the local ledger tip, role readiness, Oracle or state voter activity, indexes, pool counts, rebroadcast worker and consensus progress. Queued work does not prove delivery.",
+        "Read the local ledger tip, role readiness, Oracle or state voter activity, indexes, pool counts, rebroadcast worker, consensus progress and recovery status. Queued work does not prove delivery.",
     ),
     (
         CONSENSUS,
-        "Inspect local election and signing state and fresh dBFT votes. Never add votes across nodes or views.",
+        "Inspect local election and signing state, fresh dBFT votes and process recovery status. Restarts do not prove recovery. Never add votes across nodes or views.",
     ),
     (
         SYNC,
@@ -339,8 +339,11 @@ fn consensus_advice(state: &'static str, round: Option<&DbftProgress>) -> Advice
 
 // Legacy profiles can run dBFT without a named role. Do not invent an
 // election result or a configured identity from the presence of the task.
-fn unnamed_round(system: &NeoSystem, tip: u32) -> (&'static str, Option<DbftProgress>) {
-    let Ok(Some(controller)) = system.get_service::<DbftConsensusController>() else {
+fn unnamed_round(
+    controller: Option<&DbftConsensusController>,
+    tip: u32,
+) -> (&'static str, Option<DbftProgress>) {
+    let Some(controller) = controller else {
         return ("not_configured", None);
     };
     let round = controller.round_at(tip);
@@ -360,7 +363,7 @@ fn usable_round(p: &DbftProgress, tip: u32, signing: Option<u64>) -> bool {
 
 fn consensus_status(
     out: &mut Value,
-    system: &NeoSystem,
+    controller: Option<&DbftConsensusController>,
     tip: u32,
     named_validator: bool,
     live: Option<&(RoleStatus, Option<DbftProgress>)>,
@@ -376,7 +379,7 @@ fn consensus_status(
             (r.state, round)
         })
     } else {
-        unnamed_round(system, tip)
+        unnamed_round(controller, tip)
     };
     out["dbft_state"] = json!(phase);
     out["consensus"] = json!(progress);
@@ -570,9 +573,18 @@ pub(super) async fn call(
         };
     }
     if name != SYNC {
+        // Keep process counters off the public health response and outside
+        // role_status. Recovery can advance without changing a validator seat.
+        let controller = system
+            .get_service::<DbftConsensusController>()
+            .ok()
+            .flatten();
+        if fresh && let Some(recovery) = controller.as_ref().and_then(|c| c.recovery_status()) {
+            out["consensus_recovery"] = json!(recovery);
+        }
         let round = consensus_status(
             &mut out,
-            system,
+            controller.as_deref(),
             tip.height,
             named_validator,
             live.as_ref(),

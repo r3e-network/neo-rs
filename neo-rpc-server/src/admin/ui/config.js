@@ -158,7 +158,7 @@ const settings = {
   rpc:['enabled','port','max_connections','max_batch_size','max_requests_per_second','rate_limit_burst','admission_requests_per_second','admission_burst'],
   p2p:['listen_port','min_desired_connections','max_connections','max_connections_per_address','enable_compression'],
   mempool:['max_transactions','max_transactions_per_sender','rebroadcast_interval_secs'],
-  consensus:['enabled','auto_start','min_sync_peers'],
+  consensus:['enabled','auto_start','auto_recover','min_sync_peers'],
   oracle:['enabled','auto_start','nodes','max_task_timeout','max_oracle_timeout','neofs.endpoint','neofs.timeout','neofs.auto_sign_bearer'],
   state_service:['enabled','full_state','auto_verify'],
   signer_service:['enabled'],
@@ -166,6 +166,7 @@ const settings = {
 };
 const fields = {
   enabled:t('启用服务','Enabled'), auto_start:t('自动启动','Auto-start'),
+  auto_recover:t('自动恢复 dBFT','Automatic dBFT recovery'),
   min_sync_peers:t('签名前最少同步节点数','Minimum synced peers before signing'),
   nodes:t('预言机节点，每行一个','Oracle nodes, one per line'),
   max_task_timeout:t('任务超时','Task timeout'),max_oracle_timeout:t('预言机超时','Oracle timeout'),
@@ -182,7 +183,7 @@ const fields = {
   max_transactions_per_sender:t('单个发送方交易上限','Limit per sender'),
   rebroadcast_interval_secs:t('重播间隔（秒，0 表示关闭）','Rebroadcast interval (seconds, 0 disables)'),
 };
-const booleans = new Set(['enabled','auto_start','auto_verify','full_state','neofs.auto_sign_bearer','enable_compression']);
+const booleans = new Set(['enabled','auto_start','auto_recover','auto_verify','full_state','neofs.auto_sign_bearer','enable_compression']);
 const runtimeFields = {
   observed_height:t('观测高度','Observed height'),registered:t('已注册','Registered'),votes:t('票数','Votes'),
   committee:t('委员会成员','Committee member'),committee_count:t('委员会人数','Committee size'),
@@ -240,7 +241,45 @@ export function initialPeerWait(live) {
 const display = value => value == null ? '—' : typeof value === 'boolean'
   ? badge(value ? t('是','Yes') : t('否','No'),value ? 'ok' : '') : esc(String(value));
 
-function runtime(report, progress = '', peerWait = '') {
+const recoveryStates = {
+  starting:t('共识任务启动中','Consensus worker starting'),
+  healthy:t('心跳正常','Heartbeat current'),
+  disconnected:t('对等连接中断，请核对种子节点与网络。','Peers disconnected. Check seeds and connectivity.'),
+  stalled:t('高度停滞，请对照其他节点的账本和共识轮次。','Height stalled. Compare peer heights and rounds.'),
+  unresponsive:t('共识任务无响应，请核对心跳与日志。','Consensus worker unresponsive. Check its heartbeat and logs.'),
+  backoff:t('等待重试','Waiting to retry'),
+  restarting:t('共识任务重启中','Restarting consensus worker'),
+  exhausted:t('重试已耗尽，请检查节点日志。','Retries exhausted. Check the node log.'),
+  stopped:t('已停止','Stopped'),
+};
+const recoveryActions = {
+  retry_peers:t('重试连接','Retry peer connections'),
+  request_recovery:t('请求共识恢复','Request consensus recovery'),
+  restart_actor:t('重启共识任务','Restart consensus worker'),
+  stop_unresponsive:t('停止无响应任务','Stop unresponsive worker'),
+};
+function recoveryPanel(r) {
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (!r || typeof r.enabled !== 'boolean' || !Object.hasOwn(recoveryStates,r.state) ||
+      ![r.restarts,r.recovery_requests,r.peer_retries].every(count) ||
+      ![r.height,r.heartbeat_age_ms,r.height_age_ms,r.retry_in_ms].every(n=>n == null || count(n)) ||
+      r.height > 0xffffffff || (r.state === 'healthy' && (r.height == null || r.height_age_ms == null ||
+        r.heartbeat_age_ms == null))) return '';
+  const ms = n => n == null ? '—' : fmt(n)+' ms';
+  const state = note(recoveryStates[r.state],r.state === 'healthy' ? '' : 'warn');
+  return section(t('共识恢复','Consensus recovery'),state + pairs([
+    [t('自动恢复','Automatic recovery'),r.enabled ? toggleLabel(true) : t('仅监控','Monitor only')],
+    [t('心跳距今','Heartbeat age'),ms(r.heartbeat_age_ms)],
+    [t('上报高度 / 持续时间','Reported height / age'),(r.height == null ? '—' : 'H'+fmt(r.height))+' / '+ms(r.height_age_ms)],
+    [t('重连 / 恢复请求 / 重启','Peer retries / recovery requests / restarts'),
+      [r.peer_retries,r.recovery_requests,r.restarts].map(n=>fmt(n)).join(' / ')],
+    [t('最近动作','Last action'),Object.hasOwn(recoveryActions,r.last_action) ? recoveryActions[r.last_action] : '—'],
+    ...(r.retry_in_ms == null ? [] : [[t('采样时距重试','Retry delay at sample'),ms(r.retry_in_ms)]]),
+  ]) + note(t('仅统计本次进程。重启次数不能证明恢复，请核对新出块和下一轮签名身份。',
+    'Counts cover this process only. Restarts do not prove recovery. Verify new blocks and the next signing seat.')));
+}
+
+function runtime(report, progress = '', peerWait = '', recovery = '') {
   const live = report.live, d = report.deployment;
   const state = live ? badge(roleLabel(live.state),live.ready ? 'ok' : 'warn') : '';
   const items = [[t('运行角色','Role'),esc(d.role || t('自定义','Custom'))],[t('网络','Network'),esc(report.network)],
@@ -264,7 +303,8 @@ function runtime(report, progress = '', peerWait = '') {
   ];
   const profile = section(t('运行配置','Active profile'),pairs(posture),S.overview?.role === 'council' ?
     `<button data-go="council">${t('委员会治理','Council governance')}</button>` : '');
-  const right = progress ? '<div>' + section(t('本机共识进度','Local consensus progress'),progress) + profile + '</div>' : profile;
+  const round = progress ? section(t('本机共识进度','Local consensus progress'),progress) : '';
+  const right = round || recovery ? '<div>' + round + recovery + profile + '</div>' : profile;
   return `<div class="two">${section(t('节点身份','Node identity'),pairs(items)+peerWait,state)}${right}</div>`;
 }
 
@@ -330,6 +370,8 @@ const option = (c,key) => key.startsWith('neofs.') ? c.neofs?.[key.slice(6)] : c
 const thisBoot = t('本次启动','This boot');
 const nextBoot = t('下次启动预览','Next boot preview');
 const pinned = (role,key) => role.overrides?.includes(key);
+const recoveryReset = t('停用 dBFT 会清除自动恢复设置，再次启用时默认开启自动恢复。',
+  'Disabling dBFT clears this preference. Automatic recovery defaults to on when dBFT is enabled again.');
 
 function serviceField(role,c,key) {
   const value = option(c,key);
@@ -337,7 +379,9 @@ function serviceField(role,c,key) {
     return field(fields[key],`<output>${display(value)}</output>`,
       t('由启动参数指定，修改配置文件不会覆盖该值。','Set at startup. Profile edits cannot override this value.'));
   }
-  return field(fields[key],control(key,value));
+  return field(fields[key],control(key,value),key === 'auto_recover' ?
+    t('默认开启。关闭后仍监控心跳，停止自动重连、请求恢复和重启共识任务。',
+      'On by default. Turning this off keeps heartbeat monitoring but stops automatic peer retries, recovery requests and consensus worker restarts.') : '');
 }
 
 // Only compare the same public fields the service editor displays. A revision
@@ -387,22 +431,28 @@ export function roles(root) {
   }
   function draw(next,started) {
     dispose();
+    if (stale(S.overview)) return runtime(next);
     const [round,height] = roleRound(next) || [];
     // The actor's 0..=5000 ms window is independent of the overview lifetime.
     // Include queue and request time. Older servers did not send an age.
     const age = round?.sample_age_ms;
     const lifetime = age == null ? 5000 : Number.isSafeInteger(age) && age >= 0 ? 5001-age : 0;
-    const remaining = lifetime - (performance.now() - started);
-    if (remaining <= 0 || stale(S.overview)) return runtime(next);
-    const progress = roundProgress(round,height);
-    const peerWait = next.live?.role === next.deployment.role ? initialPeerWait(next.live) : '';
-    if (!progress && !peerWait) return runtime(next);
+    const elapsed = performance.now() - started;
+    const progress = elapsed < lifetime ? roundProgress(round,height) : '';
+    const peerWait = elapsed < lifetime && next.live?.role === next.deployment.role ? initialPeerWait(next.live) : '';
+    // A worker may be unresponsive even while the height sampler is fresh.
+    // Bound the lifetime of a healthy heartbeat independently of vote counts.
+    const r = next.consensus_recovery;
+    const recoveryLife = r?.state === 'healthy' ? 5001-r.heartbeat_age_ms : 5001;
+    const recovery = elapsed < recoveryLife ? recoveryPanel(r) : '';
+    if (!progress && !peerWait && !recovery) return runtime(next);
+    const remaining = Math.min(progress || peerWait ? lifetime : Infinity, recovery ? recoveryLife : Infinity) - elapsed;
     timer = setTimeout(() => {
       if (!root.isConnected) return;
       if (stale(S.overview)) return expire();
-      $('#role-state',root).innerHTML = runtime(next);
+      $('#role-state',root).innerHTML = draw(next,started);
     }, Math.ceil(remaining));
-    return runtime(next,progress,peerWait);
+    return runtime(next,progress,peerWait,recovery);
   }
   async function read() {
     try {
@@ -426,7 +476,7 @@ export function roles(root) {
   on(root,'click','[data-observe]',async () => {
     const title = t('配置观察模式','Observe only');
     const warning = note(t('重启后暂停 dBFT、签名器和钱包自动解锁。已当选节点退出共识前请确认其他验证节点能继续出块。钱包文件和恢复记录会保留。',
-      'At restart, dBFT, signing and wallet auto-unlock will stop. If elected, verify quorum before leaving consensus. Wallet files and recovery logs are retained.'),'warn');
+      'At restart, dBFT, signing and wallet auto-unlock will stop. If elected, verify quorum before leaving consensus. Wallet files and recovery logs are retained.') + ' ' + recoveryReset,'warn');
     const form = await dialog(title,candidateField(report) + warning,t('核对设置','Review'));
     const key = form.get('role_public_key');
     const result = await change('/roles/configure',{role:'candidate',revision:report.revision,
@@ -436,7 +486,10 @@ export function roles(root) {
   });
   on(root,'click','[data-edit-role]',async button => {
     const role = report.roles.find(r => r.id === button.dataset.editRole);
-    const c = roleOptions(role), list = settings[role.id];
+    const c = roleOptions(role);
+    const recoveryAvailable = role.id === 'consensus' && ['consensus','candidate'].includes(report.deployment.role) &&
+      c.present === true && c.enabled === true && typeof c.auto_recover === 'boolean';
+    const list = settings[role.id].filter(key => key !== 'auto_recover' || recoveryAvailable);
     const form = await dialog(labels[role.id], note(restart) +
       list.map(key => serviceField(role,c,key)).join('') +
       (role.id === 'consensus' ? note(t('启用共识需要已配置的签名身份。候选节点只有在下一轮当选并满足同步要求后才签名。',
@@ -444,8 +497,10 @@ export function roles(root) {
       t('核对修改','Review'));
     const body = {role:role.id,revision:report.revision};
     const changes = [];
+    const clearRecovery = recoveryAvailable && !pinned(role,'enabled') && form.get('enabled') === 'false';
     for (const key of list) {
       if (pinned(role,key) || !form.has(key)) continue;
+      if (key === 'auto_recover' && clearRecovery) continue;
       const raw = form.get(key), before = option(c,key);
       if (raw === '' && before == null) continue;
       const value = booleans.has(key) ? raw === 'true' :
@@ -459,6 +514,7 @@ export function roles(root) {
     }
     if (!changes.length) return toast(t('没有更改','No changes'));
     if (role.id === 'consensus') {
+      if (clearRecovery) changes.push([fields.auto_recover,esc(recoveryReset)]);
       body.dbft = !!c.present || ['consensus','candidate'].includes(report.deployment.role);
       body.enabled ??= c.enabled;
       if (c.auto_start != null) body.auto_start ??= c.auto_start;

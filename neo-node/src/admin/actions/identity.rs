@@ -214,6 +214,9 @@ impl Identity {
         profile: &Path,
         validator: &ConfigValidator,
     ) -> Result<JsonValue, String> {
+        if params.get("auto_recover").is_some() {
+            return Err("dbft.auto_recover is unavailable in observation mode".into());
+        }
         if params["observe_only"] != true || !params["revision"].is_string() {
             return Err(
                 "review the current profile and explicitly confirm observation only".into(),
@@ -247,6 +250,9 @@ impl Identity {
                 set_field(ensure_table(root, name)?, key, toml_edit::value(false));
                 applied.push(format!("{name}.{key}"));
             }
+        }
+        if let Some(dbft) = root.get_mut("dbft").and_then(toml_edit::Item::as_table_mut) {
+            config_actions::clear_auto_recover(dbft, &mut applied);
         }
         let report = persist_document(profile, &original, &document.to_string(), Some(validator))
             .map_err(|err| err.to_string())?;

@@ -3,7 +3,6 @@
 use super::*;
 use crate::consensus::DbftRound;
 use neo_system::NeoSystem;
-use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};

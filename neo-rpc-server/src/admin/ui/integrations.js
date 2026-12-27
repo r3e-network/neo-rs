@@ -103,7 +103,7 @@ function roleChecks(health) {
       label(t('采样签名高度','Sampled signing height'),signing ? height(r.signing_height) : '—'),
       label(t('验证人数量','Validators'),count(r.validator_count)),
     ];
-    action = shortcut('roles',t('核对共识轮次','Inspect round'));
+    action = shortcut('roles',t('核对共识轮次与恢复','Inspect round and recovery'));
   } else if (r.role === 'oracle' || r.role === 'state-validator') {
     const oracle = r.role === 'oracle';
     if (r.designation_height !== r.observed_height + (oracle ? 1 : 0) || r.designation_height > 0xffffffff) return '';

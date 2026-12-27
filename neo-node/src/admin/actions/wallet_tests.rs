@@ -650,8 +650,21 @@ fn candidate_changes_are_atomic_role_and_account_bound() {
         std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
         original
     );
+    config_actions::configure_role_action(
+        json!({"role":"consensus","auto_recover":false,"revision":profile_revision(&text)}),
+        &path,
+        &validator,
+        &id,
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let cfg = NodeConfig::parse_deployment(&text, None, None).unwrap();
+    assert_eq!(cfg.dbft.unwrap().auto_recover, Some(false));
     let observe =
         json!({"revision":profile_revision(&text),"role_public_key":key,"observe_only":true});
+    let mut conflicting = observe.clone();
+    conflicting["auto_recover"] = json!(true);
+    assert!(id.observe(conflicting, &path, &validator).is_err());
     assert!(
         identity::Identity::default()
             .observe(observe.clone(), &path, &validator)
@@ -664,10 +677,23 @@ fn candidate_changes_are_atomic_role_and_account_bound() {
     };
     assert!(fixed.observe(observe.clone(), &path, &validator).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-    id.observe(observe, &path, &validator).unwrap();
+    let result = id.observe(observe, &path, &validator).unwrap();
+    assert!(
+        result["applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field == "dbft.auto_recover")
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
+        text
+    );
     let cfg =
         NodeConfig::parse_deployment(&std::fs::read_to_string(&path).unwrap(), None, None).unwrap();
-    assert!(!cfg.unlock_wallet.is_active && !cfg.dbft.unwrap().enabled);
+    let dbft = cfg.dbft.unwrap();
+    assert!(!cfg.unlock_wallet.is_active && !dbft.enabled);
+    assert_eq!(dbft.auto_recover, None);
     assert!(file.exists());
 }
 

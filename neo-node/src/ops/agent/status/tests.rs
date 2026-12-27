@@ -289,11 +289,27 @@ async fn agent_initial_sync_peer_shortage_uses_the_live_gate_not_health_threshol
         assert_eq!(role["ready"], false);
         assert!(role["signing_height"].is_null());
         assert!(out["consensus"].is_null());
+        let recovery = &out["consensus_recovery"];
+        assert!(recovery["enabled"].is_boolean(), "{out}");
+        assert!(recovery["state"].is_string());
+        assert_eq!(recovery["restarts"], 0);
+        assert!(recovery["peer_retries"].is_u64());
+        assert!(recovery["recovery_requests"].is_u64());
+        assert!(role.get("consensus_recovery").is_none());
     }
+    let (_, readiness) = crate::ops::health::readiness(
+        &health,
+        crate::ops::health::HealthThresholds::with_max_header_lag(5),
+        false,
+    )
+    .await;
+    assert!(readiness.get("consensus_recovery").is_none());
+    assert!(readiness["role_status"].get("consensus_recovery").is_none());
     health.write().await.height_sampled_at = Some(Instant::now() - Duration::from_secs(10));
     let stale = call(&system, &health, CONSENSUS).await.unwrap();
     assert_eq!(stale["reason"], "sample_stale");
     assert!(stale["role_status"].is_null());
+    assert!(stale.get("consensus_recovery").is_none());
     health.write().await.height_sampled_at = Some(Instant::now());
     system.context().enable_fast_sync_mode();
     assert_eq!(
@@ -356,6 +372,7 @@ async fn elected_observer_reports_genesis_without_an_rpc_or_web_service() {
         assert_eq!(out["role_status"]["dbft_running"], false);
         assert!(out["role_status"]["signing_height"].is_null());
         assert!(out["consensus"].is_null());
+        assert!(out.get("consensus_recovery").is_none());
         assert!(!out.to_string().contains(&encoded));
     }
     let sync = call(&system, &health, SYNC).await.unwrap();

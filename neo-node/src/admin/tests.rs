@@ -627,6 +627,7 @@ fn consensus_edits_keep_one_section_for_named_deployments() {
         assert!(service.enabled);
         assert_eq!(service.auto_start, Some(true));
         assert_eq!(service.min_sync_peers, Some(6));
+        assert_eq!(service.auto_recover, None);
         if original.contains("recovery_logs") {
             assert_eq!(service.recovery_logs.as_deref(), Some("rounds"));
         }
@@ -635,6 +636,116 @@ fn consensus_edits_keep_one_section_for_named_deployments() {
             original
         );
     }
+}
+
+fn reported_auto_recover(text: &str) -> JsonValue {
+    let parsed = NodeConfig::parse_deployment(text, None, None).unwrap();
+    let report = roles_report(&parsed, "private", AdminNodeFacts::default(), false);
+    let service = report["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["id"] == "consensus")
+        .unwrap();
+    service["config"]["dbft"]
+        .get("auto_recover")
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn dbft_auto_recover_editor_tracks_effective_defaults_and_preserves_explicit_false() {
+    for original in [
+        "role = 'consensus'\n",
+        "role = 'candidate'\n[consensus]\nenabled = true\nauto_start = true\n",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_profile(temp.path(), original);
+        assert_eq!(reported_auto_recover(original), true);
+        for enabled in [false, true] {
+            let before = std::fs::read_to_string(&path).unwrap();
+            let change = configure_role_action(
+                json!({"role":"consensus", "auto_recover":enabled}),
+                &path,
+                &test_validator(),
+            )
+            .unwrap();
+            assert_eq!(change["restart_required"], true);
+            assert_eq!(change["applied"], json!(["dbft.auto_recover"]));
+            assert_eq!(
+                std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
+                before
+            );
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(reported_auto_recover(&text), enabled);
+            let raw: NodeConfig = toml::from_str(&text).unwrap();
+            assert!(raw.consensus.is_none());
+            assert_eq!(raw.dbft.unwrap().auto_recover, Some(enabled));
+            configure_role_action(
+                json!({"role":"consensus","min_sync_peers":3}),
+                &path,
+                &test_validator(),
+            )
+            .unwrap();
+            assert_eq!(
+                reported_auto_recover(&std::fs::read_to_string(&path).unwrap()),
+                enabled
+            );
+        }
+        let disabled = configure_role_action(
+            json!({"role":"consensus","enabled":false,"auto_start":false}),
+            &path,
+            &test_validator(),
+        )
+        .unwrap();
+        assert!(
+            disabled["applied"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "dbft.auto_recover")
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(reported_auto_recover(&text).is_null());
+        assert!(!text.contains("auto_recover"));
+    }
+}
+
+#[test]
+fn dbft_auto_recover_editor_refuses_disabled_unnamed_or_unrelated_profiles() {
+    for original in [
+        "role='candidate'\n",
+        "role='consensus'\n[dbft]\nEnabled=false\n",
+        "role='dev'\n[dbft]\nenabled=true\n",
+        "[dbft]\nenabled=true\n",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_profile(temp.path(), original);
+        assert!(reported_auto_recover(original).is_null());
+        for value in [true, false] {
+            let result = configure_role_action(
+                json!({"role":"consensus","min_sync_peers":4,"auto_recover":value}),
+                &path,
+                &test_validator(),
+            );
+            assert!(result.unwrap_err().contains("auto_recover"));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(!path.with_extension("toml.bak").exists());
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let original = "role='consensus'\n[dbft]\nenabled=true\n";
+    let path = write_profile(temp.path(), original);
+    for invalid in [
+        json!({"role":"consensus","enabled":false,"auto_recover":false}),
+        json!({"role":"consensus","auto_recover":"false"}),
+        json!({"role":"consensus","auto_recover":null}),
+        json!({"role":"rpc","enabled":true,"auto_recover":true}),
+    ] {
+        assert!(configure_role_action(invalid, &path, &test_validator()).is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert!(!path.with_extension("toml.bak").exists());
 }
 
 #[test]

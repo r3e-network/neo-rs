@@ -467,6 +467,10 @@ pub(super) fn roles_source(
         } else {
             report["live"] = JsonValue::Null;
         }
+        // This is a local process observation, not a new election or signing decision.
+        if let Some(recovery) = consensus.as_ref().and_then(|c| c.recovery_status()) {
+            report["consensus_recovery"] = json!(recovery);
+        }
         if independent && let (Some(service), Some(node)) = (&consensus, owner.upgrade()) {
             let height = node.current_block_index();
             if let Some(progress) = service
@@ -499,6 +503,13 @@ pub(super) fn roles_source(
         report["deployment"] = deployment.clone();
         report
     }))
+}
+
+/// The watchdog belongs only to role-managed dBFT. An observer has no setting.
+pub(super) fn dbft_auto_recover(config: &NodeConfig) -> Option<bool> {
+    let dbft = config.dbft.as_ref()?;
+    (dbft.enabled && matches!(config.role, Some(NodeRole::Consensus | NodeRole::Candidate)))
+        .then_some(dbft.auto_recover.unwrap_or(true))
 }
 
 pub(super) fn roles_report(
@@ -545,6 +556,7 @@ pub(super) fn roles_report(
                         "present": config.dbft.is_some(),
                         "enabled": dbft.enabled,
                         "auto_start": dbft.auto_start,
+                        "auto_recover": dbft_auto_recover(config),
                         "min_sync_peers": dbft.min_sync_peers,
                     },
                 },
