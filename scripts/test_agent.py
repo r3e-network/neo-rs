@@ -631,14 +631,11 @@ def main():
             assert seats["quorum"] == seats["validator_count"] == seats["signing_height"] == 1
             assert seats["validators"][0]["public_key"] == manifest["validators"][0]
         print("PASS resolved legacy consensus with automatic signing disabled")
-        config.write_text(
-            text + "[blockchain]\nblock_time=3000\n[consensus]\nenabled=true\nauto_start=true\n",
-            encoding="ascii",
-        )
-        for role in ("dev", None):
-            if role is None:
-                config.write_text(config.read_text(encoding="ascii").removeprefix('role="dev"\n'),
-                                  encoding="ascii")
+        role_line = 'role="dev"\n'
+        assert text.startswith(role_line)
+        active = "[blockchain]\nblock_time=3000\n[consensus]\nenabled=true\nauto_start=true\n"
+        for role, profile in (("dev", text), (None, text[len(role_line):])):
+            config.write_text(profile + active, encoding="ascii")
             with fixture.node(agent=True, web=True):
                 fixture.check_legacy_progress(manifest["magic"], role=role)
             print(f"PASS legacy consensus role={role} advances and reports H+1 in Web and Agent")
