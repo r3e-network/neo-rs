@@ -884,7 +884,7 @@ async fn fetch_segment_with_retry(
     seg_idx: usize,
     start: u64,
     end: u64,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let expected_len = (end - start + 1) as usize;
     let range_header = format!("bytes={start}-{end}");
     let mut last_err = None;
@@ -897,6 +897,10 @@ async fn fetch_segment_with_retry(
                 .send()
                 .await?;
             let status = response.status();
+            if matches!(status.as_u16(), 200 | 416) {
+                // The server ignored the range or it no longer fits the resource.
+                return Ok(None);
+            }
             if status.as_u16() != 206 {
                 bail!("expected HTTP 206 for {range_header}, got {status}");
             }
@@ -918,7 +922,7 @@ async fn fetch_segment_with_retry(
                     buf.len()
                 );
             }
-            Ok::<Vec<u8>, anyhow::Error>(buf)
+            Ok::<_, anyhow::Error>(Some(buf))
         }
         .await;
 
@@ -938,6 +942,12 @@ async fn fetch_segment_with_retry(
     )
 }
 
+enum RangeDownload {
+    Complete,
+    /// The writer saved a non-empty bitmap before a segment exhausted its retries.
+    Partial(anyhow::Error),
+}
+
 /// Downloads `url` to `dest` concurrently across `opts.connections` HTTP `Range`
 /// workers, persisting segment completion in `<dest>.part.meta` for safe resume.
 async fn download_parallel_ranges(
@@ -947,7 +957,7 @@ async fn download_parallel_ranges(
     total_len: u64,
     expected_md5: Option<&str>,
     opts: DownloadOptions,
-) -> Result<()> {
+) -> Result<RangeDownload> {
     let part_path = part_data_path(dest);
     let meta_path = part_meta_path(dest);
     let (mut meta, resumed) =
@@ -1054,7 +1064,7 @@ async fn download_parallel_ranges(
             let (start, end) = segment_bounds(seg_idx, opts.segment_bytes, total_len);
             async move {
                 let data = fetch_segment_with_retry(&client, &url, seg_idx, start, end).await?;
-                Ok::<(usize, u64, Vec<u8>), anyhow::Error>((seg_idx, start, data))
+                Ok::<_, anyhow::Error>((seg_idx, start, data))
             }
         }))
         .buffer_unordered(opts.connections);
@@ -1062,27 +1072,33 @@ async fn download_parallel_ranges(
         let mut fetch_err: Option<anyhow::Error> = None;
         while let Some(item) = stream.next().await {
             match item {
-                Ok(seg) => {
-                    if tx.send(seg).await.is_err() {
+                Ok((seg_idx, start, Some(data))) => {
+                    if tx.send((seg_idx, start, data)).await.is_err() {
                         fetch_err = Some(anyhow::anyhow!("fast sync writer task exited early"));
                         break;
                     }
                 }
+                // Drain the writer before falling back to an ordinary GET.
+                Ok((_, _, None)) => break,
                 Err(err) => {
                     fetch_err = Some(err);
                     break;
                 }
             }
         }
+        drop(stream);
         drop(tx);
         let (final_meta, _downloaded) = writer_task
             .await
             .context("fast sync writer task panicked")??;
         if let Some(err) = fetch_err {
+            if final_meta.completed.iter().any(|&done| done) {
+                return Ok(RangeDownload::Partial(err));
+            }
             return Err(err);
         }
         if final_meta.completed.iter().any(|&done| !done) {
-            bail!("fast sync: incomplete parallel download for {writer_url}");
+            bail!("fast sync: server no longer honors byte ranges for {writer_url}");
         }
     }
 
@@ -1111,7 +1127,7 @@ async fn download_parallel_ranges(
         verified_md5 = expected_md5.is_some(),
         "fast sync: package archive downloaded and verified"
     );
-    Ok(())
+    Ok(RangeDownload::Complete)
 }
 
 /// Downloads `url` to `dest` with range resume and verification.
@@ -1167,23 +1183,49 @@ async fn download_package_with_options(
     validate_http_url(url, "fast sync package")?;
     let client = fast_sync_http_client_builder()
         .connect_timeout(Duration::from_secs(30))
+        .read_timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT)
         .pool_max_idle_per_host(opts.connections)
         .build()?;
 
+    let mut attempted_ranges = false;
     if opts.connections > 1 {
         match probe_range_total(&client, url).await {
             Ok(Some(total_len)) if total_len >= opts.min_parallel_bytes => {
-                match download_parallel_ranges(&client, url, dest, total_len, expected_md5, opts)
+                attempted_ranges = true;
+                // A single-stream resume sees only `dest`. Give the saved, possibly
+                // non-contiguous segments one serial recovery pass first.
+                for connections in [opts.connections, 1] {
+                    let pass = DownloadOptions {
+                        connections,
+                        ..opts
+                    };
+                    let err = match download_parallel_ranges(
+                        &client,
+                        url,
+                        dest,
+                        total_len,
+                        expected_md5,
+                        pass,
+                    )
                     .await
-                {
-                    Ok(()) => return Ok(()),
-                    Err(err) => {
-                        warn!(
-                            target: "neo::fast_sync",
-                            error = %err,
-                            "fast sync: parallel Range download failed; falling back to single-stream resume"
-                        );
-                    }
+                    {
+                        Ok(RangeDownload::Complete) => return Ok(()),
+                        Ok(RangeDownload::Partial(err)) if connections > 1 => {
+                            warn!(
+                                target: "neo::fast_sync",
+                                error = %err,
+                                "fast sync: retrying missing byte ranges on one connection"
+                            );
+                            continue;
+                        }
+                        Ok(RangeDownload::Partial(err)) | Err(err) => err,
+                    };
+                    warn!(
+                        target: "neo::fast_sync",
+                        error = %err,
+                        "fast sync: Range download failed; falling back to single-stream resume"
+                    );
+                    break;
                 }
             }
             Ok(Some(total_len)) => {
@@ -1212,7 +1254,13 @@ async fn download_package_with_options(
 
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
         match download_attempt_single(&client, url, dest, expected_md5).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if attempted_ranges {
+                    let _ = fs::remove_file(part_meta_path(dest));
+                    let _ = fs::remove_file(part_data_path(dest));
+                }
+                return Ok(());
+            }
             Err(error) => {
                 warn!(
                     target: "neo::fast_sync",

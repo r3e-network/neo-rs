@@ -30,15 +30,26 @@ use tempfile::TempDir;
 struct TestHttpServer {
     url: String,
     request_count: Arc<AtomicUsize>,
+    served_bytes: Arc<AtomicUsize>,
 }
 
 impl TestHttpServer {
     /// Serves `body`; handles both `Range: bytes=N-` and `Range: bytes=N-M`.
     fn serve(body: Arc<Vec<u8>>, requests: usize) -> Self {
+        Self::serve_with(body, requests, |_| None)
+    }
+
+    fn serve_with(
+        body: Arc<Vec<u8>>,
+        requests: usize,
+        mut override_status: impl FnMut(Option<(u64, Option<u64>)>) -> Option<u16> + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let port = listener.local_addr().expect("listener addr").port();
         let request_count = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&request_count);
+        let served_bytes = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::clone(&served_bytes);
         thread::spawn(move || {
             for stream in listener.incoming().flatten().take(requests) {
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -71,6 +82,18 @@ impl TestHttpServer {
                         Some((start, end))
                     });
 
+                let range = match override_status(range) {
+                    Some(503) => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    Some(416) => Some((body.len() as u64, None)),
+                    Some(200) => None,
+                    None => range,
+                    Some(other) => panic!("unexpected test HTTP status {other}"),
+                };
                 let (status, served_from, served_end_inclusive) = match range {
                     Some((start, _)) if start >= body.len() as u64 => {
                         ("416 Range Not Satisfiable", 0usize, 0usize)
@@ -100,6 +123,7 @@ impl TestHttpServer {
                     served_end_inclusive,
                     body.len()
                 );
+                bytes.fetch_add(served.len(), Ordering::Relaxed);
                 let _ = stream.write_all(headers.as_bytes());
                 let _ = stream.write_all(served);
                 let _ = stream.flush();
@@ -109,6 +133,7 @@ impl TestHttpServer {
         Self {
             url: format!("http://127.0.0.1:{port}/package.zip"),
             request_count,
+            served_bytes,
         }
     }
 }
@@ -598,6 +623,84 @@ async fn download_parallel_ranges_resumes_only_missing_segments() {
         .expect("resumed parallel download succeeds");
     assert_eq!(std::fs::read(&dest).expect("read downloaded"), body);
     assert_eq!(server.request_count.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_parallel_ranges_retries_only_missing_bytes_after_transient_failure() {
+    let dir = TempDir::new().expect("temp dir");
+    let body: Vec<_> = (0..4096usize).map(|i| (i / 1024) as u8).collect();
+    let digest = Hex::encode(neo_cryptography::Crypto::sha256(&body));
+    let attempts = super::SEGMENT_MAX_ATTEMPTS as usize;
+    // Probe, three good segments, an exhausted final segment, one recovery request.
+    let mut failures = attempts;
+    let server = TestHttpServer::serve_with(Arc::new(body.clone()), attempts + 5, move |range| {
+        if range == Some((3072, Some(4095))) && failures > 0 {
+            failures -= 1;
+            return Some(503);
+        }
+        None
+    });
+    let dest = dir.path().join("recover.acc");
+    let opts = DownloadOptions {
+        connections: 2,
+        segment_bytes: 1024,
+        min_parallel_bytes: 2048,
+    };
+    download_package_with_options(&server.url, &dest, Some(&digest), opts)
+        .await
+        .expect("recover the missing segment");
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert_eq!(server.request_count.load(Ordering::Relaxed), attempts + 5);
+    assert_eq!(server.served_bytes.load(Ordering::Relaxed), 1 + body.len());
+    assert!(!super::part_data_path(&dest).exists());
+    assert!(!super::part_meta_path(&dest).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_parallel_ranges_falls_back_on_ignored_or_unsatisfiable_ranges_and_bad_data() {
+    let opts = DownloadOptions {
+        connections: 2,
+        segment_bytes: 1024,
+        min_parallel_bytes: 2048,
+    };
+    let body = Arc::new(vec![0x53; 2048]);
+    let digest = md5_hex(&body);
+    for status in [Some(200), Some(416), None] {
+        let dir = TempDir::new().expect("temp dir");
+        let dest = dir.path().join("fallback.acc");
+        let server = TestHttpServer::serve_with(Arc::clone(&body), 3, move |range| {
+            if range == Some((1024, Some(2047))) {
+                status
+            } else {
+                None
+            }
+        });
+        // On a normal 206 the stale first segment must still fail the final checksum.
+        std::fs::write(super::part_data_path(&dest), vec![0; body.len()]).unwrap();
+        super::save_part_meta(
+            &super::part_meta_path(&dest),
+            &super::PartMeta {
+                url: server.url.clone(),
+                total_len: body.len() as u64,
+                segment_bytes: opts.segment_bytes,
+                completed: vec![true, false],
+            },
+        )
+        .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            download_package_with_options(&server.url, &dest, Some(&digest), opts),
+        )
+        .await
+        .expect("bounded fallback")
+        .expect("single-stream recovery");
+        assert_eq!(std::fs::read(&dest).unwrap(), *body);
+        // One probe, one range and one whole-file request.
+        assert_eq!(server.request_count.load(Ordering::Relaxed), 3);
+        assert!(!super::part_data_path(&dest).exists());
+        assert!(!super::part_meta_path(&dest).exists());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
