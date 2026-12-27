@@ -9,6 +9,9 @@ use crate::{
     },
 };
 use anyhow::{Result, bail};
+use neo_execution::ledger::validation::transaction_workers::{
+    trial_worker_status, witness_worker_status,
+};
 use neo_execution::{LedgerContract, PolicyContract};
 use neo_primitives::UInt256;
 use neo_system::NeoSystem;
@@ -27,7 +30,7 @@ const COUNT: &str = "neo_get_block_count";
 const TOOLS: [(&str, &str); 4] = [
     (
         NODE,
-        "Read the local ledger tip, role readiness, Oracle or state voter activity, indexes, pool counts, rebroadcast worker, consensus progress and recovery status. Queued work does not prove delivery.",
+        "Read the local ledger tip, role readiness, Oracle or state voter activity, indexes, pool counts, witness and simulation worker loads, rebroadcast worker, consensus progress and recovery status. Queued work does not prove delivery.",
     ),
     (
         CONSENSUS,
@@ -524,6 +527,12 @@ pub(super) async fn call(
         "role":role, "role_status":status,
     });
     if name == NODE {
+        // Both pools are process-wide. Their counters need no transaction
+        // lookup and remain available when the mempool lock is busy.
+        if fresh {
+            out["witness_workers"] = json!(witness_worker_status());
+            out["trial_workers"] = json!(trial_worker_status());
+        }
         let counts = system
             .mempool()
             .try_lock()

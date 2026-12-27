@@ -63,7 +63,7 @@ pub fn run_transaction_trial<T: Send + 'static>(
 }
 
 /// Process-wide capacity for a single class of local work. No transaction identifiers are exposed.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct WorkerStatus {
     /// Number of available worker threads, including busy workers.
     pub capacity: usize,

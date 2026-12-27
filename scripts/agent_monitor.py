@@ -40,6 +40,7 @@ ORACLE_COUNTERS = (
 VOTING_FLAGS = ("active", "synchronized", "signing_error")
 INDEX_ROLES = ("exchange", "archive")
 INDEXERS = ("application_logs", "tokens_tracker")
+WORKER_POOLS = ("witness_workers", "trial_workers")
 
 
 class MonitorError(Exception):
@@ -371,6 +372,19 @@ def expire_readiness(out, now, clock_changed):
             out["uncertain"].append("readiness_height_changed")
 
 
+def worker_load(data):
+    """Process-wide activity, independent of any role or transaction."""
+    row = {key: unsigned(data[key]) for key in (
+        "capacity", "in_flight", "overdue", "oldest_overdue_ms", "deferred_total",
+    )}
+    if not row["overdue"] <= row["in_flight"] <= row["capacity"]:
+        raise ValueError
+    # Sub-millisecond delays round down, so overdue work may still show 0 ms.
+    if not row["overdue"] and row["oldest_overdue_ms"]:
+        raise ValueError
+    return row
+
+
 def local_rebroadcast(data):
     """Only report local tracking and queuing. Neither implies delivery."""
     interval = unsigned(data["interval_secs"])
@@ -654,6 +668,8 @@ def expire_samples(out, now, clock_changed):
             sample["role_status"] = None
             sample.pop("indexers", None)
             sample.pop("consensus_recovery", None)
+            for pool in WORKER_POOLS:
+                sample.pop(pool, None)
             if name == "consensus":
                 sample.update(round=None, dbft_state="unavailable")
             issue = name + "_sample"
@@ -904,6 +920,10 @@ def snapshot(agent, args, expected):
         node["local_rebroadcast"] = local_rebroadcast(data["local_rebroadcast"])
     if data["sample_status"] != "fresh":
         uncertain.append("node_sample")
+    else:
+        for pool in WORKER_POOLS:
+            if pool in data:
+                node[pool] = worker_load(data[pool])
     out = {"ok": True, "network_magic": magic, "node": node, "uncertain": uncertain}
     if args.integrations:
         out["integrations"] = integration_sample(agent.read(INTEGRATIONS), magic, ticks[0], uncertain)

@@ -58,6 +58,53 @@ fn genesis_skew_or_unknown_interval_is_not_evidence_of_a_stalled_chain() {
     assert_eq!(tip.age_intervals(21_000), None);
 }
 
+#[tokio::test]
+async fn transaction_worker_load_is_only_exposed_on_fresh_node_status() {
+    let system = NeoSystem::new(ProtocolSettings::default_settings(), None, None).unwrap();
+    let health = Arc::new(RwLock::new(HealthState::default()));
+    let keys = ["witness_workers", "trial_workers"];
+    for (status, age, height) in [
+        ("unavailable", None, 0),
+        ("stale", Some(10), 0),
+        ("height_changed", Some(0), 1),
+        ("fresh", Some(0), 0),
+    ] {
+        {
+            let mut state = health.write().await;
+            state.current_height = height;
+            state.height_sampled_at = age.map(|s| Instant::now() - Duration::from_secs(s));
+        }
+        let out = call(&system, &health, NODE).await.unwrap();
+        assert_eq!(out["sample_status"], status);
+        for key in keys {
+            if status != "fresh" {
+                assert!(out.get(key).is_none());
+                continue;
+            }
+            // Other tests may use the same process-wide pools concurrently.
+            let sample = out[key].as_object().expect(key);
+            assert_eq!(sample.len(), 5);
+            let count = |field: &str| sample[field].as_u64().unwrap();
+            assert!(count("overdue") <= count("in_flight"));
+            assert!(count("in_flight") <= count("capacity"));
+            assert!(sample["oldest_overdue_ms"].is_u64());
+            assert!(sample["deferred_total"].is_u64());
+        }
+    }
+    for tool in [CONSENSUS, SYNC, COUNT] {
+        let out = call(&system, &health, tool).await.unwrap();
+        assert!(keys.iter().all(|key| out.get(*key).is_none()));
+    }
+    let (_, ready) = crate::ops::health::readiness(
+        &health,
+        crate::ops::health::HealthThresholds::with_max_header_lag(5),
+        false,
+    )
+    .await;
+    assert!(keys.iter().all(|key| ready.get(*key).is_none()));
+    system.shutdown().await.unwrap();
+}
+
 #[test]
 fn proposals_and_commit_records_stay_local_to_the_signing_round() {
     let mut p = DbftProgress {

@@ -326,6 +326,56 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertTrue(result[3]["local_policy"]["held"])
         self.assertEqual(result[4]["status"], "not_found")
 
+    def test_worker_load_uses_only_node_status_and_five_public_counters_per_pool(self):
+        legacy = self.run_cli()[0]["node"]
+        self.assertNotIn("witness_workers", legacy)
+        self.assertNotIn("trial_workers", legacy)
+        self.calls.clear()
+        idle = dict(capacity=0, in_flight=0, overdue=0, oldest_overdue_ms=0, deferred_total=0)
+        busy = dict(capacity=4, in_flight=4, overdue=4, oldest_overdue_ms=0, deferred_total=2**64 - 1)
+        self.node.update(witness_workers=dict(busy, digest=PRIVATE), trial_workers=dict(idle, note=PRIVATE))
+        line, = self.run_cli()
+        self.assertEqual(self.calls, [(None, None), (monitor.NODE, {})])
+        self.assertEqual(line["node"]["witness_workers"], busy)
+        self.assertEqual(line["node"]["trial_workers"], idle)
+        self.assertEqual(line["uncertain"], [])
+        self.node.pop("trial_workers")
+        self.consensus["witness_workers"] = idle
+        line, = self.run_cli("--consensus")
+        self.assertEqual(line["node"]["witness_workers"], busy)
+        self.assertNotIn("trial_workers", line["node"])
+        self.assertNotIn("witness_workers", line["consensus"])
+        self.assertEqual(line["uncertain"], [])
+
+    def test_worker_load_expires_with_the_node_sample_while_waiting_for_transactions(self):
+        workers = dict(capacity=4, in_flight=2, overdue=1, oldest_overdue_ms=17, deferred_total=2)
+        self.node.update(witness_workers=workers, trial_workers=workers)
+        self.statuses(1)
+        for delay in (4990, 4991, -1):
+            line = self.delayed_cli(monitor.TRANSACTIONS, delay, "--tx", HASHES[0])
+            for key in ("witness_workers", "trial_workers"):
+                if delay == 4990:  # Sample age 10 ms plus 4990 ms in transit.
+                    self.assertEqual(line["node"][key], workers)
+                else:
+                    self.assertNotIn(key, line["node"])
+            self.assertEqual("node_sample" in line["uncertain"], delay != 4990)
+            self.assertEqual(line["transactions"]["statuses"][0]["txid"], HASHES[0])
+        for status in ("stale", "unavailable", "height_changed"):
+            self.node["sample_status"] = status
+            line, = self.run_cli()
+            self.assertNotIn("witness_workers", line["node"])
+            self.assertNotIn("trial_workers", line["node"])
+
+    def test_worker_load_rejects_invalid_numbers_and_contradictory_counts(self):
+        workers = dict(capacity=4, in_flight=2, overdue=1, oldest_overdue_ms=17, deferred_total=2)
+        for name in ("witness_workers", "trial_workers"):
+            for bad in (None, {}, dict(workers, capacity=True), dict(workers, in_flight=5),
+                        dict(workers, overdue=3), dict(workers, overdue=0), dict(workers, overdue=-1),
+                        dict(workers, in_flight=2.0), dict(workers, oldest_overdue_ms=None),
+                        dict(workers, deferred_total=2**64)):
+                with self.subTest(name=name, bad=bad), patch.dict(self.node, {name: bad}):
+                    self.run_cli(error="invalid_response")
+
     def test_local_rebroadcast_is_only_worker_and_queue_evidence(self):
         stats = self.node["local_rebroadcast"] = dict(
             interval_secs=0, tracked=0, capacity=10000, worker=None, last_cycle=None, note=PRIVATE)

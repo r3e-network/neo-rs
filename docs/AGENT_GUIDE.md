@@ -276,7 +276,7 @@ print(status["network_magic"], status["current_height"], status["reason"])
 | `neo_get_readiness` | 和 HTTP 探针使用同一组阈值与检查。`http_status` 是判定结果，`listener_configured` 表示本次启动至少成功绑定一个健康或指标端口。端口可达性须从实际探测位置验证。指定身份时，只有 `role_sample_current=true` 才能将 `role_status` 视为本次高度的观察。 |
 | `neo_get_validator_set` | 以当前本地账本为准，返回 `signing_height`、有序的 `validators` 公钥与索引、`quorum`、`view0_primary`。有 RPC 时遵守 `getnextblockvalidators` 的禁用设置。 |
 | `neo_get_block_count` | 含创世块的区块数，等于已提交高度加一。 |
-| `neo_get_node_status` | 链尖、采样时间、角色状态、索引、交易池计数、`reason` 和 `next_check`。 |
+| `neo_get_node_status` | 链尖、采样时间、角色状态、索引、交易池计数、见证与模拟线程负载、`reason` 和 `next_check`。 |
 | `neo_get_sync_status` | 区块头落后量、同伴报告高度、状态根和索引游标。空值表示缺少证据。 |
 | `neo_get_consensus_status` | 本机身份是否当选、实际签名高度、dBFT 视图与票数。 |
 
@@ -286,7 +286,9 @@ print(status["network_magic"], status["current_height"], status["reason"])
 
 `neo_get_mempool` 的 `counts.witness_bans` 给出本机当前隔离的见证版本数。超时本身不能证明无效或恶意。Agent 的读写令牌都不能列举、延长或解除这些隔离。遇到重复超时，先核对链上结果和节点负载，再请管理员从[见证超时列表](admin-console.md#witness-timeouts)复核。
 
-同一响应的 `witness_workers` 和 `trial_workers` 分别反映进程共享的自定义见证验证负载和应用模拟负载。两组各自限额，不随筛选或分页改变范围。查看 `in_flight` 占用的线程数与总容量 `capacity`，其中 `overdue` 项已过调用方的截止时间，最长超出 `oldest_overdue_ms` 毫秒。`deferred_total` 累计本次启动以来暂缓验证的次数，含同一签名版本仍在同组处理时的重复请求。未初始化时五项均为零。比较连续采样可判断负载变化，无法据此识别交易或统计隔离数。
+`neo_get_node_status` 的新鲜样本也包含下述两组计数，`agent_monitor.py` 将它们保留在 `node` 下。值班轮询只需读取节点状态，无需枚举交易。旧节点可以缺少这些字段，采样过期后脚本会移除这两组计数。字段缺失时不能推断线程空闲。
+
+`neo_get_mempool` 和 `neo_get_node_status` 的 `witness_workers` 和 `trial_workers` 分别反映进程共享的自定义见证验证负载和应用模拟负载。两组各自限额，不随筛选或分页改变范围。查看 `in_flight` 占用的线程数与总容量 `capacity`，其中 `overdue` 项已过调用方的截止时间，最长超出 `oldest_overdue_ms` 毫秒。`deferred_total` 累计本次启动以来该组暂缓处理的次数，含同一签名版本仍在同组处理时的重复请求。未初始化时五项均为零。比较连续采样可判断负载变化，无法据此识别交易或统计隔离数。
 
 升级交接后，用 `neo_get_upgrade_status` 核对运行版本 `version`、上次升级时间 `last_upgraded_at_ms` 和回滚时间 `last_rollback_at_ms`。`autoupgrade.result=staged` 仅说明已交接。`rollback_available=true` 表示记录中的备份文件存在，且记录的备份摘要与当前程序摘要不同。查询不校验文件内容或剩余空间。回滚成功后两份摘要可能相同，即使备份仍在也会返回 `false`。子进程未能启动时，Agent 和 Web 均无法用于恢复，请按[主机恢复步骤](UPGRADE_GUIDE.md#failed-swap)处理。
 

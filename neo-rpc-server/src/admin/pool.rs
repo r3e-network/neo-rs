@@ -5,7 +5,7 @@
 use super::AdminAction;
 use neo_execution::application_engine::Nep17Parser;
 use neo_execution::ledger::validation::transaction_workers::{
-    WorkerStatus, trial_worker_status, witness_worker_status,
+    trial_worker_status, witness_worker_status,
 };
 use neo_primitives::{UInt160, UInt256, codec::Serializable, time_provider::unix_millis};
 use neo_protocol::payloads::Transaction;
@@ -96,14 +96,6 @@ pub(super) fn witness_row(ban: &WitnessBan) -> Value {
         "id":ban.id.to_string(), "tx_hash":ban.tx_hash.to_string(),
         "witness_digest":ban.witness_digest, "stage":ban.stage,
         "created_at_ms":ban.created_at_ms, "expires_at_ms":ban.expires_at_ms, "hits":ban.hits,
-    })
-}
-
-fn worker_summary(workers: WorkerStatus) -> Value {
-    json!({
-        "capacity":workers.capacity, "in_flight":workers.in_flight,
-        "overdue":workers.overdue, "oldest_overdue_ms":workers.oldest_overdue_ms,
-        "deferred_total":workers.deferred_total,
     })
 }
 
@@ -338,8 +330,8 @@ impl AdminMempool {
             "offset":query.offset,"limit":limit,"attention":attention,"items":rows,
             "capacity":self.system.settings().memory_pool_max_transactions,
             "witness_timeouts_total":self.system.context().witness_timeouts_total(),
-            "witness_workers":worker_summary(witness_workers),
-            "trial_workers":worker_summary(trial_workers),
+            "witness_workers":witness_workers,
+            "trial_workers":trial_workers,
             "fee_floor_bps":floor,"sender_limit":sender_limit,"model_configured":self.advisor.is_some()});
         if matches!(query.status, Filter::WitnessBans) {
             result["watched_ban"] = json!(watched_ban);
