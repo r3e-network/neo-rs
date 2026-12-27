@@ -376,37 +376,24 @@ pub(crate) fn reconcile_previous_boot(
             .ok()
             .and_then(|txt| serde_json::from_str::<CrashForensicsBundle>(&txt).ok());
         if let Some(bundle) = parsed {
-            if let Some(ref crumb) = bundle.in_flight {
-                if let Some(ref tx_hex) = crumb.tx_hash
-                    && let Ok(hash) = UInt256::parse(tx_hex)
-                {
-                    let entry = system.blacklist_and_evict(
-                        BlacklistDimension::TxHash(hash),
-                        POISON_PILL_TTL_MS,
-                        format!("poison-pill quarantined after crash: {}", bundle.message),
-                        "crash_recovery_poison_pill",
-                        false,
-                        now_ms,
-                    );
-                    quarantined_targets.push(entry.target_display);
-                }
-                if let Some(ref sh_hex) = crumb.script_hash
-                    && let Ok(bytes) = neo_cryptography::Hex::decode(sh_hex)
-                    && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
-                {
-                    let entry = system.blacklist_and_evict(
-                        BlacklistDimension::ScriptHash(arr),
-                        POISON_PILL_TTL_MS,
-                        format!(
-                            "poison-pill script quarantined after crash: {}",
-                            bundle.message
-                        ),
-                        "crash_recovery_poison_pill",
-                        true,
-                        now_ms,
-                    );
-                    quarantined_targets.push(entry.target_display);
-                }
+            // A restore breadcrumb identifies one unconfirmed transaction.
+            // The script digest is diagnostic only. Unrelated payments and
+            // read-only calls can legitimately use the exact same script.
+            if bundle.kind == "panic"
+                && let Some(ref crumb) = bundle.in_flight
+                && crumb.subsystem == "mempool_restore"
+                && let Some(ref tx_hex) = crumb.tx_hash
+                && let Ok(hash) = UInt256::parse(tx_hex)
+            {
+                let entry = system.blacklist_and_evict(
+                    BlacklistDimension::TxHash(hash),
+                    POISON_PILL_TTL_MS,
+                    "transaction in flight during a mempool restore panic",
+                    "crash_recovery_poison_pill",
+                    false,
+                    now_ms,
+                );
+                quarantined_targets.push(entry.target_display);
             }
             (
                 bundle.kind,
@@ -477,7 +464,8 @@ mod tests {
     async fn reconcile_quarantines_poison_pill_and_archives_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let poison_tx = UInt256::from([0x19; 32]);
-        let poison_script = [0x77; 32];
+        let shared_script = [0x11];
+        let poison_script = neo_system::mempool::script_sha256(&shared_script);
         let bundle = CrashForensicsBundle {
             timestamp_ms: unix_millis(),
             kind: "panic".to_owned(),
@@ -498,10 +486,29 @@ mod tests {
         write_crash_bundle(dir.path(), &bundle).unwrap();
         write_running_lock(dir.path(), 12);
 
-        let system = Arc::new(NeoSystem::new(ProtocolSettings::default(), None, None).unwrap());
+        let system = NeoSystem::new(ProtocolSettings::default(), None, None).unwrap();
         let pm = reconcile_previous_boot(dir.path(), "memory", &system).expect("postmortem");
         assert_eq!(pm.kind, "panic");
-        assert_eq!(pm.quarantined_targets.len(), 2);
+        let firewall = system.tx_firewall();
+        let now = unix_millis();
+        assert!(
+            firewall
+                .check_script_invocation(&shared_script, now)
+                .is_none()
+        );
+        let rules = firewall.snapshot_active(now);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            pm.quarantined_targets,
+            vec![rules[0].target_display.clone()]
+        );
+        assert!(!rules[0].reason.contains("topsecret"));
+        assert!(!rules[0].block_rpc_invoke);
+        assert_eq!(
+            rules[0].expires_at_ms - rules[0].created_at_ms,
+            POISON_PILL_TTL_MS
+        );
+        assert!(!firewall.is_tx_hash_blacklisted(&poison_tx, rules[0].expires_at_ms));
         assert!(
             system
                 .tx_firewall()
@@ -510,5 +517,26 @@ mod tests {
         assert!(!dir.path().join(CRASH_LATEST_FILE).exists());
         assert!(dir.path().join(CRASH_RECOVERED_FILE).exists());
         assert!(!pm.message.contains("topsecret"));
+
+        // A different task, an unknown crash type, or an incomplete
+        // breadcrumb must never fall back to a shared script rule.
+        assert!(firewall.unblacklist(&rules[0].dimension));
+        for (kind, subsystem, hash) in [
+            ("panic", "mempool_restore", None),
+            ("panic", "mempool_restore", Some("invalid".to_owned())),
+            ("panic", "other", Some(poison_tx.to_string())),
+            ("other", "mempool_restore", Some(poison_tx.to_string())),
+        ] {
+            let mut unrelated = bundle.clone();
+            unrelated.kind = kind.to_owned();
+            let crumb = unrelated.in_flight.as_mut().unwrap();
+            crumb.subsystem = subsystem.to_owned();
+            crumb.tx_hash = hash;
+            write_crash_bundle(dir.path(), &unrelated).unwrap();
+            let pm = reconcile_previous_boot(dir.path(), "memory", &system).unwrap();
+            assert!(pm.quarantined_targets.is_empty());
+            assert_eq!(firewall.active_count(), 0);
+        }
+        system.shutdown().await.unwrap();
     }
 }
