@@ -48,6 +48,14 @@ pub enum WatermarkSlot {
         /// Block index the state-root vote covers.
         root_index: u32,
     },
+    /// StateService envelope carrying a threshold-signed root (message 0x01).
+    /// The envelope, vote and inner root each have different signed bytes.
+    StateRootAnnouncement {
+        /// Neo network magic.
+        network_id: u32,
+        /// Index of the enclosed root.
+        root_index: u32,
+    },
 }
 
 impl WatermarkSlot {
@@ -90,6 +98,15 @@ impl WatermarkSlot {
         }
     }
 
+    /// An authenticated state-root announcement at the given height.
+    #[must_use]
+    pub const fn state_root_announcement(network_id: u32, root_index: u32) -> Self {
+        Self::StateRootAnnouncement {
+            network_id,
+            root_index,
+        }
+    }
+
     /// Returns a human-readable slot label for rejection messages and alerts.
     #[must_use]
     pub fn describe(&self) -> String {
@@ -110,6 +127,10 @@ impl WatermarkSlot {
                 network_id,
                 root_index,
             } => format!("state_root_vote(network={network_id}, index={root_index})"),
+            Self::StateRootAnnouncement {
+                network_id,
+                root_index,
+            } => format!("state_root_announcement(network={network_id}, index={root_index})"),
         }
     }
 }
@@ -258,6 +279,10 @@ impl GuardState {
                 network_id,
                 root_index,
             }
+            | WatermarkSlot::StateRootAnnouncement {
+                network_id,
+                root_index,
+            }
             | WatermarkSlot::StateRootVote {
                 network_id,
                 root_index,
@@ -300,6 +325,10 @@ impl GuardState {
             let effective_floor = *floor_entry;
             self.slots.retain(|slot, _| match slot {
                 WatermarkSlot::StateRoot {
+                    network_id: net,
+                    root_index,
+                }
+                | WatermarkSlot::StateRootAnnouncement {
                     network_id: net,
                     root_index,
                 }
@@ -374,6 +403,10 @@ impl GuardState {
                 *network_id
             }
             WatermarkSlot::StateRoot {
+                network_id,
+                root_index,
+            }
+            | WatermarkSlot::StateRootAnnouncement {
                 network_id,
                 root_index,
             }
@@ -667,6 +700,47 @@ fn to_hex(bytes: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_messages_have_independent_slots_and_one_durable_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watermarks.jsonl");
+        let slots = |i| {
+            [
+                WatermarkSlot::state_root(7, i),
+                WatermarkSlot::state_root_vote(7, i),
+                WatermarkSlot::state_root_announcement(7, i),
+            ]
+        };
+        let guard = DoubleSignGuard::open_with_window(&path, 10).unwrap();
+        for (n, slot) in slots(100).into_iter().enumerate() {
+            guard.check_and_record(slot, [n as u8; 32]).unwrap();
+        }
+        guard.compact().unwrap();
+        drop(guard);
+        let guard = DoubleSignGuard::open_with_window(&path, 10).unwrap();
+        for (n, slot) in slots(100).into_iter().enumerate() {
+            guard.check_and_record(slot.clone(), [n as u8; 32]).unwrap();
+            assert!(matches!(
+                guard.check_and_record(slot, [99; 32]),
+                Err(DoubleSignError::Equivocation { .. })
+            ));
+        }
+        guard
+            .check_and_record(WatermarkSlot::state_root_announcement(7, 110), [3; 32])
+            .unwrap();
+        guard.compact().unwrap();
+        drop(guard);
+        let guard = DoubleSignGuard::open_with_window(&path, 10).unwrap();
+        for slot in slots(100) {
+            assert!(matches!(
+                guard.check_and_record(slot, [4; 32]),
+                Err(DoubleSignError::BelowAnchoredFloor { .. })
+            ));
+        }
+        assert_eq!(guard.highest_state_root_index(7), Some(110));
+        assert_eq!(guard.highest_consensus_height(7), None);
+    }
 
     #[test]
     fn double_sign_guard_blocks_consensus_and_state_root_equivocation_across_restarts() {

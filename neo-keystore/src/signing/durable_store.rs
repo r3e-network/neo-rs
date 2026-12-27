@@ -57,9 +57,29 @@ pub struct DurableSigningStore {
 }
 
 impl DurableSigningStore {
+    /// Derives the companion lock path without opening either file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if removing the lock on shutdown would
+    /// remove the signing journal itself.
+    pub fn checked_lock_path(path: impl AsRef<Path>) -> SignResult<PathBuf> {
+        let path = path.as_ref();
+        let lock = path.with_extension("lock");
+        if path == lock.as_path()
+            || cfg!(windows) && path.as_os_str().eq_ignore_ascii_case(lock.as_os_str())
+        {
+            return Err(storage_error(
+                "the signing journal must have a different name from its .lock file",
+            ));
+        }
+        Ok(lock)
+    }
+
     /// Opens or creates a durable signing journal and exclusively fences its path.
     pub fn open(path: impl AsRef<Path>) -> SignResult<Self> {
         let path = path.as_ref();
+        let lock_path = Self::checked_lock_path(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -68,7 +88,6 @@ impl DurableSigningStore {
             })?;
         }
 
-        let lock_path = path.with_extension("lock");
         let lock_file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -389,6 +408,29 @@ mod tests {
             completed_at_unix_ms: 1_100,
             idempotent_replay: false,
         }
+    }
+
+    #[test]
+    fn signer_journal_path_cannot_share_the_lock_file() {
+        let directory = tempdir().unwrap();
+        let parent = directory.path().join("new");
+        for name in [
+            "signing.lock",
+            #[cfg(windows)]
+            "signing.LoCk",
+        ] {
+            let error = DurableSigningStore::open(parent.join(name)).unwrap_err();
+            assert_eq!(error.code, SignErrorCode::StorageFailure);
+            assert!(error.message.contains(".lock"), "{error}");
+            assert!(!parent.exists());
+        }
+        let journal = parent.join("signing.jsonl");
+        let lock = parent.join("signing.lock");
+        let store = DurableSigningStore::open(&journal).unwrap();
+        assert!(lock.is_file());
+        drop(store);
+        assert!(!lock.exists());
+        assert!(journal.is_file());
     }
 
     #[tokio::test]
