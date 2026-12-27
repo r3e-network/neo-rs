@@ -215,11 +215,12 @@ impl WitnessBans {
     }
 
     fn prune_pending(&mut self, now: u64) {
+        // A wall clock correction can invalidate evidence from two separate
+        // requests, but cannot make a running job finish. The monotonic cap
+        // on its lifetime is checked by the maintenance tick below.
         self.watching.retain(|item| {
             item.worker.1.strong_count() > 0
-                && now
-                    .checked_sub(item.observed_ms)
-                    .is_some_and(|age| age < WITNESS_BAN_TTL_MS)
+                && now.saturating_sub(item.observed_ms) < WITNESS_BAN_TTL_MS
         });
         self.pending.retain(|_, variants| {
             variants.retain(|event| {
@@ -433,14 +434,17 @@ impl TxAnomalyFirewall {
         let mut state = self.state.write();
         state.witness_bans.prune_pending(now_ms);
         let mut stalled = Vec::new();
-        for item in &state.witness_bans.watching {
+        state.witness_bans.watching.retain(|item| {
             let (start, worker) = &item.worker;
-            if now.saturating_duration_since(*start) >= STALLED_ADMISSION_GRACE
-                && worker.strong_count() > 0
-            {
+            let age = now.saturating_duration_since(*start);
+            if age < STALLED_ADMISSION_GRACE {
+                return true;
+            }
+            if age < Duration::from_millis(WITNESS_BAN_TTL_MS) && worker.strong_count() > 0 {
                 stalled.push((item.hash, item.digest.clone()));
             }
-        }
+            false
+        });
         if !stalled.is_empty() {
             state.witness_bans.prune_leases(now_ms);
             for (tx_hash, witness_digest) in &stalled {
@@ -1029,6 +1033,48 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_step_cannot_discard_a_live_watch_or_corroborate_two_strikes() {
+        let fw = TxAnomalyFirewall::new();
+        let started = Instant::now();
+        let limit = started + STALLED_ADMISSION_GRACE;
+        let timely = sample(61, 1);
+        let delayed = sample(61, 2);
+        let finished = sample(61, 3);
+        let [a, b] = std::array::from_fn(|_| std::sync::Arc::new(()));
+        let observed = 100_000;
+        fw.observe_admission_timeout(
+            &timely,
+            observed,
+            Some((started, std::sync::Arc::downgrade(&a))),
+        );
+        fw.watch_deferred_admission(&delayed, observed, (started, std::sync::Arc::downgrade(&b)));
+        fw.observe_admission_timeout(&finished, observed, None);
+
+        // The wall clock can step backwards between observation and cleanup.
+        // Running slots are independent evidence. Unrelated completed timeouts
+        // must not be counted together across that step.
+        let earlier = observed - 3_942;
+        fw.prune_expired(earlier);
+        fw.observe_admission_timeout(&finished, earlier, None);
+        assert_eq!(fw.witness_ban_count(earlier), 0);
+        assert_eq!(
+            fw.isolate_stalled_admissions(earlier, limit - Duration::from_nanos(1)),
+            0
+        );
+        assert_eq!(fw.isolate_stalled_admissions(earlier, limit), 2);
+        assert!(fw.check_transaction(&finished, earlier).is_none());
+        for ban in fw.witness_bans(earlier) {
+            assert_eq!(ban.created_at_ms, earlier);
+            assert_eq!(ban.expires_at_ms, earlier + WITNESS_BAN_TTL_MS);
+            assert!(fw.release_witness_ban(&ban.tx_hash, ban.id, earlier));
+        }
+        assert_eq!(
+            fw.isolate_stalled_admissions(observed, limit + STALLED_ADMISSION_GRACE),
+            0
+        );
+    }
+
+    #[test]
     fn a_parked_job_survives_strike_eviction_but_not_confirmation_or_release() {
         use std::sync::Arc;
         let fw = TxAnomalyFirewall::new();
@@ -1097,7 +1143,10 @@ mod tests {
             0
         );
         fw.observe_admission_timeout(&txs[2], 100_000, watch);
-        assert_eq!(fw.isolate_stalled_admissions(99_999, limit), 0);
+        // Even when the wall clock went backwards, a watch that expired
+        // on the monotonic clock must not create a new isolation.
+        let expired = started + Duration::from_millis(WITNESS_BAN_TTL_MS);
+        assert_eq!(fw.isolate_stalled_admissions(99_999, expired), 0);
         assert!(fw.witness_bans(100_001).is_empty());
         assert_eq!(fw.active_count(), 0);
     }
