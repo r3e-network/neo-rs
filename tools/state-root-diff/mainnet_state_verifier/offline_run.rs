@@ -1,8 +1,22 @@
-use super::config::ExecutionModeArg;
 use super::offline::{OfflineBlock, OfflineBlockSource, read_last_audit_record};
 use super::profile::{ExecutionStageProfile, MptNodeCacheProfile, ReplayProfile};
+use super::receipt_samples::{SampleSummary, Samples};
 use super::*;
 use crate::{reference, reference_index::HeightHashIndex};
+use neo_validator::state::VerifiedPoint;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfflineBatchMode {
+    Single,
+    EmptyOnly,
+    Import,
+}
+
+struct Checks {
+    roots: Option<ReferenceGate>,
+    samples: Samples,
+}
+
 #[derive(Debug, Serialize)]
 struct OfflineRunSummary {
     network: String,
@@ -14,8 +28,13 @@ struct OfflineRunSummary {
     reference_roots: Option<String>,
     reference_roots_compared: u64,
     receipts_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_samples_compared: Option<SampleSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_archive_compared: Option<SampleSummary>,
     batch_durable: bool,
     empty_block_write_back: bool,
+    offline_block_batch: bool,
     mpt_node_cache: MptNodeCacheProfile,
     process_memory: Option<ProcessMemoryProfile>,
     execution_profile: Option<ExecutionStageProfile>,
@@ -30,9 +49,6 @@ struct OfflineRunSummary {
 }
 
 pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
-    if !matches!(args.execution_mode, ExecutionModeArg::Canonical) {
-        bail!("offline full-chain replay requires --execution-mode canonical");
-    }
     if args.verify_receipts {
         bail!("offline packages do not contain upstream execution receipts");
     }
@@ -42,7 +58,7 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
     if args.offline_run_seconds == Some(0) {
         bail!("--offline-run-seconds must be positive");
     }
-    let mut source = OfflineBlockSource::open(package)?;
+    let source = OfflineBlockSource::open(package)?;
     let target = match args.end {
         Some(target) if target > source.end => {
             bail!(
@@ -58,21 +74,60 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         &args.data_path,
         args.batch_durable,
     )?;
-    let (mut process_memory, initial_height) =
-        configure_executor(&executor, ExecutionMode::Canonical, &args, target)?;
+    let output_dir = args.audit_path.parent().unwrap_or_else(|| Path::new("."));
+    let result = replay_package(&args, package, source, target, &executor, output_dir);
+    // Always close the store, including on invalid checkpoints and reference files.
+    // A failed speculative batch must never produce a success summary.
+    let shutdown = executor.shutdown().await;
+    let summary = result?;
+    shutdown?;
+    let summary = serde_json::to_string_pretty(&summary)?;
+    fs::write(output_dir.join("last-run.json"), &summary)?;
+    println!("{summary}");
+    Ok(())
+}
+
+fn replay_package(
+    args: &Args,
+    package: &Path,
+    mut source: OfflineBlockSource,
+    target: u32,
+    executor: &NeoExecutor,
+    output_dir: &Path,
+) -> Result<OfflineRunSummary> {
+    let mode = ExecutionMode::from(args.execution_mode);
+    let batch_mode = if args.offline_block_batch {
+        OfflineBatchMode::Import
+    } else if args.disable_empty_block_batch {
+        OfflineBatchMode::Single
+    } else {
+        OfflineBatchMode::EmptyOnly
+    };
+    let (mut process_memory, initial_height) = configure_executor(executor, mode, args, target)?;
     let checkpoint = executor.checkpoint()?;
     if initial_height.is_some() != checkpoint.is_some() {
         bail!("validator height and checkpoint availability disagree");
     }
-    let mut audit = open_audit_file(&args)?;
+    let mut audit = open_audit_file(args)?;
     validate_audit_resume(&mut audit, checkpoint.as_ref(), false)?;
     if let Some(checkpoint) = checkpoint.as_ref() {
         let record = read_last_audit_record(&mut audit)?;
         source.resume(checkpoint, &record)?;
     }
     let mut audit = BufWriter::new(audit);
-    let output_dir = args.audit_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut reference_gate = match args.reference_roots.as_deref() {
+    let samples = match (
+        args.receipt_samples.as_deref(),
+        args.receipt_archive.as_deref(),
+    ) {
+        (None, None) => Samples::default(),
+        (Some(_), Some(_)) => bail!("use either --receipt-samples or --receipt-archive"),
+        _ if initial_height.is_some() => {
+            bail!("--receipt-samples and --receipt-archive require a fresh empty store");
+        }
+        (Some(path), None) => Samples::load(path, source.start, target)?,
+        (None, Some(path)) => Samples::archive(path, source.start, target)?,
+    };
+    let roots = match args.reference_roots.as_deref() {
         Some(path) => {
             if initial_height.is_some() {
                 bail!(
@@ -88,6 +143,7 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         }
         None => None,
     };
+    let mut checks = Checks { roots, samples };
     let started = Instant::now();
     let mut executed = 0_u64;
     let mut replay_profile = ReplayProfile::default();
@@ -95,48 +151,46 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         Some(height) => height.checked_add(1).context("initial height overflow")?,
         None => source.start,
     };
-    let result = replay_offline_range(
-        &executor,
+    replay_offline_range(
+        executor,
         &mut source,
         next,
         target,
         args.batch_size,
         args.batch_durable,
-        !args.disable_empty_block_batch,
+        batch_mode,
         args.offline_run_seconds,
         &mut audit,
         &mut executed,
         &mut replay_profile,
         &mut process_memory,
-        &mut reference_gate,
-    );
+        &mut checks,
+    )?;
     audit.flush()?;
-    if let Err(error) = result {
-        // A failed speculative batch poisons the executor. Do not query its
-        // in-memory height or emit a success-shaped summary; durable storage
-        // remains at the last completed physical batch boundary.
-        executor.shutdown().await?;
-        return Err(error);
-    }
     let verified_through = executor.height()?;
     if let Some(monitor) = process_memory.as_mut() {
         monitor.sample()?;
     }
-    let summary = OfflineRunSummary {
+    let mut compared = checks.samples.finish()?;
+    let archive = args.receipt_archive.as_ref().and_then(|_| compared.take());
+    Ok(OfflineRunSummary {
         network: "mainnet".to_owned(),
         source: package.display().to_string(),
         package_start: source.start,
         package_end: source.end,
-        execution_mode: "canonical".to_owned(),
-        local_replay_only: reference_gate.is_none(),
+        execution_mode: mode.as_str().to_owned(),
+        local_replay_only: checks.roots.is_none(),
         reference_roots: args
             .reference_roots
             .as_ref()
             .map(|path| path.display().to_string()),
-        reference_roots_compared: reference_gate.as_ref().map_or(0, |gate| gate.compared),
+        reference_roots_compared: checks.roots.as_ref().map_or(0, |gate| gate.compared),
         receipts_verified: false,
+        receipt_samples_compared: compared,
+        receipt_archive_compared: archive,
         batch_durable: args.batch_durable,
-        empty_block_write_back: !args.disable_empty_block_batch,
+        empty_block_write_back: batch_mode != OfflineBatchMode::Single,
+        offline_block_batch: batch_mode == OfflineBatchMode::Import,
         mpt_node_cache: executor.mpt_node_cache_stats().into(),
         process_memory: process_memory.as_ref().map(ProcessMemoryMonitor::profile),
         execution_profile: args
@@ -150,14 +204,7 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         elapsed_seconds: started.elapsed().as_secs_f64(),
         replay_profile,
         complete_for_target: verified_through == Some(target),
-    };
-    fs::write(
-        output_dir.join("last-run.json"),
-        serde_json::to_vec_pretty(&summary)?,
-    )?;
-    executor.shutdown().await?;
-    println!("{}", serde_json::to_string_pretty(&summary)?);
-    Ok(())
+    })
 }
 
 pub(super) struct ReferenceGate {
@@ -228,13 +275,13 @@ fn replay_offline_range(
     target: u32,
     batch_size: u32,
     batch_durable: bool,
-    empty_block_write_back: bool,
+    batch_mode: OfflineBatchMode,
     run_seconds: Option<u64>,
     audit: &mut impl Write,
     executed: &mut u64,
     profile: &mut ReplayProfile,
     process_memory: &mut Option<ProcessMemoryMonitor>,
-    reference_gate: &mut Option<ReferenceGate>,
+    checks: &mut Checks,
 ) -> Result<()> {
     if start > target {
         return Ok(());
@@ -246,17 +293,19 @@ fn replay_offline_range(
         let stage = Instant::now();
         let batch = source.read_batch(batch_start, batch_end)?;
         profile.upstream_seconds += stage.elapsed().as_secs_f64();
-        let result = process_offline_batch(
-            executor,
-            batch,
-            !batch_durable,
-            empty_block_write_back,
-            audit,
-            executed,
-            profile,
-            reference_gate,
-        )
-        .and_then(|()| flush_durable_and_audit(executor, batch_durable, audit, profile));
+        let result =
+            run_audited_batch(executor, batch_durable, audit, profile, |audit, profile| {
+                process_offline_batch(
+                    executor,
+                    batch,
+                    !batch_durable,
+                    batch_mode,
+                    audit,
+                    executed,
+                    profile,
+                    checks,
+                )
+            });
         result?;
         if let Some(monitor) = process_memory.as_mut() {
             monitor.sample()?;
@@ -282,65 +331,121 @@ fn process_offline_batch(
     executor: &NeoExecutor,
     batch: Vec<OfflineBlock>,
     flush_each_block: bool,
-    empty_block_write_back: bool,
-    audit: &mut impl Write,
+    batch_mode: OfflineBatchMode,
+    audit: &mut dyn Write,
     executed: &mut u64,
     profile: &mut ReplayProfile,
-    reference_gate: &mut Option<ReferenceGate>,
+    checks: &mut Checks,
 ) -> Result<()> {
     let decode_started = Instant::now();
     let mut prepared = Vec::with_capacity(batch.len());
+    let mut blocks = Vec::with_capacity(batch.len());
     for item in batch {
         let block = decode_block(&item.raw, item.height)?;
-        let block_hash = block.hash();
-        prepared.push((item, block, block_hash));
+        prepared.push((item, block.hash(), block.transactions.len()));
+        blocks.push(block);
     }
     profile.decode_compare_seconds += decode_started.elapsed().as_secs_f64();
 
+    let mut blocks = blocks.into_iter();
     let mut offset = 0_usize;
     while offset < prepared.len() {
-        let is_empty = prepared[offset].1.transactions.is_empty();
-        let mut end = offset + 1;
-        if empty_block_write_back && is_empty {
-            while end < prepared.len()
-                && prepared[end].1.transactions.is_empty()
-                && end - offset < neo_system::NeoSystem::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS
-            {
-                end += 1;
+        let limit =
+            (offset + neo_system::NeoSystem::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS).min(prepared.len());
+        let first_height = prepared[offset].0.height;
+        // Import batches omit receipts. Isolate each sampled height so its
+        // real execution is compared before publishing this audit batch.
+        let sample = checks.samples.next();
+        let sampled = sample == Some(first_height);
+        let limit = match sample {
+            Some(height) if height < first_height => bail!("skipped receipt sample at {height}"),
+            Some(height) => {
+                limit.min(offset.saturating_add(((height - first_height) as usize).max(1)))
             }
-        }
+            None => limit,
+        };
+        let end = match batch_mode {
+            OfflineBatchMode::Import if first_height != 0 => limit,
+            OfflineBatchMode::EmptyOnly if prepared[offset].2 == 0 => {
+                let mut end = offset + 1;
+                while end < limit && prepared[end].2 == 0 {
+                    end += 1;
+                }
+                end
+            }
+            _ => offset + 1,
+        };
         let run = &prepared[offset..end];
-        let first_height = run[0].0.height;
         let last_height = run[run.len() - 1].0.height;
         let stage = Instant::now();
-        let outcomes = if run.len() >= 2 {
-            let blocks = run.iter().map(|(_, block, _)| block.clone()).collect();
-            executor.execute_empty_blocks(blocks).with_context(|| {
-                format!(
-                    "neo-rs failed to execute offline empty-block run {first_height}-{last_height}"
-                )
-            })?
-        } else {
-            vec![executor.execute(run[0].1.clone()).with_context(|| {
+        let mut receipt_duration = Duration::ZERO;
+        let points = if run.len() == 1 {
+            let block = blocks.next().context("missing decoded offline block")?;
+            let ids = sampled.then(|| {
+                block
+                    .transactions
+                    .iter()
+                    .map(neo_protocol::payloads::Transaction::hash)
+                    .collect::<Vec<_>>()
+            });
+            let outcome = executor.execute(block).with_context(|| {
                 format!("neo-rs failed to execute offline block {first_height}")
-            })?]
+            })?;
+            if let Some(ids) = ids {
+                let compare = Instant::now();
+                checks.samples.verify(
+                    first_height,
+                    outcome.block_hash,
+                    &ids,
+                    outcome.executions.as_deref(),
+                )?;
+                receipt_duration = compare.elapsed();
+                profile.receipt_compare_seconds += receipt_duration.as_secs_f64();
+            }
+            vec![VerifiedPoint {
+                height: first_height,
+                block_hash: outcome.block_hash,
+                state_root: outcome.state_root,
+            }]
+        } else {
+            let batch = blocks.by_ref().take(run.len()).collect();
+            let context =
+                || format!("neo-rs failed to execute offline blocks {first_height}-{last_height}");
+            if batch_mode == OfflineBatchMode::Import {
+                executor.execute_root_batch(batch).with_context(context)?
+            } else {
+                executor
+                    .execute_empty_blocks(batch)
+                    .with_context(context)?
+                    .into_iter()
+                    .zip(run)
+                    .map(|(outcome, (item, _, _))| VerifiedPoint {
+                        height: item.height,
+                        block_hash: outcome.block_hash,
+                        state_root: outcome.state_root,
+                    })
+                    .collect()
+            }
         };
-        profile.local_execution_seconds += stage.elapsed().as_secs_f64();
-        if outcomes.len() != run.len() {
+        profile.local_execution_seconds += stage
+            .elapsed()
+            .saturating_sub(receipt_duration)
+            .as_secs_f64();
+        if points.len() != run.len() {
             bail!(
                 "offline execution returned the wrong outcome count at {first_height}-{last_height}"
             );
         }
 
         let stage = Instant::now();
-        for ((item, block, block_hash), outcome) in run.iter().zip(outcomes) {
-            if outcome.block_hash != *block_hash {
+        for ((item, block_hash, transaction_count), outcome) in run.iter().zip(points) {
+            if outcome.height != item.height || outcome.block_hash != *block_hash {
                 bail!(
-                    "local block hash changed during execution at {}",
+                    "local block identity changed during execution at {}",
                     item.height
                 );
             }
-            if let Some(gate) = reference_gate.as_mut() {
+            if let Some(gate) = checks.roots.as_mut() {
                 gate.verify(item.height, outcome.state_root)?;
             }
             serde_json::to_writer(
@@ -349,7 +454,7 @@ fn process_offline_batch(
                     height: item.height,
                     block_hash: block_hash.to_string(),
                     state_root: outcome.state_root.to_string(),
-                    transaction_count: block.transactions.len(),
+                    transaction_count: *transaction_count,
                     receipts_verified: false,
                     receipt_count: 0,
                     offline_block_offset: Some(item.block_offset),

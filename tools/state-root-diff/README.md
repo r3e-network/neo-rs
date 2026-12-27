@@ -9,7 +9,7 @@
 `rust_state_processor.rs` 复用 `neo_validator::executor::NeoExecutor` 与 `neo-system` 的规范执行管线，不另建 MPT 实现，也不构造替代哈希。处理器要求输入为从高度 0 开始的连续区块，核对高度、哈希、大小、时间戳和交易数量，并拒绝执行失败、哈希不一致或零状态根。
 
 ```bash
-cargo run -p state-root-diff -- \
+cargo run -p state-root-diff --bin rust-state-processor -- \
   tools/state-root-diff/tests/fixtures/test_blocks.json \
   rust_state_roots.json
 ```
@@ -19,7 +19,7 @@ cargo run -p state-root-diff -- \
 可选的第三个输出路径会导出原生合约存储，用于定位首个键值分歧：
 
 ```bash
-cargo run -p state-root-diff -- \
+cargo run -p state-root-diff --bin rust-state-processor -- \
   reports/mainnet/blocks-0-10.json \
   reports/mainnet/rust-state-roots-0-10.json \
   reports/mainnet/rust-state-0-10-native-storage.json
@@ -29,7 +29,7 @@ cargo run -p state-root-diff -- \
 
 ## 持久化 MainNet 全链验证器
 
-`mainnet_state_verifier.rs` 使用 RocksDB 和 JSONL 审计文件，不把整条链载入内存。默认从两个公共 RPC 获取相同高度的证据：
+`mainnet_state_verifier.rs` 使用 MDBX 和 JSONL 审计文件，按批次处理区块。默认从两个公共 RPC 获取相同高度的证据。
 
 1. 校验双方协议身份、network、执行参数和 hardfork；只允许公共节点本地 `msperblock` 出块间隔与发布配置不同。
 2. 批量获取原始区块和状态根，要求双上游原始字节与状态根完全一致。公共 C# 种子当前拒绝超过 10 条的 JSON-RPC batch，验证器会把更大的请求拆成不超过 10 条的子批次。
@@ -61,7 +61,7 @@ MPT 提交复用解析时已有的 `initial_ref == 0` 不存在证据，通过 `
 
 StateService 另为每个 handler 实例持有独立的 65,536 项有界紧凑节点缓存，状态根关闭时不分配；独立链和存储不共享进程级条目，full-state trie 不按缓存引用计数裁剪历史根，重启从持久存储冷恢复。相同区段相对无缓存两轮均值，缓存两轮 node read 下降 33.14%、节点反序列化下降 99.14%、MPT 下降 16.04%，本地执行从 3.9317 秒降至 3.7115 秒（约 1.0593 倍）。
 
-`--disable-mpt-node-cache` 可在独立 A/B 中显式绕过节点缓存，不清空条目或重置统计。`last-run.json` 的 `mpt_node_cache` 记录开关、容量、条目数、命中、未命中和命中率；`--profile-execution` 另记录 `process_memory` 的 initial/final/peak RSS 和采样数。RSS 是整个进程的观测值，包括 RocksDB、预取证据与 VM，不能全部归因于节点缓存。
+`--disable-mpt-node-cache` 可在独立 A/B 中显式绕过节点缓存，不清空条目或重置统计。`last-run.json` 的 `mpt_node_cache` 记录开关、容量、条目数、命中、未命中和命中率。`--profile-execution` 另记录 `process_memory` 的 initial/final/peak RSS 和采样数。RSS 是整个进程的观测值，包括 MDBX、预取证据与 VM，不能全部归因于节点缓存。
 
 高密度收据实验覆盖 **765,001–766,000**，四轮各 1,000 块、5,414 笔交易、7,414 条收据。缓存两轮相对无缓存均值：本地执行下降 **6.45%**、MPT 下降 **14.75%**、node read 下降 **33.93%**，平均命中率 **77.21906%**；平均最终／峰值 RSS 观测增加 **35.04 MiB（1.27%）**。四份完整 JSON 审计逐高度一致，详见 `reports/mainnet/replay-receipt-mpt-cache-ab-765001-766000.json`。
 
@@ -77,23 +77,94 @@ StateService 另为每个 handler 实例持有独立的 65,536 项有界紧凑�
 
 默认 batch size 为 32。实测报告及完整 A/B 范围见 `reports/mainnet/replay-profiling.md`，早期机器可读汇总为 `reports/mainnet/replay-profiling-summary.json`。公共 RPC 延迟存在波动，单次配对观测不是稳定加速保证。
 
-### 离线批边界耐久同步
+### 离线执行模式对照
 
-离线验证器可显式添加 `--batch-durable`，将 WAL 同步与审计确认对齐到批边界；应使用独立实验目录，不与正式证据目录混用：
+离线区块包支持 `--execution-mode canonical|auto|verify`，默认使用 `canonical`。
+`auto` 对满足条件的交易启用直接执行，`verify` 对符合条件的转账同时运行直接执行和解释器并比较结果。
+每次对照使用独立的空存储和审计目录。下例从创世块开始比对每个高度的参考状态根。
 
 ```bash
 cargo run --release -p state-root-diff --bin mainnet-state-verifier -- \
+  --offline-package target/state-verification/chain.0.acc \
+  --reference-roots data/reference_stateroots_to_tip.jsonl \
+  --execution-mode auto --offline-block-batch --end 300000 --batch-size 256 --batch-durable \
+  --data-path target/offline-auto/store --audit-path target/offline-auto/verified.jsonl
+```
+
+默认只合并连续空块。添加 `--offline-block-batch` 后，创世块单独执行，随后通过节点的 `.acc` 导入路径合并空块和含交易的区块，每次最多 4096 块。每次提交后逐高度读取已存储的区块哈希和状态根。要做逐块对照，改用互斥选项 `--disable-empty-block-batch`。
+
+`last-run.json` 中的 `execution_mode` 和 `offline_block_batch` 记录本次运行的执行模式和导入选项。`reference_roots_compared` 是实际对比的高度数。
+不提供 `--reference-roots` 时没有独立的逐高度状态根比对。区块包本身不含外部执行回执。
+
+### 独立核对两次或多次离线重放
+
+每次重放应从独立空库开始，使用同一份 `.acc`、同一参考根和相同目标高度。将 `verified.jsonl` 与 `last-run.json` 放在各自的输出目录。从仓库根目录运行以下命令，按需替换文件和目录。需要 Python 3.8 或更高版本，仅使用标准库。
+
+```sh
+python -B tools/state-root-diff/compare_offline_runs.py \
+  --package target/state-verification/chain.0.acc \
+  --roots data/reference_stateroots_to_tip.jsonl \
+  --checkpoint 1730000 --checkpoint 4120000 \
+  target/review-auto target/review-verify
+```
+
+[比对器](compare_offline_runs.py)逐行读取，不在内存里保存整条链。它要求各份审计字节相同，校验完整运行标志、连续高度、区块包偏移、区块头版本和前块哈希，独立计算区块哈希，读取交易数并核对逐高度参考根。记录中的重复 JSON 字段、截断行、超长记录、缺口或不匹配会导致非零退出。审计和参考记录每行上限 64 KiB。审计需要以换行符结尾，参考根应从高度 0 连续按升序排列，可以长于核对范围。
+
+可以重复传入目标范围内的 `--checkpoint`，输出会列出该高度及前后各一块的状态根，首末位置按实际范围裁剪。输出还包括行数、非空块数、交易总数和审计文件的 SHA-256。只核对到目标高度。比对器不执行交易、不复算 Merkle 根或见证，也不能证明参考数据的来源或执行回执的完整性。
+
+使用小型夹具测试比对器本身，无需下载主网数据。
+
+```sh
+python -B -m unittest discover -s scripts/tests -p test_compare_offline_runs.py
+```
+
+### 离线抽查应用日志
+
+已有独立导出的 `getapplicationlog` 结果时，可在离线命令中追加 `--receipt-samples samples.jsonl`。每行一个高度，严格递增，不超过 `--end`。`block_log` 为按区块哈希查询得到的 `result`，`transactions` 为按交易哈希查询得到的 `result` 数组。可以提供其中一种或两种，去掉外层 JSON-RPC 封装。交易只列有独立记录的项目，顺序须与区块内顺序一致。
+
+```json
+{"height":253855,"transactions":[{"txid":"0x963b426bbb2ba84b322f213ed23884927a4f4ce60b29d56ce09ddf58a7b9ecff","executions":[{"trigger":"Application","vmstate":"HALT","gasconsumed":"4276561","exception":null}]}]}
+```
+
+程序从空库开始重放。它把抽样高度从合并批次中分出，执行该区块一次，按真实交易哈希和位置核对触发器、VM 状态、GAS 整数值及有无异常。区块日志必须同时含 `OnPersist` 与 `PostPersist`。发现错序、缺失或不一致时退出失败，开启 `--batch-durable` 后不会发布失败批次的审计行。文件上限为 16 MiB，不能与限时重放、审计修复、跳过检查点历史或 `--verify-receipts` 同用。
+
+`last-run.json` 的 `receipt_samples_compared` 分别记录抽样高度、系统回执和交易回执数量。离线抽查始终保留 `receipts_verified = false`。`--verify-receipts` 仍要求在线模式的两个独立上游和完整区块回执。抽查不核对事件通知、异常文本或结果栈，也不验证导出来源身份。
+
+### 逐高度核对独立执行收据
+
+先用 [C# 导出器](../csharp-receipt-runner/README.md)从同一个主网区块包生成 `receipts.jsonl`。以下示例对应结束高度 3,000，含创世块。为每次重放选择新的输出目录。
+
+```sh
+cargo run --release --locked -p state-root-diff --bin mainnet-state-verifier -- \
+  --offline-package /path/to/chain.0.acc --end 3000 \
+  --reference-roots data/reference_stateroots_to_tip.jsonl \
+  --receipt-archive receipts.jsonl --execution-mode verify \
+  --batch-durable --batch-size 256 \
+  --data-path reports/offline-3000/store \
+  --audit-path reports/offline-3000/verified.jsonl
+```
+
+`--receipt-archive` 使用与抽查相同的 JSONL 格式。它从文件逐行读取，每行含换行符最多 16 MiB。必须从包起点连续覆盖到 `--end`，逐块包含两条系统执行及按实际顺序排列的所有交易执行。空块可以省略 `transactions`。每块单独执行以取得收据，批次仍控制落盘和发布审计的边界。任一高度缺失、重复、错序、收据不匹配或结束后有多余数据都会失败。失败后应换空库和新审计文件重跑，先前完成的批次可能已落盘。
+
+该选项与 `--receipt-samples` 互斥，其他运行限制和比对字段与抽查相同。成功时查看 `last-run.json` 中的 `receipt_archive_compared`。`heights` 必须等于区块数，`system_receipts` 等于区块数的两倍，`transaction_receipts` 等于区间交易总数。单一来源的离线收据比对保留 `receipts_verified = false`。省略 `--reference-roots` 时不会进行跨实现状态根校验。
+
+### 离线批边界耐久同步
+
+离线验证器可显式添加 `--batch-durable`，在批次边界同步 MDBX 并刷新审计缓冲。应使用独立实验目录，与正式证据目录分开。
+
+```bash
+cargo run --release -p state-root-diff --bin mainnet-state-verifier -- \
+  --offline-package target/state-verification/chain.0.acc \
   --end 120000 --batch-size 2048 --batch-durable --profile-execution \
   --data-path reports/mainnet/replay-batch-durable/store \
   --audit-path reports/mainnet/replay-batch-durable/verified.jsonl
 ```
 
-- 默认仍使用 `BatchCommitConfig::durable()` 逐块 sync，在线节点行为不变；该选项只供离线验证器显式选择。
-- 每块仍原子写入，WAL 始终开启。批内写请求不单独 sync，每批完成后通过 `try_flush_durable()` 同步 WAL，错误向上传递。
-- 只有 WAL 同步成功后才 flush 该批审计并报告进度；`RunSummary.batch_durable` 记录本次模式。
-- 若中断发生在批边界之间，数据库可能已前进而审计尚未确认。重启会按既有水位规则 fail-closed，必须从一致的可信检查点恢复，不能静默跳过区块。
+- 验证器默认使用 MDBX 的 `Durable` 配置。显式启用 `--batch-durable` 后改用 `CatchUp`，并在每批完成后调用 `flush_durable()`。这两个选项均不改变在线节点配置。
+- 在批次同步模式下，验证器暂存整批审计记录。只有执行、比对、数据库同步均成功后才将该批记录写入审计文件并报告进度。摘要的 `batch_durable` 字段记录本次配置。
+- 中断后，数据库可能领先于审计文件。续跑会校验末行结束符、高度、区块哈希和状态根。需要时可显式使用 `--repair-offline-audit`，从同一区块包和持久化记录重建最多 4096 条缺失记录。此修复需要至少一条完整的锚点记录，不能替代从空库开始的参考根比对。
 
-该模式只改变同步粒度，不跳过执行、MPT、状态根或收据验证。765,001–766,000 已补充高密度收据实验，但仍未通过机器掉电或故障注入验证。
+该模式仍会执行每个区块并生成 MPT 状态根。审计文件的缓冲区刷新不保证整机掉电时数据已经落盘。
 
 ### 从已有检查点开始新审计
 

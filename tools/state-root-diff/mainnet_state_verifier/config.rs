@@ -27,6 +27,19 @@ pub(super) struct Args {
     /// Requires a fresh empty --data-path so the full verified prefix is proven in one run.
     #[arg(long, requires = "offline_package")]
     pub(super) reference_roots: Option<PathBuf>,
+    /// Check a sparse JSONL of exported getapplicationlog results on a fresh offline replay.
+    /// This is separate from the online two-upstream --verify-receipts mode.
+    #[arg(long, requires = "offline_package", conflicts_with_all = [
+        "verify_receipts", "repair_offline_audit", "new_audit_at_checkpoint", "offline_run_seconds"
+    ])]
+    pub(super) receipt_samples: Option<PathBuf>,
+    /// Stream an independent log for every offline block through --end, including all transactions.
+    /// Requires a fresh store. A single archive never counts as two upstreams.
+    #[arg(long, requires = "offline_package", conflicts_with_all = [
+        "receipt_samples", "verify_receipts", "repair_offline_audit", "new_audit_at_checkpoint",
+        "offline_run_seconds"
+    ])]
+    pub(super) receipt_archive: Option<PathBuf>,
     /// Explicitly reconstruct a short missing audit tail from the package and persisted roots.
     #[arg(long)]
     pub(super) repair_offline_audit: bool,
@@ -46,6 +59,8 @@ pub(super) struct Args {
     pub(super) end: Option<u32>,
     #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..=10_000))]
     pub(super) batch_size: u32,
+    /// VM execution mode for both offline packages and online RPC replay.
+    /// Verify compares eligible direct transfers with the interpreter.
     #[arg(long, value_enum, default_value_t = ExecutionModeArg::Canonical)]
     pub(super) execution_mode: ExecutionModeArg,
     /// Also compare OnPersist/PostPersist/transaction receipts from both upstreams with neo-rs.
@@ -57,7 +72,7 @@ pub(super) struct Args {
     /// Measure internal persistence stages without changing execution semantics.
     #[arg(long)]
     pub(super) profile_execution: bool,
-    /// Keep WAL enabled, sync once per batch, then flush that batch's audit records.
+    /// Sync MDBX once per batch, then publish that batch's audit records.
     /// Interruptions between batch boundaries are rejected on restart.
     #[arg(long)]
     pub(super) batch_durable: bool,
@@ -65,6 +80,14 @@ pub(super) struct Args {
     /// Intended for correctness differential tests and serial A/B profiling.
     #[arg(long)]
     pub(super) disable_empty_block_batch: bool,
+    /// Replay mixed offline batches through the node's .acc import path.
+    /// Check every block and root. Sampled heights use single-block execution to collect receipts.
+    #[arg(
+        long,
+        requires = "offline_package",
+        conflicts_with = "disable_empty_block_batch"
+    )]
+    pub(super) offline_block_batch: bool,
     /// Bypass the MPT compact-node cache for a cold, offline A/B run.
     #[arg(long)]
     pub(super) disable_mpt_node_cache: bool,

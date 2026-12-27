@@ -118,6 +118,9 @@ pub(super) fn read_last_audit_record(file: &mut File) -> Result<AuditRecord> {
     file.seek(SeekFrom::End(-(tail_length as i64)))?;
     let mut raw = Vec::with_capacity(tail_length as usize);
     file.take(tail_length).read_to_end(&mut raw)?;
+    if !raw.ends_with(b"\n") {
+        bail!("audit ends with an unterminated record; restore or repair it before appending");
+    }
     // When seeking into the middle of a file, skip the potentially split first UTF-8 line.
     let slice = if length > tail_length {
         let start = raw.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);

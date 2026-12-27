@@ -145,24 +145,32 @@ fn configure_executor(
     Ok((process_memory, initial_height))
 }
 
-/// Flushes durable storage when the batch is durable, then the audit writer,
-/// timing both stages into the replay profile.
-fn flush_durable_and_audit(
+/// A BufWriter alone can spill records during execution, before MDBX sync.
+/// Stage at most one bounded batch and publish it only after successful sync.
+fn run_audited_batch(
     executor: &NeoExecutor,
     batch_durable: bool,
     audit: &mut impl Write,
     profile: &mut ReplayProfile,
+    process: impl FnOnce(&mut dyn Write, &mut ReplayProfile) -> Result<()>,
 ) -> Result<()> {
+    let mut staged = Vec::new();
     if batch_durable {
+        process(&mut staged, profile)?;
         let stage = Instant::now();
         let flushed = executor.flush_durable();
         profile.durable_flush_seconds += stage.elapsed().as_secs_f64();
         flushed?;
+    } else {
+        process(audit, profile)?;
     }
     let stage = Instant::now();
-    let flushed = audit.flush();
+    if !staged.is_empty() {
+        audit.write_all(&staged)?;
+    }
+    audit.flush()?;
     profile.audit_seconds += stage.elapsed().as_secs_f64();
-    flushed.map_err(Into::into)
+    Ok(())
 }
 
 /// Opens the append-mode audit file, creating parent directories as needed.
@@ -509,6 +517,8 @@ mod offline;
 mod offline_run;
 #[path = "mainnet_state_verifier/profile.rs"]
 mod profile;
+#[path = "mainnet_state_verifier/receipt_samples.rs"]
+mod receipt_samples;
 #[path = "sweep/reference.rs"]
 mod reference;
 #[allow(dead_code)]

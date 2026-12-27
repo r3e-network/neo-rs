@@ -107,19 +107,21 @@ pub(super) async fn verify_range(
         } else {
             None
         };
-        let result = process_batch(
-            executor,
-            batch.primary,
-            batch.secondary,
-            verify_receipts,
-            !batch_durable,
-            mismatch_path,
-            audit,
-            executed,
-            receipts,
-            profile,
-        )
-        .and_then(|()| flush_durable_and_audit(executor, batch_durable, audit, profile));
+        let result =
+            run_audited_batch(executor, batch_durable, audit, profile, |audit, profile| {
+                process_batch(
+                    executor,
+                    batch.primary,
+                    batch.secondary,
+                    verify_receipts,
+                    !batch_durable,
+                    mismatch_path,
+                    audit,
+                    executed,
+                    receipts,
+                    profile,
+                )
+            });
         if let Err(error) = result {
             if let Some(task) = next_pending.take() {
                 task.abort();
@@ -154,7 +156,7 @@ fn process_batch(
     verify_receipts: bool,
     flush_each_block: bool,
     mismatch_path: &Path,
-    audit: &mut impl Write,
+    audit: &mut dyn Write,
     executed: &mut u64,
     receipts: &mut u64,
     profile: &mut ReplayProfile,
@@ -225,7 +227,7 @@ fn process_batch(
         )?;
         audit.write_all(b"\n")?;
         // Default mode persists each audit watermark immediately. Batch-durable
-        // mode flushes only after the enclosing batch's WAL sync succeeds.
+        // mode flushes only after the enclosing batch's MDBX sync succeeds.
         if flush_each_block {
             audit.flush()?;
         }
@@ -254,7 +256,7 @@ pub(super) fn validate_audit_resume_mode(
     }
     Ok(())
 }
-fn write_mismatch(path: &Path, audit: &mut impl Write, incident: &Value) -> Result<()> {
+fn write_mismatch(path: &Path, audit: &mut dyn Write, incident: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
