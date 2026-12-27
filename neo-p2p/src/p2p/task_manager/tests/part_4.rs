@@ -11,6 +11,36 @@ use async_trait::async_trait;
 use neo_primitives::{UInt160, contains_transaction_type::ContainsTransactionType};
 use tokio::sync::mpsc;
 
+#[test]
+fn witness_eviction_preserves_requests_and_only_sends_local_cache_events() {
+    let mut manager = TaskManager::new();
+    manager.attach_system(TestContext::shared());
+    let hash = UInt256::from([0x34; 32]);
+    let other = UInt256::from([0x35; 32]);
+    manager.known_hashes.try_add(hash);
+    manager.known_hashes.try_add(other);
+    let (first, mut a, _first_relay) = make_peer("first");
+    let (second, mut b, _second_relay) = make_peer("second");
+    let id = insert_session(&mut manager, &first);
+    insert_session(&mut manager, &second);
+    manager.with_session_mut(id, |entry, state| {
+        assert!(state.increment_inv_task(hash));
+        entry.session.register_inv_task(hash);
+    });
+    manager.handle_command(TaskManagerCommand::ForgetTimedOutTransactionHash { hash });
+    assert!(!manager.is_known_hash(&hash));
+    assert!(manager.is_known_hash(&other));
+    assert_eq!(manager.global_inv_tasks.count(&hash), 1);
+    assert!(manager.sessions[&id].session.inv_tasks.contains_key(&hash));
+    for rx in [&mut a, &mut b] {
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RemoteNodeCommand::ForgetTimedOutTransactionHash { hash: h }) if h == hash
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 #[tokio::test]
 async fn on_restart_tasks_skips_re_adding_hash_on_peer_already_tracking_it() {
     let mut manager = TaskManager::new();

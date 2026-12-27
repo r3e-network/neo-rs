@@ -333,6 +333,52 @@ mod remote_node_backpressure_and_dedup {
     }
 
     #[tokio::test]
+    async fn witness_eviction_clears_receipt_and_sent_history_but_keeps_live_work() {
+        use crate::p2p::{LocalNodeHandle, RemoteNodeCommand};
+
+        let evicted = UInt256::from([1; 32]);
+        let ledger = UInt256::from([2; 32]);
+        let other = UInt256::from([3; 32]);
+        let replacement = Transaction::new();
+        let pooled = replacement.hash();
+        let ctx = StubP2PContext {
+            ledger_hash: Some(ledger),
+            mempool_txs: HashMap::from([(pooled, replacement)]),
+            ..Default::default()
+        };
+        let (mut node, _socket) = build_test_remote_node(Arc::new(ctx))
+            .await
+            .expect("loopback");
+        let peer = PeerRef::new(allocate_peer_id(), mpsc::channel(1).0, mpsc::channel(1).0);
+        let parent = LocalNodeHandle::new(mpsc::channel(1).0);
+        for hash in [evicted, pooled, ledger, other] {
+            node.known_hashes.try_add(hash);
+            node.sent_hashes.try_add(hash);
+        }
+        node.pending_known_hashes.try_add(evicted, Instant::now());
+        for hash in [evicted, pooled, ledger] {
+            node.handle_command(
+                RemoteNodeCommand::ForgetTimedOutTransactionHash { hash },
+                &peer,
+                &parent,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!node.known_hashes.contains(&evicted));
+        assert!(!node.sent_hashes.contains(&evicted));
+        assert!(node.pending_known_hashes.contains(&evicted));
+        for hash in [pooled, ledger, other] {
+            assert!(node.known_hashes.contains(&hash));
+            assert!(node.sent_hashes.contains(&hash));
+        }
+        assert!(matches!(
+            node.message_queues.next_drain_step(Instant::now()),
+            DrainStep::Idle
+        ));
+    }
+
+    #[tokio::test]
     async fn get_data_deduplicates_repeated_block_and_tx_hashes() {
         let mut ctx = StubP2PContext::default();
         let block = Block::default();

@@ -224,6 +224,19 @@ impl BlacklistMatch {
 }
 
 impl TxAnomalyFirewall {
+    /// Match a pool removal to an exact active cooldown without recording a retry.
+    pub(crate) fn witness_timeout_hash(&self, tx: &Transaction, now_ms: u64) -> Option<UInt256> {
+        if self.active_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let hash = tx.try_hash().ok()?;
+        self.state
+            .read()
+            .witness_bans
+            .find(&hash, tx, now_ms)
+            .map(|ban| ban.tx_hash)
+    }
+
     /// First timeout permits one normal retry. A successful retry clears
     /// only that version, even if the pool later evicts it for capacity.
     pub(crate) fn forget_admission_timeout(&self, hash: &UInt256, tx: &Transaction) {

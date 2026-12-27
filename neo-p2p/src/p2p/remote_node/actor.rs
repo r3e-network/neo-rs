@@ -26,6 +26,17 @@ impl RemoteNode {
             }
             RemoteNodeCommand::Inbound(message) => self.on_inbound(message, self_ref, parent).await,
             RemoteNodeCommand::ConnectionError { error } => self.fail(parent, error).await,
+            RemoteNodeCommand::ForgetTimedOutTransactionHash { hash } => {
+                // The manager and this session process their queues independently.
+                // Recheck before dropping a receipt. Keep pending requests intact.
+                if (self.known_hashes.contains(&hash) || self.sent_hashes.contains(&hash))
+                    && !self.system.contains_transaction(&hash).exists()
+                {
+                    self.known_hashes.remove(&hash);
+                    self.sent_hashes.remove(&hash);
+                }
+                Ok(())
+            }
             RemoteNodeCommand::Disconnect { reason, fault } => {
                 debug!(target: "neo", endpoint = %self.endpoint, reason, "disconnecting remote node");
                 if let Some(fault) = fault {
@@ -138,6 +149,11 @@ pub enum RemoteNodeCommand {
     SendFullNode(NetworkMessage),
     /// Delivers a message received from the peer.
     Inbound(NetworkMessage),
+    /// Release cached inventory after a local witness eviction, without sending a message.
+    ForgetTimedOutTransactionHash {
+        /// The transaction ID to reconsider on the next announcement.
+        hash: UInt256,
+    },
     /// The underlying connection hit a network error.
     ConnectionError {
         /// The error that ended the connection.

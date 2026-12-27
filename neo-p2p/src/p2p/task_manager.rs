@@ -31,7 +31,7 @@ use super::payloads::{
 };
 use super::sessions::task_session::TaskSession;
 use crate::p2p::ports::{PersistCompleted, PersistFailed};
-use crate::p2p::{P2PContext, PeerId, PeerRef};
+use crate::p2p::{P2PContext, PeerId, PeerRef, RemoteNodeCommand};
 use neo_primitives::UInt256;
 use neo_primitives::codec::HashSetCache;
 use scheduling::TaskCounter;
@@ -342,6 +342,26 @@ impl TaskManager {
             TaskManagerCommand::ForgetHash { hash } => {
                 self.forget_hash(&hash);
             }
+            TaskManagerCommand::ForgetTimedOutTransactionHash { hash } => {
+                // A replacement may have arrived or been committed since eviction.
+                // Release only cached receipts, never restart in-flight requests.
+                if self
+                    .system
+                    .as_ref()
+                    .is_some_and(|system| !system.contains_transaction(&hash).exists())
+                {
+                    self.forget_hash(&hash);
+                    for entry in self.sessions.values() {
+                        if let Err(error) = entry
+                            .peer
+                            .try_send(RemoteNodeCommand::ForgetTimedOutTransactionHash { hash })
+                        {
+                            warn!(target: "neo::task_manager", peer = %entry.peer.id(), %error,
+                                "failed to release timed-out transaction from the session cache");
+                        }
+                    }
+                }
+            }
             TaskManagerCommand::PeerTerminated { peer_id } => {
                 self.remove_session_by_id(peer_id);
             }
@@ -498,6 +518,11 @@ pub enum TaskManagerCommand {
     /// Forgets an inventory hash after processing failed before acceptance.
     ForgetHash {
         /// The hash to forget.
+        hash: UInt256,
+    },
+    /// Invalidate local deduplication after eviction of a timed-out witness.
+    ForgetTimedOutTransactionHash {
+        /// The transaction ID whose alternative encodings may be requested again.
         hash: UInt256,
     },
     /// Notifies the task manager that a peer session task has stopped.
