@@ -297,3 +297,114 @@ async fn late_witness_read_isolates_only_its_variant_and_keeps_the_next_proposal
     drop(view);
     system.shutdown().await.unwrap();
 }
+
+#[cfg(all(feature = "tee", not(feature = "tee-sgx")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tee_preserves_quarantine_after_a_shorter_public_hold_expires() {
+    use crate::keystore::tee_integration::{PrivacyEncryption, TeeRuntime, TeeRuntimeEnv};
+    use neo_system::mempool::{QuarantineConfig, QuarantineMetadata};
+
+    let settings = ProtocolSettings {
+        network: TEST_NETWORK,
+        seed_list: vec![],
+        ..Default::default()
+    };
+    let system = NeoSystem::new(settings, None, None).unwrap();
+    let [public, payment, private] = candidates(&system);
+    let hash = public.hash();
+    let pool = system.mempool();
+    let fw = system.tx_firewall();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = TeeRuntime::with_privacy_and_env(
+        dir.path().to_path_buf(),
+        "fcfs",
+        8,
+        PrivacyEncryption::TeeSealedKey,
+        &TeeRuntimeEnv {
+            backend: Some("software".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    runtime
+        .mempool
+        .add_transaction(
+            hash.to_array(),
+            private.to_bytes(),
+            private.network_fee(),
+            private.system_fee(),
+            private.sender().unwrap().to_array(),
+        )
+        .unwrap();
+    assert_eq!(runtime.mempool.resolve_pending().resolved, 1);
+
+    // A short operator hold removes only the public entry. Expire it
+    // without re-admission while the independent hash quarantine is live.
+    {
+        let store = system.store_cache();
+        let mut guard = pool.lock();
+        for tx in [public, payment.clone()] {
+            assert_eq!(
+                guard.try_add(tx, store.data_cache(), system.settings()),
+                VerifyResult::Succeed
+            );
+        }
+        let now = ConsensusActor::current_time_ms();
+        let start = now - 6_000;
+        guard
+            .configure_quarantine(
+                QuarantineConfig {
+                    automatic_enabled: true,
+                    ..Default::default()
+                },
+                start,
+            )
+            .unwrap();
+        guard
+            .quarantine_transaction(
+                QuarantineMetadata {
+                    transaction_hash: hash,
+                    evidence_refs: vec!["test".into()],
+                    context: "review".into(),
+                    rule_version: "test".into(),
+                    created_at_unix_ms: start,
+                    expires_at_unix_ms: start + 30_000,
+                    episode: 0,
+                    cumulative_active_ms: 0,
+                },
+                start,
+            )
+            .unwrap();
+        guard
+            .hold_transaction(&hash, "review", 5_000, start)
+            .unwrap();
+        assert_eq!(fw.prune_expired(now), 1);
+        assert!(!guard.contains_key(&hash));
+        assert!(guard.is_quarantined(&hash, now));
+        assert!(fw.check_transaction(&private, now).is_none());
+    }
+
+    let select = || {
+        MempoolCandidateSource::tee_ordered_candidates(
+            &runtime,
+            &pool,
+            fw,
+            system.current_block_index(),
+            2,
+        )
+    };
+    let selected = select();
+    assert_eq!(selected.len(), 1, "live quarantine covers both witnesses");
+    assert_eq!(selected[0].hash(), payment.hash());
+    assert_eq!(
+        runtime.mempool.get_resolved_transaction(&hash.to_array()),
+        Some(private.to_bytes())
+    );
+    assert!(pool.lock().release_quarantine(&hash));
+    let released = select();
+    assert_eq!(released.len(), 2);
+    assert_eq!(released[0].to_bytes(), private.to_bytes());
+    assert_eq!(released[1].hash(), payment.hash());
+    runtime.shutdown().unwrap();
+    system.shutdown().await.unwrap();
+}

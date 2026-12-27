@@ -212,10 +212,9 @@ impl MempoolCandidateSource {
                 continue;
             }
 
-            // Sealed privacy transaction submitted via sendrawtransactionencrypted:
-            // ONLY consider entries absent from the public pool so quarantined
-            // public-pool transactions can never bypass local isolation checks.
-            if pool_guard.contains_key(&hash) {
+            // A short operator hold can expire after removing the public
+            // entry while its automatic quarantine is still active.
+            if pool_guard.contains_key(&hash) || pool_guard.has_live_quarantine(&hash, now_ms) {
                 continue;
             }
             let Ok(tx) = Transaction::from_bytes(&resolved_bytes) else {
