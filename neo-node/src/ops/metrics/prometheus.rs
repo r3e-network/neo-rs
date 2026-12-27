@@ -1,8 +1,8 @@
 use std::fmt::Display;
 use std::fmt::Write as _;
 
-use neo_execution::ledger::validation::transaction_witness::{
-    WitnessWorkerStatus, witness_worker_status,
+use neo_execution::ledger::validation::transaction_workers::{
+    WorkerStatus, trial_worker_status, witness_worker_status,
 };
 use neo_system::ExecutionMode;
 use prometheus::Encoder as _;
@@ -395,43 +395,48 @@ impl AccelerationSnapshot {
     }
 }
 
-/// Process-wide local verification work, independent of any node role or pool lock.
-pub(super) fn write_witness_worker_metrics(out: &mut String, status: &WitnessWorkerStatus) {
-    metric(
-        out,
-        "neo_witness_worker_capacity",
-        "gauge",
-        "Local custom witness workers including those in use, zero before initialization",
-        status.capacity,
-    );
-    metric(
-        out,
-        "neo_witness_worker_in_flight",
-        "gauge",
-        "Reserved local witness workers including checks still running after their deadline",
-        status.in_flight,
-    );
-    metric(
-        out,
-        "neo_witness_worker_overdue",
-        "gauge",
-        "Outstanding local witness checks whose caller deadline has elapsed",
-        status.overdue,
-    );
-    metric(
-        out,
-        "neo_witness_worker_oldest_overdue_seconds",
-        "gauge",
-        "Seconds since the oldest outstanding local witness deadline, zero if none is overdue",
-        std::time::Duration::from_millis(status.oldest_overdue_ms).as_secs_f64(),
-    );
-    metric(
-        out,
-        "neo_witness_worker_deferred_total",
-        "counter",
-        "Local witness checks deferred without a verdict including duplicates already in flight",
-        status.deferred_total,
-    );
+/// Independent process-wide worker pools. Scraping starts neither pool.
+pub(super) fn write_worker_metrics(out: &mut String, witness: &WorkerStatus, trial: &WorkerStatus) {
+    for (prefix, task, status) in [
+        ("neo_witness_worker", "custom witness verification", witness),
+        ("neo_trial_worker", "application simulation", trial),
+    ] {
+        metric(
+            out,
+            &format!("{prefix}_capacity"),
+            "gauge",
+            &format!("Local threads initialized for {task}, including busy threads"),
+            status.capacity,
+        );
+        metric(
+            out,
+            &format!("{prefix}_in_flight"),
+            "gauge",
+            &format!("Reserved {task} slots including work still running after its deadline"),
+            status.in_flight,
+        );
+        metric(
+            out,
+            &format!("{prefix}_overdue"),
+            "gauge",
+            &format!("Outstanding {task} jobs whose caller deadline has elapsed"),
+            status.overdue,
+        );
+        metric(
+            out,
+            &format!("{prefix}_oldest_overdue_seconds"),
+            "gauge",
+            &format!("Seconds past the oldest {task} deadline, zero if none is overdue"),
+            std::time::Duration::from_millis(status.oldest_overdue_ms).as_secs_f64(),
+        );
+        metric(
+            out,
+            &format!("{prefix}_deferred_total"),
+            "counter",
+            &format!("Local {task} jobs deferred without a verdict, including duplicates"),
+            status.deferred_total,
+        );
+    }
 }
 
 /// Declares the unlabeled metric `name` and writes its current `value`.
@@ -481,7 +486,7 @@ fn nanos_to_seconds(nanos: u64) -> f64 {
 pub(crate) fn gather_prometheus() -> Vec<u8> {
     neo_rpc_server::RpcServer::ensure_prometheus_metrics_registered();
     let mut text = telemetry().export_prometheus();
-    write_witness_worker_metrics(&mut text, &witness_worker_status());
+    write_worker_metrics(&mut text, &witness_worker_status(), &trial_worker_status());
     text.push_str(&acceleration_snapshot().export_prometheus());
     let families = prometheus::gather();
     if !families.is_empty() {

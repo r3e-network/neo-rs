@@ -143,6 +143,11 @@ cannot. Readiness alone does not establish a network quorum.
 | `neo_witness_worker_overdue` | gauge | Outstanding checks at or beyond their caller's deadline |
 | `neo_witness_worker_oldest_overdue_seconds` | gauge | Longest time past a caller's deadline, in seconds with millisecond resolution |
 | `neo_witness_worker_deferred_total` | counter | Checks deferred without a verdict, including duplicates and capacity pressure |
+| `neo_trial_worker_capacity` | gauge | Dedicated application simulation threads initialized in this process |
+| `neo_trial_worker_in_flight` | gauge | Reserved simulation slots, including work still running after the caller returned |
+| `neo_trial_worker_overdue` | gauge | Outstanding simulations at or beyond the caller's reply deadline |
+| `neo_trial_worker_oldest_overdue_seconds` | gauge | Longest time past a simulation reply deadline, in seconds with millisecond resolution |
+| `neo_trial_worker_deferred_total` | counter | Simulations deferred without a result, including duplicates and capacity pressure |
 
 The admission counter matches the console's `witness_timeouts_total`. A retry
 counts again if verification runs and times out. Read-only preflight,
@@ -162,19 +167,24 @@ the individual record. A single transaction can account for many hits.
 An explicit operator rule takes precedence and does not increment this
 counter. All three counters reset on restart.
 
-The gauge counts witness versions of the same transaction separately and
+`neo_mempool_witness_bans_active` counts witness versions of the same transaction separately and
 excludes manual holds and other quarantine policies. Release, expiry and
 confirmation can lower the gauge. A local timeout alone does not establish
 that a transaction is invalid.
 
-The five worker series cover the process. They are zero before the first
-local custom witness needs a thread. No series identifies a transaction.
-The deadline limits the caller's wait. An unfinished operation retains a
-slot and a read snapshot until the worker returns. A deferred check has
-no verdict and adds no timeout strike. `WitnessWorkerOverdue` fires when
-an outstanding check has been overdue for at least 30 seconds. Inspect CPU,
-database readers and storage latency. A single sample does not justify a
-restart or a new blacklist entry.
+Custom witness verification and application simulation each have a separate
+thread pool per process. The simulation pool serves transaction preflight
+with simulation enabled, console previews and Council reviews. Canonical
+block execution uses neither pool. Each pool reports zeros until first use.
+Scraping starts no workers and exposes no transaction identifiers.
+
+When a caller stops waiting, unfinished work can retain a slot and a read
+snapshot until the worker returns. A deferral gives no verdict and adds no
+timeout strike. `WitnessWorkerOverdue` and `TrialWorkerOverdue` warn
+independently when one job on a reachable target remains at least 30
+seconds past its deadline. Short delays do not add up. Check CPU pressure,
+database readers, storage latency and the affected pool's workload.
+Neither warning triggers a restart or a blacklist entry.
 
 Each StateService lag gauge is omitted if either input is missing or the
 subtraction would be negative. Equal observed heights produce a real zero.

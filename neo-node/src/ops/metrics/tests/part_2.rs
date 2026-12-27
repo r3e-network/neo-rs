@@ -151,16 +151,16 @@ fn gather_prometheus_includes_acceleration_families() {
 
 #[test]
 fn witness_worker_metrics_are_unlabelled_and_keep_millisecond_precision() {
-    use neo_execution::ledger::validation::transaction_witness::WitnessWorkerStatus;
+    use neo_execution::ledger::validation::transaction_workers::WorkerStatus;
 
-    let busy = WitnessWorkerStatus {
+    let busy = WorkerStatus {
         capacity: 4,
         in_flight: 3,
         overdue: 2,
         oldest_overdue_ms: 30_001,
         deferred_total: 17,
     };
-    let recovered = WitnessWorkerStatus {
+    let recovered = WorkerStatus {
         capacity: 4,
         deferred_total: 17,
         ..Default::default()
@@ -172,33 +172,42 @@ fn witness_worker_metrics_are_unlabelled_and_keep_millisecond_precision() {
         ("oldest_overdue_seconds", "gauge"),
         ("deferred_total", "counter"),
     ];
-    for (status, values) in [
-        (WitnessWorkerStatus::default(), ["0"; 5]),
-        (busy, ["4", "3", "2", "30.001", "17"]),
-        (recovered, ["4", "0", "0", "0", "17"]),
+    let active = ["4", "3", "2", "30.001", "17"];
+    let idle = ["4", "0", "0", "0", "17"];
+    let empty = WorkerStatus::default();
+    let families = ["neo_witness_worker", "neo_trial_worker"];
+    for (witness, trial, expected) in [
+        (empty, empty, [["0"; 5]; 2]),
+        (busy, empty, [active, ["0"; 5]]),
+        (recovered, busy, [idle, active]),
+        (recovered, recovered, [idle, idle]),
     ] {
         let mut text = String::new();
-        super::super::prometheus::write_witness_worker_metrics(&mut text, &status);
+        super::super::prometheus::write_worker_metrics(&mut text, &witness, &trial);
         assert!(!text.contains('{'));
         assert_eq!(
             text.lines().filter(|line| !line.starts_with('#')).count(),
-            fields.len()
+            fields.len() * families.len()
         );
-        for ((field, kind), value) in fields.into_iter().zip(values) {
-            let name = format!("neo_witness_worker_{field}");
-            assert!(text.contains(&format!("# TYPE {name} {kind}\n{name} {value}\n")));
+        for (family, values) in families.into_iter().zip(expected) {
+            for ((field, kind), value) in fields.into_iter().zip(values) {
+                let name = format!("{family}_{field}");
+                assert!(text.contains(&format!("# TYPE {name} {kind}\n{name} {value}\n")));
+            }
         }
     }
 
     let text = String::from_utf8(gather_prometheus()).unwrap();
-    for (field, _) in fields {
-        let prefix = format!("neo_witness_worker_{field} ");
-        assert_eq!(
-            text.lines()
-                .filter(|line| line.starts_with(&prefix))
-                .count(),
-            1
-        );
+    for family in families {
+        for (field, _) in fields {
+            let prefix = format!("{family}_{field} ");
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.starts_with(&prefix))
+                    .count(),
+                1
+            );
+        }
     }
 }
 
