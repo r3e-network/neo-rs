@@ -21,6 +21,72 @@ fn test_config(dir: &std::path::Path) -> MdbxConfig {
 }
 
 #[test]
+fn hybrid_keeps_tiny_ledger_values_inline_and_reopens_old_references() {
+    use crate::persistence::providers::static_file::StaticFileRef;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let mut legacy = cfg.clone();
+    legacy.tiering = TieringPolicy::HybridDefault {
+        inline_threshold_bytes: 512,
+        cold_ledger_min_bytes: 0,
+    };
+    let key = |n| StorageKey::new(-4, [vec![0x0b], vec![n; 32]].concat());
+    let value = [3, 12, 0, 0, 0];
+    let limit = StaticFileRef::ENCODED_SIZE;
+    for len in [0, value.len(), limit - 1, limit, limit + 1] {
+        let payload = vec![1; len];
+        assert!(legacy.tiering.should_offload(&key(0).to_array(), &payload));
+        assert_eq!(
+            cfg.tiering.should_offload(&key(0).to_array(), &payload),
+            len > limit
+        );
+    }
+
+    // Mix the two encodings in a single database without rewriting the old value.
+    let put = |store: &MdbxStore, n| {
+        let mut snap = store.snapshot();
+        let tx = Arc::get_mut(&mut snap).unwrap();
+        tx.put(key(n).to_array(), value.to_vec()).unwrap();
+        tx.try_commit_durable().unwrap();
+    };
+    {
+        let store = MdbxStore::open(&legacy).unwrap();
+        put(&store, 1);
+        assert_eq!(store.tier_stats().cold_entries_written, 1);
+    }
+    {
+        let store = MdbxStore::open(&cfg).unwrap();
+        assert_eq!(store.try_get(&key(1)).unwrap().value(), value);
+        put(&store, 2);
+        assert_eq!(store.tier_stats().inline_entries_written, 1);
+        assert_eq!(store.tier_stats().cold_entries_written, 0);
+
+        // Replace a cold record with an inline payload exactly as long as a
+        // pointer. A reader pinned before the change still follows the old tag.
+        let previous = store.snapshot();
+        let next = vec![0xab; limit];
+        store
+            .commit_tracked_and_raw_entries(&mut [], &[(key(1).to_array(), next.clone())], None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            previous.try_get(&key(1).to_array()).as_deref(),
+            Some(value.as_slice())
+        );
+        assert!(store.contains(&key(1)));
+        assert_eq!(store.try_get(&key(1)).unwrap().value(), next.as_slice());
+        put(&store, 1);
+    }
+    for config in [&legacy, &cfg] {
+        let store = MdbxStore::open(config).unwrap();
+        for n in [1, 2] {
+            assert_eq!(store.try_get(&key(n)).unwrap().value(), value);
+        }
+    }
+}
+
+#[test]
 fn crud_tier_routing_overwrite_and_delete() {
     let dir = tempfile::tempdir().expect("tempdir");
     let provider = MdbxStoreProvider::new(test_config(dir.path()));
@@ -35,8 +101,8 @@ fn crud_tier_routing_overwrite_and_delete() {
     let large_val = vec![0xBB; 1024];
 
     // 3. Ledger block key ([-4, 0x05, 32B]):
-    //    Under default `cold_ledger_min_bytes: 0`, all canonical 37-byte ledger block
-    //    records offload to cold `StaticFileStore` regardless of payload size.
+    //    Both payloads exceed the size of a cold reference, so even the
+    //    128-byte block below the general threshold uses `StaticFileStore`.
     let small_ledger_block_key = StorageKey::new(-4, [vec![0x05u8], vec![0x41u8; 32]].concat());
     let small_ledger_block_val = vec![0xC1; 128];
     let ledger_block_key = StorageKey::new(-4, [vec![0x05u8], vec![0x42u8; 32]].concat());

@@ -1,6 +1,9 @@
 //! Configuration types for the hybrid `MDBX` + [`StaticFileStore`] backend.
 
-use crate::persistence::{providers::static_file::StaticFileConfig, storage::StorageConfig};
+use crate::persistence::{
+    providers::static_file::{StaticFileConfig, StaticFileRef},
+    storage::StorageConfig,
+};
 
 /// Ledger native contract ID (`-4i32`), encoded in little-endian key prefix order.
 const LEDGER_CONTRACT_ID_LE: [u8; 4] = (-4i32).to_le_bytes();
@@ -49,7 +52,9 @@ impl Default for TieringPolicy {
     fn default() -> Self {
         Self::HybridDefault {
             inline_threshold_bytes: 512,
-            cold_ledger_min_bytes: 0,
+            // Both encodings pay one tag byte. A pointer as large as the value
+            // saves no MDBX space and adds a static record plus a second read.
+            cold_ledger_min_bytes: StaticFileRef::ENCODED_SIZE + 1,
         }
     }
 }
