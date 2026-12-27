@@ -60,6 +60,21 @@ jobs:
           bin_dir=$(python3 scripts/verify_roles.py --stage "$RUNNER_TEMP/private-network")
           test -x "$bin_dir/neo-node"
           echo "bin-dir=$bin_dir" >> "$GITHUB_OUTPUT"
+      # The slim runtime may omit systemd-analyze. Verify the staged binary's
+      # temporary unit on the runner without registering or starting a service.
+      - name: Verify generated systemd service plans
+        working-directory: scripts
+        run: |
+          command -v systemd-analyze
+          python3 -B - "$RUNNER_TEMP/private-network/neo-node" <<'PY'
+          import sys
+          import tempfile
+          from pathlib import Path
+          from test_node_system import System
+
+          with tempfile.TemporaryDirectory(prefix="neo service ") as folder:
+              System(Path(sys.argv[1]).resolve(strict=True), Path(folder).resolve()).plans()
+          PY
       # No node has been started. Only compiled programs cross the job boundary.
       - uses: actions/upload-artifact@v4
         with:
@@ -110,10 +125,14 @@ jobs:
             python:3.13-slim-trixie python3 -B scripts/verify_roles.py --prepared "$BIN_DIR" --group "$GROUP"
 
   mixed:
-    name: Rust and C# dBFT rejoin (4 and 7 seats)
+    name: Rust and C# dBFT ${{ matrix.mode }} (4 and 7 seats)
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [rejoin, iara]
     env:
       RUNTIME: mcr.microsoft.com/dotnet/aspnet:10.0@sha256:482bca7e7729e4a3231f67968b91a9ae167943e8d9f1c9b3e8f4ec0216c3afeb
     steps:
@@ -150,8 +169,10 @@ jobs:
           dotnet build tools/csharp-consensus-runner -c Release
           chmod 755 "$RUNNER_TEMP/private-network/neo-node"
           docker pull "$RUNTIME"
-      - name: Verify recovery evidence, full block bytes and one transfer per network
+      - name: Verify mixed consensus, full block bytes and transfers
         timeout-minutes: 20
+        env:
+          MODE: ${{ matrix.mode }}
         shell: bash
         run: |
           set -euo pipefail
@@ -163,7 +184,7 @@ jobs:
               --env HOME=/tmp --workdir /tmp \
               --mount "type=bind,src=$PWD/tools/csharp-consensus-runner/bin/Release/net10.0,dst=/runner,readonly" \
               --mount "type=bind,src=$RUNNER_TEMP/private-network/neo-node,dst=/checks/neo-node,readonly" \
-              "$RUNTIME" dotnet /runner/csharp-consensus-runner.dll /checks/neo-node "$n" --rejoin
+              "$RUNTIME" dotnet /runner/csharp-consensus-runner.dll /checks/neo-node "$n" "--$MODE"
           done
 
   neofs:

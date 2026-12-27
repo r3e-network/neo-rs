@@ -1,9 +1,7 @@
 name: CI
 
-# The quick gate on every push and pull request: six Linux jobs, about a
-# quarter of an hour of runner time between them, and none that may run past
-# `timeout-minutes: 15`. The slower checks (feature matrix, feature-gated test
-# lanes, the full-feature node, Miri, coverage, benchmarks) are run on the
+# The quick gate on every push and pull request uses Linux jobs limited to
+# 15 minutes each. The broader feature matrix, Miri and benchmarks run on the
 # developer's machine with scripts/verify-local. Fuzz targets are run locally
 # by hand (cargo fuzz run ...), not in CI.
 
@@ -163,6 +161,25 @@ jobs:
         cache-on-failure: true
     - name: Run tests (neo-node full features)
       run: cargo test -p neo-node --features full,ai-first,tee,enterprise --bins
+  test-signer:
+    name: Signer restart and loopback mTLS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: "1.100.0"
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ci-signer-tests
+    # Simulated sealing is confined to this test job. No binaries are published.
+    - name: Test the signer service with temporary keys and certificates
+      run: cargo test --locked -p neo-keystore --features signer-server,tee-sgx-sim --lib --test signer_e2e_mtls
   stable-forward:
     name: Forward compatibility (latest stable)
     runs-on: ubuntu-latest
@@ -261,6 +278,12 @@ jobs:
         python -B -m unittest scripts.test_agent_monitor scripts.test_agent_consensus scripts.test_agent_receipt scripts.test_agent_scan scripts.test_agent_outbox scripts.test_agent_council
         python -B -m unittest scripts.tests.test_rolling_upgrade scripts.tests.test_docker_entrypoint
         python -B scripts/test_release_workflow.py
+    - name: Test service templates, private test selection and offline recovery
+      run: |
+        command -v pwsh
+        command -v flock
+        python -B -m unittest scripts.tests.test_service_restarts scripts.tests.test_role_entrypoints
+        python -B -m unittest scripts.tests.test_restore_backup scripts.test_extract_acc_range
 
   protocol-consistency-goldens:
     name: Protocol consistency goldens
