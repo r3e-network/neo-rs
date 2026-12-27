@@ -18,7 +18,9 @@ import random
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Any
 
@@ -59,19 +61,18 @@ ALL_HARDFORKS = [
     "iara",
 ]
 
-# NeoVM opcode constants matching Neo.VM v3.11.3 (all 196 opcodes)
+# The 196 opcode values are shared by Neo.VM 3.11.3 and 3.11.5.
 OP = {name: byte for name, byte, _, _ in parity_extended.NEO_VM_OPCODES_V3113}
 
-_EXECUTED_SCRIPTS: list[str] = []
+_EXECUTED_SCRIPTS: set[str] = set()
 _CALLED_NATIVES: dict[str, set[str]] = {}
 _NATIVE_HASH_TO_NAME: dict[bytes, str] = {}
-_CS_LOG: list[tuple[dict[str, Any], dict[str, Any]]] = []
 _EXTENDED_API_STATE: dict[str, Any] = {}
 
 
 def record_script(script_hex: str) -> None:
     if script_hex:
-        _EXECUTED_SCRIPTS.append(script_hex)
+        _EXECUTED_SCRIPTS.add(script_hex)
 
 
 def record_native(contract_le: bytes, method: str) -> None:
@@ -352,36 +353,45 @@ class ScriptBuilder:
 class Worker:
     def __init__(self, cmd: list[str], name: str) -> None:
         self.name = name
-        self.proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-            cwd=str(ROOT),
-        )
+        # A noisy worker must not block on a full stderr pipe while the parent
+        # waits for the next JSON response.
+        self._stderr = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr,
+                text=True, encoding="utf-8", bufsize=1, cwd=str(ROOT),
+            )
+        except BaseException:
+            self._stderr.close()
+            raise
 
     def call(self, payload: dict[str, Any]) -> dict[str, Any]:
         assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
-        self.proc.stdin.flush()
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                stderr = self.proc.stderr.read() if self.proc.stderr else ""
-                raise RuntimeError(f"{self.name} EOF unexpectedly. stderr:\n{stderr}")
-            if line.startswith("@PARITY@"):
-                return json.loads(line[8:])
+        try:
+            self.proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+            self.proc.stdin.flush()
+            for line in self.proc.stdout:
+                if line.startswith("@PARITY@"):
+                    return json.loads(line[8:])
+            raise EOFError("no response")
+        except (EOFError, OSError, json.JSONDecodeError) as exc:
+            size = self._stderr.seek(0, os.SEEK_END)
+            self._stderr.seek(max(0, size - 8192))
+            detail = self._stderr.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"{self.name} failed during {payload.get('op')}: {exc}\n{detail}") from exc
 
     def close(self) -> None:
         try:
             if self.proc.stdin:
                 self.proc.stdin.close()
             self.proc.wait(timeout=5)
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             self.proc.kill()
+            self.proc.wait()
+        finally:
+            if self.proc.stdout:
+                self.proc.stdout.close()
+            self._stderr.close()
 
 
 def first_diff(a: Any, b: Any, path: str = "$") -> str | None:
@@ -668,6 +678,69 @@ def suite_native_surface(cs: Worker, rs: Worker, failures: list[dict[str, Any]])
             for c in cs_res["contracts"]:
                 native_hashes[c["name"]] = uint160_from_hex_display(c["hash"])
     return total, native_hashes
+
+
+def _sum_loop(iterations: int, initial: int = 0) -> bytes:
+    """Sum 0..iterations-1 in two local slots with a forward guard and a back edge."""
+    sb = ScriptBuilder().op("INITSLOT", bytes([2, 0]))
+    sb.push_int(0).op("STLOC0").push_int(initial).op("STLOC1")
+    start = len(sb.buf)
+    sb.op("LDLOC0").push_int(iterations)
+    guard = len(sb.buf)
+    sb.op("JMPGE_L", bytes(4))
+    sb.op("LDLOC1").op("LDLOC0").op("ADD").op("STLOC1")
+    sb.op("LDLOC0").op("INC").op("STLOC0")
+    sb.op("JMP_L", struct.pack("<i", start - len(sb.buf)))
+    struct.pack_into("<i", sb.buf, guard + 1, len(sb.buf) - guard)
+    return sb.op("LDLOC1").op("RET").to_bytes()
+
+
+def suite_jit_verify(
+    cs: Worker, rs: Worker, hashes: dict[str, bytes], failures: list[dict[str, Any]]
+) -> int:
+    """Check optimized and diagnostic execution against the same C# gas boundaries."""
+    cases: list[tuple[str, bytes, int | None]] = [
+        (f"sum_{n}", _sum_loop(n), n * (n - 1) // 2) for n in (0, 1, 3, 4, 5, 41, 257)
+    ]
+    # The accumulator overflows i64 part way through the loop. The interpreter
+    # must resume with all previously completed iterations accounted for.
+    initial = (1 << 63) - 17
+    cases.append(("wide_sum", _sum_loop(41, initial), initial + 820))
+    packed = ScriptBuilder().call_contract(
+        hashes["StdLib"], "serialize", CALL_ALL, [lambda sb: sb.push_bytes(b"neo-rs")]
+    ).op("DROP").to_bytes()
+    cases.append(("packed_call", packed * 12 + bytes([OP["RET"]]), None))
+
+    def comparable(reply: dict[str, Any]) -> dict[str, Any]:
+        return {**reply, "fault": reply.get("fault") is not None}
+
+    total = 0
+    for fork in ("gorgon", "huyao", "iara"):
+        for name, script, expected in cases:
+            base = {"op": "exec_script", "hardfork": fork, "script_hex": script.hex()}
+            record_script(base["script_hex"])
+            reference = cs.call({**base, "gas_limit": 1_000_000_000})
+            fee = reference.get("fee_consumed")
+            stack = [] if expected is None else [{"t": "Integer", "v": str(expected)}]
+            if (reference.get("vm_state") != "HALT" or reference.get("result_stack") != stack
+                    or not isinstance(fee, int) or fee <= 0):
+                raise RuntimeError(f"invalid loop reference for {fork}/{name}: {reference}")
+            for limit in (fee // 2, fee - 1, fee, fee + 1, 1_000_000_000):
+                req = {**base, "gas_limit": limit}
+                want = reference if limit == 1_000_000_000 else cs.call(req)
+                if want.get("vm_state") != ("HALT" if limit >= fee else "FAULT"):
+                    raise RuntimeError(f"unexpected gas boundary for {fork}/{name}/{limit}: {want}")
+                for mode in ("auto", "interpreter"):
+                    total += 1
+                    actual_req = {**req, "exec_mode": mode}
+                    reply = rs.call(actual_req)
+                    diff = first_diff(comparable(want), comparable(reply))
+                    if diff is not None:
+                        failures.append({
+                            "suite": "jit-verify", "name": f"{fork}/{name}/{limit}/{mode}",
+                            "request": actual_req, "diff": diff, "csharp": want, "rust": reply,
+                        })
+    return total
 
 
 def suite_opcodes(cs: Worker, rs: Worker, failures: list[dict[str, Any]]) -> int:
@@ -1874,50 +1947,38 @@ def suite_hardfork_matrix(
     rs: Worker,
     hashes: dict[str, bytes],
     failures: list[dict[str, Any]],
+    *,
+    seeds_checked: bool = False,
 ) -> int:
-    """Replay every distinct exec_script case seen so far under every hardfork.
+    """Run each distinct opcode, syscall and native invocation at all ten fork levels."""
+    # Build the inputs independently of previous suites. Only the fork field
+    # varies in a row. Signers, gas and any other inputs distinguish rows.
+    cases: dict[str, dict[str, Any]] = {}
 
-    Most targeted cases pin one hardfork (usually Huyao). MainNet history runs
-    under every earlier rule set, so each script is re-executed at all ten
-    activation levels to catch hardfork-gated divergences (pricing, opcode
-    semantics, native ABI availability, manifest rules).
-    """
-    seen: set[tuple[str, str]] = set()
-    base: list[dict[str, Any]] = []
-    for req, _ in list(_CS_LOG):
-        if req.get("op") != "exec_script":
-            continue
-        key = (req.get("script_hex", ""), json.dumps(req.get("signers"), sort_keys=True))
-        if key in seen:
-            continue
-        seen.add(key)
-        base.append(req)
-    if not base:
-        # Standalone invocation: build the targeted cases without comparing them.
-        scratch: list[dict[str, Any]] = []
-        suite_opcodes(_NullWorker(), _NullWorker(), scratch)
-        suite_syscalls(_NullWorker(), _NullWorker(), hashes, scratch)
-        suite_natives(_NullWorker(), _NullWorker(), hashes, scratch)
-        return suite_hardfork_matrix(cs, rs, hashes, failures)
+    class Collector:
+        def call(self, payload: dict[str, Any]) -> dict[str, Any]:
+            if payload.get("op") == "exec_script":
+                params = {k: v for k, v in payload.items() if k != "hardfork"}
+                cases.setdefault(json.dumps(params, sort_keys=True), payload)
+            return {}
+
+    recorder = Collector()
+    scratch: list[dict[str, Any]] = []
+    suite_opcodes(recorder, recorder, scratch)
+    suite_syscalls(recorder, recorder, hashes, scratch)
+    suite_natives(recorder, recorder, hashes, scratch)
+    if not cases:
+        raise RuntimeError("hardfork-matrix collected no exec_script cases")
 
     total = 0
-    for idx, req in enumerate(base):
+    for idx, req in enumerate(cases.values()):
         for hf in ALL_HARDFORKS:
-            if req.get("hardfork") == hf:
+            if seeds_checked and req.get("hardfork") == hf:
                 continue
-            alt = dict(req)
-            alt["hardfork"] = hf
+            alt = {**req, "hardfork": hf}
             compare_case("hardfork-matrix", f"hfm_{idx}_{hf}", alt, cs, rs, failures)
             total += 1
     return total
-
-
-class _NullWorker:
-    """Records requests into _CS_LOG without executing them (matrix bootstrap)."""
-
-    def call(self, payload: dict[str, Any]) -> dict[str, Any]:
-        _CS_LOG.append((payload, {}))
-        return {}
 
 
 def suite_fuzz(
@@ -2058,27 +2119,61 @@ def suite_fuzz(
 
 
 class _InjectingWorker:
-    """Wraps a Rust oracle worker to inject request fields and optionally tally/strip metadata flags."""
+    """Run the same cases on a different Rust storage backend."""
 
-    def __init__(self, inner: Worker, extra: dict[str, Any], counters: dict[str, int] | None = None) -> None:
+    def __init__(self, inner: Worker, extra: dict[str, Any]) -> None:
         self._inner = inner
         self._extra = extra
-        self._counters = counters
 
     def call(self, payload: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(payload)
-        merged.update(self._extra)
-        resp = self._inner.call(merged)
-        if self._counters is not None and isinstance(resp, dict):
-            resp = dict(resp)
-            for k in ("ir_executed", "jit_executed"):
-                if resp.pop(k, False):
-                    self._counters[k] = self._counters.get(k, 0) + 1
-        return resp
+        return self._inner.call({**payload, **self._extra})
+
+
+def add_oracle_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--rust-exe", type=Path, help="Rust oracle executable (overrides --release).")
+    parser.add_argument("--csharp-dll", type=Path, help="C# oracle DLL to launch with dotnet.")
+
+
+def oracle_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def select_oracles(
+    args: argparse.Namespace, go_exe: Path | None = None,
+) -> tuple[dict[str, Path], dict[str, str]]:
+    """Hash the same files we pass to Worker, which launches from the repository root."""
+    selected = {
+        "cs": ("--csharp-dll", args.csharp_dll or CSHARP_DLL),
+        "rs": ("--rust-exe", args.rust_exe or (RUST_EXE_RELEASE if args.release else RUST_EXE_DEBUG)),
+    }
+    if go_exe is not None:
+        selected["go"] = ("--go-exe", go_exe)
+    paths = {}
+    hashes = {}
+    errors = []
+    for client, (option, file) in selected.items():
+        path = file.absolute()
+        try:
+            if not path.is_file():
+                errors.append(f"{option} requires an existing regular file: {path}")
+                continue
+            paths[client] = path
+            hashes[client] = oracle_sha256(path)
+        except OSError as exc:
+            errors.append(f"Cannot read {option} {path}: {exc}")
+    if errors:
+        raise ValueError("\n".join(errors))
+    return paths, hashes
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Neo C# v3.11.3 vs neo-rs differential parity suite")
+    parser = argparse.ArgumentParser(description="Neo C# vs neo-rs differential parity suite")
+    add_oracle_options(parser)
+    parser.add_argument("--report", type=Path, default=REPORT_PATH, help="Output path for the JSON report.")
     parser.add_argument(
         "--suite",
         default="all",
@@ -2086,6 +2181,7 @@ def main() -> int:
             "all",
             "native-surface",
             "opcodes",
+            "jit-verify",
             "syscalls",
             "natives",
             "manifest-codec",
@@ -2122,38 +2218,30 @@ def main() -> int:
         help="Use target/release/neo-parity-oracle instead of target/debug.",
     )
     args = parser.parse_args()
+    if args.fuzz_count < 0 or (args.suite == "fuzz" and args.fuzz_count == 0):
+        parser.error("a standalone fuzz run needs a positive count, and counts cannot be negative")
 
-    rust_exe = RUST_EXE_RELEASE if args.release else RUST_EXE_DEBUG
+    try:
+        paths, hashes_by_client = select_oracles(args)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    rust_exe = paths["rs"]
     other_exe = RUST_EXE_DEBUG if args.release else RUST_EXE_RELEASE
-    if not CSHARP_DLL.exists():
-        print(f"Missing C# oracle DLL: {CSHARP_DLL}", file=sys.stderr)
-        return 2
-    if not rust_exe.exists():
-        print(f"Missing Rust oracle binary: {rust_exe}", file=sys.stderr)
-        return 2
-    if other_exe.exists() and other_exe.stat().st_mtime > rust_exe.stat().st_mtime:
+    if args.rust_exe is None and other_exe.exists() and other_exe.stat().st_mtime > rust_exe.stat().st_mtime:
         print(
             f"Warning: {other_exe} is newer than selected {rust_exe}; pass --release or rebuild debug.",
             file=sys.stderr,
         )
-
-    cs = Worker(["dotnet", str(CSHARP_DLL)], "csharp-oracle")
-    rs = Worker([str(rust_exe)], "neo-parity-oracle")
-    _orig_cs_call = cs.call
-
-    def _logged_cs_call(payload: dict[str, Any]) -> dict[str, Any]:
-        res = _orig_cs_call(payload)
-        _CS_LOG.append((payload, res))
-        return res
-
-    cs.call = _logged_cs_call  # type: ignore[method-assign]
 
     failures: list[dict[str, Any]] = []
     summary: dict[str, tuple[int, int]] = {}
     t0 = time.time()
     coverage_reply: dict[str, Any] = {}
 
-    try:
+    with ExitStack() as workers:
+        cs = workers.enter_context(closing(Worker(["dotnet", str(paths["cs"])], "csharp-oracle")))
+        rs = workers.enter_context(closing(Worker([str(rust_exe)], "neo-parity-oracle")))
         # Always load native hashes from Huyao surface first.
         if args.suite in ("all", "native-surface"):
             total_ns, hashes = suite_native_surface(cs, rs, failures)
@@ -2164,6 +2252,12 @@ def main() -> int:
             hashes = {c["name"]: uint160_from_hex_display(c["hash"]) for c in ns_res["contracts"]}
         _NATIVE_HASH_TO_NAME.clear()
         _NATIVE_HASH_TO_NAME.update({v: k for k, v in hashes.items()})
+
+        if args.suite in ("all", "jit-verify"):
+            before = len(failures)
+            total = suite_jit_verify(cs, rs, hashes, failures)
+            failed = len(failures) - before
+            summary["jit-verify"] = (total - failed, failed)
 
         if args.suite in ("all", "opcodes"):
             before = len(failures)
@@ -2185,7 +2279,7 @@ def main() -> int:
 
         if args.suite in ("all", "hardfork-matrix"):
             before = len(failures)
-            total = suite_hardfork_matrix(cs, rs, hashes, failures)
+            total = suite_hardfork_matrix(cs, rs, hashes, failures, seeds_checked=args.suite == "all")
             failed = len(failures) - before
             summary["hardfork-matrix"] = (total - failed, failed)
 
@@ -2334,13 +2428,12 @@ def main() -> int:
             failed = len(failures) - before
             summary["fuzz"] = (total - failed, failed)
         coverage_reply = cs.call({"op": "coverage", "reset": True}) if args.suite in ("all", "negative-matrix") else {}
-    finally:
-        cs.close()
-        rs.close()
 
     coverage_errors: list[str] = []
+    coverage = {}
     fault_cov: dict[str, Any] = {}
     if args.suite == "all":
+        coverage = parity_extended.dynamic_coverage_summary(coverage_reply)
         coverage_errors = parity_extended.verify_dynamic_coverage(coverage_reply)
     if args.suite in ("all", "negative-matrix") and coverage_reply:
         fault_cov = parity_extended.fault_coverage_summary(coverage_reply)
@@ -2348,16 +2441,18 @@ def main() -> int:
     elapsed = time.time() - t0
     report = {
         "elapsed_seconds": round(elapsed, 2),
+        "oracle_sha256": hashes_by_client,
         "seed": args.seed,
         "fuzz_count": args.fuzz_count,
         "summary": {k: {"passed": v[0], "failed": v[1]} for k, v in summary.items()},
         "coverage_errors": coverage_errors,
+        "coverage": coverage,
         "fault_coverage": fault_cov,
         "codec_rust_stricter": _EXTENDED_API_STATE.get("codec_rust_stricter", {}),
         "total_failures": len(failures),
         "failures": failures,
     }
-    REPORT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     print("\n=== Neo C# v3.11.6 vs neo-rs Parity Summary ===")
     tot_p = 0
@@ -2372,7 +2467,8 @@ def main() -> int:
         for err in coverage_errors:
             print(f"  - {err}", file=sys.stderr)
     elif args.suite == "all":
-        print("  COVERAGE GATE    (C# dynamic, HALT/expected engines) opcodes=196/196  syscalls=43/43  natives=130/130")
+        counts = "  ".join(f"{k}={v['covered']}/{v['total']}" for k, v in coverage.items())
+        print(f"  COVERAGE GATE    (C# dynamic, expected engine states) {counts}")
     if fault_cov:
         print(f"  FAULT COVERAGE   (C# dynamic, FAULTed engines) opcodes={fault_cov['opcodes']}  syscalls={fault_cov['syscalls']}  natives={fault_cov['natives']}")
         if fault_cov["missing_fault_syscalls"]:
@@ -2382,7 +2478,7 @@ def main() -> int:
     if _EXTENDED_API_STATE.get("codec_rust_stricter"):
         print("  CODEC rust-stricter (C# accepts, neo-rs rejects; never emitted/relayed by C#):", _EXTENDED_API_STATE["codec_rust_stricter"])
     if failures:
-        print(f"\nFirst 5 divergences (full report in {REPORT_PATH}):")
+        print(f"\nFirst 5 divergences (full report in {args.report}):")
         for item in failures[:5]:
             print(f"  [{item['suite']}] {item['name']}: {item['diff']}")
     return 1 if (failures or coverage_errors) else 0

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Extended parity test builders for 100% Neo v3.11.3 core protocol coverage:
+Extended parity test builders for the Neo v3.11.6 reference:
   - 196/196 Neo.VM opcodes (including short/long jumps, slots 0..6/indexed, altstack, CALLT)
   - 43/43 ApplicationEngine syscalls + full WitnessCondition boolean algebra
-  - 127/127 Native contract ABI methods across all 12 native contracts
+  - Native contract ABI method names across all 12 native contracts
   - system-blocks: NeoSystem production ExecutionMode::Auto, persist_block_batch, StateService MPT
   - header-tx-attrs: verify_header & transaction attributes (OracleResponse, NotaryAssisted, NotValidBefore, HighPriority, Conflicts)
   - verify_protocol_coverage: automated static check asserting 100% opcode/syscall/native-method coverage
@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -680,12 +681,28 @@ def build_custom_tx(
     return bytes(buf)
 
 
+def expected_fee_rejection(client: str, response: dict[str, Any]) -> bool:
+    """Recognize each oracle's rejection of the underfunded Notary fee fixture."""
+    message = response.get("harness_error")
+    if not isinstance(message, str):
+        return False
+    if client == "cs":
+        return "OnPersist faulted: cannot be negative (Parameter 'amount')" in message
+    if client == "rs":
+        return message.startswith(("persist_block 2:", "persist_block_batch:")) and (
+            "Total network fee cannot be negative" in message
+        )
+    return client == "go" and message.startswith("onPersist failed:") and "insufficient funds" in message
+
+
 def suite_system_blocks(
     api: dict[str, Any],
     cs: Any,
     rs: Any,
     hashes: dict[str, bytes],
     failures: list[dict[str, Any]],
+    *,
+    expected_rejections: list[dict[str, Any]] | None = None,
 ) -> int:
     """Multi-block NeoSystem execution (ExecutionMode::Auto, persist_block_batch, StateService MPT)."""
     sb_cls = api["ScriptBuilder"]
@@ -1170,12 +1187,13 @@ def suite_system_blocks(
             return out
 
         if exp_per_block == "EXPECT_ON_PERSIST_FAULT":
-            cs_err = cs_res.get("harness_error")
-            rs_err = rs_res.get("harness_error")
-            if not cs_err or not rs_err:
-                diff = f"$.harness_error: expected both OnPersist faults, got cs={cs_err!r} rs={rs_err!r}"
-            else:
-                diff = None
+            if expected_rejections is not None:
+                expected_rejections.append(req)
+            diff = None
+            if not expected_fee_rejection("cs", cs_res) or not expected_fee_rejection("rs", rs_res):
+                diff = "$.harness_error: expected both clients to reject the negative network fee"
+        elif "harness_error" in cs_res or "harness_error" in rs_res:
+            diff = "$.harness_error: unexpected block execution failure"
         elif exp_per_block == "STATE_ONLY":
             diff = api["first_diff"](strip_receipts(cs_res), strip_receipts(rs_res))
         else:
@@ -1507,92 +1525,82 @@ def suite_header_tx_attrs(
     return len(cases)
 
 
+_INSTRUCTION_SIZES = {b: (size, prefix) for _, b, size, prefix in NEO_VM_OPCODES_V3113}
+
+
+def instruction_offsets(raw: bytes) -> Iterator[int]:
+    """Visit instruction starts, stopping at an unknown or truncated instruction."""
+    ip = 0
+    while ip < len(raw):
+        sizes = _INSTRUCTION_SIZES.get(raw[ip])
+        if sizes is None:
+            return
+        yield ip
+        size, prefix = sizes
+        ip += 1
+        if prefix:
+            if ip + prefix > len(raw):
+                return
+            size = int.from_bytes(raw[ip:ip + prefix], "little")
+            ip += prefix
+        ip += size
+
+
 def decode_opcodes_and_syscalls(
     scripts_hex: list[str],
     syscall_id_fn: Any,
 ) -> tuple[set[int], set[str]]:
-    """Disassemble every executed script byte-by-byte and collect covered opcodes & syscalls."""
-    meta = {b: (name, sz, pfx) for name, b, sz, pfx in NEO_VM_OPCODES_V3113}
+    """Collect instruction opcodes and syscall IDs without counting operands."""
     sys_by_bytes = {syscall_id_fn(name): name for name in ALL_SYSCALLS_V3113}
     seen_ops: set[int] = set()
     seen_sys: set[str] = set()
-
     for sh in scripts_hex:
-        if not sh:
-            continue
         raw = bytes.fromhex(sh)
-        ip = 0
-        while ip < len(raw):
-            b = raw[ip]
-            if b not in meta:
-                break
-            _, sz, pfx = meta[b]
-            seen_ops.add(b)
-            if b == 0x41 and ip + 5 <= len(raw):  # SYSCALL
+        for ip in instruction_offsets(raw):
+            seen_ops.add(raw[ip])
+            if raw[ip] == 0x41:  # SYSCALL
                 sid = raw[ip + 1 : ip + 5]
                 if sid in sys_by_bytes:
                     seen_sys.add(sys_by_bytes[sid])
-            if pfx == 0:
-                step = 1 + sz
-            elif pfx == 1 and ip + 2 <= len(raw):
-                step = 2 + raw[ip + 1]
-            elif pfx == 2 and ip + 3 <= len(raw):
-                step = 3 + struct.unpack_from("<H", raw, ip + 1)[0]
-            elif pfx == 4 and ip + 5 <= len(raw):
-                step = 5 + struct.unpack_from("<I", raw, ip + 1)[0]
-            else:
-                break
-            if step <= 0 or ip + step > len(raw):
-                break
-            ip += step
     return seen_ops, seen_sys
 
 
-def verify_dynamic_coverage(cov: dict[str, Any]) -> list[str]:
-    """Gate on what C# v3.11.3 actually executed in engines that finished in HALT.
-
-    `cov` is the reply of the C# oracle `coverage` op. An item counts only if some
-    engine executed it and then HALTed, i.e. its success path was produced and
-    compared against neo-rs. ABORT/ABORTMSG can never HALT by definition, so for
-    them executing (and matching the FAULT) is enough.
-    """
-    errors: list[str] = []
-    halt_ops = set(cov.get("halt_opcodes", []))
-    any_ops = set(cov.get("any_opcodes", []))
-    always_fault = {"ABORT", "ABORTMSG"}
-    missing_ops = [
-        name for name, _, _, _ in NEO_VM_OPCODES_V3113
-        if ((name not in any_ops) if name in always_fault else (name not in halt_ops))
-    ]
-    if missing_ops:
-        errors.append(f"Opcodes never executed in a HALTed engine ({len(missing_ops)}/196): {', '.join(missing_ops)}")
-
-    halt_sys = set(cov.get("halt_syscalls", []))
-    missing_sys = [s for s in ALL_SYSCALLS_V3113 if s not in halt_sys]
-    if missing_sys:
-        errors.append(f"Syscalls never executed in a HALTed engine ({len(missing_sys)}/43): {', '.join(missing_sys)}")
-
-    halt_nat = set(cov.get("halt_natives", []))
-    any_nat = set(cov.get("any_natives", []))
-    # Neo v3.11.6 (#4928): contract fee whitelist mutations unconditionally fault.
-    always_fault_natives = {
+def dynamic_coverage_summary(cov: dict[str, Any]) -> dict[str, Any]:
+    """Count the declared ABI names reached in their expected engine state."""
+    expected = {
+        "opcodes": [name for name, *_ in NEO_VM_OPCODES_V3113],
+        "syscalls": ALL_SYSCALLS_V3113,
+        "natives": [f"{c}.{m}" for c, methods in ALL_NATIVE_METHODS_V3113.items() for m in methods],
+    }
+    # ABORT always faults. Neo 3.11.6 also retired the two whitelist mutations.
+    fault_only = {
+        "ABORT", "ABORTMSG",
         "PolicyContract.setWhitelistFeeContract",
         "PolicyContract.removeWhitelistFeeContract",
     }
-    total_nat = sum(len(ms) for ms in ALL_NATIVE_METHODS_V3113.values())
-    missing_nat = [
-        f"{c}.{m}"
-        for c, ms in ALL_NATIVE_METHODS_V3113.items()
-        for m in ms
-        if (
-            (f"{c}.{m}" not in any_nat)
-            if f"{c}.{m}" in always_fault_natives
-            else (f"{c}.{m}" not in halt_nat)
-        )
+    summary = {}
+    for category, names in expected.items():
+        halted = set(cov.get(f"halt_{category}", []))
+        faulted = set(cov.get(f"fault_{category}", []))
+        missing = [
+            name for name in names
+            if name not in (faulted if name in fault_only else halted)
+        ]
+        summary[category] = {
+            "covered": len(names) - len(missing),
+            "total": len(names),
+            "missing": missing,
+        }
+    return summary
+
+
+def verify_dynamic_coverage(cov: dict[str, Any]) -> list[str]:
+    return [
+        f"{category} missing in the expected engine state ({len(item['missing'])}/{item['total']}): "
+        + ", ".join(item["missing"])
+        for category, item in dynamic_coverage_summary(cov).items()
+        if item["missing"]
     ]
-    if missing_nat:
-        errors.append(f"Native methods never executed in expected engine state ({len(missing_nat)}/{total_nat}): {', '.join(missing_nat)}")
-    return errors
 
 
 def fault_coverage_summary(cov: dict[str, Any]) -> dict[str, Any]:

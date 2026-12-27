@@ -1,4 +1,4 @@
-"""StateService MPT proof & historical state RPC differential (C# v3.11.3 vs neo-rs)."""
+"""StateService MPT proof & historical state RPC differential (C# v3.11.6 vs neo-rs)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,29 @@ from typing import Any
 
 from parity_extended import bft_and_committee_accounts, build_custom_tx, build_nef3_with_tokens
 from parity_rpc import _sign_single_sig_tx, uint160_str
+
+
+def proof_values(
+    calls: list[dict[str, Any]], responses: list[dict[str, Any]], index: int
+) -> list[tuple[str, str, str | None]]:
+    """Pair each proof with the value at the same root, contract and key."""
+    call = calls[index]
+    if index >= len(responses) or not isinstance(responses[index], dict):
+        return []
+    result = responses[index].get("result")
+    if call.get("method") == "getproof" and isinstance(result, str):
+        expected = next((
+            resp.get("result") for other, resp in zip(calls, responses)
+            if other.get("method") == "getstate" and other.get("params") == call.get("params")
+        ), None)
+        return [("getproof", result, expected)]
+    proofs = []
+    if call.get("method") == "findstates" and isinstance(result, dict):
+        rows = result.get("results") or []
+        for field, pos in (("firstProof", 0), ("lastProof", -1)):
+            if isinstance(result.get(field), str):
+                proofs.append((field, result[field], rows[pos].get("value") if rows else None))
+    return proofs
 
 
 def _canonicalize_proof_b64(proof_b64: str) -> dict[str, Any]:
@@ -241,7 +264,7 @@ def suite_state_rpc(
                     out["error"]["message"] = "Invalid state proof"
         return out
 
-    proof_checks: list[tuple[str, str, str, Any]] = []
+    proof_checks: list[tuple[str, str, str, str | None]] = []
     for idx, (cname, method, params) in enumerate(calls):
         c_raw = cs_resps[idx]
         r_raw = rs_resps[idx]
@@ -258,24 +281,20 @@ def suite_state_rpc(
                 "csharp": c_raw,
                 "rust": r_raw,
             })
-        if method == "getproof" and isinstance(c_raw.get("result"), str) and isinstance(r_raw.get("result"), str):
-            root_arg = params[0]
-            proof_checks.append((f"cross_verify_{cname}_cs_on_rs", "rs", root_arg, c_raw["result"]))
-            proof_checks.append((f"cross_verify_{cname}_rs_on_cs", "cs", root_arg, r_raw["result"]))
-        if method == "findstates" and isinstance(c_raw.get("result"), dict):
-            res_obj = c_raw["result"]
-            if "firstProof" in res_obj:
-                proof_checks.append((f"cross_verify_{cname}_firstProof", "both", params[0], res_obj["firstProof"]))
-            if "lastProof" in res_obj:
-                proof_checks.append((f"cross_verify_{cname}_lastProof", "both", params[0], res_obj["lastProof"]))
+        for producer, replies in (("cs", cs_resps), ("rs", rs_resps)):
+            for field, proof, expected in proof_values(req["calls"], replies, idx):
+                proof_checks.append((f"cross_verify_{cname}_{producer}_{field}", params[0], proof, expected))
 
     # Verify cross-oracle proofs + negative proof checks (wrong root, tampered bytes).
     verify_calls = []
-    for _, _, root_arg, proof_b64 in proof_checks:
+    for _, root_arg, proof_b64, _ in proof_checks:
         verify_calls.append({"method": "verifyproof", "params": [root_arg, proof_b64]})
     # Negative verifyproof cases
-    sample_proof = rs_resps[14].get("result", "") if isinstance(rs_resps[14], dict) else ""
-    tampered_bytes = bytearray(base64.b64decode(sample_proof)) if sample_proof else bytearray(b"\x01\x00")
+    sample_proof = next((proof for _, root, proof, _ in proof_checks if root == r1 and proof), "")
+    if not sample_proof:
+        failures.append({"suite": "state-rpc", "name": "missing_h1_proof", "diff": "no proof for height 1"})
+        return len(calls) + 1
+    tampered_bytes = bytearray(base64.b64decode(sample_proof))
     tampered_bytes[-1] ^= 0xFF
     tampered_b64 = base64.b64encode(bytes(tampered_bytes)).decode("ascii")
     neg_cases = [
@@ -294,10 +313,12 @@ def suite_state_rpc(
     }
     v_cs = cs.call(v_req)["responses"]
     v_rs = rs.call(v_req)["responses"]
-    for idx, (vname, _, root_arg, _) in enumerate(proof_checks):
+    for idx, (vname, _, _, expected) in enumerate(proof_checks):
         c_val = normalize_resp(v_cs[idx], "verifyproof")
         r_val = normalize_resp(v_rs[idx], "verifyproof")
         diff = api["first_diff"](c_val, r_val)
+        if diff is None and (not isinstance(expected, str) or c_val.get("result") != expected or c_val.get("error")):
+            diff = f"verifyproof should return the stored value {expected!r}"
         if diff is not None:
             failures.append({
                 "suite": "state-rpc",
@@ -311,6 +332,8 @@ def suite_state_rpc(
         c_val = normalize_resp(v_cs[base_neg + j], "verifyproof")
         r_val = normalize_resp(v_rs[base_neg + j], "verifyproof")
         diff = api["first_diff"](c_val, r_val)
+        if diff is None and not c_val.get("error"):
+            diff = "verifyproof should reject the invalid proof"
         if diff is not None:
             failures.append({
                 "suite": "state-rpc",

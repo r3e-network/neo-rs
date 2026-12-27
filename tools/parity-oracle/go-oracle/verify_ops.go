@@ -264,6 +264,16 @@ func handleVerifyHeader(req map[string]any) map[string]any {
 	if err != nil {
 		return map[string]any{"harness_error": err.Error()}
 	}
+	// AddHeaders drops headers at or below the current tip and returns nil
+	// for an empty batch. Keep the decode/hash result, but do not report a
+	// successful verification for a header that was never checked.
+	if hdr.Index <= bc.HeaderHeight() {
+		return map[string]any{
+			"deserialize_ok":       true,
+			"hash":                 uint256ToDisplay(hdr.Hash()),
+			"verification_skipped": "height_already_present",
+		}
+	}
 	verifyOk := true
 	if prevHex, ok := req["prev_header_hex"].(string); ok && prevHex != "" {
 		prevRaw, perr := hex.DecodeString(prevHex)

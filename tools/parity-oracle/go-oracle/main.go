@@ -860,8 +860,18 @@ func handleExecBlocks(req map[string]any) map[string]any {
 
 func execBlocksInternal(req map[string]any, single bool) map[string]any {
 	mode := getString(req, "mode", "single")
-	withMpt := getBool(req, "include_mpt", getBool(req, "with_mpt", false))
+	withMpt := getBool(req, "include_mpt", getBool(req, "with_mpt", true))
 	includeTxResults := getBool(req, "include_tx_results", mode != "batch")
+
+	// exec_block uses the base timestamp. The first block in exec_blocks
+	// starts one interval later, even in "single" execution mode.
+	blockTimestamp := func(spec map[string]any, i int) uint64 {
+		ts := defaultTimestampMs
+		if !single {
+			ts += uint64(i+1) * 15_000
+		}
+		return uint64(getInt64(spec, "timestamp", int64(ts)))
+	}
 
 	var blockSpecs []map[string]any
 	if !single {
@@ -915,7 +925,7 @@ func execBlocksInternal(req map[string]any, single bool) map[string]any {
 			})
 			for i, spec := range blockSpecs {
 				idx := uint32(getInt64(spec, "block_index", int64(i+1)))
-				ts := uint64(getInt64(spec, "timestamp", int64(defaultTimestampMs+uint64(i+1)*15000)))
+				ts := blockTimestamp(spec, i)
 				primaryIdx := byte(getInt64(spec, "primary_index", 0))
 				b := buildPersistingBlock(cfg, prevHash, idx, ts)
 				b.PrimaryIndex = primaryIdx
@@ -1051,7 +1061,7 @@ func execBlocksInternal(req map[string]any, single bool) map[string]any {
 	allTxResults := make([]any, 0)
 	for i, spec := range blockSpecs {
 		idx := uint32(getInt64(spec, "block_index", int64(i+1)))
-		ts := uint64(getInt64(spec, "timestamp", int64(defaultTimestampMs+uint64(i+1)*15000)))
+		ts := blockTimestamp(spec, i)
 		primaryIdx := byte(getInt64(spec, "primary_index", 0))
 		b := buildPersistingBlock(cfg, prevHash, idx, ts)
 		b.PrimaryIndex = primaryIdx
