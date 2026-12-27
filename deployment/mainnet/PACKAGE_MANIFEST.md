@@ -211,13 +211,17 @@ sudo journalctl -u neo-node -f
 ```
 
 ### Docker Deployment
+
+Prepare the [Compose environment and RPC files](README.md#docker-compose)
+before starting. These commands use the existing `.env` and read-only files.
+
 ```bash
 cd deployment/mainnet
-cp .env.example .env   # set GRAFANA_ADMIN_PASSWORD
+docker compose config --quiet
 docker compose up -d --build
 
 # Verify
-curl -sf http://127.0.0.1:9090/live; echo
+curl -fsS http://127.0.0.1:9090/live
 docker compose ps
 
 # Monitor

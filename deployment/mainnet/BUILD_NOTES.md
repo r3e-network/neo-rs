@@ -8,8 +8,9 @@ run time. Use the pinned toolchain: `rust-toolchain.toml` selects 1.100.0.
 
 ### Option 1: Docker build (recommended)
 
-Builds the same `deployment/mainnet/Dockerfile` the compose stack uses, on any
-OS with Docker:
+Both paths use `deployment/mainnet/Dockerfile`. Before running the Compose
+stack, prepare the [RPC password, PEM and environment](README.md#docker-compose).
+Building only the image requires none of those files.
 
 ```bash
 docker compose up -d --build          # from deployment/mainnet/

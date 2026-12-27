@@ -1,8 +1,9 @@
 # Deployment examples
 
-Four ways to run the node, from a developer machine to a mainnet server, plus
-the monitoring that goes with each. Details for every option are in
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md); this page is the index.
+Choose a node deployment and then its monitoring setup. See the
+[deployment guide](docs/DEPLOYMENT.md) for details. For native systemd,
+launchd and Windows services, start with the read-only
+[`neo-node service plan` preview](docs/SYSTEM_INTEGRATION.md).
 
 ## Option 1: Docker Compose, node only (testnet by default)
 
@@ -10,29 +11,30 @@ the monitoring that goes with each. Details for every option are in
 container with persistent volumes, a memory limit and a liveness probe.
 
 ```bash
-cp .env.example .env            # NEO_NETWORK, ports, limits; see the comments inside
+cp -n .env.example .env         # Review the network and ports before startup.
 docker compose up -d --build neo-node
-docker compose logs -f neo-node
+docker compose logs --tail 50 neo-node
 ```
 
 | Endpoint | Address | Notes |
 |----------|---------|-------|
 | P2P | `0.0.0.0:20333` / `10333` | The only port reachable from other hosts |
-| RPC | `127.0.0.1:20332` / `10332` | Loopback; `NEO_RPC_BIND=0.0.0.0` only behind an authenticating proxy |
+| RPC | `127.0.0.1:20332` / `10332` | The built-in listener uses container loopback. Use the [HTTPS override](docs/DEPLOYMENT.md#authenticated-rpc-from-the-host) for host access. |
 | Health and metrics | `127.0.0.1:9090` | `/live`, `/healthz`, `/readyz`, `/metrics` |
 
-Run the stack from [monitoring/](monitoring/) next to it (Option 4).
+Choose a scraper that can reach the node's loopback publication (Option 4).
 
 ## Option 2: Docker Compose, mainnet deployment package
 
-`deployment/mainnet/` is the production package: hardened profiles, the image
-build, Prometheus and Grafana in the same compose project, and install, backup,
-health-check and migration scripts for the native path. The deployment
-stack has its own environment file:
+The [mainnet package](deployment/mainnet/README.md#docker-compose) runs the
+node, Prometheus and Grafana together. Prepare its own `.env` with
+`GRAFANA_ADMIN_PASSWORD` and `NEO_RPC_USER`. The service also needs a
+password file and a server PEM, both readable only by UID 10001. Their
+default host paths are `/etc/neo/rpc.password` and `/etc/neo/rpc.pem`.
 
 ```bash
 cd deployment/mainnet
-cp .env.example .env                           # set GRAFANA_ADMIN_PASSWORD, NEO_RPC_USER, NEO_RPC_PASS
+docker compose config --quiet
 docker compose up -d --build
 docker compose ps
 ```
@@ -40,53 +42,79 @@ docker compose ps
 | Endpoint | Address |
 |----------|---------|
 | P2P | `0.0.0.0:10333` |
-| RPC | `127.0.0.1:10332` (NEO_RPC_USER / NEO_RPC_PASS required; non-blank credentials enable auth even if `auth_enabled` is left false) |
-| Node metrics and health | `127.0.0.1:9090` (metrics), container port 8080 (health) |
+| RPC | `https://127.0.0.1:10332` with Basic authentication |
+| Node metrics and health | `http://127.0.0.1:9090` serves `/metrics`, `/live` and `/healthz` |
 | Prometheus | `127.0.0.1:9091` |
 | Grafana | `127.0.0.1:3000`, folder `Neo-RS` |
 
 ## Option 3: Native install under systemd
 
-Build a release binary and run the package's installer on a Linux host:
+This example uses the MainNet package's `neo-node.service` on a fresh
+Linux host. The installer writes a system unit, enables it at boot and
+updates supported firewalls. Review it before use. Start at the repository
+root and use the profile path the installer copies.
 
 ```bash
 cargo build --release --locked --features full,ai-first,tee --package neo-node
-mkdir -p deployment/mainnet/bin
+mkdir -p deployment/mainnet/bin deployment/mainnet/config
 cp target/release/neo-node deployment/mainnet/bin/
+./target/release/neo-node init --role full --output deployment/mainnet/config/config.toml
 
-# Generate a starter override config (or copy config/config.example.toml)
-./target/release/neo-node init --role full --output config/mainnet.toml
-# on the server, from deployment/mainnet/
-sudo ./scripts/install.sh                        # user, directories, hardened unit, firewall
-sudo nano /opt/neo-node/config/config.toml       # rpc_user / rpc_pass
-sudo systemctl start neo-node
-./scripts/healthcheck.sh
+cd deployment/mainnet
+sudo bash scripts/install.sh
+sudoedit /opt/neo-node/config/config.toml
+(
+  cd /opt/neo-node &&
+  sudo -u neo ./bin/neo-node --network mainnet --config config/config.toml \
+    --storage data/mainnet --health-port 8080 --check-config
+) && sudo systemctl start neo-node
+curl -fsS http://127.0.0.1:8080/live
+curl -isS http://127.0.0.1:8080/readyz
 ```
 
-The unit starts the node with `--health-port 8080`: `/live` is the liveness
-probe, `/healthz` answers 503 while the header lag is over the limit. Metrics
-are on `127.0.0.1:9090`. For monitoring on the same host run Option 4 without
-Docker: `sudo scripts/setup-monitoring.sh` (from the repository root).
+Keep the RPC listener on loopback and review [authentication and TLS](docs/RPC_HARDENING.md)
+before starting. The generated `full` profile has no separate metrics
+listener. The installed unit serves `/metrics`, `/live` and `/readyz` on
+`127.0.0.1:8080`. Allow for initial sync before expecting readiness.
 
 ## Option 4: Monitoring
 
 | Where the node runs | Use |
 |---------------------|-----|
-| Root compose, systemd, or a bare binary on the Docker host | `monitoring/docker-compose.yml` (scrapes `host.docker.internal:9090`) |
+| Node reachable from the monitoring containers at `host.docker.internal:9090` | [Standalone monitoring stack](monitoring/) |
 | `deployment/mainnet/docker-compose.yml` | its own `prometheus` and `grafana` services (scrape `neo-node:9090`) |
-| Linux host without Docker | `scripts/setup-monitoring.sh`, then `scripts/verify-monitoring.sh` |
+| Exchange gateway pair | [Exchange monitoring overlay](docs/EXCHANGE_DEPLOYMENT.md#7-monitor-both-exchange-gateways) scrapes both nodes over the Compose network |
+| Linux host with loopback-only metrics | Run the scraper on the host. See the native example below. |
+
+From the repository root, use the following commands for the standalone
+stack only. On Linux the Docker host gateway cannot normally reach the
+loopback-only publication in Option 1. Check the scrape target before
+relying on alerts.
 
 ```bash
-cp monitoring/.env.example monitoring/.env        # set GRAFANA_ADMIN_PASSWORD
-cd monitoring && docker compose up -d
-GRAFANA_AUTH=admin:<password> ../../scripts/verify-monitoring.sh
+cp -n monitoring/.env.example monitoring/.env
+# Set GRAFANA_ADMIN_PASSWORD in the private monitoring/.env file.
+docker compose --env-file monitoring/.env -f monitoring/docker-compose.yml up -d
+bash scripts/verify-monitoring.sh
 ```
 
 Prometheus `127.0.0.1:9091`, Alertmanager `127.0.0.1:9093`, Grafana
-`127.0.0.1:3000`. Alert delivery needs a receiver: see
-[docs/MONITORING.md](docs/MONITORING.md#routing-and-receivers).
+`127.0.0.1:3000`. [Alert delivery needs a receiver](docs/MONITORING.md#routing-and-receivers).
+
+For a fresh Linux monitoring installation on the same host as Option 3,
+use the native installer from the repository root. For Option 1, substitute
+`9090` for `8080` in both commands. The verifier expects the full stack,
+including Alertmanager. The MainNet and exchange bundles have separate
+checks.
+
+```bash
+sudo env NODE_METRICS_TARGET=127.0.0.1:8080 bash scripts/setup-monitoring.sh
+NODE_URL=http://127.0.0.1:8080 bash scripts/verify-monitoring.sh
+```
 
 ## Verifying a running node
+
+Use port `8080` for Option 3. The following examples use the Compose defaults.
 
 ```bash
 # Liveness and readiness
@@ -98,13 +126,13 @@ curl -s http://127.0.0.1:9090/metrics | grep -E '^neo_(block_height|header_heigh
 
 # Useful PromQL once Prometheus is up
 #   neo_header_height - neo_block_height                sync lag
-#   rate(neo_block_height[5m]) * 60                     blocks per minute
+#   deriv(neo_block_height[5m]) * 60                     blocks per minute
 ```
 
 ## Checklist
 
 - [ ] RPC credentials set (the node refuses `CHANGE_ME` and similar placeholders)
-- [ ] RPC and metrics listeners bound to loopback; only P2P published
+- [ ] RPC and metrics host ports bound to loopback, only P2P exposed externally
 - [ ] Liveness probe on `/live`, readiness on `/healthz` (not the other way round)
 - [ ] Grafana password set; no `admin/admin`
 - [ ] Alertmanager webhooks point at a running receiver

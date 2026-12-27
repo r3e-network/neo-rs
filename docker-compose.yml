@@ -12,9 +12,9 @@ services:
     container_name: neo-rust-node
     restart: unless-stopped
     
-    # Port mappings for both networks. RPC is unauthenticated unless credentials
-    # are configured, so it is published on host loopback; set NEO_RPC_BIND to
-    # 0.0.0.0 only in front of a reverse proxy that adds authentication.
+    # NEO_RPC_BIND controls host publication only. The built-in RPC listener
+    # uses container loopback. See docs/DEPLOYMENT.md for authenticated access
+    # from the host while keeping published RPC ports on host loopback.
     ports:
       # TestNet P2P
       - "20333:20333"
@@ -40,10 +40,12 @@ services:
     
     # Environment configuration
     environment:
-      - NEO_NETWORK=${NEO_NETWORK:-testnet}
+      # Preserve declarations in TOML. With neither override nor profile the
+      # entrypoint still selects TestNet on MDBX.
+      - NEO_NETWORK=${NEO_NETWORK:-}
       - NEO_CONFIG=${NEO_CONFIG:-}
       - NEO_STORAGE=${NEO_STORAGE:-}
-      - NEO_BACKEND=${NEO_BACKEND:-mdbx}
+      - NEO_BACKEND=${NEO_BACKEND:-}
       - NEO_PLUGINS_DIR=${NEO_PLUGINS_DIR:-/data/Plugins}
       - NEO_RPC_PORT=${NEO_RPC_PORT:-}
       - NEO_LISTEN_PORT=${NEO_LISTEN_PORT:-}

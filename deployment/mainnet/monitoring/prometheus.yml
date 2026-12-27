@@ -1,8 +1,8 @@
 # Prometheus configuration for the mainnet deployment stack
 # (deployment/mainnet/docker-compose.yml).
 #
-# Containers reach each other by service name: the node's metrics listener is
-# opened by the `[telemetry.metrics]` section of config/mainnet-docker.toml.
+# Compose starts the shared health and metrics listener with --health-port 9090.
+# Prometheus reaches it by service name on the metrics network.
 
 global:
   scrape_interval: 15s

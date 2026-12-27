@@ -235,7 +235,7 @@ cargo build --profile production --features "full" --package neo-node --target x
 
 #### Cross-Platform Build (Docker)
 
-Use `deployment/mainnet/Dockerfile` (multi-stage: `rust:1.100.0-bookworm` builder, `debian:bookworm-slim` runtime; `docker compose up -d --build` from this directory runs it). Do not write a separate Dockerfile: the image health check, the `neo` user and the entrypoint are maintained there.
+Use `deployment/mainnet/Dockerfile` with the `rust:1.100.0-bookworm` builder and `debian:bookworm-slim` runtime. It defines the health check, the `neo` user and the entrypoint. Prepare the [Compose environment, RPC password and server PEM](README.md#docker-compose) before running `docker compose up -d --build` from this directory.
 
 ### 9. Deployment Procedure
 
