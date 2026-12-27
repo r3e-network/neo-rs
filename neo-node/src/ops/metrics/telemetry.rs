@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Gauges published together after a single iteration of the metrics pump.
+/// Values published together after a single iteration of the metrics pump.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct NodeMetrics {
     pub(crate) block_height: u32,
@@ -17,6 +17,8 @@ pub(crate) struct NodeMetrics {
     pub(crate) tokens_tracker_height: Option<u64>,
     pub(crate) tokens_tracker_errors: Option<u64>,
     pub(crate) tracked_local_txs: u64,
+    pub(crate) admission_witness_timeouts: u64,
+    pub(crate) witness_bans: (usize, neo_system::mempool::tx_firewall::WitnessBanTotals),
 }
 
 /// Simple telemetry collector for node metrics
@@ -321,6 +323,25 @@ neo_mempool_tracked_local_txs {tracked_local}\n\
 # TYPE neo_mempool_rebroadcasts_total counter\n\
 neo_mempool_rebroadcasts_total {rebroadcasts}"
         );
+        let (active, created) = node.witness_bans;
+        let _ = writeln!(
+            text,
+            "\n# HELP neo_mempool_admission_witness_timeouts_total Admission attempts that reached the local witness verification deadline\n\
+# TYPE neo_mempool_admission_witness_timeouts_total counter\n\
+neo_mempool_admission_witness_timeouts_total {}\n\
+\n# HELP neo_mempool_witness_bans_active Signed transaction encodings currently on local witness cooldown\n\
+# TYPE neo_mempool_witness_bans_active gauge\n\
+neo_mempool_witness_bans_active {active}\n\
+\n# HELP neo_mempool_witness_bans_total New local witness cooldowns by verification stage\n\
+# TYPE neo_mempool_witness_bans_total counter",
+            node.admission_witness_timeouts
+        );
+        for (stage, total) in created.by_stage() {
+            let _ = writeln!(
+                text,
+                "neo_mempool_witness_bans_total{{stage=\"{stage}\"}} {total}"
+            );
+        }
         let commits = self.consensus_commits_total.load(Ordering::Relaxed);
         let last_commit = self.consensus_last_commit_unix_secs.load(Ordering::Relaxed);
         let proposals = self
@@ -395,6 +416,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn witness_ban_metrics_export_only_fixed_stages_and_keep_totals_after_expiry() {
+        use neo_protocol::payloads::{Signer, Transaction, Witness};
+        use neo_system::mempool::TxAnomalyFirewall;
+        use neo_system::mempool::tx_firewall::{WITNESS_BAN_TTL_MS, WitnessPhase};
+        let tel = Telemetry::new("neo-node", "1.0.0");
+        let firewall = TxAnomalyFirewall::new();
+        let mut tx = Transaction::new();
+        tx.set_signers(vec![Signer::new(
+            neo_primitives::UInt160::zero(),
+            neo_primitives::WitnessScope::NONE,
+        )]);
+        tx.set_valid_until_block(42);
+        tx.set_script(vec![0x11]);
+        tx.set_witnesses(vec![Witness::empty()]);
+        for (nonce, phase) in [
+            WitnessPhase::Admission,
+            WitnessPhase::Reverification,
+            WitnessPhase::Reverification,
+            WitnessPhase::Proposal,
+            WitnessPhase::Proposal,
+            WitnessPhase::Proposal,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tx.set_nonce(nonce as u32);
+            firewall.record_witness_timeout(&tx, phase, 100).unwrap();
+        }
+        for (now, active) in [(100, 6), (100 + WITNESS_BAN_TTL_MS, 0)] {
+            tel.publish(NodeMetrics {
+                admission_witness_timeouts: 4,
+                witness_bans: firewall.witness_ban_metrics(now),
+                ..Default::default()
+            });
+            let text = tel.export_prometheus();
+            assert!(text.contains("# TYPE neo_mempool_witness_bans_active gauge\n"));
+            assert!(text.contains(&format!("\nneo_mempool_witness_bans_active {active}\n")));
+            assert!(text.contains("# TYPE neo_mempool_admission_witness_timeouts_total counter\n"));
+            assert!(text.contains("\nneo_mempool_admission_witness_timeouts_total 4\n"));
+            assert!(text.contains("# TYPE neo_mempool_witness_bans_total counter\n"));
+            let lines: Vec<_> = text
+                .lines()
+                .filter(|line| line.starts_with("neo_mempool_witness_bans_total"))
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    "neo_mempool_witness_bans_total{stage=\"admission\"} 1",
+                    "neo_mempool_witness_bans_total{stage=\"reverification\"} 2",
+                    "neo_mempool_witness_bans_total{stage=\"proposal\"} 3",
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn mdbx_reader_gauges_report_environment_capacity_and_high_water_mark() {
         let tel = Telemetry::new("neo-node", "1.0.0");
         assert!(!tel.export_prometheus().contains("neo_mdbx_num_readers"));
@@ -426,6 +503,8 @@ mod tests {
                 tokens_tracker_height: None,
                 tokens_tracker_errors: None,
                 tracked_local_txs: 0,
+                admission_witness_timeouts: 0,
+                witness_bans: Default::default(),
             });
         };
         publish(100);

@@ -76,11 +76,32 @@ fn fingerprint(tx: &Transaction) -> Option<String> {
     Some(Hex::encode(Crypto::sha256(writer.as_bytes())))
 }
 
+/// New witness cooldowns since this firewall was created, by originating stage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WitnessBanTotals {
+    admission: u64,
+    reverification: u64,
+    proposal: u64,
+}
+
+impl WitnessBanTotals {
+    /// All three bounded metric labels are present, including zero counts.
+    #[must_use]
+    pub fn by_stage(self) -> [(&'static str, u64); 3] {
+        [
+            (WitnessPhase::Admission.label(), self.admission),
+            (WitnessPhase::Reverification.label(), self.reverification),
+            (WitnessPhase::Proposal.label(), self.proposal),
+        ]
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct WitnessBans {
     // Hash lookup comes first; unrelated transactions never serialize witnesses.
     entries: FxHashMap<UInt256, Vec<WitnessBan>>,
     count: usize,
+    created: WitnessBanTotals,
     // One isolated slow admission may be scheduler pressure. Permit a single
     // real retry (also used by the Oracle), not an unbounded replay loop.
     pending: FxHashMap<UInt256, Vec<(String, u64)>>,
@@ -182,7 +203,7 @@ impl WitnessBans {
         true
     }
 
-    fn insert(&mut self, lease: WitnessBan) {
+    fn insert(&mut self, lease: WitnessBan, phase: WitnessPhase) {
         if let Some(bucket) = self.entries.get_mut(&lease.tx_hash)
             && bucket.len() == MAX_VARIANTS
         {
@@ -200,6 +221,12 @@ impl WitnessBans {
         }
         self.entries.entry(lease.tx_hash).or_default().push(lease);
         self.count += 1;
+        let total = match phase {
+            WitnessPhase::Admission => &mut self.created.admission,
+            WitnessPhase::Reverification => &mut self.created.reverification,
+            WitnessPhase::Proposal => &mut self.created.proposal,
+        };
+        *total = total.saturating_add(1);
     }
 
     pub(super) fn find(&self, hash: &UInt256, tx: &Transaction, now: u64) -> Option<&WitnessBan> {
@@ -302,7 +329,7 @@ impl TxAnomalyFirewall {
         state.witness_bans.forget(&tx_hash, &lease.witness_digest);
         self.pending_witness
             .store(state.witness_bans.has_pending(), Ordering::Release);
-        state.witness_bans.insert(lease.clone());
+        state.witness_bans.insert(lease.clone(), phase);
         self.active_entries
             .store(state.total_len(), Ordering::Release);
         drop(state);
@@ -328,12 +355,18 @@ impl TxAnomalyFirewall {
     /// Count active cooldowns without copying metadata.
     #[must_use]
     pub fn witness_ban_count(&self, now_ms: u64) -> usize {
-        self.state
-            .read()
-            .witness_bans
-            .iter()
-            .filter(|e| e.active(now_ms))
-            .count()
+        self.witness_ban_metrics(now_ms).0
+    }
+
+    /// Sample active encodings and cumulative creations under the same read lock.
+    #[must_use]
+    pub fn witness_ban_metrics(&self, now_ms: u64) -> (usize, WitnessBanTotals) {
+        let state = self.state.read();
+        let bans = &state.witness_bans;
+        (
+            bans.iter().filter(|e| e.active(now_ms)).count(),
+            bans.created,
+        )
     }
 
     /// Remove only the reviewed lease. A new submission still needs normal admission.
@@ -390,6 +423,44 @@ mod tests {
         tx.set_valid_until_block(100);
         tx.set_witnesses(vec![Witness::new_with_scripts(vec![index], vec![0x11])]);
         tx
+    }
+
+    #[test]
+    fn witness_ban_metrics_count_only_new_leases_across_retries_and_releases() {
+        let fw = TxAnomalyFirewall::new();
+        let tx = sample(3, 1);
+        let counts = |now| {
+            let (active, totals) = fw.witness_ban_metrics(now);
+            assert_eq!(active, fw.witness_ban_count(now));
+            (active, totals.by_stage().map(|(_, total)| total))
+        };
+        fw.observe_admission_timeout(&tx, 100);
+        assert_eq!(counts(100), (0, [0, 0, 0]));
+        fw.observe_admission_timeout(&tx, 101);
+        assert_eq!(counts(101), (1, [1, 0, 0]));
+        assert!(fw.check_transaction(&tx, 102).is_some());
+        let first = fw
+            .record_witness_timeout(&tx, WitnessPhase::Proposal, 103)
+            .unwrap();
+        assert_eq!(first.hits, 1);
+        assert_eq!(counts(103), (1, [1, 0, 0]));
+        let other = fw
+            .record_witness_timeout(&sample(3, 2), WitnessPhase::Reverification, 104)
+            .unwrap();
+        assert_eq!(counts(104), (2, [1, 1, 0]));
+        assert!(fw.release_witness_ban(&first.tx_hash, first.id, 105));
+        assert_eq!(counts(105), (1, [1, 1, 0]));
+        fw.record_witness_timeout(&tx, WitnessPhase::Proposal, 106)
+            .unwrap();
+        assert_eq!(counts(other.expires_at_ms - 1), (2, [1, 1, 1]));
+        assert_eq!(counts(other.expires_at_ms), (1, [1, 1, 1]));
+        let expired = 106 + WITNESS_BAN_TTL_MS;
+        assert_eq!(counts(expired), (0, [1, 1, 1]));
+        assert_eq!(fw.prune_expired(expired), 2);
+        assert_eq!(counts(expired), (0, [1, 1, 1]));
+        fw.record_witness_timeout(&tx, WitnessPhase::Proposal, expired)
+            .unwrap();
+        assert_eq!(counts(expired), (1, [1, 1, 2]));
     }
 
     #[test]
@@ -585,6 +656,12 @@ mod tests {
         );
         assert!(fw.check_transaction(&shared, now).is_none());
         assert_eq!(fw.prune_committed_hashes([&shared.hash()]), MAX_VARIANTS);
+        let (active, totals) = fw.witness_ban_metrics(now);
+        assert_eq!(active, MAX_WITNESS_BANS - MAX_VARIANTS);
+        assert_eq!(
+            totals.proposal,
+            (MAX_WITNESS_BANS + 1 + MAX_VARIANTS) as u64
+        );
         assert_eq!(
             fw.prune_expired(now + WITNESS_BAN_TTL_MS),
             MAX_WITNESS_BANS + 1 - MAX_VARIANTS

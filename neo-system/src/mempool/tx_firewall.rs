@@ -37,7 +37,9 @@ mod holds;
 mod witness;
 pub(crate) use holds::HoldDuration;
 pub use holds::{MAX_OPERATOR_HOLDS, OperatorHold};
-pub use witness::{MAX_WITNESS_BANS, WITNESS_BAN_TTL_MS, WitnessBan, WitnessPhase};
+pub use witness::{
+    MAX_WITNESS_BANS, WITNESS_BAN_TTL_MS, WitnessBan, WitnessBanTotals, WitnessPhase,
+};
 
 /// Maximum active entries retained per blacklist dimension.
 pub const MAX_BLACKLIST_ENTRIES_PER_DIM: usize = 4_096;

@@ -35,6 +35,8 @@ fn update_metrics_exports_prometheus_format() {
         tokens_tracker_height: None,
         tokens_tracker_errors: None,
         tracked_local_txs: 0,
+        admission_witness_timeouts: 0,
+        witness_bans: Default::default(),
     };
     update_node_metrics(sample);
     let exported = gather_prometheus();

@@ -560,6 +560,12 @@ pub(crate) fn spawn_metrics_pump(
                             .and_then(|h| h.indexed_height.map(u64::from)),
                         tokens_tracker_errors: tokens_tracker_health.map(|h| h.error_count),
                         tracked_local_txs: metrics_system.tracked_local_tx_count() as u64,
+                        admission_witness_timeouts: metrics_system
+                            .context()
+                            .witness_timeouts_total(),
+                        witness_bans: metrics_system
+                            .tx_firewall()
+                            .witness_ban_metrics(neo_primitives::time_provider::unix_millis()),
                     });
 
                     if last_block_time.is_none() {
