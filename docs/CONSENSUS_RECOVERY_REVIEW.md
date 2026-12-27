@@ -30,7 +30,7 @@
 | C007 | 第二个库发布失败时，第一个库仍保留部分恢复结果 | 按逆序还原已发布的目录，分别覆盖原来有库和没有库 | `b4c0a73c4` · [测试](../neo-node/src/sync/backup/signing_tests.rs#L124) |
 | C008 | 回滚时目标目录已被外部替换，恢复程序仍尝试移走它 | 核对发布目录身份，遇到意外替换停止并保留对象 | `b4c0a73c4` · [测试](../neo-node/src/sync/backup/restore.rs#L345) |
 | C009 | Bash 恢复脚本缺少摘要或验证工具时仍可能继续复制 | 逐库核对摘要和校验工具，校验无法完成就停在发布前 | `b4c0a73c4` · [测试](../scripts/tests/test_restore_backup.py#L136) |
-| C010 | Bash 恢复脚本允许快照里的链接进入复制流程 | 复制前拒绝快照路径中的链接和库内符号链接 | `b4c0a73c4` · [测试](../scripts/tests/test_restore_backup.py#L126) |
+| C010 | Bash 恢复脚本允许快照里的链接进入复制流程 | 复制前拒绝作为库目录的符号链接及库内符号链接 | `b4c0a73c4` · [测试](../scripts/tests/test_restore_backup.py#L126) |
 
 ## 运行和共识
 
@@ -38,12 +38,12 @@
 | --- | --- | --- | --- |
 | C011 | 外层服务可在监督器已要求人工接管后再次启动节点 | 显式监督的服务模板区分可重启故障、正常退出和人工接管 | `fbdfee498` · [测试 1](../neo-node/src/ops/service/unit.rs#L328) · [测试 2](../scripts/tests/test_service_restarts.py#L16) |
 | C012 | 子进程已退出、监督器正在退避时关闭服务输入，旧监督器仍会启动下一代 | 在父进程持续接收停止信号。开启 `--stop-on-eof` 后，退避期间收到 EOF 也立即结束 | `1a5c8f5b2` · [测试](../neo-node/src/ops/supervisor.rs#L731) |
-| C013 | 普通崩溃耗尽启动预算仍返回 1，单次预检也进入监督流程 | 耗尽预算返回 78，单次配置预检直接退出。以真实子进程验证预算 0 和 1 | `4009b3b72` · [测试](../scripts/test_consensus_recovery.py#L260) |
+| C013 | 普通崩溃耗尽启动预算仍透传子进程错误码（本例为 1），单次预检也进入监督流程 | 耗尽预算返回 78，单次配置预检直接退出。以真实子进程验证预算 0 和 1 | `4009b3b72` · [测试](../scripts/test_consensus_recovery.py#L260) |
 | C014 | 同视图重连成员可能根据已放弃的少数准备票发出孤立提交 | 回复恢复请求时保留换视图证据，满足限定条件才省略未成形的准备票 | `edb46338f` · [测试](../neo-consensus/src/service/tests/recovery/rejoin.rs#L100) |
 | C015 | 落后一个视图的成员仍会对已放弃的中间提案提交 | 对来自更早视图的恢复请求采用相同证据条件 | `d91f092cf` · [测试](../neo-consensus/src/service/tests/recovery/rejoin.rs#L263) |
 | C016 | 恢复已提交的备节点时仍等待换视图的指数退避 | 已知本机提交按一个出块间隔重发恢复材料，未提交保留原退避 | `0771e915f` · [测试](../neo-consensus/src/service/tests/recovery/part_2.rs#L243) |
 | C017 | 共识已完成，持久化授权短暂失败会丢失最终事件 | 只重试同一份最终事件的存储授权，不重新签名 | `c95aa4c45` · [测试](../neo-node/src/consensus/actor/recovery_tests.rs#L68) |
-| C018 | 一次请求超过 500 个缺失交易体会触发库存上限断言 | 分批请求，各批独立记录发送状态 | `c00b60a40` · [测试](../neo-node/src/consensus/actor/recovery_tests/missing.rs#L102) |
+| C018 | 超过 500 个缺失交易哈希仍被打成一包，调试构建触发库存上限断言 | 分批请求，各批独立记录发送状态 | `c00b60a40` · [测试](../neo-node/src/consensus/actor/recovery_tests/missing.rs#L102) |
 | C019 | 补交易请求未进队或等待超时后不再拉取 | 区分入队失败和等待超时，按哈希限次、按轮清空 | `c00b60a40` · [测试 1](../neo-node/src/consensus/actor/recovery_tests/missing.rs#L80) · [测试 2](../neo-node/src/consensus/actor/recovery_tests/missing.rs#L55) |
 | C020 | 处于本地拦截状态的交易也进入补拉列表 | 入队前复查本池、哈希规则和本机隔离，不按单个见证封整笔交易 | `c00b60a40` · [测试](../neo-node/src/consensus/actor/recovery_tests/missing.rs#L133) |
 | C021 | 换高后选举样本较新，但已停签的成员仍报告就绪 | 相邻高度也要核验当前签名任务。覆盖共识和当选的候选节点 | `d368e42ff` · [测试 1](../neo-node/src/startup/services/startup_validation_tests.rs#L207) · [测试 2](../neo-node/src/startup/services/startup_validation_tests.rs#L212) |
@@ -80,7 +80,7 @@
 | 编号 | 修复前 | 修复后 | 本地提交与测试 |
 | --- | --- | --- | --- |
 | C044 | MDBX 读槽耗尽时提案读取触发异常 | 暂缓当前轮，读槽恢复后重试，不用空提案替代读失败 | `05821631e` · [测试](../neo-node/src/consensus/proposal/tests.rs#L668) |
-| C045 | 主节点选取或备节点补验把本机繁忙误当交易无效 | 保留候选并等待补验，避免重复拉取、缓存不完整的预选或直接否决 | `05821631e` · [测试 1](../neo-node/src/consensus/proposal/tests.rs#L625) · [测试 2](../neo-node/src/consensus/proposal/tests.rs#L557) |
+| C045 | 主节点选取或备节点补验把本机繁忙误当交易无效 | 主节点跳过繁忙候选并保留原交易，不缓存缺项的预选。备节点等待补验，避免重复拉取或直接否决 | `05821631e` · [测试 1](../neo-node/src/consensus/proposal/tests.rs#L625) · [测试 2](../neo-node/src/consensus/proposal/tests.rs#L557) |
 | C046 | 父块已不同，缓存的主节点模板或备节点核验仍可能使用错误视图 | 缓存命中也固定核对父块高度和哈希，无法核实就不投票、不判交易无效 | `398299458` · [测试 1](../neo-node/src/consensus/proposal/tests.rs#L924) · [测试 2](../neo-node/src/consensus/proposal/tests.rs#L951) · [测试 3](../neo-node/src/consensus/proposal/tests.rs#L832) |
 | C047 | 满额预选只比较交易 ID，替换见证后仍可能选取旧版本 | 复用前同时比较优先级前缀和真实见证 | `e97634e1c` · [测试](../neo-node/src/consensus/proposal/tests.rs#L874) |
 | C048 | 选中提案后新生效的隔离不能阻止对外公告或发送 | 公布交易体和库存前复核当前哈希及对应见证的限制 | `398299458` · [测试 1](../neo-node/src/consensus/proposal/tests.rs#L1135) · [测试 2](../neo-node/src/consensus/proposal/tests.rs#L1156) |
@@ -95,7 +95,7 @@
 
 | 编号 | 修复前 | 修复后 | 本地提交与测试 |
 | --- | --- | --- | --- |
-| C055 | 容器默认停止等待时间未覆盖节点排空与落盘预算 | Compose 各服务和 Kubernetes 基础模板均留出 180 秒。自定义更长的排空时间时仍应相应调整 | `78780f6a8` · [测试 1](../scripts/tests/test_docker_entrypoint.py#L22) · [测试 2](../scripts/tests/test_kubernetes.py#L28) |
+| C055 | 容器默认停止等待时间未覆盖节点排空与落盘预算 | 各 Compose 节点服务和 Kubernetes 基础模板均留出 180 秒。自定义更长的排空时间时仍应相应调整 | `78780f6a8` · [测试 1](../scripts/tests/test_docker_entrypoint.py#L22) · [测试 2](../scripts/tests/test_kubernetes.py#L28) |
 | C056 | 基础 StatefulSet 在长时间导入期间就启用存活检查 | 给监听器启动预留 12 小时，单节点覆盖配置继续检查本机回环端口 | `78780f6a8` · [测试](../scripts/tests/test_kubernetes.py#L28) |
 | C057 | 区块高度回退被当成计数器重置，漏报净进度停滞 | 连续 5 分钟比对同一在线节点 10 分钟前的高度，两套规则都在第 15 分钟报出回退样本 | `d657044a9` · [测试](../scripts/tests/fixtures/consensus-recovery.test.yml#L138) |
 | C058 | 已经离线的节点仍被报为在线同步停滞 | 要求抓取成功，同一批离线样本在两套规则中均不再产生停滞告警 | `d657044a9` · [测试](../scripts/tests/fixtures/consensus-recovery.test.yml#L138) |
