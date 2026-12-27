@@ -28,6 +28,8 @@ use neo_vm::VmState;
 use std::io::Read;
 use std::sync::Arc;
 
+mod ledger;
+
 pub(in crate::sync::ncsp) fn anchor_window_start(
     tip: u32,
     max_traceable: u32,
@@ -502,70 +504,13 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         );
     }
 
-    let ledger = LedgerContract::new();
-    let mut cache = StoreCache::new_from_store(Arc::clone(&store), false);
-    for record in &payload.historical {
-        let (key, item) = ledger.encode_transaction_hash_only_entry(&record.hash, record.height)?;
-        cache.update(key, item);
-    }
-    for stub in &payload.stubs {
-        let mut suffix = Vec::with_capacity(STUB_KEY_SUFFIX);
-        suffix.push(PREFIX_TRANSACTION);
-        suffix.extend_from_slice(stub.hash.as_ref());
-        suffix.extend_from_slice(stub.signer.as_ref());
-        cache.update(
-            StorageKey::from_slice(LEDGER_ID, &suffix),
-            StorageItem::from_bytes(conflict_stub_bytes(stub.height)),
-        );
-    }
-    cache
-        .try_commit()
-        .map_err(|e| anyhow::anyhow!("commit ledger records: {e}"))?;
-
-    let snapshot = cache.data_cache_arc();
-    for (block, vm_states) in anchor_blocks {
-        ledger
-            .stage_anchor_block_with_vm_states(snapshot.as_ref(), block, vm_states)
-            .map_err(|e| anyhow::anyhow!("stage anchor block {}: {e}", block.index()))?;
-    }
-    if manifest.anchor_window_start > 1 {
-        ledger.stage_block_hash_index(
-            snapshot.as_ref(),
-            manifest.anchor_window_start - 1,
-            &manifest.window_prev_hash,
-        );
-    }
-    let tip_hash = manifest.cutoff_header.hash();
-    ledger
-        .set_current_block_state(snapshot.as_ref(), &tip_hash, manifest.cutoff_height)
-        .map_err(|e| anyhow::anyhow!("write current block pointer: {e}"))?;
-    let verified_witness = manifest.state_root.witness.clone().or_else(|| {
-        external_anchors
-            .iter()
-            .find_map(|anchor| anchor.witness.clone())
-    });
-    if let Some(witness) = verified_witness {
-        let mut validated = neo_system::state_service::StateRoot::new_current(
-            manifest.cutoff_height,
-            manifest.state_root.root_hash,
-        );
-        validated.witness = Some(witness);
-        neo_system::state_service::commit_handlers::stage_validated_state_root_record(
-            &cache, &validated,
-        )
-        .map_err(|e| anyhow::anyhow!("stage validated cutoff state root: {e}"))?;
-    }
-    let floor_key = StorageKey::create(
-        STATE_SERVICE_ID,
-        neo_execution::ledger::PREFIX_TRACEABLE_LEDGER_FLOOR,
-    );
-    snapshot.update(
-        floor_key,
-        StorageItem::from_bytes(manifest.anchor_window_start.to_be_bytes().to_vec()),
-    );
-    cache
-        .try_commit()
-        .map_err(|e| anyhow::anyhow!("commit anchor ledger: {e}"))?;
+    ledger::write::<STATE_BATCH, SECTION_FRAME_SOFT_BYTES>(
+        &store,
+        manifest,
+        payload,
+        anchor_blocks,
+        external_anchors,
+    )?;
 
     if let Some(handlers) = system.state_commit_handlers() {
         // Jumping the chain tip to `manifest.cutoff_height` invalidates any contiguous
