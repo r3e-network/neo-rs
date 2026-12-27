@@ -52,6 +52,28 @@ impl TransactionVerificationContext {
         self.sender_fee.get(&(*sender, None))
     }
 
+    /// Copies just the pending fees and oracle reservation consulted when
+    /// checking `tx`, so a read-only check can run outside the pool lock.
+    #[must_use]
+    pub fn snapshot_for_transaction(&self, tx: &Transaction) -> Self {
+        let mut context = Self {
+            sender_fee: FxHashMap::default(),
+            oracle_responses: FxHashMap::default(),
+            balance_provider: Arc::clone(&self.balance_provider),
+        };
+        if let Some(payer) = Self::payer(tx)
+            && let Some(fee) = self.sender_fee.get(&payer)
+        {
+            context.sender_fee.insert(payer, fee.clone());
+        }
+        if let Some(oracle) = Self::oracle_response(tx)
+            && let Some(hash) = self.oracle_responses.get(&oracle.id)
+        {
+            context.oracle_responses.insert(oracle.id, *hash);
+        }
+        context
+    }
+
     /// Resolves the fee-paying account key `(primary, optional_notary_payer)` for `tx`.
     pub fn payer(tx: &Transaction) -> Option<(UInt160, Option<UInt160>)> {
         let primary = tx.sender()?;

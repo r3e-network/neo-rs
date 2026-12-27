@@ -1,8 +1,8 @@
 use super::attribute::{attribute_network_fee, verify_attribute_at_height};
 use super::transaction_context::TransactionVerificationContext;
 use super::transaction_witness::{
-    StandardWitnessVerification, classify_standard_witness, verify_standard_witness,
-    verify_transaction_witness_with_deadline,
+    StandardWitnessVerification, check_transaction_witness, classify_standard_witness,
+    verify_standard_witness,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::helper::Helper;
@@ -771,19 +771,18 @@ where
                 {
                     return early;
                 }
-                let mut fee = 0i64;
-                if !verify_transaction_witness_with_deadline(
+                let fee = match check_transaction_witness(
                     transaction,
                     settings,
                     snapshot,
                     hash,
                     witness,
                     net_fee_datoshi,
-                    &mut fee,
                     witness_deadline,
                 ) {
-                    return VerifyResult::Invalid;
-                }
+                    Ok(consumed) => consumed,
+                    Err(result) => return result,
+                };
                 net_fee_datoshi = net_fee_datoshi.saturating_sub(fee);
             }
             Err(result) => return result,
@@ -893,6 +892,38 @@ mod tests {
     use neo_protocol::payloads::Signer;
     use neo_protocol::witness::Witness;
     use neo_vm::OpCode;
+
+    #[test]
+    fn local_witness_deadline_is_not_an_invalid_transaction_verdict() {
+        let settings = ProtocolSettings::default_settings();
+        let snapshot = PersistenceDataCache::new(false);
+        let check = |opcode: OpCode, deadline| {
+            let mut tx = Transaction::new();
+            let witness = Witness::new_with_scripts(vec![], vec![opcode.byte()]);
+            tx.set_signers(vec![Signer::new(witness.script_hash(), WitnessScope::NONE)]);
+            tx.set_witnesses(vec![witness]);
+            tx.set_system_fee(1);
+            tx.set_network_fee(100_000_000);
+            tx.set_valid_until_block(42);
+            tx.set_script(vec![OpCode::PUSH1.byte()]);
+            verify_transaction_state_dependent_preverified_refs_with_deadline(
+                &tx,
+                &settings,
+                &snapshot,
+                None,
+                &[],
+                deadline,
+            )
+        };
+        assert_eq!(check(OpCode::PUSH1, None), VerifyResult::Succeed);
+        assert_eq!(check(OpCode::PUSH0, None), VerifyResult::Invalid);
+        assert_eq!(check(OpCode::ABORT, None), VerifyResult::Invalid);
+        assert_eq!(
+            check(OpCode::PUSH1, Some(std::time::Instant::now())),
+            VerifyResult::LocalFailure
+        );
+        assert_eq!(check(OpCode::PUSH1, None), VerifyResult::Succeed);
+    }
 
     fn transaction_with_oversized_script() -> Transaction {
         let mut tx = Transaction::new();

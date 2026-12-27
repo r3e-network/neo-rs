@@ -311,13 +311,43 @@ pub fn verify_transaction_witness_with_deadline(
     fee: &mut i64,
     deadline: Option<std::time::Instant>,
 ) -> bool {
-    *fee = 0;
+    match check_transaction_witness(
+        transaction,
+        settings,
+        snapshot,
+        hash,
+        witness,
+        gas,
+        deadline,
+    ) {
+        Ok(consumed) => {
+            *fee = consumed;
+            true
+        }
+        Err(_) => {
+            *fee = 0;
+            false
+        }
+    }
+}
+
+/// Preserve the local failure classification for admission and proposal policy.
+/// The public boolean API above still rejects every unsuccessful verification.
+pub(super) fn check_transaction_witness(
+    transaction: &Transaction,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    hash: &UInt160,
+    witness: &Witness,
+    gas: i64,
+    deadline: Option<std::time::Instant>,
+) -> Result<i64, VerifyResult> {
     if gas < 0 {
-        return false;
+        return Err(VerifyResult::Invalid);
     }
     let verification_gas = gas.min(Helper::MAX_VERIFICATION_GAS);
     if validate_strict_script(witness.invocation_script()).is_err() {
-        return false;
+        return Err(VerifyResult::Invalid);
     }
     let container: Arc<dyn Verifiable> = Arc::new(transaction.clone());
     let snapshot_clone = Arc::new(snapshot.clone_cache());
@@ -331,53 +361,56 @@ pub fn verify_transaction_witness_with_deadline(
         None,
         super::witness::ledger_native_services(),
     ) else {
-        return false;
+        return Err(VerifyResult::Invalid);
     };
     engine.set_execution_deadline(deadline);
     let verification_script = witness.verification_script().to_vec();
     if verification_script.is_empty() {
         if load_contract_verification(&mut engine, snapshot, hash).is_err() {
-            return false;
+            return Err(VerifyResult::Invalid);
         }
     } else {
         // Native verification is only valid with an empty verification script.
         if engine.is_native_contract_hash(hash) {
-            return false;
+            return Err(VerifyResult::Invalid);
         }
         if witness.script_hash() != *hash {
-            return false;
+            return Err(VerifyResult::Invalid);
         }
         if validate_strict_script(&verification_script).is_err() {
-            return false;
+            return Err(VerifyResult::Invalid);
         }
         if engine
             .load_script(verification_script, CallFlags::READ_ONLY, Some(*hash))
             .is_err()
         {
-            return false;
+            return Err(VerifyResult::Invalid);
         }
     }
     if engine
         .load_script(witness.invocation_script().to_vec(), CallFlags::NONE, None)
         .is_err()
     {
-        return false;
+        return Err(VerifyResult::Invalid);
     }
     if engine.execute().is_err() {
-        return false;
+        // Only a host deadline can produce this local verdict. Committed
+        // blocks use no deadline and keep deterministic validation results.
+        return Err(if deadline.is_some() && engine.execution_timed_out() {
+            VerifyResult::LocalFailure
+        } else {
+            VerifyResult::Invalid
+        });
     }
     if engine.result_stack().len() != 1 {
-        return false;
+        return Err(VerifyResult::Invalid);
     }
     let Ok(result_item) = engine.result_stack().peek(0) else {
-        return false;
+        return Err(VerifyResult::Invalid);
     };
     match result_item.as_boolean() {
-        Ok(true) => {
-            *fee = engine.fee_consumed();
-            true
-        }
-        _ => false,
+        Ok(true) => Ok(engine.fee_consumed()),
+        _ => Err(VerifyResult::Invalid),
     }
 }
 
