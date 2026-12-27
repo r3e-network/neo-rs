@@ -16,6 +16,7 @@ const MAX_START_DELAY: Duration = Duration::from_millis(2);
 const WAITING: u8 = 0;
 const STARTED: u8 = 1;
 const STARTED_LATE: u8 = 2;
+const CANCELLED: u8 = 3;
 
 type Key = (usize, [u8; 32]); // Store identity and digest of the complete signed transaction.
 type Verdict = Result<i64, VerifyResult>;
@@ -235,7 +236,7 @@ impl Workers {
                 && slot.caller == caller
                 && slot.deadline <= now
                 && deadline.is_none_or(|expected| expected == slot.deadline)
-                && slot.start.load(Ordering::Acquire) != WAITING
+                && matches!(slot.start.load(Ordering::Acquire), STARTED | STARTED_LATE)
         })?;
         Some(Arc::downgrade(
             slot.overdue.get_or_insert_with(|| Arc::new(())),
@@ -283,10 +284,16 @@ impl Workers {
                 return;
             }
             let timely = now.saturating_duration_since(submitted) <= max_start_delay;
-            reservation.start.store(
-                if timely { STARTED } else { STARTED_LATE },
-                Ordering::Release,
-            );
+            // The caller may have stopped waiting between the time check
+            // and this handoff. Exactly one side can claim a waiting job.
+            let state = if timely { STARTED } else { STARTED_LATE };
+            if reservation
+                .start
+                .compare_exchange(WAITING, state, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
             let verdict = task();
             let verdict = if Instant::now() >= deadline
                 || matches!(verdict, Err(VerifyResult::LocalFailure))
@@ -312,10 +319,17 @@ impl Workers {
                 self.defer()
             }
             Ok(verdict) => verdict,
-            Err(mpsc::RecvTimeoutError::Timeout) if start.load(Ordering::Acquire) == STARTED => {
-                Err(VerifyResult::LocalFailure)
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                match start.compare_exchange(
+                    WAITING,
+                    CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Err(STARTED) => Err(VerifyResult::LocalFailure),
+                    _ => self.defer(),
+                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => self.defer(),
         }
     }
 
@@ -500,6 +514,44 @@ mod tests {
         );
         drop(next);
         assert_eq!(pool.run(A, later, later, || Ok(5)), Ok(5));
+    }
+
+    #[test]
+    fn timeout_closes_the_start_gate_for_an_unclaimed_job() {
+        let pool = Workers::new(1);
+        let (release, wait) = mpsc::channel();
+        let (ready, entered) = mpsc::channel();
+        // Keep the receiver from taking its slot until the caller has left.
+        // This exercises the start gate without suspending the host scheduler.
+        pool.senders[0]
+            .send(Box::new(move || {
+                ready.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            }))
+            .unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let (ran, task_ran) = mpsc::channel();
+        assert_eq!(
+            pool.run(A, deadline, deadline, move || {
+                ran.send(()).unwrap();
+                Ok(1)
+            }),
+            Err(VerifyResult::UnableToVerify)
+        );
+        let gate = pool.slots.lock()[0].as_ref().unwrap().start.clone();
+        assert_ne!(
+            gate.load(Ordering::Acquire),
+            WAITING,
+            "caller left the job startable"
+        );
+        assert!(pool.watch_overdue(A, deadline, Some(deadline)).is_none());
+        release.send(()).unwrap();
+        assert_eq!(
+            task_ran.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(pool.status(Instant::now()).in_flight, 0);
     }
 
     #[test]
