@@ -67,6 +67,27 @@ async fn handle<S: Tools>(State(endpoint): State<Arc<Endpoint<S>>>, req: Request
     response
 }
 
+/// Local HTTP/1 clients may write the JSON after their headers. Closing the
+/// connection with that write pending can hide the rejection behind a reset.
+/// Discard only a bounded, already announced body. Never invite a new upload,
+/// parse a rejected payload or tie up an Agent worker while doing so.
+async fn reject(req: Request, response: impl IntoResponse) -> Response {
+    use http_body_util::{BodyExt, Limited};
+
+    let length =
+        one(req.headers(), header::CONTENT_LENGTH.as_str()).and_then(|v| v.parse::<usize>().ok());
+    if let Some(length @ 1..=MAX_REQUEST) = length
+        && !req.headers().contains_key(header::EXPECT)
+    {
+        let mut body = Limited::new(req.into_body(), length);
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            while let Some(Ok(_)) = body.frame().await {}
+        })
+        .await;
+    }
+    response.into_response()
+}
+
 impl<S: Tools> Endpoint<S> {
     async fn dispatch(&self, req: Request) -> Response {
         let headers = req.headers();
@@ -76,21 +97,21 @@ impl<S: Tools> Endpoint<S> {
             || headers.contains_key("forwarded")
             || headers.contains_key("x-forwarded-for")
         {
-            return StatusCode::FORBIDDEN.into_response();
+            return reject(req, StatusCode::FORBIDDEN).await;
         }
         let presented = one(headers, "authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
             .unwrap_or("");
         let scope = match self.server.access().authorize(presented) {
             Ok(scope) => scope,
-            Err(AgentDenied::Limited(wait)) => return limited(wait),
-            Err(AgentDenied::Forbidden) => return StatusCode::FORBIDDEN.into_response(),
+            Err(AgentDenied::Limited(wait)) => return reject(req, limited(wait)).await,
+            Err(AgentDenied::Forbidden) => return reject(req, StatusCode::FORBIDDEN).await,
             Err(AgentDenied::Unauthorized) => {
-                return (
+                let response = (
                     StatusCode::UNAUTHORIZED,
                     [(header::WWW_AUTHENTICATE, "Bearer")],
-                )
-                    .into_response();
+                );
+                return reject(req, response).await;
             }
         };
         if !one(headers, "content-type").is_some_and(|v| {
@@ -101,10 +122,10 @@ impl<S: Tools> Endpoint<S> {
                 .eq_ignore_ascii_case("application/json")
         }) || headers.contains_key(header::CONTENT_ENCODING)
         {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            return reject(req, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
         }
         let Ok(permit) = self.slots.clone().try_acquire_owned() else {
-            return limited(1);
+            return reject(req, limited(1)).await;
         };
         let (head, body) = req.into_parts();
         let bytes =
@@ -331,3 +352,6 @@ fn wire(status: StatusCode, id: &Value, mut reply: Value) -> Response {
     }
     (status, [(header::CONTENT_TYPE, "application/json")], output).into_response()
 }
+
+#[cfg(test)]
+mod denial_tests;
