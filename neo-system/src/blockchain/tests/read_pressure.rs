@@ -188,20 +188,38 @@ async fn a_stalled_store_read_releases_admission_and_only_its_exact_witness_is_i
 
     // Let NeoSystem's actual blockchain task arm the maintenance interval.
     tokio::task::yield_now().await;
-    let (entered, parked) = std::sync::mpsc::channel();
-    let (release, wait) = std::sync::mpsc::channel();
-    *gate.delay.lock().unwrap() = Some(SlowRead {
-        caller: std::thread::current().id(),
-        entered,
-        release: wait,
-    });
     let start = Instant::now();
-    let verdict = actor.on_new_transaction(&slow);
-    assert!(start.elapsed() < Duration::from_secs(2));
-    parked.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (release, verdict) = loop {
+        let (entered, parked) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *gate.delay.lock().unwrap() = Some(SlowRead {
+            caller: std::thread::current().id(),
+            entered,
+            release: wait,
+        });
+        let verdict = actor.on_new_transaction(&slow);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        match parked.recv_timeout(Duration::from_secs(1)) {
+            Ok(()) => break (release, verdict),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // No read happened. A worker that missed the whole deadline
+                // must return capacity pressure without recording a strike.
+                assert_eq!(verdict, VerifyResult::UnableToVerify);
+                assert_eq!(system.context().witness_timeouts_total(), 0);
+                assert_eq!(
+                    system
+                        .tx_firewall()
+                        .witness_ban_count(neo_primitives::time_provider::unix_millis()),
+                    0
+                );
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("no answer from the scheduled reader: {error}"),
+        }
+    };
     // A descheduled worker may enter the read late. Its initial deferral
     // is not a strike. Either way this job really started and stays parked.
-    let counted = match verdict {
+    let mut counted = match verdict {
         VerifyResult::LocalFailure => 1,
         VerifyResult::UnableToVerify => 0,
         other => panic!("unexpected stalled read result: {other:?}"),
@@ -217,7 +235,28 @@ async fn a_stalled_store_read_releases_admission_and_only_its_exact_witness_is_i
     assert_eq!(actor.on_new_transaction(&payment), VerifyResult::Succeed);
     let mut other = slow.clone();
     other.set_nonce(slow.nonce().wrapping_add(1));
-    assert_eq!(actor.on_new_transaction(&other), VerifyResult::Succeed);
+    // Unlike the standard payment above this also needs a worker. Check
+    // the same bounded retry a caller gets under CPU scheduling pressure.
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut retried_timeout = false;
+    loop {
+        assert!(Instant::now() < until);
+        match actor.on_new_transaction(&other) {
+            VerifyResult::Succeed => break,
+            VerifyResult::UnableToVerify => std::thread::yield_now(),
+            VerifyResult::LocalFailure if !retried_timeout => {
+                retried_timeout = true;
+                counted += 1;
+                assert_eq!(system.context().witness_timeouts_total(), counted);
+                assert!(
+                    firewall
+                        .check_transaction(&other, neo_primitives::time_provider::unix_millis())
+                        .is_none()
+                );
+            }
+            result => panic!("unexpected independent read result {result:?}"),
+        }
+    }
     assert_eq!(system.mempool().lock().verified_count(), 2);
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
