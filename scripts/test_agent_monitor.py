@@ -376,6 +376,53 @@ class AgentMonitorTests(unittest.TestCase):
                 with self.subTest(name=name, bad=bad), patch.dict(self.node, {name: bad}):
                     self.run_cli(error="invalid_response")
 
+    def test_block_vm_activity_is_local_execution_evidence_only(self):
+        self.assertNotIn("block_vm_activity", self.run_cli()[0]["node"])
+        idle = dict(tracked=0, oldest_ms=0, untracked_total=0, slow_total=0,
+                    oldest_block=None, oldest_txid=None)
+        for row in (idle, dict(idle, tracked=1, oldest_ms=29_999),
+                    dict(idle, tracked=1, oldest_ms=30_000, oldest_block=11, oldest_txid=HASHES[0]),
+                    dict(idle, tracked=3, oldest_ms=30_001, oldest_block=0, oldest_txid=TIP,
+                         slow_total=2**64 - 1, untracked_total=9)):
+            self.node["block_vm_activity"] = dict(row, script=PRIVATE, account=PRIVATE)
+            self.calls.clear()
+            line, = self.run_cli()
+            self.assertEqual(self.calls, [(None, None), (monitor.NODE, {})])
+            self.assertEqual(line["node"]["block_vm_activity"], row)
+            self.assertEqual(line["node"]["reason"], "prepare")
+            self.assertEqual(line["uncertain"], [])
+        self.consensus["block_vm_activity"] = idle
+        line, = self.run_cli("--consensus")
+        self.assertNotIn("block_vm_activity", line["consensus"])
+        self.assertEqual(line["uncertain"], [])
+
+    def test_block_vm_activity_expires_without_changing_a_transaction_result(self):
+        self.statuses(1)
+        self.node["block_vm_activity"] = dict(tracked=2, oldest_ms=31_000, untracked_total=0,
+                                              slow_total=0, oldest_block=11, oldest_txid=HASHES[0])
+        for delay in (4990, 4991, -1):
+            line = self.delayed_cli(monitor.TRANSACTIONS, delay, "--tx", HASHES[0])
+            self.assertEqual("block_vm_activity" in line["node"], delay == 4990)
+            self.assertEqual(line["transactions"]["statuses"][0]["status"], "not_found")
+        for status in ("stale", "unavailable", "height_changed"):
+            self.node["sample_status"] = status
+            self.assertNotIn("block_vm_activity", self.run_cli()[0]["node"])
+
+    def test_block_vm_activity_rejects_bad_counts_and_inconsistent_slow_execution(self):
+        slow = dict(tracked=1, oldest_ms=30_000, untracked_total=0, slow_total=0,
+                    oldest_block=11, oldest_txid=TIP)
+        for invalid in ({}, dict(slow, tracked=False), dict(slow, tracked=0),
+                        dict(slow, tracked=0, oldest_ms=1, oldest_txid=None, oldest_block=None),
+                        dict(slow, oldest_ms=29_999), dict(slow, oldest_ms=30_000.0),
+                        dict(slow, untracked_total=-1), dict(slow, slow_total=2**64),
+                        dict(slow, oldest_block=None), dict(slow, oldest_block=True),
+                        dict(slow, oldest_block=2**32), dict(slow, oldest_txid=None),
+                        dict(slow, oldest_txid=None, oldest_block=None), dict(slow, oldest_txid=TIP[2:]),
+                        dict(slow, oldest_txid=TIP.upper()), dict(slow, oldest_txid=PRIVATE)):
+            with self.subTest(invalid=invalid):
+                self.node["block_vm_activity"] = invalid
+                self.run_cli(error="invalid_response")
+
     def test_local_rebroadcast_is_only_worker_and_queue_evidence(self):
         stats = self.node["local_rebroadcast"] = dict(
             interval_secs=0, tracked=0, capacity=10000, worker=None, last_cycle=None, note=PRIVATE)

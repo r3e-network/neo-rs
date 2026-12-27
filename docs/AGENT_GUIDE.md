@@ -290,6 +290,9 @@ print(status["network_magic"], status["current_height"], status["reason"])
 
 `neo_get_mempool` 和 `neo_get_node_status` 的 `witness_workers` 和 `trial_workers` 分别反映进程共享的自定义见证验证负载和应用模拟负载。两组各自限额，不随筛选或分页改变范围。查看 `in_flight` 占用的线程数与总容量 `capacity`，其中 `overdue` 项已过调用方的截止时间，最长超出 `oldest_overdue_ms` 毫秒。`deferred_total` 累计本次启动以来该组暂缓处理的次数，含同一签名版本仍在同组处理时的重复请求。未初始化时五项均为零。比较连续采样可判断负载变化，无法据此识别交易或统计隔离数。
 
+<a id="block-vm-activity"></a>
+`neo_get_mempool` 与新鲜的 `neo_get_node_status` 样本可带有 `block_vm_activity`。`agent_monitor.py` 在 `node` 下保留此字段，采样过期后移除。缺失时没有当前读数。`tracked` 为本节点跟踪中的区块应用 VM 调用数，`oldest_ms` 为最长已运行毫秒数，`slow_total` 和 `untracked_total` 分别累计已结束的慢调用与缺少跟踪位置的调用。最长一项达到 30 秒时才会同时给出 `oldest_block` 和 `oldest_txid`，其余时间两者为 `null`。这包括推测、重算和重放，可能与当前账本高度不同。请另查交易结果。不要把该字段用于自动隔离、跳块、重签或重启。
+
 升级交接后，用 `neo_get_upgrade_status` 核对运行版本 `version`、上次升级时间 `last_upgraded_at_ms` 和回滚时间 `last_rollback_at_ms`。`autoupgrade.result=staged` 仅说明已交接。`rollback_available=true` 表示记录中的备份文件存在，且记录的备份摘要与当前程序摘要不同。查询不校验文件内容或剩余空间。回滚成功后两份摘要可能相同，即使备份仍在也会返回 `false`。子进程未能启动时，Agent 和 Web 均无法用于恢复，请按[主机恢复步骤](UPGRADE_GUIDE.md#failed-swap)处理。
 
 `council` 节点通过 `role_status` 报告 `observer` 或 `committee_member`。两种状态都可以[只读核对委员会交易](#council-review)。人工审批见[委员会治理](COUNCIL.md)。

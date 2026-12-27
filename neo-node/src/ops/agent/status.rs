@@ -30,7 +30,7 @@ const COUNT: &str = "neo_get_block_count";
 const TOOLS: [(&str, &str); 4] = [
     (
         NODE,
-        "Read the local ledger tip, role readiness, Oracle or state voter activity, indexes, pool counts, witness and simulation worker loads, rebroadcast worker, consensus progress and recovery status. Queued work does not prove delivery.",
+        "Read the ledger tip, role readiness, Oracle or state voter activity, indexes, pool counts, witness and simulation load, local block VM activity, rebroadcast worker, consensus progress and recovery. Queued work does not prove delivery. Local execution does not prove confirmation.",
     ),
     (
         CONSENSUS,
@@ -532,6 +532,11 @@ pub(super) async fn call(
         if fresh {
             out["witness_workers"] = json!(witness_worker_status());
             out["trial_workers"] = json!(trial_worker_status());
+            // Speculative work and replay can refer to a different block.
+            // Keep this observation separate from the tip and transaction status.
+            if let Some(activity) = system.execution_stats().block_vm_activity() {
+                out["block_vm_activity"] = json!(activity);
+            }
         }
         let counts = system
             .mempool()

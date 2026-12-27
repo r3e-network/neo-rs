@@ -105,6 +105,43 @@ async fn transaction_worker_load_is_only_exposed_on_fresh_node_status() {
     system.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn block_vm_activity_requires_an_enabled_monitor_and_fresh_node_status() {
+    let system = NeoSystem::new(ProtocolSettings::default_settings(), None, None).unwrap();
+    let health = Arc::new(RwLock::new(HealthState {
+        height_sampled_at: Some(Instant::now()),
+        ..Default::default()
+    }));
+    let disabled = call(&system, &health, NODE).await.unwrap();
+    assert_eq!(disabled["sample_status"], "fresh");
+    assert!(disabled.get("block_vm_activity").is_none());
+
+    system.execution_stats().enable_block_vm_monitor();
+    let enabled = call(&system, &health, NODE).await.unwrap();
+    assert_eq!(
+        enabled["block_vm_activity"],
+        json!({"tracked":0,"oldest_ms":0,"untracked_total":0,"slow_total":0,
+               "oldest_block":null,"oldest_txid":null})
+    );
+    assert_eq!(enabled["reason"], disabled["reason"]);
+    for tool in [CONSENSUS, SYNC, COUNT] {
+        let out = call(&system, &health, tool).await.unwrap();
+        assert!(out.get("block_vm_activity").is_none());
+    }
+    let (_, ready) = crate::ops::health::readiness(
+        &health,
+        crate::ops::health::HealthThresholds::with_max_header_lag(5),
+        false,
+    )
+    .await;
+    assert!(ready.get("block_vm_activity").is_none());
+    health.write().await.height_sampled_at = Some(Instant::now() - Duration::from_secs(10));
+    let stale = call(&system, &health, NODE).await.unwrap();
+    assert_eq!(stale["sample_status"], "stale");
+    assert!(stale.get("block_vm_activity").is_none());
+    system.shutdown().await.unwrap();
+}
+
 #[test]
 fn proposals_and_commit_records_stay_local_to_the_signing_round() {
     let mut p = DbftProgress {

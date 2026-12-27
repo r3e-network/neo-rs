@@ -27,6 +27,7 @@ DEVNET = "neo_get_devnet_status"
 NEOFS = "neo_get_neofs_status"
 MAX_RESPONSE = 1024 * 1024
 MAX_AGE_MS = 5000  # neo-node/src/ops/health.rs HEIGHT_SAMPLE_MAX_AGE
+SLOW_BLOCK_VM_MS = 30_000
 SNAPSHOT_STALE_AFTER_SECS = 10  # neo-rpc-server/src/admin/state.rs
 REVIEW_EVIDENCE = {"conflict", "ambiguous_log", "invalid_ledger"}
 EXECUTION_EVIDENCE = REVIEW_EVIDENCE | {"ledger_only", "log_only", "consistent", "unknown"}
@@ -385,6 +386,21 @@ def worker_load(data):
     return row
 
 
+def block_vm_activity(data):
+    """A local execution may be speculative or replayed at a different height."""
+    row = {key: unsigned(data[key]) for key in ("tracked", "oldest_ms", "untracked_total", "slow_total")}
+    if not row["tracked"] and row["oldest_ms"]:
+        raise ValueError
+    block, txid = data["oldest_block"], data["oldest_txid"]
+    if row["oldest_ms"] >= SLOW_BLOCK_VM_MS:
+        block = unsigned(block, 32)
+        if full_hash(txid) != txid:
+            raise ValueError
+    elif block is not None or txid is not None:
+        raise ValueError
+    return dict(row, oldest_block=block, oldest_txid=txid)
+
+
 def local_rebroadcast(data):
     """Only report local tracking and queuing. Neither implies delivery."""
     interval = unsigned(data["interval_secs"])
@@ -668,6 +684,7 @@ def expire_samples(out, now, clock_changed):
             sample["role_status"] = None
             sample.pop("indexers", None)
             sample.pop("consensus_recovery", None)
+            sample.pop("block_vm_activity", None)
             for pool in WORKER_POOLS:
                 sample.pop(pool, None)
             if name == "consensus":
@@ -921,6 +938,8 @@ def snapshot(agent, args, expected):
     if data["sample_status"] != "fresh":
         uncertain.append("node_sample")
     else:
+        if "block_vm_activity" in data:
+            node["block_vm_activity"] = block_vm_activity(data["block_vm_activity"])
         for pool in WORKER_POOLS:
             if pool in data:
                 node[pool] = worker_load(data[pool])
