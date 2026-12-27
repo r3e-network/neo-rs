@@ -7,13 +7,10 @@ use neo_protocol::{Hardfork, ProtocolSettings};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const MAX_FEE_WHITELIST_GROUPS: usize = 4_096;
 const MAX_CACHED_CONTRACT_STATES: usize = 4_096;
 const MAX_CACHED_CONTRACT_QUERIES: usize = 4_096;
 const MAX_CACHED_BLOCKED_ACCOUNTS: usize = 16_384;
 const MAX_CACHED_CONTRACT_PRESENCE: usize = 16_384;
-
-type FeeWhitelistMap = HashMap<(UInt160, u32), HashMap<String, Option<i64>>>;
 
 /// Cache of native contract method metadata, mirroring the C# NativeContractsCache behaviour.
 #[derive(Debug, Default)]
@@ -21,9 +18,8 @@ pub struct NativeContractsCache {
     /// Copy-on-write map of immutable native contract method descriptors so speculative
     /// forks copy only an `Arc` refcount bump instead of cloning the hash table.
     entries: Arc<HashMap<i32, Arc<NativeContractsCacheEntry>>>,
-    /// Committed-state Faun fee decisions shared by persistence engines (CoW on fork).
-    /// Engines that mutate contract or policy state use a private overlay instead.
-    fee_whitelist: Arc<FeeWhitelistMap>,
+    /// All storage-derived entries below belong to exactly one committed view.
+    read_view: Option<(usize, u64)>,
     /// Immutable deployed contract records shared by persistence engines. The
     /// scripts and manifests stay alive across transactions without VM aliasing.
     contract_states: HashMap<UInt160, Arc<ContractState>>,
@@ -31,11 +27,8 @@ pub struct NativeContractsCache {
     contract_query_results: HashMap<UInt160, Option<Vec<u8>>>,
     /// Cached PolicyContract execution/storage pricing settings.
     policy_fees: Option<CachedPolicyFees>,
-    /// Cached PolicyContract on-chain hardfork heights keyed by whether
-    /// configuration-managed hardforks resolve through Policy storage. Reused
-    /// across blocks: every Policy storage write through the engine clears it,
-    /// and speculative commits invalidate via `invalidate_contract_states`.
-    policy_hardfork_heights: Option<(bool, [Option<u32>; Hardfork::COUNT])>,
+    /// The set of hardforks read from Policy changes at the configuration cutoff.
+    policy_hardfork_heights: Option<PolicyHeights>,
     /// Whether `ContractManagement` default `MinimumDeploymentFee` and
     /// `NextAvailableId` keys were verified present in the committed store.
     /// Cleared on ContractManagement storage writes and contract invalidation.
@@ -47,8 +40,13 @@ pub struct NativeContractsCache {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(super) struct PolicyHeights {
+    pub includes_config: bool,
+    pub heights: [Option<u32>; Hardfork::COUNT],
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(super) struct CachedPolicyFees {
-    pub store_generation: u64,
     pub faun_enabled: bool,
     pub on_persist_transition: bool,
     pub exec_fee_factor: i64,
@@ -56,6 +54,19 @@ pub(super) struct CachedPolicyFees {
 }
 
 impl NativeContractsCache {
+    /// Selects a clean, pinned read view for a lookup or fill under the same
+    /// lock. Other engines can switch views between the lookup and the fill.
+    /// A fresh RPC cache can already contain a deployment from its own snapshot.
+    pub fn for_view(&mut self, view: (usize, u64)) -> &mut Self {
+        if self.read_view != Some(view) {
+            if self.read_view.is_some() {
+                self.invalidate_contract_states();
+            }
+            self.read_view = Some(view);
+        }
+        self
+    }
+
     /// Seed a fresh RPC engine with a native deployment already decoded from
     /// its own read snapshot. The engine's registered contracts still take
     /// priority. Never share this cache across snapshots or with persistence.
@@ -96,7 +107,7 @@ impl NativeContractsCache {
     }
 
     /// Clones immutable compiled native method descriptors and wave-clean
-    /// read-only metadata (`PolicyContract` pricing/blocks/whitelists and
+    /// read-only metadata (`PolicyContract` pricing/blocks and
     /// `ContractManagement` contract presence) for a speculative worker.
     ///
     /// Callers MUST only enable `include_policy_cache` when `PolicyContract` (`-7`)
@@ -111,15 +122,11 @@ impl NativeContractsCache {
     ) -> Self {
         Self {
             entries: Arc::clone(&self.entries),
+            read_view: self.read_view,
             policy_fees: include_policy_cache.then_some(self.policy_fees).flatten(),
             policy_hardfork_heights: include_policy_cache
                 .then_some(self.policy_hardfork_heights)
                 .flatten(),
-            fee_whitelist: if include_policy_cache && include_contract_presence {
-                Arc::clone(&self.fee_whitelist)
-            } else {
-                Arc::default()
-            },
             blocked_accounts: if include_policy_cache {
                 Arc::clone(&self.blocked_accounts)
             } else {
@@ -154,72 +161,47 @@ impl NativeContractsCache {
                 target.entry(id).or_insert_with(|| Arc::clone(entry));
             }
         }
-        if include_policy_cache {
-            if !Arc::ptr_eq(&self.blocked_accounts, &worker.blocked_accounts)
-                && worker
-                    .blocked_accounts
-                    .keys()
-                    .any(|account| !self.blocked_accounts.contains_key(account))
-            {
-                let map = Arc::make_mut(&mut self.blocked_accounts);
-                for (&account, &blocked) in worker.blocked_accounts.iter() {
-                    if map.contains_key(&account) {
-                        continue;
-                    }
-                    if map.len() >= MAX_CACHED_BLOCKED_ACCOUNTS {
-                        break;
-                    }
-                    map.insert(account, blocked);
-                }
-            }
-            if include_contract_presence
-                && !Arc::ptr_eq(&self.fee_whitelist, &worker.fee_whitelist)
-                && worker.fee_whitelist.iter().any(|(group_key, methods)| {
-                    methods.keys().any(|method| {
-                        !self
-                            .fee_whitelist
-                            .get(group_key)
-                            .is_some_and(|m| m.contains_key(method))
-                    })
-                })
-            {
-                let map = Arc::make_mut(&mut self.fee_whitelist);
-                for (group_key, methods) in worker.fee_whitelist.iter() {
-                    for (method, &fee) in methods {
-                        if map.len() >= MAX_FEE_WHITELIST_GROUPS && !map.contains_key(group_key) {
-                            break;
-                        }
-                        map.entry(*group_key)
-                            .or_default()
-                            .entry(method.clone())
-                            .or_insert(fee);
-                    }
-                }
-            }
+        if self.read_view != worker.read_view {
+            return;
         }
-        if include_contract_presence
-            && !Arc::ptr_eq(&self.contract_presence, &worker.contract_presence)
-            && worker
-                .contract_presence
-                .keys()
-                .any(|hash| !self.contract_presence.contains_key(hash))
+        if include_policy_cache {
+            Self::merge_decisions(
+                &mut self.blocked_accounts,
+                &worker.blocked_accounts,
+                MAX_CACHED_BLOCKED_ACCOUNTS,
+            );
+        }
+        if include_contract_presence {
+            Self::merge_decisions(
+                &mut self.contract_presence,
+                &worker.contract_presence,
+                MAX_CACHED_CONTRACT_PRESENCE,
+            );
+        }
+    }
+
+    fn merge_decisions(
+        target: &mut Arc<HashMap<UInt160, bool>>,
+        source: &Arc<HashMap<UInt160, bool>>,
+        limit: usize,
+    ) {
+        if Arc::ptr_eq(target, source)
+            || target.len() >= limit
+            || source.keys().all(|hash| target.contains_key(hash))
         {
-            let map = Arc::make_mut(&mut self.contract_presence);
-            for (&hash, &present) in worker.contract_presence.iter() {
-                if map.contains_key(&hash) {
-                    continue;
-                }
-                if map.len() >= MAX_CACHED_CONTRACT_PRESENCE {
-                    break;
-                }
-                map.insert(hash, present);
+            return;
+        }
+        let map = Arc::make_mut(target);
+        for (&hash, &value) in source.iter() {
+            map.entry(hash).or_insert(value);
+            if map.len() >= limit {
+                break;
             }
         }
     }
 
-    /// Clears only contract-body caches while retaining wave-clean presence,
-    /// blocked-account, and fee-whitelist caches when the previous speculative
-    /// transaction neither mutated `ContractManagement` nor `PolicyContract`.
+    /// Clears contract bodies while retaining presence and blocked-account
+    /// decisions when the speculative transaction left both contracts unchanged.
     pub fn clear_wave_ephemeral_entries(&mut self) {
         self.contract_states.clear();
         self.contract_query_results.clear();
@@ -230,6 +212,13 @@ impl NativeContractsCache {
         &'a mut self,
         contract: &dyn NativeContract,
     ) -> &'a NativeContractsCacheEntry {
+        self.shared_entry(contract).as_ref()
+    }
+
+    pub(super) fn shared_entry(
+        &mut self,
+        contract: &dyn NativeContract,
+    ) -> &Arc<NativeContractsCacheEntry> {
         let contract_id = contract.id();
         if !self.entries.contains_key(&contract_id) {
             Arc::make_mut(&mut self.entries).insert(
@@ -240,18 +229,6 @@ impl NativeContractsCache {
         self.entries
             .get(&contract_id)
             .expect("inserted entry must exist")
-    }
-
-    pub(super) fn whitelisted_fee(
-        &self,
-        hash: UInt160,
-        method: &str,
-        parameter_count: u32,
-    ) -> Option<Option<i64>> {
-        self.fee_whitelist
-            .get(&(hash, parameter_count))
-            .and_then(|methods| methods.get(method))
-            .copied()
     }
 
     pub(super) fn blocked_account(&self, account: &UInt160) -> Option<bool> {
@@ -279,16 +256,8 @@ impl NativeContractsCache {
         }
     }
 
-    pub(super) fn invalidate_fee_whitelist(&mut self) {
-        if !self.fee_whitelist.is_empty() {
-            if let Some(map) = Arc::get_mut(&mut self.fee_whitelist) {
-                map.clear();
-            } else {
-                self.fee_whitelist = Arc::default();
-            }
-        }
-        self.policy_fees = None;
-        self.policy_hardfork_heights = None;
+    pub(super) fn invalidate_policy(&mut self) {
+        self.invalidate_policy_fees();
         self.invalidate_blocked_accounts();
     }
 
@@ -300,21 +269,13 @@ impl NativeContractsCache {
     pub(super) fn policy_hardfork_heights(
         &self,
         policy_backed_config: bool,
-    ) -> Option<[Option<u32>; Hardfork::COUNT]> {
+    ) -> Option<PolicyHeights> {
         self.policy_hardfork_heights
-            .and_then(|(backed, heights)| (backed == policy_backed_config).then_some(heights))
+            .filter(|entry| entry.includes_config == policy_backed_config)
     }
 
-    pub(super) fn cache_policy_hardfork_heights(
-        &mut self,
-        policy_backed_config: bool,
-        heights: [Option<u32>; Hardfork::COUNT],
-    ) {
-        self.policy_hardfork_heights = Some((policy_backed_config, heights));
-    }
-
-    pub(super) fn invalidate_policy_hardfork_heights(&mut self) {
-        self.policy_hardfork_heights = None;
+    pub(super) fn cache_policy_hardfork_heights(&mut self, entry: PolicyHeights) {
+        self.policy_hardfork_heights = Some(entry);
     }
 
     /// Returns true when `ContractManagement` initialization keys were verified
@@ -328,19 +289,13 @@ impl NativeContractsCache {
         self.cm_defaults_verified = true;
     }
 
-    pub(super) fn invalidate_contract_management_defaults(&mut self) {
-        self.cm_defaults_verified = false;
-    }
-
     pub(super) fn policy_fees(
         &self,
-        store_generation: u64,
         faun_enabled: bool,
         on_persist_transition: bool,
     ) -> Option<(i64, u32)> {
         self.policy_fees.and_then(|entry| {
-            (entry.store_generation == store_generation
-                && entry.faun_enabled == faun_enabled
+            (entry.faun_enabled == faun_enabled
                 && entry.on_persist_transition == on_persist_transition)
                 .then_some((entry.exec_fee_factor, entry.storage_price))
         })
@@ -399,7 +354,7 @@ impl NativeContractsCache {
         map.insert(hash, exists);
     }
 
-    /// Clears cached contract metadata query results and Faun whitelist decisions.
+    /// Clears all storage-backed decisions and keeps immutable method descriptors.
     pub fn invalidate_contract_states(&mut self) {
         self.contract_states.clear();
         self.contract_query_results.clear();
@@ -411,7 +366,7 @@ impl NativeContractsCache {
             }
         }
         self.cm_defaults_verified = false;
-        self.invalidate_fee_whitelist();
+        self.invalidate_policy();
     }
 }
 
@@ -527,6 +482,37 @@ mod tests {
     use super::*;
     use neo_primitives::ContractParameterType;
     use neo_protocol::Hardfork;
+
+    #[test]
+    fn learned_metadata_cannot_cross_store_or_epoch_boundaries() {
+        let account = UInt160::from([1; 20]);
+        let other = UInt160::from([2; 20]);
+        let mut parent = NativeContractsCache::default();
+        parent
+            .for_view((1, 7))
+            .cache_contract_presence(account, true);
+        parent.cache_blocked_account(account, false);
+        parent.mark_contract_management_defaults_verified();
+        let mut worker = parent.fork_for_speculation_with_metadata(true, true);
+        assert_eq!(
+            worker.for_view((1, 7)).contract_presence(&account),
+            Some(true)
+        );
+        assert_eq!(worker.blocked_account(&account), Some(false));
+        worker.cache_contract_presence(other, false);
+        worker.cache_blocked_account(other, true);
+        parent.merge_learned_metadata(&worker, true, true);
+        assert_eq!(parent.contract_presence(&other), Some(false));
+        assert_eq!(parent.blocked_account(&other), Some(true));
+
+        for view in [(1, 8), (2, 7)] {
+            parent.for_view(view);
+            parent.merge_learned_metadata(&worker, true, true);
+            assert_eq!(parent.contract_presence(&other), None);
+            assert_eq!(parent.blocked_account(&other), None);
+            assert!(!parent.contract_management_defaults_verified());
+        }
+    }
 
     fn overload(
         cpu_fee: i64,

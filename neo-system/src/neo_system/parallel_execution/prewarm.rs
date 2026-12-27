@@ -29,11 +29,15 @@ pub(super) fn prewarm_block_snapshot(context: &TransactionLoopContext<'_>) {
     let neo_id = NeoToken::ID;
     let gas_hash = GasToken::contract_hash();
     let neo_hash = NeoToken::contract_hash();
-    let contract_mgmt_clean = !context.base_snapshot.has_pending_contract_writes(mgmt_id);
+    let cache_view = context.base_snapshot.pinned_view_for_contract(mgmt_id);
 
     let mut seen: FxHashSet<StorageKey> =
         FxHashSet::with_capacity_and_hasher(transactions.len() * 2, Default::default());
-    let native_cache = contract_mgmt_clean.then(|| context.native_cache.lock());
+    let native_cache = cache_view.map(|view| {
+        let mut cache = context.native_cache.lock();
+        cache.for_view(view);
+        cache
+    });
 
     for tx in transactions {
         let sender = tx.sender();

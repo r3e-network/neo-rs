@@ -54,8 +54,8 @@ pub(super) struct HybridBlockFastContext {
     gas_hash: UInt160,
     exec_fee_factor: i64,
     storage_price: u32,
-    huyao_enabled: bool,
-    use_dynamic_pricing: bool,
+    policy_huyao: bool,
+    configured_huyao: bool,
     faun_enabled: bool,
     gas_unblocked_and_not_whitelisted: bool,
     gas_transfer_cpu_fee: i64,
@@ -112,13 +112,12 @@ impl HybridBlockFastContext {
         let policy = PolicyContract::new();
         let is_active = |hf: Hardfork, h: u32| tables.is_active(hf, h);
 
-        // Match C# `ApplicationEngine` constructor: `use_dynamic_pricing` and
-        // `exec_fee_factor` Faun pico-scaling check `ProtocolSettings::is_hardfork_enabled`,
-        // while runtime native/whitelist checks use Policy-backed `is_active`.
+        // C# uses ProtocolSettings for dynamic pricing, fee scaling and
+        // transaction VM state persistence. Runtime native calls query Policy.
         let faun_fee_scaling = settings.is_hardfork_enabled(Hardfork::HfFaun, block_index);
-        let use_dynamic_pricing = settings.is_hardfork_enabled(Hardfork::HfHuyao, block_index);
+        let configured_huyao = settings.is_hardfork_enabled(Hardfork::HfHuyao, block_index);
         let faun_enabled = is_active(Hardfork::HfFaun, block_index);
-        let huyao_enabled = is_active(Hardfork::HfHuyao, block_index);
+        let policy_huyao = is_active(Hardfork::HfHuyao, block_index);
         let (exec_fee_factor, storage_price) =
             policy.get_fee_settings_snapshot(snapshot, faun_fee_scaling)?;
 
@@ -154,8 +153,8 @@ impl HybridBlockFastContext {
             gas_hash,
             exec_fee_factor,
             storage_price,
-            huyao_enabled,
-            use_dynamic_pricing,
+            policy_huyao,
+            configured_huyao,
             faun_enabled,
             gas_unblocked_and_not_whitelisted: gas_unblocked && gas_not_whitelisted,
             gas_transfer_cpu_fee: method_meta.cpu_fee,
@@ -171,21 +170,27 @@ fn is_plain_account(
     native_services: &EngineNativeServices,
     cache: &NativeCacheHandle,
     account: &UInt160,
-    has_pending_cm: bool,
+    cache_view: Option<(usize, u64)>,
 ) -> bool {
     if native_services.registry.get(account).is_some() {
         return false;
     }
-    if !has_pending_cm {
-        let cached = cache.lock().contract_presence_cached(account);
+    if let Some(view) = cache_view {
+        let cached = cache
+            .lock()
+            .for_view(view)
+            .contract_presence_cached(account);
         if let Some(exists) = cached {
             return !exists;
         }
     }
     let key = StorageKey::create_with_uint160(CONTRACT_MANAGEMENT_ID, PREFIX_CONTRACT, account);
     let exists = snapshot.with_value_bytes(&key, |_| ()).is_some();
-    if !has_pending_cm && snapshot.has_backing_store() {
-        cache.lock().cache_contract_presence(*account, exists);
+    if let Some(view) = cache_view {
+        cache
+            .lock()
+            .for_view(view)
+            .cache_contract_presence(*account, exists);
     }
     !exists
 }
@@ -255,7 +260,7 @@ pub(super) fn try_execute_direct_fast_op(
             return Ok(None);
         }
         let total_femto =
-            compute_trivial_ret_femto(params, ctx.exec_fee_factor, ctx.use_dynamic_pricing);
+            compute_trivial_ret_femto(params, ctx.exec_fee_factor, ctx.configured_huyao);
         if fee_amount < total_femto {
             return Ok(None);
         }
@@ -288,7 +293,7 @@ pub(super) fn try_execute_direct_fast_op(
         );
         return Ok(Some(DirectFastOpOutcome {
             vm_state: VmState::HALT,
-            huyao_enabled: ctx.huyao_enabled,
+            huyao_enabled: ctx.configured_huyao,
             receipt,
             pending_publish,
         }));
@@ -335,8 +340,8 @@ pub(super) fn try_execute_direct_fast_op(
         ctx.gas_transfer_storage_fee,
         ctx.exec_fee_factor,
         ctx.storage_price,
-        ctx.huyao_enabled,
-        ctx.use_dynamic_pricing,
+        ctx.policy_huyao,
+        ctx.configured_huyao,
     ) else {
         return Ok(None);
     };
@@ -348,7 +353,7 @@ pub(super) fn try_execute_direct_fast_op(
         return Ok(None);
     }
 
-    let has_pending_cm = snapshot.has_pending_contract_writes(CONTRACT_MANAGEMENT_ID);
+    let cache_view = snapshot.pinned_view_for_contract(CONTRACT_MANAGEMENT_ID);
 
     // Both participants must be plain accounts (matching `direct_nep17.rs`);
     // contract recipients must fall back so canonical VM invokes `onNEP17Payment`.
@@ -357,14 +362,14 @@ pub(super) fn try_execute_direct_fast_op(
         &factory.native_services,
         cache,
         &from,
-        has_pending_cm,
+        cache_view,
     ) || (to != from
         && !is_plain_account(
             snapshot.as_ref(),
             &factory.native_services,
             cache,
             &to,
-            has_pending_cm,
+            cache_view,
         ))
     {
         return Ok(None);
@@ -508,7 +513,7 @@ pub(super) fn try_execute_direct_fast_op(
 
     Ok(Some(DirectFastOpOutcome {
         vm_state: VmState::HALT,
-        huyao_enabled: ctx.huyao_enabled,
+        huyao_enabled: ctx.configured_huyao,
         receipt,
         pending_publish,
     }))

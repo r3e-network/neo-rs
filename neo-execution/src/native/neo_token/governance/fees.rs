@@ -199,12 +199,20 @@ impl NeoToken {
         engine: &mut ApplicationEngine,
     ) -> CoreResult<Vec<u8>> {
         let snapshot = engine.snapshot_cache();
+        let price = self.get_register_price_snapshot(snapshot.as_ref());
+        Ok(encode_bigint(&price))
+    }
+
+    /// Candidate registration price in datoshi, with the same fallback as `getRegisterPrice`.
+    pub fn get_register_price_snapshot<S>(&self, snapshot: &S) -> BigInt
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
         let key = StorageKey::create(Self::ID, Self::PREFIX_REGISTER_PRICE);
-        let price = snapshot.as_ref().try_get(&key).map_or_else(
+        snapshot.try_get(&key).map_or_else(
             || BigInt::from(Self::DEFAULT_REGISTER_PRICE),
             |item| item.to_bigint(),
-        );
-        Ok(encode_bigint(&price))
+        )
     }
 
     /// `setGasPerBlock` - sets GAS generation rate (committee only).

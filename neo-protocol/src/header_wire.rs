@@ -8,7 +8,7 @@ use neo_primitives::{UInt160, UInt256};
 /// Fixed-width unsigned Neo N3 block-header fields (`109` bytes) in wire order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsignedHeader {
-    /// Block format version (always `0` in Neo N3).
+    /// N3 block format version. The transition from `0` to `1` is one-way.
     pub version: u32,
     /// Hash of the immediately preceding block (`UInt256::zero()` for genesis).
     pub previous_hash: UInt256,

@@ -358,8 +358,11 @@ impl NativeContract for LedgerContract {
         let index = block.index();
         self.update_current_block_state(snapshot.as_ref(), &hash, index)?;
 
+        // The fallback write uses the same Settings gate as Blockchain.Persist.
         if let Some(state_cache) = engine.take_state::<LedgerTransactionStates>()
-            && engine.is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao)
+            && engine
+                .protocol_settings()
+                .is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao, index)
         {
             let updates = state_cache.try_into_unpersisted_updates()?;
             if !updates.is_empty() {

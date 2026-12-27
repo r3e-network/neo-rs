@@ -878,18 +878,17 @@ impl ApplicationEngine {
             };
             let on_persist_transition =
                 self.trigger == TriggerType::OnPersist && block_height > 0 && !fee_faun_enabled;
-            let policy_id = policy.id();
-            let store_generation = self.snapshot_cache.store_generation();
-            let can_cache = store_generation > 0
-                && super::fees_events_native::native_fee_cache_enabled()
-                && !self.native_fee_cache_dirty
-                && self.snapshot_cache.has_backing_store()
-                && !self.snapshot_cache.has_pending_contract_writes(policy_id);
-            if can_cache
+            let cache_view = if super::fees_events_native::native_fee_cache_enabled() {
+                self.native_cache_view(self.policy_contract_id)
+            } else {
+                None
+            };
+            if let Some(view) = cache_view
                 && let Some((exec_fee_factor, storage_price)) = self
                     .native_contract_cache
                     .lock()
-                    .policy_fees(store_generation, fee_faun_enabled, on_persist_transition)
+                    .for_view(view)
+                    .policy_fees(fee_faun_enabled, on_persist_transition)
             {
                 self.exec_fee_factor = exec_fee_factor;
                 self.storage_price = storage_price;
@@ -936,16 +935,16 @@ impl ApplicationEngine {
                     self.storage_price = u32::from_le_bytes(buffer);
                 }
             }
-            if can_cache {
-                self.native_contract_cache.lock().cache_policy_fees(
-                    super::native_contract_cache::CachedPolicyFees {
-                        store_generation,
+            if let Some(view) = cache_view {
+                self.native_contract_cache
+                    .lock()
+                    .for_view(view)
+                    .cache_policy_fees(super::native_contract_cache::CachedPolicyFees {
                         faun_enabled: fee_faun_enabled,
                         on_persist_transition,
                         exec_fee_factor: self.exec_fee_factor,
                         storage_price: self.storage_price,
-                    },
-                );
+                    });
             }
         }
     }

@@ -748,11 +748,6 @@ fn cross_contract_exception_unwind_clears_uncommitted_engine_caches() {
     engine.put_contract_cache(ghost.hash, ghost.clone());
     engine.cache_contract_query_result(ghost.hash, Some(vec![0xAA]));
     engine.native_blocked_accounts.insert(ghost.hash, true);
-    engine
-        .native_fee_whitelist
-        .entry((callee.hash, 0))
-        .or_default()
-        .insert("foo".to_string(), Some(10));
 
     let callee_ctx = engine.current_context().cloned().expect("callee context");
     let mut temp_vm = neo_vm::ExecutionEngine::new(None);
@@ -767,6 +762,5 @@ fn cross_contract_exception_unwind_clears_uncommitted_engine_caches() {
 
     assert!(!engine.contracts.contains_key(&ghost.hash));
     assert!(engine.contract_query_results.is_empty());
-    assert!(engine.native_fee_whitelist.is_empty());
     assert!(engine.native_blocked_accounts.is_empty());
 }

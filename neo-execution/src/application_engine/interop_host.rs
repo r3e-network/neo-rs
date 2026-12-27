@@ -1276,7 +1276,6 @@ impl InteropHost for ApplicationEngine {
                 self.contracts
                     .retain(|hash| self.native_registry.is_native(hash));
                 self.contract_query_results.clear();
-                self.native_fee_whitelist.clear();
                 self.native_blocked_accounts.clear();
                 self.stateless_burst.invalidate_policy();
                 if owns_snapshot_overlay && let Some(mut snapshot) = snapshot_cache {
@@ -1485,30 +1484,16 @@ mod burst_security_tests {
     use neo_storage::persistence::PersistenceDataCache;
     use neo_vm::{OpCode, ScriptBuilder, VmState};
 
+    const HUYAO_HEIGHT: u32 = 2;
+
     fn run_script(script: Vec<u8>) -> ApplicationEngine {
-        let mut settings = ProtocolSettings::default();
-        for hf in Hardfork::all() {
-            settings.hardforks.insert(hf, 0);
-        }
-        let snapshot = Arc::new(PersistenceDataCache::new(false));
-        let mut engine = ApplicationEngine::new(
-            TriggerType::Application,
-            None,
-            snapshot,
-            None,
-            settings,
+        run_parity_engine(
+            script,
+            HUYAO_HEIGHT + 1,
             TEST_MODE_GAS,
-            None,
-            default_native_services(),
+            Default::default(),
+            false,
         )
-        .expect("engine");
-        engine
-            .load_script_with_state(script, -1, 0, |state| {
-                state.call_flags = CallFlags::ALL;
-            })
-            .expect("load script");
-        let _ = engine.execute();
-        engine
     }
 
     #[test]
@@ -1623,22 +1608,46 @@ mod burst_security_tests {
 
     fn run_parity_engine(
         script: Vec<u8>,
-        enable_huyao: bool,
+        height: u32,
         gas_limit: i64,
         limits: neo_vm::ExecutionEngineLimits,
         force_canonical: bool,
     ) -> ApplicationEngine {
+        use crate::native::PolicyContract;
+        use neo_protocol::payloads::{Block, Header};
+        use neo_storage::{StorageItem, StorageKey};
+
         let mut settings = ProtocolSettings::default();
-        for hf in Hardfork::all() {
-            if enable_huyao
-                || (hf != Hardfork::HfHuyao
-                    && hf != Hardfork::HfIara
-                    && hf != Hardfork::HfJackalope)
-            {
-                settings.hardforks.insert(hf, 0);
+        settings.hardforks.clear();
+        let snapshot = Arc::new(PersistenceDataCache::new(false));
+        for hf in Hardfork::ALL
+            .into_iter()
+            .filter(Hardfork::is_config_managed)
+        {
+            let activation = if hf == Hardfork::HfHuyao {
+                HUYAO_HEIGHT
+            } else {
+                0
+            };
+            settings.hardforks.insert(hf, activation);
+            // After the activation block the engine resolves configuration
+            // forks through the heights copied to Policy during OnPersist.
+            if height > HUYAO_HEIGHT {
+                snapshot.add(
+                    StorageKey::from_prefix_and_suffix(
+                        PolicyContract::ID,
+                        PolicyContract::PREFIX_HARDFORK,
+                        hf.raw_name().as_bytes(),
+                    ),
+                    StorageItem::from_bytes(
+                        num_bigint::BigInt::from(activation).to_signed_bytes_le(),
+                    ),
+                );
             }
         }
-        let snapshot = Arc::new(PersistenceDataCache::new(false));
+        let mut header = Header::new();
+        header.set_index(height);
+        let block = Block::from_parts(header, Vec::new());
         let diagnostic: Option<Box<dyn crate::diagnostic::Diagnostic>> = if force_canonical {
             Some(Box::new(CanonicalForceDiagnostic))
         } else {
@@ -1648,13 +1657,17 @@ mod burst_security_tests {
             TriggerType::Application,
             None,
             snapshot,
-            None,
+            Some(block),
             settings,
             gas_limit,
             diagnostic,
             default_native_services(),
         )
         .expect("engine");
+        assert_eq!(
+            engine.is_hardfork_enabled(Hardfork::HfHuyao),
+            height >= HUYAO_HEIGHT
+        );
         engine.set_execution_limits(limits);
         engine
             .load_script_with_state(script, -1, 0, |state| {
@@ -1665,35 +1678,154 @@ mod burst_security_tests {
         engine
     }
 
-    fn assert_packed_call_parity(
-        script: Vec<u8>,
-        gas_limit: i64,
-        limits: neo_vm::ExecutionEngineLimits,
-    ) {
-        for enable_huyao in [false, true] {
-            let fast = run_parity_engine(script.clone(), enable_huyao, gas_limit, limits, false);
-            let canon = run_parity_engine(script.clone(), enable_huyao, gas_limit, limits, true);
+    fn assert_burst_parity(script: Vec<u8>, gas_limit: i64, limits: neo_vm::ExecutionEngineLimits) {
+        for height in HUYAO_HEIGHT - 1..=HUYAO_HEIGHT + 1 {
+            let fast = run_parity_engine(script.clone(), height, gas_limit, limits, false);
+            let canon = run_parity_engine(script.clone(), height, gas_limit, limits, true);
             assert_eq!(
                 fast.state(),
                 canon.state(),
-                "vm_state mismatch (huyao={enable_huyao}, gas_limit={gas_limit}, limits={limits:?})"
+                "vm_state mismatch (height={height}, gas_limit={gas_limit}, limits={limits:?})"
+            );
+            assert_eq!(
+                fast.instructions_executed(),
+                canon.instructions_executed(),
+                "instruction count (height={height}, gas={gas_limit}, limits={limits:?})"
+            );
+            assert_eq!(
+                fast.fault_exception(),
+                canon.fault_exception(),
+                "fault (height={height}, gas={gas_limit}, limits={limits:?})"
             );
             assert_eq!(
                 fast.fee_consumed_femto(),
                 canon.fee_consumed_femto(),
-                "fee_consumed_femto mismatch (huyao={enable_huyao}, gas_limit={gas_limit}, limits={limits:?})"
+                "fee_consumed_femto mismatch (height={height}, gas_limit={gas_limit}, limits={limits:?})"
             );
             assert_eq!(
                 fast.gas_consumed(),
                 canon.gas_consumed(),
-                "gas_consumed mismatch (huyao={enable_huyao})"
+                "gas_consumed mismatch (height={height})"
             );
             let fast_stack: Vec<_> = fast.result_stack().iter().cloned().collect();
             let canon_stack: Vec<_> = canon.result_stack().iter().cloned().collect();
             assert_eq!(
                 fast_stack, canon_stack,
-                "result_stack mismatch (huyao={enable_huyao})"
+                "result_stack mismatch (height={height})"
             );
+        }
+    }
+
+    #[test]
+    fn integer_loop_matches_canonical_on_gas_and_execution_boundaries() {
+        // Sum 0..41 using an integer loop with a forward guard and a back edge.
+        let mut sb = ScriptBuilder::new();
+        sb.emit_instruction(OpCode::INITSLOT, &[2, 0]);
+        for op in [OpCode::PUSH0, OpCode::STLOC0, OpCode::PUSH0, OpCode::STLOC1] {
+            sb.emit_opcode(op);
+        }
+        let start = sb.len() as i32;
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_push_int(41);
+        let guard = sb.len();
+        sb.emit_instruction(OpCode::JMPGE_L, &[0; 4]);
+        for op in [
+            OpCode::LDLOC1,
+            OpCode::LDLOC0,
+            OpCode::ADD,
+            OpCode::STLOC1,
+            OpCode::LDLOC0,
+            OpCode::INC,
+            OpCode::STLOC0,
+        ] {
+            sb.emit_opcode(op);
+        }
+        sb.emit_jump(OpCode::JMP_L, start - sb.len() as i32)
+            .unwrap();
+        let exit = sb.len() as i32;
+        sb.emit_opcode(OpCode::LDLOC1);
+        sb.emit_opcode(OpCode::RET);
+        let mut script = sb.to_array();
+        script[guard + 1..guard + 5].copy_from_slice(&(exit - guard as i32).to_le_bytes());
+
+        let limits = neo_vm::ExecutionEngineLimits::default();
+        for height in [HUYAO_HEIGHT - 1, HUYAO_HEIGHT] {
+            let reference = run_parity_engine(script.clone(), height, TEST_MODE_GAS, limits, true);
+            assert_eq!(reference.state(), VmState::HALT);
+            assert_eq!(
+                reference.result_stack().peek(0).unwrap().as_int().unwrap(),
+                820.into()
+            );
+            let cost = reference.fee_consumed();
+            for gas in [cost / 2, cost - 1, cost, cost + 1] {
+                assert_burst_parity(script.clone(), gas, limits);
+            }
+        }
+        // Five setup instructions, 41 iterations of 11 instructions and five to exit.
+        for max_instructions in [5, 49, 50, 455, 456, 460, 461, 462] {
+            assert_burst_parity(
+                script.clone(),
+                TEST_MODE_GAS,
+                neo_vm::ExecutionEngineLimits {
+                    max_instructions,
+                    ..limits
+                },
+            );
+        }
+        for max_stack_size in [3, 4, 5] {
+            assert_burst_parity(
+                script.clone(),
+                TEST_MODE_GAS,
+                neo_vm::ExecutionEngineLimits {
+                    max_stack_size,
+                    ..limits
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn strlen_switches_from_graphemes_to_codepoints_at_huyao() {
+        let mut sb = ScriptBuilder::new();
+        sb.emit_push("e\u{301}".as_bytes());
+        sb.emit_push_int(1);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+        sb.emit_push(b"strLen");
+        sb.emit_push(&StdLib::new().hash().as_bytes());
+        sb.emit_syscall("System.Contract.Call").unwrap();
+        sb.emit_opcode(OpCode::RET);
+        let script = sb.to_array();
+        for height in HUYAO_HEIGHT - 1..=HUYAO_HEIGHT + 1 {
+            let fast = run_parity_engine(
+                script.clone(),
+                height,
+                TEST_MODE_GAS,
+                Default::default(),
+                false,
+            );
+            let canonical = run_parity_engine(
+                script.clone(),
+                height,
+                TEST_MODE_GAS,
+                Default::default(),
+                true,
+            );
+            assert_eq!(fast.state(), VmState::HALT, "{:?}", fast.fault_exception());
+            assert_eq!(canonical.state(), VmState::HALT);
+            let expected = if height < HUYAO_HEIGHT { 1 } else { 2 };
+            for engine in [&fast, &canonical] {
+                assert_eq!(
+                    engine.result_stack().peek(0).unwrap().as_int().unwrap(),
+                    num_bigint::BigInt::from(expected)
+                );
+            }
+            assert_eq!(fast.fee_consumed_femto(), canonical.fee_consumed_femto());
+            assert_eq!(
+                fast.stateless_burst.stdlib_invocations,
+                u32::from(height >= HUYAO_HEIGHT)
+            );
+            assert_eq!(canonical.stateless_burst.stdlib_invocations, 0);
         }
     }
 
@@ -1793,7 +1925,7 @@ mod burst_security_tests {
         sb.emit_opcode(OpCode::RET);
 
         let script = sb.to_array();
-        assert_packed_call_parity(
+        assert_burst_parity(
             script.clone(),
             TEST_MODE_GAS,
             neo_vm::ExecutionEngineLimits::default(),
@@ -1801,7 +1933,7 @@ mod burst_security_tests {
 
         // 2. Verify tight `max_instructions`, `max_stack_size`, and `max_item_size` boundaries.
         for max_insns in [10, 11, 12, 13, 14, 15, 16, 17, 24, 25, 32] {
-            assert_packed_call_parity(
+            assert_burst_parity(
                 script.clone(),
                 TEST_MODE_GAS,
                 neo_vm::ExecutionEngineLimits {
@@ -1811,7 +1943,7 @@ mod burst_security_tests {
             );
         }
         for max_stack in [8, 10, 12, 16] {
-            assert_packed_call_parity(
+            assert_burst_parity(
                 script.clone(),
                 TEST_MODE_GAS,
                 neo_vm::ExecutionEngineLimits {
@@ -1820,7 +1952,7 @@ mod burst_security_tests {
                 },
             );
         }
-        assert_packed_call_parity(
+        assert_burst_parity(
             script.clone(),
             TEST_MODE_GAS,
             neo_vm::ExecutionEngineLimits {
@@ -1829,6 +1961,6 @@ mod burst_security_tests {
             },
         );
         // Tight gas budget cutting mid-script must fault with exact same fee.
-        assert_packed_call_parity(script, 100_000, neo_vm::ExecutionEngineLimits::default());
+        assert_burst_parity(script, 100_000, neo_vm::ExecutionEngineLimits::default());
     }
 }

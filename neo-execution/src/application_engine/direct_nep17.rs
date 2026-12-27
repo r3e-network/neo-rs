@@ -189,7 +189,6 @@ impl ApplicationEngine {
         }
         let is_neo_token = native.name() == "NeoToken";
         let is_gas_token = native.name() == "GasToken";
-        let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
         let huyao_enabled = self.is_hardfork_enabled(Hardfork::HfHuyao);
         let zero_vm_amount = params.amount_i128().filter(|&amount| amount >= 0);
         let notif_headroom = if is_neo_token { 3 } else { 1 };
@@ -200,20 +199,14 @@ impl ApplicationEngine {
             && self.notifications().len().saturating_add(notif_headroom) <= MAX_NOTIFICATION_COUNT
             && zero_vm_amount.is_some();
 
-        let (
-            parts,
-            cached_whitelist,
-            cached_contract_unblocked,
-            cached_sender_blocked,
-            cached_recipient_blocked,
-        ) = self.probe_direct_transfer_eligibility_caches(
-            &contract_hash,
-            &sender,
-            &recipient,
-            faun_enabled,
-            is_neo_token && huyao_enabled,
-            zero_vm_ready,
-        );
+        let (parts, cached_contract_unblocked, cached_sender_blocked, cached_recipient_blocked) =
+            self.probe_direct_transfer_eligibility_caches(
+                &contract_hash,
+                &sender,
+                &recipient,
+                is_neo_token && huyao_enabled,
+                zero_vm_ready,
+            );
         if !matches!(parts, Ok(true)) {
             return Err(DirectTransferDeclineReason::ParticipantKind);
         }
@@ -234,7 +227,6 @@ impl ApplicationEngine {
                 }
             }
         }
-        let _ = cached_whitelist;
         let required_instructions =
             params.entry_instruction_count as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
         if self.direct_transfer_instruction_budget() < required_instructions {
@@ -365,7 +357,6 @@ impl ApplicationEngine {
         // participant keeps acceleration eligible.
         let is_neo_token = native.name() == "NeoToken";
         let is_gas_token = native.name() == "GasToken";
-        let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
         let huyao_enabled = self.is_hardfork_enabled(Hardfork::HfHuyao);
         let zero_vm_amount = params.amount_i128().filter(|&amount| amount >= 0);
         let notif_headroom = if is_neo_token { 3 } else { 1 };
@@ -377,20 +368,14 @@ impl ApplicationEngine {
             && self.notifications().len().saturating_add(notif_headroom) <= MAX_NOTIFICATION_COUNT
             && zero_vm_amount.is_some();
 
-        let (
-            parts,
-            cached_whitelist,
-            cached_contract_unblocked,
-            cached_sender_blocked,
-            cached_recipient_blocked,
-        ) = self.probe_direct_transfer_eligibility_caches(
-            &contract_hash,
-            &sender,
-            &recipient,
-            faun_enabled,
-            is_neo_token && huyao_enabled,
-            zero_vm_ready,
-        );
+        let (parts, cached_contract_unblocked, cached_sender_blocked, cached_recipient_blocked) =
+            self.probe_direct_transfer_eligibility_caches(
+                &contract_hash,
+                &sender,
+                &recipient,
+                is_neo_token && huyao_enabled,
+                zero_vm_ready,
+            );
         if !matches!(parts, Ok(true)) {
             return Err(DirectTransferDeclineReason::ParticipantKind);
         }
@@ -411,7 +396,6 @@ impl ApplicationEngine {
                 }
             }
         }
-        let _ = cached_whitelist;
         // Canonical execution charges one instruction per entry step plus the
         // native method entry. When the remaining budget cannot cover them the
         // direct path would report a different instruction count, so the
@@ -458,89 +442,67 @@ impl ApplicationEngine {
         })
     }
 
-    /// Batches shared native cache probes (participant contract presence, Policy
-    /// fee whitelist, and blocked-account status) under a single mutex acquisition,
-    /// then checks storage only on cache misses.
+    /// Probes participant contract presence and blocked accounts under one lock.
     #[allow(clippy::type_complexity)]
     fn probe_direct_transfer_eligibility_caches(
         &self,
         contract_hash: &UInt160,
         sender: &UInt160,
         recipient: &UInt160,
-        check_whitelist: bool,
         check_participants_blocked: bool,
         check_contract_blocked: bool,
-    ) -> (
-        CoreResult<bool>,
-        Option<Option<i64>>,
-        Option<bool>,
-        Option<bool>,
-        Option<bool>,
-    ) {
+    ) -> (CoreResult<bool>, Option<bool>, Option<bool>, Option<bool>) {
         if self.contracts.contains_key(sender)
             || self.contracts.contains_key(recipient)
             || self.native_registry.get(sender).is_some()
             || self.native_registry.get(recipient).is_some()
         {
-            return (Ok(false), None, None, None, None);
+            return (Ok(false), None, None, None);
         }
-        const CONTRACT_MANAGEMENT_ID: i32 = -1;
-        let can_cache_presence = !self.native_fee_cache_dirty
-            && self.snapshot_cache.has_backing_store()
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(CONTRACT_MANAGEMENT_ID);
-        let can_cache_policy = fees_events_native::native_fee_cache_enabled()
-            && !self.native_fee_cache_dirty
-            && self.snapshot_cache.has_backing_store()
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(self.policy_contract_id);
-        let can_cache_whitelist = can_cache_policy && can_cache_presence;
-
+        let presence_view = self.native_cache_view(Self::CONTRACT_MANAGEMENT_ID);
+        let policy_view = if fees_events_native::native_fee_cache_enabled() {
+            self.native_cache_view(self.policy_contract_id)
+        } else {
+            None
+        };
         let (
             sender_cached,
             recipient_cached,
-            cached_whitelist,
             cached_contract_blocked,
             cached_sender_blocked,
             cached_recipient_blocked,
-        ) = if can_cache_presence || can_cache_policy {
-            let cache = self.native_contract_cache.lock();
+        ) = if let Some(view) = presence_view.or(policy_view) {
+            let mut guard = self.native_contract_cache.lock();
+            let cache = guard.for_view(view);
             (
-                if can_cache_presence {
+                if presence_view.is_some() {
                     cache.contract_presence(sender)
                 } else {
                     None
                 },
-                if can_cache_presence {
+                if presence_view.is_some() {
                     cache.contract_presence(recipient)
                 } else {
                     None
                 },
-                if can_cache_whitelist && check_whitelist {
-                    cache.whitelisted_fee(*contract_hash, "transfer", 4)
-                } else {
-                    None
-                },
-                if can_cache_policy && check_contract_blocked {
+                if policy_view == Some(view) && check_contract_blocked {
                     cache.blocked_account(contract_hash)
                 } else {
                     None
                 },
-                if can_cache_policy && check_participants_blocked {
+                if policy_view == Some(view) && check_participants_blocked {
                     cache.blocked_account(sender)
                 } else {
                     None
                 },
-                if can_cache_policy && check_participants_blocked {
+                if policy_view == Some(view) && check_participants_blocked {
                     cache.blocked_account(recipient)
                 } else {
                     None
                 },
             )
         } else {
-            (None, None, None, None, None, None)
+            (None, None, None, None, None)
         };
 
         let parts = self.resolve_participants_plain(
@@ -548,11 +510,10 @@ impl ApplicationEngine {
             recipient,
             sender_cached,
             recipient_cached,
-            can_cache_presence,
+            presence_view,
         );
         (
             parts,
-            cached_whitelist,
             cached_contract_blocked,
             cached_sender_blocked,
             cached_recipient_blocked,
@@ -565,7 +526,7 @@ impl ApplicationEngine {
         recipient: &UInt160,
         sender_cached: Option<bool>,
         recipient_cached: Option<bool>,
-        can_cache: bool,
+        presence_view: Option<(usize, u64)>,
     ) -> CoreResult<bool> {
         if let Some(exists) = sender_cached {
             self.record_rw_contract_presence_read(sender, exists);
@@ -576,36 +537,35 @@ impl ApplicationEngine {
         if sender_cached == Some(true) || recipient_cached == Some(true) {
             return Ok(false);
         }
-        let mut to_cache: [Option<(UInt160, bool)>; 2] = [None, None];
-        let mut to_cache_len = 0usize;
-        for (participant, cached) in [(sender, sender_cached), (recipient, recipient_cached)] {
-            if cached.is_none() {
-                let exists = self
-                    .native_state_reader
-                    .contract(self.snapshot_cache.as_ref(), participant)?
-                    .is_some();
-                if can_cache {
-                    to_cache[to_cache_len] = Some((*participant, exists));
-                    to_cache_len += 1;
-                }
-                if exists {
-                    if to_cache_len > 0 {
-                        let mut cache = self.native_contract_cache.lock();
-                        for entry in to_cache[..to_cache_len].iter().flatten() {
-                            cache.cache_contract_presence(entry.0, entry.1);
-                        }
-                    }
-                    return Ok(false);
-                }
+        let mut to_cache = [None; 2];
+        let mut plain = true;
+        for (slot, (participant, cached)) in to_cache
+            .iter_mut()
+            .zip([(sender, sender_cached), (recipient, recipient_cached)])
+        {
+            if cached.is_some() {
+                continue;
+            }
+            let exists = self
+                .native_state_reader
+                .contract(self.snapshot_cache.as_ref(), participant)?
+                .is_some();
+            *slot = Some((*participant, exists));
+            if exists {
+                plain = false;
+                break;
             }
         }
-        if to_cache_len > 0 {
-            let mut cache = self.native_contract_cache.lock();
-            for entry in to_cache[..to_cache_len].iter().flatten() {
-                cache.cache_contract_presence(entry.0, entry.1);
+        if let Some(view) = presence_view
+            && to_cache.iter().any(Option::is_some)
+        {
+            let mut guard = self.native_contract_cache.lock();
+            let cache = guard.for_view(view);
+            for (hash, exists) in to_cache.into_iter().flatten() {
+                cache.cache_contract_presence(hash, exists);
             }
         }
-        Ok(true)
+        Ok(plain)
     }
 
     /// Returns how many further instructions this engine may execute.
@@ -839,19 +799,9 @@ impl ApplicationEngine {
         let use_dynamic_pricing = self.use_dynamic_pricing;
 
         let block_height = self.persisting_index();
-        let method_meta = {
-            let cache_arc = self.native_contract_cache();
-            let mut cache = cache_arc.lock();
-            cache
-                .get_or_build(native.as_ref())
-                .get_method_shared_with(
-                    "transfer",
-                    4,
-                    |hf, h| self.is_hardfork_enabled_at(hf, h),
-                    block_height,
-                )
-                .ok()??
-        };
+        let method_meta = self
+            .native_method_at(native.as_ref(), "transfer", 4, block_height)
+            .ok()??;
         let required_flags = CallFlags::from_bits(method_meta.required_call_flags)?;
         if !contract_call_flags.contains(required_flags) {
             return None;
@@ -908,19 +858,9 @@ impl ApplicationEngine {
         let use_dynamic_pricing = self.use_dynamic_pricing;
 
         let block_height = self.persisting_index();
-        let method_meta = {
-            let cache_arc = self.native_contract_cache();
-            let mut cache = cache_arc.lock();
-            cache
-                .get_or_build(native.as_ref())
-                .get_method_shared_with(
-                    "transfer",
-                    4,
-                    |hf, h| self.is_hardfork_enabled_at(hf, h),
-                    block_height,
-                )
-                .ok()??
-        };
+        let method_meta = self
+            .native_method_at(native.as_ref(), "transfer", 4, block_height)
+            .ok()??;
         let required_flags = CallFlags::from_bits(method_meta.required_call_flags)?;
         if !contract_call_flags.contains(required_flags) {
             return None;

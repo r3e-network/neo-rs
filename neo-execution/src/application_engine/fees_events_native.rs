@@ -233,12 +233,10 @@ impl ApplicationEngine {
     }
     pub(crate) fn invalidate_native_fee_cache(&mut self) {
         self.native_fee_cache_dirty = true;
-        self.native_fee_whitelist.clear();
-        self.native_contract_cache.lock().invalidate_fee_whitelist();
+        self.native_contract_cache.lock().invalidate_policy();
     }
 
-    /// Invalidates cached PolicyContract fee-whitelist decisions for this engine
-    /// and the shared block cache.
+    /// Compatibility hook for callers invalidating Policy fee settings.
     pub fn invalidate_fee_whitelist_cache(&mut self) {
         self.invalidate_native_fee_cache();
     }
@@ -282,12 +280,13 @@ impl ApplicationEngine {
     /// `contract_presence` cache when `ContractManagement` (`-1`) has no pending
     /// writes, and recording the exact storage key in `RwSetTracker` on cache hits.
     pub fn is_deployed_contract_cached(&self, hash: &UInt160) -> Result<bool> {
-        let can_cache = !self.native_fee_cache_dirty
-            && self.snapshot_cache.has_backing_store()
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
-        if can_cache && let Some(exists) = self.native_contract_cache.lock().contract_presence(hash)
+        let cache_view = self.native_cache_view(Self::CONTRACT_MANAGEMENT_ID);
+        if let Some(view) = cache_view
+            && let Some(exists) = self
+                .native_contract_cache
+                .lock()
+                .for_view(view)
+                .contract_presence(hash)
         {
             self.record_rw_contract_presence_read(hash, exists);
             return Ok(exists);
@@ -296,9 +295,10 @@ impl ApplicationEngine {
             .native_state_reader
             .contract(self.snapshot_cache.as_ref(), hash)?
             .is_some();
-        if can_cache {
+        if let Some(view) = cache_view {
             self.native_contract_cache
                 .lock()
+                .for_view(view)
                 .cache_contract_presence(*hash, exists);
         }
         Ok(exists)
@@ -310,29 +310,29 @@ impl ApplicationEngine {
                 .native_state_reader
                 .is_blocked(self.snapshot_cache.as_ref(), account);
         }
-        let can_use_shared = !self.native_fee_cache_dirty
-            && self.snapshot_cache.has_backing_store()
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(self.policy_contract_id);
-        if !can_use_shared {
-            if let Some(&blocked) = self.native_blocked_accounts.get(account) {
-                self.record_rw_blocked_account_read(account, blocked);
-                return Ok(blocked);
-            }
-        } else if let Some(blocked) = self.native_contract_cache.lock().blocked_account(account) {
+        let cache_view = self.native_cache_view(self.policy_contract_id);
+        let cached = match cache_view {
+            Some(view) => self
+                .native_contract_cache
+                .lock()
+                .for_view(view)
+                .blocked_account(account),
+            None => self.native_blocked_accounts.get(account).copied(),
+        };
+        if let Some(blocked) = cached {
             self.record_rw_blocked_account_read(account, blocked);
             return Ok(blocked);
         }
         let blocked = self
             .native_state_reader
             .is_blocked(self.snapshot_cache.as_ref(), account)?;
-        if !can_use_shared {
-            self.native_blocked_accounts.insert(*account, blocked);
-        } else {
+        if let Some(view) = cache_view {
             self.native_contract_cache
                 .lock()
+                .for_view(view)
                 .cache_blocked_account(*account, blocked);
+        } else {
+            self.native_blocked_accounts.insert(*account, blocked);
         }
         Ok(blocked)
     }
@@ -400,7 +400,7 @@ impl ApplicationEngine {
     }
 
     /// Validates native contract existence, activation height, `CallFlags`, and
-    /// charges upfront `CpuFee`/`StorageFee` (respecting `HF_Faun` whitelist).
+    /// charges upfront `CpuFee`/`StorageFee`.
     ///
     /// Matches C# `NativeContract.Invoke` ordering: authorization and fee charging
     /// execute BEFORE `ApplicationEngine.Convert` marshals stack arguments.
@@ -442,33 +442,8 @@ impl ApplicationEngine {
                 native.name()
             )));
         }
-        let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
-        let check_shared_fee_cache = faun_enabled
-            && native_fee_cache_enabled()
-            && !self.native_fee_cache_dirty
-            && self.snapshot_cache.has_backing_store()
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(self.policy_contract_id)
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
-        let cache_arc = self.native_contract_cache();
-        let (method_meta, cached_whitelist) = {
-            let mut cache = cache_arc.lock();
-            let meta = cache.get_or_build(native.as_ref()).get_method_shared_with(
-                method_ref,
-                arg_count,
-                |hf, h| self.is_hardfork_enabled_at(hf, h),
-                block_height,
-            )?;
-            let whitelisted = if check_shared_fee_cache && meta.is_some() {
-                cache.whitelisted_fee(contract_hash, method_ref, arg_count as u32)
-            } else {
-                None
-            };
-            (meta, whitelisted)
-        };
+        let method_meta =
+            self.native_method_at(native.as_ref(), method_ref, arg_count, block_height)?;
         let method_meta = method_meta.ok_or_else(|| {
             Error::invalid_operation(format!(
                 "Method '{method_ref}({arg_count})' not found in native contract {} at height {block_height}",
@@ -488,15 +463,12 @@ impl ApplicationEngine {
                 self.call_flags
             )));
         }
-        // Neo v3.11.6 (PR #4928): contract fee whitelist has been removed.
-        let is_whitelisted = false;
-        let _ = (faun_enabled, cached_whitelist);
         if Self::should_trace_block(block_height)
             && self.fee_amount.saturating_sub(self.fee_consumed)
                 < 1_000_000 * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER)
         {
             eprintln!(
-                "TRACE native block={block_height} contract={} hash={contract_hash} method={method_ref} cpu_fee={} storage_fee={} consumed_femto={} remaining_femto={} whitelisted={is_whitelisted}",
+                "TRACE native block={block_height} contract={} hash={contract_hash} method={method_ref} cpu_fee={} storage_fee={} consumed_femto={} remaining_femto={} whitelisted=false",
                 native.name(),
                 method_meta.cpu_fee,
                 method_meta.storage_fee,
@@ -504,26 +476,24 @@ impl ApplicationEngine {
                 self.fee_amount.saturating_sub(self.fee_consumed),
             );
         }
-        if !is_whitelisted {
-            // Charge native contract fees upfront as ONE AddFee, exactly like C#
-            // `NativeContract.Invoke`:
-            //   AddFee(CpuFee * ExecFeePicoFactor + StorageFee * StoragePrice * FeeFactor, false)
-            if method_meta.cpu_fee != 0 || method_meta.storage_fee != 0 {
-                if method_meta.cpu_fee < 0 || method_meta.storage_fee < 0 {
-                    return Err(Error::invalid_operation(
-                        "Negative native fee is not allowed",
-                    ));
-                }
-                let cpu_pico = i128::from(method_meta.cpu_fee) * i128::from(self.exec_fee_factor);
-                let storage_pico = i128::from(method_meta.storage_fee)
-                    .checked_mul(i128::from(self.storage_price))
-                    .and_then(|v| v.checked_mul(i128::from(FEE_FACTOR)))
-                    .ok_or_else(|| Error::invalid_operation("Native storage fee overflow"))?;
-                let total_pico = cpu_pico
-                    .checked_add(storage_pico)
-                    .ok_or_else(|| Error::invalid_operation("Native fee overflow"))?;
-                self.add_fee_pico_i128(total_pico)?;
+        // Charge native contract fees upfront as ONE AddFee, exactly like C#
+        // `NativeContract.Invoke`:
+        //   AddFee(CpuFee * ExecFeePicoFactor + StorageFee * StoragePrice * FeeFactor, false)
+        if method_meta.cpu_fee != 0 || method_meta.storage_fee != 0 {
+            if method_meta.cpu_fee < 0 || method_meta.storage_fee < 0 {
+                return Err(Error::invalid_operation(
+                    "Negative native fee is not allowed",
+                ));
             }
+            let cpu_pico = i128::from(method_meta.cpu_fee) * i128::from(self.exec_fee_factor);
+            let storage_pico = i128::from(method_meta.storage_fee)
+                .checked_mul(i128::from(self.storage_price))
+                .and_then(|v| v.checked_mul(i128::from(FEE_FACTOR)))
+                .ok_or_else(|| Error::invalid_operation("Native storage fee overflow"))?;
+            let total_pico = cpu_pico
+                .checked_add(storage_pico)
+                .ok_or_else(|| Error::invalid_operation("Native fee overflow"))?;
+            self.add_fee_pico_i128(total_pico)?;
         }
         // Neo v3.11.6 (`NativeContract.Invoke`, PR #4868): check CommitteeOnly AFTER upfront
         // fee deduction and BEFORE marshaling/converting any method arguments.

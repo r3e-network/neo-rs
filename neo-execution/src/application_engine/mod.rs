@@ -696,14 +696,9 @@ pub struct ApplicationEngine {
     /// [`Hardfork::index`], precomputed once to avoid repeated settings map
     /// lookups on every hardfork resolution and activation scan.
     configured_hardfork_heights: [Option<u32>; Hardfork::COUNT],
-    /// On-chain Policy hardfork activation heights, indexed by
-    /// [`Hardfork::index`] and resolved at most once per engine.
-    ///
-    /// The table is only built when a hardfork check actually needs Policy
-    /// storage (i.e. from the block that enables `LastConfigManagedHardfork`
-    /// onwards, or for later Policy-only hardforks), so pre-Huyao execution
-    /// pays nothing for it.
-    policy_hardfork_heights: OnceLock<[Option<u32>; Hardfork::COUNT]>,
+    /// Before and at Huyao only Policy-managed forks are prefetched. Explicit
+    /// queries for a later block must still consult Policy for the other forks.
+    policy_hardfork_heights: OnceLock<native_contract_cache::PolicyHeights>,
     /// Bitmask of active hardforks for `persisting_index()` when `persisting_block`
     /// is fixed, reducing `is_hardfork_enabled` to a single bit test.
     cached_hardfork_mask: OnceLock<u32>,
@@ -725,9 +720,6 @@ pub struct ApplicationEngine {
     /// Serialized ContractManagement.getContract results for this transaction.
     /// Bytes are immutable, so repeated calls never share mutable VM arrays.
     contract_query_results: rustc_hash::FxHashMap<UInt160, Option<Vec<u8>>>,
-    /// Faun native-fee decisions for this transaction, including negative results.
-    /// The outer key avoids allocating a method string on every cache hit.
-    native_fee_whitelist: rustc_hash::FxHashMap<(UInt160, u32), HashMap<String, Option<i64>>>,
     /// Per-transaction blocked-account decisions populated once policy state mutates.
     native_blocked_accounts: rustc_hash::FxHashMap<UInt160, bool>,
     /// Per-transaction readiness, precomputed femtoGAS fee table, and inline

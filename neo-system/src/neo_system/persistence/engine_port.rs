@@ -632,8 +632,12 @@ impl ApplicationEnginePort for SystemEnginePort {
     }
 
     fn is_huyao_enabled(&self) -> bool {
-        self.engine()
-            .is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao)
+        // Blockchain.Persist gates the ledger write on ProtocolSettings even
+        // after the VM starts resolving runtime hardforks through Policy.
+        let engine = self.engine();
+        engine
+            .protocol_settings()
+            .is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao, engine.persisting_index())
     }
 
     fn fee_consumed(&self) -> i64 {
@@ -676,20 +680,16 @@ impl ApplicationEnginePort for SystemEnginePort {
 
     fn capture_speculative(&mut self, detailed: bool) -> Option<SpeculativeExecution> {
         let rw_set = self.engine_mut().take_rw_set()?;
-        let huyao_enabled;
-        let unknown_hardfork_fault;
+        let huyao_enabled = self.is_huyao_enabled();
+        let unknown_hardfork_fault = self.fault_unknown_hardfork_name();
         let receipt = if detailed {
             if self.recorder.should_materialize_executed() {
                 let engine = self.engine.as_mut().expect("engine present");
-                huyao_enabled = engine.is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao);
-                unknown_hardfork_fault = engine.fault_unknown_hardfork_name().map(str::to_owned);
                 let (executed, receipt) = self.recorder.project(engine, false);
                 self.pending_capture = Some(executed);
                 receipt
             } else {
                 let engine = self.engine.as_mut().expect("engine present");
-                huyao_enabled = engine.is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao);
-                unknown_hardfork_fault = engine.fault_unknown_hardfork_name().map(str::to_owned);
                 let receipt = ExecutionRecorder::receipt(engine);
                 if let Some(hash) = receipt.transaction_hash {
                     let state = engine.state();
@@ -699,8 +699,6 @@ impl ApplicationEnginePort for SystemEnginePort {
             }
         } else {
             let engine = self.engine.as_mut().expect("engine present");
-            huyao_enabled = engine.is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao);
-            unknown_hardfork_fault = engine.fault_unknown_hardfork_name().map(str::to_owned);
             ExecutionRecorder::receipt(engine)
         };
         Some(SpeculativeExecution {

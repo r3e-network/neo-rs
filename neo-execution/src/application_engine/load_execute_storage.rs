@@ -154,6 +154,13 @@ impl ApplicationEngine {
         deadline
     }
 
+    /// Reports a VM deadline fault without inspecting contract-supplied text.
+    #[inline]
+    #[must_use]
+    pub fn execution_timed_out(&self) -> bool {
+        self.vm_engine.engine().execution_timed_out()
+    }
+
     /// Executes the loaded scripts until the VM halts or faults, returning the resulting VM state.
     ///
     /// This mirrors the C# engine behaviour used by RPC invocation endpoints: callers can inspect
@@ -431,13 +438,27 @@ impl ApplicationEngine {
     pub(super) fn get_storage_price(&mut self) -> usize {
         self.storage_price as usize
     }
+    /// Lowers the work allowance for an RPC dry run without changing the
+    /// transaction budget visible to `System.Runtime.GasLeft`. Call before
+    /// loading the script. Returns whether the local cap reduced the allowance.
+    pub fn cap_rpc_execution_gas(&mut self, cap: i64) -> bool {
+        let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        let allowance = i128::from(cap.max(0)) * scale;
+        if allowance >= self.fee_amount {
+            return false;
+        }
+        self.fee_amount = allowance;
+        true
+    }
+
     /// Returns remaining gas in datoshi (matches C# `GasLeft`).
     pub fn gas_left(&self) -> i64 {
-        if self.fee_consumed >= self.fee_amount {
+        let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        let budget = i128::from(self.gas_limit) * scale;
+        if self.fee_consumed >= budget {
             return 0;
         }
-        let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
-        ((self.fee_amount - self.fee_consumed) / scale).min(i128::from(i64::MAX)) as i64
+        ((budget - self.fee_consumed) / scale).min(i128::from(i64::MAX)) as i64
     }
     pub(crate) fn nonce_bytes(&self) -> &[u8; 16] {
         &self.nonce_data

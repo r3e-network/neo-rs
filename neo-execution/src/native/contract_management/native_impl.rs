@@ -257,16 +257,13 @@ impl NativeContract for ContractManagement {
 
         let has_hf_activation = engine.has_hardfork_activation_at(block_height);
         let snapshot = engine.snapshot_cache();
-        let store_generation = snapshot.store_generation();
-        let can_cache_defaults = store_generation > 0
-            && block_height > 0
-            && snapshot.has_backing_store()
-            && !snapshot.has_pending_contract_writes(self.id);
+        let cache_view = engine.native_cache_view(self.id);
         if !has_hf_activation
-            && can_cache_defaults
+            && let Some(view) = cache_view
             && engine
                 .native_contract_cache_handle()
                 .lock()
+                .for_view(view)
                 .contract_management_defaults_verified()
         {
             return Ok(());
@@ -389,10 +386,14 @@ impl NativeContract for ContractManagement {
             engine.put_storage_item(&context, &[PREFIX_NEXT_AVAILABLE_ID], &next_id_bytes)?;
         }
 
-        if can_cache_defaults && !min_fee_missing && !next_id_missing {
+        if !min_fee_missing
+            && !next_id_missing
+            && let Some(view) = cache_view
+        {
             engine
                 .native_contract_cache_handle()
                 .lock()
+                .for_view(view)
                 .mark_contract_management_defaults_verified();
         }
 

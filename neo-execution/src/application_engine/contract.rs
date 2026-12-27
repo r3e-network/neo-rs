@@ -537,6 +537,31 @@ pub fn run_rpc_native_token_metadata(
     gas: i64,
     timeout: Duration,
 ) -> Result<(i64, Option<Vec<StackItem>>)> {
+    let result =
+        run_rpc_native_token_metadata_with_status(snapshot, block, settings, asset, gas, timeout)?;
+    Ok((result.fee_consumed, result.stack))
+}
+
+/// Execution result of the read-only decimals and symbol calls.
+#[derive(Debug)]
+pub struct RpcNativeTokenMetadata {
+    /// GAS consumed, including on a fault.
+    pub fee_consumed: i64,
+    /// Result items are available only after HALT.
+    pub stack: Option<Vec<StackItem>>,
+    /// The VM reported an execution deadline fault.
+    pub timed_out: bool,
+}
+
+/// Like [`run_rpc_native_token_metadata`], preserving the VM's deadline signal.
+pub fn run_rpc_native_token_metadata_with_status(
+    snapshot: &PersistenceDataCache,
+    block: &Block,
+    settings: &ProtocolSettings,
+    asset: UInt160,
+    gas: i64,
+    timeout: Duration,
+) -> Result<RpcNativeTokenMetadata> {
     use crate::native::{GasToken, NeoToken};
 
     struct ActiveToken(ContractState);
@@ -628,7 +653,11 @@ pub fn run_rpc_native_token_metadata(
         .ok_or_else(|| Error::invalid_operation("Invalid metadata timeout"))?;
     app.set_execution_deadline(Some(deadline));
     let stack = (app.execute_allow_fault() == VMState::HALT).then(|| app.take_result_stack());
-    Ok((app.fee_consumed(), stack))
+    Ok(RpcNativeTokenMetadata {
+        fee_consumed: app.fee_consumed(),
+        stack,
+        timed_out: app.execution_timed_out(),
+    })
 }
 
 fn is_native_param_nullable(

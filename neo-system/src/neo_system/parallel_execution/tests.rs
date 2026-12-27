@@ -430,6 +430,92 @@ fn ledger_get_tx_vm_state_script(target_tx_hash: UInt256) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn transaction_state_persistence_uses_configured_huyao_even_with_a_different_policy_row() {
+    use neo_execution::PolicyContract;
+    use neo_protocol::Hardfork;
+    use neo_storage::{StorageItem, StorageKey};
+
+    for mode in [ExecutionMode::Canonical, ExecutionMode::Auto] {
+        for parallel in [false, true] {
+            for activation in [0, 2] {
+                let mut settings = ProtocolSettings::default();
+                settings.hardforks.clear();
+                settings.hardforks.insert(Hardfork::HfHuyao, activation);
+                let system = NeoSystem::new(settings, None, None).unwrap();
+                system.set_parallel_execution(parallel);
+                let sender = account(0x81);
+                mint_gas(&system, sender);
+                // Runtime lookups can see a later Policy row. Persistence follows
+                // Settings even after the block that activates the hardfork.
+                let mut store = system.context().store_snapshot_cache();
+                store.update(
+                    StorageKey::from_prefix_and_suffix(
+                        PolicyContract::ID,
+                        PolicyContract::PREFIX_HARDFORK,
+                        Hardfork::HfHuyao.raw_name().as_bytes(),
+                    ),
+                    StorageItem::from_bytes(vec![100]),
+                );
+                store.try_commit().unwrap();
+                drop(store);
+
+                let ledger = LedgerContract::new();
+                let mut previous = system.genesis_block().hash();
+                let mut history = Vec::new();
+                for height in 1..=activation + 1 {
+                    let nonce = (height - 1) * 3;
+                    let txs = vec![
+                        transaction_with_script(nonce + 1, sender, vec![OpCode::RET as u8]),
+                        transaction_with_script(nonce + 2, sender, vec![OpCode::ABORT as u8]),
+                        transaction_with_script(nonce + 3, sender, pure_script()),
+                    ];
+                    let mut block = block_with(&system, txs.clone());
+                    block.header.set_index(height);
+                    block.header.set_prev_hash(previous);
+                    block.header.set_timestamp(u64::from(height));
+                    previous = block.hash();
+                    let receipts = system
+                        .persist_block_with_receipts_and_execution_mode(block, mode)
+                        .unwrap();
+                    let states: Vec<_> = receipts
+                        .iter()
+                        .filter(|r| r.trigger == TriggerType::Application)
+                        .map(|r| r.vm_state)
+                        .collect();
+                    assert_eq!(states, [VmState::HALT, VmState::FAULT, VmState::HALT]);
+                    let expected = if height < activation {
+                        vec![VmState::NONE; txs.len()]
+                    } else {
+                        states
+                    };
+                    history.push((height, txs, expected));
+
+                    // Read the earlier transactions again after each new commit.
+                    let snapshot = system.store_cache();
+                    for (origin, txs, expected) in &history {
+                        let stored: Vec<_> = txs
+                            .iter()
+                            .map(|tx| {
+                                ledger
+                                    .get_transaction_state(&snapshot, &tx.hash())
+                                    .unwrap()
+                                    .unwrap()
+                                    .vm_state()
+                            })
+                            .collect();
+                        assert_eq!(
+                            &stored, expected,
+                            "{mode:?} parallel={parallel} activation={activation} tip={height} block={origin}"
+                        );
+                    }
+                }
+                system.shutdown().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn huyao_hardfork_gates_and_publishes_tx_vm_state_for_same_block_readers() {
     let sender = account(0x11);
     let mut results_by_parallel = Vec::new();

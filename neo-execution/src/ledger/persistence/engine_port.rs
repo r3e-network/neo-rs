@@ -51,7 +51,7 @@ pub type NativeCacheHandle = Arc<Mutex<NativeContractsCache>>;
 pub struct DirectFastOpOutcome {
     /// Terminal VM state (`VmState::HALT` for fast-op completions).
     pub vm_state: VmState,
-    /// Whether `HF_Huyao` is active for the persisting block.
+    /// Whether ProtocolSettings enables Huyao transaction-state persistence at this height.
     pub huyao_enabled: bool,
     /// Pure receipt projected for this transaction.
     pub receipt: ExecutionReceipt,
@@ -87,7 +87,7 @@ pub struct SpeculativeExecution {
     pub receipt: ExecutionReceipt,
     /// Storage reads/writes, range reads and event keys recorded by the run.
     pub rw_set: RwSetTracker,
-    /// Whether `HF_Huyao` is active for the persisting block.
+    /// Whether ProtocolSettings enables Huyao transaction-state persistence at this height.
     pub huyao_enabled: bool,
     /// Unknown hardfork name if `Policy.activateHardfork` raised an unknown-hardfork fault.
     pub unknown_hardfork_fault: Option<String>,
@@ -223,7 +223,7 @@ pub trait ApplicationEnginePort: Send {
         None
     }
 
-    /// Returns whether `HF_Huyao` is active for the persisting block (step 10).
+    /// Returns whether ProtocolSettings enables Huyao transaction-state persistence (step 10).
     ///
     /// Starting from `HF_Huyao`, C# `Blockchain.Persist` immediately persists each
     /// transaction's executed `VMState` on the outer block snapshot even on `FAULT`.

@@ -125,7 +125,6 @@ impl ApplicationEngine {
         if self.snapshot_cache.has_pending_contract_writes(-7) {
             self.policy_hardfork_heights = OnceLock::new();
             self.cached_hardfork_mask = OnceLock::new();
-            self.native_fee_whitelist.clear();
             self.native_blocked_accounts.clear();
             self.stateless_burst.invalidate_policy();
             self.native_fee_cache_dirty = false;
@@ -220,7 +219,6 @@ impl ApplicationEngine {
         self.contracts_dirty = true;
         self.suppress_unobserved_notifications = false;
         self.contract_query_results.clear();
-        self.native_fee_whitelist.clear();
         self.native_blocked_accounts.clear();
         self.stateless_burst.reset_all();
         self.native_fee_cache_dirty = false;
@@ -552,29 +550,34 @@ impl ApplicationEngine {
         self.hardfork_activation_height_at(hardfork, index)
             .is_some_and(|height| index >= height)
     }
-    /// Returns the Policy hardfork height table, building it at most once per
-    /// engine and sharing it across blocks until a Policy storage write clears
-    /// the shared entry.
-    fn policy_hardfork_heights_table(&self) -> &[Option<u32>; Hardfork::COUNT] {
-        self.policy_hardfork_heights.get_or_init(|| {
-            let policy_id = self.policy_contract_id;
-            let store_generation = self.snapshot_cache.store_generation();
-            let index = self.persisting_index();
-            let policy_backed_config = self.config_hardfork_policy_backed_at(index);
-            let can_cache = store_generation > 0
-                && !self.native_fee_cache_dirty
-                && self.snapshot_cache.has_backing_store()
-                && !self.snapshot_cache.has_pending_contract_writes(policy_id);
-            if can_cache
+    /// Cache only against the actual read pin. The live store may already be
+    /// several commits ahead when a snapshot is wrapped by an engine.
+    pub(crate) fn native_cache_view(&self, id: i32) -> Option<(usize, u64)> {
+        if self.native_fee_cache_dirty {
+            return None;
+        }
+        self.snapshot_cache.pinned_view_for_contract(id)
+    }
+
+    /// Returns the on-chain Policy activation height of a hardfork.
+    fn policy_hardfork_height(&self, hardfork: Hardfork) -> Option<u32> {
+        let table = self.policy_hardfork_heights.get_or_init(|| {
+            let includes_config = self.config_hardfork_policy_backed_at(self.persisting_index());
+            let cache_view = self.native_cache_view(self.policy_contract_id);
+            if let Some(view) = cache_view
                 && let Some(cached) = self
                     .native_contract_cache
                     .lock()
-                    .policy_hardfork_heights(policy_backed_config)
+                    .for_view(view)
+                    .policy_hardfork_heights(includes_config)
             {
                 return cached;
             }
-            let mut heights = [None; Hardfork::COUNT];
-            let hardforks: &[Hardfork] = if policy_backed_config {
+            let mut table = native_contract_cache::PolicyHeights {
+                includes_config,
+                heights: [None; Hardfork::COUNT],
+            };
+            let hardforks: &[Hardfork] = if includes_config {
                 &Hardfork::ALL
             } else {
                 policy_only_hardforks()
@@ -584,20 +587,28 @@ impl ApplicationEngine {
                 .policy_hardfork_heights_for(self.snapshot_cache.as_ref(), hardforks)
             {
                 for (hardfork, height) in entries {
-                    heights[usize::from(hardfork.index())] = Some(height);
+                    table.heights[usize::from(hardfork.index())] = Some(height);
+                }
+                if let Some(view) = cache_view {
+                    self.native_contract_cache
+                        .lock()
+                        .for_view(view)
+                        .cache_policy_hardfork_heights(table);
                 }
             }
-            if can_cache {
-                self.native_contract_cache
-                    .lock()
-                    .cache_policy_hardfork_heights(policy_backed_config, heights);
-            }
-            heights
-        })
-    }
-    /// Returns the on-chain Policy activation height of a hardfork.
-    fn policy_hardfork_height(&self, hardfork: Hardfork) -> Option<u32> {
-        self.policy_hardfork_heights_table()[usize::from(hardfork.index())]
+            table
+        });
+        if hardfork.is_config_managed() && !table.includes_config {
+            // The caller's explicit index crossed Huyao after the engine's
+            // own index. An unrequested key is distinct from a missing one.
+            return self
+                .native_state_reader
+                .policy_hardfork_heights_for(self.snapshot_cache.as_ref(), &[hardfork])
+                .ok()?
+                .into_iter()
+                .find_map(|(hf, height)| (hf == hardfork).then_some(height));
+        }
+        table.heights[usize::from(hardfork.index())]
     }
     /// Returns the trigger type for this execution.
     pub fn trigger_type(&self) -> TriggerType {
@@ -782,8 +793,21 @@ impl ApplicationEngine {
         *counter = counter.saturating_add(1);
         *counter
     }
-    pub(super) fn native_contract_cache(&self) -> Arc<Mutex<NativeContractsCache>> {
-        Arc::clone(&self.native_contract_cache)
+    pub(super) fn native_method_at(
+        &self,
+        native: &dyn NativeContract,
+        name: &str,
+        parameter_count: usize,
+        block_height: u32,
+    ) -> Result<Option<Arc<NativeMethod>>> {
+        // Resolving a hardfork can consult the same cache for Policy heights.
+        let methods = Arc::clone(self.native_contract_cache.lock().shared_entry(native));
+        methods.get_method_shared_with(
+            name,
+            parameter_count,
+            |hf, h| self.is_hardfork_enabled_at(hf, h),
+            block_height,
+        )
     }
     /// Returns a shareable handle to the native-contract metadata cache.
     pub fn native_contract_cache_handle(&self) -> Arc<Mutex<NativeContractsCache>> {
@@ -829,19 +853,15 @@ impl ApplicationEngine {
     pub(super) fn invalidate_shared_cache_for_native_write(&mut self, contract_id: i32) {
         if contract_id == self.policy_contract_id {
             self.native_fee_cache_dirty = true;
-            self.native_fee_whitelist.clear();
             self.native_blocked_accounts.clear();
             self.stateless_burst.invalidate_policy();
-            let mut cache = self.native_contract_cache.lock();
-            cache.invalidate_fee_whitelist();
-            cache.invalidate_policy_hardfork_heights();
+            self.native_contract_cache.lock().invalidate_policy();
         } else if contract_id == Self::CONTRACT_MANAGEMENT_ID {
             self.native_fee_cache_dirty = true;
             self.contract_query_results.clear();
-            self.native_fee_whitelist.clear();
-            let mut cache = self.native_contract_cache.lock();
-            cache.invalidate_contract_states();
-            cache.invalidate_contract_management_defaults();
+            self.native_contract_cache
+                .lock()
+                .invalidate_contract_states();
         }
     }
     /// Returns the ordered native interfaces attached to this engine.

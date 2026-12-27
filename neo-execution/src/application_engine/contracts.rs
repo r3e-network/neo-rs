@@ -36,8 +36,12 @@ impl ApplicationEngine {
             return Ok(Arc::clone(contract));
         }
         if contract_state_cache_enabled()
-            && !self.native_fee_cache_dirty
-            && let Some(contract) = self.native_contract_cache.lock().contract_state(hash)
+            && let Some(view) = self.native_cache_view(Self::CONTRACT_MANAGEMENT_ID)
+            && let Some(contract) = self
+                .native_contract_cache
+                .lock()
+                .for_view(view)
+                .contract_state(hash)
         {
             self.record_rw_contract_presence_read(hash, true);
             self.contracts.insert(*hash, Arc::clone(&contract));
@@ -184,9 +188,12 @@ impl ApplicationEngine {
             // per-engine map may observe it.
             return;
         }
-        if contract_state_cache_enabled() {
+        if contract_state_cache_enabled()
+            && let Some(view) = self.native_cache_view(CONTRACT_MANAGEMENT_ID)
+        {
             self.native_contract_cache
                 .lock()
+                .for_view(view)
                 .cache_contract_state(hash, Arc::clone(&contract));
         }
         if contract.id >= 0 && contract_metadata_cache_enabled() {
@@ -245,39 +252,28 @@ impl ApplicationEngine {
             self.record_rw_contract_presence_read(hash, cached.is_some());
             return Some(cached);
         }
-        let can_use_shared = !self.native_fee_cache_dirty
-            && self.snapshot_cache.has_backing_store()
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
-        if !can_use_shared {
-            None
-        } else {
-            let cached = self
-                .native_contract_cache
-                .lock()
-                .contract_query_result(hash);
-            if let Some(ref entry) = cached {
-                self.record_rw_contract_presence_read(hash, entry.is_some());
-            }
-            cached
+        let view = self.native_cache_view(Self::CONTRACT_MANAGEMENT_ID)?;
+        let cached = self
+            .native_contract_cache
+            .lock()
+            .for_view(view)
+            .contract_query_result(hash);
+        if let Some(ref entry) = cached {
+            self.record_rw_contract_presence_read(hash, entry.is_some());
         }
+        cached
     }
 
     /// Caches immutable serialized bytes, never VM containers, so sharing a
     /// result cannot introduce object aliasing between execution engines.
     pub fn cache_contract_query_result(&mut self, hash: UInt160, result: Option<Vec<u8>>) {
-        let can_use_shared = !self.native_fee_cache_dirty
-            && self.snapshot_cache.has_backing_store()
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
-        if !can_use_shared {
-            self.contract_query_results.insert(hash, result);
-        } else {
+        if let Some(view) = self.native_cache_view(Self::CONTRACT_MANAGEMENT_ID) {
             self.native_contract_cache
                 .lock()
+                .for_view(view)
                 .cache_contract_query_result(hash, result);
+        } else {
+            self.contract_query_results.insert(hash, result);
         }
     }
 
@@ -286,7 +282,6 @@ impl ApplicationEngine {
     pub fn invalidate_contract_query_results(&mut self) {
         self.contract_query_results.clear();
         self.native_fee_cache_dirty = true;
-        self.native_fee_whitelist.clear();
         self.native_blocked_accounts.clear();
         self.stateless_burst.invalidate_policy();
         self.native_contract_cache

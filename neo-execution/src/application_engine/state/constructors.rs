@@ -175,7 +175,6 @@ impl ApplicationEngine {
             contracts_dirty: false,
             suppress_unobserved_notifications: false,
             contract_query_results: rustc_hash::FxHashMap::default(),
-            native_fee_whitelist: rustc_hash::FxHashMap::default(),
             native_blocked_accounts: rustc_hash::FxHashMap::default(),
             stateless_burst: interop_host::StatelessBurstCache::new(),
             native_fee_cache_dirty: false,
@@ -373,7 +372,6 @@ impl ApplicationEngine {
             self.contracts.reset_to_seeded(seeded);
             self.contracts_dirty = false;
             self.contract_query_results.clear();
-            self.native_fee_whitelist.clear();
             self.native_blocked_accounts.clear();
             self.native_fee_cache_dirty = false;
             if !self.parsed_contract_scripts.is_empty() {
@@ -790,6 +788,159 @@ mod reset_pool_tests {
         let nef = NefFile::new("test".to_string(), vec![OpCode::RET.byte()]);
         let manifest = ContractManifest::new(name.to_string());
         (hash, Arc::new(ContractState::new(id, hash, nef, manifest)))
+    }
+
+    #[test]
+    fn explicit_hardfork_queries_use_the_requested_height_across_huyao() {
+        use crate::native::{PolicyContract, composition::default_native_services};
+
+        let mut settings = ProtocolSettings::default();
+        settings.hardforks.insert(Hardfork::HfHuyao, 1);
+        let snapshot = Arc::new(PersistenceDataCache::new(false));
+        for (fork, activation) in [(Hardfork::HfHuyao, 1), (Hardfork::HfIara, 3)] {
+            snapshot.add(
+                StorageKey::from_prefix_and_suffix(
+                    PolicyContract::ID,
+                    PolicyContract::PREFIX_HARDFORK,
+                    fork.raw_name().as_bytes(),
+                ),
+                StorageItem::from_bytes(vec![activation]),
+            );
+        }
+        let engine = ApplicationEngine::new(
+            TriggerType::Application,
+            None,
+            Arc::clone(&snapshot),
+            None,
+            settings.clone(),
+            1_000_000_000,
+            None,
+            default_native_services(),
+        )
+        .unwrap();
+        assert_eq!(engine.persisting_index(), 1);
+        for height in [0, 1, 2, 3, 1] {
+            for fork in Hardfork::ALL {
+                let expected = PolicyContract::try_get_activation_height(
+                    &settings,
+                    snapshot.as_ref(),
+                    fork,
+                    height,
+                );
+                assert_eq!(
+                    engine.hardfork_activation_height_at(fork, height),
+                    expected,
+                    "{fork:?} at {height}"
+                );
+                assert_eq!(
+                    engine.is_hardfork_enabled_at(fork, height),
+                    expected.is_some_and(|h| height >= h),
+                    "{fork:?} at {height}"
+                );
+            }
+        }
+    }
+
+    fn engine_for_view(
+        snapshot: Arc<dyn neo_storage::persistence::StoreSnapshot>,
+        shared: &Arc<Mutex<NativeContractsCache>>,
+    ) -> ApplicationEngine {
+        let cache = neo_storage::persistence::StoreCache::new_from_snapshot(snapshot);
+        ApplicationEngine::new_with_shared_block_and_cache(
+            TriggerType::Application,
+            None,
+            cache.data_cache_arc(),
+            None,
+            ProtocolSettings::default_settings(),
+            1_000_000_000,
+            Arc::clone(shared),
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn shared_policy_cache_respects_the_pinned_view_when_wrapped_after_commit() {
+        use crate::native::PolicyContract;
+        use neo_storage::persistence::{Store, StoreCache, providers::MemoryStore};
+
+        let store = MemoryStore::new();
+        let commit = |price: u32, activation: u32| {
+            let mut writer = StoreCache::new_from_snapshot(store.snapshot());
+            writer.update(
+                StorageKey::create(PolicyContract::ID, PolicyContract::PREFIX_STORAGE_PRICE),
+                StorageItem::from_bytes(num_bigint::BigInt::from(price).to_signed_bytes_le()),
+            );
+            writer.update(
+                StorageKey::from_prefix_and_suffix(
+                    PolicyContract::ID,
+                    PolicyContract::PREFIX_HARDFORK,
+                    Hardfork::HfIara.raw_name().as_bytes(),
+                ),
+                StorageItem::from_bytes(num_bigint::BigInt::from(activation).to_signed_bytes_le()),
+            );
+            writer.try_commit().unwrap();
+            store.snapshot()
+        };
+        let old = commit(12_345, 30);
+        let new = commit(54_321, 60);
+        let shared = Arc::new(Mutex::new(NativeContractsCache::default()));
+        let read = |view| {
+            let engine = engine_for_view(view, &shared);
+            (
+                engine.storage_price(),
+                engine.hardfork_activation_height(Hardfork::HfIara),
+            )
+        };
+        assert_eq!(read(Arc::clone(&new)), (54_321, Some(60)));
+        assert_eq!(read(old), (12_345, Some(30)));
+        assert_eq!(read(new), (54_321, Some(60)));
+    }
+
+    #[test]
+    fn shared_native_lookups_keep_interleaved_engines_on_their_own_views() {
+        use crate::native::{
+            ContractManagement, PolicyContract, contract_management::PREFIX_CONTRACT,
+        };
+        use neo_storage::persistence::{Store, StoreCache, providers::MemoryStore};
+
+        let store = MemoryStore::new();
+        let mut writer = StoreCache::new_from_snapshot(store.snapshot());
+        writer.update(StorageKey::create(10, 1), StorageItem::from_bytes(vec![1]));
+        writer.try_commit().unwrap();
+        let shared = Arc::new(Mutex::new(NativeContractsCache::default()));
+        let mut old = engine_for_view(store.snapshot(), &shared);
+        let (hash, contract) = dummy_contract(7, "pinned");
+        let mut writer = StoreCache::new_from_snapshot(store.snapshot());
+        writer.update(
+            StorageKey::create_with_uint160(
+                PolicyContract::ID,
+                PolicyContract::PREFIX_BLOCKED_ACCOUNT,
+                &hash,
+            ),
+            StorageItem::from_bytes(vec![]),
+        );
+        writer.update(
+            StorageKey::create_with_uint160(ContractManagement::ID, PREFIX_CONTRACT, &hash),
+            StorageItem::from_bytes(
+                contract
+                    .serialize_binary_stack_value(&Default::default())
+                    .unwrap(),
+            ),
+        );
+        writer.try_commit().unwrap();
+        let mut new = engine_for_view(store.snapshot(), &shared);
+        let read = |engine: &mut ApplicationEngine| {
+            (
+                engine.is_account_blocked_cached(&hash).unwrap(),
+                engine.is_deployed_contract_cached(&hash).unwrap(),
+                engine.fetch_contract(&hash).is_ok(),
+            )
+        };
+        assert_eq!(read(&mut new), (true, true, true));
+        assert_eq!(read(&mut old), (false, false, false));
+        assert_eq!(read(&mut new), (true, true, true));
     }
 
     #[test]

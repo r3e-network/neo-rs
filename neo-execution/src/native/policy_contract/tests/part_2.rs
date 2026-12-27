@@ -504,6 +504,98 @@ fn get_hardfork_activation_height_distinguishes_zero_from_null_over_vm_call() {
 }
 
 #[test]
+fn policy_forks_require_ordered_schedules_and_freeze_at_activation() {
+    use Hardfork::{HfHuyao, HfIara, HfJackalope};
+
+    let mut harness = PolicyTestHarness::new();
+    harness.block = make_block(126, 127_000);
+    // This harness deliberately supplies genesis entries for every fork.
+    // Only entries through Huyao may be copied into Policy storage.
+    let stored = |fork| {
+        PolicyContract::try_get_activation_height_from_storage(harness.snapshot.as_ref(), fork)
+    };
+    assert_eq!(stored(HfHuyao), Some(0));
+    assert_eq!(stored(HfIara), None);
+    assert_eq!(stored(HfJackalope), None);
+
+    let schedule = |fork: Hardfork, delay| {
+        let mut engine = harness.committee_engine();
+        let before = stored(fork);
+        let result = harness.call_policy(
+            &mut engine,
+            "activateHardfork",
+            &[fork.raw_name().as_bytes().to_vec(), int_arg_u32(delay)],
+        );
+        if result.is_ok() {
+            assert_eq!(stored(fork), Some(126 + delay));
+            assert_eq!(engine.notifications().len(), 1);
+            assert_eq!(
+                engine.notifications()[0].event_name,
+                "HardforkActivationScheduled"
+            );
+        } else {
+            assert_eq!(stored(fork), before);
+            assert!(engine.notifications().is_empty());
+        }
+        result
+    };
+    assert!(schedule(HfHuyao, 1).is_err());
+    assert!(schedule(HfJackalope, 2).is_err()); // Missing immediate predecessor.
+    assert!(schedule(HfIara, 0).is_err());
+    assert!(schedule(HfIara, u32::MAX).is_err());
+    schedule(HfIara, 2).expect("schedule Iara at 128");
+    assert!(schedule(HfJackalope, 1).is_err());
+    // C# PolicyContract.ActivateHardfork rejects strict inversions only.
+    schedule(HfJackalope, 2).expect("equal activation heights are valid");
+    assert!(schedule(HfJackalope, 2).is_err()); // No-op reschedule.
+    schedule(HfJackalope, 4).expect("move pending Jackalope to 130");
+    assert!(schedule(HfIara, 5).is_err());
+
+    // Recreate the engine at each height so reads include persisted Policy
+    // values, including the positive signed-integer encoding of height 128.
+    for height in 127..=131 {
+        harness.block = make_block(height, u64::from(height + 1) * 1_000);
+        let mut engine = harness.committee_engine();
+        assert_eq!(
+            engine.has_hardfork_activation_at(height),
+            matches!(height, 128 | 130)
+        );
+        for (fork, activation) in [(HfIara, 128), (HfJackalope, 130)] {
+            let name = fork.raw_name().as_bytes().to_vec();
+            assert_eq!(
+                harness.get_i64(
+                    &mut engine,
+                    "getHardforkActivationHeight",
+                    std::slice::from_ref(&name)
+                ),
+                i64::from(activation)
+            );
+            assert_eq!(engine.hardfork_activation_height(fork), Some(activation));
+            assert_eq!(engine.is_hardfork_enabled(fork), height >= activation);
+            assert_eq!(
+                PolicyContract::is_hardfork_enabled(
+                    &harness.settings,
+                    harness.snapshot.as_ref(),
+                    fork,
+                    height
+                ),
+                height >= activation
+            );
+            if height >= activation {
+                let mut reschedule = harness.committee_engine();
+                assert!(
+                    harness
+                        .call_policy(&mut reschedule, "activateHardfork", &[name, int_arg_u32(1)])
+                        .is_err()
+                );
+                assert!(reschedule.notifications().is_empty());
+                assert_eq!(stored(fork), Some(activation));
+            }
+        }
+    }
+}
+
+#[test]
 fn hf_iara_on_chain_activation_preserves_v3_11_3_manifest_and_unblock_flags() {
     use neo_vm::{OpCode, ScriptBuilder};
 
