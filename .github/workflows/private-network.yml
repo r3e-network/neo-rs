@@ -1,0 +1,163 @@
+name: Private network acceptance
+
+# Deliberately separate from CI, which also contacts public reference nodes.
+# Run only on request. Both local verify-local entry points use the same tests.
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-network-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build private network tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: 4
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    outputs:
+      bin-dir: ${{ steps.stage.outputs.bin-dir }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check admin and explorer refresh behavior
+        run: node --test scripts/test_admin_refresh.mjs scripts/test_explorer_refresh.mjs
+      - name: Check Agent monitoring and release planning without remote services
+        run: |
+          python3 -B -m unittest scripts.test_agent_monitor scripts.test_agent_consensus scripts.test_agent_receipt scripts.test_agent_scan scripts.test_agent_outbox scripts.test_agent_council
+          python3 -B scripts/test_release_workflow.py
+          bash -n scripts/rolling-upgrade.sh
+          python3 -B -m unittest scripts/tests/test_rolling_upgrade.py
+      - name: Check Docker entrypoint defaults and argument forwarding
+        run: |
+          bash -n scripts/docker-entrypoint.sh
+          python3 -B -m unittest scripts/tests/test_docker_entrypoint.py
+      - uses: awalsh128/cache-apt-pkgs-action@latest
+        with:
+          packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
+            libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
+          version: 1.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-private-network
+          cache-on-failure: true
+      - name: Build the node and integration tests
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir=$(python3 scripts/verify_roles.py --stage "$RUNNER_TEMP/private-network")
+          test -x "$bin_dir/neo-node"
+          echo "bin-dir=$bin_dir" >> "$GITHUB_OUTPUT"
+      # No node has been started. Only compiled programs cross the job boundary.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: private-network-programs
+          path: ${{ runner.temp }}/private-network/
+          if-no-files-found: error
+          retention-days: 1
+
+  exercise:
+    name: Loopback acceptance (${{ matrix.group }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [network, roles, operations]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: private-network-programs
+          path: ${{ runner.temp }}/private-network
+      - name: Prepare Python and restore program permissions
+        run: |
+          docker pull python:3.13-slim-trixie
+          chmod 755 "$RUNNER_TEMP/private-network/"{neo-node,devnet_smoke}
+      - name: Run serial private networks without external connectivity
+        env:
+          BIN_DIR: ${{ needs.build.outputs.bin-dir }}
+          GROUP: ${{ matrix.group }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep the path embedded by env!("CARGO_BIN_EXE_neo-node").
+          # Only the upgrade drill executes a temporary copy of neo-node.
+          tmp=rw,noexec,nosuid,nodev,mode=1777,size=2g
+          if [[ "$GROUP" == operations ]]; then
+            tmp=rw,exec,nosuid,nodev,mode=1777,size=2g
+          fi
+          docker run --rm --pull=never --network none --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --read-only --tmpfs "/tmp:$tmp" \
+            --env HOME=/tmp --workdir /checks \
+            --mount "type=bind,src=$PWD/scripts,dst=/checks/scripts,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/private-network,dst=$BIN_DIR,readonly" \
+            python:3.13-slim-trixie python3 -B scripts/verify_roles.py --prepared "$BIN_DIR" --group "$GROUP"
+
+  neofs:
+    name: Loopback acceptance (NeoFS v0.59.0)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: private-network-programs
+          path: ${{ runner.temp }}/private-network
+      - name: Verify official NeoFS Linux amd64 tools and prepare Python
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/neofs"
+          cd "$RUNNER_TEMP/neofs"
+          release=https://github.com/nspcc-dev/neofs-node/releases/download/v0.59.0
+          for tool in neofs-ir neofs-node neofs-cli neofs-adm; do
+            curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 120 --retry 3 --output "$tool" "$release/$tool-linux-amd64"
+          done
+          # https://github.com/nspcc-dev/neofs-node/releases/expanded_assets/v0.59.0
+          sha256sum --check --strict <<'SHA256'
+          72f207dcec029e2a129b4adf13bcf0fa5621e3eb85b8936eb41dff85dd3724f8  neofs-ir
+          62cc3af917e1b459e08d0c1020f598c4aeed840a24d12545409b34d181bb0174  neofs-node
+          d7f71323b690a14542a97bcb3bfa78cd76c1b93e78b8599b64440fa2f6e67118  neofs-cli
+          80ad6e20eba3af97514cf67355c8a4e2f2b2a402529d9bc98a5beaee64bac47b  neofs-adm
+          SHA256
+          chmod 755 neofs-{ir,node,cli,adm} "$RUNNER_TEMP/private-network/neo-node"
+          docker pull python:3.13-slim-trixie
+      - name: Run single-node and replicated storage checks without external connectivity
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_storage() {
+            docker run --rm --pull=never --network none --cap-drop ALL \
+              --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+              --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=2g \
+              --env HOME=/tmp --workdir /checks \
+              --mount "type=bind,src=$PWD/scripts,dst=/checks/scripts,readonly" \
+              --mount "type=bind,src=$RUNNER_TEMP/private-network/neo-node,dst=/checks/neo-node,readonly" \
+              --mount "type=bind,src=$RUNNER_TEMP/neofs,dst=/checks/neofs,readonly" \
+              python:3.13-slim-trixie python3 -B scripts/test_neofs_storage.py /checks/neo-node /checks/neofs "$@"
+          }
+          check_storage --replicas 1
+          check_storage --replicas 1 --agent
+          check_storage --replicas 2 --web --agent

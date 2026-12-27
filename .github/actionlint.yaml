@@ -1,0 +1,4 @@
+# The manually dispatched replay workflow uses a runner with local MainNet data.
+self-hosted-runner:
+  labels:
+    - neo-mainnet-data
