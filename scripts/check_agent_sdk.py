@@ -11,6 +11,9 @@ import tempfile
 from contextlib import AsyncExitStack
 from pathlib import Path
 
+if __name__ == "__main__" and not __debug__:
+    raise SystemExit("Run without -O to enable assertions")
+
 import mcp
 from mcp.client.streamable_http import streamable_http_client
 

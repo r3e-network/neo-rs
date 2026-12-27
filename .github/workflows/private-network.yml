@@ -31,6 +31,7 @@ jobs:
         run: node --test scripts/test_admin_refresh.mjs scripts/test_explorer_refresh.mjs
       - name: Check Agent monitoring and release planning without remote services
         run: |
+          python3 -B -m unittest scripts/tests/test_devnet_progress.py scripts/tests/test_listener_probe.py scripts/tests/test_role_entrypoints.py
           python3 -B -m unittest scripts.test_agent_monitor scripts.test_agent_consensus scripts.test_agent_receipt scripts.test_agent_scan scripts.test_agent_outbox scripts.test_agent_council
           python3 -B scripts/test_release_workflow.py
           bash -n scripts/rolling-upgrade.sh
@@ -95,7 +96,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Keep the path embedded by env!("CARGO_BIN_EXE_neo-node").
           # Only the upgrade drill executes a temporary copy of neo-node.
           tmp=rw,noexec,nosuid,nodev,mode=1777,size=2g
           if [[ "$GROUP" == operations ]]; then
