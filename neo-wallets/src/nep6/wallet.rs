@@ -189,6 +189,25 @@ impl Nep6Wallet {
         password: &str,
         settings: Arc<ProtocolSettings>,
     ) -> WalletResult<Self> {
+        let wallet = Self::open_locked(path, settings)?;
+        // Opening with a password authenticates and unlocks this session. The
+        // decrypted key stays in the account (rather than being validated and
+        // discarded): dumpprivkey, importprivkey and transaction signing all
+        // operate on the opened session, while `lock` still clears the key
+        // material explicitly.
+        if !wallet.unlock(password)? {
+            return Err(WalletError::InvalidPassword);
+        }
+        Ok(wallet)
+    }
+
+    /// Read public account metadata and encrypted keys without unlocking.
+    /// The file and account limits match [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a wallet error if the file cannot be read or decoded.
+    pub fn open_locked(path: &str, settings: Arc<ProtocolSettings>) -> WalletResult<Self> {
         if !std::path::Path::new(path).exists() {
             return Err(WalletError::WalletFileNotFound(path.to_string()));
         }
@@ -200,7 +219,7 @@ impl Nep6Wallet {
                 "NEP-6 wallet file exceeds maximum {MAX_NEP6_FILE_BYTES} bytes"
             )));
         }
-        let mut contents = String::new();
+        let mut contents = Zeroizing::new(String::new());
         file.take((MAX_NEP6_FILE_BYTES + 1) as u64)
             .read_to_string(&mut contents)?;
         if contents.len() > MAX_NEP6_FILE_BYTES {
@@ -210,15 +229,14 @@ impl Nep6Wallet {
         }
         let mut wallet = Self::from_json(&contents, settings)?;
         wallet.path = Some(path.to_string());
-        // Opening with a password authenticates and unlocks this session. The
-        // decrypted key stays in the account (rather than being validated and
-        // discarded): dumpprivkey, importprivkey and transaction signing all
-        // operate on the opened session, while `lock` still clears the key
-        // material explicitly.
-        if !wallet.unlock(password)? {
-            return Err(WalletError::InvalidPassword);
-        }
         Ok(wallet)
+    }
+
+    /// Returns the account's NEP-6 `lock` flag, independent of the current
+    /// wallet session. An absent account returns `None`.
+    #[must_use]
+    pub fn is_account_locked_in_file(&self, script_hash: &UInt160) -> Option<bool> {
+        self.accounts.read().get(script_hash).map(Nep6Account::lock)
     }
 
     /// Serializes the wallet to its NEP-6 document.

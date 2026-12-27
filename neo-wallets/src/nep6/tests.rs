@@ -351,6 +351,28 @@ fn a_document_without_lock_is_rejected() {
     ));
 }
 
+#[test]
+fn file_lock_flag_is_independent_of_the_wallet_session() {
+    use neo_primitives::UInt160;
+
+    let regular = UInt160::from([1; 20]);
+    let locked = UInt160::from([2; 20]);
+    let version = settings().address_version;
+    let document = serde_json::json!({
+        "version": "1.0",
+        "scrypt": { "n": 16384, "r": 8, "p": 8 },
+        "accounts": [
+            {"address": Helper::to_address(&regular, version), "isDefault":true, "lock":false},
+            {"address": Helper::to_address(&locked, version), "isDefault":false, "lock":true}
+        ]
+    });
+    let wallet = Nep6Wallet::from_json(&document.to_string(), settings()).unwrap();
+    assert!(wallet.get_account(&regular).unwrap().is_locked());
+    assert_eq!(wallet.is_account_locked_in_file(&regular), Some(false));
+    assert_eq!(wallet.is_account_locked_in_file(&locked), Some(true));
+    assert_eq!(wallet.is_account_locked_in_file(&UInt160::zero()), None);
+}
+
 /// An account with `lock: true` keeps its key locked when the wallet is
 /// unlocked, and the flag is written back.
 #[test]
