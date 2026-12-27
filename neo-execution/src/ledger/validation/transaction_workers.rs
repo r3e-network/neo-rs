@@ -4,7 +4,7 @@
 
 use neo_primitives::VerifyResult;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -13,6 +13,9 @@ const CAPACITY: usize = 4;
 // A descheduled worker can miss a substantial share of the 15 ms budget.
 // An inconclusive run after this much dispatch delay is local backpressure.
 const MAX_START_DELAY: Duration = Duration::from_millis(2);
+const WAITING: u8 = 0;
+const STARTED: u8 = 1;
+const STARTED_LATE: u8 = 2;
 
 type Key = (usize, [u8; 32]); // Store identity and digest of the complete signed transaction.
 type Verdict = Result<i64, VerifyResult>;
@@ -122,14 +125,15 @@ pub(super) fn verify(
         .run(key, submitted, deadline, task)
 }
 
-pub(super) fn watch_overdue(key: Key) -> Option<Weak<()>> {
-    WORKERS.get()?.watch_overdue(key, Instant::now())
+pub(super) fn watch_overdue(key: Key, deadline: Option<Instant>) -> Option<Weak<()>> {
+    WORKERS.get()?.watch_overdue(key, Instant::now(), deadline)
 }
 
 struct Slot {
     key: Key,
     deadline: Instant,
     caller: ThreadId,
+    start: Arc<AtomicU8>,
     // Allocated only when the caller times out before completion.
     overdue: Option<Arc<()>>,
 }
@@ -138,6 +142,7 @@ type Slots = Arc<Mutex<Vec<Option<Slot>>>>;
 struct Reservation {
     slots: Slots,
     index: usize,
+    start: Arc<AtomicU8>,
 }
 
 impl Drop for Reservation {
@@ -204,28 +209,34 @@ impl Workers {
             return None;
         }
         let index = slots.iter().position(Option::is_none)?;
+        let start = Arc::new(AtomicU8::new(WAITING));
         slots[index] = Some(Slot {
+            start: start.clone(),
             key,
             deadline,
             caller: thread::current().id(),
             overdue: None,
         });
         Some(Reservation {
+            start,
             slots: self.slots.clone(),
             index,
         })
     }
 
-    fn watch_overdue(&self, key: Key, now: Instant) -> Option<Weak<()>> {
-        // Synchronous admission calls this on the submitting thread before
-        // another check can begin there. A racing RPC or a different store
-        // cannot be mistaken for the job which just timed out.
+    fn watch_overdue(&self, key: Key, now: Instant, deadline: Option<Instant>) -> Option<Weak<()>> {
+        // A previous check (including a preflight) can still occupy this
+        // slot when the same thread tries admission. Only observe a job
+        // that actually started for the requested deadline.
         let caller = thread::current().id();
         let mut slots = self.slots.lock();
-        let slot = slots
-            .iter_mut()
-            .flatten()
-            .find(|slot| slot.key == key && slot.caller == caller && slot.deadline <= now)?;
+        let slot = slots.iter_mut().flatten().find(|slot| {
+            slot.key == key
+                && slot.caller == caller
+                && slot.deadline <= now
+                && deadline.is_none_or(|expected| expected == slot.deadline)
+                && slot.start.load(Ordering::Acquire) != WAITING
+        })?;
         Some(Arc::downgrade(
             slot.overdue.get_or_insert_with(|| Arc::new(())),
         ))
@@ -261,8 +272,7 @@ impl Workers {
         };
         let sender = &self.senders[lease.index];
         let (reply, result) = mpsc::sync_channel(1);
-        let started_promptly = Arc::new(AtomicBool::new(false));
-        let started = started_promptly.clone();
+        let start = lease.start.clone();
         let max_start_delay = self.max_start_delay;
         let job = move || {
             // The worker releases its slot even on an early return or panic
@@ -273,7 +283,10 @@ impl Workers {
                 return;
             }
             let timely = now.saturating_duration_since(submitted) <= max_start_delay;
-            started.store(timely, Ordering::Release);
+            reservation.start.store(
+                if timely { STARTED } else { STARTED_LATE },
+                Ordering::Release,
+            );
             let verdict = task();
             let verdict = if Instant::now() >= deadline
                 || matches!(verdict, Err(VerifyResult::LocalFailure))
@@ -299,7 +312,7 @@ impl Workers {
                 self.defer()
             }
             Ok(verdict) => verdict,
-            Err(mpsc::RecvTimeoutError::Timeout) if started_promptly.load(Ordering::Acquire) => {
+            Err(mpsc::RecvTimeoutError::Timeout) if start.load(Ordering::Acquire) == STARTED => {
                 Err(VerifyResult::LocalFailure)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => self.defer(),
@@ -442,15 +455,15 @@ mod tests {
             Ok(99)
         });
         assert_eq!(result, Err(VerifyResult::LocalFailure));
-        let marker = pool.watch_overdue(A, deadline).unwrap();
+        let marker = pool.watch_overdue(A, deadline, Some(deadline)).unwrap();
         assert_eq!(marker.strong_count(), 1);
         assert!(
-            pool.watch_overdue(A, deadline - Duration::from_millis(1))
+            pool.watch_overdue(A, deadline - Duration::from_millis(1), None)
                 .is_none()
         );
-        assert!(pool.watch_overdue(B, deadline).is_none());
+        assert!(pool.watch_overdue(B, deadline, None).is_none());
         thread::scope(|scope| {
-            scope.spawn(|| assert!(pool.watch_overdue(A, deadline).is_none()));
+            scope.spawn(|| assert!(pool.watch_overdue(A, deadline, None).is_none()));
         });
         let stalled = pool.status(deadline + Duration::from_millis(20));
         assert_eq!(
@@ -477,9 +490,42 @@ mod tests {
         }
         let next = pool.reserve(A, later).unwrap();
         assert_eq!(marker.strong_count(), 0);
-        assert_eq!(pool.watch_overdue(A, later).unwrap().strong_count(), 1);
+        assert!(pool.watch_overdue(A, later, Some(later)).is_none());
+        next.start.store(STARTED, Ordering::Release);
+        assert_eq!(
+            pool.watch_overdue(A, later, Some(later))
+                .unwrap()
+                .strong_count(),
+            1
+        );
         drop(next);
         assert_eq!(pool.run(A, later, later, || Ok(5)), Ok(5));
+    }
+
+    #[test]
+    fn a_late_worker_is_watchable_only_for_the_attempt_that_started_it() {
+        let pool = Workers::new(1);
+        let (release, wait) = mpsc::channel();
+        let submitted = Instant::now() - 2 * MAX_START_DELAY;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = pool.run(A, submitted, deadline, move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(1)
+        });
+        assert_eq!(result, Err(VerifyResult::UnableToVerify));
+        let retry = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            pool.run(A, retry, retry, || unreachable!()),
+            Err(VerifyResult::UnableToVerify)
+        );
+        assert!(pool.watch_overdue(A, retry, Some(retry)).is_none());
+        let active = pool.watch_overdue(A, retry, Some(deadline)).unwrap();
+        assert_eq!(active.strong_count(), 1);
+        release.send(()).unwrap();
+        while active.strong_count() != 0 {
+            assert!(Instant::now() < retry);
+            thread::yield_now();
+        }
     }
 
     #[test]

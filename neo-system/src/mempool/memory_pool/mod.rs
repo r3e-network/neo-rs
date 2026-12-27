@@ -804,7 +804,7 @@ impl MemoryPool {
         } else {
             None
         };
-        let result = plan.verify(
+        let (result, deadline) = plan.verify(
             &tx,
             settings,
             snapshot,
@@ -816,16 +816,30 @@ impl MemoryPool {
             validation_cache,
         );
         if result != VerifyResult::Succeed {
-            if result == VerifyResult::LocalFailure
-                && let Some(firewall) = &self.tx_firewall
+            if matches!(
+                result,
+                VerifyResult::LocalFailure | VerifyResult::UnableToVerify
+            ) && let Some(firewall) = &self.tx_firewall
             {
-                let watch = neo_execution::ledger::validation::transaction_witness::outstanding_witness_check(&tx, snapshot)
-                    .map(|worker| (std::time::Instant::now(), worker));
-                firewall.observe_admission_timeout(
-                    &tx,
-                    neo_primitives::time_provider::unix_millis(),
-                    watch,
-                );
+                use neo_execution::ledger::validation::transaction_witness::outstanding_witness_check_at;
+                let watch = deadline
+                    .and_then(|until| outstanding_witness_check_at(&tx, snapshot, Some(until)))
+                    .map(|worker| (Instant::now(), worker));
+                if result == VerifyResult::LocalFailure {
+                    firewall.observe_admission_timeout(
+                        &tx,
+                        neo_primitives::time_provider::unix_millis(),
+                        watch,
+                    );
+                } else if let Some(watch) = watch {
+                    // A worker which only got part of its budget may still be
+                    // blocked. Watch it without counting a timeout or a retry.
+                    firewall.watch_deferred_admission(
+                        &tx,
+                        neo_primitives::time_provider::unix_millis(),
+                        watch,
+                    );
+                }
             }
             return result;
         }
@@ -945,7 +959,7 @@ impl TransactionPreflight<'_> {
                 Ok(classified) => classified,
                 Err(result) => return result,
             };
-        self.plan.verify(
+        let (result, _) = self.plan.verify(
             self.tx,
             settings,
             snapshot,
@@ -953,7 +967,8 @@ impl TransactionPreflight<'_> {
             Some(classified.as_slice()),
             None,
             None,
-        )
+        );
+        result
     }
 }
 
@@ -974,7 +989,7 @@ impl AdmissionPlan {
         classified_slice: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
         prefetched_presence: Option<neo_execution::TransactionPresence>,
         cache: Option<&mut SnapshotValidationCache>,
-    ) -> VerifyResult {
+    ) -> (VerifyResult, Option<Instant>) {
         // Leave expiry to ledger validation. Iara's SystemFee check must
         // precede it, even for a full pool. The optional local fee floor
         // applies only to candidates that have not expired.
@@ -993,7 +1008,7 @@ impl AdmissionPlan {
                 .max(0) as u128;
             let required_fee = (base_fee * u128::from(self.ai_fee_floor_bps)).div_ceil(10_000);
             if (tx.fee_per_byte().max(0) as u128) < required_fee {
-                return VerifyResult::PolicyFail;
+                return (VerifyResult::PolicyFail, None);
             }
         }
 
@@ -1051,14 +1066,14 @@ impl AdmissionPlan {
             )
         };
         if result != VerifyResult::Succeed {
-            return result;
+            return (result, witness_deadline);
         }
 
         if self.pool_full_and_unfit {
-            return VerifyResult::OutOfMemory;
+            return (VerifyResult::OutOfMemory, None);
         }
 
-        VerifyResult::Succeed
+        (VerifyResult::Succeed, None)
     }
 }
 

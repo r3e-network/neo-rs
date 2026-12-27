@@ -341,9 +341,24 @@ pub fn outstanding_witness_check(
     transaction: &Transaction,
     snapshot: &PersistenceDataCache,
 ) -> Option<std::sync::Weak<()>> {
+    outstanding_witness_check_at(transaction, snapshot, None)
+}
+
+/// Restrict observation to the actual deadline assigned by this admission.
+/// A duplicate submitted from the same thread must not adopt an old worker.
+pub fn outstanding_witness_check_at(
+    transaction: &Transaction,
+    snapshot: &PersistenceDataCache,
+    deadline: Option<std::time::Instant>,
+) -> Option<std::sync::Weak<()>> {
+    // Ordinary capacity and duplicate deferrals return before this attempt's
+    // deadline. Avoid a second serialization and hash in that common case.
+    if deadline.is_some_and(|until| std::time::Instant::now() < until) {
+        return None;
+    }
     let (store, _) = snapshot.immutable_backing_view()?;
     let bytes = transaction.try_to_bytes().ok()?;
-    workers::watch_overdue((store, neo_cryptography::Crypto::sha256(&bytes)))
+    workers::watch_overdue((store, neo_cryptography::Crypto::sha256(&bytes)), deadline)
 }
 
 /// Preserve the local failure classification for admission and proposal policy.

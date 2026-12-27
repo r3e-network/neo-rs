@@ -22,7 +22,14 @@ type WorkerWatch = (Instant, Weak<()>);
 struct AdmissionTimeout {
     digest: String,
     observed_ms: u64,
-    worker: Option<WorkerWatch>,
+}
+
+#[derive(Debug)]
+struct WatchedAdmission {
+    hash: UInt256,
+    digest: String,
+    observed_ms: u64,
+    worker: WorkerWatch,
 }
 
 /// An identical retry must wait for this local lease to expire. Replaying
@@ -150,6 +157,9 @@ pub(super) struct WitnessBans {
     // One isolated slow admission may be scheduler pressure. Permit a single
     // real retry (also used by the Oracle), not an unbounded replay loop.
     pending: FxHashMap<UInt256, Vec<AdmissionTimeout>>,
+    // One weak reference per running admission. Keep these independent of
+    // strike history so churn cannot evict the only evidence of a stuck job.
+    watching: Vec<WatchedAdmission>,
 }
 
 impl WitnessBans {
@@ -162,10 +172,35 @@ impl WitnessBans {
     }
 
     pub(super) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.watching.is_empty()
+    }
+
+    fn is_observing(&self, hash: &UInt256) -> bool {
+        self.pending.contains_key(hash) || self.watching.iter().any(|item| &item.hash == hash)
+    }
+
+    fn watch(&mut self, hash: UInt256, digest: String, now: u64, worker: WorkerWatch) {
+        // Only live jobs can be retained. The pool reserves one slot per job.
+        self.watching
+            .retain(|item| item.worker.1.strong_count() > 0);
+        if worker.1.strong_count() > 0
+            && !self
+                .watching
+                .iter()
+                .any(|item| item.worker.1.ptr_eq(&worker.1))
+        {
+            self.watching.push(WatchedAdmission {
+                hash,
+                digest,
+                observed_ms: now,
+                worker,
+            });
+        }
     }
 
     fn forget(&mut self, hash: &UInt256, digest: &str) -> bool {
+        self.watching
+            .retain(|item| &item.hash != hash || item.digest != digest);
         let Some(observations) = self.pending.get_mut(hash) else {
             return false;
         };
@@ -180,6 +215,12 @@ impl WitnessBans {
     }
 
     fn prune_pending(&mut self, now: u64) {
+        self.watching.retain(|item| {
+            item.worker.1.strong_count() > 0
+                && now
+                    .checked_sub(item.observed_ms)
+                    .is_some_and(|age| age < WITNESS_BAN_TTL_MS)
+        });
         self.pending.retain(|_, variants| {
             variants.retain(|event| {
                 now.checked_sub(event.observed_ms)
@@ -200,6 +241,9 @@ impl WitnessBans {
         if self.forget(&hash, digest) {
             return true;
         }
+        if let Some(worker) = worker {
+            self.watch(hash, digest.to_owned(), now, worker);
+        }
         // At most 1,024 pending IDs and four recent encodings per ID.
         if self.pending.len() >= MAX_WITNESS_BANS
             && !self.pending.contains_key(&hash)
@@ -218,13 +262,13 @@ impl WitnessBans {
         versions.push(AdmissionTimeout {
             digest: digest.to_owned(),
             observed_ms: now,
-            worker,
         });
         false
     }
 
     pub(super) fn confirm(&mut self, hash: &UInt256) {
         self.pending.remove(hash);
+        self.watching.retain(|item| &item.hash != hash);
         if let Some(leases) = self.entries.remove(hash) {
             self.count -= leases.len();
         }
@@ -335,7 +379,7 @@ impl TxAnomalyFirewall {
     /// only that version, even if the pool later evicts it for capacity.
     pub(crate) fn forget_admission_timeout(&self, hash: &UInt256, tx: &Transaction) {
         if !self.pending_witness.load(Ordering::Acquire)
-            || !self.state.read().witness_bans.pending.contains_key(hash)
+            || !self.state.read().witness_bans.is_observing(hash)
         {
             return;
         }
@@ -356,6 +400,25 @@ impl TxAnomalyFirewall {
         self.witness_timeout(tx, WitnessPhase::Admission, now_ms, true, worker);
     }
 
+    /// A late start alone never counts towards two admission timeouts.
+    /// Watch only the original job, for the same grace period as a timely start.
+    pub(crate) fn watch_deferred_admission(
+        &self,
+        tx: &Transaction,
+        now_ms: u64,
+        worker: WorkerWatch,
+    ) {
+        let (Ok(hash), Some(digest)) = (tx.try_hash(), fingerprint(tx)) else {
+            return;
+        };
+        let mut state = self.state.write();
+        if state.witness_bans.find(&hash, tx, now_ms).is_none() {
+            state.witness_bans.watch(hash, digest, now_ms, worker);
+            self.pending_witness
+                .store(state.witness_bans.has_pending(), Ordering::Release);
+        }
+    }
+
     /// A first timeout normally permits a retry. A job still occupying its
     /// original slot after a full grace period cannot complete a second check.
     /// Promote that observation once, under the same lock as confirmation and
@@ -370,14 +433,12 @@ impl TxAnomalyFirewall {
         let mut state = self.state.write();
         state.witness_bans.prune_pending(now_ms);
         let mut stalled = Vec::new();
-        for (&hash, events) in &state.witness_bans.pending {
-            for event in events {
-                if let Some((start, worker)) = &event.worker
-                    && now.saturating_duration_since(*start) >= STALLED_ADMISSION_GRACE
-                    && worker.strong_count() > 0
-                {
-                    stalled.push((hash, event.digest.clone()));
-                }
+        for item in &state.witness_bans.watching {
+            let (start, worker) = &item.worker;
+            if now.saturating_duration_since(*start) >= STALLED_ADMISSION_GRACE
+                && worker.strong_count() > 0
+            {
+                stalled.push((item.hash, item.digest.clone()));
             }
         }
         if !stalled.is_empty() {
@@ -943,15 +1004,78 @@ mod tests {
     }
 
     #[test]
+    fn a_late_start_is_not_a_strike_and_only_live_work_can_escalate() {
+        use std::sync::Arc;
+        let fw = TxAnomalyFirewall::new();
+        let tx = sample(50, 1);
+        let start = Instant::now();
+        let end = start + STALLED_ADMISSION_GRACE;
+        let done = Arc::new(());
+        fw.watch_deferred_admission(&tx, 100, (start, Arc::downgrade(&done)));
+        drop(done);
+        assert_eq!(fw.isolate_stalled_admissions(5100, end), 0);
+        assert!(!fw.pending_witness.load(Ordering::Acquire));
+
+        // A completed late start neither counts as the first real timeout
+        // nor clears legitimate evidence when it happens between two.
+        fw.observe_admission_timeout(&tx, 5101, None);
+        assert_eq!(fw.witness_ban_count(5101), 0);
+        let another = Arc::new(());
+        fw.watch_deferred_admission(&tx, 5102, (end, Arc::downgrade(&another)));
+        drop(another);
+        assert_eq!(fw.witness_ban_count(5102), 0);
+        fw.observe_admission_timeout(&tx, 5103, None);
+        assert_eq!(fw.witness_ban_count(5103), 1);
+    }
+
+    #[test]
+    fn a_parked_job_survives_strike_eviction_but_not_confirmation_or_release() {
+        use std::sync::Arc;
+        let fw = TxAnomalyFirewall::new();
+        let start = Instant::now();
+        let limit = start + STALLED_ADMISSION_GRACE;
+        let tx = sample(51, 1);
+        let active = Arc::new(());
+        fw.watch_deferred_admission(&tx, 100, (start, Arc::downgrade(&active)));
+        // Re-observing the same job cannot reset the grace period.
+        fw.watch_deferred_admission(&tx, 101, (limit, Arc::downgrade(&active)));
+        let confirmed = sample(52, 1);
+        let other = Arc::new(());
+        fw.watch_deferred_admission(&confirmed, 102, (start, Arc::downgrade(&other)));
+        fw.prune_committed_hashes([&confirmed.hash()]);
+
+        let timely = sample(51, 2);
+        let slow = Arc::new(());
+        fw.observe_admission_timeout(&timely, 103, Some((start, Arc::downgrade(&slow))));
+        for version in 3..=7 {
+            fw.observe_admission_timeout(&sample(51, version), 104, None);
+        }
+        assert_eq!(
+            fw.isolate_stalled_admissions(5100, limit - Duration::from_nanos(1)),
+            0
+        );
+        assert_eq!(fw.isolate_stalled_admissions(5100, limit), 2);
+        assert!(fw.check_transaction(&confirmed, 5100).is_none());
+        assert!(fw.check_transaction(&sample(51, 3), 5100).is_none());
+        for ban in fw.witness_bans(5100) {
+            assert_eq!(ban.tx_hash, tx.hash());
+            assert!(fw.release_witness_ban(&ban.tx_hash, ban.id, 5101));
+        }
+        assert_eq!(
+            fw.isolate_stalled_admissions(5102, limit + STALLED_ADMISSION_GRACE),
+            0
+        );
+        assert_eq!(fw.witness_ban_count(5102), 0);
+    }
+
+    #[test]
     fn completed_cleared_and_expired_admissions_cannot_escalate_later() {
         let started = Instant::now();
         let limit = started + STALLED_ADMISSION_GRACE;
         let fw = TxAnomalyFirewall::new();
-        let running = std::sync::Arc::new(());
-        let done = std::sync::Arc::new(());
+        let [done, running, third, fourth] = std::array::from_fn(|_| std::sync::Arc::new(()));
         let txs = [1, 2, 3, 4].map(|nonce| sample(nonce, 1));
-        for tx in &txs {
-            let activity = if tx.nonce() == 1 { &done } else { &running };
+        for (tx, activity) in txs.iter().zip([&done, &running, &third, &fourth]) {
             fw.observe_admission_timeout(
                 tx,
                 100,
