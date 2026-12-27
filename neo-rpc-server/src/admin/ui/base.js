@@ -314,7 +314,8 @@ async function send(path, method, body, headers, signal) {
     const message = response.status === 401 ? t('验证失败，请核对凭据和动态验证码。','Authentication failed. Check the token and code.')
       : data?.error || `HTTP ${response.status}`;
     throw Object.assign(new Error(message + (retry ? t(`，${retry} 秒后重试`, `. Retry in ${retry}s`) : '')),
-      { status:response.status, retry:Number(retry) || 0 });
+      { status:response.status, retry:Number(retry) || 0,
+        reason:typeof data?.reason === 'string' ? data.reason : undefined });
   }
   // Apply the new limits before releasing the queue, even when a different
   // panel has already requested a refresh.

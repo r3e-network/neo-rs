@@ -2,7 +2,8 @@
 //! release a human operator's hold, clear quarantine or force admission.
 
 use super::{
-    AdminMempool, Decision, Outcome, Review, TrialError, admission_report, apply, hash_from,
+    AdminMempool, Decision, Outcome, Review, ReviewConflict, TrialError, admission_report, apply,
+    hash_from,
 };
 use crate::admin::api::{AgentAccess, AgentScope};
 use neo_primitives::{UInt256, time_provider::unix_millis};
@@ -361,7 +362,8 @@ impl AgentPool {
                 reason: change.reason,
                 decision,
             },
-        )?;
+        )
+        .map_err(ReviewConflict::message)?;
         if let Outcome::Done(value) = &result
             && name == HOLD
         {

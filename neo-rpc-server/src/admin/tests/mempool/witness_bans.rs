@@ -324,6 +324,54 @@ async fn witness_extension_requires_a_current_record_and_rotates_its_id_once() {
     system.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn witness_extension_limit_leaves_the_original_record_releasable() {
+    let system = test_system();
+    let key = fund(&system);
+    let app = router(&system, None).await;
+    let fw = system.tx_firewall();
+    let record = |nonce| {
+        let tx = build_signed_transaction(system.settings(), &key, nonce, 0);
+        fw.record_witness_timeout(&tx, WitnessPhase::Admission, unix_millis())
+            .unwrap()
+    };
+    // Fill the extension quota without involving the HTTP rate limiter.
+    for nonce in 1..=128 {
+        let current = record(nonce);
+        fw.extend_witness_ban(&current.tx_hash, current.id, unix_millis())
+            .unwrap();
+    }
+    let original = record(129);
+    let hash = original.tx_hash.to_string();
+    let extend = || {
+        review(
+            &hash,
+            json!({"action":"extend_witness_ban","id":original.id.to_string(),"seconds":900}),
+        )
+    };
+    let full = extend().reply(&app).await;
+    assert_eq!(full.status(), 409);
+    let body: Value = serde_json::from_slice(full.body()).unwrap();
+    assert_eq!(body["reason"], "witness_extension_limit");
+    assert!(fw.witness_bans(unix_millis()).contains(&original));
+    ok(
+        review(
+            &hash,
+            json!({"action":"release_witness_ban","id":original.id.to_string()}),
+        ),
+        &app,
+    )
+    .await;
+    assert_eq!(fw.witness_ban_count(unix_millis()), 128);
+    // A stale ID still takes precedence when the quota remains full.
+    let stale = extend().reply(&app).await;
+    assert_eq!(stale.status(), 409);
+    let body: Value = serde_json::from_slice(stale.body()).unwrap();
+    assert!(body.get("reason").is_none());
+    assert_eq!(system.mempool().lock().count(), 0);
+    system.shutdown().await.unwrap();
+}
+
 #[cfg(feature = "mcp")]
 #[tokio::test]
 async fn agent_can_only_see_the_aggregate_timeout_count() {

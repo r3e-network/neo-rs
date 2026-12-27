@@ -1063,7 +1063,10 @@ Check the hash, digest and stage. Enter a reason and confirm the action,
 with a fresh authenticator code when enrolled. For `POST /api/mempool/review`
 send `hash` from `tx_hash`, `reason` and a `decision` below. Copy the current
 record's decimal string `id` verbatim and omit `review_revision`. The node
-checks the hash and ID together. On HTTP 409 refresh before deciding again.
+checks the hash and ID together. HTTP 409 with `reason="witness_extension_limit"`
+means the local or per-transaction limit has been reached. The original
+expiry still applies. You can separately confirm release of the current
+record. For other 409 responses refresh and review the new state first.
 
 | Decision | Local result |
 | --- | --- |

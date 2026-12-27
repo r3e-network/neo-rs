@@ -547,6 +547,15 @@ export function pool(root,arg) {
           note(extend ? extensionHint : releaseHint,'warn'),
       });
     } catch (error) {
+      if (extend && error.status === 409 && error.reason === 'witness_extension_limit') {
+        if (currentBan(record)) {
+          const update = $('#review-update',panel);
+          update.hidden = false;
+          update.innerHTML = note(t('本机或该交易的延长名额已满。原截止时间不变，仍可解除当前隔离。',
+            'The node or transaction reached its extension limit. The original expiry still applies. You can still release this isolation.'),'warn');
+        }
+        return;
+      }
       if (error.status === 409) expireBan(record);
       throw error;
     }

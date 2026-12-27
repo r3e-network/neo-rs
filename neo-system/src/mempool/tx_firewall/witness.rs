@@ -74,6 +74,29 @@ impl WitnessBan {
     }
 }
 
+/// Why a requested extension could not be applied to a witness cooldown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WitnessExtensionError {
+    /// The selected record is absent, expired or already extended.
+    ChangedOrExpired,
+    /// The live record is unchanged and can still be released.
+    LimitReached,
+    /// The proposed expiry does not fit in a Unix millisecond timestamp.
+    InvalidDeadline,
+}
+
+impl WitnessExtensionError {
+    /// Stable text returned by the original string-based API.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::ChangedOrExpired => "witness isolation changed or expired",
+            Self::LimitReached => "witness isolation extension limit reached",
+            Self::InvalidDeadline => "invalid witness isolation deadline",
+        }
+    }
+}
+
 fn fingerprint(tx: &Transaction) -> Option<String> {
     if tx.witnesses().is_empty() || tx.size() > MAX_TRANSACTION_SIZE {
         return None;
@@ -403,22 +426,34 @@ impl TxAnomalyFirewall {
         id: u64,
         now_ms: u64,
     ) -> Result<WitnessBan, &'static str> {
+        self.try_extend_witness_ban(hash, id, now_ms)
+            .map_err(WitnessExtensionError::message)
+    }
+
+    /// Like [`Self::extend_witness_ban`], with a typed conflict for callers
+    /// that need to distinguish exhausted capacity from a stale review.
+    pub fn try_extend_witness_ban(
+        &self,
+        hash: &UInt256,
+        id: u64,
+        now_ms: u64,
+    ) -> Result<WitnessBan, WitnessExtensionError> {
         let expires_at_ms = now_ms
             .checked_add(MAX_BLACKLIST_TTL_MS)
-            .ok_or("invalid witness isolation deadline")?;
+            .ok_or(WitnessExtensionError::InvalidDeadline)?;
         let mut state = self.state.write();
         let bans = &mut state.witness_bans;
         // Count unexpired reservations even if the wall clock moved backwards.
         let reserved = |entry: &&WitnessBan| entry.extended() && entry.expires_at_ms > now_ms;
         let full = bans.iter().filter(reserved).count() >= MAX_EXTENDED;
-        let stale = "witness isolation changed or expired";
+        let stale = WitnessExtensionError::ChangedOrExpired;
         let bucket = bans.entries.get_mut(hash).ok_or(stale)?;
         let slot = bucket
             .iter()
             .position(|e| e.id == id && e.active(now_ms) && !e.extended())
             .ok_or(stale)?;
         if full || bucket.iter().filter(reserved).count() >= MAX_VARIANTS - 1 {
-            return Err("witness isolation extension limit reached");
+            return Err(WitnessExtensionError::LimitReached);
         }
         let entry = &mut bucket[slot];
         entry.expires_at_ms = expires_at_ms;
@@ -615,13 +650,17 @@ mod tests {
             fw.record_witness_timeout(&sample(nonce, index), WitnessPhase::Proposal, now)
                 .unwrap()
         };
-        let extend = |lease: &WitnessBan, now| fw.extend_witness_ban(&lease.tx_hash, lease.id, now);
+        let extend =
+            |lease: &WitnessBan, now| fw.try_extend_witness_ban(&lease.tx_hash, lease.id, now);
         let mut approvals = Vec::new();
         for i in 0..MAX_VARIANTS - 1 {
             approvals.push(extend(&add(0, i as u8, 10), 10).unwrap());
         }
         let fourth = add(0, 3, 10);
-        assert!(extend(&fourth, 10).is_err());
+        assert_eq!(
+            extend(&fourth, 10),
+            Err(WitnessExtensionError::LimitReached)
+        );
         let fifth = add(0, 4, 11);
         assert!(fw.check_transaction(&sample(0, 3), 11).is_none());
         assert!(fw.check_transaction(&sample(0, 4), 11).is_some());
@@ -631,7 +670,7 @@ mod tests {
             nonce += 1;
         }
         let extra = add(nonce, 0, 11);
-        assert!(extend(&extra, 11).is_err());
+        assert_eq!(extend(&extra, 11), Err(WitnessExtensionError::LimitReached));
         // Replace all automatic slots close to expiry of the manual records,
         // when the manual deadlines would otherwise be the first evicted.
         let now = approvals[0].expires_at_ms - 1;

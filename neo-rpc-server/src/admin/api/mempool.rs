@@ -14,6 +14,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use neo_primitives::{UInt256, VerifyResult, time_provider::unix_millis};
+use neo_system::mempool::tx_firewall::WitnessExtensionError;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -224,7 +225,27 @@ enum Outcome {
     Submitted(tokio::sync::oneshot::Receiver<neo_execution::ledger::RelayOutcome>),
 }
 
-fn apply(pool: &AdminMempool, hash: UInt256, review: Review) -> Result<Outcome, &'static str> {
+enum ReviewConflict {
+    Message(&'static str),
+    Extension(WitnessExtensionError),
+}
+
+impl From<&'static str> for ReviewConflict {
+    fn from(message: &'static str) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl ReviewConflict {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Message(message) => message,
+            Self::Extension(error) => error.message(),
+        }
+    }
+}
+
+fn apply(pool: &AdminMempool, hash: UInt256, review: Review) -> Result<Outcome, ReviewConflict> {
     let system = &pool.system;
     let handle = system.mempool();
     let check = |locked: &mut neo_system::mempool::MemoryPool| {
@@ -265,14 +286,17 @@ fn apply(pool: &AdminMempool, hash: UInt256, review: Review) -> Result<Outcome, 
             system
                 .release_held_transaction(&hash, id)
                 .map(Outcome::Submitted)
+                .map_err(ReviewConflict::Message)
         }
         Decision::Recheck {} => system
             .recheck_unverified_transaction(&hash, check)
-            .map(Outcome::Submitted),
+            .map(Outcome::Submitted)
+            .map_err(ReviewConflict::Message),
         Decision::ExtendWitnessBan { id, .. } => {
             let record = system
                 .tx_firewall()
-                .extend_witness_ban(&hash, id, unix_millis())?;
+                .try_extend_witness_ban(&hash, id, unix_millis())
+                .map_err(ReviewConflict::Extension)?;
             Ok(Outcome::Done(json!({
                 "outcome":"witness_ban_extended","id":id.to_string(),
                 "record":witness_row(&record),
@@ -284,7 +308,7 @@ fn apply(pool: &AdminMempool, hash: UInt256, review: Review) -> Result<Outcome, 
                 .tx_firewall()
                 .release_witness_ban(&hash, id, unix_millis())
             {
-                return Err("witness isolation changed or expired");
+                return Err("witness isolation changed or expired".into());
             }
             Ok(Outcome::Done(
                 json!({"outcome":"witness_ban_released","id":id.to_string()}),
@@ -297,18 +321,18 @@ fn apply(pool: &AdminMempool, hash: UInt256, review: Review) -> Result<Outcome, 
             let mut locked = checked_pool()?;
             let now = unix_millis();
             let Some((tx, verified)) = locked.try_get_with_verified(&hash) else {
-                return Err("transaction left the pool");
+                return Err("transaction left the pool".into());
             };
             if !locked
                 .quarantine_metadata(&hash, now)
                 .is_some_and(|q| q.created_at_unix_ms == created_at_ms && q.episode == episode)
             {
-                return Err("quarantine has changed or expired");
+                return Err("quarantine has changed or expired".into());
             }
             if tx.valid_until_block() <= system.current_block_index()
                 || system.tx_firewall().check_transaction(&tx, now).is_some()
             {
-                return Err("transaction has expired or a separate policy still applies");
+                return Err("transaction has expired or a separate policy still applies".into());
             }
             locked.release_quarantine(&hash);
             Ok(Outcome::Done(
@@ -399,7 +423,15 @@ async fn review(
     tracing::info!(target:"neo::admin::audit", source=?grant.source, %hash, action, "operator requested local mempool review");
     let mut report = match tokio::task::spawn_blocking(move || apply(&pool, hash, command)).await {
         Ok(Ok(outcome)) => admission_report(outcome, hash).await,
-        Ok(Err(msg)) => return error(StatusCode::CONFLICT, msg),
+        Ok(Err(ReviewConflict::Extension(reason @ WitnessExtensionError::LimitReached))) => {
+            // The reviewed lease is still valid. Keep release available in the console.
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(json!({"error":reason.message(),"reason":"witness_extension_limit"})),
+            )
+                .into_response();
+        }
+        Ok(Err(conflict)) => return error(StatusCode::CONFLICT, conflict.message()),
         Err(_) => return offline(),
     };
     report["hash"] = json!(hash.to_string());

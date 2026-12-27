@@ -2669,6 +2669,49 @@ for (const lang of ['zh','en']) {
   });
 }
 
+for (const lang of ['zh','en']) {
+  test(lang+' witness extension limit preserves the draft and permits explicit release',async()=>{
+    const {ui,ban,panel,url,list}=await witnessExtension(lang);
+    const form={elements:{reason:{value:'operator review'}}};
+    const act=value=>ui.event('submit','#review',form,{submitter:{value}});
+    const transport=open('base',lang,undefined,async()=>({
+      ok:false,status:409,headers:{get:key=>key==='content-type'?'application/json':null},
+      json:async()=>({error:'quota',reason:'witness_extension_limit'}),
+    }));
+    const path='/mempool/review';
+    ui.replies.set(path,transport.request(path,'POST',{}));
+    await act('extend_witness_ban');
+    assert.equal(ui.changes.length,1);
+    assert.equal(ui.notices.length,0);
+    assert.equal(panel.hidden,false);
+    assert.notEqual(ui.element('#review fieldset').disabled,true);
+    assert.match(ui.element('#review-update').innerHTML,lang==='zh'?/延长名额已满/:/extension limit/i);
+    assert.equal(form.elements.reason.value,'operator review');
+    ui.replies.set(path,{outcome:'witness_ban_released',hash:ban.tx_hash,id:ban.id,local_only:true});
+    ui.replies.set(url,{...list,items:[],filtered:0});
+    await act('release_witness_ban');
+    assert.equal(ui.changes.length,2);
+    assert.equal(ui.changes[1].body.reason,'operator review');
+    assert.equal(ui.changes[1].body.decision.id,ban.id);
+    assert.equal(ui.changes[1].options.sensitive,true);
+    assert.equal(panel.hidden,true);
+  });
+}
+
+test('a late witness extension limit cannot revive an expired decision',async()=>{
+  const {ui,submit}=await witnessExtension();
+  let reject;
+  ui.replies.set('/mempool/review',new Promise((_,fail)=>{reject=fail;}));
+  const pending=submit();
+  ui.advance(59000);
+  reject(Object.assign(new Error('quota'),{status:409,reason:'witness_extension_limit'}));
+  await pending;
+  assert.match(ui.element('#review-update').innerHTML,/changed or expired/);
+  assert.equal(ui.element('#review fieldset').disabled,true);
+  await submit();
+  assert.equal(ui.changes.length,1);
+});
+
 test('witness extension confirmation expires or stops on record replacement',async()=>{
   for (const replaced of [true,false]) {
     const {ui,page,ban,url,list,result,submit}=await witnessExtension();
