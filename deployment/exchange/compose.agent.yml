@@ -1,0 +1,76 @@
+# Optional read-only Agent access. Use with docker-compose.yml.
+# See docs/EXCHANGE_INTEGRATION.md for token ownership and one-shot commands.
+x-agent-command: &agent-command
+  - --role
+  - exchange
+  - --rpc-pass-file
+  - /run/secrets/rpc_pass
+  - --agent
+  - --agent-token-file
+  - /run/secrets/agent.token
+
+x-read-only-file: &file
+  type: bind
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-client: &client
+  profiles: [agent-tools]
+  image: python:3.13-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  working_dir: /client
+  entrypoint: [python3, -B]
+  command: [agent_monitor.py, --help]
+
+services:
+  neo-exchange-a:
+    command: *agent-command
+    volumes:
+      - &token-a
+        <<: *file
+        source: ./secrets/agent-a.token
+        target: /run/secrets/agent.token
+
+  neo-exchange-b:
+    command: *agent-command
+    volumes:
+      - &token-b
+        <<: *file
+        source: ./secrets/agent-b.token
+        target: /run/secrets/agent.token
+
+  agent-a:
+    <<: *client
+    network_mode: service:neo-exchange-a
+    volumes:
+      - *token-a
+      - &monitor
+        <<: *file
+        source: ../../scripts/agent_monitor.py
+        target: /client/agent_monitor.py
+      - &receipt
+        <<: *file
+        source: ../../scripts/agent_receipt.py
+        target: /client/agent_receipt.py
+      - &scan
+        <<: *file
+        source: ../../scripts/agent_scan.py
+        target: /client/agent_scan.py
+      - &outbox
+        <<: *file
+        source: ../../scripts/agent_outbox.py
+        target: /client/agent_outbox.py
+
+  agent-b:
+    <<: *client
+    network_mode: service:neo-exchange-b
+    volumes:
+      - *token-b
+      - *monitor
+      - *receipt
+      - *scan
+      - *outbox

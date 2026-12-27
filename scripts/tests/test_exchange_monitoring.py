@@ -25,6 +25,45 @@ class ExchangeMonitoring(unittest.TestCase):
         self.nodes = load("docker-compose.yml")["services"]
         self.monitor = load("compose.monitoring.yml")["services"]
 
+    def test_agent_clients_stay_on_their_gateway_loopback(self):
+        agents = load("compose.agent.yml")["services"]
+        self.assertEqual(set(agents), {"neo-exchange-a", "neo-exchange-b", "agent-a", "agent-b"})
+        clients = ("monitor", "receipt", "scan", "outbox")
+        for label in ("a", "b"):
+            name = "neo-exchange-" + label
+            gateway = agents[name]
+            self.assertEqual(set(gateway), {"command", "volumes"})
+            self.assertNotIn("--agent", self.nodes[name]["command"])
+            self.assertEqual(gateway["command"], self.nodes[name]["command"] + [
+                "--agent", "--agent-token-file", "/run/secrets/agent.token",
+            ])
+            self.assertFalse(any(port.endswith(":49342") for port in self.nodes[name]["ports"]))
+            client = agents["agent-" + label]
+            self.assertEqual(client["network_mode"], "service:" + name)
+            self.assertEqual(client["profiles"], ["agent-tools"])
+            self.assertEqual(client["user"], "10001:10001")
+            self.assertEqual(client["entrypoint"], ["python3", "-B"])
+            self.assertTrue(client["read_only"])
+            self.assertEqual(client["cap_drop"], ["ALL"])
+            self.assertNotIn("ports", client)
+            self.assertNotIn("networks", client)
+            self.assertNotIn("environment", client)
+            credential, = gateway["volumes"]
+            self.assertEqual(credential["source"], f"./secrets/agent-{label}.token")
+            self.assertEqual(credential["target"], "/run/secrets/agent.token")
+            self.assertIn(credential, client["volumes"])
+            for bind in client["volumes"]:
+                self.assertEqual(bind["type"], "bind")
+                self.assertTrue(bind["read_only"])
+                self.assertFalse(bind["bind"]["create_host_path"])
+            code = {bind["source"]: bind["target"] for bind in client["volumes"] if bind != credential}
+            self.assertEqual(len(client["volumes"]), len(clients) + 1)
+            self.assertEqual(code, {f"../../scripts/agent_{key}.py": f"/client/agent_{key}.py"
+                                    for key in clients})
+            self.assertEqual(client["working_dir"], "/client")
+            for path in code:
+                self.assertTrue((EXCHANGE / path).is_file())
+
     def test_additive_loopback_only_and_separate_credentials(self):
         self.assertEqual(set(self.monitor), {"prometheus", "grafana"})
         self.assertEqual(self.monitor["prometheus"]["ports"], ["127.0.0.1:9092:9090"])
