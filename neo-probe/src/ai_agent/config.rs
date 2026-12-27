@@ -4,7 +4,7 @@
 //! diagnostics runtime and the detached-probe controller can bind them without
 //! depending on the assembly layer. No node or Neo protocol types are involved.
 
-use crate::ai_agent::{CredentialEnv, ProviderKind, RuntimeLimits};
+use crate::ai_agent::{CredentialEnv, HttpProviderConfig, ProviderKind, RuntimeLimits};
 use serde::Deserialize;
 use url::Url;
 
@@ -22,6 +22,17 @@ pub struct ModelProviderSection {
     pub credential_env: Option<CredentialEnv>,
     /// Timeout, concurrency, retry, budget and circuit-breaker limits.
     pub limits: RuntimeLimits,
+}
+
+impl From<&ModelProviderSection> for HttpProviderConfig {
+    fn from(section: &ModelProviderSection) -> Self {
+        Self {
+            endpoint: section.endpoint.clone(),
+            model: section.model.clone(),
+            credential_env: section.credential_env.clone(),
+            limits: section.limits,
+        }
+    }
 }
 
 /// Capability-limited node diagnostics and bounded auto-action settings.
@@ -98,6 +109,28 @@ pub struct DiagnosticsSection {
     pub restricted_probe_memory_limit_bytes: u64,
     /// Maximum request or response frame size.
     pub restricted_probe_frame_limit_bytes: usize,
+}
+
+impl DiagnosticsSection {
+    /// Check an enabled worker before opening its audit files, reading credential
+    /// values or building a provider client. Disabled profiles may be staged.
+    pub fn validate_worker(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.evidence_queue_capacity == 0 {
+            anyhow::bail!("diagnostics evidence queue capacity must be non-zero");
+        }
+        if !self.audit_enabled || self.audit_path.trim().is_empty() {
+            anyhow::bail!("enabled diagnostics require audit_enabled and a non-empty audit_path");
+        }
+        if let Some(provider) = &self.model_provider {
+            HttpProviderConfig::from(provider)
+                .validate_for(provider.kind)
+                .map_err(|error| anyhow::anyhow!("invalid diagnostics model provider: {error}"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Default for DiagnosticsSection {

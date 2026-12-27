@@ -52,8 +52,7 @@ pub struct RuntimeInner {
     pub base_sampling_interval_ms: u64,
     pub sampling_changed: Notify,
     /// Whether an enabled runtime also started with a configured model
-    /// provider. Purely informational for operator status reporting; the
-    /// provider itself stays on the scheduled worker path.
+    /// provider. The advisory review path shares the same governed provider.
     pub model_provider_configured: bool,
     /// Configured built-in model provider handle for OODA fallback proposals.
     pub(crate) model_provider: Option<Arc<NodeModelProvider>>,
@@ -142,12 +141,7 @@ pub fn build_model_provider(
     let Some(section) = section else {
         return Ok(NodeModelProvider::Unavailable);
     };
-    let config = HttpProviderConfig {
-        endpoint: section.endpoint.clone(),
-        model: section.model.clone(),
-        credential_env: section.credential_env.clone(),
-        limits: section.limits,
-    };
+    let config = HttpProviderConfig::from(section);
     match section.kind {
         ProviderKind::OpenAiCompatible => {
             OpenAiCompatibleProvider::new(config).map(NodeModelProvider::OpenAiCompatible)
@@ -178,25 +172,37 @@ pub enum WorkerEvent {
     ProbeCompletionsClosed,
     Closed,
 }
+
+impl DiagnosticsSection {
+    /// Settings applied to the local pool, including bounds that stay in
+    /// effect when automatic quarantine is disabled.
+    #[must_use]
+    pub fn quarantine_config(&self) -> QuarantineConfig {
+        QuarantineConfig {
+            automatic_enabled: self.enabled
+                && !self.kill_switch
+                && !self.observe_only
+                && self.allow_transaction_quarantine,
+            max_entries: self.quarantine_max_entries,
+            max_ttl_ms: self.quarantine_ttl_ms,
+            selection_scan_budget: self.proposal_scan_budget,
+        }
+    }
+}
+
 impl AiAgentRuntime {
     /// Creates and initializes a diagnostics runtime backed by `host` and `section` configuration.
     pub fn new_with_host(section: &DiagnosticsSection, host: RuntimeHost) -> anyhow::Result<Self> {
-        let config = RuntimeConfig::from(section);
-        if config.enabled && config.evidence_queue_capacity == 0 {
-            anyhow::bail!("diagnostics evidence queue capacity must be non-zero");
-        }
+        section.validate_worker()?;
         let audit: Arc<dyn AuditLog> =
-            if config.enabled {
-                if !section.audit_enabled || section.audit_path.trim().is_empty() {
-                    anyhow::bail!("enabled diagnostics require a durable audit path");
-                }
+            if section.enabled {
                 Arc::new(FileAuditLog::open(&section.audit_path).map_err(|error| {
                     anyhow::anyhow!("failed to open diagnostics audit: {error}")
                 })?)
             } else {
                 Arc::new(MemoryAuditLog::default())
             };
-        let action_store = if config.enabled {
+        let action_store = if section.enabled {
             let path = format!("{}.actions", section.audit_path);
             Some(Arc::new(DurableActionStore::open(path).map_err(
                 |error| anyhow::anyhow!("failed to open diagnostics action store: {error}"),
@@ -366,6 +372,16 @@ impl AiAgentRuntime {
             return EvidenceSubmitResult::Disabled;
         }
         let local_height = self.inner.host.chain.current_block_index();
+        // The tip may advance between the actor's sample and this export.
+        // Older producers omit the signing height.
+        if let Some(signing_height) = fields.get("signing_height") {
+            let Some(next) = local_height.checked_add(1) else {
+                return EvidenceSubmitResult::Invalid;
+            };
+            if signing_height.as_u64() != Some(u64::from(next)) {
+                return EvidenceSubmitResult::Invalid;
+            }
+        }
         fields.insert("local_height".to_string(), json!(local_height));
         fields.insert(
             "last_progress_unix_ms".to_string(),
@@ -408,18 +424,7 @@ impl AiAgentRuntime {
         self.inner
             .host
             .mempool
-            .configure(
-                QuarantineConfig {
-                    automatic_enabled: section.enabled
-                        && !section.kill_switch
-                        && !section.observe_only
-                        && section.allow_transaction_quarantine,
-                    max_entries: section.quarantine_max_entries,
-                    max_ttl_ms: section.quarantine_ttl_ms,
-                    selection_scan_budget: section.proposal_scan_budget,
-                },
-                unix_time_ms(),
-            )
+            .configure(section.quarantine_config(), unix_time_ms())
             .map_err(|error| anyhow::anyhow!(error))
     }
 

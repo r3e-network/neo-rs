@@ -171,6 +171,10 @@ pub struct HttpProviderConfig {
 }
 
 impl HttpProviderConfig {
+    pub(super) fn validate_for(&self, kind: ProviderKind) -> Result<(), ProviderError> {
+        self.validate(kind != ProviderKind::Ollama)
+    }
+
     /// Validates model name, endpoint scheme/credentials, required credential ref, and limits.
     pub fn validate(&self, credential_required: bool) -> Result<(), ProviderError> {
         if self.model.trim().is_empty() || self.model.len() > 256 {
@@ -526,7 +530,7 @@ struct HttpTransport {
 
 impl HttpTransport {
     fn new(kind: ProviderKind, config: HttpProviderConfig) -> Result<Self, ProviderError> {
-        config.validate(kind != ProviderKind::Ollama)?;
+        config.validate_for(kind)?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .dns_resolver(Arc::new(ImdsGuardDnsResolver))

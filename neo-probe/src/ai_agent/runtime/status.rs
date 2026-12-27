@@ -386,6 +386,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_snapshot_rejects_mismatched_or_malformed_signing_height() {
+        let runtime = runtime(&enabled_section(), host(10, None));
+        let mut fields = BTreeMap::from([
+            ("view".to_string(), json!(2)),
+            ("active_validators".to_string(), json!(4)),
+            ("expected_validators".to_string(), json!(7)),
+        ]);
+        for height in [
+            json!(10),
+            json!(12),
+            json!(-1),
+            json!(11.0),
+            json!("11"),
+            json!(null),
+            json!(u64::MAX),
+        ] {
+            fields.insert("signing_height".to_string(), height);
+            assert_eq!(
+                runtime.try_export_consensus_snapshot(fields.clone()),
+                EvidenceSubmitResult::Invalid,
+                "{fields:?}"
+            );
+        }
+        assert_eq!(runtime.status().evidence_queue.enqueued, 0);
+
+        fields.insert("signing_height".to_string(), json!(11));
+        assert_eq!(
+            runtime.try_export_consensus_snapshot(fields),
+            EvidenceSubmitResult::Enqueued
+        );
+        wait_for_consensus_record(&runtime).await;
+        assert_eq!(
+            runtime.fresh_consensus_context(10, unix_time_ms()),
+            Some((2, 4, 7))
+        );
+        let registry = runtime.inner.registry.lock();
+        let record = registry
+            .records
+            .values()
+            .find(|record| record.kind == EvidenceKind::ConsensusState)
+            .unwrap();
+        assert_eq!(record.item.fields()["signing_height"], 11);
+        assert_eq!(record.item.fields()["local_height"], 10);
+    }
+
+    #[tokio::test]
+    async fn live_snapshot_signing_height_checks_overflow_only_when_present() {
+        let fields = |height| BTreeMap::from([("signing_height".to_string(), height)]);
+        let penultimate = runtime(&enabled_section(), host(u32::MAX - 1, None));
+        assert_eq!(
+            penultimate.try_export_consensus_snapshot(fields(json!(u32::MAX))),
+            EvidenceSubmitResult::Enqueued
+        );
+        let last = runtime(&enabled_section(), host(u32::MAX, None));
+        for height in [
+            json!(0),
+            json!(u32::MAX),
+            json!(u64::from(u32::MAX) + 1),
+            json!(null),
+        ] {
+            assert_eq!(
+                last.try_export_consensus_snapshot(fields(height)),
+                EvidenceSubmitResult::Invalid
+            );
+        }
+        assert_eq!(last.status().evidence_queue.enqueued, 0);
+        assert_eq!(
+            last.try_export_consensus_snapshot(BTreeMap::new()),
+            EvidenceSubmitResult::Enqueued
+        );
+    }
+
+    #[tokio::test]
     async fn live_snapshot_requires_fresh_connected_peers() {
         let now = unix_time_ms();
         let ttl = enabled_section().event_freshness_ms;
