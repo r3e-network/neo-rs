@@ -13,6 +13,8 @@ use neo_system::{
 use neo_vm::{BinarySerializer, ExecutionEngineLimits, OpCode};
 use std::time::Duration;
 
+mod read_delay;
+
 const TEST_NETWORK: u32 = 99_102_618;
 
 thread_local! {
