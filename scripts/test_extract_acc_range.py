@@ -14,8 +14,9 @@ SCRIPT = Path(__file__).with_name("extract-acc-range.py")
 
 class IndexedAccExtractionTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=Path(__file__).parents[1] / "data")
-        self.root = Path(self.temporary.name)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
         self.acc = self.root / "test.acc"
         self.blocks = [b"genesis", b"block-one", b"block-two", b"block-three"]
         with self.acc.open("wb") as stream:
@@ -23,9 +24,6 @@ class IndexedAccExtractionTests(unittest.TestCase):
             for block in self.blocks:
                 stream.write(struct.pack("<I", len(block)))
                 stream.write(block)
-
-    def tearDown(self):
-        self.temporary.cleanup()
 
     def extract(self, start, end, expected_success=True):
         output = self.root / f"out-{start}-{end}"
