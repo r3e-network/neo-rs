@@ -16,6 +16,7 @@ const actions = {
   hold_until_expiry:t('禁止至交易到期','Hold until expiry'),
   recheck:t('重新验证','Recheck'), clear_quarantine:t('解除自动隔离','Clear quarantine'),
   release_witness_ban:t('解除见证隔离','Release witness isolation'),
+  extend_witness_ban:t('延长本机隔离至 15 分钟','Extend local isolation to 15 minutes'),
 };
 const stages = {
   admission:t('入池验证','Admission'), reverification:t('池内复验','Reverification'),
@@ -25,6 +26,12 @@ const digestLabel = t('见证摘要','Witness digest'), stageLabel = t('验证�
 const hitsLabel = t('本机命中次数','Local hits'), expiresLabel = t('隔离截止','Expires');
 const releaseHint = t('只解除本机这一次见证隔离，不会重新入池。后续提交仍需正常验证。',
   'Clear only this local isolation. This will not resubmit the transaction. Future submissions still require normal verification.');
+const extensionSeconds = 900;
+const extensionHint = t('仅在本机隔离这个见证版本，自批准起 15 分钟，重启即清。超时不代表交易无效，解除后仍须正常验证，不能强制通过。',
+  'Isolate only this signed version locally for 15 minutes from approval. Restart clears the isolation. A timeout does not mean the transaction is invalid. Release cannot bypass verification.');
+const extended = item => item.expires_at_ms - item.created_at_ms > 60_000;
+const witnessExpiry = item => when(item.expires_at_ms / 1000) +
+  (extended(item) ? ' ' + badge(t('已人工延长','Manually extended'),'warn') : '');
 const status = tx => badge(filters[tx.status],tx.status === 'verified' ? 'ok' :
   tx.status === 'held' ? 'err' : 'warn',tx.status === 'verified' ? '' : 'warn');
 const fee = t('网络费 (GAS)','Network fee (GAS)'), hashLabel = t('交易哈希','Transaction hash');
@@ -53,7 +60,7 @@ function witnessTable(items, selected) {
     return `<tr class="${item.id === selected ? 'selected' : ''}" data-ban="${id}">
       <td><button type="button" class="plain hash" title="${esc(item.tx_hash)}" data-ban="${id}">${short(item.tx_hash,14)}</button></td>
       <td><code title="${esc(item.witness_digest)}">${short(item.witness_digest,11)}</code></td>
-      <td>${stages[item.stage]}</td><td>${fmt(item.hits)}</td><td>${when(item.expires_at_ms / 1000)}</td></tr>`;
+      <td>${stages[item.stage]}</td><td>${fmt(item.hits)}</td><td>${witnessExpiry(item)}</td></tr>`;
   }), t('没有符合条件的见证隔离记录','No matching witness isolations'));
 }
 
@@ -126,7 +133,7 @@ function evidence(tx) {
       note(t('按脚本格式识别，实际执行结果以链上记录为准。','Parsed from the script. Verify execution against chain records.')) : '') + '</details>';
 }
 
-function reviewForm(tx) {
+function reviewForm(tx, record) {
   // A timeout record has no transaction body to hold or resubmit.
   const main = !tx ? 'release_witness_ban' : tx.hold ? 'release' :
     tx.quarantine ? 'clear_quarantine' : tx.verified ? null : 'recheck';
@@ -138,8 +145,11 @@ function reviewForm(tx) {
     ${!allowHold ? '' : `<label class="number">${t('暂扣时长','Hold time')}
       ${select('seconds',[[30,t('30 秒','30 s')],[60,t('1 分钟','1 min')],[300,t('5 分钟','5 min')],[900,t('15 分钟','15 min')],['expiry',t('至交易到期','Until expiry')]],300)}</label>`}
     <fieldset class="actions">${main ? `<button class="primary" type="submit" value="${main}">${actions[main]}</button>` : ''}
+      ${record && !extended(record) ? `<button class="danger" type="submit" value="extend_witness_ban">${actions.extend_witness_ban}</button>` : ''}
       ${!allowHold ? '' : `<button class="danger" type="submit" value="hold">${actions.hold}</button>`}</fieldset>
-    <small>${!tx ? releaseHint : t('只影响本节点。重启会清除暂扣，到期后不自动重提。','Local only. Restart clears holds. Expired holds are not resubmitted.')}</small>
+    <small>${record ? t('每条记录只能延长一次，重启即清。解除隔离不会重新提交交易。',
+      'Each isolation can be extended once. Restart clears it. Release does not resubmit the transaction.') :
+      t('只影响本节点。重启会清除暂扣，到期后不自动重提。','Local only. Restart clears holds. Expired holds are not resubmitted.')}</small>
   </form>`;
 }
 
@@ -151,10 +161,20 @@ function witnessIdentity(item) {
 function witnessInspector(item) {
   return `<header><h2 tabindex="-1">${filters.witness_bans}</h2>${iconBtn('close',t('关闭','Close'),'data-dismiss')}</header>
     ${pairs([...witnessIdentity(item),[t('开始时间','Started'),when(item.created_at_ms / 1000)],
-      [expiresLabel,when(item.expires_at_ms / 1000)],[hitsLabel,`<span id="ban-hits">${fmt(item.hits)}</span>`]])}
+      [expiresLabel,witnessExpiry(item)],[hitsLabel,`<span id="ban-hits">${fmt(item.hits)}</span>`]])}
     ${note(t('本机验证超时不代表恶意。仅拦截相同交易的相同见证版本，同哈希的其他签名仍可正常验证。',
       'A local timeout does not establish malicious intent. Only this signed version is isolated. Other signatures for the same hash can still be verified.'))}
-    ${reviewForm(null)}`;
+    ${reviewForm(null,item)}`;
+}
+
+function renewedWitness(record, next) {
+  if (!next || typeof next.id !== 'string' || !/^\d+$/.test(next.id) || next.id === record.id ||
+      ['tx_hash','witness_digest','stage','created_at_ms'].some(key => next[key] !== record[key]) ||
+      !Number.isSafeInteger(next.hits) || next.hits < record.hits ||
+      !Number.isSafeInteger(next.expires_at_ms)) return false;
+  // The server starts the new lease at approval, while the old lease is live.
+  const approved = next.expires_at_ms - extensionSeconds * 1000;
+  return approved >= record.created_at_ms && approved < record.expires_at_ms;
 }
 
 function simulation(report) {
@@ -512,28 +532,35 @@ export function pool(root,arg) {
     output.innerHTML = priorities(result,item);
     output.scrollIntoView({block:'nearest'});
   });
-  async function releaseBan(record, reason) {
+  async function reviewBan(record, reason, action) {
     if (!currentBan(record)) return;
-    const action = 'release_witness_ban';
+    const extend = action === 'extend_witness_ban';
+    if (extend && extended(record)) return;
     const decision = {action,id:record.id};
+    if (extend) decision.seconds = extensionSeconds;
     let result;
     try {
       result = await change('/mempool/review',{hash:record.tx_hash,reason,decision},{
         title:actions[action],label:actions[action],danger:true,sensitive:true,
         stillCurrent:() => currentBan(record),
-        confirm:pairs([...witnessIdentity(record),[t('原因','Reason'),esc(reason)]]) + note(releaseHint,'warn'),
+        confirm:pairs([...witnessIdentity(record),[t('原因','Reason'),esc(reason)]]) +
+          note(extend ? extensionHint : releaseHint,'warn'),
       });
     } catch (error) {
       if (error.status === 409) expireBan(record);
       throw error;
     }
     if (!root.isConnected) return;
-    if (result.outcome !== 'witness_ban_released' || result.hash !== record.tx_hash ||
-        result.id !== record.id || result.local_only !== true) {
+    const outcome = extend ? 'witness_ban_extended' : 'witness_ban_released';
+    if (result?.outcome !== outcome || result.hash !== record.tx_hash ||
+        result.id !== record.id || result.local_only !== true ||
+        (extend && (result.action !== action || !renewedWitness(record,result.record)))) {
       expireBan(record);
-      throw new Error(t('解除结果未知，请重新核对本机记录。','Release outcome unknown. Check the local records again.'));
+      throw new Error(extend ? t('延长结果未知，请重新核对本机记录。','Extension outcome unknown. Check the local records again.') :
+        t('解除结果未知，请重新核对本机记录。','Release outcome unknown. Check the local records again.'));
     }
-    toast(t('本机见证隔离已解除，未重新提交交易。','Local isolation cleared. No transaction was resubmitted.'));
+    toast(extend ? t('该见证版本的本机隔离已延长至 15 分钟。','Local isolation of this signed version extended to 15 minutes.') :
+      t('本机见证隔离已解除，未重新提交交易。','Local isolation cleared. No transaction was resubmitted.'));
     if (record === ban) dismiss();
     await list();
   }
@@ -546,10 +573,11 @@ export function pool(root,arg) {
     if (!reason || new TextEncoder().encode(reason).length > 256) {
       throw new Error(t('请提供 1 到 256 字节的单行原因。','Provide a single-line reason of 1 to 256 bytes.'));
     }
-    if (ban) {
-      if (button === 'release_witness_ban') await releaseBan(ban,reason);
+    if (button === 'release_witness_ban' || button === 'extend_witness_ban') {
+      if (ban) await reviewBan(ban,reason,button);
       return;
     }
+    if (ban) return;
     const untilExpiry = button === 'hold' && form.elements.seconds.value === 'expiry';
     const action = untilExpiry ? 'hold_until_expiry' : button;
     const decision = { action };

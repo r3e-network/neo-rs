@@ -234,6 +234,96 @@ async fn witness_release_preserves_operator_hold_and_proposal_quarantine() {
     system.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn witness_extension_requires_a_current_record_and_rotates_its_id_once() {
+    let system = test_system();
+    let key = fund(&system);
+    let app = router(&system, None).await;
+    let tx = build_signed_transaction(system.settings(), &key, 1, 0);
+    let hash = tx.hash().to_string();
+    let fw = system.tx_firewall();
+    let record = |when| {
+        fw.record_witness_timeout(&tx, WitnessPhase::Reverification, when)
+            .unwrap()
+    };
+    let extend = |id: u64| json!({"action":"extend_witness_ban","id":id.to_string(),"seconds":900});
+    let release = |id: u64| json!({"action":"release_witness_ban","id":id.to_string()});
+    let expired = record(unix_millis() - WITNESS_BAN_TTL_MS);
+    assert_eq!(
+        review(&hash, extend(expired.id)).reply(&app).await.status(),
+        409
+    );
+    let old = record(unix_millis());
+    let other = build_signed_transaction(system.settings(), &key, 2, 0);
+    assert_eq!(
+        review(&other.hash().to_string(), extend(old.id))
+            .reply(&app)
+            .await
+            .status(),
+        409
+    );
+    for (field, value) in [
+        ("seconds", json!(899)),
+        ("seconds", json!(901)),
+        ("seconds", json!(null)),
+        ("id", json!(old.id)),
+        ("id", json!("01")),
+        ("force", json!(true)),
+    ] {
+        let mut bad = extend(old.id);
+        bad[field] = value;
+        assert_eq!(review(&hash, bad).reply(&app).await.status(), 400);
+    }
+    let mut body = json!({"hash":hash,"reason":"local review","decision":extend(old.id),"review_revision":"1".repeat(64)});
+    assert_eq!(
+        read("/api/mempool/review")
+            .method("POST")
+            .json(&body)
+            .reply(&app)
+            .await
+            .status(),
+        400
+    );
+    body.as_object_mut().unwrap().remove("review_revision");
+    let (cookie, info) = sign_in(&app).await;
+    let change = || {
+        browser("/api/mempool/review", "POST")
+            .header("cookie", &cookie)
+            .json(&body)
+    };
+    assert_eq!(change().reply(&app).await.status(), 403);
+    assert_eq!(fw.witness_bans(unix_millis()), vec![old.clone()]);
+    assert!(fw.check_transaction(&tx, unix_millis()).is_some());
+    let before = unix_millis();
+    let result = ok(
+        change().header("x-neo-csrf", info["csrf"].as_str().unwrap()),
+        &app,
+    )
+    .await;
+    let after = unix_millis();
+    let current = fw.witness_bans(after).pop().unwrap();
+    assert_ne!(current.id, old.id);
+    assert!((before + 900_000..=after + 900_000).contains(&current.expires_at_ms));
+    assert_eq!(
+        result,
+        json!({
+            "outcome":"witness_ban_extended","id":old.id.to_string(),
+            "action":"extend_witness_ban","hash":hash,"local_only":true,
+            "record":{"id":current.id.to_string(),"tx_hash":hash,
+                "witness_digest":old.witness_digest,"stage":"reverification","hits":1,
+                "created_at_ms":old.created_at_ms,"expires_at_ms":current.expires_at_ms}
+        })
+    );
+    for stale in [release(old.id), extend(old.id), extend(current.id)] {
+        assert_eq!(review(&hash, stale).reply(&app).await.status(), 409);
+    }
+    assert_eq!(fw.witness_bans(unix_millis()), vec![current.clone()]);
+    ok(review(&hash, release(current.id)), &app).await;
+    assert_eq!(fw.witness_ban_count(unix_millis()), 0);
+    assert_eq!(system.mempool().lock().count(), 0);
+    system.shutdown().await.unwrap();
+}
+
 #[cfg(feature = "mcp")]
 #[tokio::test]
 async fn agent_can_only_see_the_aggregate_timeout_count() {
@@ -265,11 +355,9 @@ async fn agent_can_only_see_the_aggregate_timeout_count() {
         ] {
             assert!(list(args).await.is_err());
         }
-        assert!(
-            agent
-                .resolve_enabled(scope, "neo_release_witness_ban")
-                .is_none()
-        );
+        for method in ["neo_release_witness_ban", "neo_extend_witness_ban"] {
+            assert!(agent.resolve_enabled(scope, method).is_none());
+        }
     }
     assert_eq!(system.tx_firewall().witness_ban_count(unix_millis()), 1);
     system.shutdown().await.unwrap();

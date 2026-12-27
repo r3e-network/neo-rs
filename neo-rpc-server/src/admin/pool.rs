@@ -88,7 +88,7 @@ impl List {
     }
 }
 
-fn witness_row(ban: &WitnessBan) -> Value {
+pub(super) fn witness_row(ban: &WitnessBan) -> Value {
     json!({
         "id":ban.id.to_string(), "tx_hash":ban.tx_hash.to_string(),
         "witness_digest":ban.witness_digest, "stage":ban.stage,

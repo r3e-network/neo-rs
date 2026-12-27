@@ -84,9 +84,13 @@ neo-node --config lab/node.toml --web
    发送方上限显示采样时实际生效的限制。诊断摘要分别列出共识判定与同步情况，同步已追平仍需检查席位和轮次。
    填写原因并选择 **暂扣时长**，可设为 **至交易到期**。点击 **暂扣交易** 核对并确认。
    要放行，选 **解除暂扣并复验**，再核对入池结果。
-   对已隔离的交易先核实并 **解除自动隔离**。**重新验证** 仅适用于池内待验证交易。
+   池内交易有提案隔离标记时，先核实并 **解除自动隔离**。**重新验证** 仅适用于池内待验证交易。
    处置只影响本节点，无法强制打包。状态变化后点 **重新读取** 会清空草稿。
    暂扣到期或节点重启会清除暂扣，不会自动重提。详见[交易处置结果](#mempool-review)。
+   **交易池 → 见证超时** 单列本机隔离的签名版本。首次入池验证超时允许重试，同一版本在 60 秒内再次超时才隔离 60 秒。池内复验或提案验证耗尽完整单笔预算时可直接隔离。
+   核对交易哈希、见证摘要、阶段和隔离编号，填写原因，选择 **解除见证隔离** 或 **延长本机隔离至 15 分钟** 并确认。已绑定验证器时需输入新验证码。
+   每条记录只能延长一次，从批准时起算。本机同时最多保留 128 条人工延长记录，同一交易哈希最多 3 条。隔离到期或重启即清。
+   超时不能判定交易无效。解除后不自动重提，后续提交仍须正常验证。对这类记录，Agent 只能查[见证超时计数](#witness-timeouts)。
    **委员会待核** 是筛选提示。在详情中点 **解析委员会交易**，由本机复核当前委员、完整签名和试运行结果。
    交易所等角色也能这样审阅，不能从交易池补签。外部 Agent 可用[只读工具](AGENT_GUIDE.md#council-review)核对同一笔交易。
 7. 如需 [AI 交易分析](#optional-ai-review)，构建时添加 `--features ai-diagnostics`，
@@ -146,6 +150,9 @@ neo-node --config candidate/node.toml --wallet-password-file candidate/wallet.pa
 待命节点同步且符合下一高度的验证人资格后才参与共识，失去资格后回到待命。
 
 如果重启时一直显示“等待下一轮”，请在**角色与服务**或**系统集成**查看初次同步提示。出现 `1 / 2` 表示共识任务此时只看到 1 个同伴，至少需要 2 个。核对配置中的 P2P 端口和运行中的同伴，等待自动重试。高度改变或采样过期后，页面会移除旧提示。
+
+启用 dBFT 的 `consensus` 和 `candidate` 节点可在 **角色与服务 → 共识服务** 配置 **自动恢复 dBFT**，默认开启，保存后重启生效。关闭后仍监控心跳。停用 dBFT 会清除此偏好。
+**共识恢复** 显示本进程的心跳、上报高度、重连、恢复请求和任务重启次数。仅因同伴不足或高度停滞不会重启共识任务。恢复后请核对是否连续出块及下一高度的签名身份。
 
 切回观察模式前先确认其余验证人能继续出块。若启动参数显式加载钱包，观察模式无法通过校验，
 需在主机上同步撤销覆盖。观察设置重启后才生效，钱包和恢复记录会保留。
@@ -521,6 +528,21 @@ confirm **Attach to node** with a matching wallet. The UI submits
 credential. Signing depends on synchronization, validator election and
 key authorization. Keep only one active signer per key. These actions do
 not register or vote for a candidate. See [Node roles](NODE_ROLES.md).
+
+**Roles & services → Consensus → Automatic dBFT recovery** edits
+`auto_recover` in `[dbft]` for `consensus` or `candidate` with dBFT enabled.
+It defaults to on. Restart to apply changes. Turning it off keeps heartbeat
+monitoring but stops watchdog peer retries, recovery requests and worker
+restarts. Disabling dBFT clears the preference.
+
+**Consensus recovery** shows the optional `consensus_recovery` object from
+`GET /api/roles`. Check heartbeat age, the last reported committed height
+and its age, the last action and any retry delay. A peer shortage can
+trigger seed retries. A stalled validator with enough peers can request
+recovery. Neither condition alone restarts the worker. A heartbeat older
+than five seconds is stale. Check the worker logs if it stays unresponsive.
+Counts cover this process only. Verify new blocks and the next signing
+seat before declaring recovery.
 
 ## Operator actions
 
@@ -914,7 +936,8 @@ caused a stall.
 
 `GET /api/mempool?status=attention&offset=0&limit=25` accepts `q` for
 search, a page size of 1–100 and `status` of `all`, `verified`,
-`unverified`, `held`, `quarantined` or `attention`. Held transactions are
+`unverified`, `held`, `quarantined`, `attention` or the separate
+[`witness_bans` view](#witness-timeouts). Held transactions are
 outside the live pool and excluded from `counts.total`. An automatic
 quarantine can remain attached while a transaction is held. The
 `quarantined` filter includes both live and held copies with that label.
@@ -932,20 +955,12 @@ When a revision changes or the entry disappears, the console keeps the
 draft reason and disables actions. **Reload transaction** clears the
 draft and fetches the current state.
 
-The browser sends the reviewed revision to `review`, `simulate` and
-`advise`. A mismatched revision fails with HTTP 409 before the operation.
+For a queued transaction, the browser sends the reviewed revision to
+`review`, `simulate` and `advise`. A mismatch fails with HTTP 409 before the operation.
 An absent transaction can also produce HTTP 404. Clients omitting the
 optional field retain the original hash-based checks. Always provide
 the hold ID or quarantine identifiers for the corresponding action.
 Revision checks do not reserve a transaction in the queue.
-
-The console reports `witness_timeouts_total` when nonzero. This counts new
-admission attempts whose custom witness reached the local 15 ms VM deadline
-since startup. It excludes simulations, periodic rechecks and proposal
-selection. A timeout returns `LocalFailure` internally. During a pool
-recheck, a timeout frees the slot as `CapacityExceeded`. Submitting the
-transaction again still requires normal verification. See the
-[proposal rules](NODE_ROLES.md#proposal-witness) for the separate dBFT budget.
 
 **Simulate locally** sends the transaction reference below to
 `POST /api/mempool/simulate`. Replace both values using the same detail
@@ -1016,6 +1031,49 @@ The reason is visible while the transaction is held. Keep separate incident
 notes if you need a lasting record. These controls cannot force inclusion
 in a block, change another validator's proposal or invalidate a confirmed
 transaction.
+
+#### Witness timeouts
+
+**Mempool → Witness timeouts** lists local isolations by transaction ID
+and witness digest. The same unsigned transaction with different witnesses
+can still be checked. A local timeout does not establish invalidity.
+The node keeps metadata only. These records do not occupy pool slots or
+appear in `counts.total`.
+
+The first local 15 ms witness timeout at admission permits a normal retry.
+If the same signed version times out again within 60 seconds, the node
+isolates it for 60 seconds. Successful admission verification clears the
+first observation. The internal timeout result is `LocalFailure`. A timeout
+during pool reverification frees the slot as `CapacityExceeded`.
+A full-budget timeout during reverification or proposal
+selection can isolate the version immediately. A timeout with a shortened
+[proposal budget](NODE_ROLES.md#proposal-witness) only skips that candidate
+for the round. Matching retries during isolation do not move the deadline.
+`hits` is a best-effort count.
+
+Use `GET /api/mempool?status=witness_bans` with optional `q` for the hash or
+digest and `stage=admission`, `reverification` or `proposal`. Use
+`watch_ban=<id>` to follow `watched_ban` across pages. If it becomes null,
+select a current record. Agent `neo_get_mempool` exposes only counts for
+these isolations, even with a control token. `counts.witness_bans` is the
+active count across stages. `witness_timeouts_total` counts admission
+timeouts since startup, excluding simulations, pool rechecks and proposals.
+
+Check the hash, digest and stage. Enter a reason and confirm the action,
+with a fresh authenticator code when enrolled. For `POST /api/mempool/review`
+send `hash` from `tx_hash`, `reason` and a `decision` below. Copy the current
+record's decimal string `id` verbatim and omit `review_revision`. The node
+checks the hash and ID together. On HTTP 409 refresh before deciding again.
+
+| Decision | Local result |
+| --- | --- |
+| `{"action":"release_witness_ban","id":"<id>"}` | `witness_ban_released` clears only this isolation. Future submissions still need normal verification |
+| `{"action":"extend_witness_ban","id":"<id>","seconds":900}` | `witness_ban_extended` sets expiry to 900 seconds from approval. Use the new `record.id` for any later release |
+
+**Extend local isolation to 15 minutes** is available once per record.
+At most 128 manually extended records can be active on this node, with at
+most three per transaction ID. Expiry, release and restart clear isolation
+without resubmitting the transaction.
 
 #### Check a local transaction
 

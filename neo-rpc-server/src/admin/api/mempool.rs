@@ -5,7 +5,7 @@ use super::*;
 use crate::admin::{
     AdminMempool,
     access::Grant,
-    pool::{List, TrialError, hash_from},
+    pool::{List, TrialError, hash_from, witness_row},
 };
 #[cfg(feature = "mcp")]
 pub use agent::AgentPool;
@@ -53,6 +53,11 @@ enum Decision {
     ReleaseWitnessBan {
         #[serde(deserialize_with = "witness_id")]
         id: u64,
+    },
+    ExtendWitnessBan {
+        #[serde(deserialize_with = "witness_id")]
+        id: u64,
+        seconds: u32,
     },
 }
 
@@ -264,6 +269,15 @@ fn apply(pool: &AdminMempool, hash: UInt256, review: Review) -> Result<Outcome, 
         Decision::Recheck {} => system
             .recheck_unverified_transaction(&hash, check)
             .map(Outcome::Submitted),
+        Decision::ExtendWitnessBan { id, .. } => {
+            let record = system
+                .tx_firewall()
+                .extend_witness_ban(&hash, id, unix_millis())?;
+            Ok(Outcome::Done(json!({
+                "outcome":"witness_ban_extended","id":id.to_string(),
+                "record":witness_row(&record),
+            })))
+        }
         Decision::ReleaseWitnessBan { id } => {
             // No payload is held here. A future submission still needs full verification.
             if !system
@@ -356,13 +370,27 @@ async fn review(
         }
         Decision::HoldUntilExpiry {} => "hold_until_expiry",
         Decision::Release { .. } => "release",
-        Decision::ReleaseWitnessBan { .. } if command.review_revision.is_some() => {
+        Decision::ReleaseWitnessBan { .. } | Decision::ExtendWitnessBan { .. }
+            if command.review_revision.is_some() =>
+        {
             return error(
                 StatusCode::BAD_REQUEST,
                 "witness isolation requires its own record id",
             );
         }
         Decision::ReleaseWitnessBan { .. } => "release_witness_ban",
+        Decision::ExtendWitnessBan { seconds, .. }
+            if u64::from(seconds) * 1000
+                == neo_system::mempool::tx_firewall::MAX_BLACKLIST_TTL_MS =>
+        {
+            "extend_witness_ban"
+        }
+        Decision::ExtendWitnessBan { .. } => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "witness isolation extension must be 900 seconds",
+            );
+        }
         Decision::ClearQuarantine { .. } => "clear_quarantine",
         Decision::Recheck {} => "recheck",
     };
@@ -377,7 +405,13 @@ async fn review(
     report["hash"] = json!(hash.to_string());
     report["action"] = json!(action);
     report["local_only"] = json!(true);
-    tracing::info!(target:"neo::admin::audit", source=?grant.source, %hash, action, result=%report, "operator mempool review completed");
+    // Keep witness fingerprints inside the authenticated console.
+    let audit = if report.get("record").is_some() {
+        &report["outcome"]
+    } else {
+        &report
+    };
+    tracing::info!(target:"neo::admin::audit", source=?grant.source, %hash, action, result=%audit, "operator mempool review completed");
     json_ok(report)
 }
 

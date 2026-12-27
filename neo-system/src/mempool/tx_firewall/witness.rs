@@ -5,8 +5,8 @@
 //! Keep only fingerprints and metadata, never a retry queue or a payload.
 
 use super::{
-    BlacklistDimension, BlacklistMatch, FxHashMap, Ordering, Transaction, TxAnomalyFirewall,
-    UInt256,
+    BlacklistDimension, BlacklistMatch, FxHashMap, MAX_BLACKLIST_TTL_MS, Ordering, Transaction,
+    TxAnomalyFirewall, UInt256,
 };
 use neo_cryptography::{Crypto, Hex};
 use neo_primitives::codec::{BinaryWriter, Serializable, serializable::helper::serialize_array};
@@ -19,6 +19,9 @@ pub const WITNESS_BAN_TTL_MS: u64 = 60_000;
 /// Global bound on retained witness fingerprints, separate from operator holds.
 pub const MAX_WITNESS_BANS: usize = 1_024;
 const MAX_VARIANTS: usize = 4;
+// Always retain automatic capacity, including one version per unsigned hash.
+const MAX_EXTENDED: usize = 128;
+const _: () = assert!(MAX_EXTENDED < MAX_WITNESS_BANS && WITNESS_BAN_TTL_MS < MAX_BLACKLIST_TTL_MS);
 const ORIGIN: &str = "local_deadline";
 
 /// Stage at which a complete, local witness verification budget elapsed.
@@ -62,6 +65,10 @@ pub struct WitnessBan {
 }
 
 impl WitnessBan {
+    fn extended(&self) -> bool {
+        self.expires_at_ms.saturating_sub(self.created_at_ms) > WITNESS_BAN_TTL_MS
+    }
+
     fn active(&self, now: u64) -> bool {
         self.created_at_ms <= now && now < self.expires_at_ms
     }
@@ -177,10 +184,16 @@ impl WitnessBans {
 
     pub(super) fn prune(&mut self, now: u64) -> usize {
         self.prune_pending(now);
+        self.prune_leases(now)
+    }
+
+    fn prune_leases(&mut self, now: u64) -> usize {
         let mut removed = 0;
         self.entries.retain(|_, leases| {
             let before = leases.len();
-            leases.retain(|lease| lease.active(now));
+            // Concurrent workers can sample the clock before another one
+            // creates a lease. An older sample cannot revoke a newer ban.
+            leases.retain(|lease| now < lease.expires_at_ms);
             removed += before - leases.len();
             !leases.is_empty()
         });
@@ -207,12 +220,18 @@ impl WitnessBans {
         if let Some(bucket) = self.entries.get_mut(&lease.tx_hash)
             && bucket.len() == MAX_VARIANTS
         {
-            bucket.remove(0);
+            // The per-hash limit on extensions leaves at least one automatic slot.
+            let index = bucket
+                .iter()
+                .position(|e| !e.extended())
+                .expect("reserved automatic witness slot");
+            bucket.remove(index);
             self.count -= 1;
         }
         if self.count == MAX_WITNESS_BANS {
             let oldest = self
                 .iter()
+                .filter(|e| !e.extended())
                 .min_by_key(|e| (e.expires_at_ms, e.id))
                 .map(|e| (e.tx_hash, e.id));
             if let Some((hash, id)) = oldest {
@@ -308,9 +327,9 @@ impl TxAnomalyFirewall {
         if let Some(existing) = state.witness_bans.entries.get(&tx_hash).and_then(|bucket| {
             bucket
                 .iter()
-                .find(|e| e.witness_digest == witness_digest && e.active(now_ms))
+                .find(|e| e.witness_digest == witness_digest && now_ms < e.expires_at_ms)
         }) {
-            return Some(existing.clone());
+            return existing.active(now_ms).then(|| existing.clone());
         }
         if require_repeat && !state.witness_bans.observe(tx_hash, &witness_digest, now_ms) {
             self.pending_witness.store(true, Ordering::Release);
@@ -367,6 +386,45 @@ impl TxAnomalyFirewall {
             bans.iter().filter(|e| e.active(now_ms)).count(),
             bans.created,
         )
+    }
+
+    /// Extend a reviewed automatic cooldown once, for fifteen minutes from
+    /// approval. The returned ID supersedes the previous one. There is no
+    /// payload to resubmit, and this does not count as a new timeout.
+    pub fn extend_witness_ban(
+        &self,
+        hash: &UInt256,
+        id: u64,
+        now_ms: u64,
+    ) -> Result<WitnessBan, &'static str> {
+        let expires_at_ms = now_ms
+            .checked_add(MAX_BLACKLIST_TTL_MS)
+            .ok_or("invalid witness isolation deadline")?;
+        let mut state = self.state.write();
+        let bans = &mut state.witness_bans;
+        // Count unexpired reservations even if the wall clock moved backwards.
+        let reserved = |entry: &&WitnessBan| entry.extended() && entry.expires_at_ms > now_ms;
+        let full = bans.iter().filter(reserved).count() >= MAX_EXTENDED;
+        let stale = "witness isolation changed or expired";
+        let bucket = bans.entries.get_mut(hash).ok_or(stale)?;
+        let slot = bucket
+            .iter()
+            .position(|e| e.id == id && e.active(now_ms) && !e.extended())
+            .ok_or(stale)?;
+        if full || bucket.iter().filter(reserved).count() >= MAX_VARIANTS - 1 {
+            return Err("witness isolation extension limit reached");
+        }
+        let entry = &mut bucket[slot];
+        entry.expires_at_ms = expires_at_ms;
+        entry.id = self.next_review_id();
+        let result = entry.clone();
+        // Retire expired reservations atomically with their reuse, so a
+        // clock correction cannot bring the old approval back over quota.
+        if bans.prune_leases(now_ms) > 0 {
+            self.active_entries
+                .store(state.total_len(), Ordering::Release);
+        }
+        Ok(result)
     }
 
     /// Remove only the reviewed lease. A new submission still needs normal admission.
@@ -453,6 +511,137 @@ mod tests {
         assert_eq!(fresh.revision(), 2);
         assert!(fresh.release_witness_ban(&hash, current.id, 14));
         assert!(fresh.take_hold(&hash, hold.id, 14).is_some());
+    }
+
+    #[test]
+    fn extension_is_once_only_and_does_not_reset_hits_or_share_a_version() {
+        let fw = TxAnomalyFirewall::new();
+        let tx = sample(8, 1);
+        let other = sample(8, 2);
+        let hash = tx.hash();
+        let first = fw
+            .record_witness_timeout(&tx, WitnessPhase::Proposal, 42)
+            .unwrap();
+        fw.check_transaction(&tx, 43).unwrap();
+        for when in [41, first.expires_at_ms] {
+            assert!(fw.extend_witness_ban(&hash, first.id, when).is_err());
+        }
+        assert_eq!(fw.revision(), 1);
+        let now = first.expires_at_ms - 1;
+        let updated = fw.extend_witness_ban(&hash, first.id, now).unwrap();
+        assert_eq!(updated.created_at_ms, 42);
+        assert_eq!(updated.hits, 1);
+        assert_ne!(first.id, updated.id);
+        assert_eq!(updated.expires_at_ms, now + MAX_BLACKLIST_TTL_MS);
+        assert!(!fw.release_witness_ban(&hash, first.id, now));
+        for id in [first.id, updated.id] {
+            assert!(fw.extend_witness_ban(&hash, id, now).is_err());
+        }
+        assert_eq!(
+            fw.record_witness_timeout(&tx, WitnessPhase::Admission, now + 1),
+            Some(updated.clone())
+        );
+        assert_eq!(fw.witness_ban_metrics(now).1.by_stage()[2].1, 1);
+        assert_eq!(fw.revision(), 2);
+        assert!(fw.check_transaction(&other, now + 1).is_none());
+        assert!(
+            fw.check_transaction(&tx, updated.expires_at_ms - 1)
+                .is_some()
+        );
+        assert!(fw.check_transaction(&tx, updated.expires_at_ms).is_none());
+        assert_eq!(fw.prune_expired(updated.expires_at_ms), 1);
+
+        let last = u64::MAX - WITNESS_BAN_TTL_MS;
+        let near_limit = fw
+            .record_witness_timeout(&tx, WitnessPhase::Proposal, last)
+            .unwrap();
+        assert!(fw.extend_witness_ban(&hash, near_limit.id, last).is_err());
+        assert_eq!(fw.witness_bans(last), vec![near_limit]);
+    }
+
+    #[test]
+    fn late_timeout_with_an_earlier_clock_sample_cannot_evict_a_newer_approval() {
+        let fw = TxAnomalyFirewall::new();
+        let tx = sample(9, 1);
+        let first = fw
+            .record_witness_timeout(&tx, WitnessPhase::Proposal, 200)
+            .unwrap();
+        let approved = fw.extend_witness_ban(&tx.hash(), first.id, 200).unwrap();
+        assert_eq!(fw.prune_expired(199), 0);
+        assert!(
+            fw.record_witness_timeout(&tx, WitnessPhase::Admission, 199)
+                .is_none()
+        );
+        assert_eq!(fw.revision(), 2);
+        assert_eq!(fw.witness_bans(201), vec![approved]);
+    }
+
+    #[test]
+    fn approved_slot_reuse_does_not_revive_the_old_approval_on_clock_rollback() {
+        let fw = TxAnomalyFirewall::new();
+        let add = |index, now| {
+            fw.record_witness_timeout(&sample(5, index), WitnessPhase::Proposal, now)
+                .unwrap()
+        };
+        let extend = |lease: WitnessBan, now| {
+            fw.extend_witness_ban(&lease.tx_hash, lease.id, now)
+                .unwrap()
+        };
+        let first = extend(add(0, 5), 5);
+        let near = first.expires_at_ms - 1;
+        extend(add(1, near), near);
+        extend(add(2, near), near);
+        extend(add(3, near), near + 1);
+        // Reused an expired reservation. A small clock correction cannot
+        // turn the four versions into four live operator approvals.
+        assert_eq!(fw.witness_ban_count(near), 3);
+        assert_eq!(fw.active_count(), 3);
+        add(4, near);
+        assert_eq!(fw.witness_ban_count(near), MAX_VARIANTS);
+        assert!(fw.check_transaction(&sample(5, 0), near).is_none());
+    }
+
+    #[test]
+    fn extension_limits_keep_a_slot_for_automatic_isolation_and_protect_approvals() {
+        let fw = TxAnomalyFirewall::new();
+        let add = |nonce, index, now| {
+            fw.record_witness_timeout(&sample(nonce, index), WitnessPhase::Proposal, now)
+                .unwrap()
+        };
+        let extend = |lease: &WitnessBan, now| fw.extend_witness_ban(&lease.tx_hash, lease.id, now);
+        let mut approvals = Vec::new();
+        for i in 0..MAX_VARIANTS - 1 {
+            approvals.push(extend(&add(0, i as u8, 10), 10).unwrap());
+        }
+        let fourth = add(0, 3, 10);
+        assert!(extend(&fourth, 10).is_err());
+        let fifth = add(0, 4, 11);
+        assert!(fw.check_transaction(&sample(0, 3), 11).is_none());
+        assert!(fw.check_transaction(&sample(0, 4), 11).is_some());
+        let mut nonce = 1;
+        while approvals.len() < MAX_EXTENDED {
+            approvals.push(extend(&add(nonce, 0, 11), 11).unwrap());
+            nonce += 1;
+        }
+        let extra = add(nonce, 0, 11);
+        assert!(extend(&extra, 11).is_err());
+        // Replace all automatic slots close to expiry of the manual records,
+        // when the manual deadlines would otherwise be the first evicted.
+        let now = approvals[0].expires_at_ms - 1;
+        for i in 1..=MAX_WITNESS_BANS {
+            add(nonce + i as u32, 0, now);
+        }
+        assert_eq!(fw.witness_ban_count(now), MAX_WITNESS_BANS);
+        assert!(!fw.release_witness_ban(&fifth.tx_hash, fifth.id, now));
+        let list = fw.witness_bans(now);
+        for record in &approvals {
+            assert!(list.contains(record));
+        }
+        let candidate = add(nonce, 1, now);
+        assert!(extend(&candidate, now).is_err());
+        let approved = extend(&candidate, now + 1).unwrap();
+        assert_eq!(fw.prune_committed_hashes([&approved.tx_hash]), 1);
+        assert!(fw.check_transaction(&sample(nonce, 1), now + 1).is_none());
     }
 
     #[test]

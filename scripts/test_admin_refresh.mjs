@@ -2615,6 +2615,100 @@ for (const lang of ['zh','en']) {
   });
 }
 
+async function witnessExtension(lang='en') {
+  const ui=open('pool',lang), page=ui.module.pool(ui.root);
+  const ban={id:'18446744073709551611',tx_hash:'0x'+'d'.repeat(64),witness_digest:'e'.repeat(64),
+    stage:'reverification',hits:3,created_at_ms:1000,expires_at_ms:61000};
+  const url='/mempool?status=witness_bans&q=&offset=0&limit=15';
+  const list={counts:{total:0,witness_bans:1},items:[ban],offset:0,filtered:1,limit:15,sampled_at_ms:2000};
+  const record={...ban,id:'18446744073709551612',expires_at_ms:905000,hits:4};
+  const result={action:'extend_witness_ban',outcome:'witness_ban_extended',local_only:true,
+    id:ban.id,hash:ban.tx_hash,record};
+  const choose=id=>ui.event('click','[data-ban]',{dataset:{ban:id}});
+  const submit=(value=' reviewed locally ')=>ui.event('submit','#review',{elements:{reason:{value}}},
+    {submitter:{value:'extend_witness_ban'}});
+  ui.replies.set(url,list);
+  await ui.tab('witness_bans');
+  await choose(ban.id);
+  return {ui,page,ban,url,list,result,choose,submit,panel:ui.element('#inspection')};
+}
+
+for (const lang of ['zh','en']) {
+  test(lang+' witness extension confirms one signed version for 15 local minutes only once',async()=>{
+    const {ui,ban,url,list,result,choose,submit,panel}=await witnessExtension(lang);
+    const label=lang==='zh'?/延长本机隔离至 15 分钟/:/Extend local isolation to 15 minutes/;
+    assert.match(panel.innerHTML,/value="extend_witness_ban"/);
+    assert.match(panel.innerHTML,label);
+    await assert.rejects(submit('  '),/256/);
+    assert.equal(ui.changes.length,0);
+    ui.replies.set('/mempool/review',result);
+    ui.replies.set(url,{...list,items:[result.record],sampled_at_ms:5000});
+    await submit();
+    assert.equal(ui.changes.length,1);
+    const {path,body,options}=ui.changes[0];
+    assert.equal(path,'/mempool/review');
+    assert.deepEqual(JSON.parse(JSON.stringify(body)),{hash:ban.tx_hash,reason:'reviewed locally',
+      decision:{action:'extend_witness_ban',id:ban.id,seconds:900}});
+    assert.equal(options.sensitive,true);
+    assert.equal(options.danger,true);
+    assert.match(options.label,label);
+    for (const text of [ban.tx_hash,ban.witness_digest,ban.id,'reviewed locally']) {
+      assert.ok(options.confirm.includes(text));
+    }
+    assert.match(options.confirm,lang==='zh'?/重启即清/:/restart clears/i);
+    assert.match(options.confirm,lang==='zh'?/不代表交易无效/:/does not mean the transaction is invalid/);
+    assert.equal(panel.hidden,true);
+    assert.deepEqual(ui.calls,[url,url]);
+    assert.match(ui.notices[0],/15/);
+    await choose(result.record.id);
+    assert.match(panel.innerHTML,lang==='zh'?/已人工延长/:/Manually extended/);
+    assert.match(panel.innerHTML,/value="release_witness_ban"/);
+    assert.doesNotMatch(panel.innerHTML,/value="extend_witness_ban"/);
+    await submit();
+    assert.equal(ui.changes.length,1);
+  });
+}
+
+test('witness extension confirmation expires or stops on record replacement',async()=>{
+  for (const replaced of [true,false]) {
+    const {ui,page,ban,url,list,result,submit}=await witnessExtension();
+    let conflict;
+    ui.replies.set('/mempool/review',new Promise((_,reject)=>{conflict=reject;}));
+    const pending=submit();
+    const {stillCurrent}=ui.changes[0].options;
+    ui.advance(58999);
+    assert.equal(stillCurrent(),true);
+    if (replaced) {
+      ui.replies.set(url+'&watch_ban='+ban.id,{...list,items:[result.record],watched_ban:null});
+      await page.tick();
+    } else ui.advance(1);
+    assert.equal(stillCurrent(),false);
+    conflict(Object.assign(new Error('expired'),{status:409}));
+    await assert.rejects(pending,/expired/);
+    assert.equal(ui.element('#review fieldset').disabled,true);
+    await submit();
+    assert.equal(ui.changes.length,1);
+    assert.equal(ui.notices.length,0);
+  }
+});
+
+test('witness extension does not report success for a mismatched renewal',async()=>{
+  const invalid=[{action:'release_witness_ban'},{hash:'other'},{id:'5'},{local_only:false},
+    {record:null},...['id','tx_hash','witness_digest','stage','created_at_ms','expires_at_ms','hits']
+      .map(key=>({record:{[key]:null}})),{record:{id:'18446744073709551611'}},
+    {record:{id:6}},{record:{expires_at_ms:900999}},{record:{expires_at_ms:961000}},
+    {record:{hits:2}}];
+  for (const patch of invalid) {
+    const {ui,result,submit,panel}=await witnessExtension();
+    if (patch.record) patch.record={...result.record,...patch.record};
+    ui.replies.set('/mempool/review',{...result,...patch});
+    await assert.rejects(submit(),/unknown/i);
+    assert.equal(panel.hidden,false);
+    assert.equal(ui.element('#review fieldset').disabled,true);
+    assert.equal(ui.notices.length,0);
+  }
+});
+
 test('witness review follows the record across filters and stops on replacement or expiry',async()=>{
   const ui=open('pool','en'), page=ui.module.pool(ui.root);
   const hash='0x'+'a'.repeat(64), digest='c'.repeat(64);
