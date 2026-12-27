@@ -1407,6 +1407,7 @@ fn validate_with(
             .preflight_timeouts
             .lookup(key, simulate, std::time::Instant::now())
     });
+    let mut witness_busy = false;
     let (already_in_mempool, verify_result) =
         if already_confirmed || retry.is_some() || delay.is_some() {
             // A committed transaction wins over a still-visible local deadline.
@@ -1423,20 +1424,28 @@ fn validate_with(
             let preflight = system.mempool().lock().prepare_preflight(&tx);
             let in_pool = matches!(preflight, Err(VerifyResult::AlreadyInPool));
             let result = match preflight {
-                Ok(check) => verify(check, &store_cache),
+                Ok(check) => {
+                    let result = verify(check, &store_cache);
+                    // Only the verifier reports worker contention. A manual policy
+                    // match must retain its own reason and no suggested retry.
+                    witness_busy =
+                        firewall_match.is_none() && result == VerifyResult::UnableToVerify;
+                    result
+                }
                 Err(result) => result,
             };
             (in_pool, result)
         };
 
-    // A local witness deadline already leaves this preflight unresolved.
-    // Never follow it with a second, more expensive application VM run.
+    // An unresolved witness must never trigger an application VM run.
+    // Only a real deadline can create a timeout record.
     let local_failure = verify_result == VerifyResult::LocalFailure;
-    let simulation = if simulate && key.is_some() && delay.is_none() && !local_failure {
-        Some(trial(&tx, &store_cache)?)
-    } else {
-        None
-    };
+    let simulation =
+        if simulate && key.is_some() && delay.is_none() && !local_failure && !witness_busy {
+            Some(trial(&tx, &store_cache)?)
+        } else {
+            None
+        };
     drop(store_cache);
     if let Some(key) = key
         && delay.is_none()
@@ -1494,6 +1503,10 @@ fn validate_with(
     } else if let Some(delay) = delay {
         response["reason"] = json!(delay.reason());
         response["retry_after_ms"] = json!(delay.retry_after_ms(std::time::Instant::now()));
+    } else if witness_busy {
+        // A scheduling hint only. No per-transaction cooldown on worker contention.
+        response["reason"] = json!("preflight_witness_busy");
+        response["retry_after_ms"] = json!(250);
     }
     Ok(response)
 }
@@ -1999,6 +2012,18 @@ mod tests {
             format!("{}: manual", target.display_spec())
         );
         assert!(manual.get("retry_after_ms").is_none());
+        let busy = validate_with(
+            &server,
+            &[json!(Base64::encode(tx.to_bytes()))],
+            |_, _| VerifyResult::UnableToVerify,
+            |_, _| panic!("a manual policy block must skip application execution"),
+        )
+        .unwrap();
+        assert_eq!(busy["verify_result"], "UnableToVerify");
+        assert_eq!(busy["firewall_blocked"], true);
+        assert_eq!(busy["firewall_reason"], manual["firewall_reason"]);
+        assert!(busy.get("reason").is_none());
+        assert!(busy.get("retry_after_ms").is_none());
         assert!(firewall.unblacklist(&target));
 
         // A committed transaction wins even before the local lease is pruned.
@@ -2013,6 +2038,53 @@ mod tests {
         assert!(confirmed["simulation"].is_null());
         assert_eq!(system.tracked_local_tx_count(), 0);
         assert_eq!(system.mempool().lock().count(), 0);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_preflight_witness_skips_simulation_without_recording_a_timeout() {
+        use crate::test_support::{build_signed_transaction, mint_gas, test_system};
+        let system = test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = neo_wallets::KeyPair::from_private_key(&[7; 32]).unwrap();
+        let mut store = system.context().store_snapshot_cache();
+        mint_gas(
+            &mut store,
+            system.settings(),
+            key.get_script_hash(),
+            BigInt::from(500_000_000),
+        );
+        store.try_commit().unwrap();
+        drop(store);
+        let tx = build_signed_transaction(system.settings(), &key, 8, 1_000_000);
+        let raw = json!(Base64::encode(tx.to_bytes()));
+        for simulate in [true, false] {
+            let result = validate_with(
+                &server,
+                &[raw.clone(), json!(simulate)],
+                |_, _| VerifyResult::UnableToVerify,
+                |_, _| panic!("a busy witness worker must not start application execution"),
+            )
+            .unwrap();
+            assert_eq!(result["verify_result"], "UnableToVerify");
+            assert_eq!(result["valid"], false);
+            assert_eq!(result["firewall_blocked"], false);
+            assert!(result["firewall_reason"].is_null());
+            assert!(result["simulation"].is_null());
+            assert_eq!(result["reason"], "preflight_witness_busy");
+            assert_eq!(result["retry_after_ms"], 250);
+        }
+
+        // Capacity can return immediately. The hint must never defer a real retry.
+        let ready = validate_raw_transaction(&server, &[raw]).unwrap();
+        assert_eq!(ready["valid"], true);
+        assert_eq!(ready["simulation"]["vmstate"], "HALT");
+        assert!(ready.get("reason").is_none());
+        assert!(ready.get("retry_after_ms").is_none());
+        assert_eq!(system.context().witness_timeouts_total(), 0);
+        assert_eq!(system.tx_firewall().revision(), 0);
+        assert_eq!(system.mempool().lock().count(), 0);
+        assert_eq!(system.tracked_local_tx_count(), 0);
         system.shutdown().await.unwrap();
     }
 
