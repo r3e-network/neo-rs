@@ -32,7 +32,7 @@ use crate::sync::ncsp::format::{
 };
 use crate::sync::ncsp::state_snapshot::bootstrap::{
     apply_cutoff_import, clear_ncsp_import_in_progress, has_incomplete_ncsp_import,
-    read_frame_after_tag, rollback_incomplete_ncsp_import, verify_window,
+    read_frame_after_tag, rollback_incomplete_ncsp_import, verify_next_block, verify_window,
 };
 use crate::sync::ncsp::state_snapshot::constants::PIPELINE_SHUTDOWN;
 use crate::sync::ncsp::state_snapshot::live_state::{collect_state_entries, compute_state_root};
@@ -43,8 +43,6 @@ use crate::sync::ncsp::verify::{
     verify_tip_header_witness_with_prev, verify_tip_state_root_witness_with_snapshot,
 };
 use anyhow::{Context, Result, bail};
-use neo_cryptography::MerkleTree;
-use neo_primitives::UInt256;
 use neo_protocol::payloads::Block;
 use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_rpc_server::tokens_tracker::TokensTrackerService;
@@ -85,38 +83,6 @@ fn reject_trailing_bytes(reader: &mut impl Read) -> Result<()> {
         Ok(_) => bail!("NCSP v3 package has trailing bytes after TAG_EOF"),
         Err(error) => Err(error).context("read NCSP v3 trailing bytes"),
     }
-}
-
-fn verify_tail_block(block: &Block, expected_height: u32, expected_prev: UInt256) -> Result<()> {
-    if block.index() != expected_height {
-        bail!(
-            "NCSP v3 tail block height {} does not match expected {expected_height}",
-            block.index()
-        );
-    }
-    if block.prev_hash() != &expected_prev {
-        bail!(
-            "NCSP v3 tail hash chain broken at height {expected_height}: expected parent {expected_prev}, got {}",
-            block.prev_hash()
-        );
-    }
-    let tx_hashes: Vec<UInt256> = block
-        .transactions
-        .iter()
-        .map(|tx| {
-            tx.try_hash()
-                .map_err(|e| anyhow::anyhow!("hash NCSP v3 tail tx at {expected_height}: {e}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let merkle = if tx_hashes.is_empty() {
-        UInt256::zero()
-    } else {
-        MerkleTree::compute_root(&tx_hashes).unwrap_or_else(UInt256::zero)
-    };
-    if block.header.merkle_root() != &merkle {
-        bail!("NCSP v3 tail block {expected_height} merkle root mismatch");
-    }
-    Ok(())
 }
 
 /// Imports a verifiable stateful `NCSP v3` package into `system`.
@@ -199,8 +165,6 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             .min(65_536),
     );
     let mut current_section: u8 = TAG_SECTION4_STATE_FRAME;
-    let mut expected_tail_height = manifest.cutoff_height + 1;
-    let mut expected_tail_prev = manifest.cutoff_header.hash();
 
     loop {
         let mut tag = [0u8; 1];
@@ -243,9 +207,10 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             TAG_SECTION7_TAIL_BLOCKS_FRAME => {
                 let decoded = decode_tail_blocks(&raw)?;
                 for block in decoded {
-                    verify_tail_block(&block, expected_tail_height, expected_tail_prev)?;
-                    expected_tail_prev = block.hash();
-                    expected_tail_height = expected_tail_height.saturating_add(1);
+                    let previous = tail_blocks
+                        .last()
+                        .map_or(&manifest.cutoff_header, |b| &b.header);
+                    verify_next_block(&block, previous, &settings)?;
                     tail_blocks.push(block);
                 }
                 if tail_blocks.len() as u64 > manifest.tail_block_count {
@@ -312,8 +277,8 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
     // replay, or Phase 4 cryptographic verification wipes the unverified chain
     // state before returning `Err`. The sentinel is cleared only after Phase 4
     // verification and durable flush succeed.
-    let (anchor_blocks, payload) = payload.assemble()?;
-    verify_window(&cutoff_manifest, &anchor_blocks)?;
+    let mut anchor_blocks = payload.take_window()?;
+    verify_window(&cutoff_manifest, &anchor_blocks, &settings)?;
     let cutoff_external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor] =
         if manifest.cutoff_height == manifest.tip_height {
             &external_tip_anchors
@@ -327,18 +292,27 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             &settings,
             &cutoff_manifest,
             &cutoff_state_entries,
-            &anchor_blocks,
+            &mut anchor_blocks,
             &payload,
             cutoff_external_anchors,
         )?;
 
+        // Release cutoff data before starting the tail replay workers.
+        drop((cutoff_state_entries, anchor_blocks, payload));
+
         // 4. Phase 2: Zero-trust NeoVM verification of Section 6 non-native token holder hints at cutoff.
         let _hints_report =
             verify_and_seed_token_hints_at_cutoff(system, &manifest.cutoff_header, &token_hints)?;
+        drop(token_hints);
 
         if manifest.tail_block_count == 0 {
-            if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
-                logs.flush();
+            if let Some(logs) = system.get_service::<ApplicationLogsService>()?
+                && logs.settings().enabled
+                && !logs.is_disabled()
+            {
+                logs.record_ncsp_anchor(manifest.cutoff_height, &manifest.cutoff_header.hash())
+                    .map_err(anyhow::Error::msg)
+                    .context("persist verified NCSP cutoff in ApplicationLogs")?;
             }
             if let Ok(Some(tracker)) = system.get_service::<TokensTrackerService>() {
                 tracker.flush();
@@ -368,12 +342,11 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             .ok()
             .flatten()
             .and_then(|svc| svc.retention_blocks())
-            .map_or(0, |w| {
-                manifest.tip_height.saturating_add(1).saturating_sub(w)
-            });
-        let min_state_reads_height = system.state_reads().retention_blocks().map_or(0, |w| {
-            manifest.tip_height.saturating_add(1).saturating_sub(w)
-        });
+            .map_or(0, |w| manifest.tip_height.saturating_sub(w - 1));
+        let min_state_reads_height = system
+            .state_reads()
+            .retention_blocks()
+            .map_or(0, |w| manifest.tip_height.saturating_sub(w - 1));
 
         let mut parallel_replay = ParallelReplayCoordinator::try_start(
             system,
@@ -422,7 +395,7 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
 
         let prev_tip_nc = if tail_blocks.len() >= 2 {
             Some(*tail_blocks[tail_blocks.len() - 2].header.next_consensus())
-        } else if manifest.cutoff_height + 1 == manifest.tip_height {
+        } else if tail_blocks.len() == 1 {
             Some(*manifest.cutoff_header.next_consensus())
         } else {
             None

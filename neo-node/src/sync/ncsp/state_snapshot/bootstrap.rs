@@ -9,18 +9,22 @@ use crate::sync::ncsp::format::{
     sha256_prefix4,
 };
 use crate::sync::ncsp::verify::{
-    hydrate_v1_tip_witness_with_snapshot, verify_tip_header_witness_with_prev,
-    verify_tip_state_root_witness_with_snapshot,
+    verify_tip_header_witness_with_prev, verify_tip_state_root_witness_with_snapshot,
 };
 use anyhow::{Result, bail};
 use neo_cryptography::MerkleTree;
 use neo_execution::LedgerContract;
+use neo_execution::ledger::validation::header::validate_header_against_previous_versioned;
+use neo_execution::ledger::{validate_block_version, validate_primary_index};
 use neo_primitives::UInt256;
-use neo_protocol::ProtocolSettings;
-use neo_protocol::payloads::Block;
-use neo_storage::persistence::{PersistenceDataCache, SeekDirection, StoreCache, store::Store};
+use neo_protocol::payloads::{Block, Header, Witness};
+use neo_protocol::{Hardfork, ProtocolSettings};
+use neo_storage::persistence::{
+    PersistenceDataCache, StoreCache, store::Store, store_snapshot::clear_store_for_recovery,
+};
 use neo_storage::{StorageItem, StorageKey};
 use neo_system::NeoSystem;
+use neo_vm::VmState;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -36,7 +40,7 @@ pub(in crate::sync::ncsp) fn anchor_window_start(
         bail!("NCSP v3 traceable window {window} is smaller than MaxTraceableBlocks {required}");
     }
     let window = requested.unwrap_or(required).max(required);
-    Ok(tip.saturating_add(1).saturating_sub(window).max(1))
+    Ok(tip.saturating_sub(window - 1).max(1))
 }
 
 pub(in crate::sync::ncsp) fn read_frame_after_tag(
@@ -64,63 +68,119 @@ pub(in crate::sync::ncsp) fn read_frame_after_tag(
     Ok((kind[0], raw))
 }
 
+fn verify_block_merkle(block: &Block) -> Result<()> {
+    let tx_hashes = block
+        .transactions
+        .iter()
+        .map(|tx| {
+            tx.try_hash()
+                .map_err(|e| anyhow::anyhow!("hash NCSP v3 transaction: {e}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let merkle = MerkleTree::compute_root(&tx_hashes).unwrap_or_else(UInt256::zero);
+    if block.header.merkle_root() != &merkle {
+        bail!("NCSP v3 merkle root mismatch at height {}", block.index());
+    }
+    Ok(())
+}
+
+/// Apply the same unsigned header progression rules to both sections of a package.
+pub(in crate::sync::ncsp) fn verify_next_block(
+    block: &Block,
+    previous: &Header,
+    settings: &ProtocolSettings,
+) -> Result<()> {
+    validate_header_against_previous_versioned(
+        &block.header,
+        settings,
+        previous.version(),
+        previous.index(),
+        &previous.hash(),
+        previous.timestamp(),
+    )
+    .map_err(|reason| {
+        anyhow::anyhow!(
+            "NCSP v3 invalid header at height {}: {reason}",
+            block.index()
+        )
+    })?;
+    verify_block_merkle(block)
+}
+
+/// The compact ledger stores the raw TransactionState byte. Before Huyao
+/// it was always NONE, even for transactions with a final execution receipt.
+pub(in crate::sync::ncsp) fn verify_ledger_vm_states(
+    settings: &ProtocolSettings,
+    height: u32,
+    states: &[u8],
+) -> Result<()> {
+    if !states.is_empty() {
+        let huyao = settings.is_hardfork_enabled(Hardfork::HfHuyao, height);
+        for &byte in states {
+            let valid = if huyao {
+                VmState::from_byte(byte).is_final()
+            } else {
+                byte == VmState::NONE.to_byte()
+            };
+            if !valid {
+                bail!("NCSP v3 invalid transaction VM state {byte} at height {height}");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::sync::ncsp) fn verify_window(
     manifest: &CutoffManifest,
     blocks: &[(Block, Vec<u8>)],
+    settings: &ProtocolSettings,
 ) -> Result<()> {
-    let Some((genesis, _)) = blocks.first() else {
+    let Some(((genesis, _), window)) = blocks.split_first() else {
         bail!("NCSP v3 package contains no genesis block");
     };
     if genesis.index() != 0 || genesis.hash() != manifest.genesis_hash {
         bail!("NCSP v3 genesis block does not match the manifest genesis hash");
     }
-    let window: Vec<&(Block, Vec<u8>)> = blocks.iter().filter(|(b, _)| b.index() != 0).collect();
-    if window.len() + 1 != blocks.len() {
-        bail!("NCSP v3 package contains duplicate genesis block entries");
+    verify_block_merkle(genesis)?;
+    for (block, states) in blocks {
+        if states.len() != block.transactions.len() {
+            bail!(
+                "NCSP v3 anchor block {} has {} transactions but {} VM states",
+                block.index(),
+                block.transactions.len(),
+                states.len()
+            );
+        }
+        verify_ledger_vm_states(settings, block.index(), states)?;
     }
-    if window.is_empty() {
+    let Some((first, _)) = window.first() else {
         bail!("NCSP v3 anchor window is empty");
-    }
-    if window[0].0.index() != manifest.anchor_window_start {
+    };
+    if first.index() != manifest.anchor_window_start {
         bail!(
             "NCSP v3 anchor window starts at {}, manifest says {}",
-            window[0].0.index(),
+            first.index(),
             manifest.anchor_window_start
         );
     }
-    let mut prev = if manifest.anchor_window_start <= 1 {
-        manifest.genesis_hash
-    } else {
-        manifest.window_prev_hash
-    };
-    for (block, _) in &window {
-        if block.prev_hash() != &prev {
-            bail!(
-                "NCSP v3 hash chain broken at height {}: expected parent {prev}, found {}",
-                block.index(),
-                block.prev_hash()
-            );
-        }
-        let tx_hashes: Vec<UInt256> = block
-            .transactions
-            .iter()
-            .map(|tx| {
-                tx.try_hash()
-                    .map_err(|e| anyhow::anyhow!("hash window transaction: {e}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let merkle = if tx_hashes.is_empty() {
-            UInt256::zero()
+    let mut previous = &genesis.header;
+    for (block, _) in window {
+        if previous.index() == 0 && manifest.anchor_window_start > 1 {
+            // Only the parent hash survives the gap before a clipped window.
+            if block.prev_hash() != &manifest.window_prev_hash {
+                bail!("NCSP v3 window parent mismatch at height {}", block.index());
+            }
+            validate_block_version(block.header.version())?;
+            validate_primary_index(block.header.primary_index(), settings.validators_count)?;
+            verify_block_merkle(block)?;
         } else {
-            MerkleTree::compute_root(&tx_hashes).unwrap_or_else(UInt256::zero)
-        };
-        if block.header.merkle_root() != &merkle {
-            bail!("NCSP v3 merkle root mismatch at height {}", block.index());
+            verify_next_block(block, previous, settings)?;
         }
-        prev = block.hash();
+        previous = &block.header;
     }
-    let tip = &window.last().unwrap().0;
-    if tip.index() != manifest.cutoff_height || tip.header.hash() != manifest.cutoff_header.hash() {
+    if previous.index() != manifest.cutoff_height
+        || previous.hash() != manifest.cutoff_header.hash()
+    {
         bail!("NCSP v3 cutoff block does not match manifest cutoff_header");
     }
     Ok(())
@@ -163,31 +223,31 @@ pub(in crate::sync::ncsp) fn clear_ncsp_import_in_progress(store: &Arc<dyn Store
     flush_store_durable_best_effort(store, "durable flush NCSP v3 completion sentinel clear")
 }
 
-fn wipe_store_preserving_sentinel(store: &Arc<dyn Store>, preserve_sentinel: bool) -> Result<()> {
-    let sentinel = ncsp_import_sentinel_key();
-    let keys: Vec<StorageKey> = store
-        .find(None, SeekDirection::Forward)
-        .map(|(key, _)| key)
-        .filter(|key| !(preserve_sentinel && *key == sentinel))
-        .collect();
+fn wipe_store_preserving_sentinel(store: &Arc<dyn Store>) -> Result<()> {
+    clear_store_for_recovery(store.as_ref(), Some(&ncsp_import_sentinel_key().to_array()))
+        .map_err(|e| anyhow::anyhow!("clear interrupted NCSP import: {e}"))
+}
 
-    let chunk_size = STATE_BATCH;
-    let total_chunks = keys.len().div_ceil(chunk_size);
-
-    for chunk_idx in 0..total_chunks {
-        let start = chunk_idx * chunk_size;
-        let end = (start + chunk_size).min(keys.len());
-        let chunk = &keys[start..end];
-
-        let mut cache = StoreCache::new_from_store(Arc::clone(store), false);
-        for key in chunk {
-            cache.delete(key.clone());
-        }
-        cache
-            .try_commit()
-            .map_err(|e| anyhow::anyhow!("commit store wipe: {e}"))?;
+/// A retry may replace an interrupted tail with a shorter or different one.
+/// Reset these stores while the durable import sentinel still blocks startup.
+fn reset_import_indexes(system: &NeoSystem) -> Result<()> {
+    if let Some(tracker) =
+        system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()?
+    {
+        tracker
+            .reset_store_after_rollback()
+            .map_err(|e| anyhow::anyhow!("reset TokensTracker: {e}"))?;
     }
-    Ok(())
+    if let Some(logs) =
+        system.get_service::<neo_rpc_server::application_logs::ApplicationLogsService>()?
+    {
+        logs.reset_store_after_rollback()
+            .map_err(|e| anyhow::anyhow!("reset ApplicationLogs: {e}"))?;
+    }
+    system
+        .state_reads()
+        .reset_all()
+        .map_err(|e| anyhow::anyhow!("reset StateReads: {e}"))
 }
 
 /// Wipes any partially persisted or cryptographically rejected NCSP v3 state
@@ -199,7 +259,7 @@ pub(in crate::sync::ncsp) fn rollback_incomplete_ncsp_import(system: &Arc<NeoSys
         let _ = handlers.shutdown_async_pipeline(PIPELINE_SHUTDOWN);
     }
     let store = system.store();
-    if let Err(err) = wipe_store_preserving_sentinel(&store, true) {
+    if let Err(err) = wipe_store_preserving_sentinel(&store) {
         tracing::error!(
             target: "neo::ncsp",
             error = %err,
@@ -207,44 +267,11 @@ pub(in crate::sync::ncsp) fn rollback_incomplete_ncsp_import(system: &Arc<NeoSys
         );
         return;
     }
-    if let Err(err) = flush_store_durable_best_effort(&store, "flush wiped NCSP v3 store") {
+    if let Err(err) = reset_import_indexes(system) {
         tracing::error!(
             target: "neo::ncsp",
             error = %err,
-            "failed to flush wiped NCSP v3 store; in-progress sentinel retained to block unsafe boot"
-        );
-        return;
-    }
-    // Wipe auxiliary feature stores (TokensTracker, ApplicationLogs, StateReads)
-    // BEFORE clearing the in-progress sentinel so a failed auxiliary wipe keeps
-    // the sentinel set and refuses unsafe boot onto mismatched indexes.
-    if let Ok(Some(tracker)) =
-        system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
-        && let Err(err) = tracker.reset_store_after_rollback()
-    {
-        tracing::error!(
-            target: "neo::ncsp",
-            error = %err,
-            "failed to wipe TokensTracker store after rejected NCSP v3 import; sentinel retained"
-        );
-        return;
-    }
-    if let Ok(Some(logs)) =
-        system.get_service::<neo_rpc_server::application_logs::ApplicationLogsService>()
-        && let Err(err) = logs.reset_store_after_rollback()
-    {
-        tracing::error!(
-            target: "neo::ncsp",
-            error = %err,
-            "failed to wipe ApplicationLogs store after rejected NCSP v3 import; sentinel retained"
-        );
-        return;
-    }
-    if let Err(err) = system.state_reads().reset_all() {
-        tracing::error!(
-            target: "neo::ncsp",
-            error = %err,
-            "failed to wipe StateReads store after rejected NCSP v3 import; sentinel retained"
+            "failed to reset indexes after rejected NCSP v3 import; sentinel retained"
         );
         return;
     }
@@ -285,7 +312,7 @@ fn preflight_validate_before_wipe(
     anchor_blocks: &[(Block, Vec<u8>)],
     payload: &CompactPayload,
     external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor],
-) -> Result<()> {
+) -> Result<Witness> {
     let local_height = system.current_block_index();
     if local_height > 0 && !has_incomplete_ncsp_import(&system.store()) {
         bail!(
@@ -323,17 +350,6 @@ fn preflight_validate_before_wipe(
         }
     }
 
-    for (block, vm_states) in anchor_blocks {
-        if vm_states.len() != block.transactions.len() {
-            bail!(
-                "NCSP v3 anchor block {} has {} transactions but {} VM states",
-                block.index(),
-                block.transactions.len(),
-                vm_states.len()
-            );
-        }
-    }
-
     let ledger = LedgerContract::new();
     ledger
         .set_current_block_state(
@@ -346,11 +362,7 @@ fn preflight_validate_before_wipe(
     let max_traceable = ledger
         .max_traceable_blocks_snapshot(&preflight_snapshot, settings)
         .map_err(|e| anyhow::anyhow!("read imported MaxTraceableBlocks: {e}"))?;
-    let required_start = manifest
-        .cutoff_height
-        .saturating_add(1)
-        .saturating_sub(max_traceable.max(1))
-        .max(1);
+    let required_start = anchor_window_start(manifest.cutoff_height, max_traceable, None)?;
     if manifest.anchor_window_start > required_start {
         bail!(
             "NCSP v3 anchor window start {} is shorter than MaxTraceableBlocks {max_traceable} at height {}",
@@ -386,21 +398,51 @@ fn preflight_validate_before_wipe(
         );
     }
 
-    if manifest.cutoff_height > 0 {
-        let prev_next_consensus = anchor_blocks
-            .iter()
-            .rev()
-            .find(|(b, _)| b.index() + 1 == manifest.cutoff_height)
-            .map(|(b, _)| *b.header.next_consensus());
-        verify_tip_header_witness_with_prev(
-            &preflight_snapshot,
-            &manifest.cutoff_header,
-            prev_next_consensus,
-            settings,
-        )?;
-    }
+    let prev_next_consensus = anchor_blocks
+        .iter()
+        .rev()
+        .nth(1)
+        .filter(|(b, _)| b.index().checked_add(1) == Some(manifest.cutoff_height))
+        .map(|(b, _)| *b.header.next_consensus());
+    verify_tip_header_witness_with_prev(
+        &preflight_snapshot,
+        &manifest.cutoff_header,
+        prev_next_consensus,
+        settings,
+    )
+}
 
-    Ok(())
+/// Section 5 drops witnesses. Keep the invocation on the cutoff and restore
+/// its verified script at the v1 transition or first block of the signing epoch.
+/// If history was clipped, stop at the earliest header with a known signer.
+fn restore_cutoff_witness(blocks: &mut [(Block, Vec<u8>)], verified: Witness) {
+    let Some(tip) = blocks.len().checked_sub(1) else {
+        return;
+    };
+    let mut carrier = tip;
+    while carrier >= 2 {
+        let grandparent = &blocks[carrier - 2].0.header;
+        let parent = &blocks[carrier - 1].0.header;
+        if blocks[carrier].0.header.version() != 1
+            || parent.version() != 1
+            || grandparent.index().checked_add(1) != Some(parent.index())
+            || grandparent.next_consensus() != parent.next_consensus()
+        {
+            break;
+        }
+        carrier -= 1;
+    }
+    let (invocation, script) = verified.into_scripts();
+    blocks[tip]
+        .0
+        .header
+        .witness
+        .set_invocation_script(invocation);
+    blocks[carrier]
+        .0
+        .header
+        .witness
+        .set_verification_script(script);
 }
 
 pub(in crate::sync::ncsp) fn apply_cutoff_import(
@@ -408,11 +450,11 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
     settings: &ProtocolSettings,
     manifest: &CutoffManifest,
     state_entries: &[(Vec<u8>, Vec<u8>)],
-    anchor_blocks: &[(Block, Vec<u8>)],
+    anchor_blocks: &mut [(Block, Vec<u8>)],
     payload: &CompactPayload,
     external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor],
 ) -> Result<()> {
-    preflight_validate_before_wipe(
+    let verified_witness = preflight_validate_before_wipe(
         system,
         settings,
         manifest,
@@ -421,6 +463,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         payload,
         external_anchors,
     )?;
+    restore_cutoff_witness(anchor_blocks, verified_witness);
 
     if let Some(handlers) = system.state_commit_handlers()
         && handlers.is_async_pipeline_enabled()
@@ -433,8 +476,12 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
     let store = system.store();
     // Persist the crash-recovery sentinel before mutating the store; `import_ncsp_v3`
     // clears it only after Phase 4 cryptographic verification and durable flush succeed.
+    let interrupted = has_incomplete_ncsp_import(&store);
     mark_ncsp_import_in_progress(&store)?;
-    wipe_store_preserving_sentinel(&store, true)?;
+    if interrupted {
+        reset_import_indexes(system)?;
+    }
+    wipe_store_preserving_sentinel(&store)?;
     write_state_entries(&store, state_entries)?;
 
     let full_state = system
@@ -455,18 +502,11 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         );
     }
 
+    let ledger = LedgerContract::new();
     let mut cache = StoreCache::new_from_store(Arc::clone(&store), false);
     for record in &payload.historical {
-        let mut suffix = Vec::with_capacity(HASH_KEY_SUFFIX);
-        suffix.push(PREFIX_TRANSACTION);
-        suffix.extend_from_slice(record.hash.as_ref());
-        let mut value = Vec::with_capacity(5);
-        value.push(RECORD_KIND_HASH_ONLY);
-        value.extend_from_slice(&record.height.to_le_bytes());
-        cache.update(
-            StorageKey::from_slice(LEDGER_ID, &suffix),
-            StorageItem::from_bytes(value),
-        );
+        let (key, item) = ledger.encode_transaction_hash_only_entry(&record.hash, record.height)?;
+        cache.update(key, item);
     }
     for stub in &payload.stubs {
         let mut suffix = Vec::with_capacity(STUB_KEY_SUFFIX);
@@ -482,33 +522,11 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         .try_commit()
         .map_err(|e| anyhow::anyhow!("commit ledger records: {e}"))?;
 
-    let ledger = LedgerContract::new();
     let snapshot = cache.data_cache_arc();
-    let prev_tip_nc = anchor_blocks
-        .iter()
-        .rev()
-        .find(|(b, _)| b.index() + 1 == manifest.cutoff_height)
-        .map_or(*manifest.cutoff_header.next_consensus(), |(b, _)| {
-            *b.header.next_consensus()
-        });
-    let hydrated_tip_witness = hydrate_v1_tip_witness_with_snapshot(
-        snapshot.as_ref(),
-        &manifest.cutoff_header,
-        &prev_tip_nc,
-        settings,
-    )?;
     for (block, vm_states) in anchor_blocks {
-        if block.index() == manifest.cutoff_height && manifest.cutoff_height > 0 {
-            let mut hydrated_block = block.clone();
-            hydrated_block.header.witness = hydrated_tip_witness.clone();
-            ledger
-                .stage_anchor_block_with_vm_states(snapshot.as_ref(), &hydrated_block, vm_states)
-                .map_err(|e| anyhow::anyhow!("stage anchor block {}: {e}", block.index()))?;
-        } else {
-            ledger
-                .stage_anchor_block_with_vm_states(snapshot.as_ref(), block, vm_states)
-                .map_err(|e| anyhow::anyhow!("stage anchor block {}: {e}", block.index()))?;
-        }
+        ledger
+            .stage_anchor_block_with_vm_states(snapshot.as_ref(), block, vm_states)
+            .map_err(|e| anyhow::anyhow!("stage anchor block {}: {e}", block.index()))?;
     }
     if manifest.anchor_window_start > 1 {
         ledger.stage_block_hash_index(

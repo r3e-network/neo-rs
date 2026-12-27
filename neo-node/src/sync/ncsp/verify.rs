@@ -95,7 +95,7 @@ pub(in crate::sync::ncsp) fn find_persisted_v1_verification_script_for_signer(
 /// multisig redeem script for `snapshot`'s validators (when `post_bft_address`
 /// matches `expected_signer`) or a persisted preceding header carrying the
 /// outgoing committee's script (for committee-rotation boundaries).
-pub(crate) fn hydrate_v1_tip_witness_with_snapshot(
+fn hydrate_v1_tip_witness_with_snapshot(
     snapshot: &PersistenceDataCache,
     tip_header: &Header,
     expected_signer: &UInt160,
@@ -133,14 +133,15 @@ pub(crate) fn hydrate_v1_tip_witness_with_snapshot(
     Ok(tip_header.witness.clone())
 }
 
-pub(crate) fn verify_tip_header_witness_with_prev(
+/// Returns the exact witness verified against the cutoff or live tip validators.
+pub(in crate::sync::ncsp) fn verify_tip_header_witness_with_prev(
     snapshot: &PersistenceDataCache,
     tip_header: &Header,
     prev_next_consensus: Option<UInt160>,
     settings: &ProtocolSettings,
-) -> Result<()> {
+) -> Result<Witness> {
     if tip_header.index() == 0 {
-        return Ok(());
+        return Ok(tip_header.witness.clone());
     }
     let validators_count = usize::try_from(settings.validators_count.max(1)).unwrap_or(7);
     let validators = NeoToken::new()
@@ -182,5 +183,5 @@ pub(crate) fn verify_tip_header_witness_with_prev(
             tip_header.index()
         );
     }
-    Ok(())
+    Ok(witness)
 }

@@ -6,7 +6,7 @@ Import reads that file, or downloads one and imports it.
 
 ## Overview
 
-When the storage directory is missing or empty, MainNet and TestNet start
+When the persistent storage directory is missing or empty, MainNet and TestNet start
 fast sync automatically. The node selects a catalog, downloads the package
 for the local height, verifies it, imports it, and then joins P2P for the
 remaining tail.
@@ -29,8 +29,12 @@ Automatic bootstrap stays off when any of these is true:
 
 - `--no-fast-sync` or `[fast_sync] auto = false`
 - the storage directory already contains chain data
+- the node uses the ephemeral `memory` backend
+- the operator selected NeoFS archive sync
 - the network is not MainNet or TestNet
 - `--import-acc` or `--import-ncsp` already names a local package
+
+Explicit fast sync and NeoFS archive sync require a persistent backend and a storage path.
 
 A default MainNet boot with empty storage needs no `--fast-sync` flag and no
 trust environment variables. The node fetches `config.json` and
@@ -148,8 +152,12 @@ overridden:
 
 | Setting | Fast-sync default | Override |
 |---------|-------------------|----------|
-| `NEO_IMPORT_EMPTY_BATCH_SIZE` | `512` (empty-block write-back batching) | set the env var |
-| `NEO_IMPORT_FLUSH_INTERVAL` | `10000` (blocks per durable MDBX checkpoint) | set the env var |
+| `NEO_IMPORT_EMPTY_BATCH_SIZE` | `2048` for `.acc` | 0 or 1 disables batching. Larger values are capped at 4096. |
+| `NEO_IMPORT_FLUSH_INTERVAL` | `1000000` blocks between periodic durable MDBX checkpoints | Set a positive integer. A completed import also flushes at its final boundary. |
+| `NEO_IMPORT_STOP_HEIGHT` | Unset | Inclusive `.acc` height in the range 0–4294967295. An invalid value fails the import. |
+
+Use `--import-only` for a bounded `.acc` replay. Later P2P synchronization
+does not use the import limit. Neither NCSP nor NeoFS is an `.acc` stream.
 
 When importing signed `.ncsp` packages, `neo-node` verifies the detached
 `ML-DSA-65` `.ncsp.sig` envelope before touching disk. An `NCSP v3` package

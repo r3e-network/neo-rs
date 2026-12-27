@@ -1,10 +1,9 @@
 //! Columnar `NCSP v3` window headers and compact ledger records.
 
 use anyhow::{Result, bail};
-use neo_cryptography::MerkleTree;
 use neo_primitives::codec::{BinaryWriter, MemoryReader};
 use neo_primitives::{UInt160, UInt256};
-use neo_protocol::payloads::{Block, Header, Transaction};
+use neo_protocol::payloads::{Header, Transaction};
 use neo_protocol::witness::Witness;
 
 const WINDOW_FRAME_BLOCKS: usize = 65_536;
@@ -367,25 +366,6 @@ pub(crate) fn transaction_from_unsigned(
     let witnesses = tx.signers().len();
     tx.set_witnesses(vec![Witness::empty(); witnesses]);
     Ok(tx)
-}
-
-pub(crate) fn block_from_header(header: Header, txs: Vec<Transaction>) -> Result<Block> {
-    let hashes: Vec<UInt256> = txs
-        .iter()
-        .map(|tx| {
-            tx.try_hash()
-                .map_err(|e| anyhow::anyhow!("hash window transaction: {e}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let merkle = if hashes.is_empty() {
-        UInt256::zero()
-    } else {
-        MerkleTree::compute_root(&hashes).unwrap_or_else(UInt256::zero)
-    };
-    if header.merkle_root() != &merkle {
-        bail!("NCSP v3 merkle root mismatch at height {}", header.index());
-    }
-    Ok(Block::from_parts(header, txs))
 }
 
 fn read_hash(r: &mut MemoryReader) -> Result<UInt256> {

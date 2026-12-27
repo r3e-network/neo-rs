@@ -30,6 +30,16 @@ Instead of shipping untrusted execution logs or token balances, an `NCSP v3` pac
 
 Any signature failure, witness mismatch, truncated/trailing byte after `TAG_EOF`, broken tail hash chain, or tip state-root mismatch fails closed.
 
+### Retained history and interrupted imports
+
+Section 5 retains transaction hashes and inclusion heights below the traceable window. Re-exporting a compact database preserves these records. `gettransactionheight` can return an inclusion height even when the original body is unavailable. The native contract's traceability rules still apply.
+
+Before writing state, the importer checks adjacent headers in sections 5 and 7 using the live node's rules for version progression, primary index, height, parent hash and timestamp. The first header after a gap can be checked against the recorded parent hash, but the omitted parent's timestamp and version are unavailable.
+
+The columnar headers omit witnesses. For a version-1 cutoff, the importer keeps the invocation on the cutoff header and restores the verified script at the version transition or first header signed by the new committee. If that transition predates the retained window, the first header with a known signer supplies the script for subsequent verification. With only the cutoff available, the cutoff itself supplies the script. This compact history cannot reproduce all original witnesses.
+
+When retrying an interrupted import, the node clears the unfinished ledger, application logs, token indexes and state reads under the import marker before rebuilding them. A completed, nonempty chain remains ineligible for replacement.
+
 ## Operator commands
 
 Export a single-store `NCSP v3` state snapshot (`cutoff_height == tip_height`, zero tail blocks):

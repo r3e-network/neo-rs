@@ -87,18 +87,21 @@ impl CompactPayload {
         self.historical.len() + self.window_txs.len() + self.stubs.len()
     }
 
-    pub(in crate::sync::ncsp) fn assemble(self) -> Result<(Vec<(Block, Vec<u8>)>, CompactPayload)> {
-        let mut by_hash = HashMap::new();
-        for tx in &self.window_txs {
-            if by_hash.insert(tx.hash, tx.clone()).is_some() {
-                bail!("duplicate NCSP v3 window transaction {}", tx.hash);
+    /// Consume the header and transaction columns, keeping only the compact
+    /// ledger records for bootstrap. The caller checks the assembled window.
+    pub(in crate::sync::ncsp) fn take_window(&mut self) -> Result<Vec<(Block, Vec<u8>)>> {
+        let mut by_hash = HashMap::with_capacity(self.window_txs.len());
+        for tx in std::mem::take(&mut self.window_txs) {
+            let hash = tx.hash;
+            if by_hash.insert(hash, tx).is_some() {
+                bail!("duplicate NCSP v3 window transaction {hash}");
             }
         }
         let mut blocks = Vec::with_capacity(self.headers.len());
-        for (header, hashes) in &self.headers {
+        for (header, hashes) in std::mem::take(&mut self.headers) {
             let mut txs = Vec::with_capacity(hashes.len());
             let mut vm_states = Vec::with_capacity(hashes.len());
-            for hash in hashes {
+            for hash in &hashes {
                 let record = by_hash.remove(hash).ok_or_else(|| {
                     anyhow::anyhow!("NCSP v3 window is missing transaction {hash}")
                 })?;
@@ -115,14 +118,11 @@ impl CompactPayload {
                 )?);
                 vm_states.push(record.vm_state);
             }
-            blocks.push((
-                crate::sync::ncsp::window_codec::block_from_header(header.clone(), txs)?,
-                vm_states,
-            ));
+            blocks.push((Block::from_parts(header, txs), vm_states));
         }
         if !by_hash.is_empty() {
             bail!("NCSP v3 window transactions are not referenced by any header");
         }
-        Ok((blocks, self))
+        Ok(blocks)
     }
 }

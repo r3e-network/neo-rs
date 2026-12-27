@@ -14,7 +14,6 @@ pub(in crate::sync::ncsp) const ANCHOR_KIND_BLOCKS: u8 = 1;
 pub(in crate::sync::ncsp) const ANCHOR_KIND_WINDOW_TX: u8 = 3;
 pub(in crate::sync::ncsp) const ANCHOR_KIND_HISTORY: u8 = 4;
 pub(in crate::sync::ncsp) const ANCHOR_KIND_STUB: u8 = 5;
-pub(super) const RECORD_KIND_HASH_ONLY: u8 = 0x03;
 pub(in crate::sync::ncsp) const WINDOW_FRAME_BLOCKS: usize = 65_536;
 /// Soft uncompressed payload budget for Section 4 & Section 5 frames so large
 /// contract values or window transactions never overflow the 64 MiB frame cap.

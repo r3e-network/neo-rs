@@ -530,7 +530,13 @@ pub(crate) fn verify_and_seed_token_hints_at_cutoff(
     };
     if hints.is_empty() {
         tracker
-            .write_verified_cutoff_balances(&[], &[], cutoff_header.index())
+            .write_verified_ncsp_cutoff_balances(
+                &[],
+                &[],
+                cutoff_header.index(),
+                cutoff_header.hash(),
+                hints.len(),
+            )
             .map_err(|err| anyhow::anyhow!("stamp tokens tracker cutoff watermark: {err}"))?;
         return Ok(VerifiedTokenHintsReport::default());
     }
@@ -620,7 +626,13 @@ pub(crate) fn verify_and_seed_token_hints_at_cutoff(
     }
 
     tracker
-        .write_verified_cutoff_balances(&nep17_rows, &nep11_rows, cutoff_header.index())
+        .write_verified_ncsp_cutoff_balances(
+            &nep17_rows,
+            &nep11_rows,
+            cutoff_header.index(),
+            cutoff_header.hash(),
+            hints.len(),
+        )
         .map_err(|e| anyhow::anyhow!("persist verified NCSP v3 cutoff token balances: {e}"))?;
 
     info!(

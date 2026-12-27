@@ -8,7 +8,7 @@ use crate::sync::ncsp::format::{
     TAG_SECTION6_TOKEN_HINTS_FRAME, TAG_SECTION7_TAIL_BLOCKS_FRAME, V3_HINTS_FRAME_RECORDS,
     V3_TAIL_FRAME_BLOCKS, V3_TAIL_FRAME_SOFT_BYTES, write_v3_manifest,
 };
-use crate::sync::ncsp::state_snapshot::bootstrap::anchor_window_start;
+use crate::sync::ncsp::state_snapshot::bootstrap::{anchor_window_start, verify_ledger_vm_states};
 use crate::sync::ncsp::state_snapshot::constants::{
     ANCHOR_KIND_BLOCKS, ANCHOR_KIND_HISTORY, ANCHOR_KIND_STUB, ANCHOR_KIND_WINDOW_TX,
     SECTION_FRAME_SOFT_BYTES, WINDOW_FRAME_BLOCKS,
@@ -133,7 +133,7 @@ pub(crate) fn export_ncsp_v3(
         .get_block(&cutoff_cache, HashOrIndex::Index(opts.cutoff_height))
         .map_err(|e| anyhow::anyhow!("read cutoff block: {e}"))?
         .with_context(|| format!("missing cutoff block {}", opts.cutoff_height))?;
-    // When `cutoff_block` is a scriptless Neo v3.11.6 (HF_Iara) version-1 header
+    // When `cutoff_block` is a scriptless Neo v3.11.6 version-1 header
     // at a committee-rotation height, Section 5 columnar headers strip witnesses so
     // the importer cannot walk preceding anchor headers to recover the outgoing
     // committee's redeem script. Hydrate `cutoff_header.witness` from `cutoff_cache`
@@ -230,6 +230,7 @@ pub(crate) fn export_ncsp_v3(
                 .get_transaction_state(&cutoff_cache, &hash)
                 .map_err(|e| anyhow::anyhow!("read anchor tx state: {e}"))?
                 .with_context(|| format!("missing anchor tx state for {hash}"))?;
+            verify_ledger_vm_states(settings, height, &[state.vm_state_raw()])?;
             window_txs.push(crate::sync::ncsp::window_codec::WindowTx {
                 hash,
                 height,
@@ -387,7 +388,7 @@ pub(crate) fn export_ncsp_v3(
         let mut expected_prev = cutoff_block.hash();
         let mut pending_blocks = Vec::with_capacity(V3_TAIL_FRAME_BLOCKS);
         let mut pending_bytes = 0usize;
-        for height in (opts.cutoff_height + 1)..=opts.tip_height {
+        for height in (opts.cutoff_height..=opts.tip_height).skip(1) {
             let block = ledger
                 .get_block(&tip_cache, HashOrIndex::Index(height))
                 .map_err(|e| anyhow::anyhow!("read tail block {height}: {e}"))?

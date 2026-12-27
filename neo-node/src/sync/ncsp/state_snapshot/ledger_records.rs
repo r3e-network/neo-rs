@@ -14,7 +14,6 @@ pub(in crate::sync::ncsp) fn collect_compact_ledger(
     Vec<crate::sync::ncsp::window_codec::HistoricalHash>,
     Vec<crate::sync::ncsp::window_codec::ConflictStub>,
 )> {
-    let ledger = LedgerContract::new();
     let prefix = StorageKey::create(LEDGER_ID, PREFIX_TRANSACTION);
     let mut historical = Vec::new();
     let mut stubs = Vec::new();
@@ -26,11 +25,11 @@ pub(in crate::sync::ncsp) fn collect_compact_ledger(
         if suffix.len() == HASH_KEY_SUFFIX {
             let hash = UInt256::from_bytes(&suffix[1..])
                 .map_err(|e| anyhow::anyhow!("ledger transaction hash: {e}"))?;
-            if let Some(state) = ledger
-                .get_transaction_state(cache, &hash)
-                .map_err(|e| anyhow::anyhow!("read transaction state: {e}"))?
+            if let Some(record) =
+                LedgerContract::decode_transaction_confirmation(&item.value_bytes())
+                    .map_err(|e| anyhow::anyhow!("read transaction state: {e}"))?
             {
-                let height = state.block_index();
+                let height = record.block_index;
                 if height != 0 && height < window_start {
                     historical
                         .push(crate::sync::ncsp::window_codec::HistoricalHash { hash, height });
