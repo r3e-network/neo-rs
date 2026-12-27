@@ -25,6 +25,7 @@ pub(crate) struct DbftConsensusController {
     settings: DbftSettings,
     signer: Arc<dyn ConsensusSigner>,
     running: Mutex<Option<RunningConsensus>>,
+    watchdog: Option<Arc<watchdog::Watchdog>>,
     _message_subscription: Option<MessageHandlerSubscription>,
 }
 
@@ -47,6 +48,12 @@ impl DbftConsensusController {
         install_mempool_filter(&system, settings.max_block_system_fee);
         Self {
             system: Arc::downgrade(&system),
+            watchdog: settings.role.map(|role| {
+                Arc::new(watchdog::Watchdog::new(
+                    role.auto_recover,
+                    role.min_sync_peers,
+                ))
+            }),
             settings,
             signer,
             running: Mutex::new(None),
@@ -74,15 +81,42 @@ impl DbftConsensusController {
         let Some(system) = self.system.upgrade() else {
             return false;
         };
-        let actor = ConsensusActor::new_with_signer(
-            system,
-            self.settings.clone(),
-            Arc::clone(&self.signer),
-        );
+        if system.is_draining()
+            || self
+                .watchdog
+                .as_ref()
+                .is_some_and(|watch| watch.exhausted())
+        {
+            return false;
+        }
         let cancel = CancellationToken::new();
         let manual_start = !self.settings.auto_start;
-        let round = Arc::clone(&actor.round);
-        let task = handle.spawn(actor.run(cancel.child_token(), manual_start));
+        let round = Arc::default();
+        let shared = Arc::clone(&round);
+        let shutdown = cancel.child_token();
+        let settings = self.settings.clone();
+        let signer = Arc::clone(&self.signer);
+        let watch = self.watchdog.clone();
+        let task = handle.spawn(async move {
+            let run = |token| {
+                let system = Arc::clone(&system);
+                let signer = Arc::clone(&signer);
+                let settings = settings.clone();
+                let round = Arc::clone(&shared);
+                let watchdog = watch.clone();
+                async move {
+                    let mut actor = ConsensusActor::new_with_signer(system, settings, signer);
+                    actor.round = round;
+                    actor.watchdog = watchdog;
+                    actor.run(token, manual_start).await;
+                }
+            };
+            if let Some(watchdog) = &watch {
+                watchdog.supervise(&system, &shared, shutdown, run).await;
+            } else {
+                run(shutdown).await;
+            }
+        });
         *guard = Some(RunningConsensus {
             cancel,
             task,
@@ -104,26 +138,44 @@ impl DbftConsensusController {
     }
 
     pub(crate) async fn stop_async(&self, timeout: std::time::Duration) -> bool {
-        let running = self.running.lock().take();
-        let Some(mut running) = running else {
-            return false;
+        // Keep the join handle registered throughout cancellation, including
+        // when a caller's grace period expires. Otherwise a wallet-change event
+        // could start a second worker while the first is still finishing.
+        let task = {
+            let guard = self.running.lock();
+            let Some(running) = guard.as_ref() else {
+                return false;
+            };
+            if running.cancel.is_cancelled() {
+                return false;
+            }
+            running.cancel.cancel();
+            running.task.abort_handle()
         };
-        running.cancel.cancel();
-        if tokio::time::timeout(timeout, &mut running.task)
-            .await
-            .is_err()
+        if tokio::time::timeout(timeout, async {
+            while !task.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_err()
         {
-            warn!(target: "neo", "dBFT consensus loop did not exit within grace window; aborting");
-            running.task.abort();
+            warn!(target: "neo", "dBFT consensus loop still stopping; replacement blocked until it exits");
         }
         true
+    }
+
+    pub(crate) fn recovery_status(&self) -> Option<RecoveryStatus> {
+        self.watchdog
+            .as_ref()
+            .map(|watch| watch.snapshot(std::time::Instant::now()))
     }
 
     pub(crate) fn is_running(&self) -> bool {
         self.running
             .lock()
             .as_ref()
-            .is_some_and(|r| !r.task.is_finished())
+            .is_some_and(|r| !r.cancel.is_cancelled() && !r.task.is_finished())
     }
 
     /// Resolve the same seat as the actor without asking the signer to sign.
@@ -137,12 +189,19 @@ impl DbftConsensusController {
     pub(crate) fn round_at(&self, committed: u32) -> Option<DbftRound> {
         let shared = {
             let running = self.running.lock();
-            let actor = running.as_ref().filter(|r| !r.task.is_finished())?;
+            let actor = running
+                .as_ref()
+                .filter(|r| !r.cancel.is_cancelled() && !r.task.is_finished())?;
             Arc::clone(&actor.round)
         };
         let round = *shared.lock();
         let system = self.system.upgrade()?;
-        if !round.matches_committed_height(committed) || !signing_tip_is_current(&system, committed)
+        if self
+            .watchdog
+            .as_ref()
+            .is_some_and(|watch| !watch.can_report_round(std::time::Instant::now()))
+            || !round.matches_committed_height(committed)
+            || !signing_tip_is_current(&system, committed)
         {
             return Some(DbftRound::Waiting);
         }

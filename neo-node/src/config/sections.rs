@@ -656,6 +656,8 @@ pub(crate) struct DbftSection {
     pub auto_start: Option<bool>,
     /// Minimum connected peers for the first synchronized round of a signing role.
     pub min_sync_peers: Option<u16>,
+    /// Enable bounded local recovery for role-managed dBFT. Monitoring stays on.
+    pub auto_recover: Option<bool>,
     #[serde(alias = "Network")]
     pub network: Option<u32>,
     #[serde(alias = "MaxBlockSize")]
@@ -700,6 +702,7 @@ pub(crate) struct DbftRole {
     pub account: Option<neo_primitives::UInt160>,
     pub standby: bool,
     pub min_sync_peers: usize,
+    pub auto_recover: bool,
 }
 
 #[derive(Debug, Clone)]

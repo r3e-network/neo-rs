@@ -16,6 +16,10 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+
+#[cfg(test)]
+mod recovery_tests;
+
 impl ConsensusActor {
     #[cfg(test)]
     pub(super) fn new(
@@ -64,6 +68,8 @@ impl ConsensusActor {
             signer,
             service: None,
             round: Arc::default(),
+            watchdog: None,
+            stopping: CancellationToken::new(),
             event_rx: None,
             proposal_transactions: HashMap::new(),
             candidate_template: None,
@@ -393,6 +399,9 @@ impl ConsensusActor {
             }
         };
         let max_transactions_per_block = self.system.settings().max_transactions_per_block as usize;
+        if let Some(watch) = &self.watchdog {
+            watch.set_block_time(Duration::from_millis(expected_block_time));
+        }
         let now = Self::current_time_ms();
         if !self.iara_enabled {
             let store_cache = self.system.store_cache();
@@ -614,7 +623,9 @@ impl ConsensusActor {
     }
 
     pub(super) fn should_drop_broadcast_message(&self, payload: &ConsensusPayload) -> bool {
-        if self.settings.role.is_some() && !at_signing_tip(&self.system, payload.block_index) {
+        if self.stopping.is_cancelled()
+            || (self.settings.role.is_some() && !at_signing_tip(&self.system, payload.block_index))
+        {
             return true;
         }
         // `ChangeView` payloads carry the view being left (`target_view - 1`),
@@ -664,7 +675,7 @@ impl ConsensusActor {
                 if !self.check_shadow_canary(block_index).await {
                     return;
                 }
-                if !self.authorize_block_commit(&block_data) {
+                if self.stopping.is_cancelled() || !self.authorize_block_commit(&block_data) {
                     return;
                 }
                 #[cfg(feature = "ai-diagnostics")]
@@ -730,7 +741,11 @@ impl ConsensusActor {
         {
             return;
         }
-        if !self.authorize_consensus_payload(&payload) {
+        // Re-check after the asynchronous canary and before publishing. The
+        // worker can be retired or the tip can change while waiting.
+        if self.should_drop_broadcast_message(&payload)
+            || !self.authorize_consensus_payload(&payload)
+        {
             return;
         }
 
@@ -786,6 +801,9 @@ impl ConsensusActor {
             }
         }
 
+        if self.should_drop_broadcast_message(&payload) {
+            return;
+        }
         if let Err(err) = self
             .system
             .local_node_handle()
@@ -846,15 +864,63 @@ impl ConsensusActor {
 }
 
 impl ConsensusActor {
+    fn heartbeat(&self) {
+        let Some(watch) = &self.watchdog else {
+            return;
+        };
+        let height = self.system.current_block_index();
+        let validating = self.service.as_ref().is_some_and(|svc| {
+            self.my_index.is_some() && height.checked_add(1) == Some(svc.context().block_index)
+        });
+        watch.heartbeat(height, validating, std::time::Instant::now());
+    }
+
+    // This supplements the normal view-change and post-Commit timers. Never
+    // discard votes, rewind a view or send a new vote to force progress.
+    fn recover_stalled_round(&mut self) {
+        let (Some(watch), Some(service), Some(seat)) =
+            (&self.watchdog, &mut self.service, self.my_index)
+        else {
+            return;
+        };
+        let ctx = service.context();
+        if self.stopping.is_cancelled()
+            || !service.is_running()
+            || self.pending_block.is_some()
+            || self.system.is_draining()
+            || ctx.my_index != Some(seat)
+            || !should_request_recovery_on_start(ctx)
+            || !at_signing_tip(&self.system, ctx.block_index)
+            || !watch.recovery_due(std::time::Instant::now(), seat)
+        {
+            return;
+        }
+        let height = ctx.block_index;
+        let view = ctx.view_number;
+        match service.request_recovery() {
+            Ok(()) => {
+                watch.request_queued();
+                warn!(target:"neo::consensus",height, view, "queued a dBFT RecoveryRequest after sustained lack of block progress");
+            }
+            Err(error) => {
+                warn!(target:"neo::consensus", height, view, %error, "unable to queue dBFT recovery")
+            }
+        }
+    }
+
     /// Runs the dBFT consensus event loop until cancelled.
     pub(super) async fn run(mut self, cancel: CancellationToken, manual_start: bool) {
+        self.stopping = cancel.clone();
+        if cancel.is_cancelled() {
+            return;
+        }
         if let Some(role) = self.settings.role {
             use election::SyncCheck;
             tracing::info!(target: "neo::consensus", min_peers = role.min_sync_peers, "waiting for initial chain synchronization");
             loop {
                 let check = tokio::select! {
                     () = cancel.cancelled() => return,
-                    check = election::sync_check(&self.system, role.min_sync_peers) => check,
+                    check = tokio::time::timeout(Duration::from_secs(2),election::sync_check(&self.system, role.min_sync_peers)) => check.unwrap_or(SyncCheck::Waiting),
                 };
                 *self.round.lock() = match check {
                     SyncCheck::InsufficientPeers {
@@ -867,6 +933,7 @@ impl ConsensusActor {
                     },
                     SyncCheck::Waiting | SyncCheck::Ready => DbftRound::Waiting,
                 };
+                self.heartbeat();
                 if check == SyncCheck::Ready {
                     break;
                 }
@@ -889,6 +956,7 @@ impl ConsensusActor {
         if self.settings.auto_start || manual_start {
             self.start_from_chain();
         }
+        self.heartbeat();
 
         loop {
             #[cfg(feature = "ai-diagnostics")]
@@ -910,11 +978,19 @@ impl ConsensusActor {
                         None => std::future::pending().await,
                     }
                 } => match evt {
-                    Some(event) => self.on_service_event(event).await,
+                    Some(event) => tokio::select!{
+                        biased;
+                        ()=cancel.cancelled()=>break,
+                        ()=self.on_service_event(event)=>{}
+                    },
+                    None if self.watchdog.is_some() => break,
                     None => self.event_rx = None,
                 },
                 res = persist_rx.recv() => match res {
-                    Ok(message) => self.on_persist_completed((*message.block).clone()),
+                    Ok(message) => {
+                        self.on_persist_completed((*message.block).clone());
+                        self.heartbeat();
+                    },
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(
                             target: "neo::consensus",
@@ -931,6 +1007,13 @@ impl ConsensusActor {
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
+                // Keep an always-ready stream of transaction outcomes from
+                // starving the consensus timer and worker heartbeat.
+                _ = timer.tick() => {
+                    self.on_timer_tick();
+                    self.heartbeat();
+                    if !cancel.is_cancelled(){self.recover_stalled_round();}
+                },
                 res = relay_rx.recv() => match res {
                     Ok(outcome) => self.on_relay_result(outcome),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -938,7 +1021,6 @@ impl ConsensusActor {
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
-                _ = timer.tick() => self.on_timer_tick(),
             }
         }
     }

@@ -26,6 +26,8 @@ mod recovery;
 pub(crate) mod rpc;
 mod secure_signer;
 mod signer_factory;
+mod watchdog;
+pub(crate) use watchdog::RecoveryStatus;
 
 #[cfg(test)]
 mod tests;
@@ -253,6 +255,8 @@ struct ConsensusActor {
     signer: Arc<dyn neo_consensus::ConsensusSigner>,
     service: Option<ConsensusService>,
     round: Arc<parking_lot::Mutex<DbftRound>>,
+    watchdog: Option<Arc<watchdog::Watchdog>>,
+    stopping: tokio_util::sync::CancellationToken,
     event_rx: Option<tokio::sync::mpsc::Receiver<neo_consensus::ConsensusEvent>>,
     proposal_transactions: HashMap<UInt256, Transaction>,
     candidate_template: Option<CandidateBlockTemplate>,

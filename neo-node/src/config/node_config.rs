@@ -567,6 +567,15 @@ impl NodeConfig {
         protocol_settings: &ProtocolSettings,
     ) -> Result<Option<DbftSettings>> {
         if let Some(section) = &self.dbft {
+            if section.auto_recover.is_some()
+                && (!section.enabled
+                    || !matches!(
+                        self.role,
+                        Some(super::NodeRole::Consensus | super::NodeRole::Candidate)
+                    ))
+            {
+                bail!("dbft.auto_recover requires enabled dBFT with role consensus or candidate");
+            }
             if !section.enabled {
                 return Ok(None);
             }
@@ -604,6 +613,7 @@ impl NodeConfig {
                     account,
                     standby,
                     min_sync_peers: peers.into(),
+                    auto_recover: section.auto_recover.unwrap_or(true),
                 });
             } else if section.min_sync_peers.is_some() {
                 bail!("dbft.min_sync_peers requires role consensus or candidate");

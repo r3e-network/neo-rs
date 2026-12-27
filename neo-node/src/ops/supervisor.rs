@@ -11,10 +11,14 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+mod consensus_exit;
 #[cfg(unix)]
 mod notify;
+
+pub(crate) use consensus_exit::exit_unresponsive_consensus;
 
 /// Environment variable set on the supervised child process to prevent recursion.
 pub(crate) const SUPERVISED_CHILD_ENV: &str = "NEO_SUPERVISED_CHILD";
@@ -161,29 +165,66 @@ pub(crate) fn clean_resolved_exe_path(path: PathBuf) -> PathBuf {
 }
 
 struct SupervisorStopSignals {
+    eof: CancellationToken,
     #[cfg(unix)]
     sigterm: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     sigint: Option<tokio::signal::unix::Signal>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Signal,
+    Eof,
+}
+
 impl SupervisorStopSignals {
-    fn register() -> Self {
+    fn register(input: Option<impl std::io::Read + Send + 'static>) -> std::io::Result<Self> {
+        // Only the supervisor consumes the outer lifetime pipe. EOF must
+        // survive a swap and interrupt backoff even when no child exists.
+        let eof = CancellationToken::new();
+        if let Some(mut input) = input {
+            let shutdown = eof.clone();
+            std::thread::Builder::new()
+                .name("supervisor-lifetime".into())
+                .spawn(move || {
+                    let _ = std::io::copy(&mut input, &mut std::io::sink());
+                    shutdown.cancel();
+                })?;
+        }
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
-            Self {
+            Ok(Self {
+                eof,
                 sigterm: signal(SignalKind::terminate()).ok(),
                 sigint: signal(SignalKind::interrupt()).ok(),
-            }
+            })
         }
         #[cfg(not(unix))]
         {
-            Self {}
+            Ok(Self { eof })
         }
     }
 
-    async fn recv(&mut self) {
+    async fn recv(&mut self) -> Stop {
+        let eof = self.eof.clone();
+        tokio::select! {
+            biased;
+            () = eof.cancelled() => Stop::Eof,
+            () = self.recv_signal() => Stop::Signal,
+        }
+    }
+
+    async fn wait_to_restart(&mut self, backoff: Duration) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.recv() => false,
+            () = tokio::time::sleep(backoff) => true,
+        }
+    }
+
+    async fn recv_signal(&mut self) {
         #[cfg(unix)]
         {
             tokio::select! {
@@ -236,7 +277,19 @@ fn requested_stop_exit_code(status: ExitStatus) -> i32 {
     1
 }
 
-fn forward_graceful_stop_to_child(child: &tokio::process::Child) {
+fn forward_graceful_stop_to_child(
+    child: &tokio::process::Child,
+    request: Stop,
+    grant: &mut Option<consensus_exit::Grant>,
+    lifetime: &mut Option<tokio::process::ChildStdin>,
+) {
+    // Revoke emergency exit before asking the child to drain. Sending both
+    // EOF and SIGTERM could make the child treat this as two stop requests.
+    drop(grant.take());
+    if request == Stop::Eof || cfg!(not(unix)) {
+        drop(lifetime.take());
+        return;
+    }
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         let pid_str = pid.to_string();
@@ -317,7 +370,9 @@ async fn run_process_supervisor_async(
     let mut window_start = Instant::now();
     let mut recovering = false;
     let mut active_canary: Option<CanaryProbation> = None;
-    let mut stop_signals = SupervisorStopSignals::register();
+    let stop_on_eof = child_args.iter().any(|arg| arg == "--stop-on-eof");
+    let mut stop_signals = SupervisorStopSignals::register(stop_on_eof.then(std::io::stdin))?;
+    let mut consensus_restarts = consensus_exit::Restarts::default();
     let mut last_swap_attempt: Option<Instant> = None;
 
     info!(
@@ -330,10 +385,17 @@ async fn run_process_supervisor_async(
     );
 
     loop {
+        if stop_signals.eof.is_cancelled() {
+            return Ok(0);
+        }
         let mut cmd = tokio::process::Command::new(&exe);
         cmd.args(&child_args)
             .env(SUPERVISED_CHILD_ENV, "1")
-            .stdin(Stdio::inherit())
+            .stdin(if stop_on_eof {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         if let Some(dir) = upgrade_dir {
@@ -369,6 +431,11 @@ async fn run_process_supervisor_async(
             }
         });
 
+        let mut grant = consensus_exit::Grant::prepare(&mut cmd)
+            .inspect_err(|error| {
+                warn!(target: "neo::supervisor", %error, "dBFT process fallback unavailable for this child");
+            })
+            .ok();
         #[cfg(unix)]
         let relay =
             notify::prepare(&mut cmd).context("failed to prepare child notification socket")?;
@@ -403,6 +470,14 @@ async fn run_process_supervisor_async(
             }
         };
         let child_pid = child.id();
+        // Child::wait closes its attached stdin before polling. Retain the
+        // only writer ourselves until a parent stop or this child's exit.
+        let mut lifetime = child.stdin.take();
+        if let (Some(grant), Some(pid)) = (&mut grant, child_pid)
+            && let Err(error) = grant.bind(pid)
+        {
+            warn!(target: "neo::supervisor", %error, "dBFT process fallback could not be armed");
+        }
         let mut stop_requested = false;
         let mut force_killed = false;
         // Match the child's systemd shutdown extension (`shutdown_drain_secs + 90s`)
@@ -435,25 +510,25 @@ async fn run_process_supervisor_async(
             #[cfg(not(unix))]
             let notification = std::future::pending::<()>();
             tokio::select! {
-                () = notification => {}
-                () = &mut retire, if active_canary.is_some() => active_canary = None,
-                res = child.wait() => {
-                    break res.context("failed waiting on supervised neo-node child")?;
-                }
-                () = stop_signals.recv(), if !stop_requested => {
+                biased;
+                request = stop_signals.recv(), if !stop_requested => {
                     stop_requested = true;
                     info!(
                         target: "neo::supervisor",
                         child_pid = ?child.id(),
                         grace_secs = stop_grace.as_secs(),
-                        "supervisor received shutdown signal; forwarding graceful stop to child"
+                        ?request,
+                        "supervisor received stop request; forwarding graceful stop to child"
                     );
-                    forward_graceful_stop_to_child(&child);
+                    forward_graceful_stop_to_child(&child, request, &mut grant, &mut lifetime);
                     let now = tokio::time::Instant::now();
                     let deadline = now
                         .checked_add(stop_grace)
                         .unwrap_or_else(|| now + Duration::from_secs(3600));
                     stop_deadline.as_mut().reset(deadline);
+                }
+                res = child.wait() => {
+                    break res.context("failed waiting on supervised neo-node child")?;
                 }
                 () = &mut stop_deadline, if stop_requested && !force_killed => {
                     force_killed = true;
@@ -465,6 +540,8 @@ async fn run_process_supervisor_async(
                     );
                     let _ = child.kill().await;
                 }
+                () = &mut retire, if active_canary.is_some() => active_canary = None,
+                () = notification => {}
             }
         };
         let uptime = started.elapsed();
@@ -472,12 +549,12 @@ async fn run_process_supervisor_async(
         if let Some(relay) = relay {
             relay.finish();
         }
-        if stop_requested {
+        if stop_requested || stop_signals.eof.is_cancelled() {
             info!(
                 target: "neo::supervisor",
                 exit_status = %status,
                 uptime_secs = uptime.as_secs(),
-                "supervised child exited after forwarded shutdown signal; watchdog stopping"
+                "supervised child exited after stop request; watchdog stopping"
             );
             return Ok(requested_stop_exit_code(status));
         }
@@ -568,6 +645,7 @@ async fn run_process_supervisor_async(
                 // Intentional swap: zero backoff delay before next loop iteration.
             }
             ChildExitAction::Restart => {
+                let unresponsive = grant.as_ref().is_some_and(|g| g.reported(status.code()));
                 if let (Some(dir), Some(canary)) = (upgrade_dir, active_canary.take()) {
                     let reason = format!(
                         "upgraded binary '{}' crashed ({status}) after {}s (< {}s canary window)",
@@ -581,10 +659,12 @@ async fn run_process_supervisor_async(
                             warn!(
                                 target: "neo::supervisor",
                                 restored_version = ?restored.active_version,
-                                "automatic canary rollback succeeded; respawning previous binary"
+                                "automatic canary rollback succeeded after a crash"
                             );
-                            recovering = true;
-                            continue;
+                            if !unresponsive {
+                                recovering = true;
+                                continue;
+                            }
                         }
                         Err(err) => {
                             error!(target: "neo::supervisor", error = %err, "automatic canary rollback failed");
@@ -592,6 +672,10 @@ async fn run_process_supervisor_async(
                     }
                 }
 
+                if unresponsive {
+                    warn!(target: "neo::supervisor", ?child_pid,
+                        "unresponsive dBFT worker did not exit after cancellation; child reaped");
+                }
                 match record_crash_and_check_limit(
                     uptime,
                     &mut streak,
@@ -607,16 +691,18 @@ async fn run_process_supervisor_async(
                             streak,
                             max_crash_restarts,
                             backoff_secs = backoff.as_secs(),
-                            "supervised child crashed; respawning with crash-recovery mode"
+                            "supervised child crashed; entering crash-recovery backoff"
                         );
-                        recovering = true;
-                        tokio::select! {
-                            () = tokio::time::sleep(backoff) => {}
-                            () = stop_signals.recv() => {
-                                info!(target: "neo::supervisor", "shutdown signal received during crash backoff; stopping");
-                                return Ok(0);
-                            }
+                        if !stop_signals.wait_to_restart(backoff).await {
+                            info!(target: "neo::supervisor", "stop requested during crash backoff; stopping");
+                            return Ok(0);
                         }
+                        if unresponsive && !consensus_restarts.allow(Instant::now()) {
+                            error!(target: "neo::supervisor",
+                                "three dBFT worker timeout restarts within 15 minutes; manual intervention required");
+                            return Ok(EXIT_CODE_NO_RETRY);
+                        }
+                        recovering = true;
                     }
                     Err(final_streak) => {
                         error!(
@@ -626,7 +712,11 @@ async fn run_process_supervisor_async(
                             max_crash_restarts,
                             "crash-loop circuit breaker tripped; stopping supervisor"
                         );
-                        return Ok(status.code().unwrap_or(1));
+                        return Ok(if unresponsive {
+                            EXIT_CODE_NO_RETRY
+                        } else {
+                            status.code().unwrap_or(1)
+                        });
                     }
                 }
             }
@@ -637,6 +727,21 @@ async fn run_process_supervisor_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn service_eof_interrupts_backoff_even_when_no_child_is_running() {
+        let mut signals = SupervisorStopSignals::register(Some(std::io::empty())).unwrap();
+        assert!(
+            !tokio::time::timeout(
+                Duration::from_secs(5),
+                signals.wait_to_restart(Duration::from_secs(30))
+            )
+            .await
+            .unwrap()
+        );
+        assert!(signals.eof.is_cancelled());
+        assert!(!signals.wait_to_restart(Duration::ZERO).await);
+    }
 
     #[cfg(unix)]
     #[test]
