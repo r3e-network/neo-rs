@@ -51,6 +51,40 @@ groups:
           description: "{{ $value }} NEP-17 transfers in the last hour produced a different fingerprint on the fast path than on the canonical interpreter."
           runbook: "Capture the block height from the log and report it; this is a correctness signal, not a capacity one."
 
+  - name: neo_consensus_recovery
+    interval: 15s
+    rules:
+      - alert: ConsensusWorkerUnresponsive
+        expr: neo_consensus_recovery_state{state="unresponsive"} == 1
+        for: 15s
+        labels:
+          severity: warning
+          component: consensus
+        annotations:
+          summary: "Local dBFT worker is unresponsive"
+          description: "{{ $labels.instance }} has reported an unresponsive worker for at least 15 seconds."
+          runbook: "Check worker logs, CPU pressure and signing service latency. Confirm the previous worker has stopped before any manual recovery."
+
+      - alert: ConsensusRecoveryExhausted
+        expr: neo_consensus_recovery_state{state="exhausted"} == 1
+        labels:
+          severity: critical
+          component: consensus
+        annotations:
+          summary: "dBFT restart budget exhausted"
+          description: "{{ $labels.instance }} has stopped retrying the local consensus worker."
+          runbook: "Investigate recent worker failures and verify the old signer is inactive before restarting the node."
+
+      - alert: ConsensusWorkerRestarted
+        expr: increase(neo_consensus_recovery_actions_total{action="restart_actor"}[5m]) > 0
+        labels:
+          severity: warning
+          component: consensus
+        annotations:
+          summary: "Local dBFT worker restarted"
+          description: "{{ $labels.instance }} restarted a consensus worker during the last five minutes."
+          runbook: "Check recovery logs and the current worker state. A healthy candidate on standby need not sign blocks."
+
   - name: neo_node_resources
     interval: 30s
     rules:

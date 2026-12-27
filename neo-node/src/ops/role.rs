@@ -178,12 +178,25 @@ impl RoleMonitor {
         round?.progress(std::time::Instant::now())
     }
 
-    fn round_at(&self, height: u32) -> Option<DbftRound> {
+    fn consensus_controller(&self) -> Option<Arc<DbftConsensusController>> {
         self.system
             .upgrade()?
             .get_service::<DbftConsensusController>()
-            .ok()??
-            .round_at(height)
+            .ok()?
+    }
+
+    fn round_at(&self, height: u32) -> Option<DbftRound> {
+        self.consensus_controller()?.round_at(height)
+    }
+
+    /// Read the local watchdog outside the role and health locks. Its restart
+    /// budget can be exhausted even when there is no longer a live round.
+    pub(super) fn recovery_status(&self) -> Option<crate::consensus::RecoveryStatus> {
+        if !self.wants_consensus || !matches!(self.role, NodeRole::Candidate | NodeRole::Consensus)
+        {
+            return None;
+        }
+        self.consensus_controller()?.recovery_status()
     }
 
     fn round_status(

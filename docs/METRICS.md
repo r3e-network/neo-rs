@@ -165,12 +165,25 @@ SecureSign enclave/gateway signing latency.
 | `neo_consensus_view_changes_total` | counter | Total dBFT view changes observed by this validator |
 | `neo_consensus_height` | gauge | Current dBFT consensus round block height |
 | `neo_consensus_view` | gauge | Current dBFT consensus view number |
+| `neo_consensus_recovery_enabled` | gauge | Whether automatic dBFT recovery actions are enabled. Monitoring continues when disabled. |
+| `neo_consensus_recovery_state` | gauge | One active `state` among `starting`, `healthy`, `disconnected`, `stalled`, `unresponsive`, `backoff`, `exhausted`, `stopped` and `unknown` |
+| `neo_consensus_heartbeat_age_seconds` | gauge | Age of the last local worker heartbeat, omitted until a heartbeat is available |
+| `neo_consensus_recovery_retry_in_seconds` | gauge | Time left before the worker restart, present during backoff |
+| `neo_consensus_recovery_actions_total` | counter | Worker restarts and queued requests by `action`. Values are `restart_actor`, `request_recovery` and `retry_peers`. |
+| `neo_consensus_candidate_standby` | gauge | `1` for a healthy, ready candidate on standby. Omitted unless the candidate and watchdog observations agree at the current sampled height. |
 | `neo_securesign_rpcs_total` | counter | Total SecureSign remote signing RPCs attempted |
 | `neo_securesign_errors_total` | counter | Total SecureSign remote signing RPC errors |
 | `neo_securesign_slow_rpcs_total` | counter | Total SecureSign signing RPCs exceeding the slow threshold |
 | `neo_securesign_rpc_duration_ms_sum` | counter | Cumulative SecureSign signing RPC latency in milliseconds |
 | `neo_securesign_last_rpc_duration_ms` | gauge | Latency of the most recent SecureSign signing RPC in milliseconds |
 | `neo_securesign_keepalive_up` | gauge | `1` when the latest SecureSign readiness/keepalive probe returned `Single` |
+
+The six watchdog families apply only to named `consensus` and `candidate` roles
+with a local dBFT watchdog. The `role` label distinguishes them. A worker can
+keep reporting heartbeats while the chain is stalled. An `unresponsive` state
+indicates a missing or overdue heartbeat or a worker being cancelled after a
+timeout. A healthy standby candidate can have no commits. Check the restart
+counter for short backoff periods that fall between scrapes.
 
 ### JSON-RPC server
 

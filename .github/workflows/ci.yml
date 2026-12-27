@@ -247,6 +247,14 @@ jobs:
           --tmpfs /prometheus:rw,nosuid,noexec,size=8m --tmpfs /tmp:rw,nosuid,noexec,size=32m \
           --workdir /checks --mount "type=bind,source=$PWD,target=/checks,readonly" \
           "$PROMETHEUS" test rules alerts.test.yml
+        cd "$GITHUB_WORKSPACE"
+        for rules in deployment/mainnet/monitoring/alerts.yml monitoring/prometheus/alerts/neo-blockchain.yml; do
+          docker run --rm --pull never --network none --read-only --entrypoint /bin/promtool \
+            --tmpfs /prometheus:rw,nosuid,noexec,size=8m --tmpfs /tmp:rw,nosuid,noexec,size=32m \
+            --workdir /checks --mount "type=bind,source=$PWD/$rules,target=/checks/alerts.yml,readonly" \
+            --mount "type=bind,source=$PWD/scripts/tests/fixtures/consensus-recovery.test.yml,target=/checks/consensus-recovery.test.yml,readonly" \
+            "$PROMETHEUS" test rules consensus-recovery.test.yml
+        done
     - name: Test dashboards, Agent, exchange outbox and native release contents
       run: |
         node --test scripts/test_admin_refresh.mjs scripts/test_explorer_refresh.mjs

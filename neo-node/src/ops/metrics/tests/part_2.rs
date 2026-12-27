@@ -152,7 +152,8 @@ fn gather_prometheus_includes_acceleration_families() {
 #[test]
 fn monitoring_assets_only_reference_exported_metrics() {
     let _guard = TEST_LOCK.lock();
-    let exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let mut exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    exposition.push_str(&crate::ops::health::recovery_tests::recovery_exposition());
     let families: std::collections::BTreeSet<&str> = exposition
         .lines()
         .filter_map(|line| line.strip_prefix("# TYPE "))
@@ -363,6 +364,7 @@ fn metrics_documentation_matches_the_exposition() {
         }),
     );
     exposition.push_str(std::str::from_utf8(&role).unwrap());
+    exposition.push_str(&crate::ops::health::recovery_tests::recovery_exposition());
     let families: std::collections::BTreeSet<String> = exposition
         .lines()
         .filter_map(|line| line.strip_prefix("# TYPE "))

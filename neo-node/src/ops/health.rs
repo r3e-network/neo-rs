@@ -199,6 +199,17 @@ impl RoleObservation {
             self.status.worker,
         );
     }
+
+    fn candidate_standby(&self, recovery: &crate::consensus::RecoveryStatus) -> Option<bool> {
+        if self.status.role != crate::config::NodeRole::Candidate
+            || !self.current
+            || recovery.height.is_none()
+            || recovery.height != self.status.observed_height
+        {
+            return None;
+        }
+        Some(self.ready && self.status.state == "standby" && recovery.state == "healthy")
+    }
 }
 
 impl HealthState {
@@ -635,16 +646,112 @@ pub(crate) async fn readiness_with_role(
     (status, response)
 }
 
+/// Publish only bounded worker signals, independent of the availability of a
+/// current election. The vote, seat, height and free-form details stay private.
+fn write_recovery_metrics(
+    body: &mut Vec<u8>,
+    role: crate::config::NodeRole,
+    recovery: &crate::consensus::RecoveryStatus,
+    standby: Option<bool>,
+) {
+    use crate::config::NodeRole;
+    use std::io::Write as _;
+    if !matches!(role, NodeRole::Consensus | NodeRole::Candidate) {
+        return;
+    }
+    const STATES: [&str; 8] = [
+        "starting",
+        "healthy",
+        "disconnected",
+        "stalled",
+        "unresponsive",
+        "backoff",
+        "exhausted",
+        "stopped",
+    ];
+    let state = if STATES.contains(&recovery.state) {
+        recovery.state
+    } else {
+        "unknown"
+    };
+    let mut gauge = |name: &str, help: &str, value: f64| {
+        writeln!(body, "# HELP neo_consensus_{name} {help}\n# TYPE neo_consensus_{name} gauge\nneo_consensus_{name}{{role=\"{role}\"}} {value}")
+            .expect("writing into a Vec cannot fail");
+    };
+    gauge(
+        "recovery_enabled",
+        "Whether automatic dBFT recovery actions are enabled.",
+        u8::from(recovery.enabled).into(),
+    );
+    if let Some(age) = recovery.heartbeat_age_ms {
+        gauge(
+            "heartbeat_age_seconds",
+            "Age of the latest local dBFT worker heartbeat.",
+            Duration::from_millis(age).as_secs_f64(),
+        );
+    }
+    if let Some(delay) = recovery.retry_in_ms {
+        gauge(
+            "recovery_retry_in_seconds",
+            "Remaining dBFT worker restart delay.",
+            Duration::from_millis(delay).as_secs_f64(),
+        );
+    }
+    if let Some(standby) = standby {
+        gauge(
+            "candidate_standby",
+            "Healthy standby at the current candidate observation.",
+            u8::from(standby).into(),
+        );
+    }
+    writeln!(body, "# HELP neo_consensus_recovery_state Local dBFT watchdog state (one active).\n# TYPE neo_consensus_recovery_state gauge")
+        .expect("writing into a Vec cannot fail");
+    for label in STATES.into_iter().chain(["unknown"]) {
+        writeln!(
+            body,
+            "neo_consensus_recovery_state{{role=\"{role}\",state=\"{label}\"}} {}",
+            u8::from(state == label)
+        )
+        .expect("writing into a Vec cannot fail");
+    }
+    writeln!(body, "# HELP neo_consensus_recovery_actions_total Local dBFT worker restarts and recovery requests queued.\n# TYPE neo_consensus_recovery_actions_total counter")
+        .expect("writing into a Vec cannot fail");
+    for (action, count) in [
+        ("restart_actor", recovery.restarts),
+        ("request_recovery", recovery.recovery_requests),
+        ("retry_peers", recovery.peer_retries),
+    ] {
+        writeln!(
+            body,
+            "neo_consensus_recovery_actions_total{{role=\"{role}\",action=\"{action}\"}} {count}"
+        )
+        .expect("writing into a Vec cannot fail");
+    }
+}
+
 async fn metrics_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse {
     // Emit standard Prometheus 0.0.4 exposition text unconditionally (matches
     // docs/METRICS.md and avoids violating strict OpenMetrics 1.0.0 grammar on
     // Prometheus 2.25+/3.x scrapers).
     let mut body = crate::ops::metrics::gather_prometheus();
-    if let Some(role) = observe_health(&ctx.state).await.role {
+    let sample = observe_health(&ctx.state).await;
+    if let Some(role) = sample.role {
         if !body.is_empty() && !body.ends_with(b"\n") {
             body.push(b'\n');
         }
         role.write_metrics(&mut body);
+        if let Some(recovery) = sample
+            .state
+            .role
+            .and_then(|monitor| monitor.recovery_status())
+        {
+            write_recovery_metrics(
+                &mut body,
+                role.status.role,
+                &recovery,
+                role.candidate_standby(&recovery),
+            );
+        }
     }
     (
         [(
@@ -724,6 +831,9 @@ fn routes_with_thresholds(
         .route("/livez", get(live_handler))
         .with_state(ctx)
 }
+
+#[cfg(test)]
+pub(super) mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -969,7 +1079,7 @@ mod tests {
         assert!(resolve_bind("", 9090).is_err());
     }
 
-    async fn send_router_request(
+    pub(super) async fn send_router_request(
         router: &Router,
         method: &str,
         path: &str,

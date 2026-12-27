@@ -1,0 +1,107 @@
+# Run once per stack: mount its rules beside this file as alerts.yml, then
+# promtool test rules consensus-recovery.test.yml. Both stacks scrape every 15s.
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: Monitor overdue heartbeats even with automatic recovery disabled
+    interval: 15s
+    input_series:
+      # One bad scrape at t=0 clears before the threshold. The next episode
+      # starts at 30s, one scrape before the candidate's episode.
+      - {series: 'neo_consensus_recovery_enabled{job="neo-node",instance="neo-mainnet-1",service="neo-node",role="consensus"}', values: '0x6'}
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="neo-mainnet-1",service="neo-node",role="consensus",state="unresponsive"}', values: '1 0 1x2 0x1'}
+      - {series: 'neo_consensus_recovery_enabled{job="neo-node",instance="b:9090",role="candidate"}', values: '1x6'}
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="b:9090",role="candidate",state="unresponsive"}', values: '0x2 1x2 0'}
+      # A role change at the same scrape target must not inherit pending time.
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="c:9090",role="candidate",state="unresponsive"}', values: '1 stale'}
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="c:9090",role="consensus",state="unresponsive"}', values: '_ 1 0x4'}
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="c:9090",role="consensus",state="stalled"}', values: '_ 0 1x4'}
+    alert_rule_test:
+      - {alertname: ConsensusWorkerUnresponsive, eval_time: 0s, exp_alerts: []}
+      - {alertname: ConsensusWorkerUnresponsive, eval_time: 15s, exp_alerts: []}
+      - {alertname: ConsensusWorkerUnresponsive, eval_time: 30s, exp_alerts: []}
+      - alertname: ConsensusWorkerUnresponsive
+        eval_time: 45s
+        exp_alerts:
+          - &unresponsive_a
+            exp_labels: {job: neo-node, instance: neo-mainnet-1, service: neo-node, role: consensus, state: unresponsive, severity: warning, component: consensus}
+            exp_annotations:
+              summary: "Local dBFT worker is unresponsive"
+              description: "neo-mainnet-1 has reported an unresponsive worker for at least 15 seconds."
+              runbook: "Check worker logs, CPU pressure and signing service latency. Confirm the previous worker has stopped before any manual recovery."
+      - alertname: ConsensusWorkerUnresponsive
+        eval_time: 1m
+        exp_alerts:
+          - *unresponsive_a
+          - &unresponsive_b
+            exp_labels: {job: neo-node, instance: 'b:9090', role: candidate, state: unresponsive, severity: warning, component: consensus}
+            exp_annotations:
+              summary: "Local dBFT worker is unresponsive"
+              description: "b:9090 has reported an unresponsive worker for at least 15 seconds."
+              runbook: "Check worker logs, CPU pressure and signing service latency. Confirm the previous worker has stopped before any manual recovery."
+      - {alertname: ConsensusWorkerUnresponsive, eval_time: 1m15s, exp_alerts: [*unresponsive_b]}
+      - {alertname: ConsensusWorkerUnresponsive, eval_time: 1m30s, exp_alerts: []}
+
+  - name: Page immediately on exhaustion and clear on return to service
+    interval: 15s
+    input_series:
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="a:9090",role="candidate",state="backoff"}', values: '1 0x2'}
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="a:9090",role="candidate",state="exhausted"}', values: '0 1x1 0'}
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="a:9090",role="candidate",state="healthy"}', values: '0x2 1'}
+      - {series: 'neo_consensus_candidate_standby{job="neo-node",instance="a:9090",role="candidate"}', values: '_x2 1'}
+      - {series: 'neo_consensus_recovery_enabled{job="neo-node",instance="b:9090",role="consensus"}', values: '0x3'}
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="b:9090",role="consensus",state="stopped"}', values: '1x3'}
+      - {series: 'neo_consensus_recovery_state{job="neo-node",instance="b:9090",role="consensus",state="exhausted"}', values: '0x3'}
+    alert_rule_test:
+      - {alertname: ConsensusRecoveryExhausted, eval_time: 0s, exp_alerts: []}
+      - alertname: ConsensusRecoveryExhausted
+        eval_time: 15s
+        exp_alerts:
+          - &exhausted
+            exp_labels: {job: neo-node, instance: 'a:9090', role: candidate, state: exhausted, severity: critical, component: consensus}
+            exp_annotations:
+              summary: "dBFT restart budget exhausted"
+              description: "a:9090 has stopped retrying the local consensus worker."
+              runbook: "Investigate recent worker failures and verify the old signer is inactive before restarting the node."
+      - {alertname: ConsensusRecoveryExhausted, eval_time: 30s, exp_alerts: [*exhausted]}
+      - {alertname: ConsensusRecoveryExhausted, eval_time: 45s, exp_alerts: []}
+      - {alertname: ConsensusWorkerUnresponsive, eval_time: 45s, exp_alerts: []}
+
+  - name: Only actor restarts count and each instance ages out independently
+    interval: 15s
+    input_series:
+      # A restarts at 30s. B's process counter resets at 45s, then its
+      # worker restarts at 75s. A reset to zero alone is not a restart.
+      - {series: 'neo_consensus_recovery_actions_total{job="neo-node",instance="a:9090",role="consensus",action="restart_actor"}', values: '2x1 3x22'}
+      - {series: 'neo_consensus_recovery_actions_total{job="neo-node",instance="b:9090",role="candidate",action="restart_actor"}', values: '2x2 0x1 1x19'}
+      - {series: 'neo_consensus_recovery_actions_total{job="neo-node",instance="c:9090",role="consensus",action="restart_actor"}', values: '0x24'}
+      - {series: 'neo_consensus_recovery_actions_total{job="neo-node",instance="c:9090",role="consensus",action="request_recovery"}', values: '0+1x24'}
+      - {series: 'neo_consensus_recovery_actions_total{job="neo-node",instance="c:9090",role="consensus",action="retry_peers"}', values: '0+1x24'}
+    alert_rule_test:
+      - {alertname: ConsensusWorkerRestarted, eval_time: 15s, exp_alerts: []}
+      - alertname: ConsensusWorkerRestarted
+        eval_time: 30s
+        exp_alerts:
+          - &restart_a
+            exp_labels: {job: neo-node, instance: 'a:9090', role: consensus, action: restart_actor, severity: warning, component: consensus}
+            exp_annotations:
+              summary: "Local dBFT worker restarted"
+              description: "a:9090 restarted a consensus worker during the last five minutes."
+              runbook: "Check recovery logs and the current worker state. A healthy candidate on standby need not sign blocks."
+      - {alertname: ConsensusWorkerRestarted, eval_time: 45s, exp_alerts: [*restart_a]}
+      - alertname: ConsensusWorkerRestarted
+        eval_time: 1m15s
+        exp_alerts:
+          - *restart_a
+          - &restart_b
+            exp_labels: {job: neo-node, instance: 'b:9090', role: candidate, action: restart_actor, severity: warning, component: consensus}
+            exp_annotations:
+              summary: "Local dBFT worker restarted"
+              description: "b:9090 restarted a consensus worker during the last five minutes."
+              runbook: "Check recovery logs and the current worker state. A healthy candidate on standby need not sign blocks."
+      # A five-minute range excludes the sample exactly at its left edge.
+      - {alertname: ConsensusWorkerRestarted, eval_time: 5m, exp_alerts: [*restart_a, *restart_b]}
+      - {alertname: ConsensusWorkerRestarted, eval_time: 5m15s, exp_alerts: [*restart_b]}
+      - {alertname: ConsensusWorkerRestarted, eval_time: 5m45s, exp_alerts: [*restart_b]}
+      - {alertname: ConsensusWorkerRestarted, eval_time: 6m, exp_alerts: []}
