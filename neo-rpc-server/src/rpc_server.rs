@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -530,6 +530,27 @@ impl RpcServer {
         self.local_addr
     }
 
+    /// Check the transport required for RPC Basic auth. A profile preview can
+    /// check for a configured certificate. A listener must use loaded TLS.
+    pub fn validate_auth_transport(
+        bind_address: IpAddr,
+        rpc_user: &str,
+        tls_enabled: bool,
+    ) -> Result<(), RpcError> {
+        if !rpc_user.trim().is_empty() && !bind_address.is_loopback() && !tls_enabled {
+            return Err(RpcError::new(
+                -32603,
+                format!(
+                    "Authenticated RPC on non-loopback address {bind_address} requires TLS. \
+                     Set rpc.tls_cert_file (JSON SslCert) or --rpc-tls-cert to a PEM file \
+                     containing the certificate chain and private key, or bind RPC to 127.0.0.1 or ::1."
+                ),
+                None,
+            ));
+        }
+        Ok(())
+    }
+
     /// Starts the HTTP/HTTPS RPC listener and background session cleanup task.
     pub fn start_rpc_server(
         &mut self,
@@ -540,20 +561,12 @@ impl RpcServer {
             return Ok(());
         }
 
+        Self::validate_auth_transport(
+            self.settings.bind_address,
+            &self.settings.rpc_user,
+            tls_config.is_some(),
+        )?;
         self.self_handle = Some(handle.clone());
-
-        // Security: reject non-localhost bind with auth but without TLS — credentials
-        // would be transmitted in plaintext. A TLS-terminating reverse proxy is the
-        // supported alternative; the operator must set `tls_cert_path` or bind to loopback.
-        let has_auth = !self.settings.rpc_user.trim().is_empty();
-        let is_localhost = self.settings.bind_address.is_loopback();
-        if has_auth && !is_localhost && tls_config.is_none() {
-            return Err(RpcError::new(
-                -32603,
-                "RPC server is binding to a non-localhost address with authentication enabled but WITHOUT TLS encryption. Credentials would be transmitted in plaintext. Either set `tls_cert_path` in the config, bind to 127.0.0.1, or place the server behind a TLS-terminating reverse proxy.",
-                None,
-            ));
-        }
 
         let auth = Arc::new(BasicAuth::from_settings(&self.settings));
         let connection_limiter = Arc::new(Semaphore::new(
