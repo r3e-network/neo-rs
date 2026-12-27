@@ -16,12 +16,16 @@
 //! - **NEP-17**: Fungible tokens (balances, transfer history)
 //! - **NEP-11**: Non-fungible tokens (NFT ownership, transfer history)
 
+mod checkpoint;
+mod coverage;
 pub mod extensions;
 pub mod runtime;
 pub mod service;
 pub mod settings;
 pub mod trackers;
 
+pub use checkpoint::TrackerCheckpoint;
+pub(crate) use coverage::Nep17BalanceGap;
 pub use extensions::{bigint_var_size, find_prefix, find_range};
 pub use runtime::TokensTracker;
 pub use service::TokensTrackerService;

@@ -180,6 +180,13 @@ pub(super) fn normalize_stored_fault_exceptions(value: &mut Value) -> bool {
     changed
 }
 
+impl ApplicationLogsService {
+    /// Old block logs retained the engine's initial state after native persistence.
+    pub(crate) fn legacy_native_halt(trigger: Option<&str>, vmstate: Option<&str>) -> bool {
+        matches!(trigger, Some("OnPersist" | "PostPersist")) && vmstate == Some("BREAK")
+    }
+}
+
 pub(super) fn promote_native_persist_vmstate(value: &mut Value) -> bool {
     let Some(executions) = value.get_mut("executions").and_then(Value::as_array_mut) else {
         return false;
@@ -191,7 +198,7 @@ pub(super) fn promote_native_persist_vmstate(value: &mut Value) -> bool {
         };
         let trigger = obj.get("trigger").and_then(Value::as_str);
         let vmstate = obj.get("vmstate").and_then(Value::as_str);
-        if matches!(trigger, Some("OnPersist" | "PostPersist")) && vmstate == Some("BREAK") {
+        if ApplicationLogsService::legacy_native_halt(trigger, vmstate) {
             obj.insert("vmstate".to_string(), Value::String("HALT".to_string()));
             changed = true;
         }

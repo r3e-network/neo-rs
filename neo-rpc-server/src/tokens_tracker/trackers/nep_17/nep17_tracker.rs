@@ -12,7 +12,7 @@ use neo_execution::ledger::ApplicationExecuted;
 use neo_execution::native::{GasToken, NeoToken, fungible_token::PREFIX_ACCOUNT};
 use neo_primitives::UInt160;
 use neo_storage::StorageKey;
-use neo_storage::persistence::PersistenceDataCache;
+use neo_storage::persistence::{PersistenceDataCache, SeekDirection, StoreSnapshot};
 use neo_system::NeoSystem;
 use neo_vm::VmState;
 use num_traits::Zero;
@@ -23,6 +23,8 @@ use tracing::warn;
 const NEP17_BALANCE_PREFIX: u8 = 0xe8;
 const NEP17_TRANSFER_SENT_PREFIX: u8 = 0xe9;
 const NEP17_TRANSFER_RECEIVED_PREFIX: u8 = 0xea;
+// Separate from transfer history so pruning cannot discard an unresolved balance.
+const NEP17_UNRESOLVED_PREFIX: u8 = 0xeb;
 
 /// Gas limit for the `balanceOf` query engine.
 const NEP17_BALANCE_OF_GAS: i64 = 17_000_000;
@@ -113,14 +115,12 @@ impl Nep17Tracker {
         );
     }
 
-    fn save_balance(
-        &mut self,
+    fn read_balance(
+        &self,
         record: &BalanceChangeRecord,
         balances: &BalanceContext<'_>,
         [gas_ready, neo_ready]: &mut [Option<bool>; 2],
-    ) {
-        let key = Nep17BalanceKey::new(record.user, record.asset);
-
+    ) -> Option<num_bigint::BigInt> {
         // The native fast path must preserve the same failures as balanceOf:
         // an absent account is zero, a malformed account keeps its last good row.
         let native = if record.asset == GasToken::contract_hash() {
@@ -130,55 +130,80 @@ impl Nep17Tracker {
         } else {
             None
         };
-        let balance = if let Some((id, ready)) = native {
+        if let Some((id, ready)) = native {
             if !*ready.get_or_insert_with(|| balances.can_call_native(&self.base, &record.asset)) {
-                return;
+                return None;
             }
             let account = StorageKey::create_with_uint160(id, PREFIX_ACCOUNT, &record.user);
-            if let Some(item) = balances.snapshot.get(&account) {
-                let Some(amount) = native_balance(&item.value_bytes(), id == GasToken::ID) else {
-                    return;
-                };
-                amount
+            return if let Some(item) = balances.snapshot.get(&account) {
+                native_balance(&item.value_bytes(), id == GasToken::ID)
             } else {
-                num_bigint::BigInt::zero()
-            }
-        } else {
-            let Some(engine) = balances.call(
-                &self.base,
-                record.asset,
-                NEP17_BALANCE_OF_GAS,
-                &[ContractCall {
-                    method: "balanceOf",
-                    args: vec![record.user.to_bytes()],
-                }],
-            ) else {
-                return;
+                Some(num_bigint::BigInt::zero())
             };
+        }
 
-            if engine.state().contains(VmState::FAULT) || engine.result_stack().is_empty() {
-                warn!(
-                    target: "neo::tokens_tracker",
-                    track = self.track_name(),
-                    "balanceOf faulted or returned empty stack"
-                );
-                return;
-            }
+        let engine = balances.call(
+            &self.base,
+            record.asset,
+            NEP17_BALANCE_OF_GAS,
+            &[ContractCall {
+                method: "balanceOf",
+                args: vec![record.user.to_bytes()],
+            }],
+        )?;
+        if engine.state().contains(VmState::FAULT) || engine.result_stack().is_empty() {
+            warn!(
+                target: "neo::tokens_tracker",
+                track = self.track_name(),
+                "balanceOf faulted or returned empty stack"
+            );
+            return None;
+        }
 
-            let Ok(balance_item) = engine.result_stack().peek(0) else {
-                return;
-            };
-            let neo_vm::StackItem::Integer(balance) = balance_item else {
-                warn!(
-                    target: "neo::tokens_tracker",
-                    track = self.track_name(),
-                    "balanceOf returned non-integer"
-                );
-                return;
-            };
-            balance.to_bigint()
+        let neo_vm::StackItem::Integer(balance) = engine.result_stack().peek(0).ok()? else {
+            warn!(
+                target: "neo::tokens_tracker",
+                track = self.track_name(),
+                "balanceOf returned non-integer"
+            );
+            return None;
         };
+        Some(balance.to_bigint())
+    }
 
+    fn unresolved_prefix(user: &UInt160) -> [u8; 1 + UInt160::LENGTH] {
+        let mut prefix = [NEP17_UNRESOLVED_PREFIX; 1 + UInt160::LENGTH];
+        prefix[1..].copy_from_slice(user.as_byte_slice());
+        prefix
+    }
+
+    pub(crate) fn has_unresolved_balance(snapshot: &dyn StoreSnapshot, user: &UInt160) -> bool {
+        !snapshot
+            .seek_limited_bytes(
+                Some(&Self::unresolved_prefix(user)),
+                None,
+                SeekDirection::Forward,
+                1,
+            )
+            .is_empty()
+    }
+
+    fn save_balance(
+        &mut self,
+        record: &BalanceChangeRecord,
+        balances: &BalanceContext<'_>,
+        native_ready: &mut [Option<bool>; 2],
+    ) {
+        let balance = self.read_balance(record, balances, native_ready);
+        let prefix = Self::unresolved_prefix(&record.user);
+        let mut marker = [0; 1 + 2 * UInt160::LENGTH];
+        marker[..prefix.len()].copy_from_slice(&prefix);
+        marker[prefix.len()..].copy_from_slice(record.asset.as_byte_slice());
+        self.base.update_balance_marker(&marker, balance.is_none());
+        let Some(balance) = balance else {
+            return;
+        };
+        let key = Nep17BalanceKey::new(record.user, record.asset);
         if balance.is_zero() {
             let _ = self.base.delete(NEP17_BALANCE_PREFIX, &key);
             return;

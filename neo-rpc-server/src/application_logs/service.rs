@@ -22,15 +22,18 @@ use tracing::{error, warn};
 use super::ApplicationLogsSettings;
 
 mod fault_messages;
+mod gap;
 mod handlers;
 mod json;
 #[cfg(test)]
 mod tests;
+mod tip;
 mod types;
 
 pub(crate) use fault_messages::{csharp_fault_exception_message, unwrap_interop_service_error};
 use fault_messages::{normalize_stored_fault_exceptions, promote_native_persist_vmstate};
 use json::{notification_to_json, trigger_to_string, vm_state_to_string};
+pub use tip::ApplicationLogsTip;
 pub use types::{
     AcceptedFlush, DEFAULT_ACCEPTED_BYTE_CAP, ImportSessionOutcome, LogsFlushTelemetry,
     PersistenceUnitOutcome,
@@ -48,7 +51,11 @@ pub struct ApplicationLogsService {
     disabled: AtomicBool,
     /// Monotonic count of handler errors or panics observed since startup.
     error_count: AtomicU64,
-    /// Last durably committed block height (`u64::MAX` when no block has been indexed).
+    /// Failed staging only matters if the ledger commits that block.
+    failed_staging: AtomicU64,
+    /// First known missing callback, as height + 1. Zero means none.
+    committed_gap: AtomicU64,
+    /// Last committed block height plus one, or zero before any block is indexed.
     last_indexed_height: AtomicU64,
     /// Records promoted by finished units plus the import session state.
     accepted: Mutex<AcceptedLogs>,
@@ -77,6 +84,10 @@ impl ApplicationLogsService {
     /// `commit_batch`, import `write_accepted`, and `commit_external_batch` —
     /// so a crash cannot leave durable logs without a persisted tip.
     const PREFIX_DURABLE_CURSOR: u8 = 0x43;
+    /// NCSP cutoff imported without execution. This is never a receipt or cursor.
+    const PREFIX_NCSP_ANCHOR: u8 = 0x44;
+    /// A committed block lost its logs. Later receipts cannot certify coverage.
+    const PREFIX_COMMITTED_GAP: u8 = 0x45;
     /// Standard Zstd frame magic; unambiguous against UTF-8 JSON objects (`{`).
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
     const ZSTD_MIN_BYTES: usize = 128;
@@ -85,18 +96,30 @@ impl ApplicationLogsService {
 
     /// Creates a new ApplicationLogs service.
     pub fn new(settings: ApplicationLogsSettings, store: Arc<dyn Store>) -> Self {
-        let initial_height = Self::load_store_watermark_from(store.as_ref())
+        Self::try_new(settings, store).expect("failed to read ApplicationLogs startup cursor")
+    }
+
+    /// Opens a service while surfacing backend snapshot failures to the caller.
+    pub fn try_new(
+        settings: ApplicationLogsSettings,
+        store: Arc<dyn Store>,
+    ) -> neo_storage::StorageResult<Self> {
+        let snapshot = store.try_snapshot()?;
+        let committed_gap = Self::gap_height_in(snapshot.as_ref());
+        let initial_height = Self::load_store_watermark_from(snapshot.as_ref())
             .map_or(0, |(height, _)| u64::from(height) + 1);
-        Self {
+        Ok(Self {
             settings,
             store,
             snapshot: Mutex::new(None),
             disabled: AtomicBool::new(false),
             error_count: AtomicU64::new(0),
+            failed_staging: AtomicU64::new(0),
+            committed_gap: AtomicU64::new(committed_gap.map_or(0, |h| u64::from(h) + 1)),
             last_indexed_height: AtomicU64::new(initial_height),
             accepted: Mutex::new(AcceptedLogs::default()),
             unit: Mutex::new(None),
-        }
+        })
     }
 
     /// Returns `true` when the service disabled itself after an error/panic.
@@ -134,33 +157,13 @@ impl ApplicationLogsService {
         *self.snapshot.lock() = None;
         *self.unit.lock() = None;
         *self.accepted.lock() = AcceptedLogs::default();
-        let keys: Vec<Vec<u8>> = {
-            let snapshot = self.store.snapshot();
-            neo_storage::persistence::ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::find(
-                snapshot.as_ref(),
-                None,
-                neo_storage::persistence::SeekDirection::Forward,
-            )
-            .map(|(k, _)| k)
-            .collect()
-        };
-        for chunk in keys.chunks(4096) {
-            let mut snapshot = self.store.snapshot();
-            with_exclusive_snapshot(&mut snapshot, "ApplicationLogs wipe", |snap| {
-                for key in chunk {
-                    neo_storage::persistence::WriteStore::delete(snap, key.clone())
-                        .map_err(|e| format!("delete ApplicationLogs key: {e}"))?;
-                }
-                snap.try_commit()
-                    .map_err(|e| format!("commit ApplicationLogs wipe: {e}"))
-            })?;
-        }
-        match self.store.try_flush_durable() {
-            Ok(()) => {}
-            Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
-            Err(e) => return Err(format!("durable flush wiped ApplicationLogs store: {e}")),
-        }
+        neo_storage::persistence::store_snapshot::clear_store_for_recovery(
+            self.store.as_ref(),
+            None,
+        )?;
         self.last_indexed_height.store(0, Ordering::Release);
+        self.failed_staging.store(0, Ordering::Release);
+        self.committed_gap.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -234,17 +237,20 @@ impl ApplicationLogsService {
     /// `PREFIX_HEIGHT_INDEX` entry when only retention indexing is present
     /// (e.g. nodes that wrote height indices before the cursor key existed).
     fn load_store_watermark(&self) -> Option<(u32, UInt256)> {
-        Self::load_store_watermark_from(self.store.as_ref())
+        Self::load_store_watermark_from(self.store.snapshot().as_ref())
     }
 
-    fn load_store_watermark_from(store: &dyn Store) -> Option<(u32, UInt256)> {
-        let snapshot = store.snapshot();
+    fn load_store_watermark_from(snapshot: &dyn StoreSnapshot) -> Option<(u32, UInt256)> {
         if let Some(raw) = snapshot.try_get(&Self::durable_cursor_key())
             && let Some(cursor) = Self::decode_durable_cursor(&raw)
         {
             return Some(cursor);
         }
-        Self::scan_highest_height_index(&*snapshot)
+        // A retention index can include receipts beyond a failed callback.
+        if Self::gap_height_in(snapshot).is_some() {
+            return None;
+        }
+        Self::scan_highest_height_index(snapshot)
     }
 
     fn scan_highest_height_index(snapshot: &dyn StoreSnapshot) -> Option<(u32, UInt256)> {
@@ -266,10 +272,18 @@ impl ApplicationLogsService {
     }
 
     fn write_durable_cursor_in_snapshot(
+        &self,
         snapshot: &mut dyn StoreSnapshot,
         height: u32,
         block_hash: &UInt256,
     ) -> Result<(), String> {
+        if let Some(missing) = self.gap_height()
+            && height >= missing
+        {
+            return Err(format!(
+                "cannot certify logs at height {height} after a missed callback at {missing}"
+            ));
+        }
         snapshot
             .put(
                 Self::durable_cursor_key(),
@@ -407,63 +421,60 @@ impl ApplicationLogsService {
         Ok(snapshot.has_record_bytes(&key))
     }
 
+    fn read_checked_log(
+        snapshot: &dyn StoreSnapshot,
+        prefix: u8,
+        hash: &UInt256,
+    ) -> neo_storage::StorageResult<Option<Value>> {
+        let mut key = Self::block_log_key(hash);
+        key[0] = prefix;
+        let Some(log) = snapshot
+            .try_get_bytes(&key)
+            .as_deref()
+            .and_then(Self::decode_log_payload)
+        else {
+            return Ok(None);
+        };
+        let (identity, other) = if prefix == Self::PREFIX_TX {
+            ("txid", "blockhash")
+        } else {
+            ("blockhash", "txid")
+        };
+
+        // Legacy records may omit both IDs. If the expected ID is present it
+        // takes precedence over metadata such as a transaction's block hash.
+        let matches = match log.get(identity) {
+            Some(Value::String(id)) => UInt256::parse(id).is_ok_and(|stored| stored == *hash),
+            None | Some(Value::Null) => log.get(other).is_none_or(Value::is_null),
+            _ => false,
+        };
+        if !matches {
+            return Err(neo_storage::StorageError::serialization(
+                "application log identity conflicts with its storage key",
+            ));
+        }
+        Ok(Some(log))
+    }
+
+    /// Read a committed transaction log, checking its stored identity when present.
+    pub fn try_get_transaction_log(
+        &self,
+        hash: &UInt256,
+    ) -> neo_storage::StorageResult<Option<Value>> {
+        let snapshot = self.store.try_snapshot()?;
+        Self::read_checked_log(snapshot.as_ref(), Self::PREFIX_TX, hash)
+    }
+
     fn read_block_and_tx_logs_in_snapshot(
         snapshot: &dyn StoreSnapshot,
         block_hash: &UInt256,
         tx_hashes: &[UInt256],
     ) -> neo_storage::StorageResult<(Option<Value>, Vec<(UInt256, Option<Value>)>)> {
-        let block_key = Self::block_log_key(block_hash);
-        let block_log = match snapshot
-            .try_get_bytes(&block_key)
-            .as_deref()
-            .and_then(Self::decode_log_payload)
-        {
-            Some(log) => {
-                let matches = match log.get("blockhash") {
-                    Some(Value::String(id)) => {
-                        UInt256::parse(id).is_ok_and(|stored| stored == *block_hash)
-                    }
-                    None | Some(Value::Null) => log.get("txid").is_none_or(Value::is_null),
-                    _ => false,
-                };
-                if !matches {
-                    return Err(neo_storage::StorageError::serialization(
-                        "block application log identity conflicts with its storage key",
-                    ));
-                }
-                Some(log)
-            }
-            None => None,
-        };
-
+        let block_log = Self::read_checked_log(snapshot, Self::PREFIX_BLOCK, block_hash)?;
         let mut tx_logs = Vec::with_capacity(tx_hashes.len());
-        let mut tx_key = [0u8; 1 + UINT256_SIZE];
-        tx_key[0] = Self::PREFIX_TX;
         for tx_hash in tx_hashes {
-            tx_key[1..].copy_from_slice(tx_hash.as_byte_slice());
-            let decoded = match snapshot
-                .try_get_bytes(&tx_key)
-                .as_deref()
-                .and_then(Self::decode_log_payload)
-            {
-                Some(log) => {
-                    let matches = match log.get("txid") {
-                        Some(Value::String(id)) => {
-                            UInt256::parse(id).is_ok_and(|stored| stored == *tx_hash)
-                        }
-                        None | Some(Value::Null) => log.get("blockhash").is_none_or(Value::is_null),
-                        _ => false,
-                    };
-                    if !matches {
-                        return Err(neo_storage::StorageError::serialization(
-                            "transaction application log identity conflicts with its storage key",
-                        ));
-                    }
-                    Some(log)
-                }
-                None => None,
-            };
-            tx_logs.push((*tx_hash, decoded));
+            let log = Self::read_checked_log(snapshot, Self::PREFIX_TX, tx_hash)?;
+            tx_logs.push((*tx_hash, log));
         }
         Ok((block_log, tx_logs))
     }
@@ -504,36 +515,11 @@ impl ApplicationLogsService {
         &self,
         hash: &UInt256,
     ) -> neo_storage::StorageResult<Option<Value>> {
-        let mut key = Self::block_log_key(hash);
         let snapshot = self.store.try_snapshot()?;
-        let (log, identity, other) = if let Some(raw) = snapshot.try_get_bytes(&key)
-            && let Some(log) = Self::decode_log_payload(&raw)
-        {
-            drop(snapshot);
-            (log, "blockhash", "txid")
-        } else {
-            key[0] = Self::PREFIX_TX;
-            let raw = snapshot.try_get_bytes(&key);
-            drop(snapshot);
-            let Some(log) = raw.as_deref().and_then(Self::decode_log_payload) else {
-                return Ok(None);
-            };
-            (log, "txid", "blockhash")
-        };
-
-        // Legacy records may omit both IDs. If the expected ID is present it
-        // takes precedence over metadata such as a transaction's block hash.
-        let matches = match log.get(identity) {
-            Some(Value::String(id)) => UInt256::parse(id).is_ok_and(|stored| stored == *hash),
-            None | Some(Value::Null) => log.get(other).is_none_or(Value::is_null),
-            _ => false,
-        };
-        if !matches {
-            return Err(neo_storage::StorageError::serialization(
-                "application log identity conflicts with its storage key",
-            ));
+        if let Some(log) = Self::read_checked_log(snapshot.as_ref(), Self::PREFIX_BLOCK, hash)? {
+            return Ok(Some(log));
         }
-        Ok(Some(log))
+        Self::read_checked_log(snapshot.as_ref(), Self::PREFIX_TX, hash)
     }
 
     /// Zero-DOM raw JSON variant of [`Self::get_application_log`] for unfiltered
@@ -717,6 +703,9 @@ impl ApplicationLogsService {
     }
 
     fn start_batch(&self) {
+        // If the previous ledger write rolled back, no committed callback
+        // consumed its staging failure. A retry starts with an independent view.
+        self.failed_staging.store(0, Ordering::Release);
         if self.unit.lock().is_some() {
             // A persistence unit stages its own records. Installing a snapshot
             // here would commit them before the chain commit is known.
@@ -770,6 +759,15 @@ impl ApplicationLogsService {
             let Some(open) = unit.as_mut() else {
                 return Ok(PersistenceUnitOutcome::NotOpen);
             };
+            if let Some(height) = open.failed_height {
+                *unit = None;
+                self.note_gap(height);
+                return Err(
+                    crate::rpc_error::RpcError::internal_server_error().with_data(format!(
+                        "application logs callback failed at height {height}"
+                    )),
+                );
+            }
             let mut records = std::mem::take(&mut open.committed);
             records.append(&mut open.staged);
             let watermark = open.watermark;
@@ -942,7 +940,7 @@ impl ApplicationLogsService {
             if let Some(cutoff) = prune_cutoff {
                 Self::prune_entries_through_in_snapshot(snapshot, cutoff)?;
             }
-            Self::write_durable_cursor_in_snapshot(snapshot, watermark.0, &watermark.1)?;
+            self.write_durable_cursor_in_snapshot(snapshot, watermark.0, &watermark.1)?;
             snapshot
                 .try_commit()
                 .map_err(|err| format!("application logs external batch commit failed: {err}"))
@@ -984,7 +982,7 @@ impl ApplicationLogsService {
                 Self::prune_entries_through_in_snapshot(snapshot, cutoff)?;
             }
             if let Some((height, hash)) = watermark {
-                Self::write_durable_cursor_in_snapshot(snapshot, height, &hash)?;
+                self.write_durable_cursor_in_snapshot(snapshot, height, &hash)?;
             }
             snapshot
                 .try_commit()
@@ -1073,19 +1071,14 @@ impl ApplicationLogsService {
     /// compares that against the chain height: a logs watermark behind the chain
     /// is what a crash between the two store flushes leaves.
     ///
-    /// Outside an import session, falls back to the persisted online cursor (or
-    /// the highest height-index entry) so startup reconcile can observe online
-    /// commits after a restart.
+    /// After the last import commit is durably flushed and the session closes,
+    /// follow the persisted cursor again. The same process can continue syncing
+    /// online without reopening the service.
     pub fn watermark(&self) -> Option<(u32, UInt256)> {
         let accepted = self.accepted.lock();
-        if accepted.session_active {
-            return accepted.durable_watermark;
-        }
-        // After an import session, keep reporting the in-memory durable claim
-        // (including `None` when records were committed but never durably
-        // flushed). Only cold / online paths with no session watermarks fall
-        // back to the persisted store cursor.
-        if accepted.durable_watermark.is_some() || accepted.committed_watermark.is_some() {
+        // Closing a session can itself commit pending records. Do not certify
+        // those bytes from the store until the fallible flush has succeeded.
+        if accepted.session_active || accepted.committed_watermark != accepted.durable_watermark {
             return accepted.durable_watermark;
         }
         drop(accepted);
@@ -1113,15 +1106,21 @@ impl ApplicationLogsService {
     /// returns, which cannot back a success report, so this method surfaces the
     /// error instead.
     ///
-    /// The `0x43` cursor is written with the log records in [`Self::write_accepted`]
-    /// / [`Self::commit_external_batch`]. This method rewrites that cursor before
-    /// the durable flush so the flush covers logs and cursor together, then
-    /// promotes the in-memory watermark only after the backend confirms the
-    /// flush. A cursor persist or flush failure fails closed: the watermark stays
-    /// put and the caller fails its checkpoint instead of reporting one.
+    /// Every commit writes the `0x43` cursor with its records. Only an active
+    /// import checkpoint may rewrite it. Once the session closes, a shutdown
+    /// flush must preserve any newer cursor written by online blocks.
+    /// Promote the import watermark only after the backend confirms the flush.
     pub fn try_flush_durable(&self) -> Result<(), crate::rpc_error::RpcError> {
-        let committed_watermark = self.accepted.lock().committed_watermark;
-        if let Some(watermark) = committed_watermark {
+        if let Some(height) = self.gap_height() {
+            self.persist_gap(height).map_err(|err| {
+                crate::rpc_error::RpcError::internal_server_error().with_data(err)
+            })?;
+        }
+        let (session_active, committed_watermark) = {
+            let accepted = self.accepted.lock();
+            (accepted.session_active, accepted.committed_watermark)
+        };
+        if session_active && let Some(watermark) = committed_watermark {
             self.persist_durable_cursor(watermark.0, &watermark.1)
                 .map_err(|err| {
                     crate::rpc_error::RpcError::internal_server_error().with_data(err)
@@ -1136,7 +1135,7 @@ impl ApplicationLogsService {
             let should_advance = accepted
                 .durable_watermark
                 .is_none_or(|existing| watermark.0 >= existing.0);
-            if should_advance {
+            if accepted.committed_watermark == Some(watermark) && should_advance {
                 accepted.durable_watermark = Some(watermark);
             }
         }
@@ -1146,7 +1145,7 @@ impl ApplicationLogsService {
     fn persist_durable_cursor(&self, height: u32, block_hash: &UInt256) -> Result<(), String> {
         let mut write = self.store.snapshot();
         with_exclusive_snapshot(&mut write, "application logs durable cursor", |snapshot| {
-            Self::write_durable_cursor_in_snapshot(snapshot, height, block_hash)?;
+            self.write_durable_cursor_in_snapshot(snapshot, height, block_hash)?;
             snapshot
                 .try_commit()
                 .map_err(|err| format!("application logs durable cursor commit failed: {err}"))
@@ -1264,15 +1263,18 @@ impl ApplicationLogsService {
         Ok(total_changed)
     }
 
-    fn discard_staged_batch(&self) {
+    fn discard_staged_batch(&self, height: u32) {
         {
             let mut unit = self.unit.lock();
             if let Some(open) = unit.as_mut() {
                 open.staged.clear();
+                open.failed_height.get_or_insert(height);
                 return;
             }
         }
         let _ = self.snapshot.lock().take();
+        self.failed_staging
+            .store(u64::from(height) + 1, Ordering::Release);
     }
 
     fn commit_batch(&self) -> Result<(), String> {
@@ -1293,12 +1295,15 @@ impl ApplicationLogsService {
         let staged = self.snapshot.lock().take();
         match staged {
             Some((mut snapshot, watermark)) => {
+                let gap = self.gap_height();
                 let prune_cutoff = self
                     .retention_blocks()
                     .and_then(|window| watermark.and_then(|(h, _)| h.checked_sub(window)));
                 with_exclusive_snapshot(&mut snapshot, "application logs commit", |snap| {
-                    if let Some((height, hash)) = watermark {
-                        Self::write_durable_cursor_in_snapshot(snap, height, &hash)?;
+                    if let Some(missing) = gap {
+                        Self::write_gap(snap, missing)?;
+                    } else if let Some((height, hash)) = watermark {
+                        self.write_durable_cursor_in_snapshot(snap, height, &hash)?;
                     }
                     if let Some(cutoff) = prune_cutoff {
                         Self::prune_entries_through_in_snapshot(snap, cutoff)?;
@@ -1306,7 +1311,9 @@ impl ApplicationLogsService {
                     snap.try_commit()
                         .map_err(|err| format!("application logs commit failed: {err}"))
                 })?;
-                if let Some((height, _)) = watermark {
+                if gap.is_none()
+                    && let Some((height, _)) = watermark
+                {
                     self.record_indexed_height(height);
                 }
                 Ok(())
@@ -1435,9 +1442,31 @@ impl ApplicationLogsService {
         Value::Object(obj)
     }
 
+    const MAX_APPLICATION_LOG_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Older records spent one budget on the stack followed by notifications,
+    /// without recording a missing suffix. At the exact limit even a complete
+    /// legacy array is indistinguishable from a prefix. Require a replay.
+    pub(crate) fn notifications_truncated(execution: &Value) -> bool {
+        if let Some(flag) = execution.get("notifications_truncated") {
+            return flag.as_bool() != Some(false);
+        }
+        let mut remaining = Self::MAX_APPLICATION_LOG_JSON_BYTES;
+        for key in ["stack", "notifications"] {
+            if let Some(items) = execution[key].as_array() {
+                for item in items {
+                    remaining = remaining.saturating_sub(estimated_json_len(item).max(1));
+                    if remaining == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn execution_to_json(&self, exec: &ApplicationExecuted, include_exception: bool) -> Value {
-        const MAX_APPLICATION_LOG_JSON_BYTES: usize = 2 * 1024 * 1024;
-        let mut remaining_budget = MAX_APPLICATION_LOG_JSON_BYTES;
+        let mut remaining_budget = Self::MAX_APPLICATION_LOG_JSON_BYTES;
         let mut trigger = Map::new();
         trigger.insert(
             "trigger".to_string(),
@@ -1451,6 +1480,20 @@ impl ApplicationLogsService {
             "gasconsumed".to_string(),
             Value::String(exec.gas_consumed.to_string()),
         );
+
+        // Preserve event order and notification indexes before spending the
+        // remaining execution budget on diagnostic return values.
+        let mut notifications = Vec::new();
+        for event in &exec.notifications {
+            if remaining_budget == 0 {
+                break;
+            }
+            let rendered =
+                notification_to_json(event, remaining_budget.min(usize::from(u16::MAX) * 4));
+            let cost = estimated_json_len(&rendered).max(1);
+            remaining_budget = remaining_budget.saturating_sub(cost);
+            notifications.push(rendered);
+        }
 
         let mut exception = include_exception.then(|| exec.exception.clone()).flatten();
         let mut stack = Vec::new();
@@ -1482,16 +1525,13 @@ impl ApplicationLogsService {
             );
         }
 
-        let mut notifications = Vec::new();
-        for event in &exec.notifications {
-            if remaining_budget == 0 {
-                break;
-            }
-            let rendered =
-                notification_to_json(event, remaining_budget.min(usize::from(u16::MAX) * 4));
-            let cost = estimated_json_len(&rendered).max(1);
-            remaining_budget = remaining_budget.saturating_sub(cost);
-            notifications.push(rendered);
+        // Keep the normal receipt shape. A depleted budget needs an explicit
+        // true or false to distinguish a truncated list from a trimmed stack.
+        if remaining_budget == 0 {
+            trigger.insert(
+                "notifications_truncated".to_string(),
+                Value::Bool(notifications.len() != exec.notifications.len()),
+            );
         }
         trigger.insert("notifications".to_string(), Value::Array(notifications));
 

@@ -38,6 +38,8 @@ pub(super) struct OpenUnit {
     pub(super) staged: Vec<StagedLog>,
     pub(super) committed: Vec<StagedLog>,
     pub(super) watermark: Option<(u32, UInt256)>,
+    /// Discard with the unit if the physical chain commit is aborted.
+    pub(super) failed_height: Option<u32>,
 }
 
 /// Outcome of an import-scoped persistence-unit lifecycle call.

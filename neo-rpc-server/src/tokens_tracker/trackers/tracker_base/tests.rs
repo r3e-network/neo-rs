@@ -1,117 +1,93 @@
 use super::*;
 use neo_protocol::ProtocolSettings;
 use neo_storage::persistence::{
-    SeekDirection,
-    read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
-    storage::StorageError,
-    store::OnNewSnapshotDelegate,
+    SeekDirection, read_only_store::ReadOnlyStoreGeneric, storage::StorageError,
     write_store::WriteStore,
 };
 use neo_storage::{StorageItem, StorageKey};
-use std::any::Any;
 
-#[derive(Clone)]
-struct FailingStore;
-
-impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for FailingStore {
-    fn try_get(&self, _key: &Vec<u8>) -> Option<Vec<u8>> {
-        None
-    }
-
-    fn find(
-        &self,
-        _key_prefix: Option<&Vec<u8>>,
-        _direction: SeekDirection,
-    ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
-        Box::new(std::iter::empty())
-    }
-}
-
-impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for FailingStore {
-    fn try_get(&self, _key: &StorageKey) -> Option<StorageItem> {
-        None
-    }
-
-    fn find(
-        &self,
-        _key_prefix: Option<&StorageKey>,
-        _direction: SeekDirection,
-    ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
-        Box::new(std::iter::empty())
-    }
-}
-
-impl ReadOnlyStore for FailingStore {}
-
-impl WriteStore<Vec<u8>, Vec<u8>> for FailingStore {
-    fn delete(&mut self, _key: Vec<u8>) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    fn put(&mut self, _key: Vec<u8>, _value: Vec<u8>) -> Result<(), StorageError> {
-        Ok(())
-    }
-}
-
-impl Store for FailingStore {
-    fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
-        Arc::new(FailingSnapshot {
-            store: Arc::new(self.clone()),
-        })
-    }
-
-    fn on_new_snapshot(&self, _handler: OnNewSnapshotDelegate) {}
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
+/// Forward real reads and writes except for a nominated row or the final commit.
 struct FailingSnapshot {
-    store: Arc<dyn Store>,
+    inner: Arc<dyn StoreSnapshot>,
+    fail_commit: bool,
 }
+
+const REJECTED_ROW: u8 = 0xee;
 
 impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for FailingSnapshot {
-    fn try_get(&self, _key: &Vec<u8>) -> Option<Vec<u8>> {
-        None
+    fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
+        self.inner.try_get(key)
     }
 
     fn find(
         &self,
-        _key_prefix: Option<&Vec<u8>>,
-        _direction: SeekDirection,
+        prefix: Option<&Vec<u8>>,
+        direction: SeekDirection,
     ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
-        Box::new(std::iter::empty())
+        self.inner.find(prefix, direction)
     }
 }
 
 impl WriteStore<Vec<u8>, Vec<u8>> for FailingSnapshot {
-    fn delete(&mut self, _key: Vec<u8>) -> Result<(), StorageError> {
-        Ok(())
+    fn delete(&mut self, key: Vec<u8>) -> Result<(), StorageError> {
+        if key.first() == Some(&REJECTED_ROW) {
+            return Err(StorageError::CommitFailed("row delete rejected".into()));
+        }
+        Arc::get_mut(&mut self.inner).unwrap().delete(key)
     }
 
-    fn put(&mut self, _key: Vec<u8>, _value: Vec<u8>) -> Result<(), StorageError> {
-        Ok(())
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), StorageError> {
+        if key.first() == Some(&REJECTED_ROW) {
+            return Err(StorageError::CommitFailed("row put rejected".into()));
+        }
+        Arc::get_mut(&mut self.inner).unwrap().put(key, value)
     }
 }
 
 impl StoreSnapshot for FailingSnapshot {
     fn store(&self) -> Arc<dyn Store> {
-        Arc::clone(&self.store)
+        self.inner.store()
     }
 
     fn try_commit(&mut self) -> neo_storage::persistence::store_snapshot::SnapshotCommitResult {
-        Err(StorageError::CommitFailed(
-            "injected tracker commit failure".to_string(),
-        ))
+        if self.fail_commit {
+            return Err(StorageError::CommitFailed(
+                "injected tracker commit failure".into(),
+            ));
+        }
+        Arc::get_mut(&mut self.inner).unwrap().try_commit()
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+impl TrackerBase {
+    fn fail_snapshot(&mut self, fail_commit: bool) {
+        self.snapshot = Some(Arc::new(FailingSnapshot {
+            inner: self.snapshot.take().unwrap(),
+            fail_commit,
+        }));
+    }
+
+    pub(in crate::tokens_tracker) fn reject_row_for_test(&mut self, delete: bool) {
+        self.fail_snapshot(false);
+        let key = UInt160::zero();
+        let result = if delete {
+            self.delete(REJECTED_ROW, &key)
+        } else {
+            self.put(REJECTED_ROW, &key, &key)
+        };
+        assert!(result.is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn tracker_base_commit_propagates_snapshot_try_commit_failure() {
-    let system = NeoSystem::new(ProtocolSettings::mainnet(), None, None).expect("neo system");
-    let mut tracker = TrackerBase::new(Arc::new(FailingStore), 100, true, system);
+    use neo_storage::persistence::providers::MemoryStore;
+    let mut settings = ProtocolSettings::testnet();
+    settings.seed_list.clear();
+    let system = NeoSystem::new(settings, None, None).unwrap();
+    let mut tracker = TrackerBase::new(Arc::new(MemoryStore::new()), 100, true, system);
     tracker.reset_batch();
+    tracker.fail_snapshot(true);
 
     let err = tracker
         .commit()
@@ -121,6 +97,65 @@ async fn tracker_base_commit_propagates_snapshot_try_commit_failure() {
         err.error_message()
             .contains("injected tracker commit failure")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn rejected_row_aborts_the_entire_batch_and_allows_retry() {
+    use crate::tokens_tracker::TokensTrackerService;
+    use neo_storage::persistence::providers::MemoryStore;
+
+    let mut settings = ProtocolSettings::testnet();
+    settings.seed_list.clear();
+    let system = NeoSystem::new(settings, None, None).unwrap();
+    let block = |height| {
+        let mut b = Block::new();
+        b.header.set_index(height);
+        b
+    };
+    for delete in [false, true] {
+        let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let mut tracker = TrackerBase::new(db.clone(), 100, true, system.clone())
+            .with_retention_blocks(Some(2), 0xe9);
+        let account = UInt160::from([3; 20]);
+        let key = TrackerBase::key(0xe8, &account).unwrap();
+        let reopen = || {
+            let svc = TokensTrackerService::new(Default::default(), db.clone());
+            svc.try_persisted_checkpoint().unwrap().unwrap()
+        };
+        tracker.reset_batch();
+        tracker.begin_block(&block(9));
+        tracker.put(0xe8, &account, &account).unwrap();
+        tracker.commit().unwrap();
+        tracker.reset_batch();
+        tracker.begin_block(&block(10));
+        tracker.delete(0xe8, &account).unwrap();
+        tracker.reject_row_for_test(delete);
+        tracker.finalize_block_retention();
+        tracker.begin_block(&block(11));
+        tracker.put(0xe8, &account, &UInt160::zero()).unwrap();
+        tracker.reject_row_for_test(!delete);
+        tracker.finalize_block_retention();
+        let err = tracker.commit().unwrap_err();
+        let expected = if delete {
+            "row delete rejected"
+        } else {
+            "row put rejected"
+        };
+        assert!(err.error_message().contains(expected), "{err:?}");
+        assert!(!tracker.has_open_snapshot());
+        assert_eq!(db.snapshot().try_get_bytes(&key), Some(account.to_bytes()));
+        assert!(reopen().verifies(system.settings().network, 9, block(9).hash()));
+
+        tracker.reset_batch();
+        tracker.begin_block(&block(10));
+        tracker.delete(0xe8, &account).unwrap();
+        tracker.begin_block(&block(11));
+        tracker.put(0xe8, &account, &UInt160::zero()).unwrap();
+        tracker.commit().unwrap();
+        assert_eq!(db.snapshot().try_get_bytes(&key), Some(vec![0; 20]));
+        assert!(reopen().verifies(system.settings().network, 11, block(11).hash()));
+    }
+    system.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -786,12 +821,15 @@ async fn native_transfers_keep_last_good_balance_on_malformed_accounts() {
             .try_add(key.clone(), StorageItem::from_bytes(row.clone()))
             .unwrap();
         assert_eq!(persist(1), [(8.into(), 1)]);
+        let unresolved = || Nep17Tracker::has_unresolved_balance(db.snapshot().as_ref(), &user);
+        assert!(!unresolved());
         // Buffer amount / negative NEO height faults in v3.11.6. A failed read
         // must neither overwrite the prior row nor drop transfer history.
         state
             .try_update(key.clone(), StorageItem::from_bytes(bad))
             .unwrap();
         assert_eq!(persist(2), [(8.into(), 1)]);
+        assert!(unresolved());
         assert_eq!(
             db.snapshot()
                 .seek_limited_bytes(Some(&[0xea]), None, SeekDirection::Forward, 3)
@@ -803,6 +841,7 @@ async fn native_transfers_keep_last_good_balance_on_malformed_accounts() {
             .try_update(key.clone(), StorageItem::from_bytes(row.clone()))
             .unwrap();
         assert!(persist(3).is_empty());
+        assert!(!unresolved());
         row[4] = 12;
         state
             .try_update(key.clone(), StorageItem::from_bytes(row))
@@ -810,6 +849,100 @@ async fn native_transfers_keep_last_good_balance_on_malformed_accounts() {
         assert_eq!(persist(4), [(12.into(), 4)]);
         state.try_delete(&key).unwrap();
         assert!(persist(5).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn unresolved_nep17_balances_survive_history_pruning_until_rebuild() {
+    use crate::tokens_tracker::TokensTrackerService;
+    use neo_execution::native::GasToken;
+    use neo_storage::persistence::providers::MemoryStore;
+
+    let system = crate::test_support::test_system();
+    let view = system.context().store_snapshot_cache();
+    let state = view.data_cache();
+    let user = UInt160::from([0x94; 20]);
+    let asset = GasToken::contract_hash();
+    let blocked = StorageKey::create_with_uint160(
+        PolicyContract::ID,
+        PolicyContract::PREFIX_BLOCKED_ACCOUNT,
+        &asset,
+    );
+    state
+        .try_add(blocked.clone(), StorageItem::from_bytes(Vec::new()))
+        .unwrap();
+    let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut tracker = Nep17Tracker::with_retention(db.clone(), 10, true, Some(1), system.clone());
+    let unresolved = || Nep17Tracker::has_unresolved_balance(db.snapshot().as_ref(), &user);
+    let received = || {
+        db.snapshot().seek_limited_bytes(
+            Some(&[Nep17Tracker::rpc_prefixes().2]),
+            None,
+            SeekDirection::Forward,
+            1,
+        )
+    };
+    let app = native_transfers(&[asset], &[user], VmState::HALT);
+    let mut block = Block::new();
+    block.header.set_index(1);
+    tracker.reset_batch();
+    tracker.on_persist(&block, state, std::slice::from_ref(&app));
+    tracker.commit().unwrap();
+    assert!(unresolved());
+    assert_eq!(received().len(), 1);
+
+    // Losing the transfer to retention cannot repair the corresponding balance.
+    block.header.set_index(2);
+    tracker.reset_batch();
+    tracker.on_persist(&block, state, &[]);
+    tracker.commit().unwrap();
+    assert!(received().is_empty());
+    assert!(unresolved());
+
+    // A staged repair that fails to commit cannot clear the marker.
+    state.try_delete(&blocked).unwrap();
+    block.header.set_index(3);
+    tracker.reset_batch();
+    tracker.on_persist(&block, state, &[app]);
+    tracker.base_mut().fail_snapshot(true);
+    assert!(tracker.commit().is_err());
+    assert!(unresolved());
+    drop(tracker);
+    let service = TokensTrackerService::new(Default::default(), db.clone());
+    assert_eq!(
+        service.try_persisted_checkpoint().unwrap().unwrap().height,
+        2
+    );
+    service.reset_store_after_rollback().unwrap();
+    assert!(!unresolved());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn unresolved_nep17_marker_write_failures_abort_the_batch_and_allow_retry() {
+    use neo_storage::persistence::providers::MemoryStore;
+
+    let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut tracker = TrackerBase::new(db.clone(), 10, false, crate::test_support::test_system());
+    let key = [REJECTED_ROW, 1];
+    for (height, unresolved) in [(1, true), (2, false)] {
+        let mut block = Block::new();
+        block.header.set_index(height);
+        for reject in [true, false] {
+            tracker.reset_batch();
+            tracker.begin_block(&block);
+            if reject {
+                tracker.fail_snapshot(false);
+            }
+            tracker.update_balance_marker(&key, unresolved);
+            let result = tracker.commit();
+            if reject {
+                assert!(result.unwrap_err().error_message().contains("rejected"));
+                assert_eq!(db.snapshot().has_record_bytes(&key), !unresolved);
+            } else {
+                result.unwrap();
+                assert_eq!(db.snapshot().has_record_bytes(&key), unresolved);
+            }
+        }
     }
 }
 

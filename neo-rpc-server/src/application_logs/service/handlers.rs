@@ -59,11 +59,11 @@ impl CommittingHandler for ApplicationLogsService {
         match result {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                self.discard_staged_batch();
+                self.discard_staged_batch(block.index());
                 self.handle_error(&err, "committing");
             }
             Err(payload) => {
-                self.discard_staged_batch();
+                self.discard_staged_batch(block.index());
                 self.handle_panic(payload, "committing");
             }
         }
@@ -75,7 +75,7 @@ impl CommittedHandler for ApplicationLogsService {
         false
     }
 
-    fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, _block: &ExecutionBlock) {
+    fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, block: &ExecutionBlock) {
         if self.disabled.load(Ordering::Relaxed) {
             return;
         }
@@ -85,11 +85,21 @@ impl CommittedHandler for ApplicationLogsService {
         if system.settings().network != self.settings.network {
             return;
         }
+        if self.failed_staging.swap(0, Ordering::AcqRel) == u64::from(block.index()) + 1 {
+            self.note_gap(block.index());
+            return;
+        }
         let result = panic::catch_unwind(AssertUnwindSafe(|| self.commit_batch()));
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => self.handle_error(&err, "committed"),
-            Err(payload) => self.handle_panic(payload, "committed"),
+            Ok(Err(err)) => {
+                self.note_gap(block.index());
+                self.handle_error(&err, "committed");
+            }
+            Err(payload) => {
+                self.note_gap(block.index());
+                self.handle_panic(payload, "committed");
+            }
         }
     }
 }

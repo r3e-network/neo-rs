@@ -221,13 +221,15 @@ impl Store for DurableMemoryStore {
     }
 }
 
-/// Memory-backed store whose snapshots can be armed to reject `0x43` cursor puts.
+/// Memory-backed store with injectable snapshot, block and cursor failures.
 ///
 /// Used to prove import accepted writes and durable-flush cursor persist fail
 /// closed instead of leaving logs without a watermark.
 struct CursorGateStore {
     inner: neo_storage::persistence::providers::MemoryStore,
     fail_cursor_puts: AtomicBool,
+    fail_snapshot_reads: AtomicBool,
+    fail_block_puts: AtomicBool,
 }
 
 impl CursorGateStore {
@@ -235,6 +237,8 @@ impl CursorGateStore {
         Self {
             inner: neo_storage::persistence::providers::MemoryStore::new(),
             fail_cursor_puts: AtomicBool::new(false),
+            fail_snapshot_reads: AtomicBool::new(false),
+            fail_block_puts: AtomicBool::new(false),
         }
     }
 
@@ -284,11 +288,21 @@ impl WriteStore<Vec<u8>, Vec<u8>> for CursorGateStore {
 }
 
 impl Store for CursorGateStore {
+    fn try_snapshot(&self) -> neo_storage::StorageResult<Arc<dyn StoreSnapshot>> {
+        if self.fail_snapshot_reads.load(Ordering::SeqCst) {
+            return Err(neo_storage::StorageError::backend(
+                "injected snapshot failure",
+            ));
+        }
+        Ok(self.snapshot())
+    }
+
     fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
         Arc::new(CursorGateSnapshot {
             inner: self.inner.snapshot(),
             store: Arc::new(self.inner.clone()) as Arc<dyn Store>,
             fail_cursor_puts: self.fail_cursor_puts.load(Ordering::SeqCst),
+            fail_block_puts: self.fail_block_puts.load(Ordering::SeqCst),
         })
     }
 
@@ -309,6 +323,7 @@ struct CursorGateSnapshot {
     inner: Arc<dyn StoreSnapshot>,
     store: Arc<dyn Store>,
     fail_cursor_puts: bool,
+    fail_block_puts: bool,
 }
 
 impl CursorGateSnapshot {
@@ -342,6 +357,11 @@ impl WriteStore<Vec<u8>, Vec<u8>> for CursorGateSnapshot {
         {
             return Err(StorageError::invalid_operation(
                 "injected application logs cursor write failure",
+            ));
+        }
+        if self.fail_block_puts && key.first() == Some(&ApplicationLogsService::PREFIX_BLOCK) {
+            return Err(StorageError::invalid_operation(
+                "injected block write failure",
             ));
         }
         self.inner_mut().put(key, value)
@@ -581,6 +601,75 @@ fn online_mode_keeps_per_block_snapshot_commit() {
 }
 
 #[test]
+fn startup_checks_surface_snapshot_errors_and_anchor_write_failures() {
+    let store = Arc::new(CursorGateStore::new());
+    let service = ApplicationLogsService::try_new(Default::default(), store.clone()).unwrap();
+    let hash = block_log_hash(7);
+    store.fail_snapshot_reads.store(true, Ordering::SeqCst);
+    assert!(ApplicationLogsService::try_new(Default::default(), store.clone()).is_err());
+    assert!(service.inspect_tip(7, &hash, &[]).is_err());
+    assert!(service.record_ncsp_anchor(7, &hash).is_err());
+    store.fail_snapshot_reads.store(false, Ordering::SeqCst);
+    assert!(
+        !service
+            .inspect_tip(7, &hash, &[])
+            .unwrap()
+            .unexecuted_anchor
+    );
+
+    let failing = ApplicationLogsService::new(Default::default(), Arc::new(FailingStore));
+    assert!(failing.record_ncsp_anchor(7, &hash).is_err());
+
+    let (logs, backend, _) = durable_service();
+    backend.fail_flushes();
+    assert!(logs.record_ncsp_anchor(7, &hash).is_err());
+    assert!(logs.watermark().is_none());
+}
+
+#[test]
+fn startup_tip_checks_read_old_height_indexes_and_reject_malformed_cursors() {
+    let (service, store) = memory_service();
+    let hash = block_log_hash(7);
+    let tx = block_log_hash(8);
+    let put = |key: Vec<u8>, value: Vec<u8>| {
+        let mut snapshot = store.snapshot();
+        let writer = Arc::get_mut(&mut snapshot).unwrap();
+        writer.put(key, value).unwrap();
+        writer.try_commit().unwrap();
+    };
+    put(
+        ApplicationLogsService::height_index_key(7),
+        ApplicationLogsService::encode_height_index(&hash, &[tx]),
+    );
+    let absent = service.inspect_tip(7, &hash, &[tx]).unwrap();
+    assert_eq!(absent.watermark, Some((7, hash)));
+    assert!(!absent.block_available);
+    put(
+        ApplicationLogsService::block_log_key(&hash).to_vec(),
+        br#"{"executions":[]}"#.to_vec(),
+    );
+    let mut tx_key = ApplicationLogsService::block_log_key(&tx).to_vec();
+    tx_key[0] = ApplicationLogsService::PREFIX_TX;
+    for invalid in [b"unreadable".as_slice(), br#"{"executions":[]}"#] {
+        put(tx_key.clone(), invalid.to_vec());
+        let status = service.inspect_tip(7, &hash, &[tx]).unwrap();
+        assert!(status.block_available);
+        assert_eq!(status.missing_transaction, Some(tx));
+    }
+    put(tx_key, br#"{"executions":[{"vmstate":"FAULT"}]}"#.to_vec());
+    assert!(
+        service
+            .inspect_tip(7, &hash, &[tx])
+            .unwrap()
+            .missing_transaction
+            .is_none()
+    );
+    put(ApplicationLogsService::durable_cursor_key(), vec![0; 35]);
+    assert!(service.inspect_tip(7, &hash, &[tx]).is_err());
+    assert_eq!(service.watermark(), Some((7, hash)));
+}
+
+#[test]
 fn online_mode_watermark_survives_service_reopen() {
     let store = Arc::new(neo_storage::persistence::providers::MemoryStore::new());
     let hash = block_log_hash(0x67);
@@ -589,16 +678,7 @@ fn online_mode_watermark_survives_service_reopen() {
             settings(UnhandledExceptionPolicy::Ignore),
             Arc::clone(&store) as Arc<dyn Store>,
         );
-        service.start_batch();
-        service.note_block_boundary(3, hash);
-        service
-            .write_log(
-                ApplicationLogsService::PREFIX_BLOCK,
-                &hash,
-                serde_json::json!({ "blockhash": hash.to_string() }),
-            )
-            .expect("write application log");
-        service.commit_batch().expect("commit application log");
+        commit_online_log(&service, 3, hash).expect("commit application log");
         assert_eq!(service.watermark(), Some((3, hash)));
     }
 
@@ -615,6 +695,237 @@ fn online_mode_watermark_survives_service_reopen() {
         !reopened.import_session_active(),
         "reopen must not invent an import session"
     );
+}
+
+fn commit_online_log(
+    service: &ApplicationLogsService,
+    height: u32,
+    hash: UInt256,
+) -> Result<(), String> {
+    service.start_batch();
+    service.write_log(
+        ApplicationLogsService::PREFIX_BLOCK,
+        &hash,
+        serde_json::json!({ "blockhash": hash.to_string() }),
+    )?;
+    service.note_block_boundary(height, hash);
+    service.commit_batch()
+}
+
+#[test]
+fn online_commit_after_import_keeps_its_cursor_through_shutdown() {
+    let (service, store, _) = durable_service();
+    let imported = block_log_hash(0x68);
+    let online = block_log_hash(0x69);
+    service.begin_import_session();
+    finish_one_unit(&service, &imported, 8);
+    service.flush_accepted().unwrap();
+    service.try_flush_durable().unwrap();
+    service.end_import_session().unwrap();
+    assert_eq!(service.watermark(), Some((8, imported)));
+
+    // Normal startup continues into live P2P after an import.
+    commit_online_log(&service, 9, online).unwrap();
+    assert_eq!(stored_durable_cursor(&store.inner), Some((9, online)));
+    assert_eq!(service.last_indexed_height(), Some(9));
+    assert_eq!(service.watermark(), Some((9, online)));
+    service.flush();
+    assert_eq!(stored_durable_cursor(&store.inner), Some((9, online)));
+    assert_eq!(service.watermark(), Some((9, online)));
+    assert_eq!(service.flush_telemetry().watermark, Some((8, imported)));
+    drop(service);
+
+    let reopened = ApplicationLogsService::new(settings(UnhandledExceptionPolicy::Ignore), store);
+    assert_eq!(reopened.last_indexed_height(), Some(9));
+    assert_eq!(reopened.watermark(), Some((9, online)));
+    assert!(reopened.get_block_log(&imported).is_some());
+    assert!(reopened.get_block_log(&online).is_some());
+}
+
+#[test]
+fn closed_import_keeps_unflushed_records_unconfirmed_until_retry() {
+    for previous in [None, Some((7, block_log_hash(0x67)))] {
+        let (service, store, _) = durable_service();
+        let imported = block_log_hash(0x68);
+        let online = block_log_hash(0x69);
+        service.begin_import_session();
+        if let Some((height, hash)) = previous {
+            finish_one_unit(&service, &hash, height);
+            service.flush_accepted().unwrap();
+            service.try_flush_durable().unwrap();
+        }
+        finish_one_unit(&service, &imported, 8);
+        service.end_import_session().unwrap();
+        assert_eq!(stored_durable_cursor(&store.inner), Some((8, imported)));
+        assert_eq!(service.watermark(), previous);
+
+        store.fail_flushes();
+        assert!(service.try_flush_durable().is_err());
+        assert_eq!(service.watermark(), previous);
+        assert_eq!(service.flush_telemetry().watermark, previous);
+
+        // A retry may happen after the next online block has already landed.
+        commit_online_log(&service, 9, online).unwrap();
+        assert_eq!(service.watermark(), previous);
+        store.flush_fails.store(false, Ordering::SeqCst);
+        service.try_flush_durable().unwrap();
+        assert_eq!(service.flush_telemetry().watermark, Some((8, imported)));
+        assert_eq!(service.watermark(), Some((9, online)));
+        assert_eq!(stored_durable_cursor(&store.inner), Some((9, online)));
+    }
+}
+
+#[test]
+fn failed_online_commit_leaves_the_import_cursor_intact() {
+    let store = Arc::new(CursorGateStore::new());
+    let service = ApplicationLogsService::new(
+        settings(UnhandledExceptionPolicy::Ignore),
+        Arc::clone(&store) as Arc<dyn Store>,
+    );
+    let imported = block_log_hash(0x68);
+    let online = block_log_hash(0x69);
+    service.begin_import_session();
+    finish_one_unit(&service, &imported, 8);
+    service.flush_accepted().unwrap();
+    service.try_flush_durable().unwrap();
+    service.end_import_session().unwrap();
+
+    store.fail_cursor_puts();
+    assert!(commit_online_log(&service, 9, online).is_err());
+    assert_eq!(service.last_indexed_height(), Some(8));
+    assert_eq!(service.watermark(), Some((8, imported)));
+    assert!(service.get_block_log(&online).is_none());
+    store.fail_cursor_puts.store(false, Ordering::SeqCst);
+    commit_online_log(&service, 9, online).unwrap();
+    service.try_flush_durable().unwrap();
+    assert_eq!(service.watermark(), Some((9, online)));
+    assert!(service.get_block_log(&online).is_some());
+}
+
+#[tokio::test]
+async fn callback_failure_cannot_be_hidden_by_a_later_commit_or_restart() {
+    let system = crate::test_support::test_system();
+    let view = PersistenceDataCache::new(false);
+    for retention_blocks in [None, Some(8)] {
+        let store = Arc::new(CursorGateStore::new());
+        let config = ApplicationLogsSettings {
+            enabled: true,
+            network: system.settings().network,
+            retention_blocks,
+            ..settings(UnhandledExceptionPolicy::Ignore)
+        };
+        let service = ApplicationLogsService::new(config.clone(), store.clone());
+        let commit = |height, previous| {
+            let mut block = ExecutionBlock::new();
+            block.header.set_index(height);
+            block.header.set_prev_hash(previous);
+            service.blockchain_committing_handler(Some(&system), &block, &view, &[]);
+            service.blockchain_committed_handler(Some(&system), &block);
+            block.hash()
+        };
+        let first = commit(8, UInt256::zero());
+        let complete = Some((8, first));
+        assert_eq!(service.watermark(), complete);
+        store.fail_cursor_puts();
+        let missing = commit(9, first);
+        assert_eq!(service.error_count(), 1);
+        assert!(!service.is_disabled());
+        assert!(service.get_block_log(&missing).is_none());
+        assert_eq!(service.watermark(), complete);
+        store.fail_cursor_puts.store(false, Ordering::SeqCst);
+        let latest = commit(10, missing);
+        assert!(service.get_block_log(&latest).is_some());
+        let reopened = ApplicationLogsService::try_new(config, store.clone()).unwrap();
+        assert!(reopened.get_block_log(&missing).is_none());
+        assert!(reopened.get_block_log(&latest).is_some());
+        for logs in [&service, &reopened] {
+            assert_eq!(logs.watermark(), complete);
+            assert_eq!(logs.last_indexed_height(), Some(8));
+            let err = logs.inspect_tip(10, &latest, &[]).unwrap_err();
+            assert!(err.to_string().contains("height 9"), "{err}");
+        }
+        commit_online_log(&reopened, 11, block_log_hash(11)).unwrap();
+        reopened.try_flush_durable().unwrap();
+        assert_eq!(stored_durable_cursor(&store.inner), complete);
+        assert_eq!(reopened.last_indexed_height(), Some(8));
+    }
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_staging_only_marks_a_gap_when_the_ledger_commits() {
+    let system = crate::test_support::test_system();
+    let view = PersistenceDataCache::new(false);
+    for committed in [false, true] {
+        let store = Arc::new(CursorGateStore::new());
+        let config = ApplicationLogsSettings {
+            enabled: true,
+            network: system.settings().network,
+            retention_blocks: Some(8),
+            ..settings(UnhandledExceptionPolicy::Continue)
+        };
+        let service = ApplicationLogsService::new(config.clone(), store.clone());
+        let anchor = block_log_hash(8);
+        service.record_ncsp_anchor(8, &anchor).unwrap();
+        let mut block = ExecutionBlock::new();
+        block.header.set_index(9);
+        block.header.set_prev_hash(anchor);
+        store.fail_block_puts.store(true, Ordering::SeqCst);
+        service.blockchain_committing_handler(Some(&system), &block, &view, &[]);
+        assert_eq!(service.error_count(), 1);
+        store.fail_block_puts.store(false, Ordering::SeqCst);
+        if committed {
+            service.blockchain_committed_handler(Some(&system), &block);
+            // Shutdown before another successful block still saves the gap.
+            service.try_flush_durable().unwrap();
+            let restarted = ApplicationLogsService::try_new(config.clone(), store.clone()).unwrap();
+            assert!(restarted.inspect_tip(9, &block.hash(), &[]).is_err());
+            block.header.set_prev_hash(block.hash());
+            block.header.set_index(10);
+        }
+        service.blockchain_committing_handler(Some(&system), &block, &view, &[]);
+        service.blockchain_committed_handler(Some(&system), &block);
+        let reopened = ApplicationLogsService::try_new(config, store).unwrap();
+        assert!(reopened.get_block_log(&block.hash()).is_some());
+        if committed {
+            // Neither the old NCSP anchor nor the retention index proves
+            // coverage when there was no explicit cursor before the failure.
+            assert!(reopened.watermark().is_none());
+            assert!(reopened.last_indexed_height().is_none());
+            assert!(reopened.inspect_tip(10, &block.hash(), &[]).is_err());
+            let records = reopened.encode_block_logs(&block, &[]).unwrap();
+            assert!(
+                reopened
+                    .commit_external_batch(records.clone(), (10, block.hash()))
+                    .is_err()
+            );
+            reopened.reset_store_after_rollback().unwrap();
+            reopened
+                .commit_external_batch(records, (10, block.hash()))
+                .unwrap();
+            reopened.try_flush_durable().unwrap();
+        }
+        assert_eq!(reopened.watermark(), Some((block.index(), block.hash())));
+        assert!(
+            reopened
+                .inspect_tip(block.index(), &block.hash(), &[])
+                .is_ok()
+        );
+    }
+    system.shutdown().await.unwrap();
+}
+
+#[test]
+fn aborted_import_unit_does_not_publish_a_staging_gap() {
+    let (service, _) = memory_service();
+    service.begin_persistence_unit();
+    service.discard_staged_batch(u32::MAX);
+    service.abort_persistence_unit();
+    assert_eq!(service.gap_height(), None);
+    service.begin_persistence_unit();
+    service.discard_staged_batch(u32::MAX);
+    assert!(service.finish_persistence_unit().is_err());
+    assert_eq!(service.gap_height(), Some(u32::MAX));
 }
 
 #[test]
@@ -1276,6 +1587,73 @@ fn csharp_fault_exception_message_matches_addfee_text() {
         Some("Insufficient GAS.")
     );
     assert!(!normalize_stored_fault_exceptions(&mut value));
+}
+
+#[test]
+fn notification_budget_preserves_transfers_before_trimming_the_stack() {
+    use neo_primitives::UInt160;
+    use neo_vm::StackItem;
+
+    let (service, _) = memory_service();
+    let transfer = |amount| {
+        NotifyEventArgs::new_with_optional_container(
+            None,
+            UInt160::zero(),
+            "Transfer".to_string(),
+            vec![
+                StackItem::from_byte_string(vec![1; 20]),
+                StackItem::from_byte_string(vec![2; 20]),
+                StackItem::from_int(amount),
+            ],
+        )
+    };
+    // Each stack entry fits the per-item limit. Their combined base64 JSON
+    // exhausts the execution budget. A scanner still needs both transfers.
+    let mut exec = ApplicationExecuted::new(
+        None,
+        TriggerType::APPLICATION,
+        VMState::HALT,
+        None,
+        1,
+        vec![StackItem::from_byte_string(vec![7; 24 * 1024]); 70],
+        vec![transfer(10), transfer(20)],
+        vec![],
+    );
+    let id = block_log_hash(0xF1);
+    let log = service.transaction_log_json(&id, &exec);
+    service.start_batch();
+    service
+        .write_log(ApplicationLogsService::PREFIX_TX, &id, log)
+        .unwrap();
+    service.commit_batch().unwrap();
+    let restored = service.try_get_transaction_log(&id).unwrap().unwrap();
+    let receipt = &restored["executions"][0];
+    assert!(receipt["stack"].as_array().unwrap().len() < exec.stack.len());
+    assert_eq!(receipt["notifications"].as_array().unwrap().len(), 2);
+    for (i, expected) in ["10", "20"].iter().enumerate() {
+        assert_eq!(
+            receipt["notifications"][i]["state"]["value"][2]["value"],
+            *expected
+        );
+    }
+    assert_eq!(receipt["notifications_truncated"], false);
+
+    exec.stack.clear();
+    exec.notifications = vec![
+        NotifyEventArgs::new_with_optional_container(
+            None,
+            UInt160::zero(),
+            "Record".to_string(),
+            vec![StackItem::from_byte_string(vec![7; 24 * 1024])],
+        );
+        // An oversized value becomes a short per-item error as the
+        // budget shrinks. Keep enough records to exhaust the suffix too.
+        400
+    ];
+    exec.notifications.push(transfer(30));
+    let limited = service.execution_to_json(&exec, true);
+    assert!(limited["notifications"].as_array().unwrap().len() < exec.notifications.len());
+    assert_eq!(limited["notifications_truncated"], true);
 }
 
 #[test]

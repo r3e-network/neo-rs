@@ -1,7 +1,7 @@
 //! Tokens tracker service handle for RPC queries.
 
 use neo_execution::native::{GasToken, NeoToken, fungible_token::PREFIX_ACCOUNT};
-use neo_primitives::UInt160;
+use neo_primitives::{UInt160, UInt256};
 use neo_storage::StorageKey;
 use neo_storage::persistence::{
     SeekDirection, StoreSnapshot, store::Store, with_exclusive_snapshot,
@@ -12,7 +12,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::{Nep11Tracker, Nep17Tracker, TokensTracker, TokensTrackerSettings, TrackerBase};
+pub(crate) use super::checkpoint::NcspBalanceSeed;
+use super::coverage::{self, IndexUpdate, Indexes};
+use super::{
+    Nep11Tracker, Nep17Tracker, TokensTracker, TokensTrackerSettings, TrackerBase,
+    TrackerCheckpoint,
+};
 
 /// Lightweight service wrapper exposing tracker settings, store, and optional runtime batch handle.
 #[derive(Clone)]
@@ -22,6 +27,12 @@ pub struct TokensTrackerService {
     runtime: Option<Arc<TokensTracker>>,
     external_indexed_height: Arc<AtomicU64>,
     watermark_loaded: Arc<AtomicBool>,
+}
+
+struct ExternalRange {
+    first: Option<u32>,
+    height: u32,
+    hash: Option<UInt256>,
 }
 
 impl std::fmt::Debug for TokensTrackerService {
@@ -76,6 +87,29 @@ impl TokensTrackerService {
             .map_or(0, |runtime| runtime.error_count())
     }
 
+    /// Reads the committed cursor using a fresh snapshot. Startup checks must
+    /// see the store as it is now, even after a previous in-process observation.
+    pub fn try_persisted_height(&self) -> Result<Option<u32>, String> {
+        let snapshot = self.store.try_snapshot().map_err(|err| err.to_string())?;
+        TrackerCheckpoint::load_height(snapshot.as_ref())
+    }
+
+    /// Reads the durable cursor and its optional chain binding together.
+    /// Opening a legacy database never infers a hash from the local ledger.
+    pub fn try_persisted_checkpoint(&self) -> Result<Option<TrackerCheckpoint>, String> {
+        let snapshot = self.store.try_snapshot().map_err(|err| err.to_string())?;
+        TrackerCheckpoint::load(snapshot.as_ref())
+    }
+
+    /// Read the cursor and reject known omissions affecting this configuration.
+    /// Absence of recorded omissions does not prove complete historical data.
+    pub fn try_required_checkpoint(&self) -> Result<Option<TrackerCheckpoint>, String> {
+        let snapshot = self.store.try_snapshot().map_err(|err| err.to_string())?;
+        let tip = TrackerCheckpoint::load(snapshot.as_ref())?;
+        coverage::check_required(snapshot.as_ref(), &self.settings, tip)?;
+        Ok(tip)
+    }
+
     /// Returns the highest block height indexed by either the live runtime or
     /// external replay/bootstrap commits, if known.
     #[must_use]
@@ -125,37 +159,15 @@ impl TokensTrackerService {
     /// Wipes every persisted key from the token tracker store, flushes durably,
     /// and resets in-memory indexed height watermarks (used on NCSP rollback).
     pub fn reset_store_after_rollback(&self) -> Result<(), String> {
-        let keys: Vec<Vec<u8>> = {
-            let snapshot = self.store.snapshot();
-            neo_storage::persistence::ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::find(
-                snapshot.as_ref(),
-                None,
-                SeekDirection::Forward,
-            )
-            .map(|(k, _)| k)
-            .collect()
-        };
-        for chunk in keys.chunks(4096) {
-            let mut snapshot = self.store.snapshot();
-            with_exclusive_snapshot(&mut snapshot, "TokensTracker wipe", |snap| {
-                for key in chunk {
-                    neo_storage::persistence::WriteStore::delete(snap, key.clone())
-                        .map_err(|e| format!("delete TokensTracker key: {e}"))?;
-                }
-                snap.try_commit()
-                    .map_err(|e| format!("commit TokensTracker wipe: {e}"))
-            })?;
+        if let Some(runtime) = &self.runtime {
+            runtime.reset_after_rollback();
         }
-        match self.store.try_flush_durable() {
-            Ok(()) => {}
-            Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
-            Err(e) => return Err(format!("durable flush wiped TokensTracker store: {e}")),
-        }
+        neo_storage::persistence::store_snapshot::clear_store_for_recovery(
+            self.store.as_ref(),
+            None,
+        )?;
         self.external_indexed_height.store(0, Ordering::Release);
         self.watermark_loaded.store(false, Ordering::Release);
-        if let Some(runtime) = &self.runtime {
-            runtime.reset_indexed_height();
-        }
         Ok(())
     }
 
@@ -182,6 +194,15 @@ impl TokensTrackerService {
         Ok(())
     }
 
+    /// Finish a serial import only if pending rows end at the last accepted
+    /// block. A physical write-back error can follow several logical commits.
+    pub fn end_batch_session_at(&self, height: u32, hash: UInt256) -> Result<(), String> {
+        if let Some(runtime) = &self.runtime {
+            runtime.finish_batch(Some((height, hash)))?;
+        }
+        Ok(())
+    }
+
     /// Apply coalesced deltas without advancing the retained range.
     pub fn commit_external_deltas(
         &self,
@@ -197,12 +218,43 @@ impl TokensTrackerService {
         deltas: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
         end_height: u32,
     ) -> Result<(), String> {
+        self.commit_external_deltas_with_tip(deltas, end_height, None)
+    }
+
+    /// Publish a replay range with its own final block. The ledger may already
+    /// have advanced while parallel workers were indexing this range.
+    pub fn commit_external_deltas_with_tip(
+        &self,
+        deltas: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        end_height: u32,
+        end_hash: Option<UInt256>,
+    ) -> Result<(), String> {
+        self.commit_external_range(deltas, None, end_height, end_hash)
+    }
+
+    /// Publish an ordered range, including empty ranges. Older callers that
+    /// supply only an end height leave the first height unknown.
+    pub fn commit_external_range(
+        &self,
+        deltas: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        first: Option<u32>,
+        end_height: u32,
+        end_hash: Option<UInt256>,
+    ) -> Result<(), String> {
+        if first.is_some_and(|height| height > end_height) {
+            return Err("token index replay range ends before its first block".to_owned());
+        }
         let cutoff = self
             .settings
             .retention_blocks
             .filter(|&w| w > 0 && self.settings.track_history)
             .and_then(|w| end_height.checked_sub(w));
-        self.apply_deltas(deltas, cutoff, Some(end_height))?;
+        let range = ExternalRange {
+            first,
+            height: end_height,
+            hash: end_hash,
+        };
+        self.apply_deltas(deltas, cutoff, Some(range))?;
         self.record_external_indexed_height(end_height);
         Ok(())
     }
@@ -211,7 +263,7 @@ impl TokensTrackerService {
         &self,
         deltas: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
         cutoff: Option<u32>,
-        watermark_height: Option<u32>,
+        tip: Option<ExternalRange>,
     ) -> Result<(), String> {
         const TRANSFER_MIN_KEY_LEN: usize = 1 + UInt160::LENGTH + 8 + UInt160::LENGTH + 4;
         let nep11_prefixes = self.settings.enabled_nep11().then(|| {
@@ -236,7 +288,7 @@ impl TokensTrackerService {
                 || nep17_prefixes.is_some_and(|(s, r)| p == s || p == r)
         };
         let has_deltas = !deltas.is_empty();
-        if !has_deltas && cutoff.is_none() && watermark_height.is_none() {
+        if !has_deltas && cutoff.is_none() && tip.is_none() {
             return Ok(());
         }
         let mut touched_accounts: std::collections::HashSet<(u8, [u8; UInt160::LENGTH])> =
@@ -247,6 +299,9 @@ impl TokensTrackerService {
             .map_err(|err| format!("tokens tracker external snapshot failed: {err}"))?;
         with_exclusive_snapshot(&mut snapshot, "tokens tracker external deltas", |snap| {
             for (key, value) in deltas {
+                if TrackerCheckpoint::is_reserved_key(&key) {
+                    return Err("tokens tracker deltas cannot supply checkpoint records".to_owned());
+                }
                 match value {
                     Some(bytes) => {
                         if account_cap.is_some()
@@ -268,7 +323,7 @@ impl TokensTrackerService {
             if let Some(cutoff) = cutoff {
                 let pruned =
                     TrackerBase::prune_history(snap, cutoff, |tag| tags.contains(&Some(tag)))?;
-                if !has_deltas && !pruned && watermark_height.is_none() {
+                if !has_deltas && !pruned && tip.is_none() {
                     return Ok(());
                 }
             }
@@ -279,8 +334,30 @@ impl TokensTrackerService {
                     TrackerBase::prune_account_transfers(snap, *prefix, user, limit)?;
                 }
             }
-            if let Some(height) = watermark_height {
-                TrackerBase::write_persisted_height(snap, height)?;
+            if let Some(ExternalRange {
+                first,
+                height,
+                hash,
+            }) = tip
+            {
+                let update = IndexUpdate::Blocks {
+                    indexes: self
+                        .runtime
+                        .as_ref()
+                        .map_or_else(|| Indexes::configured(&self.settings), |r| r.indexes),
+                    first,
+                    skipped_through: None,
+                };
+                TrackerCheckpoint::write(
+                    snap,
+                    self.settings.network,
+                    height,
+                    hash,
+                    has_deltas,
+                    Some(update),
+                )?;
+            } else if has_deltas && let Some(previous) = TrackerCheckpoint::load(snap)? {
+                previous.remove_binding(snap)?;
             }
             snap.try_commit()
                 .map_err(|err| format!("tokens tracker external commit failed: {err}"))
@@ -533,7 +610,14 @@ impl TokensTrackerService {
                     count += 1;
                 }
                 if changed || count != 0 {
-                    TrackerBase::write_persisted_height(snap, tip_height)?;
+                    TrackerCheckpoint::write(
+                        snap,
+                        self.settings.network,
+                        tip_height,
+                        None,
+                        true,
+                        None,
+                    )?;
                     snap.try_commit()
                         .map_err(|err| format!("tokens tracker bootstrap commit failed: {err}"))?;
                 }
@@ -553,6 +637,47 @@ impl TokensTrackerService {
         nep11: &[(UInt160, UInt160, Vec<u8>, BigInt)],
         cutoff_height: u32,
     ) -> Result<usize, String> {
+        self.write_verified_cutoff_balances_with_tip(nep17, nep11, cutoff_height, None)
+    }
+
+    /// Bind the final NCSP cutoff to the verified header, even with no hints.
+    pub fn write_verified_cutoff_balances_with_tip(
+        &self,
+        nep17: &[(UInt160, UInt160, BigInt)],
+        nep11: &[(UInt160, UInt160, Vec<u8>, BigInt)],
+        cutoff_height: u32,
+        cutoff_hash: Option<UInt256>,
+    ) -> Result<usize, String> {
+        self.write_cutoff_balances(nep17, nep11, cutoff_height, cutoff_hash, None)
+    }
+
+    /// Publish the verified rows and the original Section 6 input count
+    /// together. An empty output alone cannot tell us whether hints existed.
+    pub fn write_verified_ncsp_cutoff_balances(
+        &self,
+        nep17: &[(UInt160, UInt160, BigInt)],
+        nep11: &[(UInt160, UInt160, Vec<u8>, BigInt)],
+        cutoff_height: u32,
+        cutoff_hash: UInt256,
+        holder_hints: usize,
+    ) -> Result<usize, String> {
+        self.write_cutoff_balances(
+            nep17,
+            nep11,
+            cutoff_height,
+            Some(cutoff_hash),
+            Some(holder_hints),
+        )
+    }
+
+    fn write_cutoff_balances(
+        &self,
+        nep17: &[(UInt160, UInt160, BigInt)],
+        nep11: &[(UInt160, UInt160, Vec<u8>, BigInt)],
+        cutoff_height: u32,
+        cutoff_hash: Option<UInt256>,
+        holder_hints: Option<usize>,
+    ) -> Result<usize, String> {
         use super::trackers::nep_11::nep11_balance_key::Nep11BalanceKey;
         use super::trackers::nep_17::nep17_balance_key::Nep17BalanceKey;
         use super::trackers::token_balance::TokenBalance;
@@ -571,6 +696,11 @@ impl TokensTrackerService {
             .map_err(|err| format!("tokens tracker cutoff snapshot failed: {err}"))?;
         let written =
             with_exclusive_snapshot(&mut store_snap, "tokens tracker cutoff balances", |snap| {
+                if holder_hints.is_some()
+                    && TrackerCheckpoint::load(snap)?.is_some_and(|old| old.height > cutoff_height)
+                {
+                    return Err("NCSP cutoff is behind the token index".to_owned());
+                }
                 let mut written = 0usize;
                 if write_17 {
                     let prefix = Nep17Tracker::rpc_prefixes().0;
@@ -596,6 +726,7 @@ impl TokensTrackerService {
                         written += 1;
                     }
                 }
+                let nep17_verified_rows = written;
                 if write_11 {
                     let prefix = Nep11Tracker::rpc_prefixes().0;
                     for (account, asset, token_id, balance) in nep11 {
@@ -623,7 +754,29 @@ impl TokensTrackerService {
                 // Always stamp the durable height watermark at `cutoff_height` so
                 // restart/health probes see the cutoff height even on NEP-11-only
                 // nodes or when zero non-native balances were written.
-                TrackerBase::write_persisted_height(snap, cutoff_height)?;
+                TrackerCheckpoint::write(
+                    snap,
+                    self.settings.network,
+                    cutoff_height,
+                    cutoff_hash,
+                    written != 0,
+                    holder_hints.map(|_| IndexUpdate::Cutoff(Indexes::configured(&self.settings))),
+                )?;
+                if let (Some(hash), Some(hints)) = (cutoff_hash, holder_hints) {
+                    if written > hints {
+                        return Err("more verified token rows than NCSP holder hints".to_owned());
+                    }
+                    NcspBalanceSeed {
+                        network: self.settings.network,
+                        cutoff_height,
+                        cutoff_hash: hash,
+                        holder_hints: hints as u64,
+                        nep17_verified_rows: nep17_verified_rows as u64,
+                    }
+                    .write(snap)?;
+                } else {
+                    NcspBalanceSeed::clear(snap)?;
+                }
                 snap.try_commit()
                     .map_err(|err| format!("tokens tracker cutoff commit failed: {err}"))?;
                 Ok(written)
@@ -936,6 +1089,8 @@ mod bootstrap_tests {
             65
         );
         assert_eq!(opens.load(Ordering::Relaxed), 1);
+        let cursor = service.try_persisted_checkpoint().unwrap().unwrap();
+        assert_eq!((cursor.height, cursor.binding), (u32::MAX, None));
         let prefix = [Nep17Tracker::rpc_prefixes().0];
         let rows =
             index
@@ -1247,6 +1402,200 @@ mod bootstrap_tests {
     }
 
     #[test]
+    fn bound_checkpoint_survives_reopen_and_only_the_final_cutoff_can_bind_native_rows() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let settings = TokensTrackerSettings {
+            enabled_trackers: vec!["NEP-17".into()],
+            network: 123,
+            ..TokensTrackerSettings::default()
+        };
+        let service = TokensTrackerService::new(settings.clone(), store.clone());
+        service
+            .write_native_balances(
+                std::iter::once((UInt160::zero(), GasToken::contract_hash(), BigInt::from(4))),
+                22,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            service.try_persisted_checkpoint().unwrap().unwrap().binding,
+            None
+        );
+        let hash = UInt256::from([9; 32]);
+        service
+            .write_verified_cutoff_balances_with_tip(&[], &[], 22, Some(hash))
+            .unwrap();
+        let reopened = TokensTrackerService::new(settings, store.clone());
+        let cursor = || reopened.try_persisted_checkpoint().unwrap().unwrap();
+        assert!(cursor().verifies(123, 22, hash));
+        // A conflicting range must leave both the old checkpoint and the
+        // balance rows untouched, even after staging a nonempty delta.
+        let other = UInt256::from([7; 32]);
+        let (key, value) =
+            make_nep17_balance_kv(UInt160::from([3; 20]), GasToken::contract_hash(), 12);
+        let rows = BTreeMap::from([(key.clone(), Some(value))]);
+        assert!(
+            reopened
+                .commit_external_deltas_with_tip(rows, 22, Some(other))
+                .is_err()
+        );
+        assert!(!store.try_snapshot().unwrap().has_record_bytes(&key));
+        assert!(cursor().verifies(123, 22, hash));
+        // Empty ranges advance progress. A legacy writer advancing without
+        // the end hash must drop the prior binding in that same transaction.
+        reopened
+            .commit_external_deltas_with_tip(BTreeMap::new(), 33, Some(other))
+            .unwrap();
+        assert!(cursor().verifies(123, 33, other));
+        reopened
+            .commit_external_deltas_at(BTreeMap::new(), 30)
+            .unwrap();
+        assert!(cursor().verifies(123, 33, other));
+        reopened
+            .commit_external_deltas_at(BTreeMap::new(), 34)
+            .unwrap();
+        assert_eq!((cursor().height, cursor().binding), (34, None));
+        for byte in [0xfc, 0xfd] {
+            let writes = BTreeMap::from([(vec![byte], None)]);
+            assert!(reopened.commit_external_deltas(writes).is_err());
+        }
+        assert_eq!(cursor().height, 34);
+    }
+
+    #[test]
+    fn ncsp_seed_commits_with_rows_and_survives_only_bound_progress() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let settings = TokensTrackerSettings {
+            enabled_trackers: vec!["NEP-17".into(), "NEP-11".into()],
+            network: 123,
+            ..Default::default()
+        };
+        let service = TokensTrackerService::new(settings.clone(), store.clone());
+        let seed = || NcspBalanceSeed::load(store.try_snapshot().unwrap().as_ref());
+        let hash = UInt256::from([9; 32]);
+        let user = UInt160::from([1; 20]);
+        let asset = UInt160::from([2; 20]);
+        let row = [(user, asset, BigInt::from(7))];
+        let (key, _) = make_nep17_balance_kv(user, asset, 7);
+        // A bare 0xfe key is not our versioned record.
+        service
+            .commit_external_deltas(BTreeMap::from([(vec![0xfe], Some(vec![42]))]))
+            .unwrap();
+        assert!(seed().is_none());
+        // Reject impossible counts even after staging the row and checkpoint.
+        assert!(
+            service
+                .write_verified_ncsp_cutoff_balances(&row, &[], 22, hash, 0)
+                .is_err()
+        );
+        assert!(service.try_persisted_checkpoint().unwrap().is_none());
+        assert!(!store.try_snapshot().unwrap().has_record_bytes(&key));
+        assert!(seed().is_none());
+
+        let nft = [(user, asset, vec![1], BigInt::from(1))];
+        assert!(
+            service
+                .write_verified_ncsp_cutoff_balances(&row, &nft, 22, hash, 1)
+                .is_err()
+        );
+        assert!(service.try_persisted_checkpoint().unwrap().is_none());
+        service
+            .write_verified_ncsp_cutoff_balances(&row, &nft, 22, hash, 3)
+            .unwrap();
+        let expected = NcspBalanceSeed {
+            network: 123,
+            cutoff_height: 22,
+            cutoff_hash: hash,
+            holder_hints: 3,
+            nep17_verified_rows: 1,
+        };
+        assert_eq!(seed(), Some(expected));
+        assert_eq!(
+            store
+                .try_snapshot()
+                .unwrap()
+                .try_get_bytes(&[0xfe])
+                .unwrap()
+                .as_slice(),
+            &[42]
+        );
+        let reopened = TokensTrackerService::new(settings, store.clone());
+        reopened
+            .commit_external_deltas_with_tip(BTreeMap::new(), 23, Some(UInt256::from([8; 32])))
+            .unwrap();
+        assert_eq!(seed(), Some(expected));
+        assert!(
+            reopened
+                .write_verified_ncsp_cutoff_balances(&[], &[], 22, hash, 0)
+                .is_err()
+        );
+        for value in [None, Some(vec![0])] {
+            let delta = BTreeMap::from([(b"\xfeNCSP\x01".to_vec(), value)]);
+            assert!(reopened.commit_external_deltas(delta).is_err());
+        }
+        assert_eq!(seed(), Some(expected));
+        reopened
+            .commit_external_deltas_at(BTreeMap::new(), 24)
+            .unwrap();
+        assert!(seed().is_none());
+        reopened
+            .commit_external_deltas_with_tip(BTreeMap::new(), 25, Some(hash))
+            .unwrap();
+        assert!(seed().is_none());
+        reopened
+            .write_verified_ncsp_cutoff_balances(&[], &[], 26, hash, 0)
+            .unwrap();
+        assert_eq!(seed().unwrap().holder_hints, 0);
+        reopened
+            .write_verified_cutoff_balances_with_tip(&[], &[], 27, Some(hash))
+            .unwrap();
+        assert!(seed().is_none());
+        reopened
+            .write_verified_ncsp_cutoff_balances(&[], &[], 28, hash, 0)
+            .unwrap();
+        reopened.reset_store_after_rollback().unwrap();
+        assert!(seed().is_none());
+    }
+
+    #[test]
+    fn deltas_without_an_end_block_keep_the_height_but_cannot_vouch_for_changed_balances() {
+        let service = TokensTrackerService::new(Default::default(), Arc::new(MemoryStore::new()));
+        let cursor = || service.try_persisted_checkpoint().unwrap().unwrap();
+        service
+            .commit_external_deltas_with_tip(BTreeMap::new(), 77, Some(UInt256::from([5; 32])))
+            .unwrap();
+        service.commit_external_deltas(BTreeMap::new()).unwrap();
+        assert!(cursor().binding.is_some());
+        let (key, value) =
+            make_nep17_balance_kv(UInt160::from([6; 20]), GasToken::contract_hash(), 3);
+        service
+            .commit_external_deltas(BTreeMap::from([(key.clone(), Some(value))]))
+            .unwrap();
+        assert!(
+            service
+                .store()
+                .try_snapshot()
+                .unwrap()
+                .has_record_bytes(&key)
+        );
+        assert_eq!(cursor().height, 77);
+        assert!(cursor().binding.is_none());
+        let hash = UInt256::from([9; 32]);
+        service
+            .commit_external_deltas_with_tip(BTreeMap::new(), 78, Some(hash))
+            .unwrap();
+        service
+            .commit_external_deltas_at(BTreeMap::new(), 78)
+            .unwrap();
+        assert!(cursor().binding.is_some());
+        service
+            .commit_external_deltas_at(BTreeMap::from([(key, None)]), 76)
+            .unwrap();
+        assert_eq!(cursor().height, 78);
+        assert!(cursor().binding.is_none());
+    }
+
+    #[test]
     fn durable_height_watermark_persists_across_service_restarts() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let settings = TokensTrackerSettings {
@@ -1268,6 +1617,21 @@ mod bootstrap_tests {
             restarted.last_indexed_height(),
             Some(123_456),
             "persisted 0xfc watermark must restore indexed height immediately after restart"
+        );
+        assert_eq!(
+            restarted
+                .try_persisted_checkpoint()
+                .unwrap()
+                .unwrap()
+                .binding,
+            None
+        );
+        assert!(
+            !restarted
+                .store()
+                .try_snapshot()
+                .unwrap()
+                .has_record_bytes(&[0xfd])
         );
     }
 }

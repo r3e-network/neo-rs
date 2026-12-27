@@ -3,16 +3,17 @@
 //! Provides balance/transfer indexing for NEP-17/NEP-11 standards. This struct is
 //! registered as a committing/committed handler to process block events.
 
+use super::coverage::Indexes;
 use super::settings::TokensTrackerSettings;
 use super::trackers::nep_11::Nep11Tracker;
 use super::trackers::nep_17::Nep17Tracker;
 use super::trackers::tracker_base::Tracker;
 use neo_execution::ledger::ApplicationExecuted;
-use neo_primitives::{UnhandledExceptionPolicy, panic_message};
+use neo_primitives::{UInt256, UnhandledExceptionPolicy, panic_message};
 use neo_protocol::payloads::Block;
 use neo_storage::persistence::{PersistenceDataCache, Store};
 use neo_system::NeoSystem;
-use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
+use neo_system::events::handlers::{CommittedHandler, CommittingHandler, CoreResult};
 use parking_lot::RwLock;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use tracing::error;
 /// token transfers during block commits.
 pub struct TokensTracker {
     settings: TokensTrackerSettings,
+    pub(super) indexes: Indexes,
     trackers: RwLock<Vec<Box<dyn Tracker>>>,
     disabled: AtomicBool,
     batch_session_active: AtomicBool,
@@ -41,6 +43,14 @@ enum BatchMode {
     Live,
     Direct,
     Accumulating,
+}
+
+// NEP-11 and NEP-17 use separate transactions in the same database. A
+// reader must see the new shared cursor only in the final successful write.
+// This also preserves the per-tracker failure policy and commit hooks.
+fn commit_tracker(tracker: &mut dyn Tracker, publish: bool) -> Result<(), String> {
+    tracker.base_mut().publish_watermark = publish;
+    tracker.commit()
 }
 
 impl BatchMode {
@@ -61,6 +71,28 @@ impl std::fmt::Debug for TokensTracker {
 }
 
 impl TokensTracker {
+    /// Open the node's actual index. Distinguish a new DB from an older
+    /// nonempty DB without cursors. Never use a worker's private delta store
+    /// for this check, as each such store covers only one replay range.
+    pub fn open(
+        settings: TokensTrackerSettings,
+        db: Arc<dyn Store>,
+        neo_system: Arc<NeoSystem>,
+    ) -> Result<Self, String> {
+        let mut indexes = Indexes::configured(&settings);
+        indexes.started_empty = db
+            .try_snapshot()
+            .map_err(|e| e.to_string())?
+            .seek_limited_bytes(
+                None,
+                None,
+                neo_storage::persistence::SeekDirection::Forward,
+                1,
+            )
+            .is_empty();
+        Ok(Self::with_indexes(settings, db, neo_system, indexes))
+    }
+
     /// Creates a new TokensTracker with the given configuration.
     ///
     /// # Arguments
@@ -72,6 +104,16 @@ impl TokensTracker {
         settings: TokensTrackerSettings,
         db: Arc<dyn Store>,
         neo_system: Arc<NeoSystem>,
+    ) -> Self {
+        let indexes = Indexes::configured(&settings);
+        Self::with_indexes(settings, db, neo_system, indexes)
+    }
+
+    fn with_indexes(
+        settings: TokensTrackerSettings,
+        db: Arc<dyn Store>,
+        neo_system: Arc<NeoSystem>,
+        indexes: Indexes,
     ) -> Self {
         let mut trackers: Vec<Box<dyn Tracker>> = Vec::new();
 
@@ -97,8 +139,14 @@ impl TokensTracker {
             )));
         }
 
+        // The final writer differs between live and batched commits. It must
+        // describe the whole group, not just its own token standard.
+        for tracker in &mut trackers {
+            tracker.base_mut().indexes = Some(indexes);
+        }
         Self {
             settings,
+            indexes,
             trackers: RwLock::new(trackers),
             disabled: AtomicBool::new(false),
             batch_session_active: AtomicBool::new(false),
@@ -132,10 +180,20 @@ impl TokensTracker {
             .fetch_max(u64::from(height) + 1, Ordering::AcqRel);
     }
 
-    /// Resets in-memory height watermarks after an offline import rollback wipe.
-    pub(crate) fn reset_indexed_height(&self) {
+    /// Drop all pending snapshots before clearing the store. A subsequent
+    /// session flush must not republish data or heights from the discarded tail.
+    pub(crate) fn reset_after_rollback(&self) {
+        let mut trackers = self.trackers.write();
+        self.batch_session_active.store(false, Ordering::Release);
+        Self::discard_pending(&mut trackers);
         self.last_indexed_height.store(0, Ordering::Release);
         self.committing_failed_height.store(0, Ordering::Release);
+    }
+
+    fn discard_pending(trackers: &mut [Box<dyn Tracker>]) {
+        for tracker in trackers {
+            tracker.base_mut().reset_after_rollback();
+        }
     }
 
     /// Begins a multi-block batch commit session so writes accumulate in one snapshot per tracker.
@@ -145,27 +203,51 @@ impl TokensTracker {
 
     /// Commits pending batched writes on every tracker while keeping batch mode active.
     pub fn flush_batch_session(&self) -> Result<(), String> {
+        self.commit_pending(None)
+    }
+
+    fn commit_pending(&self, accepted: Option<(u32, UInt256)>) -> Result<(), String> {
         let mut first_err: Option<String> = None;
-        let mut committed_height: Option<u32> = None;
         let mut trackers = self.trackers.write();
-        for tracker in trackers.iter_mut() {
-            let tracker_height = tracker.base_mut().indexed_height();
-            match tracker.commit() {
-                Ok(()) => {
-                    if let Some(h) = tracker_height {
-                        committed_height = Some(committed_height.map_or(h, |prev| prev.max(h)));
-                    }
-                }
-                Err(err) if first_err.is_none() => {
-                    first_err = Some(err);
-                }
-                Err(_) => {}
+        if accepted.is_some() && (self.is_disabled() || self.error_count() != 0) {
+            Self::discard_pending(&mut trackers);
+            return Err("token index is frozen after a previous tracker failure".into());
+        }
+        // Logical callbacks can precede the physical commit of an entire
+        // write-back range. A failed range may have no per-block rollback.
+        if let Some(expected) = accepted
+            && trackers.iter_mut().any(|tracker| {
+                let base = tracker.base_mut();
+                base.has_open_snapshot() && base.indexed_tip() != Some(expected)
+            })
+        {
+            Self::discard_pending(&mut trackers);
+            return Err(format!(
+                "pending token batch does not match the accepted tip at height {}",
+                expected.0
+            ));
+        }
+        let tip = trackers
+            .first_mut()
+            .and_then(|t| t.base_mut().indexed_tip());
+        let complete = self.error_count() == 0
+            && tip.is_some()
+            && trackers.iter_mut().all(|t| {
+                let base = t.base_mut();
+                base.has_open_snapshot() && base.indexed_tip() == tip
+            });
+        let count = trackers.len();
+        for (i, tracker) in trackers.iter_mut().enumerate() {
+            let publish = complete && first_err.is_none() && i + 1 == count;
+            if let Err(err) = commit_tracker(tracker.as_mut(), publish) {
+                self.error_count.fetch_add(1, Ordering::Relaxed);
+                first_err.get_or_insert(err);
             }
         }
         if let Some(err) = first_err {
             return Err(err);
         }
-        if let Some(height) = committed_height {
+        if let Some((height, _)) = tip.filter(|_| complete) {
             self.record_indexed_height(height);
         }
         Ok(())
@@ -173,7 +255,11 @@ impl TokensTracker {
 
     /// Commits pending batched writes on every tracker and exits batch mode.
     pub fn end_batch_session(&self) -> Result<(), String> {
-        let result = self.flush_batch_session();
+        self.finish_batch(None)
+    }
+
+    pub(super) fn finish_batch(&self, accepted: Option<(u32, UInt256)>) -> Result<(), String> {
+        let result = self.commit_pending(accepted);
         self.batch_session_active.store(false, Ordering::Release);
         result
     }
@@ -197,12 +283,15 @@ impl TokensTracker {
         };
         let mut trackers = self.trackers.write();
         Self::prepare_batches(&mut trackers, mode).map_err(|(_, message)| message)?;
-        for i in mode.order(trackers.len()) {
+        let count = trackers.len();
+        for i in mode.order(count) {
             let tracker = &mut trackers[i];
             tracker.on_persist(block, snapshot, application_executed_list);
             if mode == BatchMode::Direct
-                && let Err(err) = tracker.commit()
+                && let Err(err) =
+                    commit_tracker(tracker.as_mut(), i + 1 == count && self.error_count() == 0)
             {
+                self.error_count.fetch_add(1, Ordering::Relaxed);
                 // Later trackers were opened up front and have not been indexed.
                 for pending in &mut trackers[i..] {
                     pending.base_mut().discard_batch();
@@ -210,7 +299,7 @@ impl TokensTracker {
                 return Err(err);
             }
         }
-        if mode == BatchMode::Direct {
+        if mode == BatchMode::Direct && count != 0 && self.error_count() == 0 {
             self.record_indexed_height(block.index());
         }
         Ok(())
@@ -364,7 +453,7 @@ impl CommittingHandler for TokensTracker {
                     .store(u64::from(block.index()) + 1, Ordering::Release);
                 if mode == BatchMode::Live {
                     // Discard the half-indexed snapshot so `blockchain_committed_handler`
-                    // never commits partial balance/transfer rows or advances `[0xfc]`.
+                    // never commits partial rows or advances the shared checkpoint.
                     trackers[i].base_mut().discard_batch();
                 }
             }
@@ -372,6 +461,31 @@ impl CommittingHandler for TokensTracker {
                 break;
             }
         }
+    }
+
+    fn blockchain_rollback_handler(
+        &self,
+        system: Option<&NeoSystem>,
+        block: &Block,
+        _snapshot: &PersistenceDataCache,
+    ) -> CoreResult<()> {
+        if system.is_none_or(|system| system.settings().network != self.settings.network) {
+            return Ok(());
+        }
+        let mut trackers = self.trackers.write();
+        // A rejected block can already have staged rows. A tracker snapshot
+        // covers the entire unflushed batch and has no per-block savepoints.
+        // Drop all standards together, retaining the last committed cursor.
+        if trackers.iter_mut().any(|tracker| {
+            let base = tracker.base_mut();
+            base.has_open_snapshot()
+                && base
+                    .indexed_tip()
+                    .is_some_and(|(height, _)| height >= block.index())
+        }) {
+            Self::discard_pending(&mut trackers);
+        }
+        Ok(())
     }
 }
 
@@ -397,14 +511,24 @@ impl CommittedHandler for TokensTracker {
             .committing_failed_height
             .compare_exchange(block_tag, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok();
-        let mut all_ok = !committing_failed;
+        // Keep indexing other trackers after a local failure, but freeze
+        // coverage at the last complete block. A later block cannot repair
+        // the missing transfers, including after a service restart.
+        let mut all_ok = !committing_failed
+            && self.error_count() == 0
+            && !trackers.is_empty()
+            && trackers.iter_mut().all(|tracker| {
+                let base = tracker.base_mut();
+                base.has_open_snapshot()
+                    && base.indexed_tip() == Some((block.index(), block.hash()))
+            });
         for i in BatchMode::Live.order(trackers.len()) {
             let before = self.error_count.load(Ordering::Relaxed);
             self.run_tracker_step(
                 trackers[i].as_mut(),
                 "commit",
                 UnhandledExceptionPolicy::Continue,
-                |tracker| tracker.commit(),
+                |tracker| commit_tracker(tracker, all_ok && i == 0),
             );
             if self.error_count.load(Ordering::Relaxed) != before {
                 all_ok = false;
@@ -452,6 +576,9 @@ mod tests {
         ) {
             self.calls.fetch_add(1, Ordering::Relaxed);
             assert_ne!(self.failure, "persist");
+            if matches!(self.failure, "put" | "delete") {
+                self.base.reject_row_for_test(self.failure == "delete");
+            }
         }
 
         fn commit(&mut self) -> Result<(), String> {
@@ -552,6 +679,109 @@ mod tests {
         for tracker in runtime.trackers.write().iter_mut() {
             assert!(!tracker.base_mut().has_open_snapshot());
         }
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn rollback_discards_unflushed_transfer_batch_and_its_height() {
+        use crate::tokens_tracker::TokensTrackerService;
+        use neo_primitives::UInt160;
+
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = NeoSystem::new(settings, None, None).unwrap();
+        let config = TokensTrackerSettings {
+            network: system.settings().network,
+            enabled_trackers: vec!["NEP-17".into()],
+            ..Default::default()
+        };
+        let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let runtime = Arc::new(TokensTracker::new(
+            config.clone(),
+            db.clone(),
+            system.clone(),
+        ));
+        let service = TokensTrackerService::with_runtime(config, db.clone(), runtime.clone());
+        service.begin_batch_session();
+        {
+            let mut trackers = runtime.trackers.write();
+            let base = trackers[0].base_mut();
+            let mut block = Block::new();
+            block.header.set_index(42);
+            base.reset_batch();
+            base.begin_block(&block);
+            let account = UInt160::from([7; 20]);
+            base.put(0x42, &account, &account).unwrap();
+        }
+        service.reset_store_after_rollback().unwrap();
+        service.end_batch_session().unwrap();
+        assert_eq!(service.last_indexed_height(), None);
+        assert_eq!(TrackerBase::load_persisted_height(db.as_ref()), None);
+        assert!(
+            db.snapshot()
+                .seek_limited_bytes(None, None, neo_storage::SeekDirection::Forward, 1,)
+                .is_empty()
+        );
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn finishing_a_batch_accepts_only_the_committed_ledger_tip() {
+        use crate::tokens_tracker::TokensTrackerService;
+
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = NeoSystem::new(settings, None, None).unwrap();
+        let view = system.try_read_snapshot().unwrap();
+        let network = system.settings().network;
+        let config = TokensTrackerSettings {
+            network,
+            enabled_trackers: vec!["NEP-11".into(), "NEP-17".into()],
+            ..Default::default()
+        };
+        let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let runtime = Arc::new(TokensTracker::new(
+            config.clone(),
+            db.clone(),
+            system.clone(),
+        ));
+        let service = TokensTrackerService::with_runtime(config, db, runtime.clone());
+        let cursor = || service.try_persisted_checkpoint().unwrap().unwrap();
+        let mut first = Block::new();
+        first.header.set_index(1);
+        runtime
+            .index_block_direct(&first, view.data_cache(), &[])
+            .unwrap();
+        let mut next = Block::new();
+        next.header.set_index(2);
+        next.header.set_prev_hash(first.hash());
+        for height in [1, 2] {
+            service.begin_batch_session();
+            runtime
+                .index_block_direct(&next, view.data_cache(), &[])
+                .unwrap();
+            assert!(service.end_batch_session_at(height, first.hash()).is_err());
+            assert!(!runtime.batch_session_active.load(Ordering::Acquire));
+            service.flush_batch_session().unwrap();
+            assert!(cursor().verifies(network, 1, first.hash()));
+        }
+        // A failed ledger participant can also abort before the final check.
+        service.begin_batch_session();
+        runtime
+            .index_block_direct(&next, view.data_cache(), &[])
+            .unwrap();
+        runtime
+            .blockchain_rollback_handler(Some(&system), &next, view.data_cache())
+            .unwrap();
+        service.end_batch_session().unwrap();
+        assert!(cursor().verifies(network, 1, first.hash()));
+        service.begin_batch_session();
+        runtime
+            .index_block_direct(&next, view.data_cache(), &[])
+            .unwrap();
+        service.end_batch_session_at(2, next.hash()).unwrap();
+        assert!(cursor().verifies(network, 2, next.hash()));
+        drop(view);
         system.shutdown().await.unwrap();
     }
 
@@ -690,6 +920,412 @@ mod tests {
         );
         assert!(runtime.disabled.load(Ordering::Relaxed));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn shared_cursor_only_reports_complete_two_tracker_commits() {
+        use UnhandledExceptionPolicy::Continue;
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = NeoSystem::new(settings, None, None).unwrap();
+        let view = system.try_read_snapshot().unwrap();
+        for mode in [BatchMode::Live, BatchMode::Direct, BatchMode::Accumulating] {
+            for failures in [
+                ["none", "none"],
+                ["none", "commit"],
+                ["commit", "none"],
+                ["none", "put"],
+                ["put", "none"],
+                ["none", "delete"],
+                ["delete", "none"],
+                ["none", "persist"],
+                ["persist", "none"],
+            ] {
+                if mode != BatchMode::Live && failures.contains(&"persist") {
+                    continue;
+                }
+                let (runtime, _) = probes(&system, Continue, failures);
+                let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+                for tracker in runtime.trackers.write().iter_mut() {
+                    tracker.base_mut().db = Arc::clone(&db);
+                }
+                let mut block = Block::new();
+                block.header.set_index(13);
+                let complete = failures == ["none", "none"];
+                if mode == BatchMode::Live {
+                    runtime.blockchain_committing_handler(
+                        Some(&system),
+                        &block,
+                        view.data_cache(),
+                        &[],
+                    );
+                    runtime.blockchain_committed_handler(Some(&system), &block);
+                } else if mode == BatchMode::Direct {
+                    assert_eq!(
+                        runtime
+                            .index_block_direct(&block, view.data_cache(), &[])
+                            .is_ok(),
+                        complete
+                    );
+                } else {
+                    runtime.begin_batch_session();
+                    runtime
+                        .index_block_direct(&block, view.data_cache(), &[])
+                        .unwrap();
+                    assert_eq!(runtime.end_batch_session().is_ok(), complete);
+                }
+                assert_eq!(runtime.last_indexed_height(), complete.then_some(13));
+                let mut binding = system.settings().network.to_be_bytes().to_vec();
+                binding.extend_from_slice(&block.index().to_be_bytes());
+                binding.extend_from_slice(block.hash().as_byte_slice());
+                assert_eq!(
+                    db.try_snapshot().unwrap().try_get_bytes(&[0xfd]),
+                    complete.then_some(binding)
+                );
+                assert_eq!(
+                    TrackerBase::load_persisted_height(db.as_ref()),
+                    complete.then_some(13),
+                    "failure {failures:?}, live {} direct {}",
+                    mode == BatchMode::Live,
+                    mode == BatchMode::Direct,
+                );
+                if !complete {
+                    assert!(runtime.finish_batch(Some((13, block.hash()))).is_err());
+                    assert_eq!(TrackerBase::load_persisted_height(db.as_ref()), None);
+                }
+            }
+        }
+        drop(view);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn later_live_success_cannot_hide_an_indexing_gap_on_restart() {
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = NeoSystem::new(settings, None, None).unwrap();
+        let view = system.try_read_snapshot().unwrap();
+        for (failure, failed_tracker) in [("commit", 0), ("put", 1), ("delete", 0)] {
+            let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+            let (runtime, calls) = probes(
+                &system,
+                UnhandledExceptionPolicy::Continue,
+                ["none", "none"],
+            );
+            for height in 1..=3 {
+                let mut block = Block::new();
+                block.header.set_index(height);
+                for (i, t) in runtime.trackers.write().iter_mut().enumerate() {
+                    *t = Box::new(Probe {
+                        base: TrackerBase::new(db.clone(), 1, false, system.clone()),
+                        failure: if height == 2 && i == failed_tracker {
+                            failure
+                        } else {
+                            "none"
+                        },
+                        calls: calls.clone(),
+                    });
+                }
+                runtime.blockchain_committing_handler(
+                    Some(&system),
+                    &block,
+                    view.data_cache(),
+                    &[],
+                );
+                runtime.blockchain_committed_handler(Some(&system), &block);
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 12);
+            assert_eq!(runtime.error_count(), 1);
+            assert_eq!(runtime.last_indexed_height(), Some(1));
+            assert_eq!(TrackerBase::load_persisted_height(db.as_ref()), Some(1));
+            let mut first = Block::new();
+            first.header.set_index(1);
+            let cursor =
+                crate::tokens_tracker::TrackerCheckpoint::load(db.try_snapshot().unwrap().as_ref())
+                    .unwrap()
+                    .unwrap();
+            assert!(cursor.verifies(system.settings().network, 1, first.hash()));
+        }
+        drop(view);
+        system.shutdown().await.unwrap();
+    }
+
+    fn commit_empty_block(
+        mode: BatchMode,
+        runtime: &TokensTracker,
+        system: &NeoSystem,
+        snapshot: &PersistenceDataCache,
+        block: &Block,
+    ) -> Result<(), String> {
+        match mode {
+            BatchMode::Live => {
+                runtime.blockchain_committing_handler(Some(system), block, snapshot, &[]);
+                runtime.blockchain_committed_handler(Some(system), block);
+                // Live failures go to error_count instead of the caller.
+                Ok(())
+            }
+            BatchMode::Direct => runtime.index_block_direct(block, snapshot, &[]),
+            BatchMode::Accumulating => {
+                runtime.begin_batch_session();
+                runtime.index_block_direct(block, snapshot, &[])?;
+                runtime.finish_batch(Some((block.index(), block.hash())))
+            }
+        }
+    }
+
+    fn coverage_settings(network: u32, standards: &[&str], history: bool) -> TokensTrackerSettings {
+        TokensTrackerSettings {
+            network,
+            enabled_trackers: standards.iter().map(|s| (*s).to_owned()).collect(),
+            track_history: history,
+            exception_policy: UnhandledExceptionPolicy::Continue,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn coverage_accepts_a_legacy_height_without_inventing_a_binding() {
+        use crate::tokens_tracker::{TokensTrackerService, TrackerCheckpoint};
+        use neo_storage::persistence::WriteStore;
+
+        let mut db = MemoryStore::new();
+        db.put(vec![0xfc], 9u32.to_be_bytes().to_vec()).unwrap();
+        let settings = coverage_settings(
+            ProtocolSettings::testnet().network,
+            &["NEP-17", "NEP-11"],
+            true,
+        );
+        let service = TokensTrackerService::new(settings, Arc::new(db));
+        assert_eq!(
+            service.try_required_checkpoint(),
+            Ok(Some(TrackerCheckpoint {
+                height: 9,
+                binding: None
+            }))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn coverage_gaps_survive_reopening_and_later_full_commits() {
+        use crate::tokens_tracker::{TokensTrackerService, TrackerCheckpoint};
+        use neo_storage::SeekDirection;
+
+        let mut protocol = ProtocolSettings::testnet();
+        protocol.seed_list.clear();
+        let network = protocol.network;
+        let system = crate::test_support::test_system_with(protocol);
+        let view = system.try_read_snapshot().unwrap();
+        let both = ["NEP-17", "NEP-11"];
+        let full = coverage_settings(network, &both, true);
+        for mode in [BatchMode::Live, BatchMode::Direct, BatchMode::Accumulating] {
+            for (enabled, history) in [
+                (&both[..1], true),
+                (&both[1..], true),
+                (&both[..1], false),
+                (&both[1..], false),
+                (&both[..], false),
+            ] {
+                let partial = coverage_settings(network, enabled, history);
+                let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+                let reopen = |settings: &TokensTrackerSettings| {
+                    TokensTrackerService::new(settings.clone(), db.clone())
+                        .try_required_checkpoint()
+                };
+                let mut previous = Block::new().hash();
+                // The same restricted configuration can reopen at height 2 and continue.
+                // Force a full writer at 4, even though normal startup would now refuse it.
+                for (height, settings) in [(1, &full), (2, &partial), (3, &partial), (4, &full)] {
+                    let mut block = Block::new();
+                    block.header.set_index(height);
+                    block.header.set_prev_hash(previous);
+                    let runtime = TokensTracker::new(settings.clone(), db.clone(), system.clone());
+                    commit_empty_block(mode, &runtime, &system, view.data_cache(), &block).unwrap();
+                    assert_eq!(runtime.error_count(), 0);
+                    drop(runtime);
+                    previous = block.hash();
+                    let cursor = Some(TrackerCheckpoint {
+                        height,
+                        binding: Some((network, previous)),
+                    });
+                    assert_eq!(reopen(&partial), Ok(cursor));
+                    if height == 1 {
+                        assert_eq!(reopen(&full), Ok(cursor));
+                        // Only the existing height and binding, no extra coverage rows.
+                        let rows =
+                            db.snapshot()
+                                .seek_limited_bytes(None, None, SeekDirection::Forward, 3);
+                        assert_eq!(rows.len(), 2);
+                        continue;
+                    }
+                    assert!(reopen(&full).is_err());
+                    for standard in both {
+                        for require_history in [false, true] {
+                            let required = coverage_settings(network, &[standard], require_history);
+                            let actual = reopen(&required);
+                            if enabled.contains(&standard) && (!require_history || history) {
+                                assert_eq!(actual, Ok(cursor));
+                            } else {
+                                assert!(
+                                    actual.is_err(),
+                                    "{standard} history={require_history} at {height}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(view);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn coverage_remembers_an_empty_start_across_a_partial_first_commit() {
+        use crate::tokens_tracker::TokensTrackerService;
+        use crate::tokens_tracker::checkpoint::UNFINISHED_START_KEY;
+        use neo_primitives::UInt160;
+
+        let system = crate::test_support::test_system();
+        let view = system.try_read_snapshot().unwrap();
+        let network = system.settings().network;
+        let settings = coverage_settings(network, &["NEP-17", "NEP-11"], true);
+        let mut first = Block::new();
+        first.header.set_index(3);
+        let mut next = Block::new();
+        next.header.set_index(4);
+        next.header.set_prev_hash(first.hash());
+        for mode in [BatchMode::Live, BatchMode::Accumulating] {
+            let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+            let open =
+                || TokensTracker::open(settings.clone(), db.clone(), system.clone()).unwrap();
+            let mut runtime = open();
+            // Fail the final writer. The other standard has real, committed data.
+            let last = usize::from(mode == BatchMode::Accumulating);
+            runtime.trackers.get_mut()[last] = Box::new(Probe {
+                base: TrackerBase::new(db.clone(), 1, false, system.clone()),
+                failure: "commit",
+                calls: Arc::new(AtomicUsize::new(0)),
+            });
+            if mode == BatchMode::Accumulating {
+                runtime.begin_batch_session();
+            }
+            runtime.blockchain_committing_handler(Some(&system), &first, view.data_cache(), &[]);
+            let account = UInt160::from([7; 20]);
+            runtime.trackers.write()[1 - last]
+                .base_mut()
+                .put(0x42, &account, &account)
+                .unwrap();
+            runtime.blockchain_committed_handler(Some(&system), &first);
+            if mode == BatchMode::Accumulating {
+                assert!(runtime.end_batch_session().is_err());
+            }
+            assert_eq!(runtime.error_count(), 1);
+            drop(runtime);
+            let reader = TokensTrackerService::new(settings.clone(), db.clone());
+            assert_eq!(reader.try_persisted_checkpoint(), Ok(None));
+            assert_eq!(
+                db.snapshot().try_get_bytes(UNFINISHED_START_KEY),
+                Some(network.to_be_bytes().to_vec())
+            );
+            assert!(
+                !db.snapshot()
+                    .seek_limited_bytes(Some(&[0x42]), None, neo_storage::SeekDirection::Forward, 1)
+                    .is_empty()
+            );
+
+            // An ordinary restart can advance the index, but cannot certify H0..3.
+            let resumed = open();
+            commit_empty_block(mode, &resumed, &system, view.data_cache(), &next).unwrap();
+            drop(resumed);
+            let checkpoint = reader.try_persisted_checkpoint().unwrap().unwrap();
+            assert!(checkpoint.verifies(network, 4, next.hash()));
+            assert!(!db.snapshot().has_record_bytes(UNFINISHED_START_KEY));
+            let err = reader.try_required_checkpoint().unwrap_err();
+            assert!(err.contains("NEP-17 balances at height 3"), "{err}");
+        }
+        drop(view);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn coverage_first_publish_clears_a_sibling_marker_and_leaves_legacy_rows_alone() {
+        use crate::tokens_tracker::TokensTrackerService;
+        use crate::tokens_tracker::checkpoint::UNFINISHED_START_KEY;
+        use neo_primitives::UInt160;
+        use neo_storage::persistence::WriteStore;
+
+        let system = crate::test_support::test_system();
+        let view = system.try_read_snapshot().unwrap();
+        let network = system.settings().network;
+        let settings = coverage_settings(network, &["NEP-17", "NEP-11"], true);
+        for legacy in [false, true] {
+            let mut db = MemoryStore::new();
+            if legacy {
+                db.put(vec![0x42], vec![1]).unwrap();
+            }
+            let db: Arc<dyn Store> = Arc::new(db);
+            let runtime =
+                TokensTracker::open(settings.clone(), db.clone(), system.clone()).unwrap();
+            let mut block = Block::new();
+            block.header.set_index(if legacy { 3 } else { 0 });
+            runtime.blockchain_committing_handler(Some(&system), &block, view.data_cache(), &[]);
+            let key = UInt160::from([9; 20]);
+            runtime.trackers.write()[1]
+                .base_mut()
+                .put(0x42, &key, &key)
+                .unwrap();
+            runtime.blockchain_committed_handler(Some(&system), &block);
+            assert_eq!(runtime.error_count(), 0);
+            drop(runtime);
+            assert!(!db.snapshot().has_record_bytes(UNFINISHED_START_KEY));
+            let reader = TokensTrackerService::new(settings.clone(), db);
+            let tip = reader.try_required_checkpoint().unwrap().unwrap();
+            assert!(tip.verifies(network, block.index(), block.hash()));
+        }
+        drop(view);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn coverage_does_not_record_skipped_history_on_partial_failure() {
+        use crate::tokens_tracker::TokensTrackerService;
+        use neo_storage::SeekDirection;
+
+        let mut protocol = ProtocolSettings::testnet();
+        protocol.seed_list.clear();
+        let config = coverage_settings(protocol.network, &["NEP-17", "NEP-11"], false);
+        let system = crate::test_support::test_system_with(protocol);
+        let view = system.try_read_snapshot().unwrap();
+        let mut block = Block::new();
+        block.header.set_index(1);
+        for mode in [BatchMode::Live, BatchMode::Direct, BatchMode::Accumulating] {
+            // Live and replay commit the two trackers in opposite orders.
+            for (failed, failure) in [(0, "commit"), (1, "commit"), (0, "put"), (1, "put")] {
+                let db: Arc<dyn Store> = Arc::new(MemoryStore::new());
+                let mut runtime =
+                    TokensTracker::open(config.clone(), db.clone(), system.clone()).unwrap();
+                runtime.trackers.get_mut()[failed] = Box::new(Probe {
+                    base: TrackerBase::new(db.clone(), 1, false, system.clone()),
+                    failure,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                });
+                let result = commit_empty_block(mode, &runtime, &system, view.data_cache(), &block);
+                assert_eq!(result.is_err(), mode != BatchMode::Live);
+                assert_eq!(runtime.error_count(), 1);
+                assert_eq!(runtime.last_indexed_height(), None);
+                assert!(
+                    db.snapshot()
+                        .seek_limited_bytes(None, None, SeekDirection::Forward, 1)
+                        .is_empty()
+                );
+                let mut full = config.clone();
+                full.track_history = true;
+                let reader = TokensTrackerService::new(full, db);
+                assert_eq!(reader.try_required_checkpoint(), Ok(None));
+            }
+        }
+        drop(view);
         system.shutdown().await.unwrap();
     }
 

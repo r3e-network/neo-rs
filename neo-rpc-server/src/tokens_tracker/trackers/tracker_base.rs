@@ -8,6 +8,8 @@ use super::nep_17::Nep17Tracker;
 use super::token_balance::TokenBalance;
 use super::token_transfer::TokenTransfer;
 use super::token_transfer_key::TokenTransferKey;
+use crate::tokens_tracker::TrackerCheckpoint;
+use crate::tokens_tracker::coverage::{IndexUpdate, Indexes};
 use neo_execution::application_engine::{ApplicationEngine, NativeContractsCache};
 use neo_execution::contract_state::ContractState;
 use neo_execution::ledger::ApplicationExecuted;
@@ -34,10 +36,6 @@ use neo_storage::{StorageItem, StorageKey};
 /// only when `retention_blocks` is enabled so aged transfer history entries can
 /// be pruned in O(expired) time without touching live account balances.
 const TRANSFER_HISTORY_HEIGHT_INDEX_PREFIX: u8 = 0xfb;
-/// Durable height watermark key (`[0xfc] -> height_be(4)`) persisted on commit
-/// so `/healthz` and Prometheus report accurate `TokensTracker` height across
-/// clean restarts without waiting for the next block.
-pub(in crate::tokens_tracker) const TOKENS_TRACKER_HEIGHT_WATERMARK_KEY: [u8; 1] = [0xfc];
 const TRANSFER_KEY_PREFIX_LEN: usize = 1 + UInt160::LENGTH;
 const TRANSFER_KEY_TS_END: usize = TRANSFER_KEY_PREFIX_LEN + 8;
 const TRANSFER_KEY_NOTIF_OFFSET: usize = TRANSFER_KEY_TS_END + UInt160::LENGTH;
@@ -51,6 +49,13 @@ use num_bigint::BigInt;
 use parking_lot::Mutex;
 use std::cell::OnceCell;
 use std::sync::{Arc, Weak};
+
+#[cfg(test)]
+thread_local! {
+    // Exercise an expired VM budget without depending on scheduler timing.
+    pub(crate) static TEST_RPC_TIMEOUT: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(crate::session::DEFAULT_RPC_VM_TIMEOUT) };
+}
 
 /// Transfer record extracted from a `Transfer` notification.
 #[derive(Debug, Clone, PartialEq)]
@@ -244,6 +249,12 @@ pub struct TrackerBase {
     current_timestamp_ms: u64,
     /// Whether `begin_block` has been called at least once.
     has_current_block: bool,
+    // The runtime coordinates the one cursor shared by all enabled trackers.
+    // Standalone trackers own their cursor by default.
+    pub(in crate::tokens_tracker) publish_watermark: bool,
+    pub(in crate::tokens_tracker) indexes: Option<Indexes>,
+    first_height: Option<u32>,
+    skipped_through: Option<u32>,
     /// Optional sliding window of recent blocks to retain transfer history.
     pub retention_blocks: Option<u32>,
     /// Optional per-account cap on retained transfer history per direction
@@ -258,8 +269,8 @@ pub struct TrackerBase {
     /// `(transfer_prefix, user_script_hash)` pairs written during the open batch
     /// that need per-account pruning at commit time.
     touched_transfer_accounts: std::collections::HashSet<(u8, [u8; UInt160::LENGTH])>,
-    /// Inclusive cutoff or the first marker failure in the open batch.
-    pending_prune: Result<Option<u32>, String>,
+    /// Inclusive pruning cutoff or the first row/marker failure in the batch.
+    pending_commit: Result<Option<u32>, String>,
 }
 
 impl std::fmt::Debug for TrackerBase {
@@ -292,12 +303,16 @@ impl TrackerBase {
             current_block_hash: UInt256::zero(),
             current_timestamp_ms: 0,
             has_current_block: false,
+            publish_watermark: true,
+            indexes: None,
+            first_height: None,
+            skipped_through: None,
             retention_blocks: None,
             max_transfers_per_account: None,
             tracker_tag: 0,
             recorded_history_keys: Vec::new(),
             touched_transfer_accounts: std::collections::HashSet::new(),
-            pending_prune: Ok(None),
+            pending_commit: Ok(None),
         }
     }
 
@@ -306,6 +321,10 @@ impl TrackerBase {
     pub fn with_retention_blocks(mut self, retention_blocks: Option<u32>, tracker_tag: u8) -> Self {
         self.retention_blocks = retention_blocks.filter(|&w| w > 0);
         self.tracker_tag = tracker_tag;
+        let nep17 = tracker_tag == Nep17Tracker::rpc_prefixes().1;
+        let nep11 = tracker_tag == Nep11Tracker::rpc_prefixes().1;
+        self.indexes =
+            (nep17 || nep11).then(|| Indexes::new(nep17, nep11, self.should_track_history));
         self
     }
 
@@ -318,6 +337,15 @@ impl TrackerBase {
 
     /// Starts indexing `block` without cloning the block payload.
     pub fn begin_block(&mut self, block: &Block) {
+        if self.first_height.is_some() {
+            if block.index() < self.current_height && self.pending_commit.is_ok() {
+                self.pending_commit = Err("token batch heights must be ordered".into());
+            } else if block.index() > self.current_height.saturating_add(1) {
+                self.skipped_through = Some(block.index() - 1);
+            }
+        } else {
+            self.first_height = Some(block.index());
+        }
         self.current_height = block.index();
         self.current_block_hash = block.hash();
         self.current_timestamp_ms = block.header.timestamp();
@@ -573,14 +601,14 @@ impl TrackerBase {
             return;
         };
         let recorded = std::mem::take(&mut self.recorded_history_keys);
-        if !self.should_track_history || !self.has_current_block || self.pending_prune.is_err() {
+        if !self.should_track_history || !self.has_current_block || self.pending_commit.is_err() {
             return;
         }
         let Some(snapshot) = self.snapshot.as_mut() else {
             return;
         };
         let cutoff = self.current_height.checked_sub(window);
-        self.pending_prune = if recorded.is_empty() {
+        self.pending_commit = if recorded.is_empty() {
             Ok(cutoff)
         } else {
             let marker = Self::history_index_key(self.current_height, self.tracker_tag);
@@ -603,9 +631,10 @@ impl TrackerBase {
         self.snapshot.is_some()
     }
 
-    /// Returns the highest block height observed by `begin_block` on this tracker, if any.
-    pub(crate) fn indexed_height(&self) -> Option<u32> {
-        self.has_current_block.then_some(self.current_height)
+    /// Identifies the block behind this tracker's pending snapshot.
+    pub(crate) fn indexed_tip(&self) -> Option<(u32, UInt256)> {
+        self.has_current_block
+            .then_some((self.current_height, self.current_block_hash))
     }
 
     /// Wraps `balance` as the stored value of a token account, stamped with the
@@ -631,42 +660,30 @@ impl TrackerBase {
 
     pub(crate) fn discard_batch(&mut self) {
         self.snapshot = None;
-        self.pending_prune = Ok(None);
+        self.first_height = None;
+        self.skipped_through = None;
+        self.pending_commit = Ok(None);
         self.recorded_history_keys.clear();
         self.touched_transfer_accounts.clear();
     }
 
+    pub(crate) fn reset_after_rollback(&mut self) {
+        self.discard_batch();
+        self.current_height = 0;
+        self.current_block_hash = UInt256::zero();
+        self.current_timestamp_ms = 0;
+        self.has_current_block = false;
+    }
+
     /// Loads the persisted durable height watermark from `snapshot`, if present.
     pub(crate) fn load_persisted_height_from_snapshot(snapshot: &dyn StoreSnapshot) -> Option<u32> {
-        let bytes = snapshot.try_get_bytes(&TOKENS_TRACKER_HEIGHT_WATERMARK_KEY)?;
-        let arr: [u8; 4] = bytes.as_slice().try_into().ok()?;
-        Some(u32::from_be_bytes(arr))
+        TrackerCheckpoint::load_height(snapshot).ok().flatten()
     }
 
     /// Loads the persisted durable height watermark from `store`, if present.
     pub(in crate::tokens_tracker) fn load_persisted_height(store: &dyn Store) -> Option<u32> {
-        let snapshot = store.snapshot();
+        let snapshot = store.try_snapshot().ok()?;
         Self::load_persisted_height_from_snapshot(snapshot.as_ref())
-    }
-
-    /// Monotonically updates the durable height watermark inside `snapshot`.
-    pub(in crate::tokens_tracker) fn write_persisted_height(
-        snapshot: &mut dyn StoreSnapshot,
-        height: u32,
-    ) -> Result<(), String> {
-        let current = snapshot
-            .try_get_bytes(&TOKENS_TRACKER_HEIGHT_WATERMARK_KEY)
-            .and_then(|bytes| <[u8; 4]>::try_from(bytes.as_slice()).ok())
-            .map(u32::from_be_bytes);
-        if current.is_some_and(|existing| existing >= height) {
-            return Ok(());
-        }
-        snapshot
-            .put(
-                TOKENS_TRACKER_HEIGHT_WATERMARK_KEY.to_vec(),
-                height.to_be_bytes().to_vec(),
-            )
-            .map_err(|err| format!("tokens tracker height watermark put failed: {err}"))
     }
 
     /// Commits the current snapshot to the database and clears it.
@@ -676,7 +693,7 @@ impl TrackerBase {
         };
         let error =
             |message| crate::rpc_error::RpcError::internal_server_error().with_data(message);
-        let cutoff = std::mem::replace(&mut self.pending_prune, Ok(None)).map_err(error)?;
+        let cutoff = std::mem::replace(&mut self.pending_commit, Ok(None)).map_err(error)?;
         let touched = std::mem::take(&mut self.touched_transfer_accounts);
         // Isolated replay workers cannot see preceding ranges. The ordered
         // committer prunes their merged deltas using the range's end height
@@ -703,13 +720,28 @@ impl TrackerBase {
                 )
                 .map_err(error)?;
             }
-            if self.has_current_block {
-                let height = self.current_height;
-                with_exclusive_snapshot(
-                    &mut snapshot,
-                    "tokens tracker height watermark",
-                    |snapshot| Self::write_persisted_height(snapshot, height),
-                )
+            if self.has_current_block && self.publish_watermark {
+                with_exclusive_snapshot(&mut snapshot, "tokens tracker checkpoint", |snapshot| {
+                    TrackerCheckpoint::write(
+                        snapshot,
+                        self.settings.network,
+                        self.current_height,
+                        Some(self.current_block_hash),
+                        true,
+                        self.indexes.map(|indexes| IndexUpdate::Blocks {
+                            indexes,
+                            first: self.first_height,
+                            skipped_through: self.skipped_through,
+                        }),
+                    )
+                })
+                .map_err(error)?;
+            } else if self.has_current_block
+                && self.indexes.is_some_and(|indexes| indexes.started_empty)
+            {
+                with_exclusive_snapshot(&mut snapshot, "token index start", |snapshot| {
+                    TrackerCheckpoint::preserve_empty_start(snapshot, self.settings.network)
+                })
                 .map_err(error)?;
             }
         }
@@ -724,6 +756,16 @@ impl TrackerBase {
         let mut bytes = writer.into_bytes();
         bytes.insert(0, prefix);
         Ok(bytes)
+    }
+
+    // Tracker callbacks keep visiting notifications after a failed write.
+    // Return the immediate error and also prevent this snapshot from publishing
+    // any rows or checkpoint, even if later writes and retention would succeed.
+    fn row_error(&mut self, message: String) -> crate::rpc_error::RpcError {
+        if self.pending_commit.is_ok() {
+            self.pending_commit = Err(message.clone());
+        }
+        crate::rpc_error::RpcError::internal_server_error().with_data(message)
     }
 
     /// Stores a key-value pair with the given prefix.
@@ -743,7 +785,7 @@ impl TrackerBase {
                 .put(key_bytes, value_bytes)
                 .map_err(|e| format!("storage put failed: {e}"))
         })
-        .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e))
+        .map_err(|e| self.row_error(e))
     }
 
     /// Deletes a key with the given prefix.
@@ -761,7 +803,34 @@ impl TrackerBase {
                 .delete(key_bytes)
                 .map_err(|e| format!("storage delete failed: {e}"))
         })
-        .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e))
+        .map_err(|e| self.row_error(e))
+    }
+
+    /// Record a failed balance lookup in the same batch as the last good row.
+    /// A successful lookup normally has no marker to delete. Isolated replay
+    /// workers must still emit the tombstone for failures in preceding ranges.
+    pub(super) fn update_balance_marker(&mut self, key: &[u8], unresolved: bool) {
+        let Some(snapshot) = self.snapshot.as_mut() else {
+            return;
+        };
+        if !unresolved
+            && !self.db.as_any().is::<DeltaRecordingStore>()
+            && !snapshot.has_record_bytes(key)
+        {
+            return;
+        }
+        let height = self.current_height;
+        let result = with_exclusive_snapshot(snapshot, "token balance marker", |view| {
+            if unresolved {
+                view.put(key.to_vec(), height.to_be_bytes().to_vec())
+            } else {
+                view.delete(key.to_vec())
+            }
+            .map_err(|err| format!("token balance marker update failed: {err}"))
+        });
+        if let Err(error) = result {
+            self.row_error(error);
+        }
     }
 
     /// Builds the script that makes every call in `calls` against `asset`.
@@ -902,6 +971,17 @@ impl TrackerBase {
         Ok(engine)
     }
 
+    pub(crate) fn rpc_vm_timeout() -> std::time::Duration {
+        #[cfg(test)]
+        {
+            TEST_RPC_TIMEOUT.get()
+        }
+        #[cfg(not(test))]
+        {
+            crate::session::DEFAULT_RPC_VM_TIMEOUT
+        }
+    }
+
     fn execute_script(
         engine: &mut ApplicationEngine,
         script: Vec<u8>,
@@ -911,9 +991,7 @@ impl TrackerBase {
         engine
             .load_script(script, CallFlags::ALL, script_hash)
             .map_err(|error| error.to_string())?;
-        engine.set_execution_deadline(Some(
-            std::time::Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT,
-        ));
+        engine.set_execution_deadline(Some(std::time::Instant::now() + Self::rpc_vm_timeout()));
         if allow_fault {
             let _ = engine.execute_allow_fault();
         } else {

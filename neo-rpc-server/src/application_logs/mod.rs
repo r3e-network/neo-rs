@@ -4,8 +4,8 @@ mod service;
 mod settings;
 
 pub use service::{
-    AcceptedFlush, ApplicationLogsService, DEFAULT_ACCEPTED_BYTE_CAP, ImportSessionOutcome,
-    LogsFlushTelemetry, PersistenceUnitOutcome,
+    AcceptedFlush, ApplicationLogsService, ApplicationLogsTip, DEFAULT_ACCEPTED_BYTE_CAP,
+    ImportSessionOutcome, LogsFlushTelemetry, PersistenceUnitOutcome,
 };
 pub(crate) use service::{csharp_fault_exception_message, unwrap_interop_service_error};
 pub use settings::ApplicationLogsSettings;
