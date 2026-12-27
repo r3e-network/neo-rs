@@ -13,6 +13,7 @@ use crate::rpc_helpers::{
     state_root_at_height,
 };
 use crate::rpc_server::RpcServer;
+use crate::rpc_server_node::{WITNESS_TIMEOUT_REASON, witness_retry_after_ms};
 use neo_cryptography::{Hex, MerkleTree};
 use neo_execution::application_engine::{ApplicationEngine, FEE_FACTOR};
 use neo_execution::native::ledger_contract::{HashOrIndex, LedgerContract};
@@ -1360,9 +1361,11 @@ pub(crate) fn validate_raw_transaction(
     let system = server.system();
     let settings = system.settings();
 
-    let firewall_match = system
-        .tx_firewall()
-        .check_transaction(&tx, neo_primitives::time_provider::unix_millis());
+    let now = neo_primitives::time_provider::unix_millis();
+    let firewall_match = system.tx_firewall().check_transaction(&tx, now);
+    let retry = firewall_match
+        .as_ref()
+        .and_then(|m| witness_retry_after_ms(m, now));
 
     let store_cache = system.try_read_snapshot().map_err(internal_error)?;
     let ledger = LedgerContract::new();
@@ -1370,20 +1373,25 @@ pub(crate) fn validate_raw_transaction(
     let already_confirmed = ledger
         .contains_transaction(&store_cache, &tx_hash)
         .map_err(internal_error)?;
-    let preflight = {
-        let mempool = system.mempool();
-        let pool = mempool.lock();
-        pool.prepare_preflight(&tx)
-    };
-    let already_in_mempool = matches!(preflight, Err(VerifyResult::AlreadyInPool));
-
-    let verify_result = if already_confirmed {
-        VerifyResult::AlreadyExists
+    let (already_in_mempool, verify_result) = if already_confirmed || retry.is_some() {
+        // A committed transaction wins over a still-visible local deadline.
+        // Never run witness verification again during this signed cooldown.
+        let in_pool = system.mempool().lock().contains_key(&tx_hash);
+        let result = if already_confirmed {
+            VerifyResult::AlreadyExists
+        } else {
+            VerifyResult::UnableToVerify
+        };
+        (in_pool, result)
     } else {
-        match preflight {
+        // Preserve the independent verification result for manual policy rules.
+        let preflight = system.mempool().lock().prepare_preflight(&tx);
+        let in_pool = matches!(preflight, Err(VerifyResult::AlreadyInPool));
+        let result = match preflight {
             Ok(check) => check.verify(store_cache.data_cache(), settings),
             Err(result) => result,
-        }
+        };
+        (in_pool, result)
     };
 
     let simulation = if simulate && firewall_match.is_none() {
@@ -1403,7 +1411,12 @@ pub(crate) fn validate_raw_transaction(
     let valid_until_block = tx.valid_until_block();
     let blocks_until_expiry = valid_until_block.saturating_sub(current_height);
 
-    Ok(json!({
+    let firewall_reason = if retry.is_some() {
+        (!already_confirmed).then(|| WITNESS_TIMEOUT_REASON.to_owned())
+    } else {
+        firewall_match.map(|m| format!("{}: {}", m.target_display, m.reason))
+    };
+    let mut response = json!({
         "valid": valid,
         "txid": tx_hash.to_string(),
         "sender": tx.sender().map(|s| s.to_string()),
@@ -1416,10 +1429,15 @@ pub(crate) fn validate_raw_transaction(
         "verify_result": format!("{verify_result:?}"),
         "already_confirmed": already_confirmed,
         "already_in_mempool": already_in_mempool,
-        "firewall_blocked": firewall_match.is_some(),
-        "firewall_reason": firewall_match.map(|m| format!("{}: {}", m.target_display, m.reason)),
+        "firewall_blocked": firewall_reason.is_some(),
+        "firewall_reason": firewall_reason,
         "simulation": simulation.map(|(_, v)| v),
-    }))
+    });
+    if let Some(retry_after_ms) = retry.filter(|_| !already_confirmed) {
+        response["reason"] = json!(WITNESS_TIMEOUT_REASON);
+        response["retry_after_ms"] = json!(retry_after_ms);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -1848,6 +1866,96 @@ mod tests {
         let bad_err = validate_raw_transaction(&server, &[Value::String("not-valid-b64!".into())])
             .expect_err("malformed base64 must return invalid params");
         assert_eq!(bad_err.code(), RpcError::invalid_params().code());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn witness_cooldown_preflight_defers_only_until_release_or_confirmation() {
+        use crate::test_support::{
+            build_signed_transaction, mint_gas, persist_transaction_record, test_system,
+        };
+        use neo_primitives::time_provider::unix_millis;
+        use neo_system::mempool::tx_firewall::{
+            BlacklistDimension, WITNESS_BAN_TTL_MS, WitnessPhase,
+        };
+        use neo_wallets::KeyPair;
+
+        let system = test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+        let mut store = system.context().store_snapshot_cache();
+        mint_gas(
+            &mut store,
+            system.settings(),
+            key.get_script_hash(),
+            BigInt::from(500_000_000),
+        );
+        store.try_commit().unwrap();
+        let tx = build_signed_transaction(system.settings(), &key, 6, 1_000_000);
+        let check = |simulate| {
+            validate_raw_transaction(
+                &server,
+                &[json!(Base64::encode(tx.to_bytes())), Value::Bool(simulate)],
+            )
+            .unwrap()
+        };
+        let firewall = system.tx_firewall();
+        let lease = firewall
+            .record_witness_timeout(&tx, WitnessPhase::Proposal, unix_millis() - 10_000)
+            .unwrap();
+        for simulate in [true, false] {
+            let deferred = check(simulate);
+            assert_eq!(deferred["verify_result"], "UnableToVerify");
+            assert_eq!(deferred["valid"], false);
+            assert_eq!(deferred["firewall_blocked"], true);
+            assert_eq!(deferred["firewall_reason"], "witness_timeout");
+            assert_eq!(deferred["reason"], "witness_timeout");
+            assert!(
+                (1..=WITNESS_BAN_TTL_MS - 10_000)
+                    .contains(&deferred["retry_after_ms"].as_u64().unwrap())
+            );
+            assert!(deferred["simulation"].is_null());
+            assert!(!deferred.to_string().contains(&lease.witness_digest));
+        }
+        assert!(firewall.release_witness_ban(&tx.hash(), lease.id, unix_millis()));
+        let released = check(true);
+        assert_eq!(released["verify_result"], "Succeed");
+        assert_eq!(released["simulation"]["vmstate"], "HALT");
+        assert_eq!(released["valid"], true);
+        assert!(released.get("retry_after_ms").is_none());
+
+        let target = BlacklistDimension::TxHash(tx.hash());
+        firewall.blacklist(
+            target,
+            WITNESS_BAN_TTL_MS,
+            "manual",
+            "operator",
+            false,
+            unix_millis(),
+        );
+        let manual = check(true);
+        assert_eq!(manual["verify_result"], "Succeed");
+        assert_eq!(manual["valid"], false);
+        assert!(manual["simulation"].is_null());
+        assert_eq!(
+            manual["firewall_reason"],
+            format!("{}: manual", target.display_spec())
+        );
+        assert!(manual.get("retry_after_ms").is_none());
+        assert!(firewall.unblacklist(&target));
+
+        // A committed transaction wins even before the local lease is pruned.
+        firewall
+            .record_witness_timeout(&tx, WitnessPhase::Admission, unix_millis())
+            .unwrap();
+        persist_transaction_record(&mut system.context().store_snapshot_cache(), &tx, 1);
+        let confirmed = check(true);
+        assert_eq!(confirmed["already_confirmed"], true);
+        assert_eq!(confirmed["verify_result"], "AlreadyExists");
+        assert!(confirmed.get("retry_after_ms").is_none());
+        assert!(confirmed["simulation"].is_null());
+        assert_eq!(system.tracked_local_tx_count(), 0);
+        assert_eq!(system.mempool().lock().count(), 0);
+        system.shutdown().await.unwrap();
     }
 
     #[tokio::test]

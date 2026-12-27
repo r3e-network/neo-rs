@@ -586,6 +586,89 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
     assert_eq!(reward, expected_reward, "notary node reward");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn witness_cooldown_send_and_relay_report_local_retry_without_admission() {
+    use neo_primitives::time_provider::unix_millis;
+    use neo_system::mempool::tx_firewall::{BlacklistDimension, WITNESS_BAN_TTL_MS, WitnessPhase};
+
+    let system = test_system();
+    let server = RpcServer::new(system.clone(), RpcServerConfig::default());
+    let handlers = RpcServerNode::register_handlers();
+    let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+    let account = key.get_script_hash();
+    let mut store = system.context().store_snapshot_cache();
+    mint_gas(
+        &mut store,
+        system.settings(),
+        account,
+        BigInt::from(500_000_000),
+    );
+    store.try_commit().unwrap();
+    let tx = build_signed_transaction(system.settings(), &key, 7, 1_000_000);
+    let raw = json!(Base64::encode(tx.to_bytes()));
+    let mut unsigned = neo_primitives::codec::BinaryWriter::new();
+    tx.serialize_unsigned(&mut unsigned).unwrap();
+    let witness = &tx.witnesses()[0];
+    let context = json!({
+        "type": "Neo.Network.P2P.Payloads.Transaction",
+        "hash": tx.hash().to_string(),
+        "data": Base64::encode(unsigned.to_bytes()),
+        "network": system.settings().network,
+        "items": {
+            account.to_string(): {
+                "script": Base64::encode(witness.verification_script()),
+                "parameters": [{"type":"Signature", "value":Base64::encode(&witness.invocation_script()[2..])}]
+            }
+        }
+    });
+    let submit = |method, input: &Value| {
+        let handler = find_handler(&handlers, method);
+        tokio::task::block_in_place(|| (handler.callback())(&server, std::slice::from_ref(input)))
+            .expect_err("transaction should remain outside the pool")
+    };
+    let firewall = system.tx_firewall();
+    let target = BlacklistDimension::TxHash(tx.hash());
+    firewall.blacklist(
+        target,
+        WITNESS_BAN_TTL_MS,
+        "manual",
+        "operator",
+        false,
+        unix_millis(),
+    );
+    let manual = submit("sendrawtransaction", &raw);
+    assert_eq!(manual.code(), RpcError::policy_failed().code());
+    assert!(manual.data().unwrap().ends_with(": manual"));
+    assert!(firewall.unblacklist(&target));
+
+    firewall
+        .record_witness_timeout(&tx, WitnessPhase::Reverification, unix_millis() - 10_000)
+        .unwrap();
+    let requests = [("sendrawtransaction", &raw), ("relay", &context)];
+    for (method, input) in requests {
+        let error = submit(method, input);
+        assert_eq!(error.code(), RpcError::verification_failed().code());
+        let details: Value = serde_json::from_str(error.data().unwrap()).unwrap();
+        let retry = details["retry_after_ms"].as_u64().unwrap();
+        assert!((1..=WITNESS_BAN_TTL_MS - 10_000).contains(&retry));
+        assert_eq!(
+            details,
+            json!({
+                "reason":"witness_timeout", "verify_result":"UnableToVerify", "retry_after_ms":retry
+            })
+        );
+    }
+    persist_transaction_record(&mut system.context().store_snapshot_cache(), &tx, 1);
+    for (method, input) in requests {
+        let error = submit(method, input);
+        assert_eq!(error, RpcError::already_exists().with_data("AlreadyExists"));
+    }
+    assert_eq!(system.tracked_local_tx_count(), 0);
+    assert_eq!(system.mempool().lock().count(), 0);
+    assert!(!system.context().is_recently_rejected(&tx.hash()));
+    system.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_submits_completed_context_and_rejects_invalid_contexts() {
     let settings = ProtocolSettings::default();

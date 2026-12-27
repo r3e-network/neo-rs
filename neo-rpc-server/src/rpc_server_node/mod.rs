@@ -8,13 +8,16 @@ use crate::rpc_helpers::{
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer};
 use neo_execution::ledger::BlockchainCommand;
+use neo_execution::native::LedgerContract;
 use neo_p2p::p2p::{PAYLOAD_MAX_SIZE, local_node::LocalNode};
+use neo_primitives::VerifyResult;
 use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::hardfork::Hardfork;
 use neo_protocol::payloads::{
     block::Block,
     transaction::{MAX_TRANSACTION_SIZE, Transaction},
 };
+use neo_system::mempool::tx_firewall::BlacklistMatch;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -329,6 +332,15 @@ impl RpcServerNode {
     }
 }
 
+pub(super) const WITNESS_TIMEOUT_REASON: &str = "witness_timeout";
+
+/// A local witness deadline is specific to these signed bytes. Use the
+/// firewall's typed verdict, never an operator-supplied reason or origin.
+pub(super) fn witness_retry_after_ms(matched: &BlacklistMatch, now: u64) -> Option<u64> {
+    (matched.admission_result() == VerifyResult::UnableToVerify)
+        .then(|| matched.expires_at_ms.saturating_sub(now))
+}
+
 /// Shared firewall, audit, metrics, local-tx tracking, and preverify relay path
 /// used by both `sendrawtransaction` and `relay`.
 pub(super) fn admit_raw_transaction(
@@ -346,12 +358,26 @@ pub(super) fn admit_raw_transaction(
         .map_or_else(|| "none".to_string(), |s| s.to_string());
     let client_ip =
         crate::client_identity::current_client_key().unwrap_or_else(|| "local".to_string());
-    if let Some(matched) = server
-        .system()
-        .tx_firewall()
-        .check_transaction(&transaction, neo_primitives::time_provider::unix_millis())
-    {
+    let now = neo_primitives::time_provider::unix_millis();
+    let system = server.system_ref();
+    if let Some(matched) = system.tx_firewall().check_transaction(&transaction, now) {
         crate::rpc_server::RPC_TX_REJECTED_TOTAL.inc();
+        let retry = witness_retry_after_ms(&matched, now);
+        let confirmed = if retry.is_some() {
+            let snapshot = system.try_read_snapshot().map_err(internal_error)?;
+            LedgerContract::new()
+                .contains_transaction(&snapshot, &tx_hash)
+                .map_err(internal_error)?
+        } else {
+            false
+        };
+        let reason = if confirmed {
+            "AlreadyExists"
+        } else if retry.is_some() {
+            WITNESS_TIMEOUT_REASON
+        } else {
+            &matched.reason
+        };
         tracing::warn!(
             target: "neo::rpc::tx_audit",
             method = method_name,
@@ -362,10 +388,27 @@ pub(super) fn admit_raw_transaction(
             network_fee,
             system_fee,
             size_bytes,
-            outcome = "firewall_blocked",
-            reason = %matched.reason,
+            outcome = if confirmed { "rejected" } else { "firewall_blocked" },
+            reason,
             "transaction rejected"
         );
+        if confirmed {
+            return Err(RpcError::already_exists().with_data("AlreadyExists"));
+        }
+        if let Some(retry_after_ms) = retry {
+            // N3 RpcError.data is a string. Keep its wire type and the
+            // UnableToVerify code, with only public, machine-readable facts.
+            let data = json!({
+                "verify_result": "UnableToVerify",
+                "reason": WITNESS_TIMEOUT_REASON,
+                "retry_after_ms": retry_after_ms
+            });
+            return Err(RpcError::with_code(
+                RpcError::verification_failed().code(),
+                "Witness verification temporarily deferred on this node",
+            )
+            .with_data(data.to_string()));
+        }
         return Err(RpcError::policy_failed().with_data(format!(
             "Transaction blocked by anomaly firewall ({}): {}",
             matched.target_display, matched.reason
