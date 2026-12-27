@@ -642,7 +642,13 @@ impl ConsensusActor {
             warn!(target: "neo", %err, ?reason, "failed to process consensus timer");
         }
         self.sync_view_from_service();
-        if let Some(request) = self.pending_proposal_request {
+        // A regular tick or recovery wake may precede the one fast retry.
+        // Still handle view changes above, but preserve its deadline.
+        if let Some(request) = self.pending_proposal_request
+            && request
+                .retry_at
+                .is_none_or(|at| tokio::time::Instant::now() >= at)
+        {
             self.propose_transactions(request.max_count);
         }
         self.export_consensus_snapshot("timer");

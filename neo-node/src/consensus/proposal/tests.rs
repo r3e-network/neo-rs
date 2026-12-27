@@ -593,6 +593,12 @@ async fn busy_witness_defers_the_backup_vote_without_refetch_or_rejection() {
     system.shutdown().await.unwrap();
 }
 
+async fn tick_at_primary_retry(actor: &mut ConsensusActor) {
+    let retry_at = actor.pending_proposal_request.unwrap().retry_at.unwrap();
+    tokio::time::sleep_until(retry_at).await;
+    actor.on_timer_tick();
+}
+
 #[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proposal_snapshot_pressure_waits_for_readers_and_retries_only_the_active_round() {
@@ -664,7 +670,7 @@ async fn proposal_snapshot_pressure_waits_for_readers_and_retries_only_the_activ
     stale.on_timer_tick();
     assert!(stale.event_rx.as_mut().unwrap().try_recv().is_err());
     assert!(stale.pending_proposal_request.is_none());
-    primary.on_timer_tick();
+    tick_at_primary_retry(&mut primary).await;
     assert!(
         primary
             .service
@@ -694,6 +700,15 @@ async fn proposal_snapshot_pressure_waits_for_readers_and_retries_only_the_activ
 
 #[tokio::test(start_paused = true)]
 async fn pending_primary_retries_on_the_actor_timer_without_a_second_prewarm() {
+    exercise_pending_primary_retry(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_watchdog_tick_preserves_the_primary_snapshot_retry_deadline() {
+    exercise_pending_primary_retry(true).await;
+}
+
+async fn exercise_pending_primary_retry(early_tick: bool) {
     use neo_consensus::ConsensusEvent;
     let (system, tx) = fixture();
     let mut actor = proposal_actor(&system, None);
@@ -707,6 +722,7 @@ async fn pending_primary_retries_on_the_actor_timer_without_a_second_prewarm() {
     let mut events = actor.event_rx.take().unwrap();
     let request = events.try_recv().unwrap();
     set_snapshot_parent(&system, 0, UInt256::from([0xA7; 32]));
+    let start = tokio::time::Instant::now();
     actor.on_service_event(request).await;
     assert!(actor.pending_proposal_request.is_some());
     assert!(
@@ -717,13 +733,19 @@ async fn pending_primary_retries_on_the_actor_timer_without_a_second_prewarm() {
             .primary_deadline_ms()
             .is_none()
     );
+    if early_tick {
+        // The one-second watchdog can fall between a missed snapshot and
+        // the dedicated 25 ms wake. The original parent is still unavailable.
+        tokio::time::advance(Duration::from_millis(5)).await;
+        actor.on_timer_tick();
+        tokio::time::advance(Duration::from_millis(15)).await;
+    }
     set_snapshot_parent(&system, 0, parent);
     actor.prewarm_candidate_template();
     assert!(actor.pending_proposal_request.is_some());
     assert!(events.try_recv().is_err());
 
     let cancel = tokio_util::sync::CancellationToken::new();
-    let start = tokio::time::Instant::now();
     let watch = async {
         let event = tokio::time::timeout(Duration::from_millis(800), events.recv()).await;
         cancel.cancel();
@@ -766,7 +788,7 @@ async fn proposal_parent_mismatch_defers_cached_primary_until_original_view_retu
     assert!(actor.candidate_template.is_none());
     assert!(actor.event_rx.as_mut().unwrap().try_recv().is_err());
     set_snapshot_parent(&system, 1, parent);
-    actor.on_timer_tick();
+    tick_at_primary_retry(&mut actor).await;
     assert!(actor.pending_proposal_request.unwrap().retry_at.is_none());
     assert_eq!(
         actor.pending_proposal_request.map(|p| p.max_count),
@@ -938,7 +960,7 @@ async fn proposal_parent_ledger_read_error_defers_selection_and_response_until_r
         store.try_delete(key).unwrap();
         store.try_commit().unwrap();
     }
-    primary.on_timer_tick();
+    tick_at_primary_retry(&mut primary).await;
     backup.try_prepare_response(ConsensusActor::current_time_ms());
     assert_eq!(
         primary
