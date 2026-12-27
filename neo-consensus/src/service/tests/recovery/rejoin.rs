@@ -216,3 +216,110 @@ fn prepared_minority_preserves_evidence_if_a_commit_has_already_arrived() {
     assert_complete_replies(&replies, 2);
     assert!(net.nodes[0].context.has_sent_commit());
 }
+
+// At H=n+2 the primary rotates 2 -> 1 -> 0. Seat zero missed the
+// transition to view 1. Seat M goes offline just after voting for it.
+fn lagging_view(n: usize, timeouts: usize) -> (Network, Vec<ConsensusPayload>) {
+    let mut harness = PersistCompletedHarness::new(1234, n);
+    harness
+        .persist_completed_all(n as u32 + 1, UInt256::zero(), 1_000)
+        .unwrap();
+    let (nodes, queues) = harness.into_parts();
+    let m = nodes[0].context.m();
+    let mut net = Network {
+        nodes,
+        queues,
+        quorum: m,
+        finalized: vec![0; n],
+    };
+    for node in &mut net.nodes[1..=m] {
+        node.context.last_seen_messages.insert(0, n as u32);
+        node.request_change_view(ChangeViewReason::Timeout, 42_000)
+            .unwrap();
+    }
+    let first = net.take(1..m + 1);
+    assert_eq!(first.len(), m);
+    net.deliver(&first, 1..m + 1);
+    assert_eq!(net.nodes[0].context.view_number, 0);
+    assert_eq!(net.nodes[1].context.view_number, 1);
+    assert!(net.nodes[1].context.is_primary());
+    net.nodes[1].on_timer_tick(u64::MAX).unwrap();
+    for _ in 0..2 {
+        let messages = net.take(1..m);
+        net.deliver(&messages, 1..m);
+    }
+    for node in &net.nodes[1..m] {
+        assert_eq!(node.context.count_preparations(), m - 1);
+        assert!(!node.context.has_sent_commit());
+    }
+    for node in &mut net.nodes[1..=timeouts] {
+        node.request_change_view(ChangeViewReason::Timeout, node.now_ms())
+            .unwrap();
+    }
+    let changes = net.take(1..m);
+    assert_eq!(changes.len(), timeouts);
+    net.deliver(&changes, 1..m);
+    (net, changes)
+}
+
+#[test]
+fn lagging_view_rejoins_without_committing_the_abandoned_intermediate_proposal() {
+    for n in [4, 7] {
+        let (mut net, changes) = lagging_view(n, crate::context::required_signatures(n) - 1);
+        let m = net.quorum;
+        for node in &net.nodes[1..m] {
+            assert!(node.context.not_accepting_payloads_due_to_view_changing());
+            assert_eq!(node.context.count_change_views(2), m - 1);
+        }
+        net.recover_zero();
+        // The same package must prove the transition to view 1 without
+        // supplying the partial proposal that the responders are leaving.
+        assert_eq!(net.nodes[0].context.view_number, 1);
+        assert!(!net.nodes[0].context.has_sent_commit());
+        assert_eq!(net.nodes[0].context.count_preparations(), 0);
+        // A delayed ChangeAgreement for view 1 also acts as a recovery
+        // request at the other seats. Its replies must follow the same rule.
+        let agreement = net.take(0..1);
+        assert_eq!(agreement.len(), 1);
+        assert_eq!(agreement[0].message_type, ConsensusMessageType::ChangeView);
+        assert_eq!(agreement[0].view_number, 0);
+        net.deliver(&agreement, 1..m);
+        let replies = net.take(1..m);
+        assert_eq!(replies.len(), net.nodes[0].context.f() + 1);
+        net.deliver(&replies, 0..1);
+        assert!(!net.nodes[0].context.has_sent_commit());
+
+        net.nodes[0].on_timer_tick(u64::MAX).unwrap();
+        let last = net.take(0..1);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].message_type, ConsensusMessageType::ChangeView);
+        assert_eq!(last[0].view_number, 1);
+        net.deliver(&last, 1..m);
+        net.deliver(&changes, 0..1);
+        for node in &net.nodes[..m] {
+            assert_eq!(node.context.view_number, 2);
+            assert!(!node.context.has_sent_commit());
+        }
+        net.nodes[0].on_timer_tick(u64::MAX).unwrap();
+        for _ in 0..8 {
+            let messages = net.take(0..m);
+            if messages.is_empty() {
+                break;
+            }
+            net.deliver(&messages, 0..m);
+        }
+        assert_eq!(&net.finalized[..m], vec![1; m]);
+        assert_eq!(&net.finalized[m..], vec![0; n - m]);
+    }
+}
+
+#[test]
+fn lagging_view_can_still_use_preparations_at_f_timeouts() {
+    for n in [4, 7] {
+        let (mut net, _) = lagging_view(n, crate::context::fault_tolerance(n));
+        let replies = net.recover_zero();
+        assert_complete_replies(&replies, net.quorum - 1);
+        assert_eq!(net.nodes[0].context.view_number, 1);
+        assert!(net.nodes[0].context.has_sent_commit());
+    }
+}

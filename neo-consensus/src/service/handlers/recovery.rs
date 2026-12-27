@@ -382,16 +382,17 @@ impl ConsensusService {
 
         let mut recovery = self.build_recovery_message()?;
         // In a partition, the last member needed for quorum can return after
-        // the others voted to leave this view. A same-view RecoveryMessage
-        // carries no pending ChangeViews. Replaying the incomplete proposal
-        // would let the returning member commit alone while the others refuse
-        // its PrepareResponse. It could then no longer join the view change.
+        // the others voted to leave this view. The response carries earlier
+        // view transitions, not the pending votes. A lagging node can catch
+        // up and replay preparations from that same packet. Either it or a
+        // same-view requester could then commit alone while the others refuse
+        // its PrepareResponse, preventing it from joining the view change.
         //
         // Keep evidence for earlier view transitions. Defer only the partial
         // preparations we no longer accept, with more than F independent
         // ChangeViews and no sign of a commit. A single timeout is insufficient.
         // Do not discard local votes, modify timers, or authorize a new view.
-        if request_payload.view_number == self.context.view_number
+        if request_payload.view_number <= self.context.view_number
             && self.context.not_accepting_payloads_due_to_view_changing()
             && self
                 .context
