@@ -244,6 +244,14 @@ impl BlockCachePolicy {
         self.verified.remove(hash).map(|(_, retained)| retained)
     }
 
+    /// Discard the verified twin of a rejected parked block. A different
+    /// copy with the same header hash can have a different witness.
+    pub fn discard_verified_twin(&self, rejected: &RetainedBlock) {
+        self.verified.remove_if(&rejected.hash, |_, entry| {
+            Arc::ptr_eq(&entry.reservation, &rejected.reservation)
+        });
+    }
+
     /// Empties the verified cache.
     pub fn clear_verified(&self) {
         self.verified.clear();

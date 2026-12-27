@@ -227,6 +227,23 @@ fn cache_verified(blockchain: &Blockchain, block: Arc<Block>) {
     blockchain.cache.insert_verified(entry);
 }
 
+#[test]
+fn discarding_a_parked_candidate_preserves_an_independent_copy_of_the_same_header() {
+    let actor = actor_with_budget(1_000_000);
+    let block = sized_block(2, 1);
+    let hash = block.hash();
+    let original = actor.cache.try_retain(Arc::clone(&block), hash).unwrap();
+    let replacement = actor.cache.try_retain(block, hash).unwrap();
+    actor.cache.insert_verified(original.clone());
+    actor.cache.insert_verified(replacement.clone());
+    actor.cache.discard_verified_twin(&original);
+    assert!(actor.cache.contains_verified(&hash));
+    actor.cache.discard_verified_twin(&replacement);
+    assert!(!actor.cache.contains_verified(&hash));
+    drop((original, replacement));
+    audit(&actor, 0);
+}
+
 /// Empties every block cache through the paths that normally remove entries.
 fn clear_block_caches(blockchain: &Blockchain) {
     for height in unverified_heights(blockchain) {
