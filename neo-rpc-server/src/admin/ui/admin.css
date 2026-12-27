@@ -152,7 +152,7 @@ td :is(.copy,.copy code) { white-space: nowrap; }
 td button:not(.text,.plain,.icon-btn) { padding: 4px 10px; font-size: 14px; }
 td .badge { font-size: 14px; padding: 2px 10px; }
 td .badge .icon { display: none; }
-tr[data-tx] { cursor: pointer; }
+tr[data-tx],tr[data-ban] { cursor: pointer; }
 tr:hover td { background: var(--bg); }
 tr.selected td { background: var(--tint); }
 tr.selected td:first-child { box-shadow: inset 4px 0 var(--bright); }

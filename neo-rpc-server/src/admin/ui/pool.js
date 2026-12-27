@@ -7,6 +7,7 @@ import { lookupHash, outcomeCheck } from './outcome.js';
 
 const filters = {
   all:t('全部','All'), attention:t('需关注','Review'),
+  witness_bans:t('见证超时','Witness timeouts'),
   verified:t('已验证','Verified'), unverified:t('待验证','Unverified'),
   held:t('手动暂扣','On hold'), quarantined:t('自动隔离','Quarantined'),
 };
@@ -14,7 +15,16 @@ const actions = {
   hold:t('暂扣交易','Hold'), release:t('解除暂扣并复验','Release & verify'),
   hold_until_expiry:t('禁止至交易到期','Hold until expiry'),
   recheck:t('重新验证','Recheck'), clear_quarantine:t('解除自动隔离','Clear quarantine'),
+  release_witness_ban:t('解除见证隔离','Release witness isolation'),
 };
+const stages = {
+  admission:t('入池验证','Admission'), reverification:t('池内复验','Reverification'),
+  proposal:t('提案验证','Block proposal'),
+};
+const digestLabel = t('见证摘要','Witness digest'), stageLabel = t('验证阶段','Stage');
+const hitsLabel = t('本机命中次数','Local hits'), expiresLabel = t('隔离截止','Expires');
+const releaseHint = t('只解除本机这一次见证隔离，不会重新入池。后续提交仍需正常验证。',
+  'Clear only this local isolation. This will not resubmit the transaction. Future submissions still require normal verification.');
 const status = tx => badge(filters[tx.status],tx.status === 'verified' ? 'ok' :
   tx.status === 'held' ? 'err' : 'warn',tx.status === 'verified' ? '' : 'warn');
 const fee = t('网络费 (GAS)','Network fee (GAS)'), hashLabel = t('交易哈希','Transaction hash');
@@ -35,6 +45,16 @@ export function queueTable(items, selected = undefined) {
       <td>${status(tx)} ${tx.council_candidate === true && tx.status === 'verified' ? badge(t('委员会待核','Council review'),'info') : ''}</td>
       ${summary ? `<td><button class="text" ${button}>${view}</button></td>` : ''}</tr>`;
   }), t('没有符合条件的交易','No matching transactions'));
+}
+
+function witnessTable(items, selected) {
+  return table([hashLabel,digestLabel,stageLabel,hitsLabel,expiresLabel],items.map(item => {
+    const id = esc(item.id);
+    return `<tr class="${item.id === selected ? 'selected' : ''}" data-ban="${id}">
+      <td><button type="button" class="plain hash" title="${esc(item.tx_hash)}" data-ban="${id}">${short(item.tx_hash,14)}</button></td>
+      <td><code title="${esc(item.witness_digest)}">${short(item.witness_digest,11)}</code></td>
+      <td>${stages[item.stage]}</td><td>${fmt(item.hits)}</td><td>${when(item.expires_at_ms / 1000)}</td></tr>`;
+  }), t('没有符合条件的见证隔离记录','No matching witness isolations'));
 }
 
 function flags(tx) {
@@ -107,17 +127,34 @@ function evidence(tx) {
 }
 
 function reviewForm(tx) {
-  const main = tx.hold ? 'release' : tx.quarantine ? 'clear_quarantine' : tx.verified ? null : 'recheck';
+  // A timeout record has no transaction body to hold or resubmit.
+  const main = !tx ? 'release_witness_ban' : tx.hold ? 'release' :
+    tx.quarantine ? 'clear_quarantine' : tx.verified ? null : 'recheck';
+  const allowHold = tx && !tx.hold;
   return `<form id="review" autocomplete="off">
     <h3>${t('本地处置','Local action')}</h3>
     <div id="review-update" role="status" hidden></div>
     <label class="field">${t('处置原因','Reason')}${input('reason','',`required maxlength="256" placeholder="${t('必填，最多 256 字节，请勿填写密钥','Required, up to 256 bytes. Omit secrets.')}"`)}</label>
-    ${tx.hold ? '' : `<label class="number">${t('暂扣时长','Hold time')}
+    ${!allowHold ? '' : `<label class="number">${t('暂扣时长','Hold time')}
       ${select('seconds',[[30,t('30 秒','30 s')],[60,t('1 分钟','1 min')],[300,t('5 分钟','5 min')],[900,t('15 分钟','15 min')],['expiry',t('至交易到期','Until expiry')]],300)}</label>`}
     <fieldset class="actions">${main ? `<button class="primary" type="submit" value="${main}">${actions[main]}</button>` : ''}
-      ${tx.hold ? '' : `<button class="danger" type="submit" value="hold">${actions.hold}</button>`}</fieldset>
-    <small>${t('只影响本节点。重启会清除暂扣，到期后不自动重提。','Local only. Restart clears holds. Expired holds are not resubmitted.')}</small>
+      ${!allowHold ? '' : `<button class="danger" type="submit" value="hold">${actions.hold}</button>`}</fieldset>
+    <small>${!tx ? releaseHint : t('只影响本节点。重启会清除暂扣，到期后不自动重提。','Local only. Restart clears holds. Expired holds are not resubmitted.')}</small>
   </form>`;
+}
+
+function witnessIdentity(item) {
+  return [[hashLabel,copy(item.tx_hash)],[digestLabel,copy(item.witness_digest)],
+    [t('隔离编号','Isolation ID'),esc(item.id)],[stageLabel,stages[item.stage]]];
+}
+
+function witnessInspector(item) {
+  return `<header><h2 tabindex="-1">${filters.witness_bans}</h2>${iconBtn('close',t('关闭','Close'),'data-dismiss')}</header>
+    ${pairs([...witnessIdentity(item),[t('开始时间','Started'),when(item.created_at_ms / 1000)],
+      [expiresLabel,when(item.expires_at_ms / 1000)],[hitsLabel,`<span id="ban-hits">${fmt(item.hits)}</span>`]])}
+    ${note(t('本机验证超时不代表恶意。仅拦截相同交易的相同见证版本，同哈希的其他签名仍可正常验证。',
+      'A local timeout does not establish malicious intent. Only this signed version is isolated. Other signatures for the same hash can still be verified.'))}
+    ${reviewForm(null)}`;
 }
 
 function simulation(report) {
@@ -178,14 +215,19 @@ function pagination(data) {
 
 export function pool(root,arg) {
   let filter = 'all', query = '', offset = 0, tx = null, selected = arg || '', data;
+  let stage = '', ban = null, banDeadline, banTimer, sampledFrom;
   let listRequest = 0, detailRequest = 0, typing, changed = false, pendingReview;
   const limit = 15;
   let lookup = '', lookupRevision;
+  const searchHint = t('交易哈希查结果，或按发送方筛选','Check a transaction hash or filter by sender');
   root.innerHTML = `<div id="queue"><form id="query" role="search">${icon('search')}
     <input aria-label="${t('搜索交易','Find transaction')}" type="search" maxlength="66" pattern="[A-Za-z0-9]*"
-      placeholder="${t('交易哈希查结果，或按发送方筛选','Check a transaction hash or filter by sender')}" autocomplete="off"></form>
+      placeholder="${searchHint}" autocomplete="off"></form>
     <div id="queue-outcome"></div>
-    <section class="panel"><div id="filters"></div><div id="queue-items"></div></section>
+    <section class="panel"><div id="filters"></div>
+      <label id="ban-filter" class="field" hidden>${stageLabel}
+        ${select('witness_stage',[['',t('全部阶段','All stages')],...Object.entries(stages)],'')}</label>
+      <div id="queue-items"></div></section>
     <p class="muted" id="pool-info"></p></div>
     <button id="drawer-backdrop" type="button" tabindex="-1" aria-hidden="true" data-dismiss hidden></button>
     <aside id="inspection" class="panel" aria-label="${t('交易详情','Transaction details')}" hidden></aside>`;
@@ -211,11 +253,13 @@ export function pool(root,arg) {
     const controls = $('#filters',root);
     const scroll = controls.firstElementChild?.scrollLeft || 0;
     controls.innerHTML = tabs(Object.entries(filters).map(([id,label]) =>
-      [id,id === 'attention' ? label + ' ' + fmt(data.attention) : label]),filter);
+      [id,id === 'attention' ? label + ' ' + fmt(data.attention) :
+        id === 'witness_bans' ? label + ' ' + fmt(data.counts.witness_bans) : label]),filter);
     controls.firstElementChild.scrollLeft = scroll;
     const area = $('#queue-items',root);
     const left = $('.scroll',area)?.scrollLeft || 0;
-    area.innerHTML = queueTable(data.items,selected) + pagination(data);
+    area.innerHTML = (filter === 'witness_bans' ? witnessTable(data.items,ban?.id) :
+      queueTable(data.items,selected)) + pagination(data);
     $('.scroll',area).scrollLeft = left;
     const c = data.counts;
     $('#pool-info',root).textContent = [
@@ -248,6 +292,30 @@ export function pool(root,arg) {
     $('#advice',panel).replaceChildren();
     $('#trial',panel).replaceChildren();
   }
+  function expireBan(record) {
+    if (!record || record !== ban || changed || !root.isConnected) return;
+    clearTimeout(banTimer);
+    changed = true;
+    const update = $('#review-update',panel);
+    update.hidden = false;
+    update.innerHTML = note(t('该隔离记录已变化或到期。请重新选择当前记录后再操作。',
+      'This isolation changed or expired. Select a current record before acting.'),'warn');
+    $('#review fieldset',panel).disabled = true;
+  }
+  function currentBan(record) {
+    if (performance.now() >= banDeadline) expireBan(record);
+    return root.isConnected && record === ban && !changed;
+  }
+  function compareBan(record, watched) {
+    if (!record || !currentBan(record)) return;
+    if (!watched || ['id','tx_hash','witness_digest','stage','created_at_ms','expires_at_ms']
+      .some(key => record[key] !== watched[key])) {
+      expireBan(record);
+      return;
+    }
+    // Matching retries update the counter without extending the lease or losing a draft.
+    $('#ban-hits',panel).textContent = fmt(watched.hits);
+  }
   // A full hash also works after the transaction leaves the queue. Only an
   // explicit click reads the ledger. Replacing the button detaches late replies.
   function resetLookup() {
@@ -257,14 +325,19 @@ export function pool(root,arg) {
   }
   async function list() {
     const id = ++listRequest;
-    const item = tx;
+    const item = tx, record = ban, started = performance.now();
     const params = new URLSearchParams({status:filter,q:query,offset,limit});
-    if (item && !changed) params.set('watch',item.hash);
+    if (filter === 'witness_bans') {
+      if (stage) params.set('stage',stage);
+      if (record && !changed) params.set('watch_ban',record.id);
+    } else if (item && !changed) params.set('watch',item.hash);
     else if (lookup) params.set('watch',lookup);
     const result = await api('/mempool?' + params);
     if (!root.isConnected || id !== listRequest) return;
+    compareBan(record, result.watched_ban);
     if (offset && offset >= result.filtered) { offset = 0; return list(); }
     data = result;
+    sampledFrom = started;
     draw();
     // The list follows each hold/release immediately. The overview sample
     // may still predate it. Publish the unfiltered total in both places.
@@ -281,9 +354,11 @@ export function pool(root,arg) {
   }
   function dismiss() {
     pendingReview?.abort();
+    clearTimeout(banTimer);
     detailRequest++;
     const restore = !panel.hidden && (panel.contains(document.activeElement) || narrow.matches);
-    const previous = selected;
+    const previous = ban?.id || selected, kind = ban ? 'ban' : 'tx';
+    ban = null;
     panel.hidden = true;
     adjustDrawer();
     panel.replaceChildren();
@@ -292,10 +367,30 @@ export function pool(root,arg) {
     selected = '';
     draw();
     if (restore) {
-      const trigger = Array.from(root.querySelectorAll('button[data-tx]')).find(el => el.dataset.tx === previous);
+      const trigger = Array.from(root.querySelectorAll('button[data-'+kind+']')).find(el => el.dataset[kind] === previous);
       (trigger || $('#query input',root)).focus({preventScroll:true});
     }
   }
+  on(root,'click','[data-ban]',button => {
+    if (filter !== 'witness_bans') return;
+    const record = data?.items.find(row => row.id === button.dataset.ban);
+    if (!record) return;
+    clearTimeout(banTimer);
+    ban = record;
+    changed = false;
+    panel.hidden = false;
+    page.classList.add('inspecting');
+    panel.innerHTML = witnessInspector(record);
+    panel.scrollTop = 0;
+    draw();
+    adjustDrawer();
+    $('h2',panel).focus({preventScroll:true});
+    // Use the server's remaining lifetime, conservatively including request time.
+    banDeadline = sampledFrom + (record.expires_at_ms - data.sampled_at_ms);
+    if (performance.now() < banDeadline) {
+      banTimer = setTimeout(() => expireBan(record), banDeadline - performance.now());
+    } else expireBan(record);
+  });
   async function show(hash) {
     pendingReview?.abort();
     const id = ++detailRequest;
@@ -323,9 +418,31 @@ export function pool(root,arg) {
   on(root,'click','[data-dismiss]',dismiss);
   on(root,'click','[data-reread]',() => show(selected));
   on(root,'click','[data-tab]',async button => {
+    const wasWitness = filter === 'witness_bans';
     filter = button.dataset.tab;
+    const witness = filter === 'witness_bans';
+    if (witness !== wasWitness) {
+      data = null;
+      $('#queue-items',root).replaceChildren();
+      $('#ban-filter',root).hidden = !witness;
+      const field = $('#query input',root);
+      field.placeholder = witness ? t('按交易哈希或见证摘要筛选','Filter by transaction hash or witness digest') : searchHint;
+      // A digest looks like a transaction hash. Never offer a receipt lookup for it.
+      if (!witness) {
+        clearTimeout(typing);
+        field.value = query = '';
+      }
+      lookup = '';
+      lookupRevision = undefined;
+      resetLookup();
+    }
     offset = 0;
     dismiss();
+    await list();
+  });
+  on(root,'change','[name=witness_stage]',async field => {
+    stage = field.value;
+    offset = 0;
     await list();
   });
   on(root,'click','[data-index]',async button => {
@@ -336,7 +453,7 @@ export function pool(root,arg) {
   on(root,'submit','#query',async form => {
     clearTimeout(typing);
     query = $('input',form).value.trim();
-    lookup = lookupHash(query);
+    lookup = filter === 'witness_bans' ? '' : lookupHash(query);
     lookupRevision = undefined;
     resetLookup();
     offset = 0;
@@ -395,17 +512,46 @@ export function pool(root,arg) {
     output.innerHTML = priorities(result,item);
     output.scrollIntoView({block:'nearest'});
   });
+  async function releaseBan(record, reason) {
+    if (!currentBan(record)) return;
+    const action = 'release_witness_ban';
+    const decision = {action,id:record.id};
+    let result;
+    try {
+      result = await change('/mempool/review',{hash:record.tx_hash,reason,decision},{
+        title:actions[action],label:actions[action],danger:true,sensitive:true,
+        stillCurrent:() => currentBan(record),
+        confirm:pairs([...witnessIdentity(record),[t('原因','Reason'),esc(reason)]]) + note(releaseHint,'warn'),
+      });
+    } catch (error) {
+      if (error.status === 409) expireBan(record);
+      throw error;
+    }
+    if (!root.isConnected) return;
+    if (result.outcome !== 'witness_ban_released' || result.hash !== record.tx_hash ||
+        result.id !== record.id || result.local_only !== true) {
+      expireBan(record);
+      throw new Error(t('解除结果未知，请重新核对本机记录。','Release outcome unknown. Check the local records again.'));
+    }
+    toast(t('本机见证隔离已解除，未重新提交交易。','Local isolation cleared. No transaction was resubmitted.'));
+    if (record === ban) dismiss();
+    await list();
+  }
   on(root,'keydown','#review input',(_,event) => { if (event.key === 'Enter') event.preventDefault(); });
   on(root,'submit','#review',async (form,event) => {
     // Require a specific button. Enter on the reason field must never imply a release.
     const button = event.submitter?.value, item = tx;
-    if (!button || !item || changed) return;
-    const untilExpiry = button === 'hold' && form.elements.seconds.value === 'expiry';
-    const action = untilExpiry ? 'hold_until_expiry' : button;
+    if (!button || (!item && !ban) || changed) return;
     const reason = form.elements.reason.value.trim();
     if (!reason || new TextEncoder().encode(reason).length > 256) {
       throw new Error(t('请提供 1 到 256 字节的单行原因。','Provide a single-line reason of 1 to 256 bytes.'));
     }
+    if (ban) {
+      if (button === 'release_witness_ban') await releaseBan(ban,reason);
+      return;
+    }
+    const untilExpiry = button === 'hold' && form.elements.seconds.value === 'expiry';
+    const action = untilExpiry ? 'hold_until_expiry' : button;
     const decision = { action };
     if (action === 'hold') decision.seconds = Number(form.elements.seconds.value);
     if (action === 'release') decision.id = item.hold.id;
@@ -449,6 +595,7 @@ export function pool(root,arg) {
     tick:list,
     dispose() {
       pendingReview?.abort();
+      clearTimeout(banTimer);
       clearTimeout(typing);
       document.removeEventListener('keydown',close);
       narrow.removeEventListener('change',adjustDrawer);

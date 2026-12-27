@@ -38,11 +38,32 @@ struct Review {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Decision {
-    Hold { seconds: u32 },
+    Hold {
+        seconds: u32,
+    },
     HoldUntilExpiry {},
-    Release { id: String },
+    Release {
+        id: String,
+    },
     Recheck {},
-    ClearQuarantine { created_at_ms: u64, episode: u8 },
+    ClearQuarantine {
+        created_at_ms: u64,
+        episode: u8,
+    },
+    ReleaseWitnessBan {
+        #[serde(deserialize_with = "witness_id")]
+        id: u64,
+    },
+}
+
+// A JS number cannot round-trip all record IDs. The Web API uses decimal strings.
+fn witness_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
+    let text = String::deserialize(input)?;
+    let id = text.parse::<u64>().map_err(serde::de::Error::custom)?;
+    if text != id.to_string() {
+        return Err(serde::de::Error::custom("invalid witness isolation id"));
+    }
+    Ok(id)
 }
 
 #[derive(Deserialize)]
@@ -243,6 +264,18 @@ fn apply(pool: &AdminMempool, hash: UInt256, review: Review) -> Result<Outcome, 
         Decision::Recheck {} => system
             .recheck_unverified_transaction(&hash, check)
             .map(Outcome::Submitted),
+        Decision::ReleaseWitnessBan { id } => {
+            // No payload is held here. A future submission still needs full verification.
+            if !system
+                .tx_firewall()
+                .release_witness_ban(&hash, id, unix_millis())
+            {
+                return Err("witness isolation changed or expired");
+            }
+            Ok(Outcome::Done(
+                json!({"outcome":"witness_ban_released","id":id.to_string()}),
+            ))
+        }
         Decision::ClearQuarantine {
             created_at_ms,
             episode,
@@ -323,6 +356,13 @@ async fn review(
         }
         Decision::HoldUntilExpiry {} => "hold_until_expiry",
         Decision::Release { .. } => "release",
+        Decision::ReleaseWitnessBan { .. } if command.review_revision.is_some() => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "witness isolation requires its own record id",
+            );
+        }
+        Decision::ReleaseWitnessBan { .. } => "release_witness_ban",
         Decision::ClearQuarantine { .. } => "clear_quarantine",
         Decision::Recheck {} => "recheck",
     };

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod governance_methods;
 mod outcome;
 mod pending_council;
+mod witness_bans;
 
 async fn router(system: &Arc<NeoSystem>, model: Option<AdminAction>) -> Router {
     let temp = tempfile::tempdir().unwrap();

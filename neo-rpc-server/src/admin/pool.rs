@@ -8,7 +8,10 @@ use neo_primitives::{UInt160, UInt256, codec::Serializable, time_provider::unix_
 use neo_protocol::payloads::Transaction;
 use neo_system::{
     NeoSystem,
-    mempool::{MemoryPool, QuarantineMetadata, script_sha256, tx_firewall::OperatorHold},
+    mempool::{
+        MemoryPool, QuarantineMetadata, script_sha256,
+        tx_firewall::{OperatorHold, WitnessBan},
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,6 +59,8 @@ impl std::fmt::Debug for AdminMempool {
 pub(super) struct List {
     q: String,
     watch: Option<String>,
+    watch_ban: Option<u64>,
+    stage: Option<String>,
     status: Filter,
     offset: usize,
     limit: Option<usize>,
@@ -71,6 +76,24 @@ enum Filter {
     Attention,
     Held,
     Quarantined,
+    WitnessBans,
+}
+
+impl List {
+    // The Agent may see the count, but cannot page or follow these records.
+    pub(super) fn witness_query(&self) -> bool {
+        matches!(self.status, Filter::WitnessBans)
+            || self.watch_ban.is_some()
+            || self.stage.is_some()
+    }
+}
+
+fn witness_row(ban: &WitnessBan) -> Value {
+    json!({
+        "id":ban.id.to_string(), "tx_hash":ban.tx_hash.to_string(),
+        "witness_digest":ban.witness_digest, "stage":ban.stage,
+        "created_at_ms":ban.created_at_ms, "expires_at_ms":ban.expires_at_ms, "hits":ban.hits,
+    })
 }
 
 struct Item {
@@ -154,6 +177,16 @@ impl AdminMempool {
         {
             return Err("limit must be 1 to 100 and search must be a hash or address");
         }
+        if query.witness_query()
+            && (!matches!(query.status, Filter::WitnessBans)
+                || query.watch.is_some()
+                || !matches!(
+                    query.stage.as_deref(),
+                    None | Some("admission" | "reverification" | "proposal")
+                ))
+        {
+            return Err("invalid witness isolation query");
+        }
         let watch = query
             .watch
             .as_deref()
@@ -229,6 +262,7 @@ impl AdminMempool {
                 Filter::Unverified => !item.verified && item.hold.is_none(),
                 Filter::Held => item.hold.is_some(),
                 Filter::Quarantined => item.quarantine.is_some(),
+                Filter::WitnessBans => false,
             };
             if !matches
                 || (!needle.is_empty()
@@ -245,21 +279,55 @@ impl AdminMempool {
             }
             filtered += 1;
         }
+        // One transaction ID may have several signed versions. Follow the
+        // exact isolation ID even when other entries move it off the page.
+        let firewall = self.system.tx_firewall();
+        let mut watched_ban = None;
+        let witness_count = if matches!(query.status, Filter::WitnessBans) {
+            let bans = firewall.witness_bans(now);
+            for ban in &bans {
+                if query.watch_ban == Some(ban.id) {
+                    watched_ban = Some(witness_row(ban));
+                }
+                if query
+                    .stage
+                    .as_deref()
+                    .is_some_and(|stage| stage != ban.stage)
+                    || (!needle.is_empty()
+                        && !ban
+                            .witness_digest
+                            .contains(needle.strip_prefix("0x").unwrap_or(&needle))
+                        && !ban.tx_hash.to_string().contains(&needle))
+                {
+                    continue;
+                }
+                if filtered >= query.offset && rows.len() < limit {
+                    rows.push(witness_row(ban));
+                }
+                filtered += 1;
+            }
+            bans.len()
+        } else {
+            firewall.witness_ban_count(now)
+        };
         // A proposal quarantine can outlive an operator hold. Report only
         // the tags that still have an inspectable transaction in this view.
         let counts = json!({
             "verified":verified_count, "unverified":unverified_count,
             "quarantined":quarantine_count - quarantines.len(),
+            "witness_bans":witness_count,
             "held":held_count, "total":verified_count + unverified_count,
         });
-        Ok(
-            json!({"sampled_at_ms":now,"height":height,"counts":counts,"filtered":filtered,
+        let mut result = json!({"sampled_at_ms":now,"height":height,"counts":counts,"filtered":filtered,
             "watched_revision":watched_revision,
             "offset":query.offset,"limit":limit,"attention":attention,"items":rows,
             "capacity":self.system.settings().memory_pool_max_transactions,
             "witness_timeouts_total":self.system.context().witness_timeouts_total(),
-            "fee_floor_bps":floor,"sender_limit":sender_limit,"model_configured":self.advisor.is_some()}),
-        )
+            "fee_floor_bps":floor,"sender_limit":sender_limit,"model_configured":self.advisor.is_some()});
+        if matches!(query.status, Filter::WitnessBans) {
+            result["watched_ban"] = json!(watched_ban);
+        }
+        Ok(result)
     }
 
     fn find(&self, hash: &UInt256) -> Option<Item> {

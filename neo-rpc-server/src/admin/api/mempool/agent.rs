@@ -121,7 +121,7 @@ impl AgentPool {
         };
         tool(
             LIST,
-            "Inspect local mempool counts, review flags and a bounded page. Held entries are outside the pool.",
+            "Inspect local mempool counts, review flags and a bounded page. Held entries are outside the pool. Witness timeouts have a separate active count only.",
             json!({"status":{"type":"string","enum":["all","verified","unverified","held","quarantined","attention"]},
             "q":{"type":"string","maxLength":66},"limit":{"type":"integer","minimum":1,"maximum":100},
             "offset":{"type":"integer","minimum":0}}),
@@ -257,9 +257,12 @@ impl AgentPool {
             if args.get("watch").is_some() {
                 return Err("use neo_inspect_transaction for a transaction revision");
             }
-            return self
-                .pool
-                .list(serde_json::from_value(args).map_err(|_| "invalid pool query")?);
+            let query: super::List =
+                serde_json::from_value(args).map_err(|_| "invalid pool query")?;
+            if query.witness_query() {
+                return Err("witness isolation records require the Web console");
+            }
+            return self.pool.list(query);
         }
         if tool == DETAIL && args.get("review_revision").is_some() {
             return Err("inspection requires only tx_hash");
