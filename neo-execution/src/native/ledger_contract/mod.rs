@@ -28,7 +28,7 @@ mod native_impl;
 mod state;
 mod storage;
 pub use state::{LedgerTransactionStates, PersistedTransactionState};
-pub use storage::TransactionPresence;
+pub use storage::{TransactionConfirmation, TransactionPresence};
 
 /// LedgerContract native contract
 #[derive(Debug)]
@@ -256,6 +256,18 @@ mod tests {
         ledger
             .persist_conflict_stub(&snapshot, &conflict_hash, 95, &[signer])
             .expect("persist conflict stub");
+
+        assert!(
+            !ledger
+                .contains_transaction(&snapshot, &conflict_hash)
+                .unwrap()
+        );
+        assert!(
+            ledger
+                .get_transaction_confirmation(&snapshot, &conflict_hash)
+                .unwrap()
+                .is_none()
+        );
 
         assert!(
             ledger

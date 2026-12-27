@@ -22,7 +22,7 @@ use neo_vm::VmState as VMState;
 
 const RECORD_KIND_TRANSACTION: u8 = 0x01;
 const RECORD_KIND_CONFLICT_STUB: u8 = 0x02;
-/// Hash-only presence record used by compact v2 import for transactions below the traceable window.
+/// Hash-only presence record for transactions below the compact ledger's traceable window.
 pub(crate) const RECORD_KIND_HASH_ONLY: u8 = 0x03;
 const STACK_ITEM_INTEGER: u8 = 0x21;
 const STACK_ITEM_BYTE_STRING: u8 = 0x28;
@@ -168,8 +168,8 @@ fn encode_u8_bigint_stack(value: u8, buf: &mut [u8; 3]) -> usize {
 }
 
 #[derive(Clone)]
-pub(super) enum TransactionStateRecord {
-    Full(PersistedTransactionState),
+pub(super) enum TransactionStateRecord<T = PersistedTransactionState> {
+    Full(T),
     ConflictStub { block_index: u32 },
     HashOnly { block_index: u32 },
 }
@@ -384,6 +384,24 @@ pub(super) fn patch_transaction_record_vm_state(
 }
 
 pub(super) fn deserialize_transaction_record(bytes: &[u8]) -> Result<TransactionStateRecord> {
+    read_transaction_record(bytes, |block_index, vm_state, tx_bytes| {
+        let mut tx_reader = MemoryReader::new(tx_bytes);
+        let tx = <Transaction as Serializable>::deserialize(&mut tx_reader)
+            .map_err(|e| Error::serialization(e.to_string()))?;
+        Ok(PersistedTransactionState::from_owned(
+            tx,
+            block_index,
+            VMState::from_byte(vm_state),
+        ))
+    })
+}
+
+// Parse the canonical and legacy record envelopes in one place. Metadata-only
+// readers borrow the transaction bytes without materializing a Transaction.
+fn read_transaction_record<T>(
+    bytes: &[u8],
+    full: impl FnOnce(u32, u8, &[u8]) -> Result<T>,
+) -> Result<TransactionStateRecord<T>> {
     if bytes.is_empty() {
         return Err(Error::invalid_data(
             "transaction state record payload is empty",
@@ -435,15 +453,11 @@ pub(super) fn deserialize_transaction_record(bytes: &[u8]) -> Result<Transaction
                         "trailing bytes in TransactionState full record",
                     ));
                 }
-                let mut tx_reader = MemoryReader::new(tx_bytes);
-                let tx = <Transaction as Serializable>::deserialize(&mut tx_reader)
-                    .map_err(|e| Error::serialization(e.to_string()))?;
-                let state = PersistedTransactionState::from_owned(
-                    tx,
+                Ok(TransactionStateRecord::Full(full(
                     block_index,
-                    VMState::from_byte(vm_state),
-                );
-                Ok(TransactionStateRecord::Full(state))
+                    vm_state,
+                    tx_bytes,
+                )?))
             }
             _ => Err(Error::invalid_data(
                 "unexpected TransactionState struct field count",
@@ -465,18 +479,13 @@ pub(super) fn deserialize_transaction_record(bytes: &[u8]) -> Result<Transaction
                 .read_u8()
                 .map_err(|e| Error::invalid_data(format!("invalid vm state: {e}")))?;
             let tx_bytes = reader
-                .read_var_bytes(MAX_TRANSACTION_SIZE)
+                .read_var_memory(MAX_TRANSACTION_SIZE)
                 .map_err(|e| Error::invalid_data(format!("invalid transaction bytes: {e}")))?;
-            let mut tx_reader = MemoryReader::new(&tx_bytes);
-            let tx = <Transaction as Serializable>::deserialize(&mut tx_reader)
-                .map_err(|e| Error::serialization(e.to_string()))?;
-
-            let state = PersistedTransactionState::from_owned(
-                tx,
+            Ok(TransactionStateRecord::Full(full(
                 block_index,
-                VMState::from_byte(vm_state),
-            );
-            Ok(TransactionStateRecord::Full(state))
+                vm_state,
+                tx_bytes,
+            )?))
         }
         RECORD_KIND_CONFLICT_STUB => {
             let block_index = reader
@@ -488,9 +497,35 @@ pub(super) fn deserialize_transaction_record(bytes: &[u8]) -> Result<Transaction
             let block_index = reader
                 .read_u32()
                 .map_err(|e| Error::invalid_data(format!("invalid hash-only block index: {e}")))?;
+            if reader.remaining() != 0 {
+                return Err(Error::invalid_data(
+                    "trailing bytes in hash-only transaction record",
+                ));
+            }
             Ok(TransactionStateRecord::HashOnly { block_index })
         }
         _ => Err(Error::invalid_data("unknown transaction state record kind")),
+    }
+}
+
+/// Check the record referenced by a trimmed block, without decoding the transaction body.
+pub(super) fn confirmed_vm_state(bytes: &[u8], height: u32) -> Result<Option<VMState>> {
+    let record = read_transaction_record(bytes, |index, raw, tx| {
+        let state = VMState::from_byte(raw);
+        if tx.is_empty() || state.to_byte() != raw {
+            return Err(Error::invalid_data("invalid transaction execution record"));
+        }
+        Ok((index, state))
+    })?;
+    match record {
+        TransactionStateRecord::Full((index, state)) if index == height => Ok(Some(state)),
+        TransactionStateRecord::HashOnly { block_index } if block_index == height => Ok(None),
+        TransactionStateRecord::ConflictStub { .. } => Err(Error::invalid_data(
+            "conflict stub cannot confirm a transaction in a block",
+        )),
+        _ => Err(Error::invalid_data(
+            "transaction inclusion height disagrees with block",
+        )),
     }
 }
 
@@ -546,6 +581,64 @@ mod tests {
     use neo_protocol::payloads::{Signer, Witness};
     use neo_protocol::witness::WitnessData;
     use neo_vm::{BinarySerializer, ExecutionEngineLimits, StackItem};
+
+    #[test]
+    fn execution_metadata_matches_full_records_and_retains_compact_boundaries() {
+        let mut tx = Transaction::new();
+        tx.set_valid_until_block(100);
+        tx.set_script(vec![0x61; 300]); // Multi-byte payload length.
+        tx.set_signers(vec![Signer::new(
+            UInt160::from([7; 20]),
+            WitnessScope::GLOBAL,
+        )]);
+        tx.set_witnesses(vec![Witness::empty()]);
+        let raw = tx.to_bytes();
+        for height in [0, 127, 128, 15990000, u32::MAX] {
+            for state in [VMState::NONE, VMState::HALT, VMState::FAULT, VMState::BREAK] {
+                let canonical =
+                    serialize_transaction_state_direct(&tx, height, state.to_byte()).unwrap();
+                let mut legacy = vec![RECORD_KIND_TRANSACTION];
+                legacy.extend_from_slice(&height.to_le_bytes());
+                legacy.push(state.to_byte());
+                legacy.push(0xfd);
+                legacy.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+                legacy.extend_from_slice(&raw);
+                for record in [canonical, legacy] {
+                    let TransactionStateRecord::Full(decoded) =
+                        deserialize_transaction_record(&record).unwrap()
+                    else {
+                        panic!("expected full transaction")
+                    };
+                    assert_eq!(decoded.block_index(), height);
+                    assert_eq!(decoded.transaction_hash(), tx.hash());
+                    assert_eq!(
+                        confirmed_vm_state(&record, height).unwrap(),
+                        Some(decoded.vm_state())
+                    );
+                    assert_eq!(decoded.vm_state(), state);
+                    assert!(confirmed_vm_state(&record, height ^ 1).is_err());
+                    assert!(confirmed_vm_state(&record[..record.len() - 1], height).is_err());
+                }
+            }
+            let compact = serialize_transaction_record(&TransactionStateRecord::HashOnly {
+                block_index: height,
+            })
+            .unwrap();
+            assert_eq!(confirmed_vm_state(&compact, height).unwrap(), None);
+            assert!(confirmed_vm_state(&compact, height ^ 1).is_err());
+            let stub = serialize_transaction_record(&TransactionStateRecord::ConflictStub {
+                block_index: height,
+            })
+            .unwrap();
+            assert!(confirmed_vm_state(&stub, height).is_err());
+        }
+        let mut invalid =
+            serialize_transaction_state_direct(&tx, 100, VMState::HALT.to_byte()).unwrap();
+        *invalid.last_mut().unwrap() = 3; // Invalid state must not turn into NONE.
+        assert!(confirmed_vm_state(&invalid, 100).is_err());
+        invalid.push(0);
+        assert!(confirmed_vm_state(&invalid, 100).is_err());
+    }
 
     #[test]
     fn serialize_transaction_state_direct_roundtrips_after_witness_mutation() {

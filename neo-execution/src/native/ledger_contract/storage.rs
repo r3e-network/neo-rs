@@ -43,10 +43,20 @@ use neo_vm::VmState as VMState;
 pub enum TransactionPresence {
     /// Neither a persisted transaction nor an active signer conflict stub exists.
     Absent,
-    /// A full transaction record exists in ledger storage.
+    /// A full or hash-only transaction record exists in ledger storage.
     Exists,
     /// An active conflict stub within `MaxTraceableBlocks` matches one of the queried signers.
     Conflicts,
+}
+
+/// Inclusion information retained by both full and compact ledgers.
+/// Conflict stubs do not establish transaction inclusion.
+#[derive(Debug, Clone)]
+pub struct TransactionConfirmation {
+    /// Height containing the confirmed transaction.
+    pub block_index: u32,
+    /// Transaction and VM state, absent below a compact ledger's traceable window.
+    pub state: Option<PersistedTransactionState>,
 }
 
 impl LedgerContract {
@@ -151,10 +161,68 @@ impl LedgerContract {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let key = transaction_storage_key(self.id, hash);
-        Ok(matches!(
-            self.read_transaction_record(snapshot, &key)?,
-            Some(TransactionStateRecord::Full(_) | TransactionStateRecord::HashOnly { .. })
+        Ok(self.get_transaction_confirmation(snapshot, hash)?.is_some())
+    }
+
+    /// Reads the inclusion height even when only the historical hash is retained.
+    pub fn get_transaction_confirmation<S>(
+        &self,
+        snapshot: &S,
+        hash: &UInt256,
+    ) -> Result<Option<TransactionConfirmation>>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let Some(item) = snapshot.try_get(&self.transaction_storage_key(hash)) else {
+            return Ok(None);
+        };
+        Self::decode_transaction_confirmation(&item.value_bytes())
+    }
+
+    /// Read the VM state for a transaction listed in a trimmed block.
+    /// Pruned or hash-only records have no state to compare. Reject a retained
+    /// record that contradicts the inclusion height or is only a conflict stub.
+    pub fn confirmed_transaction_vm_state(
+        &self,
+        snapshot: &PersistenceDataCache,
+        hash: &UInt256,
+        height: u32,
+    ) -> Result<Option<VMState>> {
+        snapshot
+            .with_value_bytes(&self.transaction_storage_key(hash), |bytes| {
+                super::state::confirmed_vm_state(bytes, height)
+            })
+            .unwrap_or(Ok(None))
+    }
+
+    /// Decode the value from a transaction-prefix scan without a second lookup.
+    pub fn decode_transaction_confirmation(
+        bytes: &[u8],
+    ) -> Result<Option<TransactionConfirmation>> {
+        Ok(match deserialize_transaction_record(bytes)? {
+            TransactionStateRecord::Full(state) => Some(TransactionConfirmation {
+                block_index: state.block_index(),
+                state: Some(state),
+            }),
+            TransactionStateRecord::HashOnly { block_index } => Some(TransactionConfirmation {
+                block_index,
+                state: None,
+            }),
+            TransactionStateRecord::ConflictStub { .. } => None,
+        })
+    }
+
+    /// Encode a historical transaction below the traceable window for compact import.
+    pub fn encode_transaction_hash_only_entry(
+        &self,
+        hash: &UInt256,
+        block_index: u32,
+    ) -> Result<(StorageKey, StorageItem)> {
+        let bytes =
+            serialize_transaction_record(&TransactionStateRecord::HashOnly { block_index })?;
+        Ok((
+            self.transaction_storage_key(hash),
+            StorageItem::from_bytes(bytes),
         ))
     }
 
@@ -396,11 +464,9 @@ impl LedgerContract {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let key = transaction_storage_key(self.id, hash);
-        match self.read_transaction_record(snapshot, &key)? {
-            Some(TransactionStateRecord::Full(state)) => Ok(Some(state)),
-            _ => Ok(None),
-        }
+        Ok(self
+            .get_transaction_confirmation(snapshot, hash)?
+            .and_then(|record| record.state))
     }
 
     fn read_transaction_record<S>(
@@ -1040,6 +1106,37 @@ mod fast_persist_tests {
     use super::*;
     use neo_primitives::{UInt160, UInt256};
     use neo_protocol::payloads::{Header, Witness};
+
+    #[test]
+    fn hash_only_records_confirm_inclusion_without_creating_a_native_transaction() {
+        let ledger = LedgerContract::new();
+        let snapshot = PersistenceDataCache::new(false);
+        let hash = UInt256::from([0x52; 32]);
+        for height in [0, 1, u32::MAX] {
+            let (key, item) = ledger
+                .encode_transaction_hash_only_entry(&hash, height)
+                .unwrap();
+            let bytes = item.value_bytes();
+            assert!(LedgerContract::decode_transaction_confirmation(&bytes[..4]).is_err());
+            let mut trailing = bytes.to_vec();
+            trailing.push(0);
+            assert!(LedgerContract::decode_transaction_confirmation(&trailing).is_err());
+            snapshot.update(key, item);
+            let confirmation = ledger
+                .get_transaction_confirmation(&snapshot, &hash)
+                .unwrap()
+                .unwrap();
+            assert_eq!(confirmation.block_index, height);
+            assert!(confirmation.state.is_none());
+            assert!(ledger.contains_transaction(&snapshot, &hash).unwrap());
+            assert!(
+                ledger
+                    .get_transaction_state(&snapshot, &hash)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn persist_empty_block_fast_matches_canonical_storage_items() {
