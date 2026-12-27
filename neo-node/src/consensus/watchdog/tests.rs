@@ -223,6 +223,69 @@ async fn joined_worker_restarts_once_then_stays_stopped_after_operator_cancel() 
     system.shutdown().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn repeated_worker_exits_leave_supervision_exhausted_past_the_restart_window() {
+    let mut settings = ProtocolSettings::default();
+    settings.seed_list.clear();
+    let system = NeoSystem::new(settings, None, None).unwrap();
+    let watch = Arc::new(Watchdog::new(true, 0));
+    let cancel = CancellationToken::new();
+    let round = Arc::new(Mutex::new(DbftRound::Waiting));
+    let starts = Mutex::new(Vec::new());
+    let ended = Arc::new(AtomicUsize::new(0));
+    let run = |child: CancellationToken| {
+        let mut starts = starts.lock();
+        assert_eq!(
+            ended.load(Ordering::SeqCst),
+            starts.len(),
+            "overlapping workers"
+        );
+        assert!(matches!(*round.lock(), DbftRound::Waiting));
+        starts.push(tokio::time::Instant::now());
+        let round = Arc::clone(&round);
+        let watch = Arc::clone(&watch);
+        let ended = Arc::clone(&ended);
+        async move {
+            *round.lock() = DbftRound::Validating {
+                height: 1,
+                sample: None,
+            };
+            watch.heartbeat(0, true, Instant::now());
+            tokio::task::yield_now().await;
+            // Return normally without a stop request, as on a closed event stream.
+            if !child.is_cancelled() {
+                ended.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    };
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        watch.supervise(&system, &round, cancel.clone(), run),
+    )
+    .await
+    .expect("exhaustion must terminate the supervisor without operator cancellation");
+    assert!(!cancel.is_cancelled());
+    assert!(matches!(*round.lock(), DbftRound::Waiting));
+    assert!(watch.exhausted());
+    assert!(!watch.can_report_round(Instant::now()));
+
+    // Advance the scheduler and query the separate monotonic watchdog clock.
+    // Expiring the oldest restart does not schedule a fourth replacement.
+    let elapsed = RESTART_WINDOW + Duration::from_secs(1);
+    tokio::time::advance(elapsed).await;
+    let status = watch.snapshot(Instant::now() + elapsed);
+    assert_eq!(status.state, "exhausted");
+    assert_eq!(status.retry_in_ms, None);
+    assert_eq!(status.restarts, 3);
+    assert_eq!(ended.load(Ordering::SeqCst), 4);
+    let starts = starts.into_inner();
+    assert_eq!(starts.len(), 4);
+    for (pair, seconds) in starts.windows(2).zip([2, 4, 8]) {
+        assert!(pair[1] - pair[0] >= Duration::from_secs(seconds));
+    }
+    system.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_owner_still_blocks_replacement_until_joined() {
     let system = NeoSystem::new(ProtocolSettings::default(), None, None).unwrap();
