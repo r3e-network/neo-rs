@@ -1,8 +1,9 @@
 //! gRPC access to NeoFS storage nodes (the `neo.fs.v2` API).
 //!
 //! Enabled by the crate's `neofs-grpc` feature. [`client::NeoFsClient`] speaks
-//! the `neo.fs.v2.object` service; [`proto`] re-exports the generated
-//! protobuf types so callers can build filters or inspect headers.
+//! the `neo.fs.v2.object` service. [`local_membership`] reads the loopback
+//! node's netmap status. [`proto`] re-exports the generated protobuf types
+//! so callers can build filters or inspect headers.
 
 /// Generated `neo.fs.v2` protobuf types (tonic/prost include shim, mirroring
 /// the neo-oracle NEP stack layout).
@@ -56,8 +57,10 @@ pub mod proto {
 }
 
 pub mod client;
+mod membership;
 
 pub use client::{
     NeoFsClient, NeoFsContainer, NeoFsObject, SearchResultItem, get_from_pool, number_ge_filter,
     string_eq_filter,
 };
+pub use membership::{LocalMembership, MembershipSnapshot, local_membership};
