@@ -239,6 +239,106 @@ async fn resume_seeds_last_seen_messages_and_uses_effective_block_time() {
     assert!(resumed.context().effective_block_time() > 0);
 }
 
+#[test]
+fn resume_committed_backup_replays_existing_commit_after_one_block_interval() {
+    let network = 1234;
+    let (tx, mut rx) = mpsc::channel(16);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut backup =
+        ConsensusService::new(network, validators.clone(), Some(0), keys[0].to_vec(), tx);
+    let (height, view) = (5, 6);
+    backup.start(height, 1_000, UInt256::zero(), 0).unwrap();
+    backup.context.reset_for_new_view(view, 2_000);
+    let primary = backup.context.primary_index();
+    assert_eq!(primary, 3);
+    // The primary's request, our response and one other response give M.
+    let mut request = ConsensusPayload::new(
+        network,
+        height,
+        primary,
+        view,
+        ConsensusMessageType::PrepareRequest,
+        PrepareRequestMessage::new(height, view, primary, 0, UInt256::zero(), 3_000, 1, vec![])
+            .serialize(),
+    );
+    sign_payload(&backup, &mut request, &keys[primary as usize]);
+    backup.process_message(request).unwrap();
+    let mut response = ConsensusPayload::new(
+        network,
+        height,
+        1,
+        view,
+        ConsensusMessageType::PrepareResponse,
+        PrepareResponseMessage::new(height, view, 1, backup.context.preparation_hash.unwrap())
+            .serialize(),
+    );
+    sign_payload(&backup, &mut response, &keys[1]);
+    backup.process_message(response).unwrap();
+    let next = |rx: &mut mpsc::Receiver<ConsensusEvent>, kind| {
+        let ConsensusEvent::BroadcastMessage(payload) = rx.try_recv().expect("expected broadcast")
+        else {
+            panic!("expected a consensus payload")
+        };
+        assert_eq!(payload.message_type, kind);
+        payload
+    };
+    next(&mut rx, ConsensusMessageType::PrepareResponse);
+    let commit = next(&mut rx, ConsensusMessageType::Commit);
+    let record = commit.commit_persistence.as_ref().unwrap();
+    record.validate().unwrap();
+    drop(backup);
+
+    // Restart from exactly the record the node must save before sending.
+    let ctx =
+        crate::ConsensusContext::from_bytes(&record.recovery_state, validators, Some(0)).unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut resumed = ConsensusService::with_context(network, ctx, keys[0].to_vec(), tx);
+    let (start, period) = (5_000, 2_500);
+    resumed.set_expected_block_time(period);
+    resumed.resume(start, UInt256::zero(), 0).unwrap();
+    assert!(resumed.context().has_sent_commit());
+    assert_eq!(resumed.context().count_commits_for_current_view(), 1);
+    resumed.on_timer_tick(start + period).unwrap();
+    assert!(rx.try_recv().is_err());
+    resumed.on_timer_tick(start + period + 1).unwrap();
+    let recovery = next(&mut rx, ConsensusMessageType::RecoveryMessage);
+    let message = RecoveryMessage::deserialize(&recovery.data, height, view, 0).unwrap();
+    assert_eq!(message.commit_messages.len(), 1);
+    assert_eq!(message.commit_messages[0].signature, commit.data);
+    assert!(
+        recovery
+            .commit_persistence
+            .unwrap()
+            .covers_commit(height, view, 0, &commit.data)
+    );
+    next(&mut rx, ConsensusMessageType::RecoveryRequest);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(resumed.context().view_number, view);
+    assert_eq!(resumed.context().get_timeout(), period * 2);
+}
+
+#[test]
+fn resume_uncommitted_backup_keeps_view_backoff() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut backup = ConsensusService::new(
+        1234,
+        validators.clone(),
+        Some(0),
+        keys[0].to_vec(),
+        tx.clone(),
+    );
+    backup.start(5, 1_000, UInt256::zero(), 0).unwrap();
+    backup.context.reset_for_new_view(6, 2_000);
+    let bytes = backup.context.to_bytes().unwrap();
+    let ctx = crate::ConsensusContext::from_bytes(&bytes, validators, Some(0)).unwrap();
+    let mut resumed = ConsensusService::with_context(1234, ctx, keys[0].to_vec(), tx);
+    resumed.set_expected_block_time(2_500);
+    resumed.resume(5_000, UInt256::zero(), 0).unwrap();
+    assert!(!resumed.context().has_sent_commit());
+    assert_eq!(resumed.context().get_timeout(), 2_500 << 7);
+}
+
 #[tokio::test]
 async fn recovery_message_omits_change_views_without_non_empty_invocation() {
     let network = 0x4E454F;

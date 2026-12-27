@@ -179,6 +179,23 @@ impl ConsensusContext {
         self.timer_timeout.unwrap_or_else(|| self.base_timeout())
     }
 
+    /// Restart the post-Commit timer only for our own restored current round.
+    /// A pending or earlier-view Commit still prevents conflicting votes but
+    /// is not evidence that we can retransmit the current proposal.
+    pub(crate) fn resume_timeout(&self) -> u64 {
+        if let Some(permit) = &self.local_commit_persistence
+            && permit.block_index == self.block_index
+            && permit.view_number == self.view_number
+            && Some(permit.validator_index) == self.my_index
+            && self.commits.get(&permit.validator_index) == Some(&permit.signature)
+            && self.commit_view_numbers.get(&permit.validator_index) == Some(&self.view_number)
+            && self.proposed_block_hash == Some(permit.proposal_hash)
+        {
+            return self.effective_block_time();
+        }
+        self.get_timeout()
+    }
+
     /// Returns whether the primary proposal request was dispatched.
     #[must_use]
     pub fn proposal_requested(&self) -> bool {

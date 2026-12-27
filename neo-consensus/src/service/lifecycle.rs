@@ -58,7 +58,7 @@ impl ConsensusService {
         }
         self.context.prev_hash = prev_hash;
         self.context.version = version;
-        let timeout = self.context.get_timeout();
+        let timeout = self.context.resume_timeout();
         self.context.change_timer(timestamp, timeout);
         self.context.state = if self.context.is_primary() {
             crate::context::ConsensusState::Primary
