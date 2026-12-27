@@ -287,10 +287,93 @@ pub fn commit_snapshot(snapshot: &mut Arc<dyn StoreSnapshot>, what: &str) -> Res
     })
 }
 
+/// Clears an offline store in bounded pages, optionally retaining a recovery
+/// marker. Callers must have stopped writers. On any error the operation may
+/// be retried from the beginning with the same marker.
+pub fn clear_store_for_recovery(store: &dyn Store, marker: Option<&[u8]>) -> Result<(), String> {
+    const PAGE: usize = 4096;
+    let mut deleted_through: Option<Vec<u8>> = None;
+    loop {
+        let mut view = store
+            .try_snapshot()
+            .map_err(|e| format!("open recovery view: {e}"))?;
+        let mut rows = view.seek_limited_bytes(None, None, SeekDirection::Forward, PAGE);
+        rows.retain(|(key, _)| Some(key.as_slice()) != marker);
+        let Some((first, _)) = rows.first() else {
+            break;
+        };
+        if deleted_through.as_ref().is_some_and(|end| first <= end) {
+            return Err("recovery scan encountered a previously deleted range".into());
+        }
+        deleted_through = rows.last().map(|(key, _)| key.clone());
+        with_exclusive_snapshot(&mut view, "clear store", |snapshot| {
+            for (key, _) in rows {
+                snapshot
+                    .delete(key)
+                    .map_err(|e| format!("delete recovery key: {e}"))?;
+            }
+            snapshot
+                .try_commit()
+                .map_err(|e| format!("commit recovery page: {e}"))
+        })?;
+    }
+    match store.try_flush_durable() {
+        Ok(()) | Err(StorageError::InvalidOperation { .. }) => Ok(()),
+        Err(err) => Err(format!("flush cleared store: {err}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::persistence::providers::MemoryStore;
+
+    fn check_recovery_pages(store: &dyn Store) {
+        let marker = StorageKey::create(i32::MIN, 0xf0).to_array();
+        let mut view = store.try_snapshot().unwrap();
+        let writer = Arc::get_mut(&mut view).unwrap();
+        writer.put(marker.clone(), vec![1]).unwrap();
+        writer.put(vec![1], vec![2]).unwrap();
+        for i in 0..9000u32 {
+            let key = StorageKey::from_slice(-4, &i.to_be_bytes()).to_array();
+            writer.put(key, vec![3]).unwrap();
+        }
+        writer.try_commit().unwrap();
+        drop(view);
+        for _ in 0..2 {
+            clear_store_for_recovery(store, Some(&marker)).unwrap();
+            assert_eq!(
+                store
+                    .snapshot()
+                    .seek_limited_bytes(None, None, SeekDirection::Forward, 2),
+                vec![(marker.clone(), vec![1])]
+            );
+        }
+        clear_store_for_recovery(store, None).unwrap();
+        assert!(
+            store
+                .snapshot()
+                .find(None, SeekDirection::Forward)
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn memory_recovery_preserves_marker_across_pages_and_retries() {
+        check_recovery_pages(&MemoryStore::new());
+    }
+
+    #[cfg(feature = "mdbx")]
+    #[test]
+    fn mdbx_recovery_preserves_marker_across_pages_and_retries() {
+        use crate::persistence::providers::{MdbxConfig, MdbxStoreProvider};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = MdbxConfig::default().with_max_map_size(128 * 1024 * 1024);
+        config.storage.path = dir.path().to_path_buf();
+        let store = MdbxStoreProvider::new(config).open_mdbx_store("").unwrap();
+        check_recovery_pages(store.as_ref());
+    }
 
     fn check_filtered_pages(store: &dyn Store) {
         let mut write = store.try_snapshot().unwrap();
