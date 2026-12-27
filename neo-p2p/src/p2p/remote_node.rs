@@ -248,10 +248,12 @@ impl RemoteNode {
         }
     }
 
+    fn requested_or_received(&self, hash: &UInt256) -> bool {
+        self.pending_known_hashes.contains(hash) || self.known_hashes.contains(hash)
+    }
+
     fn should_skip_inventory(&self, hash: &UInt256) -> bool {
-        self.pending_known_hashes.contains(hash)
-            || self.known_hashes.contains(hash)
-            || self.sent_hashes.contains(hash)
+        self.requested_or_received(hash) || self.sent_hashes.contains(hash)
     }
 
     fn try_relay_inventory_hash(inventory: &mut super::RelayInventory) -> IoResult<UInt256> {
@@ -267,7 +269,12 @@ impl RemoteNode {
         inventory_type: InventoryType,
         hash: UInt256,
     ) -> ChannelResult<()> {
-        if self.should_skip_inventory(&hash) {
+        // After a successful admission or periodic re-verification, even a
+        // peer served earlier may still need this transaction. Never echo it
+        // to the peer it came from or one we are fetching it from.
+        if self.requested_or_received(&hash)
+            || (inventory_type != InventoryType::Transaction && self.sent_hashes.contains(&hash))
+        {
             return Ok(());
         }
         let inv = InvPayload::create(inventory_type, &[hash]);

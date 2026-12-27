@@ -17,10 +17,9 @@
 //! is already at the front of the queue.
 
 use super::RemoteNode;
-use crate::p2p::ChannelResult;
-use crate::p2p::MessageCommand;
 use crate::p2p::message_command::OutboundClass;
 use crate::p2p::messages::{NetworkMessage, ProtocolMessage};
+use crate::p2p::{ChannelResult, InventoryType, MessageCommand};
 use neo_primitives::codec::Serializable;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -486,7 +485,21 @@ impl RemoteNode {
 
     /// Queues a message using its command-level outbound class.
     pub(super) async fn enqueue_message(&mut self, message: NetworkMessage) -> ChannelResult<()> {
-        let _ = self.try_enqueue_message(message).await?;
+        // A local Inv(TX) promises that a peer can ask for the transaction
+        // again. Reopen one GetData reply only if the announcement queues.
+        // Peer-initiated mempool responses use try_enqueue_immediate instead.
+        let announced = match &message.payload {
+            ProtocolMessage::Inv(inv) if inv.inventory_type == InventoryType::Transaction => inv
+                .hashes
+                .iter()
+                .filter(|hash| self.sent_hashes.contains(hash))
+                .copied()
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        if self.try_enqueue_message(message).await? {
+            self.sent_hashes.except_with(announced);
+        }
         Ok(())
     }
 

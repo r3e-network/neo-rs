@@ -269,6 +269,100 @@ mod remote_node_backpressure_and_dedup {
     }
 
     #[tokio::test]
+    async fn only_a_fresh_local_tx_announcement_permits_one_more_delivery() {
+        let mut ctx = StubP2PContext::default();
+        let tx = Transaction::new();
+        let hash = tx.hash();
+        ctx.mempool_txs.insert(hash, tx);
+        let (mut node, _peer) = build_test_remote_node(Arc::new(ctx))
+            .await
+            .expect("loopback");
+        let inv = InvPayload::create(InventoryType::Transaction, &[hash, hash]);
+        let other = UInt256::from([0xef; 32]);
+        node.sent_hashes.try_add(other);
+        node.on_get_data(&inv).await.unwrap();
+        node.on_get_data(&inv).await.unwrap();
+        node.on_mempool().await.unwrap();
+        assert!(node.sent_hashes.contains(&hash));
+        node.on_get_data(&inv).await.unwrap();
+
+        // A verified transaction is re-announced by the pool after a delay.
+        node.relay_inv_hash(InventoryType::Transaction, hash)
+            .await
+            .unwrap();
+        assert!(!node.sent_hashes.contains(&hash));
+        assert!(node.sent_hashes.contains(&other));
+        node.on_get_data(&inv).await.unwrap();
+        node.on_get_data(&inv).await.unwrap();
+        assert!(node.sent_hashes.contains(&hash));
+
+        // The local transaction tracker also sends grouped announcements.
+        node.enqueue_message(crate::p2p::NetworkMessage::new(ProtocolMessage::Inv(
+            inv.clone(),
+        )))
+        .await
+        .unwrap();
+        assert!(!node.sent_hashes.contains(&hash));
+        assert!(node.sent_hashes.contains(&other));
+        node.on_get_data(&inv).await.unwrap();
+        node.on_get_data(&inv).await.unwrap();
+        assert!(node.sent_hashes.contains(&hash));
+        // Quietly suppress an echo to a peer that sent the transaction.
+        node.known_hashes.try_add(hash);
+        node.relay_inv_hash(InventoryType::Transaction, hash)
+            .await
+            .unwrap();
+        assert!(node.sent_hashes.contains(&hash));
+
+        let mut sent = 0;
+        let mut now = Instant::now();
+        loop {
+            match node.message_queues.next_drain_step(now) {
+                DrainStep::Idle => break,
+                DrainStep::Defer => now += std::time::Duration::from_secs(1),
+                DrainStep::SendImmediate(q) => {
+                    if let ProtocolMessage::Transaction(tx) = q.message.payload {
+                        assert_eq!(tx.hash(), hash);
+                        sent += 1;
+                    }
+                }
+                DrainStep::SendBatch(_) => {}
+            }
+        }
+        assert_eq!(sent, 3);
+    }
+
+    #[tokio::test]
+    async fn reannouncement_does_not_reset_unsent_or_non_transaction_replies() {
+        let (mut node, _peer) = build_test_remote_node(Arc::new(StubP2PContext::default()))
+            .await
+            .expect("loopback");
+        let hash = UInt256::from([0x55; 32]);
+        node.sent_hashes.try_add(hash);
+        for kind in [InventoryType::Block, InventoryType::Extensible] {
+            let inv = InvPayload::create(kind, &[hash]);
+            node.enqueue_message(crate::p2p::NetworkMessage::new(ProtocolMessage::Inv(inv)))
+                .await
+                .unwrap();
+            assert!(node.sent_hashes.contains(&hash));
+        }
+        for _ in 0..RemoteNode::MAX_QUEUE_SIZE {
+            let inv = InvPayload::create(InventoryType::Block, &[hash]);
+            if !node
+                .try_enqueue_immediate(crate::p2p::NetworkMessage::new(ProtocolMessage::Inv(inv)))
+                .await
+                .unwrap()
+            {
+                break;
+            }
+        }
+        node.relay_inv_hash(InventoryType::Transaction, hash)
+            .await
+            .unwrap();
+        assert!(node.sent_hashes.contains(&hash));
+    }
+
+    #[tokio::test]
     async fn get_block_by_index_stops_when_outbound_queue_is_full() {
         let mut ctx = StubP2PContext::default();
         let mut b1 = Block::default();
