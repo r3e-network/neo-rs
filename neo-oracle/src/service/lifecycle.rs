@@ -54,13 +54,25 @@ where
             finished_cache: Mutex::new(ExpiringSet::new(FINISHED_CACHE_TTL)),
             dedup: Mutex::new(OracleDedupState::default()),
             cancel: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            assignment: RwLock::default(),
+            signing_tip: None,
+            activation_task: Mutex::new(None),
             lifecycle_lock: Mutex::new(()),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             request_task: Mutex::new(None),
             timer_task: Mutex::new(None),
             counter: AtomicU64::new(1),
+            coordination: Arc::default(),
+            admissions: None,
             https: OracleHttpsProtocol::new(),
             neofs: OracleNeoFsProtocol::new(),
         })
+    }
+
+    pub(crate) fn with_admissions(mut self, admissions: super::Admissions) -> Self {
+        self.admissions = Some(Mutex::new(admissions));
+        self
     }
 
     /// Wires the service's weak self-reference (call once after `Arc`-ing).
@@ -70,6 +82,7 @@ where
 
     /// Sets the wallet used for oracle account selection.
     pub fn set_wallet(&self, wallet: Option<Arc<W>>) {
+        let _lifecycle = self.lifecycle_lock.lock();
         *self.wallet.write() = wallet;
     }
 
@@ -166,15 +179,50 @@ where
         self.status() == OracleStatus::Running
     }
 
+    /// The worker pair can remain live while signing is paused for catch-up.
+    pub(crate) fn workers_running(&self) -> bool {
+        self.is_running()
+            && self
+                .request_task
+                .lock()
+                .as_ref()
+                .is_some_and(|h| !h.is_finished())
+            && self
+                .timer_task
+                .lock()
+                .as_ref()
+                .is_some_and(|h| !h.is_finished())
+    }
+
+    /// Role readiness requires live workers and a currently usable account.
+    /// A wallet may have been locked since the last block notification.
+    pub(crate) fn ready_for(&self, designated: &[neo_cryptography::ECPoint]) -> bool {
+        let generation = self.generation();
+        self.workers_running()
+            && self.signer.read().is_some()
+            && self.assignment.read().as_slice() == designated
+            && self
+                .check_assignment(generation, &self.snapshots.snapshot(), None)
+                .is_ok()
+    }
+
     /// Starts the service with the given oracle wallet: resolves the oracle
     /// designated set and spawns the request and timer tasks.
     pub fn start(self: &Arc<Self>, wallet: Arc<W>) {
         let _lifecycle = self.lifecycle_lock.lock();
-        if self.is_running() {
+        if !self.is_running() {
+            // A manually started engine still needs to follow co-signer changes.
+            self.set_self_ref();
+            self.start_locked(wallet);
+        }
+    }
+
+    /// Requires lifecycle_lock. Always use the committed ledger for activation.
+    pub(super) fn start_locked(self: &Arc<Self>, wallet: Arc<W>) {
+        let snapshot = self.snapshots.snapshot();
+        if !self.at_tip(&snapshot) {
             return;
         }
-
-        let snapshot = self.snapshots.snapshot();
         let height = match snapshot.ledger_height() {
             Ok(height) => height,
             Err(err) => {
@@ -190,34 +238,44 @@ where
             }
         };
 
-        if oracles.is_empty() {
-            tracing::warn!(target: "neo::oracle", "oracle service unavailable (no designated oracles)");
+        let eligible = !oracles.is_empty() && wallet.has_oracle_account(&oracles);
+        let changed = *self.assignment.read() != oracles;
+        if self.is_running() {
+            if !changed && eligible {
+                return;
+            }
+            self.stop_locked(self.settings.auto_start);
+        }
+        if changed {
+            // A response includes the whole group's multisig account. Even
+            // an already queued response cannot satisfy the new assignment.
+            // The next scan only fetches IDs still pending on the ledger.
+            *self.assignment.write() = oracles;
+            *self.finished_cache.lock() = ExpiringSet::new(FINISHED_CACHE_TTL);
+            *self.dedup.lock() = OracleDedupState::default();
+        }
+        if !eligible {
             return;
         }
-
-        if !wallet.has_oracle_account(&oracles) {
-            tracing::warn!(target: "neo::oracle", "oracle service unavailable (wallet has no oracle key)");
+        let Some(runtime) = self
+            .runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            tracing::error!(target: "neo::oracle", "no runtime available for Oracle processing");
             return;
-        }
+        };
 
         *self.wallet.write() = Some(wallet);
         self.cancel.store(false, Ordering::SeqCst);
         self.status
             .store(OracleStatus::Running.as_u8(), Ordering::SeqCst);
 
-        let request_task = {
-            let service = Arc::clone(self);
-            tokio::spawn(async move {
-                service.process_requests_loop().await;
-            })
-        };
-
-        let timer_task = {
-            let service = Arc::clone(self);
-            tokio::spawn(async move {
-                service.timer_loop().await;
-            })
-        };
+        // Capture the generation before spawning. The executor can poll a
+        // worker only after a replacement has already been installed.
+        let generation = self.generation();
+        let request_task = runtime.spawn(self.clone().process_requests_loop(generation));
+        let timer_task = runtime.spawn(self.clone().timer_loop(generation));
 
         *self.request_task.lock() = Some(request_task);
         *self.timer_task.lock() = Some(timer_task);
@@ -228,12 +286,36 @@ where
     /// Stops the service, cancelling pending requests and timers.
     pub fn stop(&self) {
         let _lifecycle = self.lifecycle_lock.lock();
+        self.stop_locked(false);
+    }
+
+    /// Losing a designation only suspends automatic workers. An explicit stop
+    /// clears the wallet and cannot be undone by a later block notification.
+    pub(super) fn stop_locked(&self, standby: bool) {
         self.cancel.store(true, Ordering::SeqCst);
-        *self.wallet.write() = None;
-        self.status
-            .store(OracleStatus::Stopped.as_u8(), Ordering::SeqCst);
-        self.pending_queue.lock().clear();
-        self.dedup.lock().in_flight.clear();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let status = if standby {
+            OracleStatus::Unstarted
+        } else {
+            *self.wallet.write() = None;
+            if let Some(task) = self.activation_task.lock().take() {
+                task.abort();
+            }
+            OracleStatus::Stopped
+        };
+        self.status.store(status.as_u8(), Ordering::SeqCst);
+        {
+            let mut queue = self.pending_queue.lock();
+            let mut dedup = self.dedup.lock();
+            for id in queue.keys() {
+                dedup.completed.remove(id);
+            }
+            dedup.in_flight.clear();
+            queue.clear();
+        }
+        if let Some(admissions) = &self.admissions {
+            admissions.lock().clear_retries();
+        }
         if let Some(handle) = self.request_task.lock().take() {
             handle.abort();
         }

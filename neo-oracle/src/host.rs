@@ -7,6 +7,8 @@
 
 #[cfg(test)]
 mod response_tx_tests;
+#[cfg(test)]
+mod sync_tests;
 
 use super::host_adapters::{
     CoreOracleSigner, CoreOracleWallet, CoreResponseTxBuilder, CoreSignatureVerifier, CoreSnapshot,
@@ -21,7 +23,10 @@ use neo_system::NeoSystem;
 use neo_wallets::Wallet;
 #[cfg(test)]
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Oracle service runtime bound to a [`NeoSystem`] host node.
 ///
@@ -32,10 +37,10 @@ use std::sync::Arc;
 ///
 /// Only the host entry points are exposed here — construction, self-reference
 /// wiring, signer installation, wallet-change notification, lifecycle shutdown
-/// (`stop`), and `submitoracleresponse` handling. The engine's operational
-/// status, dedup and queue metrics stay on [`EngineService`], which owns those
-/// loops.
+/// (`stop`), status and `submitoracleresponse` handling.
 pub struct OracleService {
+    account: Option<neo_primitives::UInt160>,
+    committing: Arc<AtomicBool>,
     inner: Arc<
         EngineService<
             CoreSnapshotFactory,
@@ -63,12 +68,58 @@ impl OracleService {
     ) -> Result<Self, OracleServiceError> {
         let snapshots = Arc::new(CoreSnapshotFactory::new(system.clone()));
         let tx_builder = Arc::new(CoreResponseTxBuilder::new(system.clone()));
-        let relay = Arc::new(CoreTxRelay::new(system));
+        let host = Arc::downgrade(&system);
+        let committing = Arc::new(AtomicBool::new(false));
+        let pending = committing.clone();
+        let (replies, admissions) = crate::service::Admissions::channel();
+        let relay = Arc::new(CoreTxRelay::new(system, replies));
         let verifier = Arc::new(CoreSignatureVerifier);
-        let inner = Arc::new(EngineService::new(
-            settings, snapshots, tx_builder, relay, verifier,
-        )?);
-        Ok(Self { inner })
+        let inner = Arc::new(
+            EngineService::new(settings, snapshots, tx_builder, relay, verifier)?
+                .with_signing_tip(move |height| {
+                    !pending.load(Ordering::Acquire)
+                        && host
+                            .upgrade()
+                            .is_some_and(|s| s.signing_tip_is_current(height))
+                })
+                .with_admissions(admissions),
+        );
+        Ok(Self {
+            inner,
+            committing,
+            account: None,
+        })
+    }
+
+    /// Restrict all subsequent wallet selections to one operator identity.
+    #[must_use]
+    pub fn with_account(mut self, account: neo_primitives::UInt160) -> Self {
+        self.account = Some(account);
+        self
+    }
+
+    /// True while the underlying designated Oracle worker is running.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.inner.is_running()
+    }
+
+    /// Both Oracle workers are live. This does not imply signing readiness.
+    #[must_use]
+    pub fn workers_running(&self) -> bool {
+        self.inner.workers_running()
+    }
+
+    /// Checks the current signer, wallet account and both workers for this designation.
+    #[must_use]
+    pub fn ready_for(&self, designated: &[ECPoint]) -> bool {
+        self.inner.ready_for(designated)
+    }
+
+    /// Process-local signature exchange and relay activity, without request data.
+    #[must_use]
+    pub fn progress(&self) -> crate::service::OracleProgress {
+        self.inner.progress()
     }
 
     /// Wires the service's weak self-reference (call once after `Arc`-ing).
@@ -98,8 +149,9 @@ impl OracleService {
     /// Notifies the Oracle service of the currently active node wallet,
     /// starting or stopping background processing according to settings.
     pub fn on_wallet_changed(&self, wallet: Option<Arc<dyn Wallet>>) {
-        self.inner
-            .handle_wallet_changed(wallet.map(|w| Arc::new(CoreOracleWallet::new(w))));
+        self.inner.handle_wallet_changed(
+            wallet.map(|w| Arc::new(CoreOracleWallet::new(w, self.account))),
+        );
     }
 
     /// Returns the current lifecycle status of the underlying Oracle engine.
@@ -141,6 +193,10 @@ impl OracleService {
 }
 
 impl neo_system::events::handlers::CommittingHandler for OracleService {
+    fn needs_execution_receipts(&self) -> bool {
+        false
+    }
+
     fn blockchain_committing_handler(
         &self,
         system: Option<&NeoSystem>,
@@ -151,18 +207,53 @@ impl neo_system::events::handlers::CommittingHandler for OracleService {
         let Some(system) = system else {
             return;
         };
+        // This hook can be registered before the post-commit hook and wallet.
+        if !self.is_running() || system.settings().network != self.inner.settings().network {
+            return;
+        }
+        // A catch-up retry may run before the next commit or rollback.
+        // Do not resume from the old store during a pending revocation.
+        self.committing.store(true, Ordering::Release);
         // Inspect the committing snapshot directly (before Step 13 commits it to
         // the backing store), matching C# `OracleService.Blockchain_Committing_Handler`.
         let committing_snapshot = CoreSnapshot::new(snapshot.clone(), system.settings().clone());
         self.inner
             .handle_committing_with_snapshot(system.settings().network, &committing_snapshot);
     }
+
+    fn blockchain_rollback_handler(
+        &self,
+        _system: Option<&NeoSystem>,
+        _block: &neo_protocol::payloads::Block,
+        _snapshot: &neo_storage::persistence::PersistenceDataCache,
+    ) -> neo_system::events::handlers::CoreResult<()> {
+        self.committing.store(false, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl neo_system::events::handlers::CommittedHandler for OracleService {
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        false
+    }
+
+    fn blockchain_committed_handler(
+        &self,
+        system: Option<&NeoSystem>,
+        _block: &neo_protocol::payloads::Block,
+    ) {
+        self.committing.store(false, Ordering::Release);
+        if let Some(system) = system
+            && system.signing_tip_is_current(system.current_block_index())
+        {
+            self.inner.handle_committed(system.settings().network);
+        }
+    }
 }
 
 impl neo_system::events::handlers::WalletChangedHandler for OracleService {
     fn wallet_provider_wallet_changed_handler(&self, wallet: Option<Arc<dyn Wallet>>) {
-        self.inner
-            .handle_wallet_changed(wallet.map(|wallet| Arc::new(CoreOracleWallet::new(wallet))));
+        self.on_wallet_changed(wallet);
     }
 }
 

@@ -202,7 +202,8 @@ pub trait ResponseTxBuilder: Send + Sync {
 pub trait TxRelay: Send + Sync {
     /// Attempts to relay a transaction to the network.
     ///
-    /// Returns true if the transaction was accepted for relay.
+    /// Success means the local relay accepted the submission. The node may
+    /// still reject the transaction during ordinary admission checks.
     fn relay_transaction(&self, tx: Transaction) -> Result<(), OracleServiceError>;
 }
 

@@ -90,9 +90,9 @@ impl OracleSnapshot for CoreSnapshot {
     }
 
     fn designated_oracles(&self, height: u32) -> Result<Vec<ECPoint>, OracleServiceError> {
-        Ok(RoleManagement::new()
+        RoleManagement::new()
             .get_designated_by_role_at(&self.data_cache, Role::Oracle, height)
-            .unwrap_or_default())
+            .map_err(|err| OracleServiceError::Processing(err.to_string()))
     }
 
     fn get_request(&self, request_id: u64) -> Result<Option<OracleRequest>, OracleServiceError> {
@@ -156,12 +156,16 @@ impl OracleSnapshot for CoreSnapshot {
 /// Snapshot factory adapter: mirrors the reference `snapshot_cache` helper
 /// (`system.store().snapshot()` → `StoreCache::new_from_snapshot` → `PersistenceDataCache`).
 pub(crate) struct CoreSnapshotFactory {
-    system: Arc<NeoSystem>,
+    store: Arc<dyn neo_storage::persistence::Store>,
+    settings: Arc<ProtocolSettings>,
 }
 
 impl CoreSnapshotFactory {
     pub(crate) fn new(system: Arc<NeoSystem>) -> Self {
-        Self { system }
+        Self {
+            store: system.store(),
+            settings: system.settings_arc(),
+        }
     }
 }
 
@@ -169,11 +173,11 @@ impl SnapshotFactory for CoreSnapshotFactory {
     type Snapshot = CoreSnapshot;
 
     fn snapshot(&self) -> Self::Snapshot {
-        let snapshot = self.system.store().snapshot();
+        let snapshot = self.store.snapshot();
         let store_cache = StoreCache::new_from_snapshot(snapshot);
         CoreSnapshot::new(
             store_cache.data_cache().clone(),
-            self.system.settings().clone(),
+            self.settings.as_ref().clone(),
         )
     }
 }
@@ -183,11 +187,12 @@ impl SnapshotFactory for CoreSnapshotFactory {
 /// account, and only unlocked accounts that hold a key are returned.
 pub(crate) struct CoreOracleWallet {
     wallet: Arc<dyn Wallet>,
+    account: Option<UInt160>,
 }
 
 impl CoreOracleWallet {
-    pub(crate) fn new(wallet: Arc<dyn Wallet>) -> Self {
-        Self { wallet }
+    pub(crate) fn new(wallet: Arc<dyn Wallet>, account: Option<UInt160>) -> Self {
+        Self { wallet, account }
     }
 }
 
@@ -197,6 +202,9 @@ impl OracleWallet for CoreOracleWallet {
             .iter()
             .filter_map(|oracle| {
                 let script_hash = Contract::create_signature_contract(oracle.clone()).script_hash();
+                if self.account.is_some_and(|key| key != script_hash) {
+                    return None;
+                }
                 self.wallet.get_account(&script_hash).and_then(|account| {
                     (!account.is_locked() && account.has_key())
                         .then(|| (script_hash, oracle.clone()))
@@ -206,6 +214,9 @@ impl OracleWallet for CoreOracleWallet {
     }
 
     fn oracle_key(&self, account: &UInt160) -> Option<neo_wallets::KeyPair> {
+        if self.account.is_some_and(|key| key != *account) {
+            return None;
+        }
         self.wallet
             .get_account(account)
             .and_then(|account| (!account.is_locked()).then(|| account.get_key()).flatten())
@@ -294,12 +305,14 @@ fn core_snapshot(snapshot: &dyn OracleSnapshot) -> Result<&CoreSnapshot, OracleS
 /// downgrades are implemented once in `crate::create_response_tx`; this
 /// adapter only supplies the snapshot, native-contract and engine ports.
 pub(crate) struct CoreResponseTxBuilder {
-    system: Arc<NeoSystem>,
+    settings: Arc<ProtocolSettings>,
 }
 
 impl CoreResponseTxBuilder {
     pub(crate) fn new(system: Arc<NeoSystem>) -> Self {
-        Self { system }
+        Self {
+            settings: system.settings_arc(),
+        }
     }
 
     /// Downcasts the opaque [`OracleSnapshot`] to this host's snapshot adapter.
@@ -337,7 +350,7 @@ impl ResponseTxHost for CoreResponseTxBuilder {
             Some(Arc::new(tx.clone())),
             Arc::new(host_snapshot.data_cache().clone()),
             None,
-            self.system.settings_arc(),
+            self.settings.clone(),
             Helper::MAX_VERIFICATION_GAS,
             None,
             // Production oracle verification must observe real chain state and
@@ -389,21 +402,38 @@ impl ResponseTxBuilder for CoreResponseTxBuilder {
 
 /// Relay adapter: submits through the transaction router's preverify queue.
 pub(crate) struct CoreTxRelay {
-    system: Arc<NeoSystem>,
+    // A running system owns its OracleService. Do not create a cycle that
+    // can retain an unlocked wallet and its signing journal across shutdown.
+    system: std::sync::Weak<NeoSystem>,
+    replies: tokio::sync::mpsc::Sender<neo_protocol::chain_events::RelayOutcome>,
 }
 
 impl CoreTxRelay {
-    pub(crate) fn new(system: Arc<NeoSystem>) -> Self {
-        Self { system }
+    pub(crate) fn new(
+        system: Arc<NeoSystem>,
+        replies: tokio::sync::mpsc::Sender<neo_protocol::chain_events::RelayOutcome>,
+    ) -> Self {
+        Self {
+            system: Arc::downgrade(&system),
+            replies,
+        }
     }
 }
 
 impl TxRelay for CoreTxRelay {
     fn relay_transaction(&self, tx: Transaction) -> Result<(), OracleServiceError> {
         self.system
+            .upgrade()
+            .ok_or_else(|| OracleServiceError::Processing("Oracle host has stopped".into()))?
             .tx_router_actor()
-            .try_enqueue_preverify(tx, true)
-            .map_err(|error| OracleServiceError::Processing(error.clone()))
+            .try_enqueue_preverify_from(
+                tx,
+                true,
+                Some(neo_execution::ledger::RelayReply::Channel(
+                    self.replies.clone(),
+                )),
+            )
+            .map_err(OracleServiceError::Processing)
     }
 }
 
@@ -450,6 +480,24 @@ mod tests {
         snapshot
             .exec_fee_factor_with_decimals()
             .expect("empty store fee factor");
+    }
+
+    #[test]
+    fn only_absent_oracle_designations_are_empty() {
+        use neo_execution::NativeContract;
+        let cache = PersistenceDataCache::new(false);
+        let snapshot = CoreSnapshot::new(cache, ProtocolSettings::mainnet());
+        snapshot.data_cache().add(
+            StorageKey::create_with_bytes(
+                super::RoleManagement::new().id(),
+                super::Role::Oracle as u8,
+                &3u32.to_be_bytes(),
+            ),
+            StorageItem::from_bytes(vec![0xff]),
+        );
+        assert!(snapshot.designated_oracles(2).unwrap().is_empty());
+        assert!(snapshot.designated_oracles(3).is_err());
+        assert!(snapshot.designated_oracles(4).is_err());
     }
 
     #[test]

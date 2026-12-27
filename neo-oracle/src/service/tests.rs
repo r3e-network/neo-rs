@@ -321,5 +321,6 @@ fn build_oracle_tx(oracle_nodes: &[ECPoint], valid_until_block: u32, nonce: u32)
     tx
 }
 
+mod handover;
 mod part_1;
 mod part_2;

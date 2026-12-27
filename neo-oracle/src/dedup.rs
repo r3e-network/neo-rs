@@ -124,6 +124,11 @@ where
         });
     }
 
+    /// Retire an incomplete response when its worker is cancelled.
+    pub(crate) fn remove(&mut self, key: &T) {
+        self.entries.remove(key);
+    }
+
     /// Returns the number of entries in the set.
     pub fn len(&self) -> usize {
         self.entries.len()

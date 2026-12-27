@@ -14,8 +14,11 @@
 //! port traits in [`crate::ports`], so this crate stays free of host-node
 //! coupling while preserving the reference behaviour exactly.
 
+mod admission;
+mod assignment;
 mod handlers;
 mod lifecycle;
+mod peers;
 mod pending_journal;
 mod processing;
 mod transactions;
@@ -31,6 +34,8 @@ pub(crate) use crate::ports::{
     SnapshotFactory, TxRelay,
 };
 pub(crate) use crate::settings::OracleServiceSettings;
+pub(crate) use admission::Admissions;
+pub use peers::OracleProgress;
 
 use crate::dedup::OracleDedupState;
 use crate::https::OracleHttpsProtocol;
@@ -63,7 +68,7 @@ pub const MAX_TASK_PENDING_TIME: Duration = Duration::from_secs(12 * 60 * 60);
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OracleStatus {
-    /// Created but never started.
+    /// Waiting for an eligible wallet or the next on-chain designation.
     Unstarted,
     /// Currently processing oracle requests.
     Running,
@@ -128,10 +133,18 @@ where
     finished_cache: Mutex<ExpiringSet<u64>>,
     dedup: Mutex<OracleDedupState>,
     cancel: AtomicBool,
+    generation: AtomicU64,
+    assignment: RwLock<Vec<ECPoint>>,
+    signing_tip: Option<Box<dyn Fn(u32) -> bool + Send + Sync>>,
+    activation_task: Mutex<Option<JoinHandle<()>>>,
     lifecycle_lock: Mutex<()>,
+    // Commit observers may run on a persistence worker outside a Tokio task.
+    runtime: Option<tokio::runtime::Handle>,
     request_task: Mutex<Option<JoinHandle<()>>>,
     timer_task: Mutex<Option<JoinHandle<()>>>,
     counter: AtomicU64,
+    coordination: Arc<peers::Coordination>,
+    admissions: Option<Mutex<Admissions>>,
     https: OracleHttpsProtocol,
     neofs: OracleNeoFsProtocol,
 }
@@ -260,6 +273,22 @@ where
     /// Gets the current in-flight request count (for monitoring).
     pub fn in_flight_count(&self) -> usize {
         self.dedup.lock().in_flight.len()
+    }
+
+    /// Report exchange counters and queue depths without disclosing request data.
+    #[must_use]
+    pub fn progress(&self) -> OracleProgress {
+        let in_flight = self.in_flight_count();
+        let pending = self.pending_queue_size();
+        // Read the enqueue count and its replies under the same lock.
+        let mut admissions = self.admissions.as_ref().map(|state| state.lock());
+        let report = self
+            .coordination
+            .progress(self.settings.nodes.len(), in_flight, pending);
+        match admissions.as_mut() {
+            Some(admissions) => admissions.snapshot(report),
+            None => report,
+        }
     }
 
     /// Signs `payload` through the injected signer port.

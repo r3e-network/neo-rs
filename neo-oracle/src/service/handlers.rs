@@ -22,87 +22,90 @@ where
     R: TxRelay + Send + Sync + 'static,
     V: SignatureVerifier + Send + Sync + 'static,
 {
-    /// Committing-handler hook (parity with C# `CommittingHandler`).
-    ///
-    /// The host node calls this once per block commit, passing its own network
-    /// magic so the service can ignore commits from a foreign network.
+    /// Existing integrations that supply only a network id read the store view.
     pub fn handle_committing(&self, system_network: u32) {
-        self.handle_committing_inner(system_network, None);
+        if system_network != self.settings.network {
+            return;
+        }
+        if self.is_running() {
+            self.handle_committing_with_snapshot(system_network, &self.snapshots.snapshot());
+            if !self.is_running() {
+                return;
+            }
+        }
+        self.handle_committed(system_network);
     }
 
-    /// Committing-handler hook inspecting the caller-supplied committing `snapshot`
-    /// (matching C# `OracleService.Blockchain_Committing_Handler`, which queries
-    /// the in-progress committing `DataCache` before store commit).
+    /// A pending revocation stops work immediately. Never launch a new worker
+    /// from an uncommitted designation whose persistence could still fail.
     pub fn handle_committing_with_snapshot(
         &self,
         system_network: u32,
         snapshot: &dyn OracleSnapshot,
     ) {
-        self.handle_committing_inner(system_network, Some(snapshot));
+        if system_network != self.settings.network || !self.is_running() {
+            return;
+        }
+        let _lifecycle = self.lifecycle_lock.lock();
+        if !self.is_running() {
+            return;
+        }
+        let eligible = snapshot
+            .ledger_height()
+            .and_then(|height| snapshot.designated_oracles(height))
+            .is_ok_and(|oracles| {
+                !oracles.is_empty()
+                    && self
+                        .wallet
+                        .read()
+                        .as_ref()
+                        .is_some_and(|wallet| wallet.has_oracle_account(&oracles))
+            });
+        if !eligible {
+            self.stop_locked(self.settings.auto_start);
+        }
     }
 
-    fn handle_committing_inner(&self, system_network: u32, snapshot: Option<&dyn OracleSnapshot>) {
+    /// Reconcile only against committed assignments, including a rotation
+    /// that keeps this wallet but changes its co-signers.
+    pub fn handle_committed(&self, system_network: u32) {
         if system_network != self.settings.network {
             return;
         }
-
-        if self.settings.auto_start
-            && self.status() == OracleStatus::Unstarted
-            && let Some(wallet) = self.wallet.read().clone()
-            && let Some(service) = self.self_ref.read().upgrade()
+        let _lifecycle = self.lifecycle_lock.lock();
+        if self.is_running()
+            || (self.settings.auto_start && self.status() == OracleStatus::Unstarted)
         {
-            service.start(wallet);
-        }
-
-        if self.status() != OracleStatus::Running {
-            return;
-        }
-
-        let owned_snapshot;
-        let active_snapshot = match snapshot {
-            Some(s) => s,
-            None => {
-                owned_snapshot = self.snapshots.snapshot();
-                &owned_snapshot
-            }
-        };
-        let Ok(height) = active_snapshot.ledger_height() else {
-            self.stop();
-            return;
-        };
-        let oracles = active_snapshot
-            .designated_oracles(height)
-            .unwrap_or_default();
-        if oracles.is_empty() {
-            self.stop();
-            return;
-        }
-
-        // Resolve the membership verdict before taking the write lock in `stop`,
-        // which would otherwise deadlock against the read guard.
-        let has_oracle_account = self
-            .wallet
-            .read()
-            .as_ref()
-            .is_some_and(|wallet| wallet.has_oracle_account(&oracles));
-        if !has_oracle_account {
-            self.stop();
+            self.try_activate_locked();
         }
     }
 
-    /// Wallet-changed hook (parity with C# `WalletChangedHandler`).
-    pub fn handle_wallet_changed(&self, wallet: Option<Arc<W>>) {
-        (*self.wallet.write()).clone_from(&wallet);
-        if !self.settings.auto_start {
-            return;
-        }
-        match wallet {
-            Some(wallet) => {
-                if let Some(service) = self.self_ref.read().upgrade() {
-                    service.start(wallet);
-                }
+    fn try_activate_locked(&self) {
+        // Drop the read guard before start_locked updates the bound wallet.
+        let wallet = self.wallet.read().clone();
+        if let (Some(wallet), Some(service)) = (wallet, self.self_ref.read().upgrade()) {
+            if self.settings.auto_start {
+                service.ensure_activation_task_locked();
             }
-            None => self.stop(),
+            service.start_locked(wallet);
+        }
+    }
+
+    /// Wallet replacements and block notifications take the same lifecycle lock.
+    pub fn handle_wallet_changed(&self, wallet: Option<Arc<W>>) {
+        let _lifecycle = self.lifecycle_lock.lock();
+        if self.is_running() || wallet.is_none() {
+            self.stop_locked(false);
+        }
+        if wallet.is_some() {
+            *self.wallet.write() = wallet;
+            if self.settings.auto_start {
+                self.status.store(
+                    OracleStatus::Unstarted.as_u8(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                self.try_activate_locked();
+            }
         }
     }
 }

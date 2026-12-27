@@ -211,6 +211,91 @@ fn add_response_tx_sign_stores_expired_primary_and_relays_backup_tx() {
 }
 
 #[test]
+fn retry_one_local_failure_only_for_the_still_authorized_request() {
+    use neo_primitives::{InventoryType, VerifyResult};
+    use neo_protocol::{chain_events::RelayOutcome, payloads::TransactionAttribute};
+    for (scenario, result, retry) in [
+        ("local", VerifyResult::LocalFailure, true),
+        ("policy", VerifyResult::PolicyFail, false),
+        ("invalid", VerifyResult::Invalid, false),
+        ("duplicate", VerifyResult::AlreadyInPool, false),
+        ("received", VerifyResult::Succeed, false),
+        ("stopped", VerifyResult::LocalFailure, false),
+        ("expired", VerifyResult::LocalFailure, false),
+        ("fulfilled", VerifyResult::LocalFailure, false),
+        ("replacement", VerifyResult::LocalFailure, false),
+        ("no_wallet", VerifyResult::LocalFailure, false),
+    ] {
+        let key = sample_point(1);
+        let original = TestSnapshot {
+            height: 2,
+            oracles: vec![key.clone()],
+            requests: BTreeMap::from([(7, sample_request(7, "test:local"))]),
+            ..Default::default()
+        };
+        let mut current = original.clone();
+        match scenario {
+            "expired" => current.height = 10,
+            "fulfilled" => current.requests.clear(),
+            "replacement" => current.oracles.push(sample_point(2)),
+            _ => {}
+        }
+        let (replies, admissions) = Admissions::channel();
+        let relay = Arc::new(TestRelay::default());
+        let svc = service(test_settings(true), current, relay.clone()).with_admissions(admissions);
+        let signer = RecordingSigner::new(Vec::new());
+        svc.set_signer(Some(signer.clone()));
+        if scenario != "no_wallet" {
+            svc.set_wallet(Some(Arc::new(TestWallet {
+                accounts: vec![(UInt160::zero(), key.clone())],
+            })));
+        }
+        svc.status
+            .store(OracleStatus::Running.as_u8(), Ordering::SeqCst);
+        let mut tx = build_oracle_tx(&original.oracles, 10, 42);
+        tx.set_attributes(vec![TransactionAttribute::oracle_response(7)]);
+        let data = neo_protocol::get_sign_data_vec(&tx, TEST_NETWORK).unwrap();
+        let signature = Secp256r1Crypto::sign(&data, &oracle_priv_key(1)).unwrap();
+        let signs = BTreeMap::from([(key, signature.to_vec())]);
+        assert!(svc.check_tx_sign(&original, &tx, &signs));
+        let send = |result| {
+            replies
+                .try_send(RelayOutcome {
+                    inventory_type: InventoryType::Transaction,
+                    hash: tx.hash(),
+                    block_index: None,
+                    result,
+                })
+                .unwrap();
+        };
+        svc.retry_local_failures();
+        assert_eq!(svc.progress().unconfirmed, 1);
+        send(result);
+        // A health read can consume the reply before the next scan.
+        assert_eq!(svc.progress().unconfirmed, 0);
+        if scenario == "stopped" {
+            svc.stop();
+        }
+        svc.retry_local_failures();
+        if retry {
+            send(VerifyResult::LocalFailure);
+            svc.retry_local_failures();
+        }
+        let sent = relay.relayed.lock().unwrap();
+        assert_eq!(sent.len(), 1 + usize::from(retry), "{scenario}");
+        if retry {
+            assert_eq!(
+                sent[0].try_to_bytes().unwrap(),
+                sent[1].try_to_bytes().unwrap()
+            );
+            assert_eq!(svc.progress().not_admitted, 2);
+        }
+        assert_eq!(svc.progress().retries_queued, u64::from(retry));
+        assert_eq!(signer.call_count.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
 fn check_tx_sign_ignores_non_designated_oracle_signatures() {
     let designated: Vec<ECPoint> = (1..=4).map(sample_point).collect();
     let outsider = sample_point(99);
@@ -243,6 +328,7 @@ fn check_tx_sign_ignores_non_designated_oracle_signatures() {
     );
 
     assert!(!svc.check_tx_sign(&snapshot, &tx, &signs));
+    assert_eq!(svc.progress().relay_queued, 0);
     assert!(relay.relayed.lock().expect("relay lock").is_empty());
 
     // Adding the 3rd designated signature meets threshold and relays.
@@ -253,6 +339,7 @@ fn check_tx_sign_ignores_non_designated_oracle_signatures() {
             .to_vec(),
     );
     assert!(svc.check_tx_sign(&snapshot, &tx, &signs));
+    assert_eq!(svc.progress().relay_queued, 1);
     assert_eq!(relay.relayed.lock().expect("relay lock").len(), 1);
 }
 
@@ -439,4 +526,59 @@ fn enable_pending_journal_recovers_unresolved_transaction_across_restart() {
     drop(reopened);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn auto_start_retries_only_committed_designations_and_respects_explicit_stops() {
+    let key = sample_point(1);
+    let mut settings = test_settings(false);
+    settings.auto_start = true;
+    let designated = TestSnapshot {
+        oracles: vec![key.clone()],
+        ..Default::default()
+    };
+    let svc = Arc::new(service(
+        settings,
+        designated.clone(),
+        Arc::new(TestRelay::default()),
+    ));
+    svc.set_self_ref();
+    let wallet = Arc::new(TestWallet {
+        accounts: vec![(UInt160::zero(), key)],
+    });
+    svc.handle_wallet_changed(Some(wallet.clone()));
+    assert!(svc.is_running());
+    assert!(!svc.ready_for(&designated.oracles));
+    svc.set_signer(Some(RecordingSigner::new(vec![0x42; 64])));
+    assert!(svc.ready_for(&designated.oracles));
+    let revoked = TestSnapshot {
+        oracles: vec![sample_point(2)],
+        ..Default::default()
+    };
+    assert!(!svc.ready_for(&revoked.oracles));
+    svc.handle_committing_with_snapshot(TEST_NETWORK + 1, &revoked);
+    assert!(svc.is_running());
+    svc.handle_committing_with_snapshot(TEST_NETWORK, &revoked);
+    assert!(!svc.is_running());
+    // Model the old worker observing cancellation on a different executor
+    // thread after the lifecycle callback has recorded a suspension.
+    svc.clone().process_requests_loop(svc.generation()).await;
+    assert_eq!(svc.status(), OracleStatus::Unstarted);
+    svc.handle_committing_with_snapshot(TEST_NETWORK, &designated);
+    svc.handle_committed(TEST_NETWORK + 1);
+    assert!(!svc.is_running());
+    // A real database commit may complete on a non-Tokio worker.
+    let worker = svc.clone();
+    std::thread::spawn(move || worker.handle_committed(TEST_NETWORK))
+        .join()
+        .unwrap();
+    assert!(svc.is_running());
+    svc.stop();
+    svc.handle_committed(TEST_NETWORK);
+    assert_eq!(svc.status(), OracleStatus::Stopped);
+    svc.handle_wallet_changed(Some(wallet));
+    assert!(svc.is_running());
+    svc.handle_wallet_changed(None);
+    svc.handle_committed(TEST_NETWORK);
+    assert_eq!(svc.status(), OracleStatus::Stopped);
 }

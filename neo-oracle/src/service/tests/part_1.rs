@@ -202,11 +202,25 @@ async fn send_response_signature_signs_the_canonical_submission_message() {
     let public_key = sample_point(0x07);
     let tx_sign = vec![0xAA; 64];
 
-    let handle = service
-        .send_response_signature(request_id, tx_sign.clone(), account, public_key.clone())
+    let mut broadcasts = tokio::task::JoinSet::new();
+    let proof = service
+        .sign_submission(
+            service.generation(),
+            request_id,
+            &tx_sign,
+            account,
+            &public_key,
+        )
         .await
-        .expect("submission task");
-    handle.await.expect("submission broadcast");
+        .expect("submission proof");
+    service.broadcast_signature(
+        &mut broadcasts,
+        request_id,
+        tx_sign.clone(),
+        public_key.clone(),
+        proof,
+    );
+    assert!(broadcasts.is_empty(), "no outbound peers configured");
 
     let mut message = Vec::new();
     message.extend_from_slice(public_key.as_bytes());
@@ -399,4 +413,214 @@ fn prepare_request_dedup_marks_url_only_after_skip_checks() {
         dispatched.push(id);
     }
     assert_eq!(dispatched, vec![2]);
+}
+
+// The URL lookup uses a fresh snapshot after the initial request scan.
+pub(super) struct RetrySnapshots {
+    pub(super) initial: Mutex<Option<TestSnapshot>>,
+    pub(super) current: Mutex<TestSnapshot>,
+}
+
+impl SnapshotFactory for RetrySnapshots {
+    type Snapshot = TestSnapshot;
+
+    fn snapshot(&self) -> TestSnapshot {
+        self.initial
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| self.current.lock().unwrap().clone())
+    }
+}
+
+pub(super) struct RetryBuilder {
+    pub(super) fail_first: std::sync::atomic::AtomicBool,
+}
+
+impl ResponseTxBuilder for RetryBuilder {
+    fn build_response_tx(
+        &self,
+        _snapshot: &dyn OracleSnapshot,
+        _request: &OracleRequest,
+        id: u64,
+        code: OracleResponseCode,
+        _result: Vec<u8>,
+        oracles: &[ECPoint],
+        _network: u32,
+        _use_current_height: bool,
+    ) -> Result<(Transaction, OracleResponseCode), OracleServiceError> {
+        if self.fail_first.swap(false, Ordering::SeqCst) {
+            return Err(OracleServiceError::Processing("retry this item".into()));
+        }
+        Ok((build_oracle_tx(oracles, 100, id as u32), code))
+    }
+}
+
+pub(super) struct RetrySigner;
+
+#[async_trait]
+impl OracleSigner for RetrySigner {
+    async fn sign_payload(
+        &self,
+        _operation_id: String,
+        _account: UInt160,
+        payload: Vec<u8>,
+        _protocol: &str,
+        _fields: BTreeMap<String, String>,
+    ) -> Result<Vec<u8>, OracleServiceError> {
+        Ok(Secp256r1Crypto::sign(&payload, &oracle_priv_key(1))
+            .unwrap()
+            .to_vec())
+    }
+}
+
+async fn check_url_batch_retry(empty_lookup: bool) {
+    let key = sample_point(1);
+    let mut snapshot = TestSnapshot {
+        height: 10,
+        oracles: vec![key.clone()],
+        tx_block_index: Some(9),
+        ..Default::default()
+    };
+    let url = "unsupported://127.0.0.1/retry";
+    snapshot.requests.insert(0, sample_request(0, url));
+    if !empty_lookup {
+        snapshot.requests.insert(1, sample_request(1, url));
+    }
+    let mut lookup = snapshot.clone();
+    if empty_lookup {
+        lookup.requests.clear();
+    }
+    let snapshots = Arc::new(RetrySnapshots {
+        initial: Mutex::new(Some(snapshot.clone())),
+        current: Mutex::new(lookup),
+    });
+    let relay = Arc::new(TestRelay::default());
+    let svc = Arc::new(
+        OracleService::new(
+            test_settings(true),
+            snapshots.clone(),
+            Arc::new(RetryBuilder {
+                fail_first: (!empty_lookup).into(),
+            }),
+            relay.clone(),
+            Arc::new(TestVerifier),
+        )
+        .unwrap(),
+    );
+    svc.set_signer(Some(Arc::new(RetrySigner)));
+    svc.set_wallet(Some(Arc::new(TestWallet {
+        accounts: vec![(UInt160::zero(), key)],
+    })));
+    let relayed = || {
+        relay
+            .relayed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Transaction::nonce)
+            .collect::<Vec<_>>()
+    };
+    let worker = tokio::spawn(svc.clone().process_requests_loop(svc.generation()));
+    // The clock is paused. Finish one scan before the next 500 ms wakeup.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut expected = if empty_lookup { vec![] } else { vec![1] };
+    assert_eq!(relayed(), expected);
+    assert_eq!(svc.in_flight_count(), 0);
+    assert_eq!(svc.dedup_cache_size(), expected.len());
+
+    *snapshots.current.lock().unwrap() = snapshot;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    expected.push(0);
+    assert_eq!(relayed(), expected, "only the missed item should retry");
+    assert_eq!(svc.in_flight_count(), 0);
+    assert_eq!(svc.dedup_cache_size(), expected.len());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        relayed(),
+        expected,
+        "completed items must stay deduplicated"
+    );
+    worker.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_url_retries_failed_lead_without_repeating_successful_sibling() {
+    check_url_batch_retry(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_url_lookup_releases_lead_for_the_next_scan() {
+    check_url_batch_retry(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_scans_back_off_and_keep_pending_work_until_a_successful_empty_scan() {
+    use crate::host_adapters::CoreSnapshot;
+    use crate::service::pending_journal::{PendingOracleJournal, PendingOracleRecord};
+    use neo_execution::{NativeContract, OracleContract};
+    use neo_storage::{StorageItem, StorageKey, persistence::PersistenceDataCache};
+
+    #[derive(Default)]
+    struct Scans(AtomicUsize);
+
+    impl SnapshotFactory for Scans {
+        type Snapshot = CoreSnapshot;
+
+        fn snapshot(&self) -> Self::Snapshot {
+            let cache = PersistenceDataCache::new(false);
+            if self.0.fetch_add(1, Ordering::SeqCst) < 6 {
+                // Native Oracle PREFIX_REQUEST with a truncated record.
+                let key = StorageKey::create_with_bytes(
+                    OracleContract::new().id(),
+                    0x07,
+                    &42u64.to_be_bytes(),
+                );
+                cache.add(key, StorageItem::from_bytes(vec![0]));
+            }
+            CoreSnapshot::new(cache, ProtocolSettings::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.jsonl");
+    PendingOracleJournal::open(&path)
+        .unwrap()
+        .record(PendingOracleRecord {
+            request_id: 42,
+            url: "unsupported://127.0.0.1/retry".into(),
+            tx_bytes: build_oracle_tx(&[sample_point(1)], 100, 42).to_bytes(),
+        })
+        .unwrap();
+    let scans = Arc::new(Scans::default());
+    let svc = Arc::new(
+        OracleService::<_, TestWallet, RecordingSigner, _, _, _>::new(
+            test_settings(true),
+            scans.clone(),
+            Arc::new(TestTxBuilder),
+            Arc::new(TestRelay::default()),
+            Arc::new(TestVerifier),
+        )
+        .unwrap(),
+    );
+    assert_eq!(svc.enable_pending_journal(&path).unwrap(), 1);
+    *svc.request_task.lock() = Some(tokio::spawn(
+        svc.clone().process_requests_loop(svc.generation()),
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for (i, delay) in [500, 1000, 2000, 4000, 8000, 8000].into_iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(delay - 200)).await;
+        assert_eq!(scans.0.load(Ordering::SeqCst), i + 1);
+        assert_eq!(svc.pending_queue_size(), 1);
+        assert_eq!(svc.pending_journal_count(), 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(scans.0.load(Ordering::SeqCst), 7);
+    assert_eq!(svc.pending_queue_size(), 0);
+    assert_eq!(svc.pending_journal_count(), 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(scans.0.load(Ordering::SeqCst), 8);
+    svc.stop();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(scans.0.load(Ordering::SeqCst), 8);
 }

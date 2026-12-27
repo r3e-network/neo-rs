@@ -3,8 +3,8 @@
 //! Mirrors the reference implementation's `service/processing/*`.
 
 use super::{
-    MAX_URL_LENGTH, OracleService, OracleServiceError, OracleSigner, OracleSnapshot, OracleStatus,
-    OracleWallet, REFRESH_INTERVAL, ResponseTxBuilder, SignatureVerifier, SnapshotFactory, TxRelay,
+    MAX_URL_LENGTH, OracleService, OracleServiceError, OracleSigner, OracleSnapshot, OracleWallet,
+    REFRESH_INTERVAL, ResponseTxBuilder, SignatureVerifier, SnapshotFactory, TxRelay,
 };
 use crate::filter::filter_json;
 use crate::request::OracleRequest;
@@ -16,22 +16,30 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
+use tokio::task::JoinSet;
 
-struct InFlightCleanupGuard<'a>(
-    &'a parking_lot::Mutex<crate::dedup::OracleDedupState>,
-    Option<u64>,
-);
-
-impl InFlightCleanupGuard<'_> {
-    fn disarm(&mut self) {
-        self.1 = None;
+async fn finish_broadcasts(mut broadcasts: JoinSet<()>) {
+    while let Some(result) = broadcasts.join_next().await {
+        if let Err(error) = result {
+            tracing::warn!(target: "neo::oracle", %error, "Oracle submission task stopped");
+        }
     }
+}
+
+struct InFlightCleanupGuard<'a> {
+    dedup: &'a parking_lot::Mutex<crate::dedup::OracleDedupState>,
+    generation: &'a std::sync::atomic::AtomicU64,
+    expected: u64,
+    request: Option<u64>,
 }
 
 impl Drop for InFlightCleanupGuard<'_> {
     fn drop(&mut self) {
-        if let Some(request_id) = self.1.take() {
-            self.0.lock().cleanup_in_flight(request_id);
+        if let Some(request_id) = self.request {
+            let mut dedup = self.dedup.lock();
+            if self.generation.load(Ordering::SeqCst) == self.expected {
+                dedup.cleanup_in_flight(request_id);
+            }
         }
     }
 }
@@ -46,28 +54,70 @@ where
     R: TxRelay + Send + Sync + 'static,
     V: SignatureVerifier + Send + Sync + 'static,
 {
+    /// A peer's signature alone can create a task before we fetch the URL.
+    /// Only a locally built transaction or a finished response skips that work.
+    fn needs_response(&self, request_id: u64) -> bool {
+        if self.is_request_finished(request_id) {
+            return false;
+        }
+        self.pending_queue
+            .lock()
+            .get(&request_id)
+            .is_none_or(|task| task.tx.is_none())
+    }
+
     /// Main request processing loop.
-    pub(crate) async fn process_requests_loop(self: Arc<Self>) {
+    pub(crate) async fn process_requests_loop(self: Arc<Self>, generation: u64) {
         use futures::stream::{self, StreamExt};
 
         const MAX_CONCURRENT_ORACLE_REQUESTS: usize = 8;
+        const SCAN_INTERVAL: Duration = Duration::from_millis(500);
+        const MAX_SCAN_RETRY: Duration = Duration::from_secs(8);
 
-        while !self.cancel.load(Ordering::SeqCst) {
-            let requests = {
+        let mut retry_delay = SCAN_INTERVAL;
+        while self.live(generation) {
+            // Drop the snapshot before sleeping. Only a successful scan can
+            // establish that an entry should leave the queue and journal.
+            let scan = {
                 let snapshot = self.snapshots.snapshot();
-                snapshot.get_requests().unwrap_or_default()
+                self.check_assignment(generation, &snapshot, None)
+                    .and_then(|()| snapshot.get_requests())
             };
-            self.sync_pending_queue_with_requests(&requests);
+            let requests = match scan {
+                Ok(requests) => {
+                    retry_delay = SCAN_INTERVAL;
+                    requests
+                }
+                Err(OracleServiceError::Disabled) => {
+                    tokio::time::sleep(SCAN_INTERVAL).await;
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "neo::oracle",
+                        %error,
+                        retry_ms = retry_delay.as_millis(),
+                        "failed to scan oracle requests, retaining pending responses"
+                    );
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(MAX_SCAN_RETRY);
+                    continue;
+                }
+            };
+            {
+                let _lifecycle = self.lifecycle_lock.lock();
+                if !self.live(generation) {
+                    break;
+                }
+                self.sync_pending_queue_with_requests(&requests);
+            }
+            self.retry_local_failures();
 
             let mut seen_urls = HashSet::new();
             let mut dispatch = Vec::new();
             for (request_id, request) in requests {
-                if self.cancel.load(Ordering::SeqCst) {
+                if !self.live(generation) {
                     break;
-                }
-
-                if self.is_request_finished(request_id) {
-                    continue;
                 }
 
                 // Multiple pending requests sharing the same URL are resolved
@@ -75,18 +125,14 @@ where
                 // Check queue and co-URL deduplication BEFORE inserting into
                 // `dedup.in_flight` so skipped co-URL requests never leak in
                 // `in_flight` without an `InFlightCleanupGuard`.
-                let should_process = {
-                    let queue = self.pending_queue.lock();
-                    queue.get(&request_id).is_none_or(|task| task.tx.is_none())
-                };
-                if !should_process {
+                if !self.needs_response(request_id) || seen_urls.contains(&request.url) {
                     continue;
                 }
 
-                if seen_urls.contains(&request.url) {
-                    continue;
+                let _lifecycle = self.lifecycle_lock.lock();
+                if !self.live(generation) {
+                    break;
                 }
-
                 if self.settings.enable_deduplication && self.is_duplicate_request(request_id) {
                     tracing::debug!(
                         target: "neo::oracle",
@@ -107,21 +153,38 @@ where
                     .for_each_concurrent(MAX_CONCURRENT_ORACLE_REQUESTS, |(request_id, request)| {
                         let this = Arc::clone(&this);
                         async move {
-                            let mut in_flight_guard = this
-                                .settings
-                                .enable_deduplication
-                                .then(|| InFlightCleanupGuard(&this.dedup, Some(request_id)));
-                            match this.process_request(request_id, request).await {
+                            let mut in_flight_guard =
+                                this.settings
+                                    .enable_deduplication
+                                    .then(|| InFlightCleanupGuard {
+                                        dedup: &this.dedup,
+                                        generation: &this.generation,
+                                        expected: generation,
+                                        request: Some(request_id),
+                                    });
+                            match this.process_request(generation, request_id, request).await {
                                 Ok(processed_ids) => {
-                                    if let Some(guard) = in_flight_guard.as_mut() {
-                                        guard.disarm();
+                                    let _lifecycle = this.lifecycle_lock.lock();
+                                    if !this.live(generation) {
+                                        return;
+                                    }
+                                    // A URL batch may succeed for siblings only, or the
+                                    // second snapshot may no longer list this request.
+                                    // complete() releases only the IDs it receives.
+                                    if let Some(guard) = in_flight_guard.as_mut()
+                                        && processed_ids.contains(&request_id)
+                                    {
+                                        guard.request = None;
                                     }
                                     for id in processed_ids {
                                         this.mark_request_completed(id);
                                     }
                                 }
+                                Err(OracleServiceError::Disabled) => {}
                                 Err(err) => {
-                                    this.handle_error(&err);
+                                    if this.live(generation) {
+                                        this.handle_error(&err);
+                                    }
                                     drop(in_flight_guard);
                                 }
                             }
@@ -130,29 +193,29 @@ where
                     .await;
             }
 
-            if self.cancel.load(Ordering::SeqCst) {
+            if !self.live(generation) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(SCAN_INTERVAL).await;
         }
 
-        self.status
-            .store(OracleStatus::Stopped.as_u8(), Ordering::SeqCst);
+        // Cancellation may represent a suspension or wallet replacement.
+        // Only the lifecycle owner can publish the next state.
     }
 
     /// Timer loop for cache cleanup and signature resending.
-    pub(crate) async fn timer_loop(self: Arc<Self>) {
+    pub(crate) async fn timer_loop(self: Arc<Self>, generation: u64) {
         let mut interval = tokio::time::interval(REFRESH_INTERVAL);
         loop {
             interval.tick().await;
-            if self.cancel.load(Ordering::SeqCst) {
+            if !self.live(generation) {
                 break;
             }
 
             let now = SystemTime::now();
             let mut expired_requests = Vec::new();
             let mut resend = Vec::new();
-            let mut send_tasks = Vec::new();
+            let mut broadcasts = JoinSet::new();
 
             {
                 let queue = self.pending_queue.lock();
@@ -161,7 +224,7 @@ where
                     for (request_id, task) in queue.iter() {
                         if let Ok(span) = now.duration_since(task.timestamp) {
                             if span > self.settings.max_task_timeout {
-                                expired_requests.push(*request_id);
+                                expired_requests.push((*request_id, task.timestamp));
                                 continue;
                             }
                             if span > REFRESH_INTERVAL {
@@ -179,10 +242,13 @@ where
 
             for (request_id, sign, account, pubkey) in resend {
                 match self
-                    .send_response_signature(request_id, sign, account, pubkey)
+                    .sign_submission(generation, request_id, &sign, account, &pubkey)
                     .await
                 {
-                    Ok(task) => send_tasks.push(task),
+                    Ok(proof) => {
+                        self.broadcast_signature(&mut broadcasts, request_id, sign, pubkey, proof);
+                    }
+                    Err(OracleServiceError::Disabled) => break,
                     Err(error) => tracing::warn!(
                         target: "neo::oracle",
                         request_id,
@@ -191,33 +257,45 @@ where
                     ),
                 }
             }
-            if !send_tasks.is_empty() {
-                futures::future::join_all(send_tasks).await;
+            finish_broadcasts(broadcasts).await;
+            if !self.live(generation) {
+                break;
             }
 
             if !expired_requests.is_empty() {
-                {
-                    let mut queue = self.pending_queue.lock();
-                    for request_id in &expired_requests {
-                        queue.remove(request_id);
+                // Blocking work can outlive its caller. Never erase a later
+                // generation's rebuilt task or its journal entry.
+                let service = self.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _lifecycle = service.lifecycle_lock.lock();
+                    if !service.live(generation) {
+                        return;
                     }
-                }
-                let journal = self.pending_journal.read().clone();
-                if let Some(journal) = journal {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        for request_id in expired_requests {
-                            if let Err(err) = journal.remove(request_id) {
-                                tracing::warn!(
-                                    target: "neo::oracle",
-                                    request_id,
-                                    error = %err,
-                                    "failed to remove expired oracle request from journal"
-                                );
+                    let journal = service.pending_journal.read().clone();
+                    for (request_id, timestamp) in expired_requests {
+                        {
+                            let mut queue = service.pending_queue.lock();
+                            if queue
+                                .get(&request_id)
+                                .is_none_or(|task| task.timestamp != timestamp)
+                            {
+                                continue;
                             }
+                            queue.remove(&request_id);
                         }
-                    })
-                    .await;
-                }
+                        if let Some(journal) = &journal
+                            && let Err(err) = journal.remove(request_id)
+                        {
+                            tracing::warn!(
+                                target: "neo::oracle",
+                                request_id,
+                                error = %err,
+                                "failed to remove expired oracle request from journal"
+                            );
+                        }
+                    }
+                })
+                .await;
             }
 
             self.cleanup_finished_cache(now);
@@ -358,6 +436,8 @@ where
                 (|| {
                     let wallet = self.wallet.read().clone()?;
                     let snapshot = self.snapshots.snapshot();
+                    self.check_assignment(self.generation(), &snapshot, None)
+                        .ok()?;
                     let height = snapshot.ledger_height().ok()?;
                     let oracles = snapshot.designated_oracles(height).ok()?;
                     let (account, _) = wallet.oracle_accounts(&oracles).into_iter().next()?;
@@ -458,6 +538,7 @@ where
     /// network or signing `.await` points.
     pub(crate) async fn process_request(
         &self,
+        generation: u64,
         request_id: u64,
         request: OracleRequest,
     ) -> Result<Vec<u64>, OracleServiceError> {
@@ -470,6 +551,7 @@ where
 
         let initial_oracles = {
             let snapshot = self.snapshots.snapshot();
+            self.check_assignment(generation, &snapshot, None)?;
             let height = snapshot.ledger_height()?;
             snapshot
                 .designated_oracles(height)
@@ -484,6 +566,7 @@ where
         let (code, data) = self.process_url(&request.url).await;
         let (oracle_nodes, response_pairs) = {
             let snapshot = self.snapshots.snapshot();
+            self.check_assignment(generation, &snapshot, None)?;
             let height = snapshot.ledger_height()?;
             let oracle_nodes = snapshot
                 .designated_oracles(height)
@@ -499,10 +582,15 @@ where
             (oracle_nodes, pairs)
         };
 
-        let mut tasks = Vec::new();
+        let mut broadcasts = JoinSet::new();
         let mut processed_ids = Vec::with_capacity(response_pairs.len());
         for (pending_id, pending_request) in response_pairs {
-            let outcome: Result<Vec<_>, OracleServiceError> = async {
+            // A retry can see successful siblings until their responses are
+            // persisted. Do not rebuild or relay those transactions again.
+            if pending_id != request_id && !self.needs_response(pending_id) {
+                continue;
+            }
+            let outcome: Result<(), OracleServiceError> = async {
                 let (response_code, response_result) =
                     apply_oracle_filter(code, &data, pending_request.filter.as_deref(), request_id);
 
@@ -557,8 +645,8 @@ where
                 let backup_data = get_sign_data_vec(&backup_tx, self.settings.network)
                     .map_err(|error| OracleServiceError::Processing(error.to_string()))?;
 
-                let mut item_tasks = Vec::with_capacity(accounts.len());
                 for (account, oracle_pub) in accounts {
+                    self.check_assignment(generation, &self.snapshots.snapshot(), Some(&account))?;
                     let tx_sign = self
                         .sign_response_transaction(
                             pending_id,
@@ -568,6 +656,7 @@ where
                             false,
                         )
                         .await?;
+                    self.check_assignment(generation, &self.snapshots.snapshot(), Some(&account))?;
                     let backup_sign = self
                         .sign_response_transaction(
                             pending_id,
@@ -578,33 +667,38 @@ where
                         )
                         .await?;
 
-                    {
-                        let snapshot = self.snapshots.snapshot();
-                        self.add_response_tx_sign(
-                            &snapshot,
-                            pending_id,
-                            oracle_pub.clone(),
-                            tx_sign.clone(),
-                            Some(response_tx.clone()),
-                            Some(backup_tx.clone()),
-                            Some(backup_sign),
-                        )?;
-                    }
-
-                    item_tasks.push(
-                        self.send_response_signature(pending_id, tx_sign, account, oracle_pub)
-                            .await?,
+                    // If the tip changes during the last signer wait, leave
+                    // no local template behind to suppress the next scan.
+                    let proof = self
+                        .sign_submission(generation, pending_id, &tx_sign, account, &oracle_pub)
+                        .await?;
+                    let _lifecycle = self.lifecycle_lock.lock();
+                    let snapshot = self.snapshots.snapshot();
+                    self.check_assignment(generation, &snapshot, Some(&account))?;
+                    self.add_response_tx_sign(
+                        &snapshot,
+                        pending_id,
+                        oracle_pub.clone(),
+                        tx_sign.clone(),
+                        Some(response_tx.clone()),
+                        Some(backup_tx.clone()),
+                        Some(backup_sign),
+                    )?;
+                    self.broadcast_signature(
+                        &mut broadcasts,
+                        pending_id,
+                        tx_sign,
+                        oracle_pub,
+                        proof,
                     );
                 }
-                Ok(item_tasks)
+                Ok(())
             }
             .await;
 
             match outcome {
-                Ok(mut item_tasks) => {
-                    tasks.append(&mut item_tasks);
-                    processed_ids.push(pending_id);
-                }
+                Ok(()) => processed_ids.push(pending_id),
+                Err(OracleServiceError::Disabled) => break,
                 Err(error) => {
                     tracing::warn!(
                         target: "neo::oracle",
@@ -617,9 +711,7 @@ where
             }
         }
 
-        if !tasks.is_empty() {
-            futures::future::join_all(tasks).await;
-        }
+        finish_broadcasts(broadcasts).await;
 
         tracing::debug!(target: "neo::oracle", request_id, "oracle request processed");
         Ok(processed_ids)

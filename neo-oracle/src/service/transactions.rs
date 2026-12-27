@@ -10,8 +10,7 @@
 
 use super::{
     MAX_PENDING_QUEUE_SIZE, OracleService, OracleServiceError, OracleSigner, OracleSnapshot,
-    OracleTask, OracleWallet, ResponseTxBuilder, SIGNATURE_SEND_TIMEOUT, SignatureVerifier,
-    SnapshotFactory, TxRelay,
+    OracleTask, OracleWallet, ResponseTxBuilder, SignatureVerifier, SnapshotFactory, TxRelay,
 };
 
 use neo_cryptography::Base64;
@@ -20,16 +19,16 @@ use neo_execution::contract::Contract;
 use neo_primitives::UInt160;
 use neo_primitives::consensus::required_signatures;
 use neo_protocol::get_sign_data_vec;
-use neo_protocol::payloads::Transaction;
+use neo_protocol::payloads::{Transaction, TransactionAttribute};
 use neo_vm::ScriptBuilder;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
 /// Builds the `submitoracleresponse` message body: the submitting oracle's
 /// public key, the request id in little-endian and the transaction signature.
-/// The sender (`send_response_signature`) and the verifier
+/// The sender (`sign_submission`) and the verifier
 /// (`submit_oracle_response`) must agree on this layout byte-for-byte.
 fn submission_message(public_key: &ECPoint, request_id: u64, tx_sign: &[u8]) -> Vec<u8> {
     let mut message = Vec::with_capacity(public_key.as_bytes().len() + 8 + tx_sign.len());
@@ -239,6 +238,9 @@ where
         tx: &Transaction,
         signs: &BTreeMap<ECPoint, Vec<u8>>,
     ) -> bool {
+        // Both entry points validate the signing tip and assignment under
+        // lifecycle_lock before mutating the task. The same snapshot must
+        // decide relay, or an interrupted handoff could strand a signed task.
         let Ok(height) = snapshot.ledger_height() else {
             return false;
         };
@@ -283,25 +285,99 @@ where
         }
         tx_mut.set_witnesses(witnesses);
 
-        if let Err(error) = self.relay.relay_transaction(tx_mut) {
+        self.queue_response(tx_mut, false)
+    }
+
+    fn queue_response(&self, tx: Transaction, retry: bool) -> bool {
+        // Enqueue and register the response before the worker can drain its
+        // verdict. The host relay is a non-blocking try_enqueue operation.
+        let mut feedback = self.admissions.as_ref().map(|state| state.lock());
+        let saved = (!retry && feedback.is_some()).then(|| tx.clone());
+        let hash = tx.try_hash().ok();
+        if let Err(error) = self.relay.relay_transaction(tx) {
+            self.coordination
+                .relay_errors
+                .fetch_add(1, Ordering::Relaxed);
             tracing::warn!(target: "neo::oracle", %error, "failed to relay oracle response tx");
             return false;
         }
-
-        tracing::debug!(target: "neo::oracle", tx = %tx.hash(), "oracle response tx relayed");
+        self.coordination
+            .relay_queued
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(state) = feedback.as_mut() {
+            if let Some(tx) = saved {
+                state.remember(tx);
+            } else {
+                state.retried();
+            }
+        }
+        tracing::debug!(target: "neo::oracle", ?hash, retry, "queued Oracle response for verification");
         true
     }
 
-    /// Signs the submission message for `request_id` and spawns the task that
-    /// broadcasts `submitoracleresponse` to every configured oracle node.
-    pub(crate) async fn send_response_signature(
+    /// A local execution timeout is not a verdict on the Oracle payload.
+    /// Reuse the same signed bytes once, through the normal admission path,
+    /// without another URL fetch, signature, or peer submission.
+    pub(super) fn retry_local_failures(&self) {
+        let Some(state) = &self.admissions else {
+            return;
+        };
+        let _lifecycle = self.lifecycle_lock.lock();
+        if !self.is_running() || self.signer.read().is_none() {
+            return;
+        }
+        let snapshot = self.snapshots.snapshot();
+        if !self.at_tip(&snapshot) {
+            return;
+        }
+        let retries = state
+            .lock()
+            .take_retries(self.coordination.relay_queued.load(Ordering::Relaxed));
+        if retries.is_empty() {
+            return;
+        }
+        let Ok(height) = snapshot.ledger_height() else {
+            return;
+        };
+        let Ok(oracles) = snapshot.designated_oracles(height) else {
+            return;
+        };
+        if oracles.is_empty()
+            || !self
+                .wallet
+                .read()
+                .as_ref()
+                .is_some_and(|w| w.has_oracle_account(&oracles))
+        {
+            return;
+        }
+        let contract =
+            Contract::create_multi_sig_contract(required_signatures(oracles.len()), &oracles);
+        let account = contract.script_hash();
+        for tx in retries {
+            let [TransactionAttribute::OracleResponse(response)] = tx.attributes() else {
+                continue;
+            };
+            if tx.valid_until_block() > height
+                && tx.signers().iter().any(|s| s.account == account)
+                && matches!(snapshot.get_request(response.id), Ok(Some(_)))
+            {
+                self.queue_response(tx, true);
+            }
+        }
+    }
+
+    /// Prepare the peer proof before marking a request as locally built.
+    pub(super) async fn sign_submission(
         &self,
+        generation: u64,
         request_id: u64,
-        tx_sign: Vec<u8>,
+        tx_sign: &[u8],
         account: UInt160,
-        public_key: ECPoint,
-    ) -> Result<JoinHandle<()>, OracleServiceError> {
-        let message = submission_message(&public_key, request_id, &tx_sign);
+        public_key: &ECPoint,
+    ) -> Result<Vec<u8>, OracleServiceError> {
+        self.check_assignment(generation, &self.snapshots.snapshot(), Some(&account))?;
+        let message = submission_message(public_key, request_id, tx_sign);
         let operation_id = format!(
             "oracle-submission:{}:{request_id}:{account}:{}",
             self.settings.network,
@@ -323,10 +399,27 @@ where
             )
             .await?;
 
-        let settings = self.settings.clone();
+        self.check_assignment(generation, &self.snapshots.snapshot(), Some(&account))?;
+        Ok(sign)
+    }
+
+    /// Dropping the originating worker also cancels outstanding HTTP work.
+    pub(super) fn broadcast_signature(
+        &self,
+        broadcasts: &mut JoinSet<()>,
+        request_id: u64,
+        tx_sign: Vec<u8>,
+        public_key: ECPoint,
+        sign: Vec<u8>,
+    ) {
+        if self.settings.nodes.is_empty() {
+            return;
+        }
+        let nodes = self.settings.nodes.clone();
+        let coordination = self.coordination.clone();
         let counter = self.counter.fetch_add(1, Ordering::SeqCst);
         let https = self.https.clone();
-        Ok(tokio::spawn(async move {
+        broadcasts.spawn(async move {
             let payload = serde_json::json!({
                 "id": counter,
                 "jsonrpc": "2.0",
@@ -339,41 +432,10 @@ where
                 ]
             });
 
-            let peer_client = match https.peer_client() {
-                Ok(client) => client,
-                Err(err) => {
-                    tracing::warn!(target: "neo::oracle", %err, "failed to initialize peer oracle HTTP client");
-                    return;
-                }
-            };
-            for node in &settings.nodes {
-                let Ok(url) = url::Url::parse(node) else {
-                    tracing::warn!(target: "neo::oracle", node = %node, "invalid oracle node endpoint");
-                    continue;
-                };
-                let res = peer_client
-                    .post(url)
-                    .timeout(SIGNATURE_SEND_TIMEOUT)
-                    .json(&payload)
-                    .send()
-                    .await;
-                match res {
-                    Ok(response) => {
-                        if !response.status().is_success() {
-                            tracing::warn!(
-                                target: "neo::oracle",
-                                node = %node,
-                                status = %response.status(),
-                                "oracle signature rejected"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(target: "neo::oracle", node = %node, %err, "failed to send oracle signature");
-                    }
-                }
-            }
-        }))
+            coordination
+                .broadcast(&https, &nodes, &payload, counter)
+                .await;
+        });
     }
 
     /// Records a validator's response signatures for `request_id` and
@@ -385,6 +447,7 @@ where
         tx_sign: Vec<u8>,
         msg_sign: Vec<u8>,
     ) -> Result<(), OracleServiceError> {
+        let _lifecycle = self.lifecycle_lock.lock();
         if !self.is_running() {
             return Err(OracleServiceError::Disabled);
         }
@@ -394,6 +457,7 @@ where
         }
 
         let snapshot = self.snapshots.snapshot();
+        self.check_assignment(self.generation(), &snapshot, None)?;
         let height = snapshot.ledger_height()?;
         let oracles = snapshot
             .designated_oracles(height)
@@ -429,7 +493,11 @@ where
             )));
         }
 
-        self.add_response_tx_sign(&snapshot, request_id, oracle_pub, tx_sign, None, None, None)
+        self.add_response_tx_sign(&snapshot, request_id, oracle_pub, tx_sign, None, None, None)?;
+        self.coordination
+            .submissions_received
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Gets the current pending queue size (for monitoring).
