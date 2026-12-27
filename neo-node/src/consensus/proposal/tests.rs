@@ -177,6 +177,54 @@ async fn prewarm_reuses_the_transaction_allocation_only_if_still_valid() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prewarm_reorders_a_full_block_for_a_late_priority_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, base, mut events) = primary_with_transaction(&dir, 30_000);
+    let system = actor.system.clone();
+    let count = system.settings().max_transactions_per_block;
+    let limit = count as usize;
+    let add = |nonce, fee| {
+        let mut tx = base.clone();
+        tx.set_nonce(nonce);
+        tx.set_network_fee(fee);
+        let hash = tx.hash();
+        assert_eq!(
+            system.mempool().lock().try_add(
+                tx,
+                system.store_cache().data_cache(),
+                system.settings(),
+            ),
+            VerifyResult::Succeed
+        );
+        hash
+    };
+    // The first transaction is already in the fixture pool. Keep all fees
+    // within the sender's balance, including the two late arrivals.
+    for nonce in 1..count {
+        add(nonce, 500_000);
+    }
+    actor.prewarm_candidate_template();
+    let first = actor.candidate_template.as_ref().unwrap();
+    assert_eq!(first.hashes.len(), limit);
+    let previous = first.hashes.clone();
+    let tail = add(count, 300_000);
+    let unchanged = actor.take_or_build_template(1, limit, HashSet::new());
+    assert_eq!(unchanged.hashes, previous);
+    actor.candidate_template = Some(unchanged);
+
+    let priority = add(count + 1, 110_000_000);
+    assert!(events.try_recv().is_err());
+    let refreshed = actor.take_or_build_template(1, limit, HashSet::new());
+    let fresh = actor.take_or_build_template(1, limit, HashSet::new());
+    assert_eq!(refreshed.hashes, fresh.hashes);
+    assert_eq!(refreshed.hashes.len(), limit);
+    assert_eq!(refreshed.hashes.first(), Some(&priority));
+    assert!(!refreshed.hashes.contains(&tail));
+    assert!(events.try_recv().is_err());
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prewarm_disarms_on_reset_or_short_round_and_refreshes_after_pool_changes() {
     let dir = tempfile::tempdir().unwrap();
     let (mut actor, tx, mut requests) = primary_with_transaction(&dir, 3_000);
