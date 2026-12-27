@@ -14,6 +14,13 @@ ONLINE = '(up{job="neo-node"} == 1)'
 POOLS = ("neo_witness_worker", "neo_trial_worker")
 
 
+def panels_for(panels, prefixes):
+    return [
+        panel for panel in panels
+        if any(prefix in target["expr"] for target in panel.get("targets", []) for prefix in prefixes)
+    ]
+
+
 def mapped_text(panel, ref, value):
     config = panel["fieldConfig"]
     mappings = config["defaults"].get("mappings", [])
@@ -34,10 +41,7 @@ class WorkerDashboards(unittest.TestCase):
         configurations = []
         for path in DASHBOARDS:
             panels = json.loads((ROOT / path).read_text(encoding="utf-8"))["panels"]
-            workers = [
-                panel for panel in panels
-                if any(pool in target["expr"] for target in panel.get("targets", []) for pool in POOLS)
-            ]
+            workers = panels_for(panels, POOLS)
             self.assertTrue(workers, path)
             self.assertEqual(len(panels), len({p["id"] for p in panels}))
             occupied = set()
@@ -68,7 +72,8 @@ class WorkerDashboards(unittest.TestCase):
     def test_worker_series_keep_target_state_and_independent_deadlines(self):
         for path in DASHBOARDS:
             panels = json.loads((ROOT / path).read_text(encoding="utf-8"))["panels"]
-            queries = {t["expr"]: (p, t) for p in panels for t in p.get("targets", [])}
+            # Both rows have an offline stat. Check the worker row's own mappings.
+            queries = {t["expr"]: (p, t) for p in panels_for(panels, POOLS) for t in p["targets"]}
 
             def status(expr, value):
                 self.assertIn(expr, queries.keys())
@@ -108,6 +113,62 @@ class WorkerDashboards(unittest.TestCase):
                 self.assertIn(30, [step["value"] for step in defaults["thresholds"]["steps"]])
                 self.assertNotEqual(defaults["custom"]["thresholdsStyle"]["mode"], "off")
                 self.assertGreater(defaults["custom"]["axisSoftMax"], 30)
+
+    def test_block_vm_panels_share_a_separate_row_and_target_states(self):
+        configurations = []
+        for path in DASHBOARDS:
+            panels = json.loads((ROOT / path).read_text(encoding="utf-8"))["panels"]
+            vm = panels_for(panels, ("neo_block_vm_",))
+            self.assertEqual(len(vm), 3, path)
+            self.assertEqual(len({p["gridPos"]["y"] for p in vm}), 1)
+            for panel in vm:
+                self.assertGreaterEqual(panel["gridPos"]["w"], 7)
+                self.assertEqual(panel["datasource"]["uid"], "prometheus")
+                self.assertNotIn("txid", json.dumps(panel).lower())
+                for target in panel["targets"]:
+                    self.assertNotIn("_worker_", target["expr"])
+                    self.assertIn("{{instance}}", target["legendFormat"])
+                    self.assertFalse(target.get("hide"))
+            configurations.append([(p["type"], p["targets"], p["fieldConfig"], p["options"]) for p in vm])
+
+            stat, = [p for p in vm if p["type"] == "stat"]
+            text = stat["options"]["text"]
+            self.assertGreaterEqual(min(text["titleSize"], text["valueSize"]), 12)
+            statuses = {t["expr"]: t["refId"] for t in stat["targets"]}
+            self.assertTrue(all(t["instant"] and not t["range"] for t in stat["targets"]))
+            self.assertEqual(len(set(statuses.values())), 3)
+            for expr, value, expected in [
+                (f"neo_block_vm_tracked and {ONLINE}", 0, "Idle"),
+                ('up{job="neo-node"} == 0', 0, "Offline"),
+                (f"{ONLINE} unless neo_block_vm_tracked", 1, "No metric"),
+            ]:
+                self.assertEqual(mapped_text(stat, statuses[expr], value), expected)
+        self.assertEqual(*configurations)
+
+    def test_block_vm_charts_distinguish_running_age_from_ended_and_untracked(self):
+        for path in DASHBOARDS:
+            panels = json.loads((ROOT / path).read_text(encoding="utf-8"))["panels"]
+            charts = [p for p in panels_for(panels, ("neo_block_vm_",)) if p["type"] == "timeseries"]
+            queries = {t["expr"]: (p, t) for p in charts for t in p["targets"]}
+            age = f"neo_block_vm_oldest_seconds and {ONLINE}"
+            self.assertIn(age, queries.keys(), path)
+            defaults = queries[age][0]["fieldConfig"]["defaults"]
+            self.assertEqual(defaults["unit"], "s")
+            self.assertEqual(defaults["thresholds"]["mode"], "absolute")
+            self.assertIn(30, [step["value"] for step in defaults["thresholds"]["steps"]])
+            self.assertNotEqual(defaults["custom"]["thresholdsStyle"]["mode"], "off")
+            self.assertGreater(defaults["custom"]["axisSoftMax"], 30)
+            for chart in charts:
+                self.assertFalse(chart["fieldConfig"]["defaults"]["custom"]["spanNulls"])
+            legends = set()
+            for counter in ("neo_block_vm_slow_total", "neo_block_vm_untracked_total"):
+                # Old samples in the range must not mask a missing current series.
+                expr = f"increase({counter}[5m]) and {counter} and {ONLINE}"
+                self.assertIn(expr, queries.keys(), path)
+                panel, target = queries[expr]
+                self.assertEqual(panel["fieldConfig"]["defaults"]["unit"], "short")
+                legends.add(target["legendFormat"])
+            self.assertEqual(len(legends), 2)
 
 
 if __name__ == "__main__":

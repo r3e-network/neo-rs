@@ -358,6 +358,81 @@
         { "refId": "A", "expr": "increase(neo_witness_worker_deferred_total[5m]) and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} witness" },
         { "refId": "B", "expr": "increase(neo_trial_worker_deferred_total[5m]) and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} simulation" }
       ]
+    },
+    {
+      "id": 29,
+      "type": "stat",
+      "title": "Block VM in progress",
+      "description": "Tracked block application VM attempts running now, including speculative work and replay. Idle means no tracked attempts. Offline means a failed scrape. No metric means a reachable node lacks the series. These counts do not establish confirmation.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 8, "x": 0, "y": 56 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short", "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "mappings": [{ "type": "value", "options": { "0": { "text": "Idle", "color": "green" } } }]
+        },
+        "overrides": [
+          { "matcher": { "id": "byFrameRefID", "options": "B" }, "properties": [
+            { "id": "mappings", "value": [{ "type": "value", "options": { "0": { "text": "Offline", "color": "red" } } }] }
+          ] },
+          { "matcher": { "id": "byFrameRefID", "options": "C" }, "properties": [
+            { "id": "mappings", "value": [{ "type": "value", "options": { "1": { "text": "No metric", "color": "orange" } } }] }
+          ] }
+        ]
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "text": { "titleSize": 12, "valueSize": 15 },
+        "colorMode": "value", "graphMode": "none", "textMode": "value_and_name", "orientation": "horizontal"
+      },
+      "targets": [
+        { "refId": "A", "expr": "neo_block_vm_tracked and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}}", "instant": true, "range": false },
+        { "refId": "B", "expr": "up{job=\"neo-node\"} == 0", "legendFormat": "{{instance}}", "instant": true, "range": false },
+        { "refId": "C", "expr": "(up{job=\"neo-node\"} == 1) unless neo_block_vm_tracked", "legendFormat": "{{instance}}", "instant": true, "range": false }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "Oldest block VM (30s)",
+      "description": "Elapsed seconds since the oldest tracked block application VM attempt began. BlockVmExecutionDelayed warns at 30 seconds. This measures total runtime and excludes witness checks and preflight simulations.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 7, "x": 8, "y": 56 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s", "min": 0,
+          "custom": { "spanNulls": false, "axisSoftMax": 35, "thresholdsStyle": { "mode": "dashed" } },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 30 }]
+          }
+        }
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "neo_block_vm_oldest_seconds and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Block VM events (5m estimate)",
+      "description": "Estimated increases over five minutes, adjusted for counter resets. Slow counts tracked attempts that ended after at least 30 seconds. Untracked counts attempts that ran without a monitoring slot. An attempt can finish between scrapes.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 9, "w": 9, "x": 15, "y": 56 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "custom": { "spanNulls": false } } },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "increase(neo_block_vm_slow_total[5m]) and neo_block_vm_slow_total and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} slow" },
+        { "refId": "B", "expr": "increase(neo_block_vm_untracked_total[5m]) and neo_block_vm_untracked_total and (up{job=\"neo-node\"} == 1)", "legendFormat": "{{instance}} untracked" }
+      ]
     }
   ],
   "refresh": "30s",

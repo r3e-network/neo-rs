@@ -233,6 +233,13 @@ monitor excludes preflight, witness checks and simple native transfers that
 bypass the VM. An increase in `neo_block_vm_untracked_total` means the
 gauges and slow count may understate actual activity.
 
+The Blockchain and Mainnet Grafana dashboards show running calls,
+oldest elapsed time and estimated slow completions and missed calls over
+five minutes. In the status panel, **Idle** means zero tracked calls,
+**No metric** means a reachable exporter omitted the series, and **Offline**
+means the scrape failed. A target removed from the scrape configuration
+can disappear entirely. The two charts leave gaps for missing data.
+
 The bundled rules evaluate `BlockVmExecutionDelayed` every 30 seconds.
 They warn when the latest sample from a reachable target shows an attempt
 running for at least 30 seconds. An attempt can finish between evaluations
