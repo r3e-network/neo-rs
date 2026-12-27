@@ -971,7 +971,7 @@ impl ConsensusActor {
                 warn!(target:"neo::consensus",height, view, "queued a dBFT RecoveryRequest after sustained lack of block progress");
             }
             Err(error) => {
-                warn!(target:"neo::consensus", height, view, %error, "unable to queue dBFT recovery")
+                warn!(target:"neo::consensus", height, view, %error, "unable to queue dBFT recovery");
             }
         }
     }

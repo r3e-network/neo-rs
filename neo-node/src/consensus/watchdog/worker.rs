@@ -27,7 +27,7 @@ impl Watchdog {
                     state.peer_retries = state.peer_retries.saturating_add(1);
                 }
                 Err(error) => {
-                    warn!(target: "neo::consensus", %error, "failed to queue seed discovery")
+                    warn!(target: "neo::consensus", %error, "failed to queue seed discovery");
                 }
             }
         }
