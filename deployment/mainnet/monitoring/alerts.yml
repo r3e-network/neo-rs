@@ -31,6 +31,18 @@ groups:
           description: "For five minutes, {{ $labels.instance }} has reported a height at or below its height ten minutes earlier."
           runbook: "Compare heights with another node on this network. Check the block interval, peers, recent restarts and storage or verification errors."
 
+      - alert: WitnessWorkerOverdue
+        # The gauge measures one outstanding deadline. Several short checks
+        # cannot accumulate into a long wait, so no extra hold is needed.
+        expr: (neo_witness_worker_oldest_overdue_seconds >= 30) and (up == 1)
+        labels:
+          severity: warning
+          component: mempool
+        annotations:
+          summary: "A local witness check is still occupying a worker"
+          description: "{{ $labels.instance }} has a custom witness check at least 30 seconds past its deadline."
+          runbook: "Check CPU pressure and storage latency. Compare overdue workers with available capacity. This warning does not trigger a restart."
+
       - alert: SustainedWitnessDeferrals
         # Compare the two-minute count directly to avoid rounding a rate at 1/s.
         expr: (increase(neo_mempool_witness_ban_hits_total[2m]) >= 120) and (up == 1)

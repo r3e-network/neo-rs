@@ -138,6 +138,11 @@ cannot. Readiness alone does not establish a network quorum.
 | `neo_mempool_witness_ban_hits_total` | counter | Firewall checks deferred by an active witness cooldown, including preflight checks |
 | `neo_mempool_witness_bans_active` | gauge | Signed transaction versions on local cooldown at the last poll |
 | `neo_mempool_witness_bans_total` | counter | New cooldowns by `stage` (`admission`, `reverification` or `proposal`) |
+| `neo_witness_worker_capacity` | gauge | Dedicated local verification threads initialized in this process |
+| `neo_witness_worker_in_flight` | gauge | Reserved slots, including checks finishing after their caller returned |
+| `neo_witness_worker_overdue` | gauge | Outstanding checks at or beyond their caller's deadline |
+| `neo_witness_worker_oldest_overdue_seconds` | gauge | Longest time past a caller's deadline, in seconds with millisecond resolution |
+| `neo_witness_worker_deferred_total` | counter | Checks deferred without a verdict, including duplicates and capacity pressure |
 
 The admission counter matches the console's `witness_timeouts_total`. A retry
 counts again if verification runs and times out. Read-only preflight,
@@ -159,6 +164,15 @@ The gauge counts witness versions of the same transaction separately and
 excludes manual holds and other quarantine policies. Release, expiry and
 confirmation can lower the gauge. A local timeout alone does not establish
 that a transaction is invalid.
+
+The five worker series cover the process. They are zero before the first
+local custom witness needs a thread. No series identifies a transaction.
+The deadline limits the caller's wait. An unfinished operation retains a
+slot and a read snapshot until the worker returns. A deferred check has
+no verdict and adds no timeout strike. `WitnessWorkerOverdue` fires when
+an outstanding check has been overdue for at least 30 seconds. Inspect CPU,
+database readers and storage latency. A single sample does not justify a
+restart or a new blacklist entry.
 
 Each StateService lag gauge is omitted if either input is missing or the
 subtraction would be negative. Equal observed heights produce a real zero.

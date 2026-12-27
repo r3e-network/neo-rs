@@ -150,6 +150,59 @@ fn gather_prometheus_includes_acceleration_families() {
 }
 
 #[test]
+fn witness_worker_metrics_are_unlabelled_and_keep_millisecond_precision() {
+    use neo_execution::ledger::validation::transaction_witness::WitnessWorkerStatus;
+
+    let busy = WitnessWorkerStatus {
+        capacity: 4,
+        in_flight: 3,
+        overdue: 2,
+        oldest_overdue_ms: 30_001,
+        deferred_total: 17,
+    };
+    let recovered = WitnessWorkerStatus {
+        capacity: 4,
+        deferred_total: 17,
+        ..Default::default()
+    };
+    let fields = [
+        ("capacity", "gauge"),
+        ("in_flight", "gauge"),
+        ("overdue", "gauge"),
+        ("oldest_overdue_seconds", "gauge"),
+        ("deferred_total", "counter"),
+    ];
+    for (status, values) in [
+        (WitnessWorkerStatus::default(), ["0"; 5]),
+        (busy, ["4", "3", "2", "30.001", "17"]),
+        (recovered, ["4", "0", "0", "0", "17"]),
+    ] {
+        let mut text = String::new();
+        super::super::prometheus::write_witness_worker_metrics(&mut text, &status);
+        assert!(!text.contains('{'));
+        assert_eq!(
+            text.lines().filter(|line| !line.starts_with('#')).count(),
+            fields.len()
+        );
+        for ((field, kind), value) in fields.into_iter().zip(values) {
+            let name = format!("neo_witness_worker_{field}");
+            assert!(text.contains(&format!("# TYPE {name} {kind}\n{name} {value}\n")));
+        }
+    }
+
+    let text = String::from_utf8(gather_prometheus()).unwrap();
+    for (field, _) in fields {
+        let prefix = format!("neo_witness_worker_{field} ");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with(&prefix))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn monitoring_assets_only_reference_exported_metrics() {
     let _guard = TEST_LOCK.lock();
     let mut exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");

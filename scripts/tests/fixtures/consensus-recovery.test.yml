@@ -4,6 +4,45 @@ rule_files: [alerts.yml]
 evaluation_interval: 15s
 
 tests:
+  - name: Only a single outstanding witness deadline reaching 30 seconds warrants a warning
+    interval: 15s
+    input_series:
+      - {series: 'neo_witness_worker_oldest_overdue_seconds{job="neo-node",instance="idle"}', values: '0x8'}
+      - {series: 'up{job="neo-node",instance="idle"}', values: '1x8'}
+      # Full capacity for a short burst, followed by several unrelated late checks.
+      - {series: 'neo_witness_worker_overdue{job="neo-node",instance="short"}', values: '0 4 4 0 1x4'}
+      - {series: 'neo_witness_worker_oldest_overdue_seconds{job="neo-node",instance="short"}', values: '0 14.999 29.999 0 1 2 1 2 1'}
+      - {series: 'up{job="neo-node",instance="short"}', values: '1x8'}
+      - {series: 'neo_witness_worker_oldest_overdue_seconds{job="neo-node",instance="a:9090",service="neo-node"}', values: '0 15 30 45 60 0x3'}
+      - {series: 'up{job="neo-node",instance="a:9090",service="neo-node"}', values: '1x8'}
+      - {series: 'neo_witness_worker_oldest_overdue_seconds{job="neo-node",instance="b:9090"}', values: '0 0 0.001 15.001 30.001 45.001 60.001 0x1'}
+      - {series: 'up{job="neo-node",instance="b:9090"}', values: '1x8'}
+      - {series: 'neo_witness_worker_oldest_overdue_seconds{job="neo-node",instance="offline"}', values: '0 15 30 45 _ _ _ _ _'}
+      - {series: 'up{job="neo-node",instance="offline"}', values: '1x1 0x6'}
+    alert_rule_test:
+      - {alertname: WitnessWorkerOverdue, eval_time: 0s, exp_alerts: []}
+      - alertname: WitnessWorkerOverdue
+        eval_time: 30s
+        exp_alerts:
+          - &worker_a
+            exp_labels: {job: neo-node, instance: "a:9090", service: neo-node, severity: warning, component: mempool}
+            exp_annotations:
+              summary: "A local witness check is still occupying a worker"
+              description: "a:9090 has a custom witness check at least 30 seconds past its deadline."
+              runbook: "Check CPU pressure and storage latency. Compare overdue workers with available capacity. This warning does not trigger a restart."
+      - alertname: WitnessWorkerOverdue
+        eval_time: 1m
+        exp_alerts:
+          - *worker_a
+          - &worker_b
+            exp_labels: {job: neo-node, instance: "b:9090", severity: warning, component: mempool}
+            exp_annotations:
+              summary: "A local witness check is still occupying a worker"
+              description: "b:9090 has a custom witness check at least 30 seconds past its deadline."
+              runbook: "Check CPU pressure and storage latency. Compare overdue workers with available capacity. This warning does not trigger a restart."
+      - {alertname: WitnessWorkerOverdue, eval_time: 1m30s, exp_alerts: [*worker_b]}
+      - {alertname: WitnessWorkerOverdue, eval_time: 2m, exp_alerts: []}
+
   - name: A sustained witness hit rate warns once per reachable target
     interval: 15s
     input_series:
