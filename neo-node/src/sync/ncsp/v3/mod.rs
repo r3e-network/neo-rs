@@ -13,6 +13,7 @@
 //!   is a single-store state-first `NCSP v3` snapshot.
 
 mod export;
+mod frame_reader;
 pub(crate) mod hints;
 mod import;
 mod options;

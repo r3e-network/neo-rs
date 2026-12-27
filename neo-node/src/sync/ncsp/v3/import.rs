@@ -23,16 +23,17 @@
 //!   verifies the tip committee `StateRoot` witness & `tip_header` BFT witness,
 //!   persists the validated tip `StateRoot` witness, and durably flushes all stores.
 
+use super::frame_reader::for_each_frame;
 use super::hints::{TokenHolderHint, decode_token_hints, verify_and_seed_token_hints_at_cutoff};
 use super::tail_blocks::decode_tail_blocks;
 use crate::sync::import_acc::parallel_replay::ParallelReplayCoordinator;
 use crate::sync::ncsp::format::{
-    EpochRootAnchor, TAG_EOF, TAG_SECTION4_STATE_FRAME, TAG_SECTION5_ANCHOR_FRAME,
+    EpochRootAnchor, TAG_SECTION4_STATE_FRAME, TAG_SECTION5_ANCHOR_FRAME,
     TAG_SECTION6_TOKEN_HINTS_FRAME, TAG_SECTION7_TAIL_BLOCKS_FRAME, read_v3_manifest,
 };
 use crate::sync::ncsp::state_snapshot::bootstrap::{
     apply_cutoff_import, clear_ncsp_import_in_progress, has_incomplete_ncsp_import,
-    read_frame_after_tag, rollback_incomplete_ncsp_import, verify_next_block, verify_window,
+    rollback_incomplete_ncsp_import, verify_next_block, verify_window,
 };
 use crate::sync::ncsp::state_snapshot::constants::PIPELINE_SHUTDOWN;
 use crate::sync::ncsp::state_snapshot::live_state::{collect_state_entries, compute_state_root};
@@ -53,7 +54,7 @@ use neo_system::state_service::commit_handlers::{
 };
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,15 +75,6 @@ pub(crate) struct ImportNcspSummary {
     pub(crate) epoch_roots_verified: u64,
     pub(crate) tip_witness_verified: bool,
     pub(crate) elapsed_secs: f64,
-}
-
-fn reject_trailing_bytes(reader: &mut impl Read) -> Result<()> {
-    let mut extra = [0u8; 1];
-    match reader.read(&mut extra) {
-        Ok(0) => Ok(()),
-        Ok(_) => bail!("NCSP v3 package has trailing bytes after TAG_EOF"),
-        Err(error) => Err(error).context("read NCSP v3 trailing bytes"),
-    }
 }
 
 /// Imports a verifiable stateful `NCSP v3` package into `system`.
@@ -164,21 +156,9 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             .unwrap_or(0)
             .min(65_536),
     );
-    let mut current_section: u8 = TAG_SECTION4_STATE_FRAME;
-
-    loop {
-        let mut tag = [0u8; 1];
-        reader.read_exact(&mut tag)?;
-        if tag[0] == TAG_EOF {
-            reject_trailing_bytes(&mut reader)?;
-            break;
-        }
-        let frame_tag = tag[0];
-        if frame_tag < current_section {
-            bail!("NCSP v3 out-of-order section tag {frame_tag:#04x} after {current_section:#04x}");
-        }
-        current_section = frame_tag;
-        let (kind, raw) = read_frame_after_tag(&mut reader, frame_tag)?;
+    // Each section is consumed in order. The next frame may be decompressed
+    // while its predecessor is being checked, before any store mutation.
+    for_each_frame(reader, |frame_tag, kind, raw| {
         match frame_tag {
             TAG_SECTION4_STATE_FRAME => {
                 let decoded = decode_kv_records(&raw, prev_key.as_deref())?;
@@ -219,7 +199,8 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             }
             other => bail!("NCSP v3 unexpected stream tag {other:#04x}"),
         }
-    }
+        Ok(())
+    })?;
 
     if cutoff_state_entries.len() as u64 != manifest.total_cutoff_state_entries {
         bail!(
