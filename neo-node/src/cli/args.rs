@@ -732,7 +732,8 @@ pub(crate) struct NodeCli {
     #[arg(long, default_value_t = false, help_heading = "Sync & Maintenance")]
     pub autopilot: bool,
 
-    /// Maximum consecutive crash restarts permitted by `--supervise` before circuit-breaking.
+    /// Maximum consecutive crash restarts under `--supervise` before exiting with 78.
+    /// Zero disables crash restarts. A configuration check never restarts.
     #[arg(long, default_value_t = crate::ops::supervisor::DEFAULT_MAX_CRASH_RESTARTS, help_heading = "Sync & Maintenance")]
     pub max_crash_restarts: u32,
 

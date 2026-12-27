@@ -407,9 +407,12 @@ impl NodeCli {
         }
         if cli.autoupgrade {
             cli.check_autoupgrade(matches.subcommand_name())?;
-            // A candidate preflight reuses the live arguments. Even an explicit
-            // --supervise must not start another watchdog during --check-config.
-            cli.supervise = !cli.check_config;
+            cli.supervise = true;
+        }
+        // A preflight may reuse all of the live node's arguments. Validate
+        // them once without starting a watchdog, even for --supervise alone.
+        if cli.check_config {
+            cli.supervise = false;
         }
         Ok(cli)
     }

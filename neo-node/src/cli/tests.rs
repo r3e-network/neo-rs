@@ -170,6 +170,22 @@ fn autoupgrade_is_opt_in_for_live_n3_nodes() {
 }
 
 #[test]
+fn standalone_supervisor_preflight_never_restarts() {
+    for args in [
+        &["--supervise", "--check-config"][..],
+        &["--supervise", "run", "--check-config"],
+        &["--check-config", "run", "--supervise"],
+        &["run", "--supervise", "--check-config"],
+    ] {
+        let cli = parse_startup_args(args).unwrap();
+        assert!(
+            cli.check_config && !cli.supervise && !cli.autoupgrade,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn autoupgrade_preflight_never_starts_a_watchdog() {
     for args in [
         &["--autoupgrade", "--check-config"][..],

@@ -712,11 +712,10 @@ async fn run_process_supervisor_async(
                             max_crash_restarts,
                             "crash-loop circuit breaker tripped; stopping supervisor"
                         );
-                        return Ok(if unresponsive {
-                            EXIT_CODE_NO_RETRY
-                        } else {
-                            status.code().unwrap_or(1)
-                        });
+                        // The original status is logged above. Propagating
+                        // it here would let an outer service manager reset
+                        // the exhausted restart budget by relaunching us.
+                        return Ok(EXIT_CODE_NO_RETRY);
                     }
                 }
             }

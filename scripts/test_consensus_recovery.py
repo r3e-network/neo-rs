@@ -257,6 +257,34 @@ def exercise(supervisor, tmp, image, port, magic):
     print(f"PASS private consensus H{first} -> H{recovered}, same chain and watermark, clean EOF")
 
 
+def startup_failure_checks(image, tmp, env):
+    # Use an invalid disposable profile. No ports, ledger or wallet are needed.
+    bad = tmp / "invalid.toml"
+    bad.write_text("[network\n", encoding="utf-8")
+
+    def start(budget, *extra):
+        return subprocess.run(
+            [image, "--role", "consensus", "--no-fast-sync", "--config", bad,
+             "--supervise", "--max-crash-restarts", str(budget), *extra],
+            cwd=tmp, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    results = []
+    for budget in (0, 1):
+        attempt = start(budget)
+        retries = attempt.stdout.count(b"entering crash-recovery backoff")
+        require(retries == budget and b"crash-loop circuit breaker tripped" in attempt.stdout,
+                f"expected exactly {budget} supervised retries, observed {retries}")
+        results.append(attempt.returncode)
+    preflight = start(0, "--check-config")
+    watched = b"watchdog started" in preflight.stdout
+    require(results == [78, 78] and not watched and preflight.returncode != 0,
+            f"expected terminal exit 78 after retry budgets, got {results}, "
+            f"preflight supervised={watched}, exit={preflight.returncode}")
+    print("PASS startup retry budgets 0/1 stop with 78, configuration check runs only once")
+
+
 def run(source, root):
     tmp = root / "tmp"
     tmp.mkdir()
@@ -266,6 +294,7 @@ def run(source, root):
                RAYON_NUM_THREADS="2")
     with member_ports() as base:
         image, magic = initialize(source, root, env, base)
+    startup_failure_checks(image, tmp, env)
     args = [image, "--role", "consensus", "--config", "node.toml", "--supervise",
             "--stop-on-eof", "--wallet-password-file", "wallet.password", "--no-fast-sync"]
     with (root / "supervisor.log").open("wb") as log:
