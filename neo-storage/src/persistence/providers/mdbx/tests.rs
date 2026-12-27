@@ -1457,6 +1457,52 @@ fn mdbx_pruned_cold_segment_returns_none_and_skips_in_scans_without_panicking() 
 }
 
 #[test]
+fn consistent_raw_reader_pins_one_mdbx_view_across_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MdbxStoreProvider::new(test_config(dir.path()))
+        .open_mdbx_store("")
+        .unwrap();
+    let hot = StorageKey::new(i32::MIN, vec![0xf1, 0x20]).to_array();
+    let cold = StorageKey::new(-4, [vec![0x05], vec![0x42; 32]].concat()).to_array();
+    let write = |version| {
+        let mut snapshot = store.snapshot();
+        let pending = Arc::get_mut(&mut snapshot).unwrap();
+        pending.put(hot.clone(), vec![version]).unwrap();
+        pending.put(cold.clone(), vec![version; 1024]).unwrap();
+        pending.try_commit().unwrap();
+    };
+    write(1);
+    let first = store.snapshot().pinned_rpc_view().unwrap();
+    let mut calls = 0;
+    assert!(store.with_consistent_raw_reader(&mut |reader| {
+        calls += 1;
+        assert_eq!(reader.view_id(), Some(first));
+        assert!(!reader.with_raw_bytes(b"absent", &mut |_| panic!("unexpected value")));
+        thread::scope(|scope| {
+            scope.spawn(|| write(2)).join().unwrap();
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert!(reader.with_raw_bytes(&hot, &mut |v| {
+                        assert_eq!(v, [1]);
+                        assert!(reader.with_raw_bytes(&cold, &mut |w| assert_eq!(w, [1; 1024])));
+                    }));
+                });
+            }
+        });
+        assert_eq!(reader.view_id(), Some(first));
+    }));
+    assert_eq!(calls, 1);
+    let second = store.snapshot().pinned_rpc_view().unwrap();
+    assert_eq!(first.0, second.0);
+    assert!(second.1 > first.1);
+    assert!(store.with_consistent_raw_reader(&mut |reader| {
+        assert_eq!(reader.view_id(), Some(second));
+        assert!(reader.with_raw_bytes(&hot, &mut |v| assert_eq!(v, [2])));
+        assert!(reader.with_raw_bytes(&cold, &mut |v| assert_eq!(v, [2; 1024])));
+    }));
+}
+
+#[test]
 fn mdbx_store_token_and_mvcc_epoch_for_contract() {
     use crate::persistence::data_cache::{DataCacheConfig, PersistenceDataCache};
 

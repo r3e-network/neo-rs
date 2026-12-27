@@ -22,8 +22,8 @@ use crate::persistence::{
     providers::static_file::{StaticFileHead, StaticFileRef, StaticFileStore},
     read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
     store::{
-        MdbxEnvStats, OnNewSnapshotDelegate, SnapshotHandlers, Store, StoreKeySpace,
-        StoreKeySpaceReport,
+        ConsistentRawReader, MdbxEnvStats, OnNewSnapshotDelegate, SnapshotHandlers, Store,
+        StoreKeySpace, StoreKeySpaceReport,
     },
     store_snapshot::{RawScanRows, StoreSnapshot},
     write_store::WriteStore,
@@ -47,20 +47,8 @@ use std::borrow::Cow;
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-
-static NEXT_MDBX_STORE_TOKEN: AtomicUsize = AtomicUsize::new(1);
-
-#[inline]
-fn next_mdbx_store_token() -> usize {
-    loop {
-        let token = NEXT_MDBX_STORE_TOKEN.fetch_add(1, Ordering::Relaxed);
-        if token != 0 {
-            return token;
-        }
-    }
-}
 
 /// Runtime statistics describing hot/cold tier distribution for [`MdbxStore`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -240,7 +228,7 @@ impl MdbxStore {
             read_only,
             inline_entries_written: Arc::new(AtomicU64::new(0)),
             cold_entries_written: Arc::new(AtomicU64::new(0)),
-            store_token: next_mdbx_store_token(),
+            store_token: crate::persistence::providers::next_store_token(),
             self_weak: OnceLock::new(),
         })
     }
@@ -992,6 +980,38 @@ impl ReadOnlyStore for MdbxStore {
     }
 }
 
+/// One read transaction shared by every point lookup in a raw RPC query.
+struct MdbxRawReader<'db> {
+    store: &'db MdbxStore,
+    tx: Mutex<Transaction<'db, RO, MdbxMapMode>>,
+    epoch: u64,
+}
+
+impl ConsistentRawReader for MdbxRawReader<'_> {
+    fn with_raw_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
+        // Raw libmdbx calls on a single transaction must be serialized. Once
+        // mdbx_get has returned, the RO transaction pins the bytes until the
+        // reader is dropped. Unlock before invoking a possibly nested visitor.
+        let tx = self.tx.lock();
+        with_logical_with_tables(
+            tx.txn().0,
+            self.store.tables,
+            key,
+            &self.store.static_files,
+            |bytes| {
+                drop(tx);
+                visitor(bytes);
+            },
+        )
+        .is_some()
+    }
+
+    fn view_id(&self) -> Option<(usize, u64)> {
+        (self.store.store_token != 0 && self.epoch != 0)
+            .then_some((self.store.store_token, self.epoch))
+    }
+}
+
 impl Store for MdbxStore {
     fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
         // FAIL-CLOSED: non-consensus callers may use `Store::try_snapshot`.
@@ -1019,6 +1039,19 @@ impl Store for MdbxStore {
         self.snapshot_handlers
             .trigger(self, Arc::clone(&trait_snapshot));
         Ok(trait_snapshot)
+    }
+
+    fn with_consistent_raw_reader(&self, f: &mut dyn FnMut(&dyn ConsistentRawReader)) -> bool {
+        let Ok(tx) = Self::begin_ro_txn_resilient(&self.db) else {
+            // The caller's fallible snapshot path reports persistent backend errors.
+            return false;
+        };
+        f(&MdbxRawReader {
+            store: self,
+            epoch: tx.id(),
+            tx: Mutex::new(tx),
+        });
+        true
     }
 
     fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {

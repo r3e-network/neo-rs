@@ -250,10 +250,10 @@ impl HotKeyCache {
         let prev_len = guard.lru.len();
         let displaced = guard.lru.push(key, item);
         let new_len = guard.lru.len();
-        drop(guard);
         if new_len != prev_len {
             shard.len.store(new_len, Ordering::Release);
         }
+        drop(guard);
         if displaced.is_some() && new_len == prev_len {
             shard.evictions.fetch_add(1, Ordering::Relaxed);
         }
@@ -268,10 +268,8 @@ impl HotKeyCache {
         }
         let mut guard = shard.state.write();
         let removed = guard.lru.pop(key);
-        let new_len = guard.lru.len();
-        drop(guard);
         if removed.is_some() {
-            shard.len.store(new_len, Ordering::Release);
+            shard.len.store(guard.lru.len(), Ordering::Release);
             shard.invalidations.fetch_add(1, Ordering::Relaxed);
         }
     }

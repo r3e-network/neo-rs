@@ -19,3 +19,14 @@ pub use memory_snapshot::MemorySnapshot;
 pub use memory_store::MemoryStore;
 pub use memory_store_provider::MemoryStoreProvider;
 pub use overlay_store::{DeltaRecordingStore, RangeOverlayStore};
+
+/// Memory and disk snapshots can reach the same node-local caches. Allocate
+/// their identities in one namespace and disable reuse if it is exhausted.
+fn next_store_token() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+    NEXT_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .unwrap_or(0)
+}

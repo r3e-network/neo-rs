@@ -28,16 +28,9 @@ pub(super) struct MemoryStoreState {
 }
 
 impl MemoryStoreState {
-    fn next_metadata_id() -> usize {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
-        NEXT_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .unwrap_or(0)
-    }
-
     fn new() -> Self {
         Self {
-            metadata_id: Self::next_metadata_id(),
+            metadata_id: super::next_store_token(),
             data: BTreeMap::new(),
             version: 0,
             snapshot_counts: Vec::new(),
@@ -350,7 +343,7 @@ impl MemoryStore {
         state.absorb_head_pins(&self.head_pin_count);
         // A reset can reuse deployment IDs and counters. Pinned snapshots
         // keep the old identity until they are released.
-        state.metadata_id = MemoryStoreState::next_metadata_id();
+        state.metadata_id = super::next_store_token();
         if state.has_live_snapshots() {
             let undo: Vec<_> = std::mem::take(&mut state.data)
                 .into_iter()
