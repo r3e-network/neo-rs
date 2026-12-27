@@ -191,6 +191,137 @@ async fn public_health_sees_round_changes_without_publishing_votes() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_election_sample_drops_a_stopped_consensus_worker() {
+    check_newer_election(crate::config::NodeRole::Consensus, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_election_sample_drops_a_stopped_candidate_worker() {
+    check_newer_election(crate::config::NodeRole::Candidate, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_election_sample_keeps_observer_candidate_readiness() {
+    check_newer_election(crate::config::NodeRole::Candidate, false).await;
+}
+
+async fn check_newer_election(node_role: crate::config::NodeRole, signing: bool) {
+    use crate::config::NodeConfig;
+    use crate::consensus::DbftConsensusController;
+    use crate::ops::health::{HealthState, HealthThresholds, readiness};
+    use crate::ops::role::RoleMonitor;
+    use neo_protocol::{Hardfork, contract_scripts::Contract, get_sign_data, payloads::Block};
+    use neo_wallets::MultiSigWitnessBuilder;
+    use std::time::{Duration, Instant};
+    use tokio::sync::RwLock;
+
+    let key = [0x41; 32];
+    let mut settings = validator_settings(&key);
+    settings.seed_list.clear();
+    let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+    let mut config = NodeConfig::parse_deployment(
+        if signing {
+            "[dbft]\nenabled=true\nauto_start=true\nmin_sync_peers=0"
+        } else {
+            ""
+        },
+        None,
+        Some(node_role),
+    )
+    .unwrap();
+    config.role_public_key = Some(neo_cryptography::Hex::encode(
+        settings.standby_committee[0].as_bytes(),
+    ));
+    let monitor = RoleMonitor::install(&system, &config).unwrap().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    if signing {
+        let mut dbft = config.dbft_settings(&settings).unwrap().unwrap();
+        dbft.recovery_logs = root.path().join("recovery").display().to_string();
+        let provider = Arc::new(NodeWalletProvider::new());
+        provider.set_wallet(Some(wallet(&settings, &key)));
+        maybe_enable_dbft_consensus(&Some(dbft), &settings, &system, Some(&provider), None)
+            .unwrap();
+        wait_for_round_status(&monitor, &system, "validating").await;
+    }
+
+    // The metrics pump publishes H0 before observing the election. Commit
+    // H1 in between, keeping both observations fresh and the chain at H1.
+    let state = Arc::new(RwLock::new(HealthState {
+        devnet_member: node_role == crate::config::NodeRole::Candidate,
+        role: Some(monitor.clone()),
+        height_sampled_at: Some(Instant::now()),
+        ..Default::default()
+    }));
+    let genesis = system.genesis_block();
+    let mut block = Block::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(genesis.hash());
+    block
+        .header
+        .set_timestamp(genesis.header.timestamp() + u64::from(settings.milliseconds_per_block));
+    block
+        .header
+        .set_version(u32::from(settings.is_hardfork_enabled(Hardfork::HfIara, 1)));
+    block
+        .header
+        .set_next_consensus(*genesis.header.next_consensus());
+    block.rebuild_merkle_root();
+    let contract = Contract::create_multi_sig_contract(1, &settings.standby_committee);
+    let mut witness = MultiSigWitnessBuilder::from_contract(&contract).unwrap();
+    let data = get_sign_data(&block.header, settings.network).unwrap();
+    assert!(
+        witness
+            .sign_with(&KeyPair::from_private_key(&key).unwrap(), &data)
+            .unwrap()
+    );
+    block.header.witness = witness.build_witness().unwrap();
+    system.persist_block(block).unwrap();
+    let expected = if signing {
+        "validating"
+    } else {
+        "elected_observer"
+    };
+    wait_for_round_status(&monitor, &system, expected).await;
+    assert_eq!(monitor.status().observed_height, Some(1));
+    let limits = HealthThresholds::with_max_header_lag(0);
+    let (status, live) = readiness(&state, limits, false).await;
+    assert_eq!(status, 200, "{live}");
+    assert_eq!(live["current_height"], 0);
+    assert_eq!(live["role_sample_current"], false);
+    assert_eq!(live["role_status"]["state"], expected);
+    assert!(live.get("consensus").is_none());
+    if signing {
+        assert_eq!(live["role_status"]["signing_height"], 2);
+        let controller = system
+            .get_service::<DbftConsensusController>()
+            .unwrap()
+            .unwrap();
+        assert!(controller.stop_async(Duration::from_secs(2)).await);
+    }
+    let (status, body) = readiness(&state, limits, false).await;
+    let metrics = scrape_member_metrics(state, limits).await;
+    assert!(
+        monitor.status().ready,
+        "readers must not replace the cached election"
+    );
+    system.shutdown().await.unwrap();
+    assert_eq!(body["sample_status"], "fresh");
+    assert_eq!(body["role_sample_current"], false);
+    assert_eq!(body["role_status"]["observed_height"], 1);
+    assert!(body.get("consensus").is_none());
+    assert_eq!(status.as_u16(), if signing { 503 } else { 200 }, "{body}");
+    let role = &body["role_status"];
+    assert_eq!(role["state"], if signing { "stopped" } else { expected });
+    assert_eq!(role["ready"], !signing);
+    assert_eq!(role["dbft_running"], false);
+    assert!(role["signing_height"].is_null());
+    for (name, value) in [("sample_current", 0), ("ready", u8::from(!signing))] {
+        let line = format!("neo_node_role_{name}{{role=\"{node_role}\"}} {value}");
+        assert!(metrics.lines().any(|m| m == line), "{line}");
+    }
+}
+
 async fn scrape_member_metrics(
     state: Arc<tokio::sync::RwLock<crate::ops::health::HealthState>>,
     limits: crate::ops::health::HealthThresholds,

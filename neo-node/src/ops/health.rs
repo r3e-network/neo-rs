@@ -479,8 +479,11 @@ async fn observe_health(current: &RwLock<HealthState>) -> HealthObservation {
         )
     };
     let mut member_progress = None;
+    // An election read can observe the next block before the height sampler.
+    // Recheck the worker against that election even between ticks, but never
+    // attach its votes to a different height in a devnet response.
     if let (Some(sample), Some(monitor)) = (&mut role, &state.role)
-        && sample.current
+        && fresh
         && matches!(
             sample.status.role,
             NodeRole::Consensus | NodeRole::Candidate
@@ -488,7 +491,7 @@ async fn observe_health(current: &RwLock<HealthState>) -> HealthObservation {
     {
         let progress = monitor.reconcile_round(&mut sample.status);
         sample.ready = sample.status.ready;
-        if state.devnet_member {
+        if state.devnet_member && sample.current {
             member_progress = progress;
         }
     }
