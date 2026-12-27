@@ -1,0 +1,363 @@
+//! Bounded execution for local, unconfirmed custom witnesses. The VM
+//! deadline remains cooperative. Waiting for a native call to return is not
+//! part of the transaction router's or proposal builder's job.
+
+use neo_primitives::VerifyResult;
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+const CAPACITY: usize = 4;
+// A descheduled worker can miss a substantial share of the 15 ms budget.
+// An inconclusive run after this much dispatch delay is local backpressure.
+const MAX_START_DELAY: Duration = Duration::from_millis(2);
+
+type Key = (usize, [u8; 32]); // Store identity and digest of the complete signed transaction.
+type Verdict = Result<i64, VerifyResult>;
+type Task = Box<dyn FnOnce() + Send>;
+static WORKERS: OnceLock<Workers> = OnceLock::new();
+
+/// Process-wide local witness capacity. No transaction identifiers are exposed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WitnessWorkerStatus {
+    /// Number of available worker threads, including busy workers.
+    pub capacity: usize,
+    /// Reserved slots, including jobs that are still finishing after a timeout.
+    pub in_flight: usize,
+    /// In-flight checks past their caller's deadline.
+    pub overdue: usize,
+    /// Age past the oldest outstanding deadline, in milliseconds.
+    pub oldest_overdue_ms: u64,
+    /// Work deferred without a verdict, including duplicate in-flight checks.
+    pub deferred_total: u64,
+}
+
+/// Read worker status without initializing the pool on a monitoring request.
+#[must_use]
+pub fn witness_worker_status() -> WitnessWorkerStatus {
+    WORKERS
+        .get()
+        .map(|pool| pool.status(Instant::now()))
+        .unwrap_or_default()
+}
+
+pub(super) fn verify(
+    key: Key,
+    deadline: Instant,
+    task: impl FnOnce() -> Verdict + Send + 'static,
+) -> Verdict {
+    let submitted = Instant::now();
+    WORKERS
+        .get_or_init(|| Workers::new(CAPACITY))
+        .run(key, submitted, deadline, task)
+}
+
+type Slots = Arc<Mutex<Vec<Option<(Key, Instant)>>>>;
+struct Reservation {
+    slots: Slots,
+    index: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.slots.lock()[self.index] = None;
+    }
+}
+
+struct Workers {
+    senders: Vec<mpsc::SyncSender<Task>>,
+    slots: Slots,
+    deferred: AtomicU64,
+}
+
+impl Workers {
+    fn new(limit: usize) -> Self {
+        let mut senders = Vec::with_capacity(limit);
+        for index in 0..limit {
+            // A slot is reserved until that particular worker finishes. The
+            // channel transfers ownership only, it never queues behind work.
+            let (sender, jobs) = mpsc::sync_channel::<Task>(1);
+            let worker = std::thread::Builder::new()
+                .name(format!("neo-witness-{index}"))
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    while let Ok(job) = jobs.recv() {
+                        // Only an isolated read is inside this boundary. The
+                        // process panic hook still reports any unexpected panic.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                });
+            match worker {
+                Ok(_) => senders.push(sender),
+                Err(error) => {
+                    tracing::error!(target: "neo::ledger", %error, "could not start local witness worker")
+                }
+            }
+        }
+        Self {
+            slots: Arc::new(Mutex::new(vec![None; senders.len()])),
+            senders,
+            deferred: AtomicU64::new(0),
+        }
+    }
+
+    fn reserve(&self, key: Key, deadline: Instant) -> Option<Reservation> {
+        let mut slots = self.slots.lock();
+        if slots.iter().flatten().any(|(current, _)| *current == key) {
+            return None;
+        }
+        let index = slots.iter().position(Option::is_none)?;
+        slots[index] = Some((key, deadline));
+        Some(Reservation {
+            slots: self.slots.clone(),
+            index,
+        })
+    }
+
+    fn defer(&self) -> Verdict {
+        self.deferred.fetch_add(1, Ordering::Relaxed);
+        Err(VerifyResult::UnableToVerify)
+    }
+
+    fn run(
+        &self,
+        key: Key,
+        submitted: Instant,
+        deadline: Instant,
+        task: impl FnOnce() -> Verdict + Send + 'static,
+    ) -> Verdict {
+        if Instant::now() >= deadline {
+            return self.defer();
+        }
+        let Some(lease) = self.reserve(key, deadline) else {
+            return self.defer();
+        };
+        let sender = &self.senders[lease.index];
+        let (reply, result) = mpsc::sync_channel(1);
+        let started_promptly = Arc::new(AtomicBool::new(false));
+        let started = started_promptly.clone();
+        let job = move || {
+            // The worker releases its slot even on an early return or panic
+            // before the caller can observe the reply channel disconnect.
+            let reservation = lease;
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let timely = now.saturating_duration_since(submitted) <= MAX_START_DELAY;
+            started.store(timely, Ordering::Release);
+            let verdict = task();
+            let verdict =
+                if Instant::now() >= deadline || verdict == Err(VerifyResult::LocalFailure) {
+                    Err(if timely {
+                        VerifyResult::LocalFailure
+                    } else {
+                        VerifyResult::UnableToVerify
+                    })
+                } else {
+                    verdict
+                };
+            // Do not retain a completed slot just because the caller is asleep.
+            // A late job has no pool, ledger writer or relay callback to update.
+            drop(reservation);
+            let _ = reply.send(verdict);
+        };
+        if sender.try_send(Box::new(job)).is_err() {
+            return self.defer();
+        }
+        match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Err(VerifyResult::UnableToVerify)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.defer()
+            }
+            Ok(verdict) => verdict,
+            Err(mpsc::RecvTimeoutError::Timeout) if started_promptly.load(Ordering::Acquire) => {
+                Err(VerifyResult::LocalFailure)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => self.defer(),
+        }
+    }
+
+    fn status(&self, now: Instant) -> WitnessWorkerStatus {
+        let mut status = WitnessWorkerStatus {
+            capacity: self.senders.len(),
+            deferred_total: self.deferred.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        for (_, deadline) in self.slots.lock().iter().flatten() {
+            status.in_flight += 1;
+            if let Some(overdue) = now.checked_duration_since(*deadline) {
+                status.overdue += 1;
+                status.oldest_overdue_ms = status
+                    .oldest_overdue_ms
+                    .max(u64::try_from(overdue.as_millis()).unwrap_or(u64::MAX));
+            }
+        }
+        status
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const A: Key = (7, [1; 32]);
+    const B: Key = (7, [2; 32]);
+
+    #[test]
+    fn only_deadline_bound_pinned_checks_compete_for_local_worker_slots() {
+        use super::super::check_transaction_witness;
+        use neo_primitives::WitnessScope;
+        use neo_protocol::payloads::{Transaction, signer::Signer, witness::Witness};
+        use neo_protocol::protocol_settings::ProtocolSettings;
+        use neo_storage::persistence::{Store, StoreCache, providers::memory_store::MemoryStore};
+        use neo_storage::{StorageItem, StorageKey};
+        use neo_vm::OpCode;
+
+        let settings = ProtocolSettings::default();
+        let pinned = || {
+            let store = MemoryStore::new();
+            // Version zero is intentionally ineligible for a pinned read.
+            let mut writer = StoreCache::new_from_snapshot(store.snapshot());
+            writer.update(StorageKey::create(-7, 1), StorageItem::from_bytes(vec![0]));
+            writer.try_commit().unwrap();
+            let cache = StoreCache::new_from_snapshot(store.snapshot());
+            assert!(cache.data_cache().detached_pinned_read().is_some());
+            cache
+        };
+        let mut cache = pinned();
+        let view = cache.data_cache().immutable_backing_view().unwrap();
+        let mut tx = Transaction::new();
+        let witness = Witness::new_with_scripts(vec![], vec![OpCode::PUSH1.byte()]);
+        tx.set_signers(vec![Signer::new(witness.script_hash(), WitnessScope::NONE)]);
+        tx.set_witnesses(vec![witness]);
+        tx.set_script(vec![OpCode::PUSH1.byte()]);
+        tx.set_network_fee(100_000_000);
+        tx.set_valid_until_block(42);
+        let check = |tx: &Transaction, snapshot: &StoreCache, deadline| {
+            let witness = &tx.witnesses()[0];
+            check_transaction_witness(
+                tx,
+                &settings,
+                snapshot.data_cache(),
+                &witness.script_hash(),
+                witness,
+                tx.network_fee(),
+                deadline,
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let key = (
+            view.0,
+            neo_cryptography::Crypto::sha256(&tx.try_to_bytes().unwrap()),
+        );
+        let pool = WORKERS.get_or_init(|| Workers::new(CAPACITY));
+        let pending = pool.reserve(key, deadline).unwrap();
+        assert_eq!(
+            check(&tx, &cache, Some(deadline)),
+            Err(VerifyResult::UnableToVerify)
+        );
+        // Block validation must never wait on a local duplicate. An unrelated
+        // store and a different witness on the same unsigned body also proceed.
+        let canonical_fee = check(&tx, &cache, None).unwrap();
+        let other = pinned();
+        assert_ne!(
+            other.data_cache().immutable_backing_view().unwrap().0,
+            view.0
+        );
+        assert_eq!(check(&tx, &other, Some(deadline)), Ok(canonical_fee));
+        let mut alternate = tx.clone();
+        alternate.set_witnesses(vec![Witness::new_with_scripts(
+            vec![OpCode::PUSH1.byte()],
+            vec![OpCode::PUSH1.byte()],
+        )]);
+        assert_eq!(tx.hash(), alternate.hash());
+        assert_eq!(
+            check(&alternate, &cache, Some(deadline)),
+            Err(VerifyResult::Invalid)
+        );
+        drop(pending);
+        assert_eq!(check(&tx, &cache, Some(deadline)), Ok(canonical_fee));
+        let _pending = pool.reserve(key, deadline).unwrap();
+        cache.update(StorageKey::create(-7, 1), StorageItem::from_bytes(vec![1]));
+        assert!(cache.data_cache().detached_pinned_read().is_none());
+        assert_eq!(check(&tx, &cache, Some(deadline)), Ok(canonical_fee));
+    }
+
+    #[test]
+    fn late_work_keeps_its_own_slot_without_blocking_or_completing_another_check() {
+        let pool = Workers::new(2);
+        let (release, wait) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        // Use a controlled stand-in for a slow host operation. A late success
+        // cannot approve anything, even after another check has been started.
+        let result = pool.run(A, deadline, deadline, move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            done.send(()).unwrap();
+            Ok(99)
+        });
+        assert_eq!(result, Err(VerifyResult::LocalFailure));
+        let stalled = pool.status(deadline + Duration::from_millis(20));
+        assert_eq!(
+            (
+                stalled.in_flight,
+                stalled.overdue,
+                stalled.oldest_overdue_ms
+            ),
+            (1, 1, 20)
+        );
+        let later = Instant::now() + Duration::from_secs(2);
+        let duplicate = pool.run(A, later, later, || panic!("no duplicate allowed"));
+        assert_eq!(duplicate, Err(VerifyResult::UnableToVerify));
+        assert_eq!(pool.run(B, later, later, || Ok(3)), Ok(3));
+        assert_eq!(pool.status(Instant::now()).deferred_total, 1);
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        while pool.status(Instant::now()).in_flight != 0 {
+            assert!(
+                Instant::now() < later,
+                "completed check did not return its slot"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(pool.run(A, later, later, || Ok(5)), Ok(5));
+    }
+
+    #[test]
+    fn capacity_pressure_and_late_dispatch_do_not_blame_a_witness() {
+        let pool = Workers::new(1);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let lease = pool.reserve(A, deadline).unwrap();
+        let result = pool.run(B, deadline, deadline, || unreachable!());
+        assert_eq!(result, Err(VerifyResult::UnableToVerify));
+        drop(lease);
+        let missed = Instant::now();
+        assert_eq!(
+            pool.run(A, missed, missed, || unreachable!()),
+            Err(VerifyResult::UnableToVerify)
+        );
+        let submitted = Instant::now() - 2 * MAX_START_DELAY;
+        assert_eq!(
+            pool.run(A, submitted, deadline, || Err(VerifyResult::LocalFailure)),
+            Err(VerifyResult::UnableToVerify)
+        );
+        assert_eq!(pool.run(A, submitted, deadline, || Ok(8)), Ok(8));
+        assert_eq!(
+            pool.run(B, deadline, deadline, || Err(VerifyResult::Invalid)),
+            Err(VerifyResult::Invalid)
+        );
+        assert_eq!(pool.status(Instant::now()).deferred_total, 3);
+    }
+
+    #[test]
+    fn worker_failure_does_not_consume_capacity_or_return_a_verdict() {
+        let pool = Workers::new(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            pool.run(A, deadline, deadline, || panic!("test worker exited")),
+            Err(VerifyResult::UnableToVerify)
+        );
+        assert_eq!(pool.run(B, deadline, deadline, || Ok(4)), Ok(4));
+        assert_eq!(pool.status(Instant::now()).in_flight, 0);
+    }
+}

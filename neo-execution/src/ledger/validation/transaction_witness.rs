@@ -10,6 +10,9 @@ use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::validate_strict_script;
 use std::sync::Arc;
 
+mod workers;
+pub use workers::{WitnessWorkerStatus, witness_worker_status};
+
 /// The result of the state-independent standard-witness check (the C#
 /// `Transaction.VerifyStateIndependent` quick path).
 ///
@@ -345,6 +348,48 @@ pub(super) fn check_transaction_witness(
     if gas < 0 {
         return Err(VerifyResult::Invalid);
     }
+    // Only local, unconfirmed checks have a deadline. Never dispatch block
+    // verification or move a live overlay or an observed view to another thread.
+    if let Some(until) = deadline {
+        if std::time::Instant::now() >= until {
+            return Err(VerifyResult::LocalFailure);
+        }
+        if let Some(reader) = snapshot.detached_pinned_read()
+            && let Some((store, _)) = reader.immutable_backing_view()
+        {
+            let bytes = transaction
+                .try_to_bytes()
+                .map_err(|_| VerifyResult::Invalid)?;
+            let key = (store, neo_cryptography::Crypto::sha256(&bytes));
+            let tx = transaction.clone();
+            let settings = settings.clone();
+            let hash = *hash;
+            let witness = witness.clone();
+            return workers::verify(key, until, move || {
+                run_witness(&tx, &settings, &reader, &hash, &witness, gas, deadline)
+            });
+        }
+    }
+    run_witness(
+        transaction,
+        settings,
+        snapshot,
+        hash,
+        witness,
+        gas,
+        deadline,
+    )
+}
+
+fn run_witness(
+    transaction: &Transaction,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    hash: &UInt160,
+    witness: &Witness,
+    gas: i64,
+    deadline: Option<std::time::Instant>,
+) -> Result<i64, VerifyResult> {
     let verification_gas = gas.min(Helper::MAX_VERIFICATION_GAS);
     if validate_strict_script(witness.invocation_script()).is_err() {
         return Err(VerifyResult::Invalid);
