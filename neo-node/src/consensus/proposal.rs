@@ -265,6 +265,15 @@ impl TransactionSummarySource for MempoolCandidateSource {
 /// Maximum wall-clock budget for assembling our own dBFT primary proposal block.
 /// Excess slow candidates are dropped from this round's proposal instead of risking `ChangeView`.
 const PROPOSAL_BUILD_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
+// Leave scheduling headroom in addition to the selection budget. Short
+// rounds without this much time use normal on-demand selection.
+pub(super) const PREPARATION_LEAD: std::time::Duration =
+    PROPOSAL_BUILD_TIME_BUDGET.saturating_add(std::time::Duration::from_millis(100));
+
+enum TemplateUse {
+    Prewarm,
+    Dispatch,
+}
 
 fn evict_reviewed(
     pool: &mut neo_system::mempool::MemoryPool,
@@ -595,46 +604,44 @@ impl ConsensusActor {
             .then_some((ctx.block_index, ctx.prev_hash))
     }
 
-    pub(super) fn select_or_reuse_candidate_template(
+    // Consume a prepared template at most once. Recheck the parent against
+    // a pinned ledger snapshot even when the mempool revisions match.
+    fn take_or_build_template(
         &mut self,
         max_count: usize,
-        rejected: &HashSet<UInt256>,
-    ) -> Option<(Vec<UInt256>, HashMap<UInt256, Transaction>)> {
-        let Some(round) = self.proposal_round() else {
-            self.candidate_template = None;
-            return None;
-        };
-        let Some(mut source) = MempoolCandidateSource::new(self.system.clone(), round) else {
-            self.candidate_template = None;
-            return None;
-        };
+        rejected: HashSet<UInt256>,
+        purpose: TemplateUse,
+    ) -> Option<CandidateBlockTemplate> {
+        let prepared = self.candidate_template.take();
+        let round = self.proposal_round()?;
+        let mut source = MempoolCandidateSource::new(self.system.clone(), round)?;
         let (verified_revision, quarantine_revision) = {
             let pool = self.system.mempool();
             let guard = pool.lock();
             (guard.verified_revision(), guard.quarantine_revision())
         };
         let firewall_revision = self.system.tx_firewall().revision();
-        let cacheable = !Self::is_tee_privacy_active();
 
-        if cacheable && let Some(template) = self.candidate_template.as_mut() {
+        if let Some(mut template) = prepared
+            && !Self::is_tee_privacy_active()
+        {
             if template.matches(
                 round,
                 verified_revision,
                 quarantine_revision,
                 firewall_revision,
                 max_count,
-                rejected,
+                &rejected,
             ) {
-                return Some((template.hashes.clone(), template.transactions.clone()));
+                return Some(template);
             }
-            // If only tail transactions outside the top `max_count` churned, reuse
-            // the cached block template without re-running witness checks.
+            // Only a full, unfiltered prefix can be insensitive to tail churn.
             if template.matches_meta_without_revision(
                 round,
                 quarantine_revision,
                 firewall_revision,
                 max_count,
-                rejected,
+                &rejected,
             ) && self
                 .system
                 .mempool()
@@ -642,7 +649,7 @@ impl ConsensusActor {
                 .top_verified_hashes_match(&template.hashes)
             {
                 template.verified_revision = verified_revision;
-                return Some((template.hashes.clone(), template.transactions.clone()));
+                return Some(template);
             }
         }
 
@@ -654,9 +661,12 @@ impl ConsensusActor {
         );
         // Skip transactions already rejected by >F validators; re-proposing
         // them only burns views (C# InvalidTransactions).
-        let selection = policy.select_from(&mut source, max_count, rejected);
-        if source.ledger_read_failed {
-            self.candidate_template = None;
+        let selection = policy.select_from(&mut source, max_count, &rejected);
+        // A busy witness worker can recover without a change in pool revisions.
+        // Never retain a partial selection for a future dispatch.
+        if source.ledger_read_failed
+            || (source.verification_deferred && matches!(purpose, TemplateUse::Prewarm))
+        {
             return None;
         }
         if selection.skipped_rejected > 0 {
@@ -673,81 +683,27 @@ impl ConsensusActor {
             .filter_map(|hash| source.transaction(hash).map(|tx| (*hash, (*tx).clone())))
             .collect();
 
-        if source.verification_deferred {
-            // Capacity can return without changing any mempool revision.
-            self.candidate_template = None;
-        } else if cacheable {
-            let (block_index, prev_hash) = round;
-            self.candidate_template = Some(CandidateBlockTemplate {
-                block_index,
-                prev_hash,
-                verified_revision,
-                quarantine_revision,
-                firewall_revision,
-                max_count,
-                rejected_hashes: rejected.clone(),
-                hashes: hashes.clone(),
-                transactions: transactions.clone(),
-            });
-        }
-        Some((hashes, transactions))
+        let (block_index, prev_hash) = round;
+        Some(CandidateBlockTemplate {
+            block_index,
+            prev_hash,
+            verified_revision,
+            quarantine_revision,
+            firewall_revision,
+            max_count,
+            rejected_hashes: rejected,
+            hashes,
+            transactions,
+        })
     }
 
-    pub(super) fn prewarm_candidate_template(&mut self) {
-        // RequestTransactions is emitted only once in a view. A real request
-        // waiting for a snapshot takes precedence over speculative prewarming.
-        if let Some(max_count) = self.pending_proposal_request {
-            self.propose_transactions(max_count);
-            return;
-        }
-        if Self::is_tee_privacy_active() {
-            return;
-        }
-        let Some((round, max_count, rejected)) = self.service.as_ref().and_then(|service| {
-            let ctx = service.context();
-            if !ctx.is_primary()
-                || ctx.prepare_request_received
-                || ctx.proposed_block_hash.is_some()
-                || !ctx.commits.is_empty()
-            {
-                return None;
-            }
-            let round = self.proposal_round()?;
-            let max_count = self.system.settings().max_transactions_per_block as usize;
-            let rejected: HashSet<UInt256> = ctx.rejected_hashes_above_f().into_iter().collect();
-            Some((round, max_count, rejected))
-        }) else {
-            return;
-        };
-        let (verified_revision, quarantine_revision) = {
-            let pool = self.system.mempool();
-            let guard = pool.lock();
-            (guard.verified_revision(), guard.quarantine_revision())
-        };
-        let firewall_revision = self.system.tx_firewall().revision();
-        if self.candidate_template.as_ref().is_some_and(|tpl| {
-            tpl.matches(
-                round,
-                verified_revision,
-                quarantine_revision,
-                firewall_revision,
-                max_count,
-                &rejected,
-            )
-        }) {
-            return;
-        }
-        let _ = self.select_or_reuse_candidate_template(max_count, &rejected);
-    }
-
-    fn can_retry_proposal(&self) -> bool {
+    fn active_primary(&self) -> bool {
         let Some(service) = &self.service else {
             return false;
         };
         let ctx = service.context();
         service.is_running()
             && ctx.is_primary()
-            && ctx.proposal_requested()
             && !ctx.prepare_request_received
             && !ctx.has_sent_commit()
             && !ctx.view_changing()
@@ -760,34 +716,60 @@ impl ConsensusActor {
             && at_signing_tip(&self.system, ctx.block_index)
     }
 
-    pub(super) fn propose_transactions(&mut self, max_count: usize) {
-        let retry = self.pending_proposal_request.take().is_some();
-        if self.service.is_none() || (retry && !self.can_retry_proposal()) {
-            return;
-        }
-
-        let rejected: HashSet<UInt256> = self.service.as_ref().map_or_default(|service| {
-            service
-                .context()
-                .rejected_hashes_above_f()
-                .into_iter()
-                .collect()
-        });
-
-        let Some((hashes, transactions)) =
-            self.select_or_reuse_candidate_template(max_count, &rejected)
-        else {
-            // Never turn a missing ledger view into an empty proposal.
-            self.pending_proposal_request = Some(max_count);
+    pub(super) fn prewarm_candidate_template(&mut self) {
+        let Some(service) = self.service.as_ref() else {
             return;
         };
-        if retry && !self.can_retry_proposal() {
+        let Some(due) = service.primary_deadline_ms() else {
+            return;
+        };
+        let ctx = service.context();
+        // Never sign, relay or retry a real request from the preparation wake.
+        let remaining = Duration::from_millis(due.saturating_sub(Self::current_time_ms()));
+        if remaining < PROPOSAL_BUILD_TIME_BUDGET
+            || !self.active_primary()
+            || ctx.proposed_block_hash.is_some()
+            || !ctx.commits.is_empty()
+            || Self::is_tee_privacy_active()
+        {
             return;
         }
-        self.proposal_transactions = transactions;
+        let rejected = ctx.rejected_hashes_above_f().into_iter().collect();
+        self.candidate_template = self.take_or_build_template(
+            ctx.max_transactions_per_block,
+            rejected,
+            TemplateUse::Prewarm,
+        );
+    }
+
+    pub(super) fn propose_transactions(&mut self, max_count: usize) {
+        let retry = self.pending_proposal_request.take().is_some();
+        let Some(service) = self.service.as_ref() else {
+            return;
+        };
+        let ctx = service.context();
+        if !ctx.proposal_requested() || !self.active_primary() {
+            return;
+        }
+        let rejected = ctx.rejected_hashes_above_f().into_iter().collect();
+        let Some(template) =
+            self.take_or_build_template(max_count, rejected, TemplateUse::Dispatch)
+        else {
+            // A missing parent is never an empty proposal. Retry once after
+            // transient pressure, then only on regular consensus timer ticks.
+            self.pending_proposal_request = Some(PendingProposalRequest {
+                max_count,
+                retry_at: (!retry).then(|| tokio::time::Instant::now() + Duration::from_millis(25)),
+            });
+            return;
+        };
+        if !self.active_primary() {
+            return;
+        }
+        self.proposal_transactions = template.transactions;
 
         if let Some(service) = self.service.as_mut()
-            && let Err(err) = service.on_transactions_received(hashes)
+            && let Err(err) = service.on_transactions_received(template.hashes)
         {
             warn!(target: "neo", %err, "failed to submit proposal transactions");
         }
