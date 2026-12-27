@@ -15,7 +15,7 @@ use crate::types::SeekDirection;
 use crate::types::{StorageItem, StorageKey, TrackState};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, warn};
 
@@ -132,8 +132,6 @@ pub struct PersistenceDataCache {
     /// Optional backing-store version probe. Store-backed caches set this so
     /// reads served from mirrors/LRU cannot outlive an external commit.
     generation_source: Option<Arc<GenerationSource>>,
-    /// Last backing-store generation this cache's read state was validated for.
-    observed_generation: AtomicU64,
     /// Identity of the backing store (see `ReadOnlyStoreGeneric::store_token`).
     store_token: usize,
     /// Optional per-overlay storage access observer for read/write set tracking.
@@ -170,7 +168,7 @@ impl std::fmt::Debug for PersistenceDataCache {
             .field("store_token", &self.store_token)
             .field(
                 "observed_generation",
-                &self.observed_generation.load(Ordering::Relaxed),
+                &self.shared.observed_generation.load(Ordering::Relaxed),
             )
             .field("has_backing", &self.backing.is_some())
             .field("has_store_get", &self.has_backing_get())
@@ -206,10 +204,19 @@ fn visible_trackable_item(trackable: &Trackable) -> Option<StorageItem> {
     }
 }
 
-fn overlay_item(trackable: &Trackable) -> Option<Option<StorageItem>> {
+fn overlay_item(
+    key: &StorageKey,
+    trackable: &Trackable,
+    mirrors: u64,
+) -> Option<Option<StorageItem>> {
     match trackable.state {
         TrackState::Added | TrackState::Changed => Some(Some(trackable.item.clone())),
         TrackState::Deleted | TrackState::NotFound => Some(None),
+        TrackState::None
+            if mirrors != 0 && mirrors & PersistenceDataCache::overlay_mirror_bit(key.id) != 0 =>
+        {
+            Some(Some(trackable.item.clone()))
+        }
         TrackState::None => None,
     }
 }
@@ -246,7 +253,6 @@ impl Clone for PersistenceDataCache {
             commit_parent: self.commit_parent.as_ref().map(Arc::clone),
             isolated_fork: self.isolated_fork,
             generation_source: self.generation_source.as_ref().map(Arc::clone),
-            observed_generation: AtomicU64::new(self.observed_generation.load(Ordering::Acquire)),
             store_token: self.store_token,
             access_observer: RwLock::new(observer),
             has_access_observer: AtomicBool::new(has_observer),
@@ -658,9 +664,10 @@ impl PersistenceDataCache {
     /// the write dictionary (matching C# `DataCache.TryGet`).
     #[inline]
     pub fn get_tracked(&self, key: &StorageKey) -> Option<StorageItem> {
-        let (result, in_dictionary) = self.get_inner_status(key);
+        let generation = self.refresh_if_store_changed();
+        let (result, in_dictionary) = self.get_inner_status(key, generation);
         if !in_dictionary && let Some(ref item) = result {
-            self.insert_read_track_if_missing(key, item);
+            self.insert_read_track_if_missing(key, item, generation);
         }
         if let Some(observer) = self.current_access_observer() {
             observer.on_read(key, result.is_some());
@@ -686,13 +693,12 @@ impl PersistenceDataCache {
 
     #[inline]
     fn get_inner(&self, key: &StorageKey) -> Option<StorageItem> {
-        self.get_inner_status(key).0
+        self.get_inner_status(key, self.refresh_if_store_changed())
+            .0
     }
 
     #[inline]
-    fn get_inner_status(&self, key: &StorageKey) -> (Option<StorageItem>, bool) {
-        self.refresh_if_store_changed();
-
+    fn get_inner_status(&self, key: &StorageKey, generation: u64) -> (Option<StorageItem>, bool) {
         // Match commit-side precedence: staged raw writes (`singleton` > `owned` > `bulk`)
         // supersede `dictionary` entries for Ledger/StateRoot keys.
         if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
@@ -737,14 +743,6 @@ impl PersistenceDataCache {
             return (Some(item), false);
         }
 
-        // Capture the backing store generation before reading so a concurrent
-        // commit between `backing_get` and `hot.insert_for_generation` cannot
-        // poison the shared hot-key cache with a stale pre-commit value.
-        let gen_before = self
-            .hot_key_cache
-            .as_ref()
-            .and_then(|_| self.current_backing_generation());
-
         // Fall back to backing store getter or direct parent cache delegation.
         // Observed speculative overlays read the shared parent without taking
         // an exclusive write lock to insert `TrackState::None` mirrors, avoiding
@@ -765,25 +763,11 @@ impl PersistenceDataCache {
             // A value just read from committed state is what the hot cache is
             // for. When it is retained there, the write dictionary keeps only
             // pending writes instead of mirroring every cold read.
-            let retained_in_hot_cache = if let Some(ref hot) = self.hot_key_cache {
-                match gen_before {
-                    Some(g) => {
-                        if self.current_backing_generation() == Some(g) {
-                            hot.insert_for_generation(g, key.clone(), item.clone())
-                        } else {
-                            false
-                        }
-                    }
-                    None => {
-                        hot.insert(key.clone(), item.clone());
-                        true
-                    }
-                }
-            } else {
-                false
-            };
-            if !retained_in_hot_cache {
-                self.track_in_write_cache(key, &item);
+            let retained_in_hot_cache = self.hot_key_cache.as_ref().is_some_and(|hot| {
+                hot.insert_for_generation(generation, key.clone(), item.clone())
+            });
+            if !retained_in_hot_cache && self.config.track_reads_in_write_cache {
+                self.insert_read_track_if_missing(key, &item, generation);
             }
 
             self.notify_read_hooks(key, &item);
@@ -817,19 +801,39 @@ impl PersistenceDataCache {
     /// Mirrors C# `DataCache.TryGet` populating `_dictionary` on reads so subsequent
     /// `Storage.Find` + `Storage.Put` sequences share the live `Trackable.Item` cell.
     pub fn ensure_read_tracked(&self, key: &StorageKey, item: &StorageItem) {
-        self.refresh_if_store_changed();
+        let generation = self.refresh_if_store_changed();
         if self.shared.dictionary_non_empty.load(Ordering::Acquire)
             && self.shared.inner.read().dictionary.contains_key(key)
         {
             return;
         }
-        self.insert_read_track_if_missing(key, item);
+        self.insert_read_track_if_missing(key, item, generation);
     }
 
     #[inline]
-    fn insert_read_track_if_missing(&self, key: &StorageKey, item: &StorageItem) {
+    fn insert_read_track_if_missing(&self, key: &StorageKey, item: &StorageItem, generation: u64) {
+        // Explicitly tracked reads can outlive the parent's writes (e.g. after
+        // a rollback). Inspect ancestors before locking the child. Parent merges
+        // take the locks in parent-to-child order.
+        let inherited_overlay = self.commit_parent.as_deref().is_some_and(|parent| {
+            if Self::native_contract_bit(key.id).is_some() {
+                return parent.clean_snapshot_for_contract(key.id).is_none();
+            }
+            let mut ancestor = Some(parent);
+            while let Some(cache) = ancestor {
+                if cache.contains_cached(key) {
+                    return true;
+                }
+                ancestor = cache.commit_parent.as_deref();
+            }
+            false
+        });
         let mut state = self.shared.inner.write();
+        if self.shared.observed_generation.load(Ordering::Relaxed) != generation {
+            return;
+        }
         if state.dictionary.len() < self.config.max_entries && !state.dictionary.contains_key(key) {
+            self.record_overlay_mirror(&mut state, key, inherited_overlay);
             state
                 .dictionary
                 .insert(key.clone(), Trackable::new(item.clone(), TrackState::None));
@@ -839,17 +843,39 @@ impl PersistenceDataCache {
         }
     }
 
-    fn track_in_write_cache(&self, key: &StorageKey, item: &StorageItem) {
-        if !self.config.track_reads_in_write_cache {
+    /// A raw StateRoot write can be read back into the dictionary before commit.
+    /// Preserve its origin across the raw arena drain, including on prewarm.
+    #[inline]
+    fn record_overlay_mirror(&self, state: &mut InnerState, key: &StorageKey, inherited: bool) {
+        if key.id == i32::MIN {
+            let bit = Self::storage_key_raw_prefix_bit(key);
+            if !inherited
+                && (self.shared.bulk_raw_prefix_mask.load(Ordering::Relaxed)
+                    | self
+                        .shared
+                        .singleton_raw_prefix_mask
+                        .load(Ordering::Relaxed))
+                    & bit
+                    == 0
+            {
+                return;
+            }
+            state.state_root_dict_prefix_mask |= bit;
+        } else if !inherited {
             return;
         }
-        self.insert_read_track_if_missing(key, item);
+        self.shared
+            .overlay_mirrors_mask
+            .fetch_or(Self::overlay_mirror_bit(key.id), Ordering::Release);
     }
 
-    /// Gets an item from the cache as a reference.
+    /// Reads the visible overlay item without consulting backing storage.
     #[inline]
     pub fn get_ref(&self, key: &StorageKey) -> Option<StorageItem> {
         self.refresh_if_store_changed();
+        if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
+            return Some(item);
+        }
         if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.shared.inner.read();
             if let Some(trackable) = state.dictionary.get(key)
@@ -975,6 +1001,13 @@ impl PersistenceDataCache {
     #[inline]
     #[must_use]
     pub fn contains_cached(&self, key: &StorageKey) -> bool {
+        self.refresh_if_store_changed();
+        if self
+            .try_with_bulk_raw_state_root_entry(key, |_| ())
+            .is_some()
+        {
+            return true;
+        }
         if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.shared.inner.read();
             if let Some(trackable) = state.dictionary.get(key) {
@@ -982,7 +1015,7 @@ impl PersistenceDataCache {
                     && trackable.state != TrackState::NotFound;
             }
         }
-        self.try_get_bulk_raw_state_root_entry(key).is_some()
+        false
     }
 
     /// Returns whether any `STATE_ROOT_STORAGE_ID` (`i32::MIN`) entry with the

@@ -33,7 +33,7 @@ impl PersistenceDataCache {
         });
 
         Self {
-            shared: Arc::new(SharedCacheState::new()),
+            shared: Arc::new(SharedCacheState::new(0)),
             read_only,
             on_read: OnceLock::new(),
             has_on_read: AtomicBool::new(false),
@@ -46,7 +46,6 @@ impl PersistenceDataCache {
             commit_parent: None,
             isolated_fork: false,
             generation_source: None,
-            observed_generation: AtomicU64::new(0),
             store_token: 0,
             access_observer: RwLock::new(None),
             has_access_observer: AtomicBool::new(false),
@@ -98,7 +97,7 @@ impl PersistenceDataCache {
             }),
         };
         Self {
-            shared: Arc::new(SharedCacheState::new()),
+            shared: Arc::new(SharedCacheState::new(observed_generation)),
             read_only,
             on_read: OnceLock::new(),
             has_on_read: AtomicBool::new(false),
@@ -111,7 +110,6 @@ impl PersistenceDataCache {
             commit_parent: None,
             isolated_fork: false,
             generation_source: None,
-            observed_generation: AtomicU64::new(observed_generation),
             store_token,
             access_observer: RwLock::new(None),
             has_access_observer: AtomicBool::new(false),
@@ -426,19 +424,38 @@ impl PersistenceDataCache {
     {
         let observed = source();
         self.generation_source = Some(Arc::new(source));
-        self.observed_generation.store(observed, Ordering::Release);
+        if let Some(hot) = &self.hot_key_cache {
+            hot.ensure_generation(observed);
+        }
+        self.shared
+            .observed_generation
+            .store(observed, Ordering::Release);
     }
 
     /// Binds a snapshot-backed cache to the store generation active when the
     /// snapshot was opened so downstream caches distinguish sequential snapshots.
     pub fn set_snapshot_generation(&self, generation: u64) {
-        self.observed_generation
+        if let Some(hot) = &self.hot_key_cache {
+            hot.ensure_generation(generation);
+        }
+        self.shared
+            .observed_generation
             .store(generation, Ordering::Release);
     }
 
     #[inline]
     pub(super) fn native_contract_bit(contract_id: i32) -> Option<u32> {
         ((-32..=-1).contains(&contract_id)).then(|| 1u32 << ((-contract_id - 1) as u32))
+    }
+
+    /// Native lookups retain their lock-free bits. StateRoot has its own bit.
+    /// Other contracts share a slow path that checks the dictionary by ID.
+    #[inline]
+    pub(super) fn overlay_mirror_bit(contract_id: i32) -> u64 {
+        if contract_id == i32::MIN {
+            return 1 << 32;
+        }
+        Self::native_contract_bit(contract_id).map_or(1 << 33, u64::from)
     }
 
     /// Returns the bitmask slot assigned to a native contract id (`-32..=-1`), or `0`.
@@ -481,7 +498,7 @@ impl PersistenceDataCache {
         } else if let Some(parent) = &self.commit_parent {
             parent.store_generation()
         } else {
-            self.observed_generation.load(Ordering::Acquire)
+            self.shared.observed_generation.load(Ordering::Acquire)
         }
     }
 
@@ -502,34 +519,24 @@ impl PersistenceDataCache {
                 & bit)
                 != 0;
         }
-        if !self.has_pending_changes() {
+        if contract_id != i32::MIN && !self.shared.dictionary_non_empty.load(Ordering::Acquire) {
             return false;
         }
-        self.shared
-            .inner
-            .read()
-            .dictionary
-            .iter()
-            .any(|(key, trackable)| {
-                key.id == contract_id
-                    && matches!(
-                        trackable.state,
-                        TrackState::Added | TrackState::Changed | TrackState::Deleted
-                    )
-            })
-    }
-
-    #[inline]
-    pub(super) fn current_backing_generation(&self) -> Option<u64> {
-        if let Some(StoreBacking::Store(store)) = &self.backing {
-            Some(store.state_generation())
-        } else if matches!(self.backing, Some(StoreBacking::Snapshot(_))) {
-            // A snapshot is pinned to its MVCC generation (`observed_generation`),
-            // never the live mutable store's advancing generation.
-            Some(self.observed_generation.load(Ordering::Acquire))
-        } else {
-            self.generation_source.as_ref().map(|source| source())
+        let state = self.shared.inner.read();
+        if contract_id == i32::MIN
+            && state
+                .raw_state_rows(None)
+                .is_some_and(|mut rows| rows.next().is_some())
+        {
+            return true;
         }
+        state.dictionary.iter().any(|(key, trackable)| {
+            key.id == contract_id
+                && matches!(
+                    trackable.state,
+                    TrackState::Added | TrackState::Changed | TrackState::Deleted
+                )
+        })
     }
 
     /// Discards cached reads after the backing store changed outside this cache.
@@ -537,20 +544,29 @@ impl PersistenceDataCache {
     /// Only `TrackState::None` mirrors are dropped: `Added`/`Changed`/`Deleted`
     /// entries are pending writes owned by this cache and must survive.
     #[inline]
-    pub(super) fn refresh_if_store_changed(&self) {
+    pub(super) fn refresh_if_store_changed(&self) -> u64 {
+        let observed = self.shared.observed_generation.load(Ordering::Acquire);
         let current = if let Some(StoreBacking::Store(store)) = &self.backing {
             store.state_generation()
         } else if let Some(source) = &self.generation_source {
             source()
         } else {
-            return;
+            return observed;
         };
-        if current == self.observed_generation.load(Ordering::Acquire) {
-            return;
+        if current <= observed {
+            return observed;
         }
 
+        if let Some(ref cache) = self.hot_key_cache {
+            cache.ensure_generation(current);
+        }
         {
             let mut state = self.shared.inner.write();
+            // A faster reader may have refreshed all clones while we waited.
+            let observed = self.shared.observed_generation.load(Ordering::Relaxed);
+            if current <= observed {
+                return observed;
+            }
             let InnerState {
                 dictionary,
                 live_cells,
@@ -559,6 +575,7 @@ impl PersistenceDataCache {
             dictionary.retain(|_, trackable| {
                 !matches!(trackable.state, TrackState::None | TrackState::NotFound)
             });
+            self.shared.overlay_mirrors_mask.store(0, Ordering::Release);
             if !live_cells.is_empty() {
                 live_cells.retain(|key, _| dictionary.contains_key(key));
             }
@@ -567,16 +584,18 @@ impl PersistenceDataCache {
                     .dictionary_non_empty
                     .store(false, Ordering::Release);
             }
+            // Publish under the dictionary lock so late reads from an older
+            // generation cannot install mirrors after this invalidation.
+            self.shared
+                .observed_generation
+                .store(current, Ordering::Release);
         }
-        if let Some(ref cache) = self.hot_key_cache {
-            cache.ensure_generation(current);
-        }
-        self.observed_generation.store(current, Ordering::Release);
         debug!(
             target: "neo",
             generation = current,
             "PersistenceDataCache dropped stale read state after an external commit"
         );
+        current
     }
 
     /// Returns true if PersistenceDataCache is read-only.
@@ -589,31 +608,9 @@ impl PersistenceDataCache {
     #[inline]
     #[must_use]
     pub fn mvcc_epoch(&self) -> Option<(usize, u64)> {
-        if let Some(StoreBacking::Snapshot(snapshot)) = &self.backing {
-            return snapshot
-                .mvcc_epoch()
-                .filter(|_| self.store_token != 0)
-                .map(|epoch| (self.store_token, epoch));
-        }
-        if self.backing.is_none()
-            && !self.has_pending_changes()
-            && let Some(ref parent) = self.commit_parent
+        if self.has_pending_changes()
+            || self.shared.overlay_mirrors_mask.load(Ordering::Acquire) != 0
         {
-            return parent.mvcc_epoch();
-        }
-        None
-    }
-
-    /// Returns `(store_token, mvcc_epoch)` when this cache and its parent chain
-    /// contain no pending writes to `contract_id`.
-    ///
-    /// Unlike [`Self::mvcc_epoch`], unrelated writes (such as `LedgerContract`
-    /// persisting block headers at `contract_id == -4`) do not invalidate the
-    /// returned epoch.
-    #[inline]
-    #[must_use]
-    pub fn mvcc_epoch_for_contract(&self, contract_id: i32) -> Option<(usize, u64)> {
-        if self.has_pending_contract_writes(contract_id) {
             return None;
         }
         if let Some(StoreBacking::Snapshot(snapshot)) = &self.backing {
@@ -622,14 +619,69 @@ impl PersistenceDataCache {
                 .filter(|_| self.store_token != 0)
                 .map(|epoch| (self.store_token, epoch));
         }
-        if let Some(ref parent) = self.commit_parent {
-            return parent.mvcc_epoch_for_contract(contract_id);
+        if self.backing.is_none()
+            && let Some(ref parent) = self.commit_parent
+        {
+            return parent.mvcc_epoch();
         }
         None
     }
 
     /// Returns `(store_token, mvcc_epoch)` when this cache and its parent chain
-    /// contain no pending writes to `ContractManagement` (`contract_id == -1`).
+    /// contain no pending writes or retained overlay values for `contract_id`.
+    ///
+    /// Unlike [`Self::mvcc_epoch`], unrelated writes (such as `LedgerContract`
+    /// persisting block headers at `contract_id == -4`) do not invalidate the
+    /// returned epoch.
+    #[inline]
+    #[must_use]
+    pub fn mvcc_epoch_for_contract(&self, contract_id: i32) -> Option<(usize, u64)> {
+        let snapshot = self.clean_snapshot_for_contract(contract_id)?;
+        let token = snapshot.store_token();
+        (token != 0).then_some((token, snapshot.mvcc_epoch()?))
+    }
+
+    /// Identifies the exact pinned view, including in-memory snapshots, while
+    /// no overlay has modified this contract. Live readers have no stable view.
+    #[must_use]
+    pub fn pinned_view_for_contract(&self, contract_id: i32) -> Option<(usize, u64)> {
+        self.clean_snapshot_for_contract(contract_id)?
+            .pinned_rpc_view()
+    }
+
+    pub(super) fn clean_snapshot_for_contract(
+        &self,
+        contract_id: i32,
+    ) -> Option<&dyn StoreSnapshot> {
+        if self.has_pending_contract_writes(contract_id) {
+            return None;
+        }
+        let bit = Self::overlay_mirror_bit(contract_id);
+        let mut cache = self;
+        loop {
+            if cache.shared.overlay_mirrors_mask.load(Ordering::Acquire) & bit != 0
+                && (contract_id == i32::MIN
+                    || Self::native_contract_bit(contract_id).is_some()
+                    || cache
+                        .shared
+                        .inner
+                        .read()
+                        .dictionary
+                        .keys()
+                        .any(|key| key.id == contract_id))
+            {
+                return None;
+            }
+            match &cache.backing {
+                Some(StoreBacking::Snapshot(snapshot)) => return Some(snapshot.as_ref()),
+                None => cache = cache.commit_parent.as_deref()?,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Returns `(store_token, mvcc_epoch)` when this cache and its parent chain
+    /// contain no pending writes or retained overlay values for `ContractManagement`.
     ///
     /// Unlike [`Self::mvcc_epoch`], unrelated writes (such as `LedgerContract`
     /// persisting block headers at `contract_id == -4`) do not invalidate the
@@ -641,16 +693,10 @@ impl PersistenceDataCache {
     }
 
     /// Identifies a pinned memory view for the contract metadata cache only.
-    /// A child can inherit the view until it stages a ContractManagement write.
+    /// A child can inherit the view while its ContractManagement data matches the pin.
     pub fn memory_contract_metadata_id(&self) -> Option<usize> {
-        if self.own_pending_native_writes_mask() & Self::native_contract_mask_bit(-1) != 0 {
-            return None;
-        }
-        match &self.backing {
-            Some(StoreBacking::Snapshot(snapshot)) => snapshot.memory_contract_metadata_id(),
-            None => self.commit_parent.as_ref()?.memory_contract_metadata_id(),
-            Some(StoreBacking::Store(_) | StoreBacking::Callbacks(_)) => None,
-        }
+        self.clean_snapshot_for_contract(-1)?
+            .memory_contract_metadata_id()
     }
 
     /// Returns whether this cache has an authoritative persistent read view.
@@ -701,12 +747,9 @@ impl PersistenceDataCache {
         let Some(shared) = Arc::get_mut(&mut self.shared) else {
             return false;
         };
-        shared.dictionary_non_empty.store(false, Ordering::Release);
+        shared.clear_dictionary_flags();
         shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
         shared.singleton_raw_prefix_mask.store(0, Ordering::Release);
-        shared
-            .pending_native_writes_mask
-            .store(0, Ordering::Release);
         let state = shared.inner.get_mut();
         state.dictionary.clear();
         state.live_cells.clear();
@@ -772,12 +815,9 @@ impl PersistenceDataCache {
             state.singleton_raw_writes.clear();
             state.raw_write_index.get_mut().clear();
             state.state_root_dict_prefix_mask = 0;
-            shared.dictionary_non_empty.store(false, Ordering::Release);
+            shared.clear_dictionary_flags();
             shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
             shared.singleton_raw_prefix_mask.store(0, Ordering::Release);
-            shared
-                .pending_native_writes_mask
-                .store(0, Ordering::Release);
         }
         self.commit_parent = None;
         *self.access_observer.get_mut() = None;
@@ -804,7 +844,7 @@ impl PersistenceDataCache {
         };
         let has_collector = collector.is_some();
         Self {
-            shared: Arc::new(SharedCacheState::new()),
+            shared: Arc::new(SharedCacheState::new(0)),
             read_only: false,
             on_read: OnceLock::new(),
             has_on_read: AtomicBool::new(false),
@@ -821,7 +861,6 @@ impl PersistenceDataCache {
             commit_parent: Some(parent),
             isolated_fork: false,
             generation_source: None,
-            observed_generation: AtomicU64::new(0),
             store_token: self.store_token,
             access_observer: RwLock::new(observer),
             has_access_observer: AtomicBool::new(has_observer),
@@ -873,14 +912,7 @@ impl PersistenceDataCache {
                 let mut child_state = child.shared.inner.write();
                 child_state.live_cells.clear();
                 child_state.state_root_dict_prefix_mask = 0;
-                child
-                    .shared
-                    .pending_native_writes_mask
-                    .store(0, Ordering::Release);
-                child
-                    .shared
-                    .dictionary_non_empty
-                    .store(false, Ordering::Release);
+                child.shared.clear_dictionary_flags();
                 child
                     .shared
                     .bulk_raw_prefix_mask
@@ -952,14 +984,7 @@ impl PersistenceDataCache {
             child_state.live_cells.clear();
             child_state.state_root_dict_prefix_mask = 0;
             child_state.raw_write_index.get_mut().clear();
-            child
-                .shared
-                .pending_native_writes_mask
-                .store(0, Ordering::Release);
-            child
-                .shared
-                .dictionary_non_empty
-                .store(false, Ordering::Release);
+            child.shared.clear_dictionary_flags();
             child
                 .shared
                 .bulk_raw_prefix_mask
@@ -1095,14 +1120,7 @@ impl PersistenceDataCache {
             let mut child_state = child.shared.inner.write();
             child_state.live_cells.clear();
             child_state.state_root_dict_prefix_mask = 0;
-            child
-                .shared
-                .pending_native_writes_mask
-                .store(0, Ordering::Release);
-            child
-                .shared
-                .dictionary_non_empty
-                .store(false, Ordering::Release);
+            child.shared.clear_dictionary_flags();
             child
                 .shared
                 .bulk_raw_prefix_mask
@@ -1178,6 +1196,16 @@ impl PersistenceDataCache {
     /// that the parent can never invalidate) leak into the parent's view.
     pub fn fork_isolated(&self) -> Self {
         let state = self.shared.inner.read();
+        let generation = self.shared.observed_generation.load(Ordering::Relaxed);
+        let pending = self
+            .shared
+            .pending_native_writes_mask
+            .load(Ordering::Relaxed);
+        let mirrors = self.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
+        let singleton_mask = self
+            .shared
+            .singleton_raw_prefix_mask
+            .load(Ordering::Relaxed);
         let cloned_state = InnerState {
             dictionary: state.dictionary.clone(),
             live_cells: InnerState::new().live_cells,
@@ -1200,10 +1228,12 @@ impl PersistenceDataCache {
         // A fork owns a private hot-key cache: its speculative fills are
         // discarded together with the fork, never observed by the parent.
         let hot_key_cache = self.config.enable_hot_key_cache.then(|| {
-            Arc::new(HotKeyCache::new(
+            let cache = Arc::new(HotKeyCache::new(
                 self.config.hot_key_cache_capacity,
                 HOT_KEY_CACHE_SHARDS,
-            ))
+            ));
+            cache.ensure_generation(generation);
+            cache
         });
 
         let on_read = OnceLock::new();
@@ -1220,14 +1250,12 @@ impl PersistenceDataCache {
         Self {
             shared: Arc::new(SharedCacheState::from_parts(
                 cloned_state,
+                generation,
                 fork_non_empty,
                 fork_raw_mask,
-                self.shared
-                    .singleton_raw_prefix_mask
-                    .load(Ordering::Acquire),
-                self.shared
-                    .pending_native_writes_mask
-                    .load(Ordering::Acquire),
+                singleton_mask,
+                pending,
+                mirrors,
             )),
             read_only: self.read_only,
             on_read,
@@ -1241,7 +1269,6 @@ impl PersistenceDataCache {
             commit_parent: self.commit_parent.as_ref().map(Arc::clone),
             isolated_fork: true,
             generation_source: self.generation_source.as_ref().map(Arc::clone),
-            observed_generation: AtomicU64::new(self.observed_generation.load(Ordering::Acquire)),
             store_token: self.store_token,
             access_observer: RwLock::new(observer),
             has_access_observer: AtomicBool::new(has_observer),

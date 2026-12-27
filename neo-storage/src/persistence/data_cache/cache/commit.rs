@@ -1100,12 +1100,26 @@ impl PersistenceDataCache {
         singleton_raw_writes.clear();
         raw_write_index.get_mut().clear();
         *state_root_dict_prefix_mask = 0;
-        dictionary.retain(|_, trackable| match trackable.state {
+        // The backing snapshot stays pinned to the pre-commit database. Keep
+        // read-your-writes mirrors without labelling them as reads of that pin.
+        let mut mirrors = 0;
+        let existing = self.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
+        dictionary.retain(|key, trackable| match trackable.state {
             TrackState::Added | TrackState::Changed => {
+                mirrors |= Self::overlay_mirror_bit(key.id);
+                if key.id == i32::MIN {
+                    *state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
+                }
                 trackable.state = TrackState::None;
                 true
             }
             TrackState::Deleted => false,
+            TrackState::None
+                if key.id == i32::MIN && existing & Self::overlay_mirror_bit(key.id) != 0 =>
+            {
+                *state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
+                true
+            }
             TrackState::None | TrackState::NotFound => true,
         });
         if !live_cells.is_empty() {
@@ -1115,6 +1129,11 @@ impl PersistenceDataCache {
             self.shared
                 .dictionary_non_empty
                 .store(false, Ordering::Release);
+        }
+        if mirrors != 0 {
+            self.shared
+                .overlay_mirrors_mask
+                .fetch_or(mirrors, Ordering::Release);
         }
         self.shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
         self.shared
@@ -1135,15 +1154,10 @@ impl PersistenceDataCache {
         state.singleton_raw_writes.clear();
         state.raw_write_index.get_mut().clear();
         state.state_root_dict_prefix_mask = 0;
-        self.shared
-            .dictionary_non_empty
-            .store(false, Ordering::Release);
+        self.shared.clear_dictionary_flags();
         self.shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
         self.shared
             .singleton_raw_prefix_mask
-            .store(0, Ordering::Release);
-        self.shared
-            .pending_native_writes_mask
             .store(0, Ordering::Release);
         drop(state);
         if let Some(ref cache) = self.hot_key_cache {

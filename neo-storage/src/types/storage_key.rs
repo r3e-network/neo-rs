@@ -396,7 +396,13 @@ impl Ord for StorageKey {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match self.id.cmp(&other.id) {
-            std::cmp::Ordering::Equal => self.key.as_slice().cmp(other.key.as_slice()),
+            // A raw key shorter than the contract id may have the same suffix
+            // as a contract-zero key. Ordered maps must distinguish them like Eq.
+            std::cmp::Ordering::Equal => self
+                .key
+                .as_slice()
+                .cmp(other.key.as_slice())
+                .then_with(|| self.is_short_raw.cmp(&other.is_short_raw)),
             other => other,
         }
     }

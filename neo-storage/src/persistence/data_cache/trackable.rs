@@ -4,7 +4,7 @@ use parking_lot::RwLock;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use thiserror::Error;
 
 /// Represents an entry in the cache with tracking state.
@@ -521,6 +521,8 @@ impl RawWriteIndex {
 /// Consolidated shared cache state stored behind a single `Arc` so overlay
 /// creation, cloning, and teardown pay 1 atomic/heap allocation instead of 5.
 pub(crate) struct SharedCacheState {
+    /// Generation of the read mirrors in `inner`, shared by all cache clones.
+    pub(crate) observed_generation: AtomicU64,
     /// Lock-free gate tracking whether `inner.dictionary` may contain any entries.
     pub(crate) dictionary_non_empty: AtomicBool,
     /// Lock-free bitmask tracking which `STATE_ROOT_STORAGE_ID` prefix bytes are staged
@@ -530,18 +532,23 @@ pub(crate) struct SharedCacheState {
     pub(crate) singleton_raw_prefix_mask: AtomicU64,
     /// Lock-free bitmask of negative native contract IDs (-1..-32) with pending writes.
     pub(crate) pending_native_writes_mask: AtomicU32,
+    /// Read mirrors retained from overlay writes, not from the pinned snapshot.
+    /// These affect view reuse even though there is nothing left to commit.
+    pub(crate) overlay_mirrors_mask: AtomicU64,
     /// Protected dictionary, live cells, and staged raw buffers.
     pub(crate) inner: RwLock<InnerState>,
 }
 
 impl SharedCacheState {
     #[inline]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(generation: u64) -> Self {
         Self {
+            observed_generation: AtomicU64::new(generation),
             dictionary_non_empty: AtomicBool::new(false),
             bulk_raw_prefix_mask: AtomicU64::new(0),
             singleton_raw_prefix_mask: AtomicU64::new(0),
             pending_native_writes_mask: AtomicU32::new(0),
+            overlay_mirrors_mask: AtomicU64::new(0),
             inner: RwLock::new(InnerState::new()),
         }
     }
@@ -549,18 +556,30 @@ impl SharedCacheState {
     #[inline]
     pub(crate) fn from_parts(
         inner: InnerState,
+        generation: u64,
         dictionary_non_empty: bool,
         bulk_raw_prefix_mask: u64,
         singleton_raw_prefix_mask: u64,
         pending_native_writes_mask: u32,
+        overlay_mirrors_mask: u64,
     ) -> Self {
         Self {
+            observed_generation: AtomicU64::new(generation),
             dictionary_non_empty: AtomicBool::new(dictionary_non_empty),
             bulk_raw_prefix_mask: AtomicU64::new(bulk_raw_prefix_mask),
             singleton_raw_prefix_mask: AtomicU64::new(singleton_raw_prefix_mask),
             pending_native_writes_mask: AtomicU32::new(pending_native_writes_mask),
+            overlay_mirrors_mask: AtomicU64::new(overlay_mirrors_mask),
             inner: RwLock::new(inner),
         }
+    }
+
+    /// Called under the dictionary write lock or with exclusive ownership.
+    #[inline]
+    pub(crate) fn clear_dictionary_flags(&self) {
+        self.dictionary_non_empty.store(false, Ordering::Release);
+        self.pending_native_writes_mask.store(0, Ordering::Release);
+        self.overlay_mirrors_mask.store(0, Ordering::Release);
     }
 }
 

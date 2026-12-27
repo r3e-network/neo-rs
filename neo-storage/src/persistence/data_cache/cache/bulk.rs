@@ -758,12 +758,7 @@ impl PersistenceDataCache {
         let dict = std::mem::take(&mut state.dictionary);
         state.live_cells.clear();
         state.state_root_dict_prefix_mask = 0;
-        self.shared
-            .dictionary_non_empty
-            .store(false, Ordering::Release);
-        self.shared
-            .pending_native_writes_mask
-            .store(0, Ordering::Release);
+        self.shared.clear_dictionary_flags();
         let mut entries = Vec::with_capacity(dict.len());
         for (key, trackable) in dict {
             match trackable.state {
@@ -784,7 +779,7 @@ impl PersistenceDataCache {
         if keys.is_empty() || !self.config.track_reads_in_write_cache || self.read_only {
             return;
         }
-        self.refresh_if_store_changed();
+        let generation = self.refresh_if_store_changed();
 
         let missing: Vec<StorageKey> = if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.shared.inner.read();
@@ -801,6 +796,9 @@ impl PersistenceDataCache {
 
         let fetched = self.try_multi_get_unobserved(&missing);
         let mut state = self.shared.inner.write();
+        if self.shared.observed_generation.load(Ordering::Relaxed) != generation {
+            return;
+        }
         let mut inserted_any = false;
         for (key, item_opt) in missing.into_iter().zip(fetched) {
             if state.dictionary.len() < self.config.max_entries
@@ -808,6 +806,7 @@ impl PersistenceDataCache {
             {
                 match item_opt {
                     Some(item) => {
+                        self.record_overlay_mirror(&mut state, &key, false);
                         state
                             .dictionary
                             .insert(key, Trackable::new(item, TrackState::None));

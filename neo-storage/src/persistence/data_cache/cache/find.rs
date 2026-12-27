@@ -9,6 +9,63 @@ use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
+impl InnerState {
+    /// Iterate readable raw entries in commit order. The ledger uses the
+    /// same buffers for commit-only entries, which must stay out of scans.
+    pub(super) fn raw_state_rows<'a>(
+        &'a self,
+        prefix: Option<&'a [u8]>,
+    ) -> Option<impl Iterator<Item = (&'a [u8], &'a [u8])>> {
+        const ID: [u8; 4] = i32::MIN.to_le_bytes();
+        if self.bulk_raw_writes.is_empty()
+            && self.owned_raw_writes.is_empty()
+            && self.singleton_raw_writes.is_empty()
+        {
+            return None;
+        }
+        let prefix = prefix.unwrap_or_default();
+        let filter = if ID.starts_with(prefix) {
+            &ID[..]
+        } else if prefix.starts_with(&ID) {
+            prefix
+        } else {
+            return None;
+        };
+        let owned = self
+            .owned_raw_writes
+            .iter()
+            .chain(&self.singleton_raw_writes)
+            .map(|(k, v)| (k.as_slice(), v.as_slice()));
+        Some(
+            self.bulk_raw_writes
+                .iter()
+                .chain(owned)
+                .filter(move |(k, _)| k.starts_with(filter)),
+        )
+    }
+
+    fn merge_raw_state_rows<V>(
+        &self,
+        prefix: Option<&[u8]>,
+        rows: &mut Vec<(StorageKey, V)>,
+        wrap: impl Fn(StorageItem) -> V,
+    ) {
+        let Some(raw) = self.raw_state_rows(prefix) else {
+            return;
+        };
+        let latest: hashbrown::HashMap<_, _> = raw.collect();
+        if !latest.is_empty() {
+            rows.retain(|(key, _)| !key.with_serialized_bytes(|bytes| latest.contains_key(bytes)));
+            rows.extend(latest.into_iter().map(|(key, value)| {
+                (
+                    StorageKey::from_bytes(key),
+                    wrap(StorageItem::from_slice(value)),
+                )
+            }));
+        }
+    }
+}
+
 impl PersistenceDataCache {
     /// Finds items by key prefix.
     pub fn find(
@@ -62,6 +119,9 @@ impl PersistenceDataCache {
                     };
                     overlays.push((key.clone(), entry));
                 }
+                state.merge_raw_state_rows(prefix_bytes.as_deref(), &mut overlays, |v| {
+                    Some(live_storage_item(v))
+                });
                 overlays
             };
 
@@ -102,7 +162,7 @@ impl PersistenceDataCache {
                 live_cells,
                 ..
             } = &mut *state;
-            dictionary
+            let mut entries = dictionary
                 .iter()
                 .filter(|(key, _)| key_matches_prefix(key, prefix_bytes.as_deref()))
                 .filter_map(|(key, trackable)| {
@@ -115,7 +175,9 @@ impl PersistenceDataCache {
                         .clone();
                     Some((key.clone(), cell))
                 })
-                .collect()
+                .collect();
+            state.merge_raw_state_rows(prefix_bytes.as_deref(), &mut entries, live_storage_item);
+            entries
         };
 
         if prefix_bytes.as_deref().is_none_or(|p| p.len() < 4) {
@@ -259,20 +321,27 @@ impl PersistenceDataCache {
                 || key_prefix
                     .and_then(|prefix| Self::native_contract_bit(prefix.id))
                     .is_some_and(|bit| {
-                        (self
-                            .shared
-                            .pending_native_writes_mask
-                            .load(Ordering::Acquire)
-                            & bit)
-                            == 0
+                        self.own_pending_native_writes_mask() & bit == 0
+                            && self.shared.overlay_mirrors_mask.load(Ordering::Acquire)
+                                & u64::from(bit)
+                                == 0
                     });
-            let overlays = if skip_dictionary_scan {
+            let raw_may_match = key_prefix
+                .is_none_or(|prefix| prefix.is_short_raw() || prefix.id == i32::MIN)
+                && (self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire)
+                    | self
+                        .shared
+                        .singleton_raw_prefix_mask
+                        .load(Ordering::Acquire))
+                    != 0;
+            let overlays = if skip_dictionary_scan && !raw_may_match {
                 Vec::new()
             } else {
                 let state = self.shared.inner.read();
+                let mirrors = self.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
                 let mut overlays: Vec<(StorageKey, Option<StorageItem>)> = Vec::new();
                 for (key, trackable) in &state.dictionary {
-                    let Some(item) = overlay_item(trackable) else {
+                    let Some(item) = overlay_item(key, trackable, mirrors) else {
                         continue;
                     };
                     if !key_matches_prefix(key, prefix_bytes.as_deref()) {
@@ -280,6 +349,7 @@ impl PersistenceDataCache {
                     }
                     overlays.push((key.clone(), item));
                 }
+                state.merge_raw_state_rows(prefix_bytes.as_deref(), &mut overlays, Some);
                 overlays
             };
 
@@ -329,14 +399,16 @@ impl PersistenceDataCache {
 
         let mut entries: Vec<(StorageKey, StorageItem)> = {
             let state = self.shared.inner.read();
-            state
+            let mut entries = state
                 .dictionary
                 .iter()
                 .filter(|(key, _)| key_matches_prefix(key, prefix_bytes.as_deref()))
                 .filter_map(|(key, trackable)| {
                     visible_trackable_item(trackable).map(|item| (key.clone(), item))
                 })
-                .collect()
+                .collect();
+            state.merge_raw_state_rows(prefix_bytes.as_deref(), &mut entries, |item| item);
+            entries
         };
 
         // Unprefixed and short-prefix (< 4B) scans must follow C# byte order like the merged path.

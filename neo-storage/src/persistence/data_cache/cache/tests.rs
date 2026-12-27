@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 fn item(value: &[u8]) -> StorageItem {
     StorageItem::from_bytes(value.to_vec())
@@ -99,6 +99,68 @@ fn isolated_fork_of_cloned_overlay_reads_parent_without_committing_to_it() {
 }
 
 #[test]
+fn late_reads_cannot_repopulate_a_refreshed_write_dictionary() {
+    use std::sync::Barrier;
+    let mut stale = Vec::new();
+    for hot in [false, true] {
+        for read in ["get", "get_tracked", "prewarm_hit", "prewarm_miss"] {
+            let epoch = Arc::new(AtomicU64::new(0));
+            let paused = Arc::new(Barrier::new(2));
+            let key = StorageKey::new(9, b"account".to_vec());
+            let pending = StorageKey::new(9, b"pending".to_vec());
+            let get: Arc<StoreGetFn> = {
+                let paused = Arc::clone(&paused);
+                let epoch = Arc::clone(&epoch);
+                Arc::new(move |_| {
+                    if epoch.load(Ordering::Acquire) == 0 {
+                        paused.wait();
+                        paused.wait();
+                        return (read != "prewarm_miss").then(|| item(b"old"));
+                    }
+                    Some(item(b"new"))
+                })
+            };
+            let mut cache = PersistenceDataCache::new_with_config(
+                false,
+                Some(get),
+                None,
+                DataCacheConfig {
+                    enable_hot_key_cache: hot,
+                    ..Default::default()
+                },
+            );
+            let generation = Arc::clone(&epoch);
+            cache.set_generation_source(move || generation.load(Ordering::Acquire));
+            std::thread::scope(|scope| {
+                let reader = cache.clone();
+                let target = &key;
+                scope.spawn(move || match read {
+                    "get" => {
+                        reader.get(target);
+                    }
+                    "get_tracked" => {
+                        reader.get_tracked(target);
+                    }
+                    _ => reader.prewarm_keys(std::slice::from_ref(target)),
+                });
+                paused.wait();
+                // The other reader advances the shared dictionary while the
+                // first still owns a result from the previous generation.
+                epoch.store(1, Ordering::Release);
+                cache.refresh_if_store_changed();
+                cache.try_add(pending.clone(), item(b"local")).unwrap();
+                paused.wait();
+            });
+            if cache.get(&key).map(|v| v.to_value()) != Some(b"new".to_vec()) {
+                stale.push((hot, read));
+            }
+            assert_eq!(cache.get(&pending).unwrap().to_value(), b"local");
+        }
+    }
+    assert!(stale.is_empty(), "stale results: {stale:?}");
+}
+
+#[test]
 fn external_commit_generation_drops_stale_reads() {
     let backing = Arc::new(parking_lot::Mutex::new(b"v1".to_vec()));
     let backing_get = Arc::clone(&backing);
@@ -117,13 +179,15 @@ fn external_commit_generation_drops_stale_reads() {
 
     let key = StorageKey::new(9, b"k".to_vec());
     let pending = StorageKey::new(9, b"pending".to_vec());
-    assert_eq!(cache.get(&key).unwrap().to_value(), b"v1".to_vec());
+    assert_eq!(cache.get_tracked(&key).unwrap().to_value(), b"v1".to_vec());
+    assert!(cache.contains_cached(&key));
     cache.try_add(pending.clone(), item(b"pending")).unwrap();
 
     // A sibling writer commits a new value and advances the store version.
     *backing.lock() = b"v2".to_vec();
     generation.fetch_add(1, Ordering::AcqRel);
 
+    assert!(!cache.contains_cached(&key));
     assert_eq!(cache.get(&key).unwrap().to_value(), b"v2".to_vec());
     // Pending writes are owned by this cache and survive the refresh.
     assert_eq!(cache.get(&pending).unwrap().to_value(), b"pending".to_vec());
@@ -549,6 +613,196 @@ fn seek_limited_paginates_past_tombstones_for_store_seek_and_store_find() {
         .map(|(k, v)| (k, v.to_value()))
         .collect();
     assert_eq!(fwd_find, vec![(k3, b"v3".to_vec()), (k4, b"v4".to_vec())]);
+}
+
+#[test]
+fn pinned_contract_view_excludes_only_writes_to_the_requested_contract() {
+    use crate::persistence::{StoreCache, providers::MemoryStore, write_store::WriteStore};
+
+    let mut store = MemoryStore::new();
+    let key = StorageKey::create(-7, 1);
+    store.put(key.to_array(), vec![1]).unwrap();
+    let snapshot = store.snapshot();
+    let view = snapshot.pinned_rpc_view().unwrap();
+    store.put(key.to_array(), vec![2]).unwrap();
+    let parent = StoreCache::new_from_snapshot(snapshot).data_cache_arc();
+    let child = parent.clone_cache_from_arc();
+    assert_eq!(child.pinned_view_for_contract(-7), Some(view));
+    assert_ne!(store.snapshot().pinned_rpc_view(), Some(view));
+    assert_eq!(child.mvcc_epoch_for_contract(-7), None);
+    child.add(StorageKey::create(-4, 2), item(&[3]));
+    assert_eq!(child.pinned_view_for_contract(-7), Some(view));
+    assert_eq!(child.pinned_view_for_contract(-4), None);
+    parent.delete(&key);
+    assert_eq!(child.pinned_view_for_contract(-7), None);
+    assert_eq!(child.pinned_view_for_contract(-1), Some(view));
+    let live = StoreCache::new_from_store(Arc::new(store), false);
+    assert_eq!(live.data_cache().pinned_view_for_contract(-7), None);
+}
+
+fn check_committed_mirrors_do_not_alias_pinned_views(store: &dyn Store) {
+    use crate::persistence::StoreCache;
+
+    let key = StorageKey::create(-7, 1);
+    let mut seed = StoreCache::new_from_snapshot(store.snapshot());
+    seed.update(key.clone(), item(&[1]));
+    seed.try_commit().unwrap();
+
+    let snapshot = store.snapshot();
+    let view = snapshot.pinned_rpc_view().unwrap();
+    let mut writer = StoreCache::new_from_snapshot(Arc::clone(&snapshot));
+    let survivor = writer.data_cache().clone();
+    let child = survivor.clone_cache();
+    child.update(key.clone(), item(&[2]));
+    child.commit_and_drain().unwrap();
+    assert!(survivor.has_pending_contract_writes(-7));
+    writer.try_commit().unwrap();
+    assert_eq!(snapshot.try_get_bytes(&key.to_array()), Some(vec![1]));
+    assert_eq!(
+        store.snapshot().try_get_bytes(&key.to_array()),
+        Some(vec![2])
+    );
+    assert_eq!(snapshot.pinned_rpc_view(), Some(view));
+
+    let fork = survivor.fork_isolated();
+    for cache in [writer.data_cache(), &survivor, &child, &fork] {
+        assert!(!cache.has_pending_changes());
+        assert!(!cache.has_pending_contract_writes(-7));
+        assert_eq!(cache.get(&key), Some(item(&[2])));
+        assert_eq!(cache.pinned_view_for_contract(-7), None);
+        assert_eq!(cache.mvcc_epoch_for_contract(-7), None);
+        assert_eq!(cache.mvcc_epoch(), None);
+        assert_eq!(cache.pinned_view_for_contract(-1), Some(view));
+        let expected = vec![(key.clone(), item(&[2]))];
+        for direction in [SeekDirection::Forward, SeekDirection::Backward] {
+            assert_eq!(
+                cache.find(Some(&key), direction).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(cache.seek_limited(Some(&key), None, direction, 1), expected);
+        }
+    }
+
+    // Returning to the old pin is valid only after the overlay has been discarded.
+    survivor.reset();
+    assert_eq!(child.get(&key), Some(item(&[1])));
+    assert_eq!(child.pinned_view_for_contract(-7), Some(view));
+    assert_eq!(fork.get(&key), Some(item(&[2])));
+    assert_eq!(fork.pinned_view_for_contract(-7), None);
+}
+
+#[test]
+fn memory_committed_mirrors_do_not_alias_pinned_views() {
+    use crate::persistence::providers::MemoryStore;
+    check_committed_mirrors_do_not_alias_pinned_views(&MemoryStore::new());
+}
+
+#[test]
+#[cfg(feature = "mdbx")]
+fn mdbx_committed_mirrors_do_not_alias_pinned_views() {
+    use crate::persistence::providers::{MdbxConfig, MdbxStoreProvider};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = MdbxConfig::default().with_max_map_size(128 * 1024 * 1024);
+    config.storage.path = dir.path().to_path_buf();
+    let store = MdbxStoreProvider::new(config).open_mdbx_store("").unwrap();
+    check_committed_mirrors_do_not_alias_pinned_views(store.as_ref());
+}
+
+#[test]
+fn retaining_parent_values_cannot_survive_rollback_as_clean_views() {
+    use crate::persistence::{StoreCache, providers::MemoryStore, write_store::WriteStore};
+
+    let key = StorageKey::create(-1, 1);
+    let mut store = MemoryStore::new();
+    store.put(key.to_array(), vec![1]).unwrap();
+    let snapshot = store.snapshot();
+    let view = snapshot.pinned_rpc_view().unwrap();
+    let writer = StoreCache::new_from_snapshot(snapshot);
+    let root = writer.data_cache();
+    let child = root.clone_cache();
+    let sibling = root.clone_cache();
+    child.update(key.clone(), item(&[2]));
+    child.commit();
+    assert_eq!(sibling.get_tracked(&key), Some(item(&[2])));
+    let fork = sibling.fork_isolated();
+    root.reset();
+
+    assert_eq!(root.pinned_view_for_contract(-1), Some(view));
+    assert_eq!(root.memory_contract_metadata_id(), Some(view.0));
+    for cache in [&child, &sibling, &fork] {
+        assert_eq!(cache.get(&key), Some(item(&[2])));
+        assert!(!cache.has_pending_changes());
+        assert_eq!(cache.pinned_view_for_contract(-1), None);
+        assert_eq!(cache.memory_contract_metadata_id(), None);
+        assert_eq!(cache.pinned_view_for_contract(-7), Some(view));
+        cache.reset();
+        assert_eq!(cache.get_tracked(&key), Some(item(&[1])));
+        assert_eq!(cache.pinned_view_for_contract(-1), Some(view));
+        assert_eq!(cache.memory_contract_metadata_id(), Some(view.0));
+    }
+}
+
+#[test]
+fn pending_raw_rows_exclude_the_state_root_view_only() {
+    use crate::persistence::{StoreCache, providers::MemoryStore, write_store::WriteStore};
+
+    let mut store = MemoryStore::new();
+    let key = StorageKey::create(i32::MIN, 4);
+    store.put(key.to_array(), vec![1]).unwrap();
+    let writer = StoreCache::new_from_snapshot(store.snapshot());
+    let root = writer.data_cache();
+    let view = root.pinned_view_for_contract(i32::MIN).unwrap();
+    root.stage_commit_only_raw_writes(vec![(StorageKey::create(-4, 4).to_array(), vec![9])])
+        .unwrap();
+    assert_eq!(root.pinned_view_for_contract(i32::MIN), Some(view));
+    root.stage_bulk_raw_slice(&key.to_array(), &[2]).unwrap();
+    let child = root.clone_cache();
+    for cache in [root, &child] {
+        assert_eq!(cache.get(&key), Some(item(&[2])));
+        assert!(cache.has_pending_contract_writes(i32::MIN));
+        assert_eq!(cache.pinned_view_for_contract(i32::MIN), None);
+        assert_eq!(cache.pinned_view_for_contract(-7), Some(view));
+    }
+}
+
+#[test]
+fn retained_raw_mirrors_after_commit_exclude_the_old_pin() {
+    use crate::persistence::{StoreCache, providers::MemoryStore, write_store::WriteStore};
+
+    for prewarm in [false, true] {
+        let mut store = MemoryStore::new();
+        let key = StorageKey::create(i32::MIN, 4);
+        store.put(key.to_array(), vec![1]).unwrap();
+        let mut writer = StoreCache::new_from_snapshot(store.snapshot());
+        let root = writer.data_cache_arc();
+        let view = root.pinned_view_for_contract(i32::MIN).unwrap();
+        root.stage_bulk_raw_slice(&key.to_array(), &[2]).unwrap();
+        if prewarm {
+            root.prewarm_keys(std::slice::from_ref(&key));
+        } else {
+            assert_eq!(root.get_tracked(&key), Some(item(&[2])));
+        }
+        writer.try_commit().unwrap();
+        assert!(!root.has_pending_changes());
+        assert_eq!(root.get(&key), Some(item(&[2])));
+        assert_eq!(
+            root.pinned_view_for_contract(i32::MIN),
+            None,
+            "prewarm={prewarm}"
+        );
+        assert_eq!(root.pinned_view_for_contract(-7), Some(view));
+        assert_eq!(
+            root.seek_limited(Some(&key), None, SeekDirection::Forward, 1),
+            vec![(key.clone(), item(&[2]))]
+        );
+        // A raw batch must fall back to the tracked value instead of reading
+        // the old pin through the raw delegate.
+        assert_eq!(
+            root.try_multi_get_raw_uncached_for_state_root(&[&key.to_array()]),
+            None
+        );
+    }
 }
 
 #[test]
@@ -1147,6 +1401,244 @@ fn delete_unchecked_deletes_backing_entry_without_prior_read() {
         .expect("delete_unchecked");
     assert_eq!(reads.load(Ordering::Relaxed), 0);
     assert_eq!(state_of(&cache, &key), Some(TrackState::Deleted));
+}
+
+#[test]
+fn bounded_scan_keeps_short_and_contract_zero_keys_distinct() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+
+    let cache = StoreCache::new_from_snapshot(MemoryStore::new().snapshot());
+    let dc = cache.data_cache();
+    let short = StorageKey::from_bytes(&[0]);
+    let full = StorageKey::new(0, vec![0]);
+    dc.add(short.clone(), item(&[1]));
+    dc.add(full.clone(), item(&[2]));
+    assert_ne!(short, full);
+    let rows = dc.seek_limited(Some(&short), None, SeekDirection::Forward, 2);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, short);
+    assert_eq!(rows[1].0, full);
+}
+
+#[test]
+fn state_root_scans_match_point_reads_before_and_after_commit() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+
+    let store = MemoryStore::new();
+    let prefix = StorageKey::new(i32::MIN, vec![5]);
+    let key = |n| StorageKey::new(i32::MIN, vec![5, n]);
+    let mut seed = StoreCache::new_from_snapshot(store.snapshot());
+    for n in [1, 2, 4, 5] {
+        seed.add(key(n), item(&[n]));
+    }
+    seed.try_commit().unwrap();
+
+    let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+    let dc = cache.data_cache();
+    dc.try_update(key(2), item(&[20])).unwrap();
+    dc.try_delete(&key(4)).unwrap();
+    dc.stage_bulk_raw_slice(&key(2).to_array(), &[21]).unwrap();
+    dc.stage_bulk_raw_slice(&key(3).to_array(), &[30]).unwrap();
+    dc.stage_bulk_raw_write(key(2).to_array(), vec![22])
+        .unwrap();
+    dc.stage_bulk_raw_slice(&key(2).to_array(), &[23]).unwrap();
+    dc.stage_bulk_raw_singleton_write(key(3).to_array(), vec![31])
+        .unwrap();
+    dc.stage_bulk_raw_slice(&StorageKey::new(i32::MIN, vec![6, 1]).to_array(), &[60])
+        .unwrap();
+
+    let check = |view: &PersistenceDataCache| {
+        for direction in [SeekDirection::Forward, SeekDirection::Backward] {
+            let mut expected = vec![
+                (key(1), vec![1]),
+                (key(2), vec![22]),
+                (key(3), vec![31]),
+                (key(5), vec![5]),
+            ];
+            if direction == SeekDirection::Backward {
+                expected.reverse();
+            }
+            for (k, v) in &expected {
+                assert_eq!(view.get(k).unwrap().to_value(), *v);
+            }
+            let rows = view
+                .find(Some(&prefix), direction)
+                .map(|(k, v)| (k, v.to_value()))
+                .collect::<Vec<_>>();
+            assert_eq!(rows, expected);
+            let live = view
+                .find_live_items(Some(&prefix), direction)
+                .map(|(k, v)| (k, v.read().to_value()))
+                .collect::<Vec<_>>();
+            assert_eq!(live, expected);
+            for skip in 0..=expected.len() {
+                let start = skip.checked_sub(1).map(|i| &expected[i].0);
+                let page = view
+                    .seek_limited(Some(&prefix), start, direction, 2)
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_value()))
+                    .collect::<Vec<_>>();
+                assert_eq!(page, &expected[skip..(skip + 2).min(expected.len())]);
+            }
+        }
+    };
+    check(dc);
+    check(&dc.clone_cache());
+    cache.try_commit().unwrap();
+    check(StoreCache::new_from_snapshot(store.snapshot()).data_cache());
+}
+
+#[test]
+#[cfg(feature = "mdbx")]
+fn mixed_state_root_pages_match_an_independent_byte_map_on_mdbx() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::{MdbxConfig, MdbxStoreProvider};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = MdbxConfig::default().with_max_map_size(128 * 1024 * 1024);
+    config.storage.path = dir.path().to_path_buf();
+    let store = MdbxStoreProvider::new(config).open_mdbx_store("").unwrap();
+    let key = |i: u8| StorageKey::new(i32::MIN, vec![i % 4 * 64 + 5, i]);
+    let mut expected = BTreeMap::new();
+    let mut seed = StoreCache::new_from_snapshot(store.snapshot());
+    for i in 0..96 {
+        seed.add(key(i), item(&[0, i]));
+        expected.insert(key(i).to_array(), vec![0, i]);
+    }
+    seed.try_commit().unwrap();
+    let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+    let dc = cache.data_cache();
+    // All four prefixes collide in the 64-bit mask. Mix holes, duplicate
+    // writes and repeated keys in different raw buffers across page edges.
+    for i in (0..128).rev() {
+        let bytes = key(i).to_array();
+        if i % 3 == 0 {
+            dc.delete_unchecked(key(i)).unwrap();
+            expected.remove(&bytes);
+        } else if i % 5 == 0 {
+            dc.try_update(key(i), item(&[1, i])).unwrap();
+            expected.insert(bytes.clone(), vec![1, i]);
+        }
+        if i % 7 == 0 {
+            dc.stage_bulk_raw_singleton_write(bytes.clone(), vec![4, i])
+                .unwrap();
+        }
+        if i % 2 == 0 {
+            dc.stage_bulk_raw_write(bytes.clone(), vec![3, i]).unwrap();
+        }
+        if i % 5 == 0 {
+            dc.stage_bulk_raw_slice(&bytes, &[2, i]).unwrap();
+        }
+        if let Some(tier) = [(7, 4), (2, 3), (5, 2)]
+            .into_iter()
+            .find_map(|(d, t)| (i % d == 0).then_some(t))
+        {
+            expected.insert(bytes, vec![tier, i]);
+        }
+    }
+    let check = |view: &PersistenceDataCache| {
+        for i in 0..128 {
+            assert_eq!(
+                view.get(&key(i)).map(|v| v.to_value()),
+                expected.get(&key(i).to_array()).cloned()
+            );
+        }
+        for prefix in [vec![], vec![5], vec![197]] {
+            let prefix = StorageKey::new(i32::MIN, prefix);
+            let mut wanted: Vec<_> = expected
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix.to_array()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for direction in [SeekDirection::Forward, SeekDirection::Backward] {
+                let encode = |(k, v): (StorageKey, StorageItem)| (k.to_array(), v.to_value());
+                let all: Vec<_> = view.find(Some(&prefix), direction).map(encode).collect();
+                assert_eq!(all, wanted);
+                for limit in [1, 7, 32] {
+                    let mut start = None;
+                    for page in wanted.chunks(limit).chain(std::iter::once(&[][..])) {
+                        let rows =
+                            view.seek_limited(Some(&prefix), start.as_ref(), direction, limit);
+                        start = rows.last().map(|(k, _)| k.clone());
+                        assert_eq!(rows.into_iter().map(encode).collect::<Vec<_>>(), page);
+                    }
+                }
+                wanted.reverse();
+            }
+        }
+    };
+    check(dc);
+    check(&dc.clone_cache());
+    cache.try_commit().unwrap();
+    check(StoreCache::new_from_snapshot(store.snapshot()).data_cache());
+}
+
+#[test]
+fn raw_only_scans_page_in_serialized_order_without_commit_only_ledger_writes() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+
+    let cache = StoreCache::new_from_snapshot(MemoryStore::new().snapshot());
+    let dc = cache.data_cache();
+    let key = |n| StorageKey::new(i32::MIN, vec![5, n]);
+    for n in [6, 3, 1, 4, 5, 2, 3] {
+        dc.stage_bulk_raw_slice(&key(n).to_array(), &[n]).unwrap();
+    }
+    dc.stage_bulk_raw_write(key(3).to_array(), vec![33])
+        .unwrap();
+    dc.stage_commit_only_raw_writes(vec![(StorageKey::new(-4, vec![5]).to_array(), vec![7])])
+        .unwrap();
+
+    for prefix in [
+        None,
+        Some(StorageKey::from_bytes(&[0, 0, 0])),
+        Some(StorageKey::new(i32::MIN, vec![5])),
+    ] {
+        let prefix = prefix.as_ref();
+        assert_eq!(dc.find(prefix, SeekDirection::Forward).count(), 6);
+        for direction in [SeekDirection::Forward, SeekDirection::Backward] {
+            let expected: Vec<_> = dc
+                .find(prefix, direction)
+                .map(|(k, v)| (k, v.to_value()))
+                .collect();
+            for limit in [0, 1, 2, 6, usize::MAX] {
+                let rows = dc
+                    .seek_limited(prefix, Some(&key(4)), direction, limit)
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_value()))
+                    .collect::<Vec<_>>();
+                let expected = expected
+                    .iter()
+                    .skip_while(|(k, _)| *k != key(4))
+                    .skip(1)
+                    .take(limit)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert_eq!(rows, expected);
+            }
+        }
+    }
+    let unrelated = StorageKey::new(-4, vec![]);
+    assert_eq!(dc.find(Some(&unrelated), SeekDirection::Forward).count(), 0);
+}
+
+#[test]
+fn raw_state_root_put_supersedes_cached_tombstone() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+
+    let cache = StoreCache::new_from_snapshot(MemoryStore::new().snapshot());
+    let dc = cache.data_cache();
+    let key = StorageKey::new(i32::MIN, vec![5, 42]);
+    dc.delete_unchecked(key.clone()).unwrap();
+    assert!(!dc.contains_cached(&key));
+    dc.stage_bulk_raw_slice(&key.to_array(), &[7]).unwrap();
+    assert_eq!(dc.get(&key).unwrap().to_value(), [7]);
+    assert_eq!(dc.get_ref(&key).unwrap().to_value(), [7]);
+    assert!(dc.contains_state_root_key_cached(5, &key.to_array()));
+    assert!(dc.contains_cached(&key));
 }
 
 #[test]

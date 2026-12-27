@@ -24,17 +24,44 @@ impl PersistenceDataCache {
         let mut overlay_live = Vec::new();
         {
             let state = self.shared.inner.read();
+            let mirrors = self.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
             for (key, trackable) in &state.dictionary {
                 if !key_matches_prefix(key, prefix_bytes.as_deref()) || !inside_cursor(key) {
                     continue;
                 }
-                match overlay_item(trackable) {
+                match overlay_item(key, trackable, mirrors) {
                     Some(Some(item)) => overlay_live.push((key.clone(), item)),
                     Some(None) => {
                         deleted_keys.insert(key.clone());
                     }
                     None => {}
                 }
+            }
+            // Keep only this page's raw candidates. They come after dictionary
+            // writes, so insertion into the final map also resolves overrides.
+            if let Some(raw) = state.raw_state_rows(prefix_bytes.as_deref()) {
+                let mut page = BTreeMap::new();
+                for (key, value) in raw {
+                    if let Some(cursor) = start {
+                        let cmp = cursor.compare_serialized_bytes(key);
+                        if match direction {
+                            SeekDirection::Forward => !cmp.is_lt(),
+                            SeekDirection::Backward => !cmp.is_gt(),
+                        } {
+                            continue;
+                        }
+                    }
+                    page.insert(key, value);
+                    if page.len() > limit {
+                        match direction {
+                            SeekDirection::Forward => page.pop_last(),
+                            SeekDirection::Backward => page.pop_first(),
+                        };
+                    }
+                }
+                overlay_live.extend(page.into_iter().map(|(key, value)| {
+                    (StorageKey::from_bytes(key), StorageItem::from_slice(value))
+                }));
             }
         }
 
