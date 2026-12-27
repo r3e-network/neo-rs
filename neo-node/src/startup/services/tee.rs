@@ -10,6 +10,9 @@ use parking_lot::RwLock as ParkingRwLock;
 use std::{path::PathBuf, sync::Arc};
 use tracing::{info, warn};
 
+#[cfg(test)]
+mod tests;
+
 #[cfg(feature = "tee")]
 pub(crate) fn maybe_enable_tee_runtime(
     cli: &NodeCli,
@@ -160,7 +163,7 @@ pub(crate) fn maybe_enable_tee_runtime(
         "TEE attestation report generated"
     );
 
-    install_tee_mempool_bridge(system, Arc::clone(&runtime));
+    install_tee_mempool_bridge(system, &runtime).context("failed to install TEE mempool bridge")?;
     info!(
         target: "neo::tee",
         "TEE mempool bridge installed for canonical mempool events"
@@ -264,45 +267,79 @@ fn resolve_tee_stage_failure(
     crate::keystore::tee_integration::clear_active_runtime();
     Ok(None)
 }
-#[cfg(feature = "tee")]
+
+/// A committed N3 transaction retires every witness variant, even when its
+/// encrypted submission never appeared in the public pool.
+struct TeeCommitCleanup(std::sync::Weak<crate::keystore::tee_integration::TeeRuntime>);
+
+impl neo_system::events::handlers::CommittedHandler for TeeCommitCleanup {
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        false
+    }
+
+    fn blockchain_committed_handler(
+        &self,
+        _: Option<&NeoSystem>,
+        block: &neo_protocol::payloads::Block,
+    ) {
+        if block.transactions.is_empty() {
+            return;
+        }
+        let Some(runtime) = self.0.upgrade() else {
+            return;
+        };
+        if runtime.mempool.is_empty() {
+            return;
+        }
+        for tx in &block.transactions {
+            let hash = tx.hash().to_array();
+            if runtime.mempool.contains(&hash) {
+                runtime.mempool.remove_transaction(&hash);
+            }
+        }
+    }
+}
+
 fn install_tee_mempool_bridge(
-    system: &Arc<NeoSystem>,
-    runtime: Arc<crate::keystore::tee_integration::TeeRuntime>,
-) {
+    system: &NeoSystem,
+    runtime: &Arc<crate::keystore::tee_integration::TeeRuntime>,
+) -> Result<()> {
+    if system.get_service::<TeeCommitCleanup>()?.is_some() {
+        bail!("TEE mempool bridge already installed");
+    }
+    let cleanup = Arc::new(TeeCommitCleanup(Arc::downgrade(runtime)));
+    system.register_committed_handler(cleanup.clone())?;
+    system.add_service::<TeeCommitCleanup, _>(cleanup)?;
+
+    // Encrypted intake has its own lifecycle. Public additions are not
+    // re-sealed and public evictions cannot discard an unrevealed submission
+    // sharing the unsigned hash. Proposal review retires exact resolved bytes.
+    if runtime.privacy_enabled() {
+        return Ok(());
+    }
+
     let mempool = system.mempool();
     let mut guard = mempool.lock();
 
-    // The added-callback hands the transaction bytes to the TEE mempool; when
-    // the runtime has privacy mode enabled, `add_transaction` seals them into
-    // a MempoolCiphertext envelope internally (and zeroizes the plaintext), so
-    // the host-side mirror stores only ciphertext plus hash. With privacy off
-    // this is byte-for-byte the pre-privacy plaintext mirror.
+    // With privacy off the TEE pool mirrors public additions and removals.
     let existing_added = guard.transaction_added.take();
-    let runtime_for_added = Arc::clone(&runtime);
+    let runtime_for_added = Arc::downgrade(runtime);
     guard.transaction_added = Some(Box::new(move |pool, tx| {
         if let Some(handler) = &existing_added {
             handler(pool, tx);
         }
 
-        // In privacy mode, `TeeMempool` exclusively holds sealed ciphertexts
-        // admitted via `sendrawtransactionencrypted`. Do not re-encrypt
-        // already-public P2P plaintext transactions with ML-KEM-768 (avoids
-        // per-tx KEM CPU amplification and reveal bounce-back loops);
-        // `tee_ordered_candidates` merges both pools at proposal time.
-        if runtime_for_added.privacy_enabled() {
+        let Some(runtime) = runtime_for_added.upgrade() else {
             return;
-        }
-
-        let mut tx_hash = [0u8; 32];
-        tx_hash.copy_from_slice(tx.hash().as_bytes().as_ref());
+        };
 
         let mut sender = [0u8; 20];
         if let Some(script_hash) = tx.sender() {
             sender.copy_from_slice(script_hash.as_bytes().as_ref());
         }
 
-        if let Err(err) = runtime_for_added.mempool.add_transaction(
-            tx_hash,
+        if let Err(err) = runtime.mempool.add_transaction(
+            tx.hash().to_array(),
             tx.to_bytes(),
             tx.network_fee(),
             tx.system_fee(),
@@ -324,19 +361,22 @@ fn install_tee_mempool_bridge(
     }));
 
     let existing_removed = guard.transaction_removed.take();
-    let runtime_for_removed = Arc::clone(&runtime);
+    let runtime_for_removed = Arc::downgrade(runtime);
     guard.transaction_removed = Some(Box::new(move |pool, args| {
         if let Some(handler) = &existing_removed {
             handler(pool, args);
         }
 
+        let Some(runtime) = runtime_for_removed.upgrade() else {
+            return;
+        };
         for tx in &args.transactions {
-            let mut tx_hash = [0u8; 32];
-            tx_hash.copy_from_slice(tx.hash().as_bytes().as_ref());
-            runtime_for_removed.mempool.remove_transaction(&tx_hash);
+            runtime.mempool.remove_transaction(&tx.hash().to_array());
         }
     }));
+    Ok(())
 }
+
 #[cfg(feature = "tee")]
 pub(crate) fn maybe_enable_tee_wallet(
     cli: &NodeCli,
