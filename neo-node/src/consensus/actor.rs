@@ -474,12 +474,17 @@ impl ConsensusActor {
             service.set_signer(Some(signer.clone()));
             service.set_expected_block_time(expected_block_time);
             service.set_max_transactions_per_block(max_transactions_per_block);
-            if let Err(err) = service.start(block_index, now, prev_hash, block_version) {
+            if let Err(err) = service.start_from_persisted(
+                block_index,
+                now,
+                prev_hash,
+                prev_timestamp,
+                block_version,
+            ) {
                 warn!(target: "neo", %err, "failed to start consensus round");
                 self.deactivate(DbftRound::Waiting);
                 return;
             }
-            service.set_prev_timestamp(prev_timestamp);
             service.set_next_consensus(next_consensus);
             return;
         }
@@ -495,12 +500,13 @@ impl ConsensusActor {
         service.set_signer(Some(signer));
         service.set_expected_block_time(expected_block_time);
         service.set_max_transactions_per_block(max_transactions_per_block);
-        if let Err(err) = service.start(block_index, now, prev_hash, block_version) {
+        if let Err(err) =
+            service.start_from_persisted(block_index, now, prev_hash, prev_timestamp, block_version)
+        {
             warn!(target: "neo", %err, "failed to start consensus round");
             self.deactivate(DbftRound::Waiting);
             return;
         }
-        service.set_prev_timestamp(prev_timestamp);
         service.set_next_consensus(next_consensus);
         self.install_service(service, event_rx);
     }
@@ -885,12 +891,29 @@ impl ConsensusActor {
             Duration::from_secs(1),
         );
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Keep the existing one-second watchdog for retries and backups.
+        // A primary gets one additional wake at its actual deadline, independent
+        // of the watchdog phase. Do not rearm it for every relay message.
+        let mut proposal_timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let mut armed_for = None;
 
         if self.settings.auto_start || manual_start {
             self.start_from_chain();
         }
 
         loop {
+            let deadline = self
+                .service
+                .as_ref()
+                .and_then(ConsensusService::primary_deadline_ms);
+            if deadline != armed_for {
+                armed_for = deadline.and_then(|at| {
+                    let delay = Duration::from_millis(at.saturating_sub(Self::current_time_ms()));
+                    let wake = tokio::time::Instant::now().checked_add(delay)?;
+                    proposal_timer.as_mut().reset(wake);
+                    Some(at)
+                });
+            }
             #[cfg(feature = "ai-diagnostics")]
             let recovery_wait = recovery_notify.notified();
             #[cfg(not(feature = "ai-diagnostics"))]
@@ -931,6 +954,13 @@ impl ConsensusActor {
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
+                // Process persisted blocks first. A busy relay queue must not
+                // starve a due proposal. The service rechecks its live clock
+                // and round and remains the sole dispatcher of proposals.
+                () = &mut proposal_timer, if armed_for.is_some() => {
+                    armed_for = None;
+                    self.on_timer_tick();
+                }
                 res = relay_rx.recv() => match res {
                     Ok(outcome) => self.on_relay_result(outcome),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {

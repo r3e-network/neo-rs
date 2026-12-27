@@ -112,7 +112,7 @@ pub(super) fn sign_commit(network: u32, block_hash: &UInt256, private_key: &[u8;
 }
 
 pub(super) struct PersistCompletedHarness {
-    services: Vec<ConsensusService>,
+    pub(super) services: Vec<ConsensusService>,
     receivers: Vec<mpsc::Receiver<ConsensusEvent>>,
     events: Vec<ConsensusEvent>,
     offline: Option<usize>,
