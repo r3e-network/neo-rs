@@ -14,7 +14,7 @@ set -euo pipefail
 #   -h, --help          show this help
 #
 # <backup_dir> is what `neo-node db backup`, `neo-node --backup-dir`, or the
-# admin console's "back up now" button wrote: one MDBX + StaticFiles snapshot
+# admin console's "Back up" button wrote: one MDBX + StaticFiles snapshot
 # per store and a BACKUP_MANIFEST naming them with SHA-256 checksums. Without
 # --to/--store the stores go back to the directories they were taken from.
 #
@@ -229,6 +229,9 @@ done
 
 PRIMARY="$(manifest_value primary_store || true)"
 echo "restore complete."
+if [[ ( -n "$TO" || ${#OVERRIDE_NAMES[@]} -gt 0 ) && ${#DEST_NAMES[@]} -gt 1 ]]; then
+  echo "Before restarting, point each plugin and recovery store at its restored path above."
+fi
 if [[ -n "$PRIMARY" ]]; then
   for index in "${!DEST_NAMES[@]}"; do
     if [[ "${DEST_NAMES[$index]}" == "$PRIMARY" ]]; then

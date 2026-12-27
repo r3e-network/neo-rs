@@ -19,7 +19,7 @@ CONFIG ?= config/config.example.toml
 MAINNET_ARGS = $(if $(MAINNET_CONFIG),--config $(MAINNET_CONFIG),--network mainnet)
 TESTNET_ARGS = $(if $(TESTNET_CONFIG),--config $(TESTNET_CONFIG),--network testnet)
 BACKUP_DIR ?= backups
-ADMIN_URL ?= http://127.0.0.1:$(if $(NEO_ADMIN_PORT),$(NEO_ADMIN_PORT),8080)
+ADMIN_URL ?= http://127.0.0.1:$(if $(NEO_ADMIN_PORT),$(NEO_ADMIN_PORT),49340)
 
 # Color codes for output
 GREEN = \033[0;32m
@@ -79,7 +79,7 @@ help:
 	@echo "  make db-clean       - Clean blockchain database"
 	@echo "  make db-backup      - Consistent backup with the node stopped (neo-node --backup-dir)"
 	@echo "  make db-restore     - Put a backup back in place (node must be stopped)"
-	@echo "  make backup-rocksdb - Consistent backup of a running node via its admin console (ADMIN_URL, NEO_ADMIN_TOKEN)"
+	@echo "  make backup-rocksdb - Online backup through --web (ADMIN_URL, NEO_ADMIN_TOKEN_FILE)"
 	@echo ""
 	@echo "$(YELLOW)Release:$(NC)"
 	@echo "  make release        - Create release binaries"
@@ -282,7 +282,7 @@ db-restore:
 
 # Consistent backup of a running node: scripts/backup-rocksdb.sh asks the
 # admin console for a consistent snapshot of every open MDBX store. The node must run
-# with --admin-port and --admin-token; pass the token in NEO_ADMIN_TOKEN.
+# with --web and bearer access. Set NEO_ADMIN_TOKEN_FILE or NEO_ADMIN_TOKEN.
 #
 # Both backup targets write the same layout (one snapshot directory per store
 # and a BACKUP_MANIFEST); db-backup needs `full`/`mdbx`, and

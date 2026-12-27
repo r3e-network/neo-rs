@@ -13,8 +13,8 @@
 #     block archives with SHA-256 checksums.
 # BACKUP_MODE=online
 #     Asks the running node's admin console for a live backup and does not
-#     stop the service. The service has to run with --admin-port and
-#     --admin-token; pass the same values in NEO_ADMIN_PORT and NEO_ADMIN_TOKEN.
+#     stop the service. Requires --web and bearer access. Set
+#     NEO_ADMIN_TOKEN_FILE or NEO_ADMIN_TOKEN. NEO_ADMIN_PORT defaults to 49340.
 #     Uses scripts/backup-rocksdb.sh (legacy helper name) from the repository checkout.
 #
 # Restore: scripts/restore-backup.sh <backup_dir>/data (stop the service first).
@@ -106,10 +106,10 @@ backup_stores_online() {
     if [[ ! -f "$helper" ]]; then
         fail "online backup needs $helper; run from the repository checkout or use BACKUP_MODE=offline"
     fi
-    if [[ -z "${NEO_ADMIN_PORT:-}" || -z "${NEO_ADMIN_TOKEN:-}" ]]; then
-        fail "online backup needs NEO_ADMIN_PORT and NEO_ADMIN_TOKEN (the service must run with --admin-port and --admin-token)"
+    if [[ -z "${NEO_ADMIN_TOKEN_FILE:-}" && -z "${NEO_ADMIN_TOKEN:-}" ]]; then
+        fail "online backup needs --web with bearer access and NEO_ADMIN_TOKEN_FILE or NEO_ADMIN_TOKEN"
     fi
-    "$helper" --admin-url "http://127.0.0.1:${NEO_ADMIN_PORT}" --target "$BACKUP_DIR/$BACKUP_NAME/data"
+    "$helper" --admin-url "http://127.0.0.1:${NEO_ADMIN_PORT:-49340}" --target "$BACKUP_DIR/$BACKUP_NAME/data"
 }
 
 verify_backup() {
@@ -131,7 +131,7 @@ verify_backup() {
         fi
         log "  store '$name': complete"
     done
-    log "Backup layout verified (MDBX data files present; run 'neo-node db verify-backup $BACKUP_DIR/$BACKUP_NAME/data' or 'scripts/restore-backup.sh --dry-run $BACKUP_DIR/$BACKUP_NAME/data' for SHA-256 verification)"
+    log "MDBX files found. To verify checksums, run neo-node db verify-backup '$BACKUP_DIR/$BACKUP_NAME/data'"
 }
 
 create_manifest() {

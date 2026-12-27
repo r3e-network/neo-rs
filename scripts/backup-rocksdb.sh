@@ -8,7 +8,7 @@ set -euo pipefail
 # Each copy is taken atomically while the node keeps running, so it is one point in
 # time per store. Archiving the open database directories at file level is not safe.
 #
-# The node must run with --admin-port and --admin-token (docs/admin-console.md).
+# The node needs --web and bearer automation (docs/admin-console.md).
 # For a node that is stopped use `neo-node --backup-dir <dir>`; it writes the
 # same layout without a console.
 #
@@ -16,11 +16,12 @@ set -euo pipefail
 #
 # Options:
 #   --target DIR     directory to create (default: $BACKUP_DIR/neo-node-<timestamp>)
-#   --admin-url URL  admin console base URL (default: http://127.0.0.1:${NEO_ADMIN_PORT:-8080})
-#   --token TOKEN    admin token (default: $NEO_ADMIN_TOKEN)
+#   --admin-url URL  console base URL (default: http://127.0.0.1:${NEO_ADMIN_PORT:-49340})
+#   --token-file FILE  private admin token file (default: $NEO_ADMIN_TOKEN_FILE)
+#   --token TOKEN    admin token (default: $NEO_ADMIN_TOKEN, prefer a file)
 #   --poll SECS      seconds between status polls (default: 5)
-#   --archive        also pack the finished backup into <target>.tar.gz and
-#                    remove the directory
+#   --archive        pack the finished backup into a new <target>.tar.gz
+#                    and remove the directory once packing succeeds
 #   -h, --help       show this help
 #
 # The result is restored with scripts/restore-backup.sh <backup_dir> (unpack
@@ -28,7 +29,7 @@ set -euo pipefail
 # does not stop it, the node logs "storage backup written" when it is done.
 
 usage() {
-  sed -n '4,30p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '4,/^$/p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -37,8 +38,10 @@ die() {
 }
 
 BACKUP_DIR="${BACKUP_DIR:-backups}"
-ADMIN_URL="${NEO_ADMIN_URL:-http://127.0.0.1:${NEO_ADMIN_PORT:-8080}}"
+ADMIN_URL="${NEO_ADMIN_URL:-http://127.0.0.1:${NEO_ADMIN_PORT:-49340}}"
 TOKEN="${NEO_ADMIN_TOKEN:-}"
+TOKEN_FILE="${NEO_ADMIN_TOKEN_FILE:-}"
+unset NEO_ADMIN_TOKEN
 TARGET=""
 POLL=5
 ARCHIVE=0
@@ -58,6 +61,13 @@ while [[ $# -gt 0 ]]; do
     --token)
       [[ $# -ge 2 ]] || die "$1 needs a token"
       TOKEN="$2"
+      TOKEN_FILE=""
+      shift 2
+      ;;
+    --token-file)
+      [[ $# -ge 2 ]] || die "$1 needs a path"
+      TOKEN_FILE="$2"
+      TOKEN=""
       shift 2
       ;;
     --poll)
@@ -72,9 +82,26 @@ while [[ $# -gt 0 ]]; do
 done
 
 command -v curl >/dev/null 2>&1 || die "curl is required"
-[[ -n "$TOKEN" ]] || die "no admin token: pass --token or set NEO_ADMIN_TOKEN (the node must run with --admin-token)"
+if [[ -n "$TOKEN_FILE" ]]; then
+  [[ -z "$TOKEN" ]] || die "set only one of NEO_ADMIN_TOKEN and NEO_ADMIN_TOKEN_FILE"
+  [[ -f "$TOKEN_FILE" && -r "$TOKEN_FILE" ]] || die "cannot read admin token file"
+  [[ "$(wc -c < "$TOKEN_FILE")" -le 4096 ]] || die "admin token file exceeds 4096 bytes"
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;; # protect the file with Windows ACLs
+    *)
+      mode="$(stat -Lc '%a' -- "$TOKEN_FILE" 2>/dev/null || stat -Lf '%Lp' "$TOKEN_FILE")"
+      [[ "$mode" =~ ^[0-7]+00$ ]] || die "admin token file must be owner-only (0600)"
+      ;;
+  esac
+  TOKEN="$(< "$TOKEN_FILE")"
+  TOKEN="${TOKEN%$'\r'}"
+fi
+[[ -n "$TOKEN" ]] || die "no admin token: set NEO_ADMIN_TOKEN_FILE or NEO_ADMIN_TOKEN"
+[[ "$TOKEN" != *$'\r'* && "$TOKEN" != *$'\n'* ]] || die "admin token must be a single line"
 [[ "$POLL" =~ ^[1-9][0-9]*$ ]] || die "--poll needs a whole number of seconds"
 ADMIN_URL="${ADMIN_URL%/}"
+[[ "$ADMIN_URL" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?$ || "$ADMIN_URL" == https://* ]] ||
+  die "use the loopback console or a trusted HTTPS origin"
 
 if [[ -z "$TARGET" ]]; then
   TARGET="$BACKUP_DIR/neo-node-$(date +%Y%m%d-%H%M%S)"
@@ -91,6 +118,9 @@ if command -v cygpath >/dev/null 2>&1; then
   node_target="$(cygpath -m "$TARGET")"
 fi
 if [[ -e "$node_target" ]]; then die "target already exists: $TARGET"; fi
+if [[ "$ARCHIVE" -eq 1 && -e "$TARGET.tar.gz" ]]; then
+  die "archive already exists: $TARGET.tar.gz"
+fi
 
 json_escape() {
   local text="$1"
@@ -103,13 +133,14 @@ json_escape() {
 api() {
   local method="$1" path="$2" body="${3:-}" out
   local args=(-sS --connect-timeout 5 -X "$method"
-    -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json'
+    -H @- -H 'Accept: application/json'
     -w '\n%{http_code}')
   if [[ -n "$body" ]]; then
     args+=(-H 'Content-Type: application/json' --data-binary "$body")
   fi
-  out="$(curl "${args[@]}" "$ADMIN_URL$path")" ||
-    die "cannot reach the admin console at $ADMIN_URL ($path); is the node running with --admin-port?"
+  # Never put the credential in curl's process arguments.
+  out="$(printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -q "${args[@]}" "$ADMIN_URL$path")" ||
+    die "cannot reach the admin console at $ADMIN_URL ($path). Check --web and --admin-port"
   printf '%s\n%s' "${out##*$'\n'}" "${out%$'\n'*}"
 }
 
@@ -188,22 +219,32 @@ json_list() {
   printf '%s' "${rest//\"/}"
 }
 
-split_reply "$(api POST /api/backup/start "{\"target\":\"$(json_escape "$node_target")\"}")"
+reply="$(api POST /api/backup/start "{\"target\":\"$(json_escape "$node_target")\"}")"
+split_reply "$reply"
 response="$BODY"
 if [[ "$STATUS" != "200" || "$(json_field "$response" ok)" != "true" ]]; then
   reason="$(json_field "$response" error)" || reason="$response"
-  [[ "$STATUS" != "401" ]] || reason="admin token rejected ($reason)"
+  [[ "$STATUS" != "401" ]] || reason="check the token and bearer policy. With MFA use the console or an offline backup"
   die "the node did not start the backup: $reason"
 fi
+# The console reports only the latest job. Another operator may have started
+# a different one after ours finished and before our next status poll.
+# Compare server-returned paths to account for host path normalization.
+job_target="$(json_field "$response" target)" || die "backup started without a target in the reply. Check the node log"
+job_start="$(json_field "$response" started_at_unix)" || die "backup started without a start time in the reply. Check the node log"
 echo "backup started: $TARGET"
 
-started=$SECONDS
 while :; do
   sleep "$POLL"
-  split_reply "$(api GET /api/backup)"
+  reply="$(api GET /api/backup)"
+  split_reply "$reply"
   status="$BODY"
   [[ "$STATUS" == "200" ]] ||
     die "cannot read the backup status (HTTP $STATUS); the copy keeps running in the node"
+  if [[ "$(json_field "$status" target)" != "$job_target" ||
+        "$(json_field "$status" started_at_unix)" != "$job_start" ]]; then
+    die "backup status no longer identifies this job. Check the node log and verify $TARGET before retrying"
+  fi
   state="$(json_field "$status" state)" || die "unexpected status reply: $status"
   case "$state" in
     running)
@@ -226,7 +267,9 @@ done
 if [[ "$ARCHIVE" -eq 1 ]]; then
   [[ -f "$TARGET/BACKUP_MANIFEST" ]] || die "no $TARGET/BACKUP_MANIFEST; the directory is left in place"
   echo "packing $TARGET.tar.gz ..."
-  tar -czf "$TARGET.tar.gz" -C "$(dirname "$TARGET")" "$(basename "$TARGET")"
+  # The name may have become occupied while the node was copying stores.
+  (set -o noclobber; tar -czf - -C "$(dirname "$TARGET")" -- "$(basename "$TARGET")" >"$TARGET.tar.gz") ||
+    die "could not create $TARGET.tar.gz. The unpacked backup is still at $TARGET"
   rm -rf "$TARGET"
   echo "archive written: $TARGET.tar.gz"
 fi
