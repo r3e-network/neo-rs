@@ -65,11 +65,15 @@ curl -fsS http://127.0.0.1:9090/readyz
 
 B 对应 `neo-exchange-b`、`agent-b` 和宿主机端口 `9091`。客户端按需运行，只挂载本机令牌和四个只读脚本。它不读取网关的 RPC 密码、私钥、账本目录或另一台网关的令牌。
 
-要接续**已有收款库**，先停止原同步任务。以下操作使用单独的本地目录，进程以 UID 10001 写入。首次扫描前确认该目录、接收账户、资产、确认数和起始区块均正确。使用快照时先核对日志覆盖区间。下例从创世开始，仅适用于保留完整历史的节点。
+要接续**已有收款库**，先停止原同步任务，将 `state` 指向原库所在的宿主机目录，并沿用原文件名和绑定参数。先执行下面的 `status` 核对原检查点，路径错误时 `sync` 可能创建新库。
+
+以下示例由 UID 10001 在独立目录中写入新库。首次扫描前设置 `deposit_recipient` 为实际收款脚本哈希，核对资产、确认数和起始区块。使用快照时先核对日志覆盖区间。下例从创世开始，仅适用于保留完整历史的节点。
 
 ```bash
 state=/var/lib/neo-exchange-receipts
-sudo install -d -m 0700 -o 10001 -g 10001 "$state"
+if [ ! -d "$state" ]; then
+  sudo install -d -m 0700 -o 10001 -g 10001 "$state"
+fi
 "${stack[@]}" run --rm --no-deps -T -v "$state:/state" agent-a \
   agent_outbox.py sync --db /state/gas.db --token-file /run/secrets/agent.token \
   --network-magic 0x334f454e --asset 0xd2a4cff31913016155e38e474a2c06d08be276cf \
@@ -78,7 +82,21 @@ sudo install -d -m 0700 -o 10001 -g 10001 "$state"
   agent_outbox.py status --db /state/gas.db
 ```
 
-切换到 B 时，确认 A 的命令已退出，B 已追平并能核对检查点。只把调用中的 `agent-a` 换为 `agent-b`，保持同一数据库和初始参数。若需从宿主机向本机 HTTP 服务交付，使用有权访问该库的宿主机账户执行后文的 `deliver`。容器内的 `127.0.0.1` 指向对应网关。
+续扫时在原终端重复上面的 Compose `sync` 命令。切换到 B 时，确认 A 的命令已退出，B 已追平并能核对检查点。只把调用中的 `agent-a` 换为 `agent-b`，保持同一数据库和初始参数。第 2、4 节的 `sync` 命令针对本机节点，容器部署请将相应的范围或断点参数用于上面的 Compose 命令。
+
+### 从宿主机交付容器采集的事件
+
+容器内的 `127.0.0.1` 指向对应网关。向宿主机的本地接收端交付时，另开宿主机终端，进入含 `scripts/` 的发行包或仓库根目录。使用能读写收款目录和数据库的服务账户（本例为 UID 10001，启用用户映射时使用对应的宿主机身份）。宿主机需要带 `sqlite3` 的 Python 3，无需 Agent 令牌。
+
+容器内的 `/state/gas.db` 对应以下宿主机路径。若上面改过目录或文件名，这里同步修改。
+
+```bash
+state=/var/lib/neo-exchange-receipts
+db="$state/gas.db"
+python3 -B scripts/agent_outbox.py status --db "$db"
+```
+
+核对两端的网络号、资产、收款账户和检查点。在这个宿主机终端按第 3 节选择交付方式。在原终端保留 `stack` 和工作目录以便续扫。
 
 ## 2. 扫描并从断点继续
 
