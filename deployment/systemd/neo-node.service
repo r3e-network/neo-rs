@@ -1,3 +1,7 @@
+# Standalone, manually managed template. Do not run it alongside another
+# instance using the same database or ports. To preview the CLI alternative:
+# neo-node service plan --name node --system --user neo --work-dir /var/lib/neo --boot -- run --config /etc/neo/config.toml --storage /var/lib/neo --health-port 9090
+# See docs/SYSTEM_INTEGRATION.md. The generated unit is neo-rs-node.service.
 [Unit]
 Description=neo-rs Neo N3 Full Node
 After=network-online.target time-sync.target
@@ -5,13 +9,20 @@ Wants=network-online.target time-sync.target
 
 [Service]
 Type=notify
+NotifyAccess=main
+TimeoutStartSec=infinity
+# Ordinary N3 process only. Omit this watchdog for supervised upgrades.
 WatchdogSec=60s
 User=neo
 Group=neo
+WorkingDirectory=/var/lib/neo
+UMask=0077
 ExecStart=/usr/local/bin/neo-node run --config /etc/neo/config.toml --storage /var/lib/neo --health-port 9090
 Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=10
-TimeoutStopSec=60
+TimeoutStopSec=180s
+KillMode=mixed
 KillSignal=SIGTERM
 
 # Prefer LoadCredential for wallet/RPC secrets instead of CLI flags:
@@ -19,7 +30,7 @@ KillSignal=SIGTERM
 # LoadCredential=neo_rpc_pass:/etc/neo/secrets/rpc.pass
 # LoadCredential=neo_rpc_tls_cert_password:/etc/neo/secrets/rpc_tls.pass
 
-# Hardening & memory protection
+# The program directory stays read-only. Replace the binary externally while stopped.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

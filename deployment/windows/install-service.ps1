@@ -1,46 +1,89 @@
 <#
 .SYNOPSIS
-    Installs, starts, inspects, or removes neo-node as a Windows Service.
+Plans, registers, or operates a native neo-node Windows service.
 .DESCRIPTION
-    Mirrors deployment/systemd/neo-node.service and deployment/k8s/statefulset.yaml
-    for Windows hosts using built-in sc.exe (no third-party service wrapper required).
+Install retains the old automatic boot setting. Use -Manual to opt out
+or -Start to run immediately. Plan and Install -WhatIf print a preview.
+The work directory defaults to the config's parent. Prepare it and grant
+LocalService the required access first. This script never changes ACLs.
+The legacy name NeoRsNode maps to neo-rs-node. Existing legacy registrations
+can be inspected, but are never replaced, started, stopped, or deleted here.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [ValidateSet("Install", "Uninstall", "Status")]
+    [ValidateSet("Plan", "Install", "Uninstall", "Status", "Start", "Stop", "Restart")]
     [string]$Action = "Install",
+    [ValidatePattern('^[A-Za-z][A-Za-z0-9_-]*$')]
     [string]$ServiceName = "NeoRsNode",
     [string]$BinaryPath = "C:\Program Files\neo-rs\neo-node.exe",
     [string]$ConfigPath = "C:\ProgramData\neo-rs\config.toml",
     [string]$StoragePath = "C:\ProgramData\neo-rs\data",
-    [int]$HealthPort = 9090
+    [ValidateRange(1, 65535)]
+    [int]$HealthPort = 9090,
+    [string]$WorkDir,
+    [switch]$Manual,
+    [switch]$Start
 )
 
 $ErrorActionPreference = "Stop"
+if ($Start -and $Action -ne "Install") {
+    throw "-Start applies only to Install."
+}
+if ($Manual -and $Action -notin "Install", "Plan") {
+    throw "-Manual applies only to Install or Plan."
+}
 
-switch ($Action) {
-    "Status" {
-        sc.exe query $ServiceName
-        exit $LASTEXITCODE
+$instance = if ($ServiceName -eq "NeoRsNode") {
+    "node"
+} else {
+    $ServiceName.ToLowerInvariant() -replace '^neo-rs-', ''
+}
+if ($instance -cnotmatch '^[a-z][a-z0-9_-]{0,47}$') {
+    throw "Use a service instance such as node or exchange-1."
+}
+$target = "neo-rs-$instance"
+if ($Action -notin "Plan", "Status" -and -not $PSCmdlet.ShouldProcess($target, $Action)) {
+    if ($Action -ne "Install" -or -not $WhatIfPreference) { return }
+    $Action = "Plan"
+}
+
+# Ordinary console processes registered by the old installer are not SCM hosts.
+if ($Action -ne "Plan" -and $ServiceName -ne $target) {
+    $legacy = $null
+    try {
+        $legacy = Get-Service -Name $ServiceName -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoServiceFoundForGivenName,*') { throw }
     }
-    "Uninstall" {
-        sc.exe stop $ServiceName | Out-Null
-        sc.exe delete $ServiceName
-        exit $LASTEXITCODE
-    }
-    "Install" {
-        if (-not (Test-Path -LiteralPath $BinaryPath)) {
-            throw "neo-node binary not found at '$BinaryPath'."
+    if ($null -ne $legacy) {
+        if ($Action -eq "Status") {
+            Write-Warning "Legacy registration '$ServiceName'. No native service command was executed."
+            $legacy
+            return
         }
-        New-Item -ItemType Directory -Force -Path $StoragePath | Out-Null
-        $binArgs = "`"$BinaryPath`" run --config `"$ConfigPath`" --storage `"$StoragePath`" --health-port $HealthPort"
-        sc.exe create $ServiceName binPath= $binArgs start= auto DisplayName= "Neo-RS Full Node"
-        if ($LASTEXITCODE -ne 0) {
-            throw "sc.exe create failed with exit code $LASTEXITCODE"
-        }
-        sc.exe description $ServiceName "neo-rs Neo N3 Full Node (MDBX + StaticFiles)"
-        sc.exe failure $ServiceName reset= 86400 actions= restart/10000/restart/30000/restart/60000
-        Write-Host "Installed service '$ServiceName'. Start with: sc.exe start $ServiceName"
-        Write-Host "Hardening reminder: restrict ACLs on '$ConfigPath' and secret files to the service account."
+        throw "Review existing registration '$ServiceName' before migrating to '$target'. No service was changed."
     }
+}
+
+if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
+    throw "neo-node binary not found at '$BinaryPath'."
+}
+$exe = (Get-Item -LiteralPath $BinaryPath).FullName
+$serviceArgs = @("service", $Action.ToLowerInvariant(), "--name", $instance)
+if ($Action -in "Install", "Plan") {
+    $config = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConfigPath)
+    $storage = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StoragePath)
+    $work = if ($WorkDir) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir)
+    } else {
+        [System.IO.Path]::GetDirectoryName($config)
+    }
+    $serviceArgs += @("--work-dir", $work)
+    if (-not $Manual) { $serviceArgs += "--boot" }
+    if ($Action -eq "Install" -and $Start) { $serviceArgs += "--start" }
+    $serviceArgs += @("--", "run", "--config", $config, "--storage", $storage, "--health-port", "$HealthPort")
+}
+& $exe @serviceArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "neo-node service $Action failed with exit code $LASTEXITCODE. Check service status before retrying."
 }
