@@ -38,35 +38,116 @@ authoritative cross-implementation consistency signal.
 
 **100% claim** ≡ L3 with `H = tip` (or L4 with verified contiguous history from genesis and no open divergence).
 
-## RPC limiter + two-lane design (caveat)
+## RPC sampling and offline replay
 
-The local `neo-rpc` server rate-limits JSON-RPC **per IP**, including loopback.
-`getstateroot` sits in the **Standard** tier: **100 req/s, burst 200**. The
-limiter lives in `neo-rpc` (`handlers.rs` `process_object` → `rate_limiter.rs`)
-and its keys are **not** emitted into the generated
-`data/Plugins/RpcServer/RpcServer.json` (which the node truncate-rewrites on
-every start anyway) and are **not** exposed via `[rpc]`/`RpcSettings`. So the
-limit is effectively fixed in code; there is no config/JSON workaround.
+The [local validation profile](../config/mainnet-full-validation.toml) binds
+RPC and P2P to loopback and has no seeds or automatic downloads. Its RPC
+settings allow 40 connections and 100 requests per second with burst 200.
+The values are explicit in the profile. A generated plugin file is unnecessary.
 
-Consequences — do **not** conclude the RPC lane is "broken":
+| Command | Inputs | Evidence |
+|---|---|---|
+| `scripts/mainnet-full-validation.sh verify` | Running local RPC and `REFERENCE_URL` (one or more comma-separated endpoints). | Samples every `VERIFY_STRIDE` heights (minimum and default 100) with `VERIFY_PARALLEL` workers (1–40, default 32). The report lists the sample count and never claims a contiguous range. |
+| `scripts/mainnet-full-validation.sh campaign` | Uncompressed `chain.0.acc` and complete `REFERENCE_FILE` with a root at every height from genesis. | A fresh canonical `mainnet-state-verifier` replay compares each executed root. The report checks the summary, contiguous audit records and package boundaries. It makes no receipt claim. |
 
-* A **dense** sweep via RPC is infeasible: 13.14M heights at ~100 req/s ≈ 36 h
-  just for the local leg. Extra workers only produce `-32001 "Too many
-  requests"`, they do not add throughput.
-* `max_concurrent_connections` is **40** (generated `RpcServer.json`), so any
-  keep-alive client must use **≤ 40** connections.
+For a local prefix with the default package and reference paths, run these
+commands from the repository root using Bash and Python 3.11 or later.
 
-Resulting architecture:
+```bash
+cargo build --locked --release -p state-root-diff --bin mainnet-state-verifier
+CAMPAIGN_END=200 bash scripts/mainnet-full-validation.sh campaign
+```
 
-| Lane | Mechanism | Constraints |
-|------|-----------|-------------|
-| **Dense** | **In-import gate**: importer runs with `data/reference_stateroots.jsonl` present; `neo::state_service` compares the computed root to the C# reference at **every** executed height in-process and aborts at the first divergence. Not rate-limited. | Needs a complete reference file (precondition gate). Expect an abort at a known divergence. |
-| **Sampled** | **RPC** `getstateroot` vs live C# seeds. | **stride ≥ 100**, `--parallel ≤ 40`. A sampled run never produces a "verified contiguous" claim. |
+Set `ACC_FILE`, `REFERENCE_FILE` and `NEO_STATE_VERIFIER_BIN` to use other
+paths. A longer reference export is acceptable when extra heights are the
+only issue. Each invocation uses its own `run-*/store` under `CAMPAIGN_STORE`
+(default `data/mainnet-full-validation`). Budget for the ledger and per-height
+audit stream on each run. `CAMPAIGN_START` limits the reported range, while
+execution and comparison always begin at genesis. The success marker refers
+to the specific report in `outputs/`. A missing reference height, an early
+stop before `CAMPAIGN_END` or a divergence yields a nonzero exit without a
+verified prefix. The normal import marker remains independent.
 
-Runner: `scripts/mainnet-full-validation.sh campaign` (dense) and `… verify`
-(sampled); reports under `outputs/` via `scripts/mainnet_gate_report.py`. A
-dense run that aborts exits non-zero and writes only `.campaign-aborted`; a
-success marker is written **only** on a clean full pass. The former expected-stop
+For sampling, build `neo-node` and run `import`, `node-start` and `verify`
+with the same `DATA_DIR`. The `all` workflow also checks and extracts the
+downloaded archive first. A valid `NEO_IMPORT_STOP_HEIGHT` is inclusive.
+After a bounded run, `height` shows the partial marker. Unset the variable
+and repeat `import` to resume. `verify` reuses matching checkpoints in that
+directory and writes separate reports even on immediate retries. Set
+`REFERENCE_URL` explicitly for an isolated run. Omitting it selects the
+public defaults. The standalone Python verifier retains its stride of 1.
+
+For a custom node TOML without `DATA_DIR`, the wrapper uses `[storage].path`
+for the MDBX store, local progress files and PID. Explicit `DATA_DIR` overrides
+the profile for both import and startup. Keep import summaries at info level.
+The wrapper accepts a completed import only after the current process reports
+a final height covering the requested prefix and the store has been persisted.
+A cached marker also requires the same package, configuration, node binary and
+MDBX file metadata. It only avoids redundant work. It cannot establish the
+correctness of the database or the authenticity of an archive.
+
+The combined `all` command checks the archive's published MD5 for accidental
+damage. Supply `ACC_MD5_EXPECTED` for a different export. An existing
+`ACC_FILE` must match the ZIP payload before the wrapper uses it. A mismatch
+stops the run and preserves the file. Choose a separate output path to
+extract another archive. If you have only a raw `.acc`, use `import` directly.
+Before sampling, `all` requires the local RPC tip to cover `VERIFY_END`
+even when the last sampled height is lower.
+
+### Choosing a checkpoint
+
+The wrapper uses `$DATA_DIR/verify-checkpoint.json` by default. Large runs
+can use `VERIFY_CHECKPOINT_DB=/path/to/progress.db` with `verify` or `all`.
+When calling `scripts/mainnet-full-verify.py` directly, choose one of
+`--checkpoint FILE` (JSON) or `--checkpoint-db FILE` (Python `sqlite3`).
+Use a fresh path for each RPC setup and network. Existing JSON and SQLite
+files are not interchangeable. Start a new checkpoint when the chain or
+data source behind a URL changes. A resume reuses successful comparisons
+without querying those heights again.
+
+SQLite stores one binary root per matching height. It checks the schema,
+endpoints, integrity and row count on open, then looks up missing samples
+in windows of up to 4,096 heights. Opening still scans the database.
+Both modes persist the first match, then batch up to 1,024 matches or
+15 seconds checked on each new match, and flush at shutdown. A sudden
+stop can require rechecking the last batch. The report keeps individual
+failures, so memory usage can still grow with a large number of failures.
+
+Use one writer per checkpoint. Its sibling `.lock` file can remain on disk
+after the process exits. Concurrent writers fail before dispatching queries.
+Retry after the active writer finishes. The sampler rejects matching local
+and reference endpoints, including known loopback aliases. Operators must
+still select independent upstreams.
+
+### Checking a reference file
+
+For a file covering exactly heights 0 through 200, the following command
+only scans local files. Set `--end` to the actual final height for a longer
+file. The standalone gate rejects extra heights. The prefix campaign above
+checks for that single exception separately.
+
+```bash
+python3 scripts/download_reference_roots.py --verify-only --start 0 --end 200 \
+  --output data/reference-0-200.jsonl
+```
+
+For a download, omit `--verify-only` and specify `--seeds`. Bare names
+use port 10332 by default. Explicit URLs preserve their path and query,
+with default ports 80 and 443 for HTTP and HTTPS. Each response must identify
+the requested height. Duplicate, out-of-range or malformed rows in an existing
+file stop a resume before new downloads. Inspect the file and retain the
+original evidence. Any nonempty failure log blocks completion. For a retry,
+choose a fresh `--failed-output` for both the download and its follow-up
+`--verify-only` check. Passing the file check proves coverage and format.
+Only a separate replay compares those roots with the local execution.
+
+To exercise the offline tests without contacting public RPC endpoints, run
+`bash scripts/verify-local.sh offline` or `./scripts/verify-local.ps1 offline`.
+These checks use temporary files and simulated responses. The shell wrapper
+tests require POSIX Bash and also run in CI on Ubuntu. The `parity` lane runs
+these checks before its live checks.
+
+The former expected-stop
 heights (5107 `CommitteeInfoContract.setInfo`, 21373 GasToken fee-burn, 980196,
 1465790) all **matched** in the 2026-11-20 contiguous persisted-root sweep
 [0, 13,141,250] (`reports/mainnet-replay-root-sweep`); see
