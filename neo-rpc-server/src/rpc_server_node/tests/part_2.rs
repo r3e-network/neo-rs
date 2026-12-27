@@ -288,7 +288,7 @@ async fn get_connection_count_defaults_to_zero() {
 /// 1. block 1: committee designates a P2PNotary node and the payer deposits
 ///    10 GAS into the Notary contract via a real `GAS.transfer` invocation;
 /// 2. `sendrawtransaction` admits a `NotaryAssisted` transaction whose first
-///    signer is the Notary contract with an empty witness — the witness is
+///    signer is the Notary contract with an empty verification script. It is
 ///    verified by invoking the native `Notary.verify` through the deployed
 ///    contract state (deposit sufficiency + designated notary signature);
 /// 3. block 2: `submitblock` persists the transaction, so `Notary::on_persist`
@@ -297,9 +297,6 @@ async fn get_connection_count_defaults_to_zero() {
 ///    against the persisted store.
 #[tokio::test(flavor = "multi_thread")]
 async fn notary_node_level_deposit_deduction_roundtrip() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
-        .try_init();
     let validator = KeyPair::from_private_key(&[0x10u8; 32]).expect("validator key");
     let payer_key = KeyPair::from_private_key(&[0x65u8; 32]).expect("payer key");
     let notary_node_key = KeyPair::from_private_key(&[0x66u8; 32]).expect("notary node key");
@@ -353,16 +350,7 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
         sb.emit_push(&role_management_hash.to_bytes());
         sb.emit_syscall("System.Contract.Call")
             .expect("emit designate syscall");
-        let script = sb.to_array();
-        println!(
-            "DESIGNATE_SCRIPT_HEX: {}",
-            script.iter().fold(String::new(), |mut out, b| {
-                use std::fmt::Write as _;
-                let _ = write!(out, "{b:02x}");
-                out
-            })
-        );
-        script
+        sb.to_array()
     };
 
     let mut designate_tx = Transaction::new();
@@ -465,35 +453,10 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
     );
 
     let snapshot = store.data_cache();
-    // DEBUG: inspect role designation storage after block 1
-    {
-        use neo_storage::persistence::SeekDirection;
-        let prefix = StorageKey::create(RoleManagement::new().id(), Role::P2PNotary as u8);
-        let found: Vec<_> = snapshot
-            .find(Some(&prefix), SeekDirection::Backward)
-            .collect();
-        println!("ROLE_DESIGNATION_ENTRIES: {}", found.len());
-        for (k, v) in &found {
-            println!(
-                "  id={} suffix={:02x?} value_len={}",
-                k.id(),
-                k.suffix(),
-                v.to_value().len()
-            );
-        }
-        // Dump every store key to find where the designation landed.
-        let all: Vec<_> = snapshot.find(None, SeekDirection::Forward).collect();
-        println!("TOTAL_STORE_KEYS: {}", all.len());
-        for (k, v) in &all {
-            let sfx = k.suffix();
-            println!(
-                "  KEY id={} suffix={:02x?} value_len={}",
-                k.id(),
-                &sfx[..sfx.len().min(9)],
-                v.to_value().len()
-            );
-        }
-    }
+    let designated = RoleManagement::new()
+        .get_designated_by_role_at(snapshot, Role::P2PNotary, 2)
+        .expect("notary designation for block 2");
+    assert_eq!(designated.as_slice(), std::slice::from_ref(&notary_pubkey));
     let notary_contract = Notary::new();
     let deposit_before = notary_contract.balance_of(snapshot, &payer);
     assert_eq!(
@@ -535,15 +498,49 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
         Witness::new_with_scripts(payer_invocation, payer_key.get_verification_script()),
     ]);
 
-    let notary_tx_hash = notary_tx.hash().to_string();
+    let hash = notary_tx.hash();
+    let notary_tx_hash = hash.to_string();
     let payload = Base64::encode(notary_tx.to_bytes());
     let params = [Value::String(payload)];
-    let result = tokio::task::block_in_place(|| (send_handler.callback())(&server, &params))
-        .expect("notary-assisted transaction should be accepted into the pool");
+    let context = system.context();
+    let pool = context.memory_pool_handle();
+    // This isolated node has one outstanding submission. Only a confirmed
+    // local witness deadline permits another attempt with the same bytes.
+    let mut first_timeout = None;
+    let mut attempts = 0;
+    let result = loop {
+        attempts += 1;
+        let before = context.witness_timeouts_total();
+        match tokio::task::block_in_place(|| (send_handler.callback())(&server, &params)) {
+            Ok(value) => break value,
+            Err(err)
+                if err.code() == RpcError::internal_server_error().code()
+                    && context.witness_timeouts_total() == before + 1 =>
+            {
+                assert!(!pool.lock().contains_key(&hash));
+                assert!(!context.is_recently_rejected(&hash));
+                assert!(!context.is_local_transaction_tracked(&hash));
+                assert!(
+                    attempts < 3,
+                    "notary witness timed out on every attempt: {err:?}, first: {first_timeout:?}"
+                );
+                first_timeout.get_or_insert(err);
+            }
+            Err(err) => panic!(
+                "notary admission failed on attempt {attempts}: {err:?}, first timeout: {first_timeout:?}"
+            ),
+        }
+    };
     assert_eq!(
         result.get("hash").and_then(Value::as_str),
         Some(notary_tx_hash.as_str())
     );
+    assert!(!context.is_recently_rejected(&hash));
+    assert!(context.is_local_transaction_tracked(&hash));
+    assert!(matches!(
+        pool.lock().try_get_with_verified(&hash),
+        Some((_, true))
+    ));
 
     // ---- block 2: submitblock persists the NotaryAssisted transaction ------
     let store = system.context().store_cache();
