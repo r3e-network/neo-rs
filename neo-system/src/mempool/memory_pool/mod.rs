@@ -749,11 +749,10 @@ impl MemoryPool {
         };
 
         if let Some(fw) = &self.tx_firewall
-            && fw
-                .check_transaction(&tx, neo_primitives::time_provider::unix_millis())
-                .is_some()
+            && let Some(matched) =
+                fw.check_transaction(&tx, neo_primitives::time_provider::unix_millis())
         {
-            return VerifyResult::PolicyFail;
+            return matched.admission_result();
         }
 
         if let Some(handler) = &self.new_transaction {
@@ -817,7 +816,16 @@ impl MemoryPool {
             validation_cache,
         );
         if result != VerifyResult::Succeed {
+            if result == VerifyResult::LocalFailure
+                && let Some(firewall) = &self.tx_firewall
+            {
+                firewall
+                    .observe_admission_timeout(&tx, neo_primitives::time_provider::unix_millis());
+            }
             return result;
+        }
+        if let Some(firewall) = &self.tx_firewall {
+            firewall.forget_admission_timeout(&hash, &tx);
         }
         let conflicts_to_remove = plan.conflicts;
         let replaced_conflict_fee = (!conflicts_to_remove.is_empty()).then(|| {

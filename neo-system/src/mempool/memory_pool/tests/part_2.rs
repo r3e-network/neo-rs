@@ -76,6 +76,51 @@ fn reverify_local_timeout_releases_capacity_without_invalidating_the_transaction
 }
 
 #[test]
+fn witness_timeout_defers_the_same_tx_and_allows_other_transactions_to_advance() {
+    let settings = ProtocolSettings::default();
+    let mut pool = test_balance_pool(&settings);
+    let snapshot = PersistenceDataCache::new(false);
+    let fw = Arc::new(crate::mempool::TxAnomalyFirewall::new());
+    pool.set_tx_firewall(Some(Arc::clone(&fw)));
+    let witness = Witness::new_with_scripts(vec![], vec![OpCode::PUSH1.byte()]);
+    let mut tx = Transaction::new();
+    tx.set_signers(vec![Signer::new(witness.script_hash(), WitnessScope::NONE)]);
+    tx.set_witnesses(vec![witness]);
+    tx.set_network_fee(100_000_000);
+    tx.set_valid_until_block(42);
+    tx.set_script(vec![OpCode::PUSH1.byte()]);
+    assert!(pool.insert_unverified(tx.clone()));
+    assert!(!pool.reverify_with_witness_budget(1, &snapshot, &settings, None, Duration::ZERO));
+    let ban = fw
+        .witness_bans(neo_primitives::time_provider::unix_millis())
+        .pop()
+        .unwrap();
+    assert_eq!(ban.stage, "reverification");
+    assert_eq!(
+        pool.try_add(tx.clone(), &snapshot, &settings),
+        VerifyResult::UnableToVerify
+    );
+    assert_eq!(
+        pool.try_add_preverified(tx.clone(), &snapshot, &settings),
+        VerifyResult::UnableToVerify
+    );
+    assert_eq!(pool.count(), 0);
+    let mut other = tx.clone();
+    other.set_nonce(tx.nonce().wrapping_add(1));
+    assert_eq!(
+        pool.try_add(other, &snapshot, &settings),
+        VerifyResult::Succeed
+    );
+    assert_eq!(pool.verified_count(), 1);
+    assert!(fw.release_witness_ban(&tx.hash(), ban.id, ban.created_at_ms));
+    assert_eq!(
+        pool.try_add(tx, &snapshot, &settings),
+        VerifyResult::Succeed
+    );
+    assert_eq!(pool.verified_count(), 2);
+}
+
+#[test]
 fn verified_and_unverified_transactions_are_sorted_descending() {
     let settings = ProtocolSettings::default();
     let mut pool = test_balance_pool(&settings);

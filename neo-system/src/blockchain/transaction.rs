@@ -111,15 +111,14 @@ impl Blockchain {
         };
 
         // Pre-consensus anomaly firewall check (never applied to committed blocks).
-        if context
+        if let Some(matched) = context
             .tx_firewall()
             .check_transaction(transaction, neo_primitives::time_provider::unix_millis())
-            .is_some()
         {
             context
                 .admission_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return VerifyResult::PolicyFail;
+            return matched.admission_result();
         }
 
         // Pin a consistent read snapshot so state-dependent validation and

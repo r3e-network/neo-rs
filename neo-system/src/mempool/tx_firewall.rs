@@ -10,6 +10,9 @@
 //! 3. Bytecode fingerprint (`ScriptHash([u8; 32])` = SHA-256 of `tx.script()`)
 //! 4. Called target contract (`TargetContract(UInt160)` extracted statically from bytecode)
 //!
+//! Local witness timeouts are separately keyed by both transaction ID and
+//! the canonical witness array. Never suppress an inventory hash for these.
+//!
 //! # Consensus boundary
 //!
 //! This firewall is strictly **pre-consensus**. Canonical block validation and
@@ -31,8 +34,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod holds;
+mod witness;
 pub(crate) use holds::HoldDuration;
 pub use holds::{MAX_OPERATOR_HOLDS, OperatorHold};
+pub use witness::{MAX_WITNESS_BANS, WITNESS_BAN_TTL_MS, WitnessBan, WitnessPhase};
 
 /// Maximum active entries retained per blacklist dimension.
 pub const MAX_BLACKLIST_ENTRIES_PER_DIM: usize = 4_096;
@@ -153,6 +158,9 @@ pub struct BlacklistMatch {
     pub dimension: BlacklistDimension,
     /// Canonical target specifier string.
     pub target_display: String,
+    /// A short local deferral only for the exact signed encoding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub witness_only: bool,
     /// Reason recorded on the matched entry.
     pub reason: String,
     /// Origin recorded on the matched entry.
@@ -165,6 +173,7 @@ impl From<&BlacklistEntry> for BlacklistMatch {
     fn from(entry: &BlacklistEntry) -> Self {
         Self {
             dimension: entry.dimension,
+            witness_only: false,
             target_display: entry.target_display.clone(),
             reason: entry.reason.clone(),
             origin: entry.origin.clone(),
@@ -178,6 +187,7 @@ struct FirewallState {
     // Kept separate so refreshing, expiring or removing an automated lease
     // can never remove an operator's hold, and vice versa.
     holds: FxHashMap<UInt256, OperatorHold>,
+    witness_bans: witness::WitnessBans,
     tx_hashes: FxHashMap<UInt256, BlacklistEntry>,
     senders: FxHashMap<UInt160, BlacklistEntry>,
     script_hashes: FxHashMap<[u8; 32], BlacklistEntry>,
@@ -194,6 +204,7 @@ impl FirewallState {
     fn total_len(&self) -> usize {
         self.tx_hashes.len()
             + self.holds.len()
+            + self.witness_bans.len()
             + self.senders.len()
             + self.script_hashes.len()
             + self.target_contracts.len()
@@ -228,6 +239,7 @@ impl FirewallState {
         let before = self.holds.len();
         self.holds.retain(|_, hold| hold.is_active_at(now_ms));
         let mut removed = before - self.holds.len();
+        removed += self.witness_bans.prune(now_ms);
         removed += Self::prune_map(&mut self.tx_hashes, now_ms);
         removed += Self::prune_map(&mut self.senders, now_ms);
         removed += Self::prune_map(&mut self.script_hashes, now_ms);
@@ -288,6 +300,7 @@ impl FirewallState {
 #[derive(Debug)]
 pub struct TxAnomalyFirewall {
     active_entries: AtomicUsize,
+    pending_witness: AtomicBool,
     revision: AtomicU64,
     hits_total: AtomicU64,
     auto_strike_enabled: AtomicBool,
@@ -306,6 +319,7 @@ impl TxAnomalyFirewall {
     pub fn new() -> Self {
         Self {
             active_entries: AtomicUsize::new(0),
+            pending_witness: AtomicBool::new(false),
             revision: AtomicU64::new(0),
             hits_total: AtomicU64::new(0),
             auto_strike_enabled: AtomicBool::new(true),
@@ -502,7 +516,12 @@ impl TxAnomalyFirewall {
             None
         };
 
-        let dim = matched_dim?;
+        // A concurrent explicit policy still takes precedence over a local timeout.
+        let Some(dim) = matched_dim else {
+            let lease = guard.witness_bans.find(&hash?, tx, now_ms)?.clone();
+            drop(guard);
+            return Some(self.witness_hit(lease));
+        };
         let matched = match dim {
             BlacklistDimension::TxHash(h) => guard.tx_hashes.get(&h).map(BlacklistMatch::from),
             BlacklistDimension::Sender(s) => guard.senders.get(&s).map(BlacklistMatch::from),
@@ -724,11 +743,13 @@ impl TxAnomalyFirewall {
 
     /// Removes all expired blacklist entries and returns how many were pruned.
     pub fn prune_expired(&self, now_ms: u64) -> usize {
-        if self.active_entries.load(Ordering::Acquire) == 0 {
+        if self.active_count() == 0 && !self.pending_witness.load(Ordering::Acquire) {
             return 0;
         }
         let mut guard = self.state.write();
         let removed = guard.prune_expired(now_ms);
+        self.pending_witness
+            .store(guard.witness_bans.has_pending(), Ordering::Release);
         if removed > 0 {
             self.active_entries
                 .store(guard.total_len(), Ordering::Release);
@@ -748,7 +769,7 @@ impl TxAnomalyFirewall {
     /// Called only after successful persistence. Even empty blocks advance the
     /// expiry height, including when all transactions have already left the pool.
     pub(crate) fn prune_committed_blocks(&self, blocks: &[Arc<Block>]) -> usize {
-        if self.active_count() == 0 {
+        if self.active_count() == 0 && !self.pending_witness.load(Ordering::Acquire) {
             return 0;
         }
         let Some(tip) = blocks.last() else {
@@ -768,11 +789,15 @@ impl TxAnomalyFirewall {
         height: Option<u32>,
         hashes: impl IntoIterator<Item = &'a UInt256>,
     ) -> usize {
-        if self.active_entries.load(Ordering::Acquire) == 0 {
+        if self.active_count() == 0 && !self.pending_witness.load(Ordering::Acquire) {
             return 0;
         }
         let mut guard = self.state.write();
-        if guard.tx_hashes.is_empty() && guard.holds.is_empty() {
+        if guard.tx_hashes.is_empty()
+            && guard.holds.is_empty()
+            && guard.witness_bans.len() == 0
+            && !guard.witness_bans.has_pending()
+        {
             return 0;
         }
         let before = guard.total_len();
@@ -785,7 +810,10 @@ impl TxAnomalyFirewall {
         for hash in hashes {
             guard.holds.remove(hash);
             guard.tx_hashes.remove(hash);
+            guard.witness_bans.confirm(hash);
         }
+        self.pending_witness
+            .store(guard.witness_bans.has_pending(), Ordering::Release);
         let removed = before - guard.total_len();
         if removed > 0 {
             self.active_entries
@@ -795,7 +823,8 @@ impl TxAnomalyFirewall {
         removed
     }
 
-    /// Returns a snapshot of all live blacklist entries (after pruning expired entries).
+    /// Hash, sender, script and contract rules. Signed-only cooldowns are
+    /// returned separately by [`Self::witness_bans`], never as hash bans.
     #[must_use]
     pub fn snapshot_active(&self, now_ms: u64) -> Vec<BlacklistEntry> {
         if self.active_entries.load(Ordering::Acquire) == 0 {

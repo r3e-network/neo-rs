@@ -348,15 +348,18 @@ impl MemoryPool {
             }
 
             if let Some(fw) = &self.tx_firewall
-                && fw
-                    .check_transaction(
-                        &item.transaction,
-                        neo_primitives::time_provider::unix_millis(),
-                    )
-                    .is_some()
+                && let Some(matched) = fw.check_transaction(
+                    &item.transaction,
+                    neo_primitives::time_provider::unix_millis(),
+                )
             {
                 let _ = self.try_remove_unverified(hash);
-                invalidated.push(Arc::unwrap_or_clone(item.transaction));
+                let dest = if matched.admission_result() == VerifyResult::UnableToVerify {
+                    &mut capacity_evicted
+                } else {
+                    &mut invalidated
+                };
+                dest.push(Arc::unwrap_or_clone(item.transaction));
                 continue;
             }
 
@@ -433,6 +436,13 @@ impl MemoryPool {
                 // A host deadline makes no judgement on the witness. Free the
                 // slot so the idle loop cannot keep retrying the same work.
                 if verify_result == VerifyResult::LocalFailure {
+                    if let Some(firewall) = &self.tx_firewall {
+                        firewall.record_witness_timeout(
+                            &item.transaction,
+                            crate::mempool::tx_firewall::WitnessPhase::Reverification,
+                            neo_primitives::time_provider::unix_millis(),
+                        );
+                    }
                     capacity_evicted.push(Arc::unwrap_or_clone(item.transaction));
                 } else {
                     invalidated.push(Arc::unwrap_or_clone(item.transaction));

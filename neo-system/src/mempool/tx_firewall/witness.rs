@@ -1,0 +1,581 @@
+//! Exact, short-lived negative cache for local witness deadlines.
+//!
+//! A Neo transaction ID excludes witnesses. Do not turn a slow witness into
+//! an address, contract, application script or even unsigned transaction ban.
+//! Keep only fingerprints and metadata, never a retry queue or a payload.
+
+use super::{
+    BlacklistDimension, BlacklistMatch, FxHashMap, Ordering, Transaction, TxAnomalyFirewall,
+    UInt256,
+};
+use neo_cryptography::{Crypto, Hex};
+use neo_primitives::codec::{BinaryWriter, Serializable, serializable::helper::serialize_array};
+use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
+use serde::Serialize;
+
+/// An identical retry must wait for this local lease to expire. Replaying
+/// the transaction during the interval does not extend its lifetime.
+pub const WITNESS_BAN_TTL_MS: u64 = 60_000;
+/// Global bound on retained witness fingerprints, separate from operator holds.
+pub const MAX_WITNESS_BANS: usize = 1_024;
+const MAX_VARIANTS: usize = 4;
+const ORIGIN: &str = "local_deadline";
+
+/// Stage at which a complete, local witness verification budget elapsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WitnessPhase {
+    /// Initial pool insertion, including preverified P2P transactions.
+    Admission,
+    /// Verification after the underlying snapshot changed.
+    Reverification,
+    /// Local primary's transaction selection.
+    Proposal,
+}
+
+impl WitnessPhase {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Admission => "admission",
+            Self::Reverification => "reverification",
+            Self::Proposal => "proposal",
+        }
+    }
+}
+
+/// A local cooldown on one signed encoding. It does not establish invalidity.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct WitnessBan {
+    /// Lease identity, checked together with the transaction ID on release.
+    pub id: u64,
+    /// Hash of the unsigned Neo transaction.
+    pub tx_hash: UInt256,
+    /// Lowercase SHA-256 of the canonical, length-prefixed N3 witness array.
+    pub witness_digest: String,
+    /// Verification stage which first exhausted its budget.
+    pub stage: &'static str,
+    /// Unix time in milliseconds.
+    pub created_at_ms: u64,
+    /// Exclusive Unix deadline in milliseconds.
+    pub expires_at_ms: u64,
+    /// Best-effort count of matching retries refused by this node.
+    pub hits: u64,
+}
+
+impl WitnessBan {
+    fn active(&self, now: u64) -> bool {
+        self.created_at_ms <= now && now < self.expires_at_ms
+    }
+}
+
+fn fingerprint(tx: &Transaction) -> Option<String> {
+    if tx.witnesses().is_empty() || tx.size() > MAX_TRANSACTION_SIZE {
+        return None;
+    }
+    let mut writer = BinaryWriter::new();
+    serialize_array(tx.witnesses(), &mut writer).ok()?;
+    Some(Hex::encode(Crypto::sha256(writer.as_bytes())))
+}
+
+#[derive(Debug, Default)]
+pub(super) struct WitnessBans {
+    // Hash lookup comes first; unrelated transactions never serialize witnesses.
+    entries: FxHashMap<UInt256, Vec<WitnessBan>>,
+    count: usize,
+    // One isolated slow admission may be scheduler pressure. Permit a single
+    // real retry (also used by the Oracle), not an unbounded replay loop.
+    pending: FxHashMap<UInt256, Vec<(String, u64)>>,
+}
+
+impl WitnessBans {
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &WitnessBan> {
+        self.entries.values().flatten()
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn forget(&mut self, hash: &UInt256, digest: &str) -> bool {
+        let Some(observations) = self.pending.get_mut(hash) else {
+            return false;
+        };
+        let Some(index) = observations.iter().position(|(d, _)| d == digest) else {
+            return false;
+        };
+        observations.remove(index);
+        if observations.is_empty() {
+            self.pending.remove(hash);
+        }
+        true
+    }
+
+    fn prune_pending(&mut self, now: u64) {
+        self.pending.retain(|_, variants| {
+            variants.retain(|(_, at)| {
+                now.checked_sub(*at)
+                    .is_some_and(|elapsed| elapsed < WITNESS_BAN_TTL_MS)
+            });
+            !variants.is_empty()
+        });
+    }
+
+    fn observe(&mut self, hash: UInt256, digest: &str, now: u64) -> bool {
+        self.prune_pending(now);
+        if self.forget(&hash, digest) {
+            return true;
+        }
+        // At most 1,024 pending IDs and four recent encodings per ID.
+        if self.pending.len() >= MAX_WITNESS_BANS
+            && !self.pending.contains_key(&hash)
+            && let Some(oldest) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, v)| v[0].1)
+                .map(|(h, _)| *h)
+        {
+            self.pending.remove(&oldest);
+        }
+        let versions = self.pending.entry(hash).or_default();
+        if versions.len() == MAX_VARIANTS {
+            versions.remove(0);
+        }
+        versions.push((digest.to_owned(), now));
+        false
+    }
+
+    pub(super) fn confirm(&mut self, hash: &UInt256) {
+        self.pending.remove(hash);
+        if let Some(leases) = self.entries.remove(hash) {
+            self.count -= leases.len();
+        }
+    }
+
+    pub(super) fn prune(&mut self, now: u64) -> usize {
+        self.prune_pending(now);
+        let mut removed = 0;
+        self.entries.retain(|_, leases| {
+            let before = leases.len();
+            leases.retain(|lease| lease.active(now));
+            removed += before - leases.len();
+            !leases.is_empty()
+        });
+        self.count -= removed;
+        removed
+    }
+
+    fn remove(&mut self, hash: &UInt256, id: u64) -> bool {
+        let Some(leases) = self.entries.get_mut(hash) else {
+            return false;
+        };
+        let Some(i) = leases.iter().position(|item| item.id == id) else {
+            return false;
+        };
+        leases.remove(i);
+        self.count -= 1;
+        if leases.is_empty() {
+            self.entries.remove(hash);
+        }
+        true
+    }
+
+    fn insert(&mut self, lease: WitnessBan) {
+        if let Some(bucket) = self.entries.get_mut(&lease.tx_hash)
+            && bucket.len() == MAX_VARIANTS
+        {
+            bucket.remove(0);
+            self.count -= 1;
+        }
+        if self.count == MAX_WITNESS_BANS {
+            let oldest = self
+                .iter()
+                .min_by_key(|e| (e.expires_at_ms, e.id))
+                .map(|e| (e.tx_hash, e.id));
+            if let Some((hash, id)) = oldest {
+                self.remove(&hash, id);
+            }
+        }
+        self.entries.entry(lease.tx_hash).or_default().push(lease);
+        self.count += 1;
+    }
+
+    pub(super) fn find(&self, hash: &UInt256, tx: &Transaction, now: u64) -> Option<&WitnessBan> {
+        let bucket = self.entries.get(hash)?;
+        let digest = fingerprint(tx)?;
+        bucket
+            .iter()
+            .find(|e| e.active(now) && e.witness_digest == digest)
+    }
+}
+
+impl BlacklistMatch {
+    /// Local backpressure must not be counted as an invalid witness or turn
+    /// into a vote against another primary's proposal in the relay handler.
+    pub fn admission_result(&self) -> neo_primitives::VerifyResult {
+        if self.witness_only {
+            neo_primitives::VerifyResult::UnableToVerify
+        } else {
+            neo_primitives::VerifyResult::PolicyFail
+        }
+    }
+}
+
+impl TxAnomalyFirewall {
+    /// First timeout permits one normal retry. A successful retry clears
+    /// only that version, even if the pool later evicts it for capacity.
+    pub(crate) fn forget_admission_timeout(&self, hash: &UInt256, tx: &Transaction) {
+        if !self.pending_witness.load(Ordering::Acquire)
+            || !self.state.read().witness_bans.pending.contains_key(hash)
+        {
+            return;
+        }
+        if let Some(digest) = fingerprint(tx) {
+            let mut state = self.state.write();
+            state.witness_bans.forget(hash, &digest);
+            self.pending_witness
+                .store(state.witness_bans.has_pending(), Ordering::Release);
+        }
+    }
+
+    pub(crate) fn observe_admission_timeout(&self, tx: &Transaction, now_ms: u64) {
+        self.witness_timeout(tx, WitnessPhase::Admission, now_ms, true);
+    }
+
+    /// Register a local deadline, never a consensus verdict or a short batch tail.
+    pub fn record_witness_timeout(
+        &self,
+        tx: &Transaction,
+        phase: WitnessPhase,
+        now_ms: u64,
+    ) -> Option<WitnessBan> {
+        self.witness_timeout(tx, phase, now_ms, false)
+    }
+
+    fn witness_timeout(
+        &self,
+        tx: &Transaction,
+        phase: WitnessPhase,
+        now_ms: u64,
+        require_repeat: bool,
+    ) -> Option<WitnessBan> {
+        let tx_hash = tx.try_hash().ok()?;
+        let witness_digest = fingerprint(tx)?;
+        let expires_at_ms = now_ms.checked_add(WITNESS_BAN_TTL_MS)?;
+        let mut state = self.state.write();
+        if let Some(existing) = state.witness_bans.entries.get(&tx_hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|e| e.witness_digest == witness_digest && e.active(now_ms))
+        }) {
+            return Some(existing.clone());
+        }
+        if require_repeat && !state.witness_bans.observe(tx_hash, &witness_digest, now_ms) {
+            self.pending_witness.store(true, Ordering::Release);
+            return None;
+        }
+        let lease = WitnessBan {
+            id: self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1),
+            stage: phase.label(),
+            tx_hash,
+            witness_digest,
+            created_at_ms: now_ms,
+            expires_at_ms,
+            hits: 0,
+        };
+        state.witness_bans.prune(now_ms);
+        state.witness_bans.forget(&tx_hash, &lease.witness_digest);
+        self.pending_witness
+            .store(state.witness_bans.has_pending(), Ordering::Release);
+        state.witness_bans.insert(lease.clone());
+        self.active_entries
+            .store(state.total_len(), Ordering::Release);
+        drop(state);
+        tracing::warn!(target:"neo::mempool", %tx_hash, stage=lease.stage, expires_at_ms, "local witness verification deadline reached, identical signed retries deferred");
+        Some(lease)
+    }
+
+    /// Active signed encodings, newest first. No transaction bytes are retained.
+    #[must_use]
+    pub fn witness_bans(&self, now_ms: u64) -> Vec<WitnessBan> {
+        let mut items: Vec<_> = self
+            .state
+            .read()
+            .witness_bans
+            .iter()
+            .filter(|e| e.active(now_ms))
+            .cloned()
+            .collect();
+        items.sort_unstable_by_key(|e| std::cmp::Reverse((e.created_at_ms, e.id)));
+        items
+    }
+
+    /// Count active cooldowns without copying metadata.
+    #[must_use]
+    pub fn witness_ban_count(&self, now_ms: u64) -> usize {
+        self.state
+            .read()
+            .witness_bans
+            .iter()
+            .filter(|e| e.active(now_ms))
+            .count()
+    }
+
+    /// Remove only the reviewed lease. A new submission still needs normal admission.
+    pub fn release_witness_ban(&self, hash: &UInt256, id: u64, now_ms: u64) -> bool {
+        let mut state = self.state.write();
+        if !state.witness_bans.entries.get(hash).is_some_and(|bucket| {
+            bucket
+                .iter()
+                .any(|entry| entry.id == id && entry.active(now_ms))
+        }) {
+            return false;
+        }
+        let removed = state.witness_bans.remove(hash, id);
+        if removed {
+            self.active_entries
+                .store(state.total_len(), Ordering::Release);
+            self.revision.fetch_add(1, Ordering::AcqRel);
+        }
+        removed
+    }
+
+    pub(super) fn witness_hit(&self, matched: WitnessBan) -> BlacklistMatch {
+        self.hits_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(mut state) = self.state.try_write()
+            && let Some(bucket) = state.witness_bans.entries.get_mut(&matched.tx_hash)
+            && let Some(item) = bucket.iter_mut().find(|e| e.id == matched.id)
+        {
+            item.hits = item.hits.saturating_add(1);
+        }
+        let dimension = BlacklistDimension::TxHash(matched.tx_hash);
+        BlacklistMatch {
+            dimension,
+            witness_only: true,
+            target_display: dimension.display_spec(),
+            reason: format!("witness_timeout_{}", matched.stage),
+            origin: ORIGIN.into(),
+            expires_at_ms: matched.expires_at_ms,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mempool::tx_firewall::HoldDuration;
+    use neo_primitives::{UInt160, VerifyResult, WitnessScope};
+    use neo_protocol::payloads::{Signer, Witness};
+
+    fn sample(nonce: u32, index: u8) -> Transaction {
+        let mut tx = Transaction::new();
+        tx.set_nonce(nonce);
+        tx.set_signers(vec![Signer::new(UInt160::zero(), WitnessScope::NONE)]);
+        tx.set_script(vec![0x11]);
+        tx.set_valid_until_block(100);
+        tx.set_witnesses(vec![Witness::new_with_scripts(vec![index], vec![0x11])]);
+        tx
+    }
+
+    #[test]
+    fn repeated_admission_timeout_is_local_and_exact_to_the_witnesses() {
+        let fw = TxAnomalyFirewall::new();
+        let slow = sample(1, 1);
+        let corrected = sample(1, 2);
+        assert_eq!(slow.hash(), corrected.hash());
+        let before = fw.revision();
+        fw.observe_admission_timeout(&slow, 123);
+        assert_eq!(fw.revision(), before);
+        assert!(fw.check_transaction(&slow, 125).is_none());
+        fw.observe_admission_timeout(&slow, 130);
+        assert!(fw.revision() > before);
+        assert_eq!(fw.witness_ban_count(130), 1);
+        assert!(!fw.is_tx_hash_blacklisted(&slow.hash(), 130));
+        let entry = fw.check_transaction(&slow, 131).unwrap();
+        assert_eq!(entry.admission_result(), VerifyResult::UnableToVerify);
+        assert_eq!(entry.expires_at_ms, 130 + WITNESS_BAN_TTL_MS);
+        assert!(fw.check_transaction(&corrected, 131).is_none());
+        assert!(fw.check_transaction(&sample(2, 1), 132).is_none());
+        assert!(fw.check_script_invocation(slow.script(), 132).is_none());
+        let ban = fw.witness_bans(132).pop().unwrap();
+        assert_eq!(
+            (ban.stage, ban.hits, ban.witness_digest.len()),
+            ("admission", 1, 64)
+        );
+        assert_eq!(
+            fw.record_witness_timeout(&slow, WitnessPhase::Proposal, 140),
+            Some(ban.clone())
+        );
+        assert!(fw.check_transaction(&slow, ban.expires_at_ms - 1).is_some());
+        assert!(fw.check_transaction(&slow, ban.expires_at_ms).is_none());
+        assert!(!fw.release_witness_ban(&ban.tx_hash, ban.id, ban.expires_at_ms));
+        assert_eq!(fw.prune_expired(ban.expires_at_ms), 1);
+        assert_eq!(fw.active_count(), 0);
+        assert_eq!(fw.hits_total(), 2);
+    }
+
+    #[test]
+    fn lease_release_preserves_other_versions_and_operator_rules() {
+        let fw = TxAnomalyFirewall::new();
+        let tx = sample(1, 0);
+        let hash = tx.hash();
+        let first = fw
+            .record_witness_timeout(&tx, WitnessPhase::Proposal, 42)
+            .unwrap();
+        let second = fw
+            .record_witness_timeout(&sample(1, 1), WitnessPhase::Reverification, 43)
+            .unwrap();
+        assert_eq!(fw.witness_bans(44), vec![second.clone(), first.clone()]);
+        assert!(!fw.release_witness_ban(&sample(2, 1).hash(), first.id, 44));
+        assert!(fw.release_witness_ban(&hash, first.id, 44));
+        assert!(fw.check_transaction(&tx, 44).is_none());
+        assert!(fw.check_transaction(&sample(1, 1), 44).is_some());
+        let latest = fw
+            .record_witness_timeout(&tx, WitnessPhase::Proposal, 45)
+            .unwrap();
+        assert!(!fw.release_witness_ban(&hash, first.id, 45));
+        assert_ne!(latest.id, first.id);
+        let held = fw
+            .install_hold(
+                std::sync::Arc::new(tx.clone()),
+                true,
+                "review",
+                HoldDuration::Timed(10_000),
+                46,
+            )
+            .unwrap();
+        assert!(fw.release_witness_ban(&hash, latest.id, 47));
+        assert_eq!(fw.operator_hold(&hash, 48).unwrap().id, held.id);
+        assert_eq!(
+            fw.check_transaction(&tx, 48).unwrap().admission_result(),
+            VerifyResult::PolicyFail
+        );
+        assert_eq!(fw.prune_committed_hashes([&hash]), 2);
+        assert!(fw.witness_bans(49).is_empty());
+        assert_eq!(fw.active_count(), 0);
+    }
+
+    #[test]
+    fn incomplete_evidence_and_expired_observations_do_not_create_bans() {
+        let fw = TxAnomalyFirewall::new();
+        let tx = sample(1, 0);
+        assert!(
+            fw.record_witness_timeout(&tx, WitnessPhase::Proposal, u64::MAX)
+                .is_none()
+        );
+        assert!(
+            fw.record_witness_timeout(&Transaction::new(), WitnessPhase::Proposal, 0)
+                .is_none()
+        );
+        fw.observe_admission_timeout(&tx, 0);
+        fw.observe_admission_timeout(&tx, WITNESS_BAN_TTL_MS);
+        fw.observe_admission_timeout(&sample(1, 1), WITNESS_BAN_TTL_MS + 1);
+        assert_eq!(fw.witness_ban_count(WITNESS_BAN_TTL_MS + 2), 0);
+        assert_eq!(fw.active_count(), 0);
+    }
+
+    #[test]
+    fn admission_evidence_is_independent_for_each_encoding_and_cleared_on_commit() {
+        let fw = TxAnomalyFirewall::new();
+        let a = sample(9, 1);
+        let b = sample(9, 2);
+        for (i, tx) in [&a, &b, &a, &b].into_iter().enumerate() {
+            fw.observe_admission_timeout(tx, 100 + i as u64);
+        }
+        assert_eq!(fw.witness_ban_count(103), 2);
+        fw.prune_committed_hashes([&a.hash()]);
+        fw.observe_admission_timeout(&a, 105);
+        assert_eq!(fw.prune_committed_hashes([&a.hash()]), 0);
+        fw.observe_admission_timeout(&a, 110);
+        assert_eq!(fw.witness_ban_count(110), 0);
+        fw.observe_admission_timeout(&a, 90);
+        assert_eq!(
+            fw.witness_ban_count(90),
+            0,
+            "backward clocks are not corroboration"
+        );
+    }
+
+    #[test]
+    fn a_successful_retry_clears_only_its_observation_and_bounds_pending_variants() {
+        let fw = TxAnomalyFirewall::new();
+        let tx = sample(8, 1);
+        for version in 0..=MAX_VARIANTS {
+            fw.observe_admission_timeout(&sample(8, version as u8), 1 + version as u64);
+        }
+        assert_eq!(
+            fw.state.read().witness_bans.pending[&tx.hash()].len(),
+            MAX_VARIANTS
+        );
+        fw.forget_admission_timeout(&tx.hash(), &tx);
+        fw.observe_admission_timeout(&tx, 10);
+        fw.observe_admission_timeout(&sample(8, 0), 11);
+        assert_eq!(fw.witness_ban_count(12), 0);
+        fw.observe_admission_timeout(&sample(8, 4), 13);
+        assert_eq!(fw.witness_ban_count(13), 1);
+        fw.prune_expired(13 + WITNESS_BAN_TTL_MS);
+        assert!(!fw.pending_witness.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn explicit_policy_is_not_inferred_from_free_form_origin() {
+        let fw = TxAnomalyFirewall::new();
+        let a = sample(7, 1);
+        let target = BlacklistDimension::TxHash(a.hash());
+        fw.blacklist(target, 10_000, "test", ORIGIN, false, 1);
+        assert_eq!(
+            fw.check_transaction(&a, 2).unwrap().admission_result(),
+            VerifyResult::PolicyFail
+        );
+        fw.record_witness_timeout(&a, WitnessPhase::Proposal, 3);
+        assert_eq!(
+            fw.check_transaction(&a, 4).unwrap().admission_result(),
+            VerifyResult::PolicyFail
+        );
+        assert!(fw.unblacklist(&target));
+        assert_eq!(
+            fw.check_transaction(&a, 5).unwrap().admission_result(),
+            VerifyResult::UnableToVerify
+        );
+    }
+
+    #[test]
+    fn capped_cooldowns_evict_an_old_lease_without_displacing_operator_holds() {
+        let fw = TxAnomalyFirewall::new();
+        for i in 0..=MAX_WITNESS_BANS {
+            fw.record_witness_timeout(&sample(i as u32, 0), WitnessPhase::Proposal, 10 + i as u64)
+                .unwrap();
+        }
+        let now = 20 + MAX_WITNESS_BANS as u64;
+        assert_eq!(fw.witness_ban_count(now), MAX_WITNESS_BANS);
+        assert!(fw.check_transaction(&sample(0, 0), now).is_none());
+        let shared = sample(9, 0);
+        let hold = fw
+            .install_hold(
+                std::sync::Arc::new(sample(11, 0)),
+                true,
+                "active",
+                HoldDuration::Timed(10_000),
+                now,
+            )
+            .unwrap();
+        for i in 1..=MAX_VARIANTS {
+            fw.record_witness_timeout(&sample(9, i as u8), WitnessPhase::Proposal, now)
+                .unwrap();
+        }
+        assert_eq!(fw.active_count(), MAX_WITNESS_BANS + 1);
+        assert!(
+            fw.operator_hold(&sample(11, 0).hash(), now)
+                .is_some_and(|h| h.id == hold.id)
+        );
+        assert!(fw.check_transaction(&shared, now).is_none());
+        assert_eq!(fw.prune_committed_hashes([&shared.hash()]), MAX_VARIANTS);
+        assert_eq!(
+            fw.prune_expired(now + WITNESS_BAN_TTL_MS),
+            MAX_WITNESS_BANS + 1 - MAX_VARIANTS
+        );
+        assert_eq!(fw.active_count(), 0);
+    }
+}

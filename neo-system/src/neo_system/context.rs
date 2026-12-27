@@ -569,10 +569,10 @@ impl P2PContext for NeoSystemContext {
         tx: &Transaction,
     ) -> Option<neo_primitives::VerifyResult> {
         let now_ms = neo_primitives::time_provider::unix_millis();
-        if self.tx_firewall.check_transaction(tx, now_ms).is_some() {
+        if let Some(matched) = self.tx_firewall.check_transaction(tx, now_ms) {
             self.admission_failures_total
                 .fetch_add(1, Ordering::Relaxed);
-            return Some(neo_primitives::VerifyResult::PolicyFail);
+            return Some(matched.admission_result());
         }
         if tx.valid_until_block() <= self.current_block_index() {
             return Some(neo_primitives::VerifyResult::Expired);
