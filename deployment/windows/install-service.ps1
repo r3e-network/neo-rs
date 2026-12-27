@@ -4,6 +4,7 @@ Plans, registers, or operates a native neo-node Windows service.
 .DESCRIPTION
 Install retains the old automatic boot setting. Use -Manual to opt out
 or -Start to run immediately. Plan and Install -WhatIf print a preview.
+Use -Supervise with Plan or Install to run the built-in crash supervisor.
 The work directory defaults to the config's parent. Prepare it and grant
 LocalService the required access first. This script never changes ACLs.
 The legacy name NeoRsNode maps to neo-rs-node. Existing legacy registrations
@@ -22,7 +23,8 @@ param(
     [int]$HealthPort = 9090,
     [string]$WorkDir,
     [switch]$Manual,
-    [switch]$Start
+    [switch]$Start,
+    [switch]$Supervise
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,6 +33,9 @@ if ($Start -and $Action -ne "Install") {
 }
 if ($Manual -and $Action -notin "Install", "Plan") {
     throw "-Manual applies only to Install or Plan."
+}
+if ($Supervise -and $Action -notin "Install", "Plan") {
+    throw "-Supervise applies only to Install or Plan."
 }
 
 $instance = if ($ServiceName -eq "NeoRsNode") {
@@ -82,6 +87,7 @@ if ($Action -in "Install", "Plan") {
     if (-not $Manual) { $serviceArgs += "--boot" }
     if ($Action -eq "Install" -and $Start) { $serviceArgs += "--start" }
     $serviceArgs += @("--", "run", "--config", $config, "--storage", $storage, "--health-port", "$HealthPort")
+    if ($Supervise) { $serviceArgs += "--supervise" }
 }
 & $exe @serviceArgs
 if ($LASTEXITCODE -ne 0) {

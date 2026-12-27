@@ -40,6 +40,10 @@ fn scope(plan: &Plan) -> &'static str {
     if plan.system { "system" } else { "user" }
 }
 
+fn supervised(plan: &Plan) -> bool {
+    plan.autoupgrade || plan.args.iter().any(|arg| arg == "--supervise")
+}
+
 // Allow the supervisor's drain + 90s flush window and time to reap children.
 // Bound the native timeout even when a CLI duration would overflow.
 fn stop_secs(plan: &Plan) -> u64 {
@@ -88,7 +92,7 @@ pub(super) fn systemd(plan: &Plan) -> Result<String> {
         unit.push_str("Type=notify\nNotifyAccess=main\nTimeoutStartSec=infinity\n");
         // The supervisor relays child heartbeats. A planned drain and cold
         // startup leave a gap that a fixed watchdog would mistake for a hang.
-        if !plan.autoupgrade && !plan.args.iter().any(|arg| arg == "--supervise") {
+        if !supervised(plan) {
             unit.push_str("WatchdogSec=60s\n");
         }
     } else {
@@ -187,7 +191,14 @@ pub(super) fn launchd(plan: &Plan) -> Result<String> {
     )?;
     if plan.boot {
         plist.push_str("  <key>RunAtLoad</key><true/>\n");
-        plist.push_str("  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n");
+        if supervised(plan) {
+            // The supervisor owns retries. Relaunching it after a deliberate
+            // exit (including 78) would reset its consensus restart budget.
+            plist.push_str("  <key>KeepAlive</key><dict><key>Crashed</key><true/></dict>\n");
+        } else {
+            plist
+                .push_str("  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n");
+        }
         plist.push_str("  <key>ThrottleInterval</key><integer>10</integer>\n");
     } else {
         // SuccessfulExit itself implies RunAtLoad. Omit it for manual jobs.
@@ -311,6 +322,28 @@ mod tests {
         assert!(daemon.contains("<key>RunAtLoad</key><true/>"));
         assert!(daemon.contains("<key>SuccessfulExit</key><false/>"));
         assert!(daemon.contains("<key>NEO_RS_SERVICE_SCOPE</key><string>system</string>"));
+    }
+
+    #[test]
+    fn supervised_boot_jobs_preserve_terminal_stops_and_manual_takeover() {
+        for option in ["--supervise", "--autoupgrade"] {
+            let mut plan = plan();
+            plan.args.push(option.into());
+            plan.autoupgrade = option == "--autoupgrade";
+            let manual = launchd(&plan).unwrap();
+            assert!(manual.contains("<key>RunAtLoad</key><false/>"));
+            assert!(!manual.contains("KeepAlive"));
+
+            plan.boot = true;
+            let unit = systemd(&plan).unwrap();
+            assert!(unit.contains("Restart=on-failure\n"));
+            assert!(unit.contains("RestartPreventExitStatus=78\n"));
+            assert!(!unit.contains("WatchdogSec="));
+            let plist = launchd(&plan).unwrap();
+            assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+            assert!(plist.contains("<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>"));
+            assert!(!plist.contains("SuccessfulExit"));
+        }
     }
 
     #[test]

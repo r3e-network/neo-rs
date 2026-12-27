@@ -966,9 +966,13 @@ WorkingDirectory=/var/neo
 # Binary and config
 ExecStart=/opt/neo/neo-node --config /etc/neo/config.toml --network mainnet --storage /var/neo/data --health-port 8080
 
-# Restart policy
-Restart=always
+# Keep the service stopped on clean exit or a request for manual intervention.
+Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=5
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=180s
 
 # Resource limits
 LimitNOFILE=65535
