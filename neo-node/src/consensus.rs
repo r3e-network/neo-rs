@@ -260,6 +260,7 @@ struct ConsensusActor {
     event_rx: Option<tokio::sync::mpsc::Receiver<neo_consensus::ConsensusEvent>>,
     proposal_transactions: HashMap<UInt256, Transaction>,
     candidate_template: Option<CandidateBlockTemplate>,
+    pending_authorization: Option<actor::BlockRetry>,
     pending_block: Option<BlockData>,
     missing_transactions: Option<HashSet<UInt256>>,
     proposal_rejected: bool,

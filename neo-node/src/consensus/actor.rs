@@ -3,7 +3,9 @@ use super::*;
 #[cfg(test)]
 use super::controller::WalletConsensusSigner;
 use super::policy::fetch_block_timestamp;
-use super::recovery::{accept_recovery_context, open_recovery_store, resolve_recovery_path};
+use super::recovery::{
+    CommitFailure, accept_recovery_context, open_recovery_store, resolve_recovery_path,
+};
 
 use neo_consensus::{
     ChangeViewReason, ConsensusContext, ConsensusEvent, ConsensusMessageType, ConsensusPayload,
@@ -19,6 +21,15 @@ use tracing::{debug, warn};
 
 #[cfg(test)]
 mod recovery_tests;
+
+// The service stops after queuing BlockCommitted. Keep that exact decision
+// separate from pending_block, which is already authorized for publication.
+pub(super) struct BlockRetry {
+    hash: UInt256,
+    data: BlockData,
+    due: tokio::time::Instant,
+    delay: Duration,
+}
 
 impl ConsensusActor {
     #[cfg(test)]
@@ -73,6 +84,7 @@ impl ConsensusActor {
             event_rx: None,
             proposal_transactions: HashMap::new(),
             candidate_template: None,
+            pending_authorization: None,
             pending_block: None,
             missing_transactions: None,
             proposal_rejected: false,
@@ -101,6 +113,7 @@ impl ConsensusActor {
 
     pub(super) fn reset_round_state(&mut self) {
         self.proposal_transactions.clear();
+        self.pending_authorization = None;
         self.pending_block = None;
         self.missing_transactions = None;
         self.proposal_rejected = false;
@@ -663,25 +676,13 @@ impl ConsensusActor {
             }
             ConsensusEvent::BlockCommitted {
                 block_index,
+                block_hash,
                 block_data,
-                ..
             } => {
-                if self
-                    .current_block_index
-                    .is_some_and(|current| block_index != current)
-                {
-                    return;
+                if block_index == block_data.block_index && self.pending_authorization.is_none() {
+                    self.publish_final_block(block_hash, block_data, Duration::from_secs(1))
+                        .await;
                 }
-                if !self.check_shadow_canary(block_index).await {
-                    return;
-                }
-                if self.stopping.is_cancelled() || !self.authorize_block_commit(&block_data) {
-                    return;
-                }
-                #[cfg(feature = "ai-diagnostics")]
-                crate::ai_agent_host::set_unpersisted_commit(&self.system, true);
-                self.pending_block = Some(block_data);
-                self.try_finalize_pending_block(Self::current_time_ms());
             }
             ConsensusEvent::ViewChanged {
                 block_index,
@@ -699,6 +700,67 @@ impl ConsensusActor {
                 self.export_consensus_snapshot("view_changed");
             }
         }
+    }
+
+    fn final_block_is_current(&self, height: u32, hash: UInt256) -> bool {
+        let Some(service) = &self.service else {
+            return false;
+        };
+        let ctx = service.context();
+        !self.stopping.is_cancelled()
+            && !service.is_running()
+            && self.current_block_index == Some(height)
+            && self.current_prev_hash == Some(ctx.prev_hash)
+            && self.my_index.is_some()
+            && self.my_index == ctx.my_index
+            && ctx.block_index == height
+            && ctx.view_number == self.current_view
+            && ctx.proposed_block_hash == Some(hash)
+            && self.system.current_block_index().checked_add(1) == Some(height)
+            && (self.settings.role.is_none() || at_signing_tip(&self.system, height))
+    }
+
+    async fn publish_final_block(&mut self, hash: UInt256, data: BlockData, delay: Duration) {
+        let height = data.block_index;
+        if !self.final_block_is_current(height, hash)
+            || !self.check_shadow_canary(height).await
+            || !self.final_block_is_current(height, hash)
+        {
+            return;
+        }
+        let authorization = self.authorize_block_commit(&data);
+        // The chain or cancellation token can change during durable I/O.
+        if !self.final_block_is_current(height, hash) {
+            return;
+        }
+        match authorization {
+            Err(CommitFailure::InvalidPermit) => {
+                tracing::error!(target: "neo", height, "invalid final block Commit permit; withholding block");
+            }
+            Err(CommitFailure::Storage) => {
+                self.pending_authorization = Some(BlockRetry {
+                    hash,
+                    data,
+                    due: tokio::time::Instant::now() + delay,
+                    delay,
+                });
+            }
+            Ok(()) => {
+                #[cfg(feature = "ai-diagnostics")]
+                crate::ai_agent_host::set_unpersisted_commit(&self.system, true);
+                self.pending_block = Some(data);
+                self.try_finalize_pending_block(Self::current_time_ms());
+            }
+        }
+    }
+
+    async fn retry_final_block(&mut self, now: tokio::time::Instant) {
+        let Some(retry) = self.pending_authorization.take_if(|retry| now >= retry.due) else {
+            return;
+        };
+        let delay = (retry.delay * 2).min(Duration::from_secs(30));
+        self.publish_final_block(retry.hash, retry.data, delay)
+            .await;
     }
 
     async fn check_shadow_canary(&self, block_index: u32) -> bool {
@@ -1011,6 +1073,13 @@ impl ConsensusActor {
                 // starving the consensus timer and worker heartbeat.
                 _ = timer.tick() => {
                     self.on_timer_tick();
+                    if self.pending_authorization.is_some() && !self.system.is_draining() {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            () = self.retry_final_block(tokio::time::Instant::now()) => {}
+                        }
+                    }
                     self.heartbeat();
                     if !cancel.is_cancelled(){self.recover_stalled_round();}
                 },

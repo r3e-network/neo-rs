@@ -1,12 +1,53 @@
 use super::*;
 
 use neo_consensus::{
-    CommitPersistencePermit, CommitPersistencePort, ConsensusContext, ProposalTransactionVerdict,
-    RecoveryLoadOutcome, RejectionCause, evaluate_recovery_context,
+    CommitEgressGuard, CommitPersistencePermit, CommitPersistencePort, ConsensusContext,
+    ProposalTransactionVerdict, RecoveryLoadOutcome, RejectionCause, evaluate_recovery_context,
 };
+use std::cell::Cell;
 use tracing::{debug, error, warn};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommitFailure {
+    InvalidPermit,
+    Storage,
+}
+
+// The consensus port returns a boolean. Preserve the cause for this attempt
+// only, and never retry a rejection that didn't reach durable storage.
+struct BlockPersistence<'a> {
+    actor: &'a ConsensusActor,
+    failure: Cell<CommitFailure>,
+}
+
+impl CommitPersistencePort for BlockPersistence<'_> {
+    fn persist_commit_permit(&self, permit: &CommitPersistencePermit) -> bool {
+        match self.actor.persist_commit_recovery_state(permit) {
+            Ok(()) => true,
+            Err(error) => {
+                self.failure.set(error);
+                false
+            }
+        }
+    }
+}
+
 impl ConsensusActor {
+    pub(super) fn authorize_block_commit(
+        &self,
+        block_data: &BlockData,
+    ) -> Result<(), CommitFailure> {
+        let port = BlockPersistence {
+            actor: self,
+            failure: Cell::new(CommitFailure::InvalidPermit),
+        };
+        if CommitEgressGuard::authorize_block(block_data, self.my_index, &port) {
+            Ok(())
+        } else {
+            Err(port.failure.get())
+        }
+    }
+
     pub(super) fn load_recovery_from_store(
         &self,
         validator_infos: Vec<ValidatorInfo>,
@@ -25,10 +66,13 @@ impl ConsensusActor {
         }
     }
 
-    fn persist_commit_recovery_state(&self, permit: &CommitPersistencePermit) -> bool {
-        if permit.validate().is_err() {
-            return false;
-        }
+    fn persist_commit_recovery_state(
+        &self,
+        permit: &CommitPersistencePermit,
+    ) -> Result<(), CommitFailure> {
+        permit
+            .validate()
+            .map_err(|_| CommitFailure::InvalidPermit)?;
 
         if let Some(store) = self.recovery_store.as_ref() {
             let mut snapshot = store.snapshot();
@@ -43,10 +87,10 @@ impl ConsensusActor {
                     .as_deref()
                     == Some(permit.recovery_state.as_slice())
             {
-                return true;
+                return Ok(());
             }
             error!(target: "neo", "durable consensus recovery store write failed; withholding signature egress");
-            return false;
+            return Err(CommitFailure::Storage);
         }
 
         let fallback_path = if self.recovery_path.is_dir() {
@@ -55,10 +99,10 @@ impl ConsensusActor {
             self.recovery_path.clone()
         };
         match ConsensusContext::save_bytes_durable(&fallback_path, &permit.recovery_state) {
-            Ok(()) => true,
+            Ok(()) => Ok(()),
             Err(err) => {
                 error!(target: "neo", %err, "commit recovery state could not be durably persisted; withholding signature egress");
-                false
+                Err(CommitFailure::Storage)
             }
         }
     }
@@ -68,7 +112,7 @@ impl ConsensusActor {
 /// durable-file fallback otherwise.
 impl CommitPersistencePort for ConsensusActor {
     fn persist_commit_permit(&self, permit: &CommitPersistencePermit) -> bool {
-        self.persist_commit_recovery_state(permit)
+        self.persist_commit_recovery_state(permit).is_ok()
     }
 }
 

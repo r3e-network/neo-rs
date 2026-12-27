@@ -499,14 +499,6 @@ impl ConsensusActor {
         authorized
     }
 
-    pub(super) fn authorize_block_commit(&self, block_data: &BlockData) -> bool {
-        let authorized = CommitEgressGuard::authorize_block(block_data, self.my_index, self);
-        if !authorized {
-            error!(target: "neo", validator = ?self.my_index, "final block local Commit persistence authorization failed; withholding block");
-        }
-        authorized
-    }
-
     pub(super) fn build_extensible_payload(
         &self,
         payload: &ConsensusPayload,
