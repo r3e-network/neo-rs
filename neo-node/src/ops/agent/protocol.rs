@@ -186,7 +186,8 @@ impl<S: Tools> Endpoint<S> {
         }
         let info = json!({"name":"neo-node-agent","version":env!("CARGO_PKG_VERSION"),
             "readOnly":scope == AgentScope::Read});
-        let mut result = match request.method.as_str() {
+        let mut successful_tool = None;
+        let result = match request.method.as_str() {
             "ping" => json!({}),
             "initialize" if !modern => {
                 let version = request.params["protocolVersion"]
@@ -237,11 +238,11 @@ impl<S: Tools> Endpoint<S> {
 
                 // A client disconnect cannot free capacity while a blocking
                 // query, local admission check or its audit is still running.
-                let name = name.to_owned();
+                let operation = name.to_owned();
                 let server = self.server.clone();
                 let call = tokio::spawn(async move {
                     let _guard = permit;
-                    server.call(scope, &name, args).await
+                    server.call(scope, &operation, args).await
                 });
                 let (failed, value) = match call.await {
                     Ok(Ok(val)) => (false, val),
@@ -255,14 +256,8 @@ impl<S: Tools> Endpoint<S> {
                         );
                     }
                 };
-                let text = value.to_string();
-                let mut body = json!({"isError":failed,"content":[{"type":"text","text":text}]});
-                // Preserve text and the structured object for small results
-                // without copying a large page twice on the wire.
-                if value.is_object() && text.len() <= MAX_RESPONSE / 4 {
-                    body["structuredContent"] = value;
-                }
-                body
+                successful_tool = (!failed).then_some(name);
+                tool_result(failed, value)
             }
             _ => {
                 return error(
@@ -277,11 +272,34 @@ impl<S: Tools> Endpoint<S> {
                 );
             }
         };
-        if modern && request.method != "ping" {
-            result["resultType"] = json!("complete");
+        let encode = |mut result: Value| {
+            if modern && request.method != "ping" {
+                result["resultType"] = json!("complete");
+            }
+            envelope(id, json!({"result":result}))
+        };
+        let mut output = encode(result);
+        // A page can fit the exchange budget until the request ID and MCP
+        // metadata are included. Keep the same diagnostic at either limit.
+        if output.len() > MAX_RESPONSE
+            && successful_tool.is_some_and(super::agent_exchange::is_exchange_tool)
+        {
+            let error = super::exchange_failure(super::agent_exchange::RESULT_TOO_LARGE);
+            output = encode(tool_result(true, error));
         }
-        wire(StatusCode::OK, id, json!({"result":result}))
+        wire_body(StatusCode::OK, id, output)
     }
+}
+
+fn tool_result(failed: bool, value: Value) -> Value {
+    let text = value.to_string();
+    let mut body = json!({"isError":failed,"content":[{"type":"text","text":text}]});
+    // Preserve text and the structured object for small results
+    // without copying a large page twice on the wire.
+    if value.is_object() && text.len() <= MAX_RESPONSE / 4 {
+        body["structuredContent"] = value;
+    }
+    body
 }
 
 fn valid(r: &McpRequest) -> bool {
@@ -340,10 +358,17 @@ fn error(status: StatusCode, id: &Value, code: i32, message: &str) -> Response {
     wire(status, id, json!({"error":{"code":code,"message":message}}))
 }
 
-fn wire(status: StatusCode, id: &Value, mut reply: Value) -> Response {
+fn envelope(id: &Value, mut reply: Value) -> String {
     reply["jsonrpc"] = json!("2.0");
     reply["id"] = id.clone();
-    let mut output = reply.to_string();
+    reply.to_string()
+}
+
+fn wire(status: StatusCode, id: &Value, reply: Value) -> Response {
+    wire_body(status, id, envelope(id, reply))
+}
+
+fn wire_body(status: StatusCode, id: &Value, mut output: String) -> Response {
     if output.len() > MAX_RESPONSE {
         output = json!({"jsonrpc":"2.0","id":id,"error":{
             "code":-32000,"message":"result exceeds 1 MiB, narrow the query"
@@ -355,3 +380,5 @@ fn wire(status: StatusCode, id: &Value, mut reply: Value) -> Response {
 
 #[cfg(test)]
 mod denial_tests;
+#[cfg(test)]
+mod exchange_response_tests;

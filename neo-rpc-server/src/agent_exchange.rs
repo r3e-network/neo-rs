@@ -82,6 +82,12 @@ fn check(server: Option<&RpcServer>, name: &str, method: &str) -> Result<(), Rpc
     Ok(())
 }
 
+/// Identify exchange responses by exact catalog name. Admission uses [`available`].
+#[must_use]
+pub fn is_exchange_tool(name: &str) -> bool {
+    TOOLS.iter().any(|(tool, _)| *tool == name)
+}
+
 /// Check one tool against the catalog policy without building its JSON schema.
 #[must_use]
 pub fn available(server: Option<&RpcServer>, name: &str) -> bool {
