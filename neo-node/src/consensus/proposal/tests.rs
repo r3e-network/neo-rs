@@ -490,6 +490,80 @@ async fn a_full_timeout_does_not_exclude_the_next_good_candidate_in_the_same_pro
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn later_ledger_read_error_defers_selection_but_finishes_witness_timeout_eviction() {
+    let (system, first) = fixture();
+    let pool = system.mempool();
+    let [valid, other, untouched] = [1u32, 2, 3].map(|n| {
+        let mut tx = first.clone();
+        tx.set_nonce(first.nonce().wrapping_add(n));
+        tx.set_network_fee(first.network_fee() - i64::from(n) * 1_000);
+        assert_eq!(
+            pool.lock().try_add(
+                tx.clone(),
+                system.store_cache().data_cache(),
+                system.settings()
+            ),
+            VerifyResult::Succeed
+        );
+        tx.hash()
+    });
+    let remaining = [valid, other, untouched];
+    assert!(
+        pool.lock()
+            .top_verified_hashes_match(&[first.hash(), valid, other, untouched])
+    );
+
+    // The parent and one later candidate are readable. Only the third
+    // transaction's ledger row is incomplete in this local snapshot.
+    let key = LedgerContract::new().transaction_storage_key(&other);
+    {
+        let mut store = system.context().store_snapshot_cache();
+        store
+            .try_update(key.clone(), StorageItem::from_bytes(vec![0x41]))
+            .unwrap();
+        store.try_commit().unwrap();
+    }
+    let mut source = candidate_source(&system);
+    let now = Instant::now();
+    let mut clock = [
+        now - Duration::from_millis(100),
+        now - DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
+        now - DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
+        now,
+        now,
+        now,
+    ]
+    .into_iter();
+    // A previous read from this source must not supply a body on failure.
+    let cached = pool.lock().try_get_with_verified(&valid).unwrap().0;
+    source.by_hash.insert(valid, cached);
+    let hashes = source.collect_candidate_hashes(4, || clock.next().unwrap());
+    assert!(source.ledger_read_failed);
+    assert!(hashes.is_empty() && source.by_hash.is_empty());
+    drop(source);
+
+    let bans = system
+        .tx_firewall()
+        .witness_bans(ConsensusActor::current_time_ms());
+    assert_eq!(bans.len(), 1);
+    assert_eq!(bans[0].tx_hash, first.hash());
+    assert_eq!(bans[0].hits, 0);
+    assert!(!pool.lock().contains_key(&first.hash()));
+    assert!(pool.lock().top_verified_hashes_match(&remaining));
+    {
+        let mut store = system.context().store_snapshot_cache();
+        store.try_delete(key).unwrap();
+        store.try_commit().unwrap();
+    }
+    assert_eq!(
+        candidate_source(&system).proposal_candidate_hashes(4),
+        remaining
+    );
+    assert_no_script_strike(&system, &first);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn busy_witness_skips_only_one_primary_candidate_and_does_not_cache_the_gap() {
     let (system, first) = fixture();
     let mut second = first.clone();

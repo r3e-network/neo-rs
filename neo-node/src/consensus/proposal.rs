@@ -384,7 +384,7 @@ impl MempoolCandidateSource {
                 proposal_read(ledger.contains_transaction(snapshot, &tx_hash))
             else {
                 self.ledger_read_failed = true;
-                return Vec::new();
+                break;
             };
             let Some(conflicts_with_ledger) = proposal_read(ledger.contains_conflict_hash(
                 snapshot,
@@ -393,7 +393,7 @@ impl MempoolCandidateSource {
                 self.max_traceable_blocks,
             )) else {
                 self.ledger_read_failed = true;
-                return Vec::new();
+                break;
             };
             let conflicts_with_accepted = super::policy::conflicts_with_context_indexed(
                 tx.as_ref(),
@@ -502,6 +502,21 @@ impl MempoolCandidateSource {
             kept.push((tx_hash, tx));
         }
 
+        if self.ledger_read_failed {
+            // A failed snapshot invalidates the entire selection. Only finish
+            // isolations already recorded independently of that snapshot.
+            let now = ConsensusActor::current_time_ms();
+            let isolated = |tx: &Arc<Transaction>| {
+                firewall
+                    .inspect_transaction(tx, now)
+                    .is_some_and(|rule| rule.admission_result() == VerifyResult::UnableToVerify)
+            };
+            unscored_evictions.retain(|(tx, _)| isolated(tx));
+            witness_failures.clear();
+            #[cfg(feature = "tee")]
+            evicted_tee.retain(isolated);
+        }
+
         if !unscored_evictions.is_empty() || !witness_failures.is_empty() {
             let mempool = self.system.mempool();
             let mut pool = mempool.lock();
@@ -535,6 +550,10 @@ impl MempoolCandidateSource {
             }
         }
 
+        if self.ledger_read_failed {
+            self.by_hash.clear();
+            return Vec::new();
+        }
         if dropped_slow > 0 {
             warn!(
                 target: "neo::consensus",
