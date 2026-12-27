@@ -51,15 +51,10 @@ pub(super) struct ProposalFetch {
     retry_at: tokio::time::Instant,
 }
 
-// Both the policy lookup and any outstanding custom witness must refer to
-// this same committed view. A local read failure is not a proposal verdict.
-fn proposal_snapshot(system: &neo_system::NeoSystem) -> Option<(StoreCache, u32)> {
-    let view = system.try_read_snapshot().and_then(|store_cache| {
-        let max_traceable = system.max_traceable_blocks_at(&store_cache)?;
-        Ok((store_cache, max_traceable))
-    });
-    match view {
-        Ok(view) => Some(view),
+// A local read failure is not a proposal verdict.
+fn proposal_read<T>(result: neo_execution::error::CoreResult<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
         Err(error) => {
             static LAST_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
             let mut last = LAST_WARNING.lock();
@@ -71,6 +66,25 @@ fn proposal_snapshot(system: &neo_system::NeoSystem) -> Option<(StoreCache, u32)
             None
         }
     }
+}
+
+// Even on a cache hit, pin the actual parent of this round. Snapshot acquisition
+// can complete after the ledger or the actor has moved on.
+pub(super) fn proposal_snapshot(
+    system: &neo_system::NeoSystem,
+    (block_index, prev_hash): (u32, UInt256),
+) -> Option<StoreCache> {
+    proposal_read(system.try_read_snapshot().and_then(|cache| {
+        let ledger = LedgerContract::new();
+        if ledger.current_index(&cache)?.checked_add(1) != Some(block_index)
+            || ledger.current_hash(&cache)? != prev_hash
+        {
+            return Err(neo_execution::error::CoreError::invalid_operation(
+                "snapshot does not match the proposal parent",
+            ));
+        }
+        Ok(cache)
+    }))
 }
 
 /// Node adapter for [`ProposalCandidateSource`].
@@ -87,17 +101,20 @@ pub(super) struct MempoolCandidateSource {
     max_traceable_blocks: u32,
     by_hash: HashMap<UInt256, Arc<Transaction>>,
     verification_deferred: bool,
+    ledger_read_failed: bool,
 }
 
 impl MempoolCandidateSource {
-    fn new(system: Arc<neo_system::NeoSystem>) -> Option<Self> {
-        let (store_cache, max_traceable_blocks) = proposal_snapshot(&system)?;
+    fn new(system: Arc<neo_system::NeoSystem>, round: (u32, UInt256)) -> Option<Self> {
+        let store_cache = proposal_snapshot(&system, round)?;
+        let max_traceable_blocks = proposal_read(system.max_traceable_blocks_at(&store_cache))?;
         Some(Self {
             system,
             store_cache,
             max_traceable_blocks,
             by_hash: HashMap::new(),
             verification_deferred: false,
+            ledger_read_failed: false,
         })
     }
 
@@ -355,36 +372,20 @@ impl MempoolCandidateSource {
             // Reject already-persisted, ledger-conflicting, or intra-proposal
             // conflicting transactions before proposing them (essential for
             // sealed TEE privacy candidates that bypassed public mempool admission).
-            let already_on_chain = match ledger.contains_transaction(snapshot, &tx_hash) {
-                Ok(value) => value,
-                Err(error) => {
-                    warn!(
-                        target: "neo::consensus",
-                        %error,
-                        %tx_hash,
-                        "ledger contains_transaction failed; dropping proposal candidate"
-                    );
-                    dropped_slow += 1;
-                    continue;
-                }
+            let Some(already_on_chain) =
+                proposal_read(ledger.contains_transaction(snapshot, &tx_hash))
+            else {
+                self.ledger_read_failed = true;
+                return Vec::new();
             };
-            let conflicts_with_ledger = match ledger.contains_conflict_hash(
+            let Some(conflicts_with_ledger) = proposal_read(ledger.contains_conflict_hash(
                 snapshot,
                 &tx_hash,
                 &signer_accounts(tx.as_ref()),
                 self.max_traceable_blocks,
-            ) {
-                Ok(value) => value,
-                Err(error) => {
-                    warn!(
-                        target: "neo::consensus",
-                        %error,
-                        %tx_hash,
-                        "ledger contains_conflict_hash failed; dropping proposal candidate"
-                    );
-                    dropped_slow += 1;
-                    continue;
-                }
+            )) else {
+                self.ledger_read_failed = true;
+                return Vec::new();
             };
             let conflicts_with_accepted = super::policy::conflicts_with_context_indexed(
                 tx.as_ref(),
@@ -586,16 +587,27 @@ impl ConsensusActor {
         }
     }
 
+    fn proposal_round(&self) -> Option<(u32, UInt256)> {
+        let ctx = self.service.as_ref()?.context();
+        (self.current_block_index == Some(ctx.block_index)
+            && self.current_prev_hash == Some(ctx.prev_hash)
+            && self.current_view == ctx.view_number)
+            .then_some((ctx.block_index, ctx.prev_hash))
+    }
+
     pub(super) fn select_or_reuse_candidate_template(
         &mut self,
         max_count: usize,
         rejected: &HashSet<UInt256>,
     ) -> Option<(Vec<UInt256>, HashMap<UInt256, Transaction>)> {
-        let Some(mut source) = MempoolCandidateSource::new(self.system.clone()) else {
+        let Some(round) = self.proposal_round() else {
             self.candidate_template = None;
             return None;
         };
-        let block_index = self.current_block_index;
+        let Some(mut source) = MempoolCandidateSource::new(self.system.clone(), round) else {
+            self.candidate_template = None;
+            return None;
+        };
         let (verified_revision, quarantine_revision) = {
             let pool = self.system.mempool();
             let guard = pool.lock();
@@ -604,12 +616,9 @@ impl ConsensusActor {
         let firewall_revision = self.system.tx_firewall().revision();
         let cacheable = !Self::is_tee_privacy_active();
 
-        if cacheable
-            && let Some(idx) = block_index
-            && let Some(template) = self.candidate_template.as_mut()
-        {
+        if cacheable && let Some(template) = self.candidate_template.as_mut() {
             if template.matches(
-                idx,
+                round,
                 verified_revision,
                 quarantine_revision,
                 firewall_revision,
@@ -621,7 +630,7 @@ impl ConsensusActor {
             // If only tail transactions outside the top `max_count` churned, reuse
             // the cached block template without re-running witness checks.
             if template.matches_meta_without_revision(
-                idx,
+                round,
                 quarantine_revision,
                 firewall_revision,
                 max_count,
@@ -646,6 +655,10 @@ impl ConsensusActor {
         // Skip transactions already rejected by >F validators; re-proposing
         // them only burns views (C# InvalidTransactions).
         let selection = policy.select_from(&mut source, max_count, rejected);
+        if source.ledger_read_failed {
+            self.candidate_template = None;
+            return None;
+        }
         if selection.skipped_rejected > 0 {
             debug!(
                 target: "neo::consensus",
@@ -663,9 +676,11 @@ impl ConsensusActor {
         if source.verification_deferred {
             // Capacity can return without changing any mempool revision.
             self.candidate_template = None;
-        } else if cacheable && let Some(idx) = block_index {
+        } else if cacheable {
+            let (block_index, prev_hash) = round;
             self.candidate_template = Some(CandidateBlockTemplate {
-                block_index: idx,
+                block_index,
+                prev_hash,
                 verified_revision,
                 quarantine_revision,
                 firewall_revision,
@@ -688,7 +703,7 @@ impl ConsensusActor {
         if Self::is_tee_privacy_active() {
             return;
         }
-        let Some((block_index, max_count, rejected)) = self.service.as_ref().and_then(|service| {
+        let Some((round, max_count, rejected)) = self.service.as_ref().and_then(|service| {
             let ctx = service.context();
             if !ctx.is_primary()
                 || ctx.prepare_request_received
@@ -697,10 +712,10 @@ impl ConsensusActor {
             {
                 return None;
             }
-            let block_index = self.current_block_index?;
+            let round = self.proposal_round()?;
             let max_count = self.system.settings().max_transactions_per_block as usize;
             let rejected: HashSet<UInt256> = ctx.rejected_hashes_above_f().into_iter().collect();
-            Some((block_index, max_count, rejected))
+            Some((round, max_count, rejected))
         }) else {
             return;
         };
@@ -712,7 +727,7 @@ impl ConsensusActor {
         let firewall_revision = self.system.tx_firewall().revision();
         if self.candidate_template.as_ref().is_some_and(|tpl| {
             tpl.matches(
-                block_index,
+                round,
                 verified_revision,
                 quarantine_revision,
                 firewall_revision,
@@ -738,9 +753,7 @@ impl ConsensusActor {
             && !ctx.view_changing()
             && !self.proposal_rejected
             && self.my_index == ctx.my_index
-            && self.current_block_index == Some(ctx.block_index)
-            && self.current_prev_hash == Some(ctx.prev_hash)
-            && self.current_view == ctx.view_number
+            && self.proposal_round().is_some()
             && !self.stopping.is_cancelled()
             && !self.system.is_draining()
             && !self.system.is_persistence_poisoned()
@@ -872,6 +885,9 @@ impl ConsensusActor {
     }
 
     pub(super) fn try_prepare_response(&mut self, now: u64) {
+        let Some(round) = self.proposal_round() else {
+            return;
+        };
         let Some(service) = self.service.as_mut() else {
             return;
         };
@@ -887,6 +903,9 @@ impl ConsensusActor {
             return;
         }
 
+        let Some(store_cache) = proposal_snapshot(&self.system, round) else {
+            return;
+        };
         let proposed_hashes = service.context().proposed_tx_hashes.clone();
         if proposed_hashes.is_empty() {
             let _ = service.on_transactions_received(Vec::new());
@@ -901,7 +920,9 @@ impl ConsensusActor {
             &self.validators,
             self.carries_verification_script,
         );
-        let Some((store_cache, max_traceable_blocks)) = proposal_snapshot(&self.system) else {
+        let Some(max_traceable_blocks) =
+            proposal_read(self.system.max_traceable_blocks_at(&store_cache))
+        else {
             return;
         };
         let snapshot = store_cache.data_cache();
@@ -922,20 +943,10 @@ impl ConsensusActor {
 
         let ledger = LedgerContract::new();
         for (hash, entry) in resolved {
-            let already_on_chain = match ledger.contains_transaction(snapshot, &hash) {
-                Ok(value) => value,
-                Err(error) => {
-                    warn!(
-                        target: "neo::consensus",
-                        %error,
-                        %hash,
-                        "ledger contains_transaction failed; rejecting prepare-response"
-                    );
-                    let _ =
-                        service.request_change_view(ChangeViewReason::BlockRejectedByPolicy, now);
-                    self.proposal_rejected = true;
-                    return;
-                }
+            let Some(already_on_chain) =
+                proposal_read(ledger.contains_transaction(snapshot, &hash))
+            else {
+                return;
             };
 
             let Some((tx_arc, already_verified)) = entry else {
@@ -957,25 +968,13 @@ impl ConsensusActor {
             };
             let tx = tx_arc.as_ref();
 
-            let conflicts_with_ledger = match ledger.contains_conflict_hash(
+            let Some(conflicts_with_ledger) = proposal_read(ledger.contains_conflict_hash(
                 snapshot,
                 &hash,
                 &signer_accounts(tx),
                 max_traceable_blocks,
-            ) {
-                Ok(value) => value,
-                Err(error) => {
-                    warn!(
-                        target: "neo::consensus",
-                        %error,
-                        %hash,
-                        "ledger contains_conflict_hash failed; rejecting prepare-response"
-                    );
-                    let _ =
-                        service.request_change_view(ChangeViewReason::BlockRejectedByPolicy, now);
-                    self.proposal_rejected = true;
-                    return;
-                }
+            )) else {
+                return;
             };
             let mut check = ProposalTransactionCheck {
                 already_on_chain,

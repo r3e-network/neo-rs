@@ -165,11 +165,12 @@ pub(crate) fn ensure_wallet_can_validate(
     Ok(())
 }
 
-/// Cached proposal candidate selection invalidated on block height, verified
+/// Cached proposal candidate selection invalidated on parent change, verified
 /// mempool revision, selection cap, or validator-rejected set changes.
 #[derive(Debug, Clone)]
 struct CandidateBlockTemplate {
     block_index: u32,
+    prev_hash: UInt256,
     verified_revision: u64,
     quarantine_revision: u64,
     firewall_revision: u64,
@@ -182,7 +183,7 @@ struct CandidateBlockTemplate {
 impl CandidateBlockTemplate {
     fn matches(
         &self,
-        block_index: u32,
+        (block_index, prev_hash): (u32, UInt256),
         verified_revision: u64,
         quarantine_revision: u64,
         firewall_revision: u64,
@@ -190,6 +191,7 @@ impl CandidateBlockTemplate {
         rejected_hashes: &HashSet<UInt256>,
     ) -> bool {
         self.block_index == block_index
+            && self.prev_hash == prev_hash
             && self.verified_revision == verified_revision
             && self.quarantine_revision == quarantine_revision
             && self.firewall_revision == firewall_revision
@@ -199,13 +201,14 @@ impl CandidateBlockTemplate {
 
     fn matches_meta_without_revision(
         &self,
-        block_index: u32,
+        (block_index, prev_hash): (u32, UInt256),
         quarantine_revision: u64,
         firewall_revision: u64,
         max_count: usize,
         rejected_hashes: &HashSet<UInt256>,
     ) -> bool {
         self.block_index == block_index
+            && self.prev_hash == prev_hash
             && self.quarantine_revision == quarantine_revision
             && self.firewall_revision == firewall_revision
             && self.max_count == max_count

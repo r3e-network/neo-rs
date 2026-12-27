@@ -9,12 +9,13 @@ use super::recovery::{
 
 use neo_consensus::{
     ChangeViewReason, ConsensusContext, ConsensusEvent, ConsensusMessageType, ConsensusPayload,
-    RecoveryResumeAction, recovery_resume_action, should_request_recovery_on_start,
+    messages::PrepareRequestMessage, should_request_recovery_on_start,
 };
+use neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
 use neo_p2p::p2p::local_node::RelayInventory;
-use neo_primitives::time_provider::TimeProvider;
+use neo_primitives::{VerifyResult, time_provider::TimeProvider};
 use neo_protocol::payloads::Block;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -29,6 +30,12 @@ pub(super) struct BlockRetry {
     data: BlockData,
     due: tokio::time::Instant,
     delay: Duration,
+}
+
+pub(super) struct PrepareReveals<'a> {
+    announce: Vec<UInt256>,
+    direct: Vec<&'a Transaction>,
+    deadline: Instant,
 }
 
 impl ConsensusActor {
@@ -465,7 +472,6 @@ impl ConsensusActor {
 
         if let Some(context) = use_recovery {
             let restored_view = context.view_number;
-            let resume_action = recovery_resume_action(&context);
             let (event_tx, event_rx) = mpsc::channel(256);
             let mut service =
                 ConsensusService::with_context(network, context, Vec::new(), event_tx);
@@ -483,15 +489,9 @@ impl ConsensusActor {
             self.current_view = restored_view;
             self.install_service(service, event_rx);
             self.sync_view_from_service();
-            match resume_action {
-                RecoveryResumeAction::AnnounceEmptyProposal => {
-                    if let Some(service) = self.service.as_mut() {
-                        let _ = service.on_transactions_received(Vec::new());
-                    }
-                    self.sync_view_from_service();
-                }
-                RecoveryResumeAction::RebuildPrepareResponse => self.try_prepare_response(now),
-            }
+            // Empty and non-empty recovered proposals require the same parent.
+            // An unfinished primary selection has its own RequestTransactions event.
+            self.try_prepare_response(now);
             return;
         }
 
@@ -797,6 +797,157 @@ impl ConsensusActor {
         }
     }
 
+    // Serve immediate GetData if possible, without making a signed request
+    // wait for an entire block's worth of custom witnesses to run again.
+    pub(super) fn stage_prepare_reveals(
+        &self,
+        request: PrepareRequestMessage,
+        deadline: Instant,
+    ) -> PrepareReveals<'_> {
+        let mut reveals = PrepareReveals {
+            announce: Vec::new(),
+            direct: Vec::new(),
+            deadline,
+        };
+        let locally_selected = self.service.as_ref().is_some_and(|service| {
+            let ctx = service.context();
+            ctx.is_primary()
+                && ctx.my_index == Some(request.validator_index)
+                && ctx.block_index == request.block_index
+                && ctx.prev_hash == request.prev_hash
+                && ctx.view_number == request.view_number
+                && ctx.prepare_request_received
+                && ctx.transactions_available
+                && ctx.proposed_tx_hashes == request.transaction_hashes
+        });
+        let pool = self.system.mempool();
+        let Some(guard) = pool.try_lock_until(deadline) else {
+            return reveals;
+        };
+        for hash in request.transaction_hashes {
+            if let Some(tx) = self.proposal_transactions.get(&hash)
+                && !matches!(guard.try_get_with_verified(&hash), Some((_, true)))
+            {
+                if locally_selected {
+                    // Never take a new, unverified witness from the public pool
+                    // as a substitute for the body that passed selection.
+                    reveals.direct.push(tx);
+                }
+            } else {
+                reveals.announce.push(hash);
+            }
+        }
+        drop(guard);
+
+        let round = (request.block_index, request.prev_hash);
+        if !reveals.direct.is_empty()
+            && deadline.saturating_duration_since(Instant::now()) >= DEFAULT_MEMPOOL_WITNESS_TIMEOUT
+            && let Some(snapshot) = super::proposal::proposal_snapshot(&self.system, round)
+            && let Some(mut guard) = pool.try_lock()
+        {
+            reveals.direct.retain(|&tx| {
+                // The direct send below uses the previously selected body even
+                // when this best-effort refill cannot run. Never shorten a
+                // witness deadline to fit the tail of the aggregate budget.
+                if deadline.saturating_duration_since(Instant::now())
+                    < DEFAULT_MEMPOOL_WITNESS_TIMEOUT
+                    || guard.contains_key(&tx.hash())
+                {
+                    return true;
+                }
+                let now = Self::current_time_ms();
+                if guard.has_live_quarantine(&tx.hash(), now)
+                    || self
+                        .system
+                        .tx_firewall()
+                        .inspect_transaction(tx, now)
+                        .is_some()
+                {
+                    return false;
+                }
+                matches!(
+                    guard.try_add_preverified(
+                        tx.clone(),
+                        snapshot.data_cache(),
+                        self.system.settings()
+                    ),
+                    VerifyResult::Succeed
+                        | VerifyResult::AlreadyInPool
+                        | VerifyResult::OutOfMemory
+                        | VerifyResult::UnableToVerify
+                        | VerifyResult::Unknown
+                        | VerifyResult::LocalFailure
+                )
+            });
+        }
+        reveals
+    }
+
+    pub(super) fn send_prepare_reveals(
+        &self,
+        mut reveals: PrepareReveals<'_>,
+        #[cfg(feature = "tee")] runtime: Option<&crate::keystore::tee_integration::TeeRuntime>,
+    ) {
+        if reveals.direct.is_empty() && reveals.announce.is_empty() {
+            return;
+        }
+        let pool = self.system.mempool();
+        let Some(guard) = pool.try_lock_until(reveals.deadline) else {
+            return;
+        };
+        let firewall = self.system.tx_firewall();
+        let node = self.system.local_node_handle();
+        for tx in reveals.direct {
+            let hash = tx.hash();
+            // Recheck after refill. It may itself have isolated this exact witness.
+            let now = Self::current_time_ms();
+            if guard.has_live_quarantine(&hash, now)
+                || firewall.inspect_transaction(tx, now).is_some()
+            {
+                continue;
+            }
+            if let Err(err) = node.send_directly(RelayInventory::Transaction(tx.clone()), None) {
+                warn!(target: "neo", %err, "failed to push revealed privacy transaction for PrepareRequest");
+                continue;
+            }
+            // Enqueue is not proof of peer delivery. Retire only the exact
+            // version that now also has a verified copy in the public pool.
+            #[cfg(feature = "tee")]
+            if let Some((public, true)) = guard.try_get_with_verified(&hash)
+                && public.witnesses() == tx.witnesses()
+                && let Some(runtime) = runtime
+                && runtime.privacy_enabled()
+                && let Ok(bytes) = tx.try_to_bytes()
+            {
+                let _ = runtime
+                    .mempool
+                    .remove_resolved_if_unchanged(&hash.to_array(), &bytes);
+            }
+        }
+        let now = Self::current_time_ms();
+        reveals.announce.retain(|hash| {
+            if guard.has_live_quarantine(hash, now) {
+                return false;
+            }
+            match guard.try_get_with_verified(hash) {
+                Some((tx, true)) => firewall.inspect_transaction(&tx, now).is_none(),
+                Some((_, false)) => false,
+                // Hash-only announcements remain possible when no body was retained.
+                None => {
+                    !self.proposal_transactions.contains_key(hash)
+                        && !firewall.is_tx_hash_blacklisted(hash, now)
+                }
+            }
+        });
+        drop(guard);
+        if let Err(err) = node.broadcast_inv(
+            neo_p2p::p2p::payloads::InventoryType::Transaction,
+            reveals.announce,
+        ) {
+            warn!(target: "neo", %err, "failed to broadcast PrepareRequest Inv(TX)");
+        }
+    }
+
     pub(super) async fn broadcast_consensus_message(&mut self, payload: ConsensusPayload) {
         if matches!(
             payload.message_type,
@@ -819,53 +970,23 @@ impl ConsensusActor {
             return;
         };
 
-        // Before broadcasting a Primary PrepareRequest containing sealed TEE privacy
-        // transactions, publish their revealed bodies into the standard verified pool
-        // so fast non-TEE backups sending immediate GetData(Transaction) never race
-        // against missing bodies and trigger ChangeView(TxNotFound).
-        let mut prepare_reveal_public_hashes = Vec::new();
-        let mut prepare_reveal_txs = Vec::new();
-        if payload.message_type == neo_consensus::ConsensusMessageType::PrepareRequest
-            && let Ok(req) = neo_consensus::messages::PrepareRequestMessage::deserialize_body(
+        let reveals = if payload.message_type == ConsensusMessageType::PrepareRequest
+            && let Ok(req) = PrepareRequestMessage::deserialize_body(
                 &payload.data,
                 payload.block_index,
                 payload.view_number,
                 payload.validator_index,
             )
             && !req.transaction_hashes.is_empty()
+            && self
+                .current_prev_hash
+                .is_none_or(|prev| req.prev_hash == prev)
         {
-            {
-                let pool = self.system.mempool();
-                let pool_guard = pool.lock();
-                for hash in req.transaction_hashes {
-                    if pool_guard.contains_key(&hash) {
-                        prepare_reveal_public_hashes.push(hash);
-                    } else if let Some(tx) = self.proposal_transactions.get(&hash) {
-                        prepare_reveal_txs.push(tx.clone());
-                    } else {
-                        prepare_reveal_public_hashes.push(hash);
-                    }
-                }
-            }
-            if !prepare_reveal_txs.is_empty() {
-                let store_cache = self.system.store_cache();
-                let snapshot = store_cache.data_cache();
-                let settings = self.system.settings();
-                let pool = self.system.mempool();
-                let mut pool_guard = pool.lock();
-                for tx in &prepare_reveal_txs {
-                    let res = pool_guard.try_add_preverified(tx.clone(), snapshot, settings);
-                    if res != neo_execution::ledger::VerifyResult::Succeed {
-                        warn!(
-                            target: "neo::consensus",
-                            tx_hash = %tx.hash(),
-                            result = ?res,
-                            "revealed privacy transaction was not inserted into standard pool"
-                        );
-                    }
-                }
-            }
-        }
+            let deadline = Instant::now() + DEFAULT_MEMPOOL_WITNESS_TIMEOUT * 2;
+            Some(self.stage_prepare_reveals(req, deadline))
+        } else {
+            None
+        };
 
         if self.should_drop_broadcast_message(&payload) {
             return;
@@ -897,34 +1018,12 @@ impl ConsensusActor {
             _ => {}
         }
 
-        if !prepare_reveal_txs.is_empty() || !prepare_reveal_public_hashes.is_empty() {
-            let public_hashes = prepare_reveal_public_hashes;
-            let reveal_txs = prepare_reveal_txs;
-            #[cfg(feature = "tee")]
-            if let Some(runtime) = crate::keystore::tee_integration::active_runtime()
-                && runtime.privacy_enabled()
-            {
-                for tx in &reveal_txs {
-                    let _ = runtime.mempool.remove_transaction(&tx.hash().to_array());
-                }
-            }
-            for tx in reveal_txs {
-                if let Err(err) = self
-                    .system
-                    .local_node_handle()
-                    .send_directly(RelayInventory::Transaction(tx), None)
-                {
-                    warn!(target: "neo", %err, "failed to push revealed privacy transaction for PrepareRequest");
-                }
-            }
-            if !public_hashes.is_empty()
-                && let Err(err) = self.system.local_node_handle().broadcast_inv(
-                    neo_p2p::p2p::payloads::InventoryType::Transaction,
-                    public_hashes,
-                )
-            {
-                warn!(target: "neo", %err, "failed to broadcast PrepareRequest Inv(TX)");
-            }
+        if let Some(reveals) = reveals {
+            self.send_prepare_reveals(
+                reveals,
+                #[cfg(feature = "tee")]
+                crate::keystore::tee_integration::active_runtime().as_deref(),
+            );
         }
     }
 }
@@ -969,7 +1068,7 @@ impl ConsensusActor {
                 warn!(target:"neo::consensus",height, view, "queued a dBFT RecoveryRequest after sustained lack of block progress");
             }
             Err(error) => {
-                warn!(target:"neo::consensus", height, view, %error, "unable to queue dBFT recovery")
+                warn!(target:"neo::consensus", height, view, %error, "unable to queue dBFT recovery");
             }
         }
     }

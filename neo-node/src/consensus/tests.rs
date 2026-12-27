@@ -969,6 +969,7 @@ fn candidate_block_template_invalidates_on_height_revision_cap_and_rejected() {
     let rejected = HashSet::from([h1]);
     let tpl = CandidateBlockTemplate {
         block_index: 100,
+        prev_hash: h1,
         verified_revision: 7,
         quarantine_revision: 3,
         firewall_revision: 2,
@@ -977,13 +978,15 @@ fn candidate_block_template_invalidates_on_height_revision_cap_and_rejected() {
         hashes: vec![h2],
         transactions: HashMap::new(),
     };
-    assert!(tpl.matches(100, 7, 3, 2, 50, &rejected));
-    assert!(!tpl.matches(101, 7, 3, 2, 50, &rejected));
-    assert!(!tpl.matches(100, 8, 3, 2, 50, &rejected));
-    assert!(!tpl.matches(100, 7, 4, 2, 50, &rejected));
-    assert!(!tpl.matches(100, 7, 3, 3, 50, &rejected));
-    assert!(!tpl.matches(100, 7, 3, 2, 51, &rejected));
-    assert!(!tpl.matches(100, 7, 3, 2, 50, &HashSet::new()));
+    let round = (100, h1);
+    assert!(tpl.matches(round, 7, 3, 2, 50, &rejected));
+    assert!(!tpl.matches((101, h1), 7, 3, 2, 50, &rejected));
+    assert!(!tpl.matches((100, h2), 7, 3, 2, 50, &rejected));
+    assert!(!tpl.matches(round, 8, 3, 2, 50, &rejected));
+    assert!(!tpl.matches(round, 7, 4, 2, 50, &rejected));
+    assert!(!tpl.matches(round, 7, 3, 3, 50, &rejected));
+    assert!(!tpl.matches(round, 7, 3, 2, 51, &rejected));
+    assert!(!tpl.matches(round, 7, 3, 2, 50, &HashSet::new()));
 }
 
 #[test]

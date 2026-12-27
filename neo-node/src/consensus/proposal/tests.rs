@@ -91,10 +91,29 @@ fn proposal_actor(system: &Arc<NeoSystem>, received: Option<Vec<UInt256>>) -> Co
     actor
 }
 
+// Change only the persisted view. The running worker, its cached observations
+// and the pool revision deliberately still describe the original H1 round.
+fn set_snapshot_parent(system: &NeoSystem, index: u32, hash: UInt256) {
+    let ledger = LedgerContract::new();
+    let (key, item) = ledger.encode_current_block_entry(&hash, index).unwrap();
+    let mut store = system.context().store_snapshot_cache();
+    store.try_update(key, item).unwrap();
+    store.try_commit().unwrap();
+    drop(store);
+    let view = system.try_read_snapshot().unwrap();
+    assert_eq!(ledger.current_index(&view).unwrap(), index);
+    assert_eq!(ledger.current_hash(&view).unwrap(), hash);
+}
+
 // The single instruction witness succeeds without a deadline. A fixed
 // proposal clock can then exercise the real VM timeout without a slow script.
 fn fixture() -> (Arc<NeoSystem>, Transaction) {
     fixture_with_witness(vec![OpCode::PUSH1.byte()], TEST_NETWORK)
+}
+
+fn candidate_source(system: &Arc<NeoSystem>) -> MempoolCandidateSource {
+    let round = (1, system.context().genesis_block().hash());
+    MempoolCandidateSource::new(Arc::clone(system), round).unwrap()
 }
 
 fn fixture_with_witness(script: Vec<u8>, admission_network: u32) -> (Arc<NeoSystem>, Transaction) {
@@ -156,7 +175,7 @@ fn expired_witness(source: &mut MempoolCandidateSource, remaining: Duration) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn truncated_proposal_deadline_only_skips_the_current_round() {
     let (system, tx) = fixture();
-    let mut source = MempoolCandidateSource::new(system.clone()).unwrap();
+    let mut source = candidate_source(&system);
     expired_witness(
         &mut source,
         DEFAULT_MEMPOOL_WITNESS_TIMEOUT - Duration::from_nanos(1),
@@ -176,7 +195,7 @@ async fn truncated_proposal_deadline_only_skips_the_current_round() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_witness_budget_evicts_once_without_a_script_strike() {
     let (system, tx) = fixture();
-    let mut source = MempoolCandidateSource::new(system.clone()).unwrap();
+    let mut source = candidate_source(&system);
     let removed = Arc::new(std::sync::Mutex::new(Vec::new()));
     let events = removed.clone();
     system.mempool().lock().transaction_removed = Some(Box::new(move |_, args| {
@@ -217,7 +236,7 @@ async fn a_full_timeout_does_not_exclude_the_next_good_candidate_in_the_same_pro
         ),
         VerifyResult::Succeed
     );
-    let mut source = MempoolCandidateSource::new(Arc::clone(&system)).unwrap();
+    let mut source = candidate_source(&system);
     let now = Instant::now();
     let mut clock = [
         now - Duration::from_millis(100),
@@ -283,7 +302,7 @@ async fn busy_witness_skips_only_one_primary_candidate_and_does_not_cache_the_ga
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn busy_witness_keeps_a_candidate_that_lost_public_verification_during_selection() {
     let (system, tx) = fixture();
-    let mut source = MempoolCandidateSource::new(system.clone()).unwrap();
+    let mut source = candidate_source(&system);
     let mut samples = 0;
     DEFER_ONCE.set(true);
     let selected = source.collect_candidate_hashes(1, || {
@@ -446,6 +465,430 @@ async fn proposal_snapshot_pressure_waits_for_readers_and_retries_only_the_activ
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_parent_mismatch_defers_cached_primary_until_original_view_returns() {
+    let (system, tx) = fixture();
+    let mut actor = proposal_actor(&system, None);
+    let parent = actor.current_prev_hash.unwrap();
+    let service = actor.service.as_mut().unwrap();
+    service.on_timer_tick(u64::MAX).unwrap();
+    let count = service.context().max_transactions_per_block;
+    let request = actor.event_rx.as_mut().unwrap().try_recv().unwrap();
+    let (hashes, _) = actor
+        .select_or_reuse_candidate_template(count, &HashSet::new())
+        .unwrap();
+    assert_eq!(hashes, [tx.hash()]);
+    assert!(actor.candidate_template.is_some());
+
+    set_snapshot_parent(&system, 0, UInt256::from([0xA7; 32]));
+    actor.on_service_event(request).await;
+    assert_eq!(actor.pending_proposal_request, Some(count));
+    assert!(actor.candidate_template.is_none());
+    assert!(actor.event_rx.as_mut().unwrap().try_recv().is_err());
+    set_snapshot_parent(&system, 1, parent);
+    actor.prewarm_candidate_template();
+    assert_eq!(actor.pending_proposal_request, Some(count));
+    assert!(actor.event_rx.as_mut().unwrap().try_recv().is_err());
+    assert!(system.mempool().lock().contains_key(&tx.hash()));
+
+    set_snapshot_parent(&system, 0, parent);
+    actor.prewarm_candidate_template();
+    let ctx = actor.service.as_ref().unwrap().context();
+    assert!(ctx.prepare_request_received);
+    assert_eq!(ctx.proposed_tx_hashes, [tx.hash()]);
+    assert!(actor.pending_proposal_request.is_none());
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_parent_change_invalidates_same_height_template_even_without_pool_churn() {
+    let (system, tx) = fixture();
+    let mut actor = proposal_actor(&system, None);
+    let select = |actor: &mut ConsensusActor| {
+        actor
+            .select_or_reuse_candidate_template(1, &HashSet::new())
+            .unwrap()
+            .0
+    };
+    assert_eq!(select(&mut actor), [tx.hash()]);
+    let other = UInt256::from([0x26; 32]);
+    set_snapshot_parent(&system, 0, other);
+    actor.current_prev_hash = Some(other);
+    actor
+        .service
+        .as_mut()
+        .unwrap()
+        .resume(ConsensusActor::current_time_ms(), other, 0)
+        .unwrap();
+    // A fresh check will see the busy gate. A cached answer cannot.
+    DEFER_ONCE.set(true);
+    assert!(select(&mut actor).is_empty());
+    assert_eq!(select(&mut actor), [tx.hash()]);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_parent_mismatch_neither_votes_nor_rejects_backup_transactions() {
+    let (system, tx) = fixture();
+    system.mempool().lock().invalidate_all_transactions();
+    let parent = system.context().genesis_block().hash();
+    for hashes in [vec![tx.hash()], vec![]] {
+        let mut actor = proposal_actor(&system, Some(hashes));
+        for (height, hash) in [
+            (tx.valid_until_block(), parent),
+            (0, UInt256::from([0x71; 32])),
+        ] {
+            set_snapshot_parent(&system, height, hash);
+            actor.try_prepare_response(ConsensusActor::current_time_ms());
+            let ctx = actor.service.as_ref().unwrap().context();
+            assert!(!ctx.transactions_available && !actor.proposal_rejected);
+            assert!(ctx.rejected_tx_validators.is_empty() && ctx.change_views.is_empty());
+            assert!(actor.event_rx.as_mut().unwrap().try_recv().is_err());
+            assert!(actor.proposal_fetches.is_empty());
+        }
+        set_snapshot_parent(&system, 0, parent);
+        actor.try_prepare_response(ConsensusActor::current_time_ms());
+        let ctx = actor.service.as_ref().unwrap().context();
+        assert!(ctx.transactions_available && ctx.prepare_responses.contains_key(&0));
+    }
+    assert!(system.mempool().lock().contains_key(&tx.hash()));
+    assert_no_script_strike(&system, &tx);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_parent_ledger_read_error_defers_selection_and_response_until_restored() {
+    let (system, tx) = fixture();
+    let mut primary = proposal_actor(&system, None);
+    let mut backup = proposal_actor(&system, Some(vec![tx.hash()]));
+    let ledger = LedgerContract::new();
+    let key = ledger.transaction_storage_key(&tx.hash());
+    {
+        let mut store = system.context().store_snapshot_cache();
+        // A truncated local ledger row, with the correct parent still readable.
+        store
+            .try_update(key.clone(), StorageItem::from_bytes(vec![0x41]))
+            .unwrap();
+        store.try_commit().unwrap();
+    }
+    assert!(
+        ledger
+            .contains_transaction(&system.try_read_snapshot().unwrap(), &tx.hash())
+            .is_err()
+    );
+    primary
+        .service
+        .as_mut()
+        .unwrap()
+        .on_timer_tick(u64::MAX)
+        .unwrap();
+    let request = primary.event_rx.as_mut().unwrap().try_recv().unwrap();
+    primary.on_service_event(request).await;
+    backup.try_prepare_response(ConsensusActor::current_time_ms());
+    assert!(primary.pending_proposal_request.is_some() && primary.candidate_template.is_none());
+    assert!(!backup.proposal_rejected && backup.proposal_fetches.is_empty());
+    for actor in [&mut primary, &mut backup] {
+        assert!(actor.event_rx.as_mut().unwrap().try_recv().is_err());
+        assert!(
+            actor
+                .service
+                .as_ref()
+                .unwrap()
+                .context()
+                .change_views
+                .is_empty()
+        );
+    }
+    {
+        let mut store = system.context().store_snapshot_cache();
+        store.try_delete(key).unwrap();
+        store.try_commit().unwrap();
+    }
+    primary.prewarm_candidate_template();
+    backup.try_prepare_response(ConsensusActor::current_time_ms());
+    assert_eq!(
+        primary
+            .service
+            .as_ref()
+            .unwrap()
+            .context()
+            .proposed_tx_hashes,
+        [tx.hash()]
+    );
+    assert!(
+        backup
+            .service
+            .as_ref()
+            .unwrap()
+            .context()
+            .prepare_responses
+            .contains_key(&0)
+    );
+    system.shutdown().await.unwrap();
+}
+
+async fn prepare_request(
+    system: &Arc<NeoSystem>,
+    tx: &Transaction,
+) -> (ConsensusActor, ConsensusPayload) {
+    use neo_consensus::ConsensusEvent;
+    let mut actor = proposal_actor(system, None);
+    actor
+        .service
+        .as_mut()
+        .unwrap()
+        .on_timer_tick(u64::MAX)
+        .unwrap();
+    let request = actor.event_rx.as_mut().unwrap().try_recv().unwrap();
+    actor.on_service_event(request).await;
+    let ConsensusEvent::BroadcastMessage(payload) =
+        actor.event_rx.as_mut().unwrap().try_recv().unwrap()
+    else {
+        panic!("expected signed proposal");
+    };
+    assert_eq!(
+        payload.message_type,
+        neo_consensus::ConsensusMessageType::PrepareRequest
+    );
+    assert_eq!(
+        actor.service.as_ref().unwrap().context().proposed_tx_hashes,
+        [tx.hash()]
+    );
+    assert_eq!(
+        actor.proposal_transactions[&tx.hash()].witnesses(),
+        tx.witnesses()
+    );
+    (actor, payload)
+}
+
+// GetInstance is a FIFO barrier on the same mailbox as the sends. Inspect
+// exactly the items queued after the original signed message, with no sleeps.
+async fn reveal(actor: &mut ConsensusActor, payload: ConsensusPayload) -> Vec<Vec<u8>> {
+    use neo_p2p::p2p::local_node::{BroadcastEvent, RelayInventory};
+    let node = actor.system.local_node_handle();
+    let state = node.local_node_state().await.unwrap();
+    let mut config = state.config();
+    config.broadcast_history_limit = 64;
+    state.apply_channels_config(&config);
+    let start = state.broadcast_history().len();
+    let signed =
+        RelayInventory::Extensible(actor.build_extensible_payload(&payload).unwrap()).to_bytes();
+    actor.broadcast_consensus_message(payload).await;
+    let events = node.local_node_state().await.unwrap().broadcast_history();
+    let mut direct = events
+        .into_iter()
+        .skip(start)
+        .filter_map(|event| match event {
+            BroadcastEvent::Direct(bytes) => Some(bytes),
+            _ => None,
+        });
+    assert_eq!(direct.next().as_ref(), Some(&signed));
+    direct.collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_reveal_refills_only_on_matching_parent_and_keeps_the_selected_body() {
+    for matched in [true, false] {
+        let (system, tx) = fixture();
+        let (mut actor, payload) = prepare_request(&system, &tx).await;
+        assert!(system.mempool().lock().try_remove_verified_tx(&tx.hash()));
+        if !matched {
+            set_snapshot_parent(&system, 0, UInt256::from([0x81; 32]));
+        }
+        let bytes = tx.try_to_bytes().unwrap();
+        assert_eq!(
+            reveal(&mut actor, payload).await,
+            std::slice::from_ref(&bytes)
+        );
+        assert_eq!(
+            actor.proposal_transactions[&tx.hash()]
+                .try_to_bytes()
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(system.mempool().lock().contains_key(&tx.hash()), matched);
+        system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_reveal_checks_new_witness_ban_before_public_inv_or_direct_send() {
+    for public in [true, false] {
+        let (system, tx) = fixture();
+        let (mut actor, payload) = prepare_request(&system, &tx).await;
+        if !public {
+            assert!(system.mempool().lock().try_remove_verified_tx(&tx.hash()));
+        }
+        let now = ConsensusActor::current_time_ms();
+        let firewall = system.tx_firewall();
+        let ban = firewall
+            .record_witness_timeout(&tx, WitnessPhase::Proposal, now)
+            .unwrap();
+        assert!(reveal(&mut actor, payload).await.is_empty());
+        assert_eq!(system.mempool().lock().contains_key(&tx.hash()), public);
+        assert_eq!(firewall.witness_bans(now)[0].hits, ban.hits);
+        assert!(actor.proposal_transactions.contains_key(&tx.hash()));
+        system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_reveal_observes_hash_ban_even_without_a_local_body() {
+    let (system, tx) = fixture();
+    let (mut actor, payload) = prepare_request(&system, &tx).await;
+    assert!(system.mempool().lock().try_remove_verified_tx(&tx.hash()));
+    actor.proposal_transactions.clear();
+    system.tx_firewall().blacklist(
+        BlacklistDimension::TxHash(tx.hash()),
+        60_000,
+        "test",
+        "manual",
+        false,
+        ConsensusActor::current_time_ms(),
+    );
+    assert!(reveal(&mut actor, payload).await.is_empty());
+    system.shutdown().await.unwrap();
+}
+
+fn prepare_message(payload: &ConsensusPayload) -> neo_consensus::messages::PrepareRequestMessage {
+    neo_consensus::messages::PrepareRequestMessage::deserialize_body(
+        &payload.data,
+        payload.block_index,
+        payload.view_number,
+        payload.validator_index,
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_reveal_spent_budget_only_sends_the_previously_approved_body() {
+    use neo_p2p::p2p::local_node::BroadcastEvent;
+
+    let (system, tx) = fixture();
+    let (mut actor, payload) = prepare_request(&system, &tx).await;
+    let node = system.local_node_handle();
+    let state = node.local_node_state().await.unwrap();
+    let mut config = state.config();
+    config.broadcast_history_limit = 64;
+    state.apply_channels_config(&config);
+    let pool = system.mempool();
+    assert!(pool.lock().try_remove_verified_tx(&tx.hash()));
+    let plan = actor.stage_prepare_reveals(prepare_message(&payload), Instant::now());
+    actor.send_prepare_reveals(
+        plan,
+        #[cfg(feature = "tee")]
+        None,
+    );
+    assert!(!pool.lock().contains_key(&tx.hash()));
+    let events = node.local_node_state().await.unwrap().broadcast_history();
+    assert!(
+        matches!(events.as_slice(), [BroadcastEvent::Direct(bytes)] if bytes == &tx.to_bytes())
+    );
+
+    // Without the approved body, the mere presence of an unverified
+    // transaction in the pool must not authorize an Inv or direct send.
+    actor.proposal_transactions.clear();
+    assert_eq!(
+        pool.lock().try_add(
+            tx.clone(),
+            system.store_cache().data_cache(),
+            system.settings()
+        ),
+        VerifyResult::Succeed
+    );
+    pool.lock().invalidate_all_transactions();
+    let plan = actor.stage_prepare_reveals(prepare_message(&payload), Instant::now());
+    actor.send_prepare_reveals(
+        plan,
+        #[cfg(feature = "tee")]
+        None,
+    );
+    assert_eq!(
+        node.local_node_state()
+            .await
+            .unwrap()
+            .broadcast_history()
+            .len(),
+        events.len()
+    );
+    assert!(matches!(
+        pool.lock().try_get_with_verified(&tx.hash()),
+        Some((_, false))
+    ));
+    assert!(
+        system
+            .tx_firewall()
+            .witness_bans(ConsensusActor::current_time_ms())
+            .is_empty()
+    );
+    system.shutdown().await.unwrap();
+}
+
+#[cfg(all(feature = "tee", not(feature = "tee-sgx")))]
+#[tokio::test]
+async fn proposal_reveal_tee_keeps_the_original_until_public_copy_and_send_both_succeed() {
+    use crate::keystore::tee_integration::{PrivacyEncryption, TeeRuntime};
+
+    let (system, tx) = fixture();
+    let (actor, payload) = prepare_request(&system, &tx).await;
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = TeeRuntime::with_privacy(
+        temp.path().to_path_buf(),
+        "fcfs",
+        1000,
+        PrivacyEncryption::TeeSealedKey,
+    )
+    .unwrap();
+    let key = tx.hash().to_array();
+    let bytes = tx.try_to_bytes().unwrap();
+    runtime
+        .mempool
+        .add_transaction(
+            key,
+            bytes.clone(),
+            tx.network_fee(),
+            tx.system_fee(),
+            tx.signers()[0].account.to_array(),
+        )
+        .unwrap();
+    assert_eq!(runtime.mempool.resolve_pending().resolved, 1);
+    let node = system.local_node_handle();
+    let pool = system.mempool();
+    assert!(pool.lock().try_remove_verified_tx(&tx.hash()));
+    for (refill, queue_full) in [(false, false), (true, true), (true, false)] {
+        let request = prepare_message(&payload);
+        let deadline = if refill {
+            Instant::now() + Duration::from_secs(1)
+        } else {
+            Instant::now()
+        };
+        let plan = actor.stage_prepare_reveals(request, deadline);
+        assert_eq!(pool.lock().contains_key(&tx.hash()), refill);
+        // A FIFO barrier and a current-thread runtime keep the mailbox stable
+        // while the real send is attempted against a full queue.
+        node.local_node_state().await.unwrap();
+        let sender = node.sender();
+        let blocked = queue_full.then(|| sender.try_reserve_many(sender.capacity()).unwrap());
+        let before = sender.capacity();
+        actor.send_prepare_reveals(plan, Some(&runtime));
+        assert_eq!(before - sender.capacity(), usize::from(!queue_full));
+        drop(blocked);
+        if !refill || queue_full {
+            assert_eq!(
+                runtime.mempool.get_ordered_transactions(1),
+                [(key, bytes.clone())]
+            );
+        } else {
+            assert!(runtime.mempool.get_ordered_transactions(1).is_empty());
+        }
+        if queue_full {
+            assert!(pool.lock().try_remove_verified_tx(&tx.hash()));
+        }
+    }
+    runtime.shutdown().unwrap();
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unverified_candidates_obey_the_vm_budget_but_canonical_checks_remain_untimed() {
     let (system, tx) = fixture();
     let snapshot = system.store_cache();
@@ -470,7 +913,7 @@ async fn unverified_candidates_obey_the_vm_budget_but_canonical_checks_remain_un
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proposal_timeout_allows_retry_only_after_a_local_release() {
     let (system, tx) = fixture();
-    let mut source = MempoolCandidateSource::new(system.clone()).unwrap();
+    let mut source = candidate_source(&system);
     assert_eq!(source.proposal_candidate_hashes(1), vec![tx.hash()]);
     expired_witness(
         &mut source,
@@ -544,7 +987,7 @@ async fn deterministic_witness_failure_still_counts_as_a_strike() {
         ),
         VerifyResult::Invalid
     );
-    let mut source = MempoolCandidateSource::new(system.clone()).unwrap();
+    let mut source = candidate_source(&system);
     assert!(source.proposal_candidate_hashes(1).is_empty());
     assert!(!system.mempool().lock().contains_key(&tx.hash()));
     assert!(
@@ -564,7 +1007,7 @@ async fn deterministic_witness_failure_still_counts_as_a_strike() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enforcing_an_existing_rule_does_not_score_a_witness_failure() {
     let (system, tx) = fixture();
-    let mut source = MempoolCandidateSource::new(system.clone()).unwrap();
+    let mut source = candidate_source(&system);
     let rule = BlacklistDimension::ScriptHash(script_sha256(tx.script()));
     let firewall = system.tx_firewall();
     firewall.blacklist(
