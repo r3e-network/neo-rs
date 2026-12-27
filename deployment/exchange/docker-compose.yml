@@ -1,13 +1,18 @@
-# Active-Active Dual-Node HA Exchange Custody Cluster
+# Dual-Node Exchange Custody Example (single Docker host)
 #
 # Runs two independent zero-wallet Neo N3 nodes (neo-exchange-a / neo-exchange-b)
 # with separate MDBX volumes, indexer-aware /healthz readiness checks (fail-closed
-# on header lag or ApplicationLogs/TokensTracker errors), --rpc-exchange hardening,
+# on header lag or ApplicationLogs/TokensTracker errors), --role exchange,
 # CIDR IP allowlisting, and local withdrawal transaction auto-rebroadcast.
+# Supply an external load balancer to route requests based on readiness.
+# A second host is needed to tolerate failure of the Docker host.
 #
-# Quick start:
-#   cp .env.example .env
-#   mkdir -p secrets && openssl rand -hex 24 > secrets/rpc_pass && chown 10001:10001 secrets/rpc_pass && chmod 600 secrets/rpc_pass
+# First start on Linux (see docs/EXCHANGE_DEPLOYMENT.md for PEM preparation):
+#   cp -n .env.example .env
+#   (umask 077 && mkdir -p secrets && set -C && openssl rand -hex 24 > secrets/rpc_pass)
+#   # Supply separate RPC certificate chains with keys in secrets/rpc-{a,b}.pem.
+#   sudo chown 10001:10001 secrets/rpc_pass secrets/rpc-{a,b}.pem
+#   sudo chmod 600 secrets/rpc_pass secrets/rpc-{a,b}.pem
 #   docker compose up -d
 
 services:
@@ -29,7 +34,8 @@ services:
         max-size: "50m"
         max-file: "5"
     command:
-      - --rpc-exchange
+      - --role
+      - exchange
       - --rpc-pass-file
       - /run/secrets/rpc_pass
     environment:
@@ -38,6 +44,7 @@ services:
       NEO_STORAGE: /data/exchange
       NEO_RPC_BIND: ${NEO_RPC_BIND:-0.0.0.0}
       NEO_RPC_PORT: "10332"
+      NEO_RPC_TLS_CERT: /run/secrets/rpc.pem
       NEO_RPC_USER: ${NEO_RPC_USER:-exchange-custody}
       NEO_RPC_ALLOWED_IPS: ${NEO_RPC_ALLOWED_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12}
       NEO_HEALTH_BIND: "0.0.0.0"
@@ -55,7 +62,18 @@ services:
     volumes:
       - neo-exchange-a-data:/data
       - ./exchange.toml:/etc/neo-node/exchange.toml:ro
-      - ./secrets/rpc_pass:/run/secrets/rpc_pass:ro
+      - type: bind
+        source: ./secrets/rpc_pass
+        target: /run/secrets/rpc_pass
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets/rpc-a.pem
+        target: /run/secrets/rpc.pem
+        read_only: true
+        bind:
+          create_host_path: false
     ulimits:
       nofile:
         soft: 65536
@@ -87,7 +105,8 @@ services:
         max-size: "50m"
         max-file: "5"
     command:
-      - --rpc-exchange
+      - --role
+      - exchange
       - --rpc-pass-file
       - /run/secrets/rpc_pass
     environment:
@@ -96,6 +115,7 @@ services:
       NEO_STORAGE: /data/exchange
       NEO_RPC_BIND: ${NEO_RPC_BIND:-0.0.0.0}
       NEO_RPC_PORT: "10332"
+      NEO_RPC_TLS_CERT: /run/secrets/rpc.pem
       NEO_RPC_USER: ${NEO_RPC_USER:-exchange-custody}
       NEO_RPC_ALLOWED_IPS: ${NEO_RPC_ALLOWED_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12}
       NEO_HEALTH_BIND: "0.0.0.0"
@@ -113,7 +133,18 @@ services:
     volumes:
       - neo-exchange-b-data:/data
       - ./exchange.toml:/etc/neo-node/exchange.toml:ro
-      - ./secrets/rpc_pass:/run/secrets/rpc_pass:ro
+      - type: bind
+        source: ./secrets/rpc_pass
+        target: /run/secrets/rpc_pass
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets/rpc-b.pem
+        target: /run/secrets/rpc.pem
+        read_only: true
+        bind:
+          create_host_path: false
     ulimits:
       nofile:
         soft: 65536
