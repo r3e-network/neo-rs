@@ -306,15 +306,12 @@ impl NeoSystem {
             let mut pool = mempool.lock();
             match dimension {
                 crate::mempool::BlacklistDimension::TxHash(hash) => {
-                    let removed = usize::from(pool.evict_transaction(
+                    // P2P checks the live lease. A tip-scoped rejection would
+                    // outlive it when no new block arrives.
+                    usize::from(pool.evict_transaction(
                         &hash,
                         neo_primitives::TransactionRemovalReason::NoLongerValid,
-                    ));
-                    if removed > 0 {
-                        self.context
-                            .remember_rejection(hash, neo_primitives::VerifyResult::PolicyFail);
-                    }
-                    removed
+                    ))
                 }
                 crate::mempool::BlacklistDimension::Sender(sender) => pool.evict_by_sender(
                     &sender,
@@ -344,6 +341,16 @@ impl NeoSystem {
     /// Returns the current best block index tracked by the system.
     pub fn current_block_index(&self) -> u32 {
         self.context.current_block_index()
+    }
+
+    /// Whether the given committed ledger snapshot is still the local signing tip.
+    /// Historical cache entries may remain after hydration. Future headers and
+    /// fast sync preclude both validator and operator approval at this height.
+    #[must_use]
+    pub fn signing_tip_is_current(&self, committed: u32) -> bool {
+        !self.context.is_fast_sync_mode()
+            && self.context.observed_header_height() <= committed
+            && self.current_block_index() == committed
     }
 
     /// Returns the latest committed state root and pruned-mode undo ring when
@@ -687,6 +694,7 @@ impl NeoSystem {
             memory_pool: memory_pool.clone(),
             recent_rejects: Mutex::new(HashSetCache::new(RECENT_REJECTS_CAPACITY)),
             tracked_local_txs: Mutex::new(std::collections::HashMap::new()),
+            local_tx_rebroadcast_after: Mutex::new(None),
             tx_firewall: Arc::new(crate::mempool::TxAnomalyFirewall::new()),
             admission_failures_total: std::sync::atomic::AtomicU64::new(0),
             witness_timeouts_total: std::sync::atomic::AtomicU64::new(0),
@@ -819,8 +827,8 @@ impl NeoSystem {
         self.context.tracked_local_tx_count()
     }
 
-    /// Prunes confirmed/expired locally submitted transactions and returns up to
-    /// `max_batch` pending verified hashes for periodic `Inv` rebroadcast.
+    /// Prunes confirmed/expired local transactions and advances one batch of
+    /// verified hashes per call. A zero limit prunes without advancing the round.
     pub fn collect_pending_local_txs_for_rebroadcast(&self, max_batch: usize) -> Vec<UInt256> {
         self.context
             .collect_pending_local_txs_for_rebroadcast(max_batch)

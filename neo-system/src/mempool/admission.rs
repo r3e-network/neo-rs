@@ -507,6 +507,142 @@ mod tests {
     }
 
     #[test]
+    fn iara_system_fee_limit_matches_ledger_and_pool_at_next_block_height() {
+        use neo_execution::application_engine::MAX_GAS;
+        use neo_execution::ledger::{SnapshotValidationCache, verify_transaction_state_dependent};
+        use neo_execution::{LedgerContract, PolicyContract};
+        use neo_primitives::Hardfork;
+        use neo_storage::persistence::{Store, StoreCache, providers::MemoryStore};
+
+        let Fixture {
+            mut settings,
+            private_key,
+            account,
+            ..
+        } = fixture();
+        // Iara is controlled by Policy, even if a local config entry disagrees.
+        settings.hardforks.insert(Hardfork::HfIara, 0);
+        let store = MemoryStore::new();
+        let mut seed = StoreCache::new_from_snapshot(store.snapshot());
+        let (key, balance) = GasToken::encode_account_entry_i128(&account, i128::from(MAX_GAS) * 2);
+        seed.add(key, balance);
+        seed.add(
+            StorageKey::from_prefix_and_suffix(
+                PolicyContract::ID,
+                PolicyContract::PREFIX_HARDFORK,
+                Hardfork::HfIara.raw_name().as_bytes(),
+            ),
+            StorageItem::from_bytes(vec![10]),
+        );
+        seed.try_commit().unwrap();
+        for current in [8, 9, 10, 100] {
+            let mut writer = StoreCache::new_from_snapshot(store.snapshot());
+            let (key, value) = LedgerContract::new()
+                .encode_current_block_entry(&UInt256::zero(), current)
+                .unwrap();
+            writer.data_cache().update(key, value);
+            writer.try_commit().unwrap();
+            let view = StoreCache::new_from_snapshot(store.snapshot());
+            let snapshot = view.data_cache();
+            assert!(snapshot.immutable_backing_view().is_some());
+            let mut cached = SnapshotValidationCache::try_new(snapshot, &settings).unwrap();
+            for fee in [MAX_GAS - 1, MAX_GAS, MAX_GAS + 1] {
+                let tx = signed_transaction_with_system_fee(&settings, private_key, fee);
+                let expected = if fee > MAX_GAS && current + 1 >= 10 {
+                    VerifyResult::Invalid
+                } else if current >= tx.valid_until_block() {
+                    VerifyResult::Expired
+                } else {
+                    VerifyResult::Succeed
+                };
+                let direct =
+                    verify_transaction_state_dependent(&tx, &settings, snapshot, None, &[]);
+                let batch = cached.verify_state_dependent_refs(&tx, &settings, snapshot, None, &[]);
+                for floor in [10_000, 50_000] {
+                    let mut pool = MemoryPool::new(&settings);
+                    pool.set_ai_fee_floor_bps(floor);
+                    let check = pool
+                        .prepare_preflight(&tx)
+                        .unwrap()
+                        .verify(snapshot, &settings);
+                    let admitted = pool.try_add(tx.clone(), snapshot, &settings);
+                    assert_eq!(
+                        [direct, batch, check, admitted],
+                        [expected; 4],
+                        "height {current}, fee {fee}, floor {floor}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_freezes_pending_fees_and_does_not_run_admission_hooks() {
+        let Fixture {
+            settings,
+            mut pool,
+            private_key,
+            account,
+            ..
+        } = fixture();
+        let snapshot = funded_snapshot(account, 150_000_000);
+        let first = signed_transaction(&settings, private_key);
+        let next = signed_transaction_with_system_fee(&settings, private_key, 31);
+        let before = pool.prepare_preflight(&next).unwrap();
+        assert_eq!(
+            pool.try_add(first, &snapshot, &settings),
+            VerifyResult::Succeed
+        );
+        pool.new_transaction = Some(Box::new(|_, _| panic!("preflight must be read-only")));
+        assert_eq!(before.verify(&snapshot, &settings), VerifyResult::Succeed);
+        let after = pool.prepare_preflight(&next).unwrap();
+        assert_eq!(
+            after.verify(&snapshot, &settings),
+            VerifyResult::InsufficientFunds
+        );
+        assert_eq!(pool.count(), 1);
+        assert!(!pool.contains_key(&next.hash()));
+    }
+
+    #[test]
+    fn preflight_agrees_with_sender_and_capacity_limits() {
+        let Fixture {
+            settings,
+            mut pool,
+            private_key,
+            chain,
+            ..
+        } = fixture();
+        let first = signed_transaction(&settings, private_key);
+        let next = signed_transaction_with_system_fee(&settings, private_key, 31);
+        pool.capacity = 0;
+        let check = pool.prepare_preflight(&first).unwrap();
+        assert_eq!(
+            check.verify(chain.snapshot(), &settings),
+            VerifyResult::OutOfMemory
+        );
+        assert_eq!(
+            admit_transaction(&mut pool, &first, &chain, &settings),
+            VerifyResult::OutOfMemory
+        );
+        pool.capacity = 2;
+        pool.set_max_transactions_per_sender(Some(1));
+        assert_eq!(
+            admit_transaction(&mut pool, &first, &chain, &settings),
+            VerifyResult::Succeed
+        );
+        assert_eq!(
+            pool.prepare_preflight(&next).unwrap_err(),
+            VerifyResult::PolicyFail
+        );
+        assert_eq!(
+            admit_transaction(&mut pool, &next, &chain, &settings),
+            VerifyResult::PolicyFail
+        );
+        assert_eq!(pool.count(), 1);
+    }
+
+    #[test]
     fn admit_rejects_a_transaction_the_pool_already_holds() {
         let Fixture {
             settings,

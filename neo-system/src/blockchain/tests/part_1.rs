@@ -503,6 +503,121 @@ async fn persist_completed_updates_memory_pool_during_fast_sync() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn operator_recheck_keeps_the_review_lock_and_retains_a_rejected_entry() {
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+    let keypair = KeyPair::generate().unwrap();
+    let tx = build_signed_transaction(&settings, &keypair);
+    let hash = tx.hash();
+    let handle = system.mempool();
+    assert!(handle.lock().insert_unverified(tx));
+    let (original, false) = handle.lock().try_get_with_verified(&hash).unwrap() else {
+        panic!("expected a pending entry");
+    };
+    let result = system.recheck_unverified_transaction(&hash, |pool| {
+        assert!(handle.try_lock().is_none(), "review must be under the lock");
+        assert!(pool.contains_key(&hash));
+        Err("superseded")
+    });
+    assert!(matches!(result, Err("superseded")));
+    let (after, verified) = handle.lock().try_get_with_verified(&hash).unwrap();
+    assert!(Arc::ptr_eq(&original, &after));
+    assert!(!verified);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_hold_release_rechecks_the_original_transaction() {
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+    let keypair = KeyPair::generate().unwrap();
+    let mut invalid = build_signed_transaction(&settings, &keypair);
+    invalid.set_signers(Vec::new());
+    let hash = invalid.hash();
+    let pool = system.mempool();
+    assert!(pool.lock().insert_unverified(invalid));
+    let hold = pool
+        .lock()
+        .hold_transaction_until_expiry(&hash, "review", system.current_block_index(), 0)
+        .unwrap();
+    assert!(system.release_held_transaction(&hash, hold.id + 1).is_err());
+    let reply = system.release_held_transaction(&hash, hold.id).unwrap();
+    let outcome = timeout(Duration::from_secs(10), reply)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.result, VerifyResult::Invalid);
+    assert!(!pool.lock().contains_key(&hash));
+    assert_eq!(system.tx_firewall().active_count(), 0);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_holds_follow_canonical_blocks_even_when_the_pool_is_empty() {
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+    let context = system.context();
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+    let keypair = KeyPair::generate().unwrap();
+    let mut store = StoreCache::new_from_store(system.store(), false);
+    seed_gas_balance(&mut store, keypair.get_script_hash(), 50_0000_0000);
+    seed_gas_total_supply(&mut store, settings.initial_gas_distribution);
+
+    let pool = system.mempool();
+    let fw = system.tx_firewall();
+    let confirmed = build_signed_transaction_with_attrs(&settings, &keypair, 10, Vec::new());
+    for tx in [1, 2, 3]
+        .into_iter()
+        .map(|end| build_signed_transaction_with_attrs(&settings, &keypair, end, Vec::new()))
+        .chain(std::iter::once(confirmed.clone()))
+    {
+        assert_eq!(blockchain.on_new_transaction(&tx), VerifyResult::Succeed);
+        pool.lock()
+            .hold_transaction_until_expiry(&tx.hash(), "review", 0, 0)
+            .unwrap();
+    }
+    assert_eq!(pool.lock().count(), 0);
+    assert_eq!(
+        blockchain.on_new_transaction(&confirmed),
+        VerifyResult::PolicyFail
+    );
+    let mut previous = system.genesis_block().hash();
+    let mut blocks = Vec::new();
+    for index in 1..=5 {
+        let mut block = PayloadBlock::new();
+        block.header.set_index(index);
+        block.header.set_prev_hash(previous);
+        block.header.set_timestamp(u64::from(index));
+        if index == 4 {
+            block.transactions.push(confirmed.clone());
+        }
+        block.rebuild_merkle_root();
+        assert!(context.header_cache().add(block.header.clone()));
+        previous = block.hash();
+        blocks.push(Arc::new(block));
+    }
+
+    // One empty block, an all-empty batch, then a mixed batch with the held
+    // transaction in its first block. Cached future headers never expire holds.
+    for (index, height, remaining) in [(0, 1, 3), (2, 1, 3), (1, 3, 1), (4, 3, 1), (3, 5, 0)] {
+        let revision = fw.revision();
+        let advanced = height > system.current_block_index();
+        assert_eq!(
+            blockchain
+                .on_new_block(Arc::clone(&blocks[index]), true)
+                .await,
+            VerifyResult::Succeed
+        );
+        assert_eq!(system.current_block_index(), height);
+        assert_eq!(fw.active_count(), remaining);
+        assert_eq!(fw.revision() != revision, advanced);
+        assert_eq!(fw.is_tx_hash_blacklisted(&confirmed.hash(), 0), height < 4);
+    }
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn refused_transaction_is_remembered_until_a_block_is_persisted() {
     use crate::blockchain::BlockchainCommand;
     use neo_execution::ledger::PersistCompleted;

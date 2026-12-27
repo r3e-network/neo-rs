@@ -51,7 +51,7 @@ impl super::core::NeoSystem {
     pub fn readiness(&self, max_header_lag: Option<u32>) -> ReadinessStatus {
         let ledger = self.ledger_context();
         let block_height = ledger.current_height();
-        let header_height = ledger.highest_header_index();
+        let header_height = self.context().observed_header_height();
         let header_lag = header_height.saturating_sub(block_height);
         let healthy = max_header_lag.is_none_or(|threshold| header_lag <= threshold);
 

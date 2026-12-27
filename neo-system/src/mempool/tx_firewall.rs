@@ -2,7 +2,8 @@
 //!
 //! Blocks abusive or toxic unconfirmed transactions across mempool admission,
 //! P2P ingress, RPC submission/invocation, and local primary block proposals
-//! using TTL-leased rules keyed by:
+//! using TTL-leased rules and operator holds on observed transactions. Rules
+//! are keyed by:
 //!
 //! 1. Transaction hash (`TxHash(UInt256)`)
 //! 2. Effective sender (`Sender(UInt160)` — Notary-aware via `MemoryPool::effective_sender`)
@@ -14,19 +15,24 @@
 //! This firewall is strictly **pre-consensus**. Canonical block validation and
 //! persistence (`verify_block_for_persistence`, `persist_block_arc`,
 //! `persist_block_batch_arcs`, `.acc` import) MUST never consult it. Committed
-//! transaction hashes are pruned via [`TxAnomalyFirewall::prune_committed_hashes`].
+//! transactions and height-based holds are pruned by post-commit notifications.
 
 use crate::mempool::MemoryPool;
 use neo_cryptography::Crypto;
 use neo_primitives::{UInt160, UInt256};
-use neo_protocol::payloads::Transaction;
+use neo_protocol::payloads::{Block, Transaction};
 use neo_vm::OpCode;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+mod holds;
+pub(crate) use holds::HoldDuration;
+pub use holds::{MAX_OPERATOR_HOLDS, OperatorHold};
 
 /// Maximum active entries retained per blacklist dimension.
 pub const MAX_BLACKLIST_ENTRIES_PER_DIM: usize = 4_096;
@@ -116,7 +122,7 @@ impl BlacklistDimension {
     }
 }
 
-/// Active TTL-leased entry stored inside [`TxAnomalyFirewall`].
+/// Active entry stored inside [`TxAnomalyFirewall`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlacklistEntry {
     /// Blacklist dimension and target value.
@@ -129,7 +135,8 @@ pub struct BlacklistEntry {
     pub origin: String,
     /// Entry creation time (Unix milliseconds).
     pub created_at_ms: u64,
-    /// Entry expiry time (Unix milliseconds).
+    /// Expiry in Unix milliseconds, or zero for a height-based operator hold.
+    /// Use [`OperatorHold::expires_at_block`] when reviewing operator decisions.
     pub expires_at_ms: u64,
     /// Whether RPC read-only script invocations matching this script/contract are blocked.
     pub block_rpc_invoke: bool,
@@ -150,7 +157,7 @@ pub struct BlacklistMatch {
     pub reason: String,
     /// Origin recorded on the matched entry.
     pub origin: String,
-    /// Expiry time of the matched entry (Unix milliseconds).
+    /// Expiry in Unix milliseconds, or zero for a height-based operator hold.
     pub expires_at_ms: u64,
 }
 
@@ -168,6 +175,9 @@ impl From<&BlacklistEntry> for BlacklistMatch {
 
 #[derive(Debug, Default)]
 struct FirewallState {
+    // Kept separate so refreshing, expiring or removing an automated lease
+    // can never remove an operator's hold, and vice versa.
+    holds: FxHashMap<UInt256, OperatorHold>,
     tx_hashes: FxHashMap<UInt256, BlacklistEntry>,
     senders: FxHashMap<UInt160, BlacklistEntry>,
     script_hashes: FxHashMap<[u8; 32], BlacklistEntry>,
@@ -183,6 +193,7 @@ const MAX_PENDING_OFFENDERS: usize = 64;
 impl FirewallState {
     fn total_len(&self) -> usize {
         self.tx_hashes.len()
+            + self.holds.len()
             + self.senders.len()
             + self.script_hashes.len()
             + self.target_contracts.len()
@@ -214,7 +225,9 @@ impl FirewallState {
     }
 
     fn prune_expired(&mut self, now_ms: u64) -> usize {
-        let mut removed = 0;
+        let before = self.holds.len();
+        self.holds.retain(|_, hold| hold.is_active_at(now_ms));
+        let mut removed = before - self.holds.len();
         removed += Self::prune_map(&mut self.tx_hashes, now_ms);
         removed += Self::prune_map(&mut self.senders, now_ms);
         removed += Self::prune_map(&mut self.script_hashes, now_ms);
@@ -417,9 +430,13 @@ impl TxAnomalyFirewall {
         }
         let guard = self.state.read();
         guard
-            .tx_hashes
+            .holds
             .get(hash)
-            .is_some_and(|entry| entry.expires_at_ms > now_ms)
+            .is_some_and(|hold| hold.is_active_at(now_ms))
+            || guard
+                .tx_hashes
+                .get(hash)
+                .is_some_and(|entry| entry.expires_at_ms > now_ms)
     }
 
     /// Checks a transaction against all four blacklist dimensions.
@@ -431,7 +448,24 @@ impl TxAnomalyFirewall {
             return None;
         }
         let guard = self.state.read();
-        let matched_dim = if let Ok(hash) = tx.try_hash()
+        let hash = tx.try_hash().ok();
+        if let Some(hash) = hash
+            && let Some(hold) = guard.holds.get(&hash)
+            && hold.is_active_at(now_ms)
+        {
+            let matched = BlacklistMatch::from(&hold.entry);
+            let id = hold.id;
+            drop(guard);
+            self.hits_total.fetch_add(1, Ordering::Relaxed);
+            if let Some(mut state) = self.state.try_write()
+                && let Some(current) = state.holds.get_mut(&hash)
+                && current.id == id
+            {
+                current.entry.hits = current.entry.hits.saturating_add(1);
+            }
+            return Some(matched);
+        }
+        let matched_dim = if let Some(hash) = hash
             && guard
                 .tx_hashes
                 .get(&hash)
@@ -708,19 +742,51 @@ impl TxAnomalyFirewall {
         &self,
         hashes: impl IntoIterator<Item = &'a UInt256>,
     ) -> usize {
+        self.prune_confirmed(None, hashes)
+    }
+
+    /// Called only after successful persistence. Even empty blocks advance the
+    /// expiry height, including when all transactions have already left the pool.
+    pub(crate) fn prune_committed_blocks(&self, blocks: &[Arc<Block>]) -> usize {
+        if self.active_count() == 0 {
+            return 0;
+        }
+        let Some(tip) = blocks.last() else {
+            return 0;
+        };
+        // Compute hashes outside the firewall lock, just as for a single block.
+        let hashes: Vec<_> = blocks
+            .iter()
+            .flat_map(|block| &block.transactions)
+            .map(Transaction::hash)
+            .collect();
+        self.prune_confirmed(Some(tip.index()), &hashes)
+    }
+
+    fn prune_confirmed<'a>(
+        &self,
+        height: Option<u32>,
+        hashes: impl IntoIterator<Item = &'a UInt256>,
+    ) -> usize {
         if self.active_entries.load(Ordering::Acquire) == 0 {
             return 0;
         }
         let mut guard = self.state.write();
-        if guard.tx_hashes.is_empty() {
+        if guard.tx_hashes.is_empty() && guard.holds.is_empty() {
             return 0;
         }
-        let mut removed = 0;
-        for hash in hashes {
-            if guard.tx_hashes.remove(hash).is_some() {
-                removed += 1;
-            }
+        let before = guard.total_len();
+        if let Some(height) = height {
+            guard.holds.retain(|_, hold| {
+                hold.expires_at_block()
+                    .is_none_or(|deadline| height < deadline)
+            });
         }
+        for hash in hashes {
+            guard.holds.remove(hash);
+            guard.tx_hashes.remove(hash);
+        }
+        let removed = before - guard.total_len();
         if removed > 0 {
             self.active_entries
                 .store(guard.total_len(), Ordering::Release);
@@ -743,6 +809,7 @@ impl TxAnomalyFirewall {
             self.revision.fetch_add(1, Ordering::AcqRel);
         }
         let mut out = Vec::with_capacity(guard.total_len());
+        out.extend(guard.holds.values().map(|hold| hold.entry.clone()));
         out.extend(guard.tx_hashes.values().cloned());
         out.extend(guard.senders.values().cloned());
         out.extend(guard.script_hashes.values().cloned());
@@ -794,6 +861,7 @@ fn truncate_meta(mut s: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::HoldDuration::Timed;
     use super::*;
     use neo_protocol::payloads::{Signer, Witness};
     use neo_vm::ScriptBuilder;
@@ -809,6 +877,203 @@ mod tests {
         ));
         tx.add_witness(Witness::new());
         tx
+    }
+
+    #[test]
+    fn operator_lease_is_private_bounded_and_independent_of_automatic_rules() {
+        let fw = TxAnomalyFirewall::new();
+        let tx = std::sync::Arc::new(make_tx(
+            UInt160::from([1u8; 20]),
+            vec![OpCode::RET as u8],
+            4,
+        ));
+        let hash = tx.hash();
+        let dim = BlacklistDimension::TxHash(hash);
+        for ttl in [4_999, 900_001, u64::MAX] {
+            assert!(
+                fw.install_hold(tx.clone(), true, "review", Timed(ttl), 1000)
+                    .is_err()
+            );
+        }
+        for note in ["", "  ", "two\nlines", &"a".repeat(257)] {
+            assert!(
+                fw.install_hold(tx.clone(), true, note, Timed(5000), 1000)
+                    .is_err()
+            );
+        }
+        assert_eq!(fw.active_count(), 0);
+        let a = fw
+            .install_hold(tx.clone(), true, "private note", Timed(5000), 1000)
+            .unwrap();
+        assert_eq!(a.expires_at_ms(), Some(6000));
+        assert_eq!(a.expires_at_block(), None);
+        let revision = fw.revision();
+        assert!(fw.operator_hold(&UInt256::zero(), 5999).is_none());
+        assert!(fw.operator_hold(&hash, 6000).is_none());
+        let observed = fw.operator_hold(&hash, 5999).unwrap();
+        assert_eq!(observed.id, a.id);
+        assert_eq!(observed.entry.hits, 0);
+        assert_eq!(fw.revision(), revision);
+        let matched = fw.check_transaction(&tx, 5999).unwrap();
+        assert_ne!(matched.reason, "private note");
+        assert_eq!(fw.operator_holds(5999)[0].entry.hits, 1);
+        assert!(fw.check_transaction(&tx, 6000).is_none());
+        assert!(fw.operator_holds(6000).is_empty());
+        assert!(fw.take_hold(&hash, a.id, 6000).is_none());
+        let b = fw
+            .install_hold(tx.clone(), false, "review again", Timed(900_000), 6000)
+            .unwrap();
+        assert!(fw.take_hold(&hash, a.id, 6000).is_none());
+        assert!(!fw.unblacklist(&dim));
+        assert!(fw.is_tx_hash_blacklisted(&hash, 6000));
+        fw.blacklist(dim, 10_000, "automatic", "test", false, 6100);
+        assert_eq!(fw.active_count(), 2);
+        assert!(fw.take_hold(&hash, b.id, 6101).is_some());
+        assert_eq!(fw.check_transaction(&tx, 6101).unwrap().reason, "automatic");
+        fw.install_hold(tx, true, "recheck", Timed(5000), 6200)
+            .unwrap();
+        assert_eq!(fw.prune_committed_hashes([&hash]), 2);
+        assert_eq!(fw.active_count(), 0);
+        assert!(fw.operator_holds(6200).is_empty());
+    }
+
+    #[test]
+    fn operator_hold_until_expiry_requires_a_live_pooled_transaction_and_matching_id() {
+        let mut pool = MemoryPool::new(&neo_protocol::ProtocolSettings::default());
+        let firewall = Arc::new(TxAnomalyFirewall::new());
+        pool.set_tx_firewall(Some(firewall.clone()));
+        let tx = make_tx(UInt160::zero(), vec![OpCode::RET as u8], 1);
+        let hash = tx.hash();
+        assert!(
+            pool.hold_transaction_until_expiry(&hash, "review", 99, 0)
+                .is_err()
+        );
+        assert!(pool.insert_unverified(tx.clone()));
+        for height in [100, 101, u32::MAX] {
+            assert!(
+                pool.hold_transaction_until_expiry(&hash, "review", height, 0)
+                    .is_err()
+            );
+        }
+        assert!(
+            pool.hold_transaction_until_expiry(&hash, "", 99, 0)
+                .is_err()
+        );
+        assert!(pool.contains_key(&hash));
+        assert_eq!(firewall.active_count(), 0);
+        let hold = pool
+            .hold_transaction_until_expiry(&hash, "operator note", 99, 0)
+            .unwrap();
+        assert_eq!(hold.expires_at_ms(), None);
+        assert_eq!(hold.expires_at_block(), Some(100));
+        assert!(!pool.contains_key(&hash));
+        assert!(!hold.was_verified);
+        assert_eq!(firewall.prune_expired(u64::MAX), 0);
+        assert!(firewall.is_tx_hash_blacklisted(&hash, u64::MAX));
+        let matched = firewall.check_transaction(&tx, u64::MAX).unwrap();
+        assert_ne!(matched.reason, hold.note);
+        assert_eq!(matched.expires_at_ms, 0);
+        assert_eq!(firewall.snapshot_active(u64::MAX).len(), 1);
+        assert_eq!(firewall.operator_holds(u64::MAX)[0].entry.hits, 1);
+        assert_eq!(firewall.operator_hold(&hash, u64::MAX).unwrap().id, hold.id);
+        assert!(firewall.take_hold(&hash, hold.id + 1, u64::MAX).is_none());
+        let released = firewall.take_hold(&hash, hold.id, u64::MAX).unwrap();
+        assert!(Arc::ptr_eq(&hold.transaction, &released.transaction));
+        assert!(firewall.operator_hold(&hash, u64::MAX).is_none());
+        assert!(!firewall.is_tx_hash_blacklisted(&hash, u64::MAX));
+    }
+
+    #[test]
+    fn height_deadline_prunes_only_the_operator_rule_even_at_maximum_height() {
+        let fw = TxAnomalyFirewall::new();
+        let mut tx = make_tx(UInt160::zero(), vec![OpCode::RET as u8], 1);
+        tx.set_valid_until_block(u32::MAX);
+        let hash = tx.hash();
+        let hold = fw
+            .install_hold(
+                Arc::new(tx.clone()),
+                true,
+                "operator note",
+                HoldDuration::UntilExpiry {
+                    current_height: u32::MAX - 1,
+                },
+                0,
+            )
+            .unwrap();
+        fw.blacklist(
+            BlacklistDimension::TxHash(hash),
+            5000,
+            "rule",
+            "automatic",
+            false,
+            0,
+        );
+        assert_eq!(fw.prune_confirmed(Some(u32::MAX - 1), []), 0);
+        assert_eq!(fw.operator_holds(0)[0].expires_at_block(), Some(u32::MAX));
+        assert_eq!(fw.prune_confirmed(Some(u32::MAX), []), 1);
+        assert!(fw.take_hold(&hash, hold.id, 0).is_none());
+        assert_eq!(fw.check_transaction(&tx, 4999).unwrap().reason, "rule");
+        assert_eq!(fw.prune_expired(5000), 1);
+    }
+
+    #[test]
+    fn timed_firewall_entries_and_matches_keep_the_existing_serde_layout() {
+        let fw = TxAnomalyFirewall::new();
+        let tx = make_tx(UInt160::zero(), vec![OpCode::RET as u8], 1);
+        let dimension = BlacklistDimension::TxHash(tx.hash());
+        let entry = fw.blacklist(dimension, 5000, "rule", "automatic", false, 0);
+        let expected = serde_json::json!({
+            "dimension": dimension,
+            "target_display": dimension.display_spec(),
+            "reason": "rule", "origin": "automatic", "created_at_ms": 0, "expires_at_ms": 5000,
+            "block_rpc_invoke": false, "hits": 0, "evicted_count": 0
+        });
+        assert_eq!(serde_json::to_value(&entry).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<BlacklistEntry>(expected).unwrap(),
+            entry
+        );
+        let matched = fw.check_transaction(&tx, 4999).unwrap();
+        let expected = serde_json::json!({
+            "dimension": dimension,
+            "target_display": dimension.display_spec(),
+            "reason": "rule", "origin": "automatic", "expires_at_ms": 5000
+        });
+        assert_eq!(serde_json::to_value(&matched).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<BlacklistMatch>(expected).unwrap(),
+            matched
+        );
+        assert_eq!(fw.prune_expired(5000), 1);
+    }
+
+    #[test]
+    fn operator_queue_rejects_overflow_without_evicting_another_transaction() {
+        let mut pool = MemoryPool::new(&neo_protocol::ProtocolSettings::default());
+        let firewall = std::sync::Arc::new(TxAnomalyFirewall::new());
+        pool.set_tx_firewall(Some(firewall.clone()));
+        for i in 0..=MAX_OPERATOR_HOLDS {
+            let tx = make_tx(UInt160::from([2u8; 20]), vec![OpCode::RET as u8], i as u32);
+            let hash = tx.hash();
+            assert!(pool.insert_unverified(tx));
+            let result = if i.is_multiple_of(2) {
+                pool.hold_transaction_until_expiry(&hash, "review", 0, 42)
+            } else {
+                pool.hold_transaction(&hash, "review", 5000, 42)
+            };
+            if i == MAX_OPERATOR_HOLDS {
+                assert!(result.is_err());
+                assert!(pool.hold_transaction(&hash, "review", 5000, 42).is_err());
+                assert!(pool.contains_key(&hash));
+                assert!(!firewall.is_tx_hash_blacklisted(&hash, 42));
+                assert_eq!(firewall.prune_expired(5042), MAX_OPERATOR_HOLDS / 2);
+                assert!(pool.hold_transaction(&hash, "review", 5000, 5042).is_ok());
+            } else {
+                assert!(!result.unwrap().was_verified);
+                assert!(!pool.contains_key(&hash));
+            }
+        }
+        assert_eq!(firewall.active_count(), MAX_OPERATOR_HOLDS / 2 + 1);
     }
 
     #[test]

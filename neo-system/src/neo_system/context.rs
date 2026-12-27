@@ -90,6 +90,8 @@ pub struct NeoSystemContext {
     /// Locally submitted (`sendrawtransaction`) transaction hashes mapped to
     /// their `valid_until_block` height for optional periodic rebroadcasting.
     pub(crate) tracked_local_txs: Mutex<HashMap<UInt256, u32>>,
+    /// In-memory page boundary (hash, expiry) independent of the saved local markers.
+    pub(crate) local_tx_rebroadcast_after: Mutex<Option<(UInt256, u32)>>,
     /// Pre-consensus multi-dimensional anomalous transaction firewall.
     pub(crate) tx_firewall: Arc<crate::mempool::TxAnomalyFirewall>,
     /// Monotonic count of rejected mempool admissions.
@@ -308,6 +310,17 @@ impl NeoSystemContext {
         self.memory_pool.clone()
     }
 
+    /// Highest header accepted locally, including headers whose block bodies
+    /// have not arrived yet. A retained historical header must not hide a
+    /// more recent committed tip.
+    #[must_use]
+    pub fn observed_header_height(&self) -> u32 {
+        self.header_cache
+            .last_index()
+            .unwrap_or_default()
+            .max(self.ledger.highest_header_index())
+    }
+
     /// Provides access to the shared header cache.
     pub fn header_cache(&self) -> Arc<HeaderCache> {
         self.header_cache.clone()
@@ -386,7 +399,7 @@ impl SystemContext for NeoSystemContext {
     }
 
     fn header_height(&self) -> u32 {
-        self.ledger.highest_header_index()
+        self.observed_header_height()
     }
 
     fn is_ready(&self) -> bool {
@@ -596,10 +609,11 @@ mod tests {
     use neo_primitives::VerifyResult;
 
     #[test]
-    fn only_the_pools_own_answers_and_this_nodes_condition_are_not_judgements() {
+    fn mutable_local_policy_and_transient_outcomes_are_not_tip_scoped_judgements() {
         for result in [
             VerifyResult::Succeed,
             VerifyResult::AlreadyInPool,
+            VerifyResult::PolicyFail,
             VerifyResult::UnableToVerify,
             VerifyResult::LocalFailure,
             VerifyResult::Unknown,
@@ -611,6 +625,6 @@ mod tests {
             .filter_map(VerifyResult::from_byte)
             .filter(|result| is_judgement(*result))
             .count();
-        assert_eq!(judgements, 12);
+        assert_eq!(judgements, 11);
     }
 }

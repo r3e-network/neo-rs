@@ -308,24 +308,37 @@ fn notary_assisted_transactions_account_against_payer_and_isolate_payers() {
     let tx_a2 = build_notary_tx(&payer_a_key, 2);
     let tx_b1 = build_notary_tx(&payer_b_key, 3);
 
-    assert_eq!(
-        pool.try_add_preverified(tx_a1, &snapshot, &settings),
-        VerifyResult::Succeed
-    );
+    // The native Notary witness runs under a local VM deadline. A timeout
+    // must leave both payer buckets unchanged before the same input retries.
+    let admit = |pool: &mut MemoryPool, tx: Transaction| {
+        let counts = |pool: &MemoryPool| {
+            (
+                pool.count(),
+                pool.sender_transaction_count(&payer_a),
+                pool.sender_transaction_count(&payer_b),
+                pool.sender_transaction_count(&notary_hash),
+            )
+        };
+        let before = counts(pool);
+        for _ in 0..3 {
+            let verdict = pool.try_add_preverified(tx.clone(), &snapshot, &settings);
+            if verdict != VerifyResult::LocalFailure {
+                return verdict;
+            }
+            assert!(!pool.contains_key(&tx.hash()));
+            assert_eq!(counts(pool), before);
+        }
+        panic!("Notary witness exceeded the local deadline three times");
+    };
+    assert_eq!(admit(&mut pool, tx_a1), VerifyResult::Succeed);
     assert_eq!(pool.sender_transaction_count(&notary_hash), 0);
     assert_eq!(pool.sender_transaction_count(&payer_a), 1);
 
     // Same Notary payer must hit the per-sender cap instead of bypassing it via signer[0].
-    assert_eq!(
-        pool.try_add_preverified(tx_a2, &snapshot, &settings),
-        VerifyResult::PolicyFail
-    );
+    assert_eq!(admit(&mut pool, tx_a2), VerifyResult::PolicyFail);
 
     // A distinct payer must remain isolated rather than sharing Notary's signer[0] bucket.
-    assert_eq!(
-        pool.try_add_preverified(tx_b1, &snapshot, &settings),
-        VerifyResult::Succeed
-    );
+    assert_eq!(admit(&mut pool, tx_b1), VerifyResult::Succeed);
     assert_eq!(pool.sender_transaction_count(&payer_b), 1);
 }
 

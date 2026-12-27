@@ -138,6 +138,13 @@ impl Blockchain {
             context
                 .admission_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Only a host witness deadline yields LocalFailure from the
+            // admission path. Block processing has other local error modes.
+            if result == VerifyResult::LocalFailure {
+                context
+                    .witness_timeouts_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         result
     }

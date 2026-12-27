@@ -29,20 +29,26 @@ impl Blockchain {
         }
     }
 
+    /// Hydration retains historical headers through the persisted tip. Only
+    /// a lead over that tip is a backlog, even before the next peer connects.
+    fn header_lead(&self, context: &NeoSystemContext) -> u32 {
+        context
+            .header_cache()
+            .last_index()
+            .unwrap_or(0)
+            .max(self.ledger.highest_header_index())
+            .saturating_sub(context.ledger().current_height())
+    }
+
     fn has_header_backlog(&self, context: &NeoSystemContext) -> bool {
-        context.header_cache().count() > 0 || self.ledger.has_future_headers()
+        self.header_lead(context) > 0
     }
 
     /// Returns `true` when header tip leads persisted height by more than 64 blocks
     /// (deep catch-up), so remote relayed transactions would expire before sync finishes.
     pub(in crate::blockchain) fn is_deep_catchup(&self, context: &NeoSystemContext) -> bool {
         const CATCHUP_TX_DROP_THRESHOLD: u32 = 64;
-        let header_height = context
-            .header_cache()
-            .last()
-            .map_or(0, |h| h.index())
-            .max(self.ledger.highest_header_index());
-        header_height.saturating_sub(context.ledger().current_height()) > CATCHUP_TX_DROP_THRESHOLD
+        self.header_lead(context) > CATCHUP_TX_DROP_THRESHOLD
     }
 
     pub(super) fn handle_idle(&self, self_tx: &mpsc::Sender<BlockchainCommand>) {
@@ -157,5 +163,26 @@ impl Blockchain {
             persisted_hash = %persisted_hash,
             "blockchain actor initialized; genesis already persisted by NeoSystem"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn persisted_header_window_does_not_block_mempool_reverification() {
+        let system = crate::NeoSystem::new(ProtocolSettings::default(), None, None).unwrap();
+        let context = system.context();
+        let actor = Blockchain::new(system.ledger_context());
+        // Startup hydrates already persisted headers, including the tip.
+        let tip = context.ledger().current_height();
+        for lead in [0, 1, 64, 65] {
+            let mut header = Header::new();
+            header.set_index(tip + lead);
+            context.header_cache().reset_to_tip(Some(header));
+            assert_eq!(actor.has_header_backlog(&context), lead > 0);
+            assert_eq!(actor.is_deep_catchup(&context), lead > 64);
+        }
     }
 }

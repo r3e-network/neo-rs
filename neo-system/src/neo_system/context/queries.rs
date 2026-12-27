@@ -224,6 +224,54 @@ impl NeoSystemContext {
         self.tracked_local_txs.lock().contains_key(hash)
     }
 
+    /// Maximum number of local registrations, independent of mempool capacity.
+    #[must_use]
+    pub const fn local_transaction_tracking_capacity(&self) -> usize {
+        super::MAX_TRACKED_LOCAL_TXS
+    }
+
+    /// Return the registered valid-until height if it is still in the future.
+    /// A registration can outlive pool membership. Inspecting it never prunes it.
+    #[must_use]
+    pub fn pending_local_transaction_expiry_at(&self, hash: &UInt256, height: u32) -> Option<u32> {
+        self.tracked_local_txs
+            .lock()
+            .get(hash)
+            .copied()
+            .filter(|&expiry| expiry > height)
+    }
+
+    /// Observe the local relay registration without pruning it.
+    #[must_use]
+    pub fn has_pending_local_transaction_at(&self, hash: &UInt256, height: u32) -> bool {
+        self.pending_local_transaction_expiry_at(hash, height)
+            .is_some()
+    }
+
+    /// Return the registered valid-until height, pruning only this hash if it
+    /// has expired at the height of the caller's ledger snapshot.
+    #[must_use]
+    pub fn pending_local_transaction_expiry_or_prune_at(
+        &self,
+        hash: &UInt256,
+        height: u32,
+    ) -> Option<u32> {
+        let mut tracked = self.tracked_local_txs.lock();
+        let &expiry = tracked.get(hash)?;
+        if expiry <= height {
+            tracked.remove(hash);
+            return None;
+        }
+        Some(expiry)
+    }
+
+    /// Check a pending registration and remove it if it has expired.
+    #[must_use]
+    pub fn is_local_transaction_pending_at(&self, hash: &UInt256, height: u32) -> bool {
+        self.pending_local_transaction_expiry_or_prune_at(hash, height)
+            .is_some()
+    }
+
     /// Returns the number of currently tracked locally submitted transactions.
     #[must_use]
     pub fn tracked_local_tx_count(&self) -> usize {
@@ -234,25 +282,32 @@ impl NeoSystemContext {
     /// confirmed entries from `tracked_local_txs` so the gauge stays accurate
     /// even when periodic rebroadcasting is disabled.
     pub fn prune_tracked_local_transactions(&self) {
+        self.pending_local_transactions();
+    }
+
+    fn pending_local_transactions(&self) -> Vec<(UInt256, u32)> {
         let current_height = self.current_block_index();
-        let candidates: Vec<UInt256> = {
+        let mut candidates: Vec<_> = {
             let mut tracked = self.tracked_local_txs.lock();
             tracked.retain(|_, vub| *vub > current_height);
-            tracked.keys().copied().collect()
+            tracked.iter().map(|(h, vub)| (*h, *vub)).collect()
         };
         if candidates.is_empty() {
-            return;
+            return candidates;
         }
+        // Never hold the tracker or global pool lock across up to 10,000 MDBX reads.
         let ledger = LedgerContract::new();
         let store_cache = self.store_cache();
-        let confirmed: Vec<UInt256> = candidates
-            .into_iter()
-            .filter(|hash| {
-                ledger
-                    .contains_transaction(&store_cache, hash)
-                    .unwrap_or(false)
-            })
-            .collect();
+        let mut confirmed = Vec::new();
+        candidates.retain(|(hash, _)| {
+            let included = ledger
+                .contains_transaction(&store_cache, hash)
+                .unwrap_or(false);
+            if included {
+                confirmed.push(*hash);
+            }
+            !included
+        });
         drop(store_cache);
         if !confirmed.is_empty() {
             let mut tracked = self.tracked_local_txs.lock();
@@ -260,63 +315,45 @@ impl NeoSystemContext {
                 tracked.remove(&hash);
             }
         }
+        candidates
     }
 
-    /// Prunes confirmed or expired local transactions and returns up to `max_batch`
-    /// hashes still present in the verified mempool ready for `Inv` rebroadcast,
-    /// prioritized by soonest `ValidUntilBlock` expiry.
+    /// Page through verified local transactions by expiry, breaking ties by hash.
+    /// Once the last eligible hash is reached, start a new round on the next call.
     pub fn collect_pending_local_txs_for_rebroadcast(&self, max_batch: usize) -> Vec<UInt256> {
-        let current_height = self.current_block_index();
-        let mut candidates: Vec<(UInt256, u32)> = {
-            let mut tracked = self.tracked_local_txs.lock();
-            tracked.retain(|_, vub| *vub > current_height);
-            tracked.iter().map(|(h, vub)| (*h, *vub)).collect()
-        };
-        if candidates.is_empty() {
+        let mut candidates = self.pending_local_transactions();
+        if max_batch == 0 {
             return Vec::new();
         }
-        // Prioritize transactions approaching ValidUntilBlock expiry so urgent
-        // withdrawals are never starved behind newer entries in large bursts.
-        candidates.sort_unstable_by(|(ha, vub_a), (hb, vub_b)| {
-            vub_a
-                .cmp(vub_b)
-                .then_with(|| ha.as_bytes().cmp(&hb.as_bytes()))
+        let key = |(hash, expiry): &(UInt256, u32)| (*expiry, hash.as_bytes());
+        candidates.sort_unstable_by_key(key);
+        let mut after = self.local_tx_rebroadcast_after.lock();
+        let start = after.take().map_or(0, |last| {
+            let boundary = key(&last);
+            candidates.partition_point(|entry| key(entry) <= boundary)
         });
-        let ledger = LedgerContract::new();
-        let store_cache = self.store_cache();
-        let mut confirmed_or_gone = Vec::new();
-        let mut unconfirmed = Vec::with_capacity(candidates.len());
-        // Check ledger confirmation OUTSIDE the global `MemoryPool` mutex so
-        // MDBX reads across up to 10,000 tracked txs never block P2P/consensus/RPC.
-        for (hash, _) in candidates {
-            if ledger
-                .contains_transaction(&store_cache, &hash)
-                .unwrap_or(false)
-            {
-                confirmed_or_gone.push(hash);
-            } else {
-                unconfirmed.push(hash);
-            }
-        }
-        let mut ready = Vec::with_capacity(max_batch.min(unconfirmed.len()));
-        if max_batch > 0 && !unconfirmed.is_empty() {
-            let pool = self.memory_pool.lock();
-            for hash in unconfirmed {
-                if pool
-                    .try_get_with_verified(&hash)
+        let mut ready = Vec::with_capacity(max_batch.min(candidates.len()));
+        let pool = self.memory_pool.lock();
+        // Only wrap if the entire suffix was ineligible. Never fill a short
+        // final page with duplicates from the beginning of this round.
+        for group in [&candidates[start..], &candidates[..start]] {
+            for entry @ (hash, _) in group {
+                if !pool
+                    .try_get_with_verified(hash)
                     .is_some_and(|(_, verified)| verified)
                 {
-                    ready.push(hash);
-                    if ready.len() >= max_batch {
-                        break;
+                    continue;
+                }
+                ready.push(*hash);
+                if ready.len() == max_batch {
+                    if candidates.last() != Some(entry) {
+                        *after = Some(*entry);
                     }
+                    return ready;
                 }
             }
-        }
-        if !confirmed_or_gone.is_empty() {
-            let mut tracked = self.tracked_local_txs.lock();
-            for hash in confirmed_or_gone {
-                tracked.remove(&hash);
+            if !ready.is_empty() {
+                break;
             }
         }
         ready
@@ -470,13 +507,14 @@ impl NeoSystemContext {
 ///
 /// `Succeed` and `AlreadyInPool` are not refusals: the pool answers for the
 /// transaction. `UnableToVerify`, `LocalFailure` and `Unknown` report this
-/// node's condition rather than the transaction's, so a later attempt may
-/// succeed.
+/// node's condition. A policy refusal can also depend on a local firewall
+/// lease, a per-sender cap or an admission callback that changes at the same tip.
 pub(super) fn is_judgement(result: VerifyResult) -> bool {
     !matches!(
         result,
         VerifyResult::Succeed
             | VerifyResult::AlreadyInPool
+            | VerifyResult::PolicyFail
             | VerifyResult::UnableToVerify
             | VerifyResult::LocalFailure
             | VerifyResult::Unknown
@@ -487,6 +525,90 @@ pub(super) fn is_judgement(result: VerifyResult) -> bool {
 mod tracked_local_tx_tests {
     use super::*;
     use neo_protocol::ProtocolSettings;
+
+    #[tokio::test]
+    async fn local_expiry_inspection_keeps_registrations_until_explicit_pruning() {
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = crate::NeoSystem::new(settings, None, None).expect("system");
+        let context = system.context();
+        let hash = UInt256::from([0x31; 32]);
+        let other = UInt256::from([0x32; 32]);
+        context.track_local_transaction(other, 0);
+
+        assert_eq!(context.pending_local_transaction_expiry_at(&hash, 0), None);
+        assert_eq!(
+            context.pending_local_transaction_expiry_or_prune_at(&hash, 0),
+            None
+        );
+        for (expiry, height, expected) in [
+            (0, 0, None),
+            (1, 0, Some(1)),
+            (500, 12, Some(500)),
+            (500, 500, None),
+            (500, 501, None),
+            (u32::MAX, u32::MAX - 1, Some(u32::MAX)),
+            (u32::MAX, u32::MAX, None),
+        ] {
+            context.track_local_transaction(hash, expiry);
+            assert_eq!(
+                context.pending_local_transaction_expiry_at(&hash, height),
+                expected
+            );
+            assert_eq!(
+                context.has_pending_local_transaction_at(&hash, height),
+                expected.is_some()
+            );
+            assert!(context.is_local_transaction_tracked(&hash));
+            assert_eq!(
+                context.pending_local_transaction_expiry_or_prune_at(&hash, height),
+                expected
+            );
+            assert_eq!(
+                context.is_local_transaction_tracked(&hash),
+                expected.is_some()
+            );
+
+            context.track_local_transaction(hash, expiry);
+            assert_eq!(
+                context.is_local_transaction_pending_at(&hash, height),
+                expected.is_some()
+            );
+            assert_eq!(
+                context.is_local_transaction_tracked(&hash),
+                expected.is_some()
+            );
+            assert!(context.is_local_transaction_tracked(&other));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_tracking_capacity_matches_the_eviction_boundary() {
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = crate::NeoSystem::new(settings, None, None).expect("system");
+        let context = system.context();
+        let capacity = context.local_transaction_tracking_capacity();
+        let first = UInt256::zero();
+        context.track_local_transaction(first, 1);
+        for i in 1..capacity {
+            let mut hash = [0; 32];
+            hash[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            context.track_local_transaction(UInt256::from(hash), 100);
+        }
+        assert_eq!(context.tracked_local_tx_count(), capacity);
+        context.track_local_transaction(first, 2);
+        assert_eq!(
+            context.pending_local_transaction_expiry_at(&first, 0),
+            Some(2)
+        );
+        assert_eq!(context.tracked_local_tx_count(), capacity);
+        let next = UInt256::from([0xff; 32]);
+        context.track_local_transaction(next, u32::MAX);
+        assert_eq!(context.tracked_local_tx_count(), capacity);
+        assert!(!context.is_local_transaction_tracked(&first));
+        assert!(context.is_local_transaction_tracked(&next));
+    }
 
     #[tokio::test]
     async fn tracked_local_txs_prunes_expired_and_collects_verified_only() {

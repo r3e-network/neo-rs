@@ -177,16 +177,9 @@ impl Blockchain {
                 }
             }
             context.forget_rejections();
-            if !block.transactions.is_empty() && context.tx_firewall().active_count() > 0 {
-                let committed_hashes: Vec<_> = block
-                    .transactions
-                    .iter()
-                    .map(neo_protocol::payloads::Transaction::hash)
-                    .collect();
-                context
-                    .tx_firewall()
-                    .prune_committed_hashes(committed_hashes.iter());
-            }
+            context
+                .tx_firewall()
+                .prune_committed_blocks(std::slice::from_ref(&block));
 
             // Single-block transitions across `CATCHUP_REBUILD_MPT_WITHIN_BLOCKS`
             // (including emptying the header cache at tip) also trigger bottom-up
@@ -217,45 +210,40 @@ impl Blockchain {
         &self,
         blocks: &[Arc<Block>],
     ) {
-        if blocks.is_empty() {
-            return;
-        }
-        let started = std::time::Instant::now();
-        let Some(first) = blocks.first() else {
+        let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
             return;
         };
+        let started = std::time::Instant::now();
         let prev_tip_hash = *first.prev_hash();
         if !prev_tip_hash.is_zero() {
             self.cache.remove_verified(&prev_tip_hash);
         }
 
-        let mut last_index = 0u32;
+        let last_index = last.index();
         for block in blocks {
-            let Some((index, _hash)) = Self::block_hash_with_warn(
+            let Some((index, hash)) = Self::block_hash_with_warn(
                 block.as_ref(),
                 "persist completed batch block hash computation failed",
             ) else {
                 continue;
             };
-            last_index = index;
+            // Match sequential completion: only the tip remains verified.
+            if index != last_index {
+                self.cache.remove_verified(&hash);
+            }
             for transaction in &block.transactions {
                 if let Ok(tx_hash) = transaction.try_hash() {
                     self.ledger.remove_transaction(&tx_hash);
                 }
             }
             self.cache.remove_unverified_index(index);
-            self.prune_unverified_senders_up_to(index);
         }
-
-        self.cache.remove_unverified_index(last_index);
         self.prune_unverified_senders_up_to(last_index);
 
-        if let Some(last) = blocks.last()
-            && let Some((_, last_hash)) = Self::block_hash_with_warn(
-                last.as_ref(),
-                "persist completed batch tip hash computation failed",
-            )
-            && !self.cache.contains_verified(&last_hash)
+        if let Some((_, last_hash)) = Self::block_hash_with_warn(
+            last.as_ref(),
+            "persist completed batch tip hash computation failed",
+        ) && !self.cache.contains_verified(&last_hash)
             && let Some(retained) = self.cache.try_retain(Arc::clone(last), last_hash)
         {
             self.cache.insert_verified(retained);
@@ -287,21 +275,7 @@ impl Blockchain {
                 }
             }
             context.forget_rejections();
-            if context.tx_firewall().active_count() > 0 {
-                let committed_hashes: Vec<_> = blocks
-                    .iter()
-                    .flat_map(|b| {
-                        b.transactions
-                            .iter()
-                            .map(neo_protocol::payloads::Transaction::hash)
-                    })
-                    .collect();
-                if !committed_hashes.is_empty() {
-                    context
-                        .tx_firewall()
-                        .prune_committed_hashes(committed_hashes.iter());
-                }
-            }
+            context.tx_firewall().prune_committed_blocks(blocks);
             let bus = context.event_bus();
             for block in blocks {
                 bus.publish_persist_completed(PersistCompleted {
@@ -352,6 +326,15 @@ impl Blockchain {
         .await
     }
 
+    fn repark_block(&self, retained: RetainedBlock) {
+        self.cache.admit_unverified(
+            Arc::clone(&retained.block),
+            retained.hash,
+            Some(retained),
+            self.ledger.as_ref(),
+        );
+    }
+
     async fn try_persist_cached_batch_inner(
         &self,
         head: Option<Arc<Block>>,
@@ -397,12 +380,7 @@ impl Blockchain {
             if (has_head || !popped.is_empty())
                 && tx_total.saturating_add(next_txs) > MAX_SYNC_WRITE_BACK_TXS
             {
-                self.cache.admit_unverified(
-                    retained.block.clone(),
-                    retained.hash,
-                    Some(retained),
-                    self.ledger.as_ref(),
-                );
+                self.repark_block(retained);
                 break;
             }
             tx_total = tx_total.saturating_add(next_txs);
@@ -414,26 +392,25 @@ impl Blockchain {
         }
         if !has_head && popped.len() == 1 {
             let retained = popped.into_iter().next().expect("len 1");
-            self.cache.admit_unverified(
-                retained.block.clone(),
-                retained.hash,
-                Some(retained),
-                self.ledger.as_ref(),
-            );
+            self.repark_block(retained);
             return None;
         }
 
         let context_for_verify = Arc::clone(context);
         let verify_base = start_index.saturating_add(first_pop_offset as u32);
         let head_for_overlay = head.clone();
-        let Ok((popped, overlay_admission)) = tokio::task::spawn_blocking(move || {
+        // Keep ownership across the blocking task. If it fails, no
+        // candidate has received a verdict and all must remain retryable.
+        let pending = Arc::new(popped);
+        let popped = Arc::clone(&pending);
+        let admission = tokio::task::spawn_blocking(move || {
             let needs_overlay = head_for_overlay
                 .as_ref()
                 .is_some_and(|block| !block.transactions.is_empty())
                 || popped
                     .iter()
                     .any(|retained| !retained.block.transactions.is_empty());
-            let overlay_admission = if needs_overlay {
+            if needs_overlay {
                 admit_cached_run_against_advancing_overlay(
                     &popped,
                     verify_base,
@@ -455,35 +432,22 @@ impl Blockchain {
                         })
                         .collect(),
                 )
-            };
-            (popped, overlay_admission)
+            }
         })
-        .await
-        else {
-            warn!(
-                target: "neo",
-                start_index,
-                "batch pre-verify blocking task failed"
-            );
-            return None;
-        };
-
-        let verdicts = match overlay_admission {
-            CachedRunOverlayAdmission::Verdicts(verdicts) => verdicts,
-            CachedRunOverlayAdmission::HeadOverlayFailed => {
+        .await;
+        let popped = Arc::unwrap_or_clone(pending);
+        let verdicts = match admission {
+            Ok(CachedRunOverlayAdmission::Verdicts(verdicts)) => verdicts,
+            failure => {
                 warn!(
                     target: "neo",
                     start_index,
                     count = popped.len(),
-                    "coalesced head overlay apply failed; re-admitting cached successors"
+                    task_error = ?failure.err(),
+                    "batch admission unavailable; re-admitting cached successors"
                 );
                 for retained in popped {
-                    self.cache.admit_unverified(
-                        retained.block.clone(),
-                        retained.hash,
-                        Some(retained),
-                        self.ledger.as_ref(),
-                    );
+                    self.repark_block(retained);
                 }
                 return None;
             }
@@ -503,17 +467,13 @@ impl Blockchain {
                     index = bad_height,
                     "batch pre-verify: dropping invalid cached block"
                 );
+                self.cache.discard_verified_twin(&retained);
                 drop(retained);
                 if !self.cache.contains_unverified_height(bad_height) {
                     let _ = context.task_manager.release_block_heights(vec![bad_height]);
                 }
                 for (_, tail) in iter {
-                    self.cache.admit_unverified(
-                        tail.block.clone(),
-                        tail.hash,
-                        Some(tail),
-                        self.ledger.as_ref(),
-                    );
+                    self.repark_block(tail);
                 }
                 break;
             }
@@ -524,12 +484,7 @@ impl Blockchain {
         }
         if !has_head && accepted.len() == 1 {
             let retained = accepted.into_iter().next().expect("len 1");
-            self.cache.admit_unverified(
-                retained.block.clone(),
-                retained.hash,
-                Some(retained),
-                self.ledger.as_ref(),
-            );
+            self.repark_block(retained);
             return None;
         }
 
@@ -595,6 +550,9 @@ impl Blockchain {
                 );
                 self._local_persist_failures.fetch_add(1, Ordering::Relaxed);
                 if !poisoned {
+                    for retained in accepted {
+                        self.repark_block(retained);
+                    }
                     let bus = context.event_bus();
                     for block in persisted_arcs {
                         bus.publish_persist_failed(PersistFailed {

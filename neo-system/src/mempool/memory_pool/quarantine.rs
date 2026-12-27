@@ -111,6 +111,22 @@ pub enum QuarantineError {
     LifetimeExhausted,
 }
 
+impl QuarantineConfig {
+    /// Validate the same bounds during startup preflight and a live update.
+    /// A nonzero TTL above the local limit is accepted and capped on apply.
+    pub fn validate(&self) -> Result<(), QuarantineError> {
+        if self.max_entries == 0
+            || self.max_entries > QUARANTINE_ABSOLUTE_IMPACT_LIMIT
+            || self.max_ttl_ms == 0
+            || self.selection_scan_budget == 0
+            || self.selection_scan_budget > QUARANTINE_PROPOSAL_SCAN_BUDGET
+        {
+            return Err(QuarantineError::InvalidConfig);
+        }
+        Ok(())
+    }
+}
+
 impl MemoryPool {
     /// Applies bounded local quarantine settings and removes excess stale state.
     pub fn configure_quarantine(
@@ -118,14 +134,7 @@ impl MemoryPool {
         config: QuarantineConfig,
         now_unix_ms: u64,
     ) -> Result<(), QuarantineError> {
-        if config.max_entries == 0
-            || config.max_entries > QUARANTINE_ABSOLUTE_IMPACT_LIMIT
-            || config.max_ttl_ms == 0
-            || config.selection_scan_budget == 0
-            || config.selection_scan_budget > QUARANTINE_PROPOSAL_SCAN_BUDGET
-        {
-            return Err(QuarantineError::InvalidConfig);
-        }
+        config.validate()?;
         self.purge_expired_quarantine(now_unix_ms);
         self.quarantine_config = QuarantineConfig {
             max_ttl_ms: config.max_ttl_ms.min(QUARANTINE_TTL_MS),
@@ -146,9 +155,7 @@ impl MemoryPool {
                 .into_iter()
                 .take(self.quarantine.len() - config.max_entries)
             {
-                if self.quarantine.remove(&hash).is_some() {
-                    self.quarantine_revision = self.quarantine_revision.wrapping_add(1);
-                }
+                self.release_quarantine(&hash);
             }
         }
         Ok(())
@@ -278,10 +285,33 @@ impl MemoryPool {
         quarantined
     }
 
+    /// Observe one active label. An operator read must not enqueue expiry
+    /// reviews or consume any other transaction's quarantine budget.
+    #[must_use]
+    pub fn live_quarantine(&self, hash: &UInt256, now_ms: u64) -> Option<&QuarantineMetadata> {
+        self.quarantine
+            .get(hash)
+            .filter(|q| q.expires_at_unix_ms > now_ms)
+    }
+
+    /// Copy live metadata once per operator view without a purge per pool item.
+    pub fn live_quarantines(&self, now_ms: u64) -> Vec<QuarantineMetadata> {
+        self.quarantine
+            .values()
+            .filter(|q| q.expires_at_unix_ms > now_ms)
+            .cloned()
+            .collect()
+    }
+
     /// Removes a node-local quarantine label without touching transaction state.
     pub fn release_quarantine(&mut self, hash: &UInt256) -> bool {
         let removed = self.quarantine.remove(hash).is_some();
         if removed {
+            // An operator hold can outlive an episode or be released without
+            // successful re-admission. Only pooled hashes retain spent budgets.
+            if !self.contains_key(hash) {
+                self.quarantine_history.remove(hash);
+            }
             self.quarantine_revision = self.quarantine_revision.wrapping_add(1);
         }
         removed
@@ -415,9 +445,7 @@ impl MemoryPool {
             .map(|(hash, metadata)| (*hash, metadata.clone()))
             .collect::<Vec<_>>();
         for (hash, metadata) in expired {
-            if self.quarantine.remove(&hash).is_some() {
-                self.quarantine_revision = self.quarantine_revision.wrapping_add(1);
-            }
+            self.release_quarantine(&hash);
             let review_limit = self
                 .quarantine_config
                 .max_entries

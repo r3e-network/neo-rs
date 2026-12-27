@@ -19,6 +19,22 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use tokio::time::{Duration, sleep, timeout};
 
+#[tokio::test]
+async fn released_hash_lease_can_be_requested_again_before_another_block() {
+    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("start system");
+    let mut tx = neo_protocol::payloads::Transaction::new();
+    tx.set_script(vec![0x40]);
+    let hash = tx.hash();
+    let dimension = crate::mempool::BlacklistDimension::TxHash(hash);
+    assert!(system.mempool().lock().insert_unverified(tx));
+    let entry = system.blacklist_and_evict(dimension, 5000, "review", "test", false, 1000);
+    assert_eq!(entry.evicted_count, 1);
+    assert!(system.tx_firewall().is_tx_hash_blacklisted(&hash, 5999));
+    assert!(!system.tx_firewall().is_tx_hash_blacklisted(&hash, 6000));
+    assert!(!system.is_recently_rejected(&hash));
+    system.shutdown().await.expect("shutdown");
+}
+
 fn test_chain(length: u32) -> Vec<LedgerBlock> {
     let mut previous_hash = UInt256::zero();
     (0..length)
@@ -929,12 +945,15 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
         tx
     }
 
-    fn run_matrix(huyao_active: bool, with_state_service: bool) {
+    fn run_matrix(huyao_height: Option<u32>, full_state: Option<bool>) {
         let mut settings = ProtocolSettings::testnet();
-        if huyao_active {
+        if let Some(height) = huyao_height {
             settings.hardforks.insert(Hardfork::HfFaun, 0);
-            settings.hardforks.insert(Hardfork::HfHuyao, 0);
+            settings.hardforks.insert(Hardfork::HfHuyao, height);
         }
+        let cross_activation = huyao_height == Some(21);
+        let committee =
+            Witness::new_with_scripts(Vec::new(), vec![OpCode::PUSHT.byte(), OpCode::RET.byte()]);
         let bft = NativeHelpers::get_bft_address(&settings.standby_validators());
         let addr1 = UInt160::from_bytes(&[0x55; 20]).unwrap();
         let addr2 = UInt160::from_bytes(&[0x66; 20]).unwrap();
@@ -942,9 +961,9 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
         let neo_hash = NeoToken::new().hash();
 
         let make_system = |mode: ExecutionMode| {
-            let sys = if with_state_service {
+            let sys = if let Some(full_state) = full_state {
                 let state_settings = crate::state_service::StateServiceSettings {
-                    full_state: true,
+                    full_state,
                     path: String::new(),
                     network: settings.network,
                     auto_verify: false,
@@ -1064,7 +1083,8 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
                     vec![],
                 ));
             } else if height == 27 {
-                // Fallback case C: transaction with non-empty attribute + trivial empty script
+                // Keep the original empty-script fallback. The activation run
+                // also reads back every transaction, so use a decodable RET.
                 txs.push(make_tx(
                     base_nonce + 1,
                     150_000_000,
@@ -1078,7 +1098,11 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
                     50_000_000,
                     0,
                     vec![Signer::new(bft, WitnessScope::NONE)],
-                    vec![],
+                    if cross_activation {
+                        vec![OpCode::RET.byte()]
+                    } else {
+                        Vec::new()
+                    },
                     vec![],
                 ));
             } else {
@@ -1097,7 +1121,17 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
             header.set_index(height);
             header.set_prev_hash(prev_hash);
             header.set_timestamp(1_700_000_000_000 + u64::from(height) * 15_000);
-            header.witness = Witness::new();
+            // A header can switch to v1 independently of Huyao. Include its
+            // script once before activation and inherit it across the boundary.
+            if cross_activation {
+                header.set_next_consensus(committee.script_hash());
+                if height >= 20 {
+                    header.set_version(1);
+                }
+                if height == 20 {
+                    header.witness = committee.clone();
+                }
+            }
             let mut block = PayloadBlock {
                 header,
                 transactions: txs,
@@ -1107,6 +1141,24 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
             blocks.push((block).clone());
         }
 
+        if cross_activation {
+            let cache = canonical.store_cache();
+            let (fee_height, fee_factor) =
+                neo_execution::ledger::header_witness_fee_params(cache.data_cache(), &settings)
+                    .unwrap();
+            let headers: Vec<_> = blocks[19..22].iter().map(|b| b.header.clone()).collect();
+            let valid = neo_execution::ledger::verify_header_batch_parallel(
+                Some(&blocks[18].header),
+                &headers,
+                &settings,
+                &cache,
+                None,
+                fee_height,
+                fee_factor,
+            );
+            assert_eq!(valid, [true; 3]);
+        }
+        let mut expected_states = Vec::new();
         for block in blocks.clone() {
             let c_receipts = canonical
                 .persist_block_with_receipts_and_execution_mode(
@@ -1114,6 +1166,17 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
                     ExecutionMode::Canonical,
                 )
                 .expect("canonical single");
+            if cross_activation {
+                assert_eq!(c_receipts.len(), block.transactions.len() + 2);
+                for (tx, receipt) in block.transactions.iter().zip(&c_receipts[1..]) {
+                    let expected = if block.index() >= 21 {
+                        receipt.vm_state
+                    } else {
+                        VmState::NONE
+                    };
+                    expected_states.push((tx.hash(), block.index(), expected));
+                }
+            }
             let a_receipts = auto_single
                 .persist_block_with_receipts_and_execution_mode(block, ExecutionMode::Auto)
                 .expect("auto single");
@@ -1121,11 +1184,11 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
             for (idx, (a, c)) in a_receipts.iter().zip(c_receipts.iter()).enumerate() {
                 assert_eq!(
                     a.vm_state, c.vm_state,
-                    "receipt {idx} vm_state mismatch (huyao={huyao_active})"
+                    "receipt {idx} vm_state mismatch (huyao={huyao_height:?})"
                 );
                 assert_eq!(
                     a.gas_consumed, c.gas_consumed,
-                    "receipt {idx} gas_consumed mismatch (huyao={huyao_active})"
+                    "receipt {idx} gas_consumed mismatch (huyao={huyao_height:?})"
                 );
                 assert_eq!(
                     a.notifications.len(),
@@ -1145,6 +1208,30 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
             .persist_block_batch(blocks)
             .expect("auto batch persist");
         assert_eq!(persisted, block_count as usize);
+
+        if cross_activation {
+            for system in [&canonical, &auto_single, &auto_batch] {
+                let ledger = LedgerContract::new();
+                let snapshot = system.try_read_snapshot().unwrap();
+                let last = ledger
+                    .get_last_header_with_script(&snapshot)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(last.index(), 20);
+                assert_eq!(
+                    last.witness.verification_script(),
+                    committee.verification_script()
+                );
+                for (hash, index, state) in &expected_states {
+                    let tx = ledger
+                        .get_transaction_state(&snapshot, hash)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(tx.block_index(), *index);
+                    assert_eq!(tx.vm_state(), *state, "height {index}");
+                }
+            }
+        }
 
         assert!(
             auto_single.execution_stats().direct_transfer_count() >= 38,
@@ -1173,14 +1260,14 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
 
         assert_eq!(
             auto_single_entries, canonical_entries,
-            "auto_single KV entries must match canonical byte-for-byte (huyao={huyao_active}, ss={with_state_service})"
+            "auto_single KV entries must match canonical byte-for-byte (huyao={huyao_height:?}, full_state={full_state:?})"
         );
         assert_eq!(
             auto_batch_entries, canonical_entries,
-            "auto_batch KV entries must match canonical byte-for-byte (huyao={huyao_active}, ss={with_state_service})"
+            "auto_batch KV entries must match canonical byte-for-byte (huyao={huyao_height:?}, full_state={full_state:?})"
         );
 
-        if with_state_service {
+        if full_state.is_some() {
             let c_ss = canonical.state_commit_handlers().unwrap();
             let s_ss = auto_single.state_commit_handlers().unwrap();
             let b_ss = auto_batch.state_commit_handlers().unwrap();
@@ -1200,10 +1287,12 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
         }
     }
 
-    run_matrix(false, false);
-    run_matrix(false, true);
-    run_matrix(true, false);
-    run_matrix(true, true);
+    run_matrix(None, None);
+    run_matrix(None, Some(true));
+    run_matrix(Some(0), None);
+    run_matrix(Some(0), Some(true));
+    run_matrix(Some(21), Some(true));
+    run_matrix(Some(21), Some(false));
 }
 
 #[tokio::test(flavor = "multi_thread")]

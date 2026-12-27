@@ -403,6 +403,18 @@ impl MemoryPool {
         self.max_transactions_per_sender
     }
 
+    /// Returns the per-sender cap used for admission, including any temporary policy.
+    #[must_use]
+    pub fn effective_sender_limit(&self) -> Option<usize> {
+        match (
+            self.max_transactions_per_sender,
+            self.ai_max_transactions_per_sender,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// Attaches (or removes with `None`) a shared [`TxAnomalyFirewall`] enforced on
     /// direct `try_add` and `reverify_unverified_transactions` calls.
     pub fn set_tx_firewall(&mut self, firewall: Option<Arc<crate::mempool::TxAnomalyFirewall>>) {
@@ -662,6 +674,60 @@ impl MemoryPool {
         self.try_add_inner(tx, snapshot, settings, preverified, prefetched_presence)
     }
 
+    /// Capture the pool inputs for a read-only admission check. Call
+    /// [`TransactionPreflight::verify`] after releasing the pool mutex.
+    /// The caller checks its firewall separately. Admission callbacks are
+    /// deliberately skipped since they can have side effects.
+    pub fn prepare_preflight<'tx>(
+        &self,
+        tx: &'tx Transaction,
+    ) -> Result<TransactionPreflight<'tx>, VerifyResult> {
+        let hash = tx.try_hash().map_err(|_| VerifyResult::Invalid)?;
+        Ok(TransactionPreflight {
+            tx,
+            plan: self.admission_plan(tx, hash)?,
+            context: self.verification_context.snapshot_for_transaction(tx),
+        })
+    }
+
+    fn admission_plan(
+        &self,
+        tx: &Transaction,
+        hash: UInt256,
+    ) -> Result<AdmissionPlan, VerifyResult> {
+        if self.contains_key(&hash) {
+            return Err(VerifyResult::AlreadyInPool);
+        }
+
+        let (conflicts_to_remove, _) = self.check_conflicts(tx)?;
+
+        if let Some(limit) = self.effective_sender_limit()
+            && let Some(sender) = Self::effective_sender(tx)
+        {
+            let replaced_from_same_sender = conflicts_to_remove
+                .iter()
+                .filter(|item| Self::effective_sender(&item.transaction) == Some(sender))
+                .count();
+            if self.sender_transaction_count_reaches(
+                &sender,
+                replaced_from_same_sender.saturating_add(limit),
+            ) {
+                return Err(VerifyResult::PolicyFail);
+            }
+        }
+
+        // Delay the capacity verdict until after inexpensive validation, but
+        // before a custom witness enters the VM.
+        let pool_full_and_unfit = self.count().saturating_sub(conflicts_to_remove.len())
+            >= self.capacity
+            && !self.can_transaction_fit_in_pool(tx);
+        Ok(AdmissionPlan {
+            conflicts: conflicts_to_remove,
+            pool_full_and_unfit,
+            ai_fee_floor_bps: self.ai_fee_floor_bps,
+        })
+    }
+
     fn try_add_inner(
         &mut self,
         tx: Transaction,
@@ -702,36 +768,10 @@ impl MemoryPool {
             }
         }
 
-        if self.contains_key(&hash) {
-            return VerifyResult::AlreadyInPool;
-        }
-
-        let (conflicts_to_remove, _common_signer_removals) = match self.check_conflicts(&tx) {
-            Ok(list) => list,
+        let plan = match self.admission_plan(&tx, hash) {
+            Ok(plan) => plan,
             Err(result) => return result,
         };
-
-        let effective_sender_limit = match (
-            self.max_transactions_per_sender,
-            self.ai_max_transactions_per_sender,
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        if let Some(limit) = effective_sender_limit
-            && let Some(sender) = Self::effective_sender(&tx)
-        {
-            let replaced_from_same_sender = conflicts_to_remove
-                .iter()
-                .filter(|item| Self::effective_sender(&item.transaction) == Some(sender))
-                .count();
-            if self.sender_transaction_count_reaches(
-                &sender,
-                replaced_from_same_sender.saturating_add(limit),
-            ) {
-                return VerifyResult::PolicyFail;
-            }
-        }
 
         let classified = if !preverified {
             match neo_execution::ledger::verify_transaction_state_independent_classified_inline(
@@ -747,8 +787,7 @@ impl MemoryPool {
         // Reuse a view-scoped SnapshotValidationCache whenever `snapshot` is an
         // unmutated pinned snapshot at the same `(store_id, version)` and
         // validation settings, eliminating redundant height/policy/balance reads.
-        let immutable_view = snapshot.immutable_backing_view();
-        let use_cached_validation = if let Some(view) = immutable_view {
+        let validation_cache = if let Some(view) = snapshot.immutable_backing_view() {
             let settings_key = snapshot_validation_settings_key(settings);
             let matches = self
                 .cached_snapshot_validation
@@ -760,113 +799,27 @@ impl MemoryPool {
                         .ok()
                         .map(|cache| (view, settings_key, cache));
             }
-            self.cached_snapshot_validation.is_some()
-        } else {
-            false
-        };
-
-        // Reject expired transactions BEFORE the capacity/fee gate so full pools
-        // match C# v3.11.3 and NeoGo by returning `Expired` rather than `OutOfMemory`
-        // (single O(1) height lookup, reused below without a second store read).
-        let current_height = if use_cached_validation {
             self.cached_snapshot_validation
+                .as_mut()
+                .map(|(_, _, cache)| cache)
+        } else {
+            None
+        };
+        let result = plan.verify(
+            &tx,
+            settings,
+            snapshot,
+            &self.verification_context,
+            classified
                 .as_ref()
-                .map(|(_, _, c)| c.height())
-        } else {
-            LedgerContract::new().current_index(snapshot).ok()
-        };
-        if let Some(height) = current_height
-            && tx.valid_until_block() <= height
-        {
-            return VerifyResult::Expired;
-        }
-
-        // Evaluate capacity/fee eligibility up front, but defer returning `OutOfMemory`
-        // until after cheap O(1) non-VM state-dependent validation so full pools match
-        // C# v3.11.3 and NeoGo (`Expired`, `NotYetValid`, `AlreadyExists`, `HasConflicts`,
-        // `PolicyFail`, `InvalidAttribute`, `InsufficientFunds`) while still gating
-        // expensive custom-contract witness VM execution behind `OutOfMemory`.
-        let pool_full_and_unfit = self.count().saturating_sub(conflicts_to_remove.len())
-            >= self.capacity
-            && !self.can_transaction_fit_in_pool(&tx);
-
-        // Local adaptive spam-defense fee floor (inactive at default 10_000 bps = 1.0x).
-        if self.ai_fee_floor_bps > 10_000 {
-            let base_fee = PolicyContract::new()
-                .get_fee_per_byte_snapshot(snapshot)
-                .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64)
-                .max(0) as u128;
-            let required_fee = (base_fee * u128::from(self.ai_fee_floor_bps)).div_ceil(10_000);
-            if (tx.fee_per_byte().max(0) as u128) < required_fee {
-                return VerifyResult::PolicyFail;
-            }
-        }
-
-        let conflict_transactions: Vec<&Transaction> = conflicts_to_remove
-            .iter()
-            .map(|item| item.transaction.as_ref())
-            .collect();
-
-        // Standard-witness ECDSA signatures were already verified (either by
-        // `verify_transaction_state_independent_classified` above or by `TransactionRouter`).
-        // Enforce a local wall-clock ceiling only when a non-standard witness may enter the VM.
-        let classified_slice = classified
-            .as_ref()
-            .map(neo_execution::ledger::ClassifiedWitnesses::as_slice);
-        let needs_vm_deadline = classified_slice.is_none_or(|list| {
-            list.iter().any(|kind| {
-                matches!(
-                    kind,
-                    neo_execution::ledger::StandardWitnessVerification::NonStandard
-                )
-            })
-        });
-        let witness_deadline = needs_vm_deadline.then(|| {
-            std::time::Instant::now() + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT
-        });
-        let custom_witness_gate = || {
-            if pool_full_and_unfit {
-                Err(VerifyResult::OutOfMemory)
-            } else {
-                Ok(())
-            }
-        };
-        let result = if use_cached_validation
-            && let Some((_, _, cache)) = self.cached_snapshot_validation.as_mut()
-        {
-            cache.verify_state_dependent_classified_refs_with_gate_and_presence(
-                &tx,
-                settings,
-                snapshot,
-                classified_slice,
-                prefetched_presence,
-                Some(&self.verification_context),
-                &conflict_transactions,
-                witness_deadline,
-                Some(&custom_witness_gate),
-            )
-        } else {
-            neo_execution::ledger::verify_transaction_state_dependent_classified_refs_with_gate(
-                &tx,
-                settings,
-                snapshot,
-                current_height,
-                classified_slice,
-                prefetched_presence,
-                Some(&self.verification_context),
-                &conflict_transactions,
-                witness_deadline,
-                Some(&custom_witness_gate),
-            )
-        };
+                .map(neo_execution::ledger::ClassifiedWitnesses::as_slice),
+            prefetched_presence,
+            validation_cache,
+        );
         if result != VerifyResult::Succeed {
             return result;
         }
-
-        if pool_full_and_unfit {
-            return VerifyResult::OutOfMemory;
-        }
-
+        let conflicts_to_remove = plan.conflicts;
         let replaced_conflict_fee = (!conflicts_to_remove.is_empty()).then(|| {
             conflicts_to_remove
                 .iter()
@@ -948,6 +901,148 @@ impl MemoryPool {
             && let Some(stored) = self.verified.get(&hash)
         {
             handler(self, &stored.transaction);
+        }
+
+        VerifyResult::Succeed
+    }
+}
+
+/// The candidate's pending fee, conflict and capacity information at one
+/// instant. No pool lock or mutable pool state is held during verification.
+#[derive(Debug)]
+pub struct TransactionPreflight<'tx> {
+    tx: &'tx Transaction,
+    plan: AdmissionPlan,
+    context: TransactionVerificationContext,
+}
+
+impl TransactionPreflight<'_> {
+    /// Verify the candidate against the supplied ledger snapshot and the
+    /// captured pool state without admitting, evicting, or relaying anything.
+    #[must_use]
+    pub fn verify(
+        self,
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+    ) -> VerifyResult {
+        let classified =
+            match neo_execution::ledger::verify_transaction_state_independent_classified_inline(
+                self.tx, settings,
+            ) {
+                Ok(classified) => classified,
+                Err(result) => return result,
+            };
+        self.plan.verify(
+            self.tx,
+            settings,
+            snapshot,
+            &self.context,
+            Some(classified.as_slice()),
+            None,
+            None,
+        )
+    }
+}
+
+#[derive(Debug)]
+struct AdmissionPlan {
+    conflicts: Vec<PoolItem>,
+    pool_full_and_unfit: bool,
+    ai_fee_floor_bps: u32,
+}
+
+impl AdmissionPlan {
+    fn verify(
+        &self,
+        tx: &Transaction,
+        settings: &ProtocolSettings,
+        snapshot: &PersistenceDataCache,
+        context: &TransactionVerificationContext,
+        classified_slice: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
+        prefetched_presence: Option<neo_execution::TransactionPresence>,
+        cache: Option<&mut SnapshotValidationCache>,
+    ) -> VerifyResult {
+        // Leave expiry to ledger validation. Iara's SystemFee check must
+        // precede it, even for a full pool. The optional local fee floor
+        // applies only to candidates that have not expired.
+        let current_height = if self.ai_fee_floor_bps > 10_000 {
+            match cache.as_ref() {
+                Some(cache) => Some(cache.height()),
+                None => LedgerContract::new().current_index(snapshot).ok(),
+            }
+        } else {
+            None
+        };
+        if current_height.is_some_and(|height| tx.valid_until_block() > height) {
+            let base_fee = PolicyContract::new()
+                .get_fee_per_byte_snapshot(snapshot)
+                .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64)
+                .max(0) as u128;
+            let required_fee = (base_fee * u128::from(self.ai_fee_floor_bps)).div_ceil(10_000);
+            if (tx.fee_per_byte().max(0) as u128) < required_fee {
+                return VerifyResult::PolicyFail;
+            }
+        }
+
+        let conflict_transactions: Vec<&Transaction> = self
+            .conflicts
+            .iter()
+            .map(|item| item.transaction.as_ref())
+            .collect();
+
+        // Standard-witness ECDSA signatures were already verified (either by
+        // `verify_transaction_state_independent_classified` above or by `TransactionRouter`).
+        // Enforce a local wall-clock ceiling only when a non-standard witness may enter the VM.
+        let needs_vm_deadline = classified_slice.is_none_or(|list| {
+            list.iter().any(|kind| {
+                matches!(
+                    kind,
+                    neo_execution::ledger::StandardWitnessVerification::NonStandard
+                )
+            })
+        });
+        let witness_deadline = needs_vm_deadline.then(|| {
+            std::time::Instant::now() + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT
+        });
+        let custom_witness_gate = || {
+            if self.pool_full_and_unfit {
+                Err(VerifyResult::OutOfMemory)
+            } else {
+                Ok(())
+            }
+        };
+        let result = if let Some(cache) = cache {
+            cache.verify_state_dependent_classified_refs_with_gate_and_presence(
+                tx,
+                settings,
+                snapshot,
+                classified_slice,
+                prefetched_presence,
+                Some(context),
+                &conflict_transactions,
+                witness_deadline,
+                Some(&custom_witness_gate),
+            )
+        } else {
+            neo_execution::ledger::verify_transaction_state_dependent_classified_refs_with_gate(
+                tx,
+                settings,
+                snapshot,
+                current_height,
+                classified_slice,
+                prefetched_presence,
+                Some(context),
+                &conflict_transactions,
+                witness_deadline,
+                Some(&custom_witness_gate),
+            )
+        };
+        if result != VerifyResult::Succeed {
+            return result;
+        }
+
+        if self.pool_full_and_unfit {
+            return VerifyResult::OutOfMemory;
         }
 
         VerifyResult::Succeed

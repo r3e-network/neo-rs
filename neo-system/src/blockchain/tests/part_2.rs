@@ -603,7 +603,15 @@ async fn coalesced_persist_rejects_duplicate_transaction_in_the_next_block() {
 
     let mut blockchain = Blockchain::new(system.ledger_context());
     blockchain.system_context = Some(Arc::clone(&context));
-    blockchain.add_unverified_block(Arc::new(block2));
+    // A future block matching a cached header is parked in both caches
+    // until its transactions can be checked at the predecessor height.
+    let second_hash = block2.hash();
+    assert_eq!(
+        blockchain.on_new_block(Arc::new(block2), true).await,
+        VerifyResult::Succeed
+    );
+    assert!(blockchain.cache.contains_verified(&second_hash));
+    assert!(blockchain.cache.contains_unverified_height(2));
     let _ = blockchain.on_new_block(Arc::new(block1), true).await;
 
     assert_eq!(
@@ -611,6 +619,40 @@ async fn coalesced_persist_rejects_duplicate_transaction_in_the_next_block() {
         1,
         "the duplicate transaction in block 2 must not advance the chain past block 1"
     );
+    assert!(!blockchain.cache.contains_unverified_height(2));
+    assert!(!blockchain.cache.contains_verified(&second_hash));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coalesced_persist_releases_intermediate_verified_blocks_and_keeps_the_tip() {
+    let system = NeoSystem::new(ProtocolSettings::default(), None, None).unwrap();
+    let context = system.context();
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+    let mut previous = system.genesis_block().hash();
+    let mut blocks = Vec::new();
+    for index in 1..=4 {
+        let mut block = PayloadBlock::new();
+        block.header.set_index(index);
+        block.header.set_prev_hash(previous);
+        block.header.set_timestamp(u64::from(index));
+        block.rebuild_merkle_root();
+        assert!(context.header_cache().add(block.header.clone()));
+        previous = block.hash();
+        blocks.push(Arc::new(block));
+    }
+    for index in [3, 2, 1, 0] {
+        assert_eq!(
+            blockchain
+                .on_new_block(Arc::clone(&blocks[index]), true)
+                .await,
+            VerifyResult::Succeed,
+        );
+    }
+    assert_eq!(system.ledger_context().current_height(), 4);
+    assert_eq!(blockchain.cache.unverified_block_count(), 0);
+    assert!(blockchain.cache.contains_verified(&previous));
+    assert_eq!(blockchain.cache.verified_len(), 1);
 }
 
 /// Overlay apply of a coalesced P2P head can fail after successors were popped.

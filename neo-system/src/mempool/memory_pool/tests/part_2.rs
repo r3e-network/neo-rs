@@ -29,6 +29,53 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 #[test]
+fn reverify_local_timeout_releases_capacity_without_invalidating_the_transaction() {
+    let settings = ProtocolSettings::default();
+    let mut pool = test_balance_pool(&settings);
+    let snapshot = PersistenceDataCache::new(false);
+    let removed = Arc::new(StdMutex::new(Vec::new()));
+    let events = removed.clone();
+    pool.transaction_removed = Some(Box::new(move |_, args| {
+        for item in &args.transactions {
+            events.lock().unwrap().push((item.hash(), args.reason));
+        }
+    }));
+    let transaction = |code: OpCode| {
+        let witness = Witness::new_with_scripts(vec![], vec![code.byte()]);
+        let mut tx = Transaction::new();
+        tx.set_signers(vec![Signer::new(witness.script_hash(), WitnessScope::NONE)]);
+        tx.set_witnesses(vec![witness]);
+        tx.set_network_fee(100_000_000);
+        tx.set_valid_until_block(42);
+        tx.set_script(vec![OpCode::PUSH1.byte()]);
+        tx
+    };
+    let valid = transaction(OpCode::PUSH1);
+    let invalid = transaction(OpCode::PUSH0);
+    assert!(pool.insert_unverified(valid.clone()));
+    assert!(!pool.reverify_with_witness_budget(1, &snapshot, &settings, None, Duration::ZERO));
+    assert_eq!(pool.count(), 0);
+    assert!(pool.insert_unverified(valid.clone()));
+    assert!(pool.insert_unverified(invalid.clone()));
+    assert!(!pool.reverify_with_witness_budget(
+        2,
+        &snapshot,
+        &settings,
+        None,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(pool.verified_count(), 1);
+    assert!(pool.contains_key(&valid.hash()));
+    assert_eq!(
+        *removed.lock().unwrap(),
+        [
+            (valid.hash(), TransactionRemovalReason::CapacityExceeded),
+            (invalid.hash(), TransactionRemovalReason::NoLongerValid)
+        ]
+    );
+}
+
+#[test]
 fn verified_and_unverified_transactions_are_sorted_descending() {
     let settings = ProtocolSettings::default();
     let mut pool = test_balance_pool(&settings);
@@ -619,6 +666,64 @@ fn automatic_quarantine_is_disabled_by_default() {
 
 #[cfg(feature = "quarantine")]
 #[test]
+fn quarantine_preflight_matches_apply_and_rejection_preserves_limits() {
+    let mut pool = test_balance_pool(&ProtocolSettings::default());
+    let defaults = QuarantineConfig::default();
+    let minimum = QuarantineConfig {
+        automatic_enabled: true,
+        max_entries: 1,
+        max_ttl_ms: 1,
+        selection_scan_budget: 1,
+    };
+    for valid in [
+        defaults,
+        minimum,
+        QuarantineConfig {
+            max_ttl_ms: u64::MAX,
+            ..minimum
+        },
+    ] {
+        valid.validate().unwrap();
+        pool.configure_quarantine(valid, 100).unwrap();
+        assert_eq!(
+            pool.quarantine_config.max_ttl_ms,
+            valid.max_ttl_ms.min(30_000)
+        );
+    }
+    let previous = pool.quarantine_config;
+    for rejected in [
+        QuarantineConfig {
+            max_entries: 0,
+            ..defaults
+        },
+        QuarantineConfig {
+            max_entries: defaults.max_entries + 1,
+            ..defaults
+        },
+        QuarantineConfig {
+            max_ttl_ms: 0,
+            ..defaults
+        },
+        QuarantineConfig {
+            selection_scan_budget: 0,
+            ..defaults
+        },
+        QuarantineConfig {
+            selection_scan_budget: defaults.selection_scan_budget + 1,
+            ..defaults
+        },
+    ] {
+        assert_eq!(rejected.validate(), Err(QuarantineError::InvalidConfig));
+        assert_eq!(
+            pool.configure_quarantine(rejected, 200),
+            rejected.validate()
+        );
+        assert_eq!(pool.quarantine_config, previous);
+    }
+}
+
+#[cfg(feature = "quarantine")]
+#[test]
 fn disabled_quarantine_keeps_canonical_proposal_order_and_limit() {
     let settings = ProtocolSettings::default();
     let mut pool = test_balance_pool(&settings);
@@ -672,6 +777,74 @@ fn quarantine_metadata_does_not_replace_transaction_state() {
     assert_eq!(pool.verified_count(), 2);
     assert!(pool.try_get(&hash).is_some());
     assert_eq!(pool.quarantine_count(1_100), 1);
+}
+
+#[cfg(feature = "quarantine")]
+#[test]
+fn operator_hold_release_preserves_quarantine_budget_and_local_proposal_filter() {
+    for until_expiry in [false, true] {
+        let settings = ProtocolSettings::default();
+        let mut pool = test_balance_pool(&settings);
+        let snapshot = PersistenceDataCache::new(false);
+        let firewall = Arc::new(crate::mempool::TxAnomalyFirewall::new());
+        pool.set_tx_firewall(Some(firewall.clone()));
+        let tx = signed_tx(&settings, 112, 3_0000_0000);
+        let hash = tx.hash();
+        add_succeed(&mut pool, tx, &snapshot, &settings);
+        add_quarantine_support(&mut pool, &snapshot, &settings, 911);
+        enable_quarantine(&mut pool, 4, 2_048);
+        pool.quarantine_transaction(quarantine_metadata(hash, 1_000), 1_000)
+            .unwrap();
+        let original = pool.quarantine_metadata(&hash, 1_000).unwrap().clone();
+        let hold = if until_expiry {
+            pool.hold_transaction_until_expiry(&hash, "review", 0, 2_000)
+        } else {
+            pool.hold_transaction(&hash, "review", 5_000, 2_000)
+        }
+        .unwrap();
+        assert!(hold.was_verified);
+        assert!(!pool.contains_key(&hash));
+        assert_eq!(pool.quarantine_metadata(&hash, 2_000), Some(&original));
+
+        let released = firewall.take_hold(&hash, hold.id, 3_000).unwrap();
+        add_succeed(
+            &mut pool,
+            Arc::unwrap_or_clone(released.transaction),
+            &snapshot,
+            &settings,
+        );
+        assert_eq!(pool.quarantine_metadata(&hash, 30_999), Some(&original));
+        assert_eq!(pool.verified_count(), 2);
+        assert!(
+            !pool
+                .local_proposal_transactions(2, 30_999)
+                .iter()
+                .any(|t| t.hash() == hash)
+        );
+        assert!(
+            pool.local_proposal_transactions(2, 31_000)
+                .iter()
+                .any(|t| t.hash() == hash)
+        );
+        pool.quarantine_transaction(quarantine_metadata(hash, 31_000), 31_000)
+            .unwrap();
+        assert_eq!(pool.quarantine_metadata(&hash, 31_000).unwrap().episode, 2);
+
+        // No re-admission this time. A confirmation or a timed hold ending
+        // must leave no orphan history once the independent episode expires.
+        if until_expiry {
+            pool.hold_transaction_until_expiry(&hash, "review", 0, 32_000)
+                .unwrap();
+            assert_eq!(firewall.prune_committed_hashes([&hash]), 1);
+        } else {
+            pool.hold_transaction(&hash, "review", 5_000, 32_000)
+                .unwrap();
+            assert_eq!(firewall.prune_expired(37_000), 1);
+        }
+        assert!(pool.is_quarantined(&hash, 60_999));
+        assert!(!pool.is_quarantined(&hash, 61_000));
+        assert!(!pool.quarantine_history.contains_key(&hash));
+    }
 }
 
 #[cfg(feature = "quarantine")]

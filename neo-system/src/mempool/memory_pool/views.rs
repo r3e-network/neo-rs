@@ -5,6 +5,20 @@ use neo_protocol::payloads::Transaction;
 use std::sync::Arc;
 
 impl MemoryPool {
+    /// Observe a live local quarantine without pruning expired records.
+    #[must_use]
+    pub fn has_live_quarantine(&self, hash: &UInt256, now_ms: u64) -> bool {
+        #[cfg(feature = "quarantine")]
+        {
+            self.live_quarantine(hash, now_ms).is_some()
+        }
+        #[cfg(not(feature = "quarantine"))]
+        {
+            let _ = (hash, now_ms);
+            false
+        }
+    }
+
     /// Returns the highest-priority verified transactions, sorted in descending order by fee.
     /// Uses `Arc<Transaction>` to avoid expensive cloning of transaction data.
     pub fn get_sorted_verified_transactions(&self, limit: usize) -> Vec<Arc<Transaction>> {

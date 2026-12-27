@@ -1,6 +1,7 @@
 //! Block persistence updates, reverification, and capacity eviction for `MemoryPool`.
 
 use super::*;
+use crate::mempool::tx_firewall::{HoldDuration, OperatorHold};
 
 impl MemoryPool {
     /// Removes transactions committed in the provided block, evicts conflicts,
@@ -246,6 +247,23 @@ impl MemoryPool {
         settings: &ProtocolSettings,
         time_budget: Option<Duration>,
     ) -> bool {
+        self.reverify_with_witness_budget(
+            max_to_verify,
+            snapshot,
+            settings,
+            time_budget,
+            neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
+        )
+    }
+
+    pub(super) fn reverify_with_witness_budget(
+        &mut self,
+        max_to_verify: usize,
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        time_budget: Option<Duration>,
+        witness_budget: Duration,
+    ) -> bool {
         if max_to_verify == 0 || self.unverified.is_empty() {
             return !self.unverified.is_empty();
         }
@@ -307,6 +325,7 @@ impl MemoryPool {
         };
         let mut reverified_hashes = Vec::with_capacity(candidates.len());
         let mut invalidated = Vec::new();
+        let mut capacity_evicted = Vec::new();
 
         for (idx, mut item) in candidates.into_iter().enumerate() {
             if let Some(budget) = time_budget
@@ -367,8 +386,7 @@ impl MemoryPool {
             // enforced between transactions at the top of the loop, whereas a
             // truncated witness deadline would falsely evict valid custom-witness
             // transactions as `NoLongerValid`.
-            let per_tx_deadline =
-                std::time::Instant::now() + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
+            let per_tx_deadline = std::time::Instant::now() + witness_budget;
             let witness_deadline = Some(per_tx_deadline);
             let verify_result = if conflicts.is_empty() {
                 validation_cache.verify_state_dependent_preverified_refs_with_deadline(
@@ -412,7 +430,13 @@ impl MemoryPool {
                 reverified_hashes.push(hash);
             } else {
                 let _ = self.try_remove_unverified(hash);
-                invalidated.push(Arc::unwrap_or_clone(item.transaction));
+                // A host deadline makes no judgement on the witness. Free the
+                // slot so the idle loop cannot keep retrying the same work.
+                if verify_result == VerifyResult::LocalFailure {
+                    capacity_evicted.push(Arc::unwrap_or_clone(item.transaction));
+                } else {
+                    invalidated.push(Arc::unwrap_or_clone(item.transaction));
+                }
             }
         }
 
@@ -447,30 +471,26 @@ impl MemoryPool {
             }
         }
 
-        if !invalidated.is_empty()
-            && let Some(handler) = &self.transaction_removed
-        {
-            handler(
-                self,
-                &TransactionRemovedEventArgs {
-                    transactions: invalidated,
-                    reason: TransactionRemovalReason::NoLongerValid,
-                },
-            );
-        }
+        self.emit_removed(capacity_evicted, TransactionRemovalReason::CapacityExceeded);
+        self.emit_removed(invalidated, TransactionRemovalReason::NoLongerValid);
 
         !self.unverified.is_empty()
     }
 
     pub(super) fn try_remove_verified(&mut self, hash: UInt256) -> Option<PoolItem> {
+        let item = self.detach_verified(hash)?;
+        #[cfg(feature = "quarantine")]
+        self.remove_quarantine_state(&hash);
+        Some(item)
+    }
+
+    fn detach_verified(&mut self, hash: UInt256) -> Option<PoolItem> {
         let item = self.verified.remove(&hash)?;
         self.witness_tickets.remove(&hash);
         self.sub_sender_count(&item.transaction);
         self.verification_context
             .remove_transaction(&item.transaction);
         self.unregister_conflicts(&hash, &item.transaction);
-        #[cfg(feature = "quarantine")]
-        self.remove_quarantine_state(&hash);
         Some(item)
     }
 
@@ -496,6 +516,70 @@ impl MemoryPool {
                 },
             );
         }
+    }
+
+    /// Place an exact-hash hold and remove the transaction under one pool lock.
+    /// A full review queue or missing transaction leaves the pool untouched.
+    pub fn hold_transaction(
+        &mut self,
+        hash: &UInt256,
+        note: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<OperatorHold, &'static str> {
+        self.hold_transaction_inner(hash, note, HoldDuration::Timed(ttl_ms), now_ms)
+    }
+
+    /// Hold a pooled transaction until confirmation or its own ValidUntilBlock.
+    /// Pass the canonical local height while holding the pool lock. No height
+    /// supplied by the operator is used to set the deadline.
+    pub fn hold_transaction_until_expiry(
+        &mut self,
+        hash: &UInt256,
+        note: &str,
+        current_height: u32,
+        now_ms: u64,
+    ) -> Result<OperatorHold, &'static str> {
+        self.hold_transaction_inner(
+            hash,
+            note,
+            HoldDuration::UntilExpiry { current_height },
+            now_ms,
+        )
+    }
+
+    fn hold_transaction_inner(
+        &mut self,
+        hash: &UInt256,
+        note: &str,
+        duration: HoldDuration,
+        now_ms: u64,
+    ) -> Result<OperatorHold, &'static str> {
+        let (transaction, verified) = self
+            .try_get_with_verified(hash)
+            .ok_or("transaction has left the memory pool")?;
+        let firewall = Arc::clone(self.tx_firewall.as_ref().ok_or("no firewall configured")?);
+        let hold = firewall.install_hold(transaction, verified, note, duration, now_ms)?;
+        let removed = if verified {
+            self.detach_verified(*hash)
+        } else {
+            self.detach_unverified(*hash)
+        };
+        let Some(item) = removed else {
+            firewall.take_hold(hash, hold.id, now_ms);
+            return Err("transaction has left the memory pool");
+        };
+        // Keep any live automatic quarantine at its original deadline. An
+        // early manual release must not restore local proposal eligibility.
+        #[cfg(feature = "quarantine")]
+        if !self.is_quarantined(hash, now_ms) {
+            self.remove_quarantine_state(hash);
+        }
+        self.emit_removed(
+            vec![Arc::unwrap_or_clone(item.transaction)],
+            TransactionRemovalReason::NoLongerValid,
+        );
+        Ok(hold)
     }
 
     /// Actively evicts a transaction by hash from either `verified` or `unverified`
@@ -608,11 +692,16 @@ impl MemoryPool {
     }
 
     fn try_remove_unverified(&mut self, hash: UInt256) -> Option<PoolItem> {
+        let item = self.detach_unverified(hash)?;
+        #[cfg(feature = "quarantine")]
+        self.remove_quarantine_state(&hash);
+        Some(item)
+    }
+
+    fn detach_unverified(&mut self, hash: UInt256) -> Option<PoolItem> {
         let item = self.unverified.remove(&hash)?;
         self.sub_sender_count(&item.transaction);
         self.unregister_unverified_conflicts(&hash, &item.transaction);
-        #[cfg(feature = "quarantine")]
-        self.remove_quarantine_state(&hash);
         Some(item)
     }
 

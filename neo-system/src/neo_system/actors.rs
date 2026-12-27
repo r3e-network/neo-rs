@@ -135,6 +135,76 @@ impl TransactionRouterHandle {
     }
 }
 
+impl super::core::NeoSystem {
+    /// Release only the reviewed operator hold, then return the ordinary admission
+    /// result asynchronously. Reserve space first so a busy router cannot lose a
+    /// hold. No direct relay, preverified shortcut or bypass of other policies.
+    pub fn release_held_transaction(
+        &self,
+        hash: &neo_primitives::UInt256,
+        id: u64,
+    ) -> Result<tokio::sync::oneshot::Receiver<neo_execution::ledger::RelayOutcome>, &'static str>
+    {
+        self.local_recheck(|| {
+            self.tx_firewall()
+                .take_hold(hash, id, neo_primitives::time_provider::unix_millis())
+                .map(|hold| hold.transaction)
+                .ok_or("the reviewed hold has expired or changed")
+        })
+    }
+
+    /// Ask for fresh admission of one pending transaction. A verified entry
+    /// must never be displaced by a stale review of the unverified queue.
+    /// The caller's final check runs under the pool lock, before eviction.
+    /// It must not block or reacquire that lock.
+    pub fn recheck_unverified_transaction(
+        &self,
+        hash: &neo_primitives::UInt256,
+        check: impl FnOnce(&mut crate::mempool::MemoryPool) -> Result<(), &'static str>,
+    ) -> Result<tokio::sync::oneshot::Receiver<neo_execution::ledger::RelayOutcome>, &'static str>
+    {
+        self.local_recheck(|| {
+            let handle = self.mempool();
+            let mut pool = handle.lock();
+            check(&mut pool)?;
+            let Some((tx, false)) = pool.try_get_with_verified(hash) else {
+                return Err("transaction is no longer pending verification");
+            };
+            #[cfg(feature = "quarantine")]
+            if pool.is_quarantined(hash, neo_primitives::time_provider::unix_millis()) {
+                return Err("review the quarantine first");
+            }
+            if !pool.evict_transaction(
+                hash,
+                neo_primitives::TransactionRemovalReason::NoLongerValid,
+            ) {
+                return Err("transaction left the pool");
+            }
+            Ok(tx)
+        })
+    }
+
+    fn local_recheck(
+        &self,
+        retrieve: impl FnOnce() -> Result<Arc<Transaction>, &'static str>,
+    ) -> Result<tokio::sync::oneshot::Receiver<neo_execution::ledger::RelayOutcome>, &'static str>
+    {
+        let router = self.tx_router_actor();
+        let permit = router
+            .sender
+            .try_reserve()
+            .map_err(|_| "transaction router is busy")?;
+        let transaction = Arc::unwrap_or_clone(retrieve()?);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        permit.send(TransactionRouterEnvelope {
+            transaction,
+            relay: false,
+            reply: Some(RelayReply::Oneshot(sender)),
+        });
+        Ok(receiver)
+    }
+}
+
 async fn run_transaction_router(
     router: TransactionRouter,
     blockchain: BlockchainHandle,
