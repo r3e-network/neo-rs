@@ -179,6 +179,8 @@ cargo build --release --locked -p neo-node --features full,ai-first,tee
 
 #### Simple Usage
 
+The role, devnet, Agent and automatic upgrade commands below require a build of this source tree or a later release that includes them. The pinned `v1.2.0` downloads above predate these commands. Check `neo-node roles`, `neo-node devnet --help` and `neo-node --help` on the installed binary.
+
 Use one launch command at a time. The examples assume `neo-node` is on your `PATH`. For a local build, use `./target/release/neo-node` or `.\target\release\neo-node.exe` in PowerShell.
 
 ```bash
