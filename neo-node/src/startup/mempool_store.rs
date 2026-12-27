@@ -9,7 +9,8 @@
 
 use crate::config::NodeConfig;
 use neo_cryptography::Hex;
-use neo_primitives::codec::{BinaryWriter, Serializable};
+use neo_primitives::UInt256;
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::transaction::Transaction;
 use neo_system::NeoSystem;
 use neo_system::mempool::MemoryPool;
@@ -25,6 +26,25 @@ const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
 const RESTORING_SUFFIX: &str = ".restoring";
 /// Default snapshot filename under persistent MDBX storage when unconfigured.
 const DEFAULT_SNAPSHOT_FILENAME: &str = "mempool.snapshot";
+
+/// A separate non-hex line keeps every transaction readable by old binaries.
+/// A marker applies to the immediately following physical line only.
+const LOCAL_MARKER: &str = "#local-v1";
+
+#[derive(Default)]
+enum SnapshotOrigin {
+    #[default]
+    Unmarked,
+    Local(UInt256),
+    Invalid,
+}
+
+#[derive(Default)]
+struct RestoredPool {
+    restored: usize,
+    skipped: usize,
+    local: Vec<(UInt256, u32)>,
+}
 
 fn restoring_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}{RESTORING_SUFFIX}", path.display()))
@@ -81,7 +101,11 @@ pub(crate) fn restore_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
     let now_ms = neo_primitives::time_provider::unix_millis();
     let current_height = system.current_block_index();
     let mempool = system.mempool();
-    let (restored, skipped) = {
+    let RestoredPool {
+        restored,
+        skipped,
+        local,
+    } = {
         let mut pool = mempool.lock();
         load_reader_with_firewall(
             file.take(MAX_SNAPSHOT_BYTES),
@@ -89,9 +113,16 @@ pub(crate) fn restore_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
             Some(&firewall),
             now_ms,
             current_height,
+            system.settings().network,
         )
     };
     let _ = std::fs::remove_file(&in_flight);
+    // Tracking never admits a transaction or authorizes relay. The broadcast
+    // worker selects only verified entries after the normal pool checks.
+    let tracked = local.len();
+    for (hash, valid_until) in local {
+        system.track_local_transaction(hash, valid_until);
+    }
     if restored > 0 {
         system.schedule_mempool_reverify();
     }
@@ -100,6 +131,7 @@ pub(crate) fn restore_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
         path = %path.display(),
         restored,
         skipped,
+        tracked,
         "mempool snapshot restored into the unverified set"
     );
 }
@@ -111,7 +143,9 @@ pub(crate) fn persist_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
         return;
     };
     let transactions = system.mempool().lock().all_transactions_vec();
-    let bytes = encode(&transactions);
+    let bytes = encode_snapshot(&transactions, system.settings().network, |hash| {
+        system.is_local_transaction_tracked(hash)
+    });
     if let Err(error) = neo_primitives::durable_fs::write_file_durable(&path, &bytes) {
         warn!(
             target: "neo",
@@ -129,7 +163,7 @@ pub(crate) fn persist_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
     );
 }
 
-fn configured_path(node_config: &NodeConfig) -> Option<PathBuf> {
+pub(crate) fn configured_path(node_config: &NodeConfig) -> Option<PathBuf> {
     if let Some(explicit) = node_config
         .mempool
         .as_ref()
@@ -153,9 +187,13 @@ fn configured_path(node_config: &NodeConfig) -> Option<PathBuf> {
     Some(PathBuf::from(dir).join(DEFAULT_SNAPSHOT_FILENAME))
 }
 
-/// One transaction per line, as the hex of its full encoding, so the file can
-/// be inspected with the same tools that read `getrawtransaction`.
-fn encode(transactions: &[Arc<Transaction>]) -> Vec<u8> {
+/// Write each full transaction on its own hex line. For locally submitted
+/// transactions, bind a preceding rebroadcast hint to their network and hash.
+fn encode_snapshot(
+    transactions: &[Arc<Transaction>],
+    network: u32,
+    is_local: impl Fn(&UInt256) -> bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     for transaction in transactions {
         let mut writer = BinaryWriter::new();
@@ -167,34 +205,14 @@ fn encode(transactions: &[Arc<Transaction>]) -> Vec<u8> {
             );
             continue;
         }
+        let hash = transaction.hash();
+        if is_local(&hash) {
+            out.extend_from_slice(format!("{LOCAL_MARKER} {network} {hash}\n").as_bytes());
+        }
         out.extend_from_slice(Hex::encode(writer.into_bytes()).as_bytes());
         out.push(b'\n');
     }
     out
-}
-
-/// Returns `(restored, skipped)`. Reading stops at the first transaction the
-/// full pool refuses, so the rest of the file is left for the next start.
-#[cfg_attr(not(test), allow(dead_code))]
-fn load(bytes: &[u8], pool: &mut MemoryPool) -> (usize, usize) {
-    load_with_firewall(bytes, pool, None, 0, 0)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn load_with_firewall(
-    bytes: &[u8],
-    pool: &mut MemoryPool,
-    firewall: Option<&neo_system::mempool::TxAnomalyFirewall>,
-    now_ms: u64,
-    current_height: u32,
-) -> (usize, usize) {
-    load_reader_with_firewall(
-        std::io::Cursor::new(bytes),
-        pool,
-        firewall,
-        now_ms,
-        current_height,
-    )
 }
 
 fn load_reader_with_firewall<R: Read>(
@@ -203,14 +221,16 @@ fn load_reader_with_firewall<R: Read>(
     firewall: Option<&neo_system::mempool::TxAnomalyFirewall>,
     now_ms: u64,
     current_height: u32,
-) -> (usize, usize) {
+    network: u32,
+) -> RestoredPool {
     use std::io::BufRead;
 
     // A serialized transaction is at most `MAX_TRANSACTION_SIZE` bytes -> 2x hex chars.
     const MAX_HEX_LINE_BYTES: usize = neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE * 2;
     let mut buf_reader = std::io::BufReader::new(reader);
     let mut line_buf: Vec<u8> = Vec::new();
-    let (mut restored, mut skipped) = (0usize, 0usize);
+    let mut result = RestoredPool::default();
+    let mut pending = SnapshotOrigin::Unmarked;
     let mut pool_full = false;
 
     loop {
@@ -221,7 +241,7 @@ fn load_reader_with_firewall<R: Read>(
             let available = match buf_reader.fill_buf() {
                 Ok([]) => break,
                 Ok(b) => b,
-                Err(_) => return (restored, skipped),
+                Err(_) => return result,
             };
             let newline_pos = available.iter().position(|&b| b == b'\n');
             let take = newline_pos.map_or(available.len(), |pos| pos + 1);
@@ -241,34 +261,57 @@ fn load_reader_with_firewall<R: Read>(
         if !oversized && line_buf.is_empty() {
             break;
         }
+        let origin = std::mem::take(&mut pending);
         if oversized {
-            skipped += 1;
+            result.skipped += 1;
             continue;
         }
         let Ok(line_str) = std::str::from_utf8(&line_buf) else {
-            skipped += 1;
+            result.skipped += 1;
             continue;
         };
         let line = line_str.trim();
         if line.is_empty() {
             continue;
         }
-        if pool_full {
-            skipped += 1;
+        if let Some(tag) = line.strip_prefix(LOCAL_MARKER) {
+            if !pool_full {
+                // A damaged or foreign local record must never fall through
+                // to the unmarked legacy path.
+                pending = tag
+                    .strip_prefix(' ')
+                    .and_then(|tag| tag.split_once(' '))
+                    .filter(|(magic, _)| magic.parse::<u32>() == Ok(network))
+                    .and_then(|(_, hash)| hash.parse().ok())
+                    .map_or(SnapshotOrigin::Invalid, SnapshotOrigin::Local);
+            }
             continue;
         }
-        if line.len() > MAX_HEX_LINE_BYTES {
-            skipped += 1;
+        if pool_full || matches!(origin, SnapshotOrigin::Invalid) || line.len() > MAX_HEX_LINE_BYTES
+        {
+            result.skipped += 1;
             continue;
         }
-        let decoded = Hex::decode(line)
-            .ok()
-            .and_then(|raw| Transaction::from_bytes(&raw).ok());
+        let decoded = Hex::decode(line).ok().and_then(|raw| {
+            let mut reader = MemoryReader::new(&raw);
+            let tx = Transaction::deserialize(&mut reader).ok()?;
+            (reader.remaining() == 0).then_some(tx)
+        });
         let Some(transaction) = decoded else {
-            skipped += 1;
+            result.skipped += 1;
             continue;
         };
-        let hash = transaction.hash();
+        let Ok(hash) = transaction.try_hash() else {
+            result.skipped += 1;
+            continue;
+        };
+        let valid_until = transaction.valid_until_block();
+        if let SnapshotOrigin::Local(expected) = origin
+            && (expected != hash || valid_until <= current_height)
+        {
+            result.skipped += 1;
+            continue;
+        }
         let script_hash = neo_system::mempool::script_sha256(transaction.script());
         let _crumb = crate::ops::crash_recovery::BreadcrumbGuard::enter(
             "mempool_restore",
@@ -277,23 +320,26 @@ fn load_reader_with_firewall<R: Read>(
             Some(script_hash),
         );
         if firewall.is_some_and(|fw| fw.check_transaction(&transaction, now_ms).is_some()) {
-            skipped += 1;
+            result.skipped += 1;
             continue;
         }
         if pool.contains_key(&hash) {
-            skipped += 1;
+            result.skipped += 1;
             continue;
         }
         if !pool.insert_unverified(transaction) {
             // Only a full pool refuses a transaction. Count remaining non-empty lines
             // without decoding or allocating per line.
-            skipped += 1;
+            result.skipped += 1;
             pool_full = true;
             continue;
         }
-        restored += 1;
+        if matches!(origin, SnapshotOrigin::Local(_)) {
+            result.local.push((hash, valid_until));
+        }
+        result.restored += 1;
     }
-    (restored, skipped)
+    result
 }
 
 /// Reads the file at `path` when it holds at most `max_bytes`. The size is taken
@@ -348,6 +394,16 @@ mod tests {
     use neo_protocol::ProtocolSettings;
     use neo_protocol::payloads::{Signer, Witness};
 
+    fn encode(transactions: &[Arc<Transaction>]) -> Vec<u8> {
+        encode_snapshot(transactions, 42, |_| false)
+    }
+
+    fn load(bytes: &[u8], pool: &mut MemoryPool) -> (usize, usize) {
+        let result = load_reader_with_firewall(bytes, pool, None, 0, 0, 42);
+        assert!(result.local.is_empty());
+        (result.restored, result.skipped)
+    }
+
     /// Wire-shaped without a signature: one signer and the witness count the
     /// encoding requires. Only the snapshot format is under test here.
     fn transaction(system_fee: i64) -> Transaction {
@@ -394,6 +450,59 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_local_entry_is_tracked_and_it_still_needs_verification() {
+        let sent = Arc::new(transaction(30));
+        let received = Arc::new(transaction(31));
+        let txs = [sent.clone(), received.clone()];
+        let bytes = encode_snapshot(&txs, 42, |hash| hash == &sent.hash());
+        // Older readers skip the non-hex metadata and retain both raw rows.
+        let legacy_rows = bytes
+            .split_inclusive(|&b| b == b'\n')
+            .filter(|line| !line.starts_with(LOCAL_MARKER.as_bytes()))
+            .flatten()
+            .copied()
+            .collect::<Vec<u8>>();
+        assert_eq!(legacy_rows, encode(&txs));
+        let mut pool = pool_with_capacity(2);
+        let result = load_reader_with_firewall(bytes.as_slice(), &mut pool, None, 0, 99, 42);
+        assert_eq!((result.restored, result.skipped), (2, 0));
+        assert_eq!(result.local, vec![(sent.hash(), 100)]);
+        assert_eq!(pool.unverified_count(), 2);
+        assert!(
+            pool.try_get_with_verified(&sent.hash())
+                .is_some_and(|(_, verified)| !verified)
+        );
+        // No implicit promotion of old snapshots to locally submitted status.
+        assert_eq!(load(&legacy_rows, &mut pool_with_capacity(2)), (2, 0));
+    }
+
+    #[test]
+    fn restore_rejects_foreign_expired_and_mismatched_local_rows() {
+        let tx = Arc::new(transaction(30));
+        let bytes = encode_snapshot(std::slice::from_ref(&tx), 42, |_| true);
+        for (network, height) in [(43, 99), (42, 100), (42, 101)] {
+            let mut pool = pool_with_capacity(2);
+            let result =
+                load_reader_with_firewall(bytes.as_slice(), &mut pool, None, 0, height, network);
+            assert_eq!((result.restored, result.skipped), (0, 1));
+            assert!(result.local.is_empty());
+            assert_eq!(pool.count(), 0);
+        }
+        let marker = format!("{LOCAL_MARKER} 42 {}\n", tx.hash());
+        let peer = Arc::new(transaction(31));
+        let mut mismatched = marker.as_bytes().to_owned();
+        mismatched.extend(encode(&[peer, tx.clone()]));
+        let mut pool = pool_with_capacity(2);
+        assert_eq!(load(&mismatched, &mut pool), (1, 1));
+        assert!(pool.try_get(&tx.hash()).is_some());
+        // A broken line also consumes a pending hint.
+        let mut broken = marker.into_bytes();
+        broken.extend_from_slice(b"bad row\n");
+        broken.extend(encode(&[tx]));
+        assert_eq!(load(&broken, &mut pool_with_capacity(2)), (1, 1));
+    }
+
+    #[test]
     fn load_skips_lines_that_are_not_transactions() {
         let tx = transaction(30);
         let mut bytes = b"not hex\n\n".to_vec();
@@ -403,6 +512,79 @@ mod tests {
         let mut pool = pool_with_capacity(100);
         assert_eq!(load(&bytes, &mut pool), (1, 2));
         assert_eq!(pool.unverified_count(), 1);
+    }
+
+    #[test]
+    fn incomplete_snapshot_rows_cannot_grant_rebroadcast_tracking() {
+        use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
+
+        let tx = Arc::new(transaction(30));
+        let raw = encode(std::slice::from_ref(&tx));
+        let marker = format!("#local-v1 42 {}\n", tx.hash());
+        for bytes in [b"".as_slice(), b"#local-v1 42 0x", marker.as_bytes()] {
+            assert_eq!(load(bytes, &mut pool_with_capacity(1)).0, 0);
+        }
+        // Interrupt the reader inside the transaction at its byte limit.
+        let marked = [marker.as_bytes(), &raw].concat();
+        let truncated = marked.as_slice().take((marked.len() - 3) as u64);
+        let mut pool = pool_with_capacity(1);
+        let result = load_reader_with_firewall(truncated, &mut pool, None, 0, 0, 42);
+        assert_eq!((result.restored, result.skipped), (0, 1));
+        assert!(result.local.is_empty());
+        let oversized = vec![b'0'; MAX_TRANSACTION_SIZE * 2 + 17];
+        for invalid in [b"".as_slice(), b"\xff", &oversized] {
+            let bytes = [marker.as_bytes(), invalid, b"\n", &raw].concat();
+            // The following complete legacy row is still a peer transaction.
+            assert_eq!(load(&bytes, &mut pool_with_capacity(1)).0, 1);
+        }
+        assert_eq!(load(&raw[..raw.len() - 1], &mut pool), (1, 0));
+    }
+
+    #[test]
+    fn malformed_local_metadata_and_extra_payload_bytes_reject_the_record() {
+        let tx = Arc::new(transaction(30));
+        let raw = encode(std::slice::from_ref(&tx));
+        for marker in [
+            "#local-v1".to_owned(),
+            "#local-v1 42 0x00".into(),
+            format!("#local-v1 -1 {}", tx.hash()),
+            format!("#local-v1 4294967296 {}", tx.hash()),
+        ] {
+            let bytes = [marker.as_bytes(), b"\n", &raw].concat();
+            assert_eq!(load(&bytes, &mut pool_with_capacity(1)), (0, 1));
+        }
+        let mut padded = encode_snapshot(&[tx], 42, |_| true);
+        padded.pop();
+        padded.extend_from_slice(b"00\n");
+        assert_eq!(load(&padded, &mut pool_with_capacity(1)), (0, 1));
+    }
+
+    #[test]
+    fn duplicate_full_pool_and_firewall_rejections_never_restore_local_status() {
+        use neo_system::mempool::{BlacklistDimension, TxAnomalyFirewall};
+
+        let tx = Arc::new(transaction(30));
+        let local = encode_snapshot(std::slice::from_ref(&tx), 42, |_| true);
+        for first in [tx.clone(), Arc::new(transaction(31))] {
+            let mut bytes = encode(&[first]);
+            bytes.extend_from_slice(&local);
+            assert_eq!(load(&bytes, &mut pool_with_capacity(1)), (1, 1));
+        }
+        let firewall = TxAnomalyFirewall::new();
+        firewall.blacklist(
+            BlacklistDimension::TxHash(tx.hash()),
+            5000,
+            "test",
+            "test",
+            false,
+            0,
+        );
+        let mut pool = pool_with_capacity(1);
+        let result =
+            load_reader_with_firewall(local.as_slice(), &mut pool, Some(&firewall), 1, 0, 42);
+        assert_eq!((result.restored, result.skipped), (0, 1));
+        assert!(result.local.is_empty());
+        assert_eq!(pool.count(), 0);
     }
 
     #[test]
@@ -435,6 +617,24 @@ mod tests {
             read_bounded(&path, 2, "mempool snapshot").is_none(),
             "a file over the cap is not returned"
         );
+    }
+
+    #[test]
+    fn role_preview_reports_effective_snapshot_storage() {
+        let mut cfg = NodeConfig::default();
+        cfg.storage.backend = Some("mdbx".into());
+        cfg.storage.path = Some("data".into());
+        assert_eq!(cfg.role_preview()["mempool_persistence"], true);
+        cfg.mempool = Some(crate::config::MempoolSection {
+            persistence_path: Some("   ".into()),
+            ..Default::default()
+        });
+        assert_eq!(cfg.role_preview()["mempool_persistence"], false);
+        cfg.mempool = None;
+        cfg.storage.backend = Some("memory".into());
+        assert_eq!(cfg.role_preview()["mempool_persistence"], false);
+        cfg.mempool = config(Path::new("explicit.snapshot")).mempool;
+        assert_eq!(cfg.role_preview()["mempool_persistence"], true);
     }
 
     #[test]

@@ -7,6 +7,36 @@ fn write_profile(dir: &std::path::Path, text: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn redacts_provider_aliases_and_nested_credentials_but_keeps_public_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("alias.toml");
+    std::fs::write(
+        &path,
+        r#"
+[p2p]
+seed_nodes = ["127.0.0.1:10433"]
+[provider]
+AccessKey = "test-access-value"
+connection-string = "test-database-value"
+SigningKey = "test-signing-value"
+EpochKey = "test-epoch-value"
+public_key_hex = "public-id"
+endpoints = ["https://example.org/?k=test-query-value"]
+[provider.credentials]
+value = "test-credential-value"
+[[provider.tokens]]
+value = "test-token-value"
+"#,
+    )
+    .unwrap();
+    let view = load_config_view(&path).unwrap();
+    for output in [view.raw_masked, serde_json::to_string(&view.tree).unwrap()] {
+        assert!(!output.contains("test-"));
+        assert!(output.contains("public-id") && output.contains("127.0.0.1:10433"));
+    }
+}
+
+#[test]
 fn secret_keys_are_masked_in_view() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = write_profile(
@@ -21,6 +51,41 @@ fn secret_keys_are_masked_in_view() {
     assert_eq!(rpc["port"]["value"], 10332);
     assert!(view.raw_masked.contains("********"));
     assert!(!view.raw_masked.contains("hunter2"));
+}
+
+#[test]
+fn browser_integers_preserve_float_settings_and_comments_without_rounding_large_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = "[rpc]\n# execution limit\nmax_gas_invoke=50.0 # GAS\nport = 10332\n";
+    let path = write_profile(dir.path(), original);
+    let change = |key: &str, value| {
+        apply_config_changes(
+            &path,
+            &[ConfigChange {
+                table: "rpc".into(),
+                key: key.into(),
+                value,
+            }],
+            None,
+        )
+    };
+    for value in [
+        serde_json::json!(9_007_199_254_740_992_i64),
+        serde_json::json!(-9_007_199_254_740_992_i64),
+        serde_json::json!(u64::MAX),
+    ] {
+        assert!(change("max_gas_invoke", value).is_err());
+    }
+    assert!(change("port", serde_json::json!(10332.1)).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert!(!path.with_extension("toml.bak").exists());
+    for value in [60, 0, 9_007_199_254_740_991_i64] {
+        change("max_gas_invoke", serde_json::json!(value)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc: toml_edit::DocumentMut = text.parse().unwrap();
+        assert!(text.contains("# execution limit\nmax_gas_invoke=") && text.contains(" # GAS"));
+        assert_eq!(doc["rpc"]["max_gas_invoke"].as_float(), Some(value as f64));
+    }
 }
 
 #[test]
@@ -372,7 +437,11 @@ fn apply_leaves_no_temp_file_behind() {
 
     // Distinct temp names per write: concurrent edits cannot truncate
     // each other's staging file.
-    assert_ne!(sibling_temp_path(&path), sibling_temp_path(&path));
+    let first = prepare_file(&path, "first").unwrap();
+    let second = prepare_file(&path, "second").unwrap();
+    assert_ne!(first.path(), second.path());
+    assert_eq!(std::fs::read_to_string(first.path()).unwrap(), "first");
+    assert_eq!(std::fs::read_to_string(second.path()).unwrap(), "second");
 }
 
 #[cfg(unix)]

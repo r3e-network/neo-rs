@@ -25,18 +25,24 @@ mod keystore;
 mod mcp_stdio;
 mod ops;
 mod startup;
+mod state_validator;
 mod sync;
 #[cfg(test)]
 mod test_support;
 
 use anyhow::Result;
-use clap::Parser;
 use cli::NodeCli;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
+    // A Windows service must register its dispatcher on the process main
+    // thread. All node work still runs in the normal child process.
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__service-host")) {
+        return ops::service::dispatch_windows();
+    }
     // Run CLI parsing and Tokio bootstrap on a thread with an explicit 8 MiB
     // stack so unoptimized Windows debug builds (1 MiB default OS main stack)
     // never overflow inside clap's generated parser or startup state machine.
@@ -49,18 +55,30 @@ fn main() -> Result<()> {
 }
 
 fn run_main() -> Result<()> {
-    let mut cli = NodeCli::parse();
-    cli.normalize_subcommand();
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--docker-defaults")) {
+        println!("{}", config::docker::docker_defaults(args)?);
+        return Ok(());
+    }
+    let cli = NodeCli::parse_startup_from(std::env::args_os()).unwrap_or_else(|e| e.exit());
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    if let Some(command) = cli.agent_command {
+        return command.execute();
+    }
+    if let Some(command) = cli.service_command {
+        return ops::service::execute(command);
+    }
     if let Some(command) = cli.ncsp_command.as_ref() {
         return sync::ncsp::signing_command::run_ncsp_signing_command(command);
     }
     if let Some(command) = cli.upgrade_command.as_ref() {
         return ops::upgrade::run_upgrade_command(command);
     }
-    if ops::supervisor::should_run_supervisor(cli.supervise) {
+    if cli.devnet.is_none() && ops::supervisor::should_run_supervisor(cli.supervise) {
         let upgrade_dir = ops::upgrade::resolve_upgrade_dir(cli.upgrade_dir.as_deref(), None);
         let code = ops::supervisor::run_process_supervisor(
             cli.max_crash_restarts,
+            cli.autoupgrade,
             Some(&upgrade_dir),
             cli.shutdown_drain_secs,
         )?;
@@ -71,7 +89,11 @@ fn run_main() -> Result<()> {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(num_cpus::get().max(4))
+        .worker_threads(if cli.devnet_member || cli.devnet.is_some() {
+            4
+        } else {
+            num_cpus::get().max(4)
+        })
         .max_blocking_threads(512)
         .global_queue_interval(61)
         .enable_all()
@@ -79,8 +101,18 @@ fn run_main() -> Result<()> {
         .thread_stack_size(4 * 1024 * 1024)
         .build()?;
 
+    if cli.devnet.is_some() {
+        return rt.block_on(rt.spawn(ops::devnet::run(cli)))?;
+    }
+    let auto_child = cli.autoupgrade && cli.supervise;
     let handle = rt.spawn(async move { startup::run(cli).await });
-    let outcome = rt.block_on(handle)??;
+    let outcome = match rt.block_on(handle)? {
+        Err(error) if auto_child && error.is::<clap::Error>() => {
+            eprintln!("{error}");
+            std::process::exit(ops::supervisor::EXIT_CODE_NO_RETRY);
+        }
+        result => result?,
+    };
     if outcome == startup::StartupOutcome::UpgradeSwap {
         std::process::exit(ops::supervisor::EXIT_CODE_UPGRADE_SWAP);
     }
@@ -97,36 +129,41 @@ mod tests {
     use neo_wallets::{Wallet as CoreWallet, WalletProvider};
     use std::any::Any;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(feature = "tee")]
     use tempfile::NamedTempFile;
 
     #[derive(Default)]
     struct WalletChangeProbe {
-        changes: AtomicUsize,
+        has_wallet: AtomicBool,
     }
 
     impl WalletChangedHandler for WalletChangeProbe {
-        fn wallet_provider_wallet_changed_handler(&self, _wallet: Option<Arc<dyn CoreWallet>>) {
-            self.changes.fetch_add(1, Ordering::SeqCst);
+        fn wallet_provider_wallet_changed_handler(&self, wallet: Option<Arc<dyn CoreWallet>>) {
+            self.has_wallet.store(wallet.is_some(), Ordering::SeqCst);
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn setup_wallet_provider_works_without_rpc_server() {
         let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
+        let provider = Arc::new(crate::keystore::wallet_provider::NodeWalletProvider::new());
+        let wallet = neo_wallets::Nep6Wallet::create(
+            Some("startup".into()),
+            None,
+            Arc::new(system.settings().clone()),
+        );
+        provider.set_wallet(Some(Arc::new(wallet)));
+        crate::startup::services::setup_wallet_provider(&None, &system, &provider)
+            .expect("setup provider");
         let probe = Arc::new(WalletChangeProbe::default());
         system
             .register_wallet_changed_handler(probe.clone())
             .expect("register probe");
 
-        let provider = crate::startup::services::setup_wallet_provider(&None, &system, true)
-            .expect("setup provider");
-
-        assert!(provider.is_some());
         assert!(
-            probe.changes.load(Ordering::SeqCst) >= 1,
-            "wallet change probe should observe provider attachment"
+            probe.has_wallet.load(Ordering::SeqCst),
+            "a new role handler must immediately observe the loaded wallet"
         );
 
         system.shutdown().await.expect("shutdown");
@@ -144,9 +181,7 @@ mod tests {
         node_config.unlock_wallet.password = Some("password".to_string().into());
 
         let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
-        let provider = crate::startup::services::setup_wallet_provider(&None, &system, true)
-            .expect("setup provider")
-            .expect("provider");
+        let provider = Arc::new(crate::keystore::wallet_provider::NodeWalletProvider::new());
 
         let err = crate::startup::services::maybe_open_wallet(
             &cli,

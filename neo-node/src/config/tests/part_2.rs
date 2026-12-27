@@ -187,6 +187,24 @@ fn dockerfiles_copy_every_workspace_member() {
 }
 
 #[test]
+fn docker_builders_copy_embedded_templates_before_cargo_build() {
+    for path in ["Dockerfile", "deployment/mainnet/Dockerfile"] {
+        let contents = read_workspace_file(path);
+        let (inputs, _) = contents.split_once("RUN cargo build").expect("build step");
+        for template in [
+            "config/config.example.toml",
+            "deployment/neofs/neofs-storage.toml",
+        ] {
+            let copy = format!("COPY {template} ./{template}");
+            assert!(
+                inputs.lines().any(|line| line.trim() == copy),
+                "{path} must copy {template} into the builder"
+            );
+        }
+    }
+}
+
+#[test]
 fn dockerfiles_match_the_pinned_toolchain() {
     let channel = read_workspace_file("rust-toolchain.toml")
         .lines()
@@ -274,12 +292,16 @@ fn validate_config_refuses_non_loopback_rpc_without_auth() {
     crate::startup::validate_node_config(&cfg, None, None, &settings, false)
         .expect("loopback RPC without auth is allowed");
 
-    // Non-loopback is allowed once both credentials are present (auth auto-enables).
+    // Credentials alone enable HTTP Basic auth, including on unnamed nodes.
     cfg.rpc.bind_address = Some("0.0.0.0".to_string());
     cfg.rpc.rpc_user = Some("neo".to_string().into());
     cfg.rpc.rpc_pass = Some("s3cret-rpc-pass".to_string().into());
+    let err = crate::startup::validate_node_config(&cfg, None, None, &settings, false)
+        .expect_err("remote credentials require TLS");
+    assert!(err.to_string().contains("--rpc-tls-cert"));
+    cfg.rpc.tls_cert_file = Some("not-read-by-profile-validation.pem".into());
     crate::startup::validate_node_config(&cfg, None, None, &settings, false)
-        .expect("non-loopback with credentials must validate");
+        .expect("structural validation does not load the private key");
 
     // Rate limiting must stay on for non-loopback binds.
     cfg.rpc.max_requests_per_second = Some(0);
@@ -292,6 +314,75 @@ fn validate_config_refuses_non_loopback_rpc_without_auth() {
 }
 
 #[test]
+fn rpc_transport_handles_legacy_fields_loopback_and_disabled_rpc() {
+    let mut cfg: NodeConfig = toml::from_str(
+        r#"[rpc]
+        Enabled = true
+        RpcUser = "example-client"
+        RpcPass = "example-password"
+        AuthEnabled = false
+        SslCert = "  "
+        TrustedAuthorities = ["client-ca.pem"]"#,
+    )
+    .unwrap();
+    let settings = ProtocolSettings::default();
+    let validate = |node: &NodeConfig| {
+        crate::startup::validate_node_config(node, None, None, &settings, false)
+    };
+    for bind in ["127.0.0.2", "::1", " [::1] "] {
+        cfg.rpc.bind_address = Some(bind.into());
+        validate(&cfg).expect("loopback does not require TLS");
+    }
+    for bind in [
+        "0.0.0.0",
+        "192.0.2.10",
+        "[::]",
+        "2001:db8::1",
+        "::ffff:127.0.0.1",
+    ] {
+        cfg.rpc.bind_address = Some(bind.into());
+        let err = validate(&cfg).expect_err("a client CA alone does not enable server TLS");
+        let message = err.to_string();
+        assert!(message.contains("--rpc-tls-cert") && message.contains("rpc.tls_cert_file"));
+        assert!(!message.contains("example-client") && !message.contains("example-password"));
+    }
+    cfg.rpc.enabled = false;
+    validate(&cfg).expect("a disabled listener does not require TLS");
+}
+
+#[test]
+fn rpc_transport_checks_exchange_file_credentials_after_cli_overrides() {
+    let password = tempfile::NamedTempFile::new().unwrap();
+    fs::write(password.path(), "fixture-file-password\n").unwrap();
+    let mut cli = crate::cli::NodeCli::parse_service_args(&[
+        "--role".into(),
+        "exchange".into(),
+        "--rpc-bind".into(),
+        "[::]".into(),
+        "--rpc-user".into(),
+        "fixture-user".into(),
+        "--rpc-pass-file".into(),
+        password.path().to_str().unwrap().into(),
+    ])
+    .unwrap();
+    // Never consult the host's systemd credential directory for a TLS password.
+    cli.rpc_tls_cert_password = Some(String::new());
+    let mut cfg = NodeConfig::parse_deployment("", None, cli.role).unwrap();
+    crate::startup::cli::apply_deployment_overrides(&mut cli, &mut cfg).unwrap();
+    crate::startup::cli::apply_rpc_secret_files(&cli, &mut cfg).unwrap();
+    let err = crate::startup::validate_node_config(
+        &cfg,
+        cfg.storage.path.as_deref(),
+        cfg.storage_backend(),
+        &cfg.protocol_settings(),
+        true,
+    )
+    .expect_err("exchange credentials from a file still require TLS");
+    assert!(err.to_string().contains("--rpc-tls-cert"), "{err}");
+    assert!(!err.to_string().contains("fixture-"));
+}
+
+#[test]
 fn validate_node_config_with_wallet_accepts_cli_wallet_for_consensus_autostart() {
     let settings = neo_protocol::ProtocolSettings::default();
     let cfg: NodeConfig =
@@ -301,8 +392,10 @@ fn validate_node_config_with_wallet_accepts_cli_wallet_for_consensus_autostart()
         crate::startup::validate_node_config(&cfg, None, None, &settings, false).is_err(),
         "consensus auto-start without UnlockWallet path or CLI wallet flags must fail"
     );
-    crate::startup::validate_node_config_with_wallet(&cfg, None, None, &settings, false, true)
-        .expect("CLI --wallet / --hsm / --tee must satisfy consensus auto-start validation");
+    crate::startup::validate_node_config_with_wallet(
+        &cfg, None, None, &settings, false, true, None,
+    )
+    .expect("CLI --wallet / --hsm / --tee must satisfy consensus auto-start validation");
 }
 
 #[test]
@@ -329,6 +422,7 @@ fn disabled_dbft_or_oracle_autostart_passes_while_enabled_consensus_checks_walle
         &settings,
         false,
         true,
+        None,
     )
     .expect("CLI wallet satisfies [consensus] auto_start");
 }

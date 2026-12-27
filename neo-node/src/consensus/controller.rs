@@ -15,10 +15,13 @@ use tracing::warn;
 struct RunningConsensus {
     cancel: CancellationToken,
     task: JoinHandle<()>,
+    round: Arc<Mutex<DbftRound>>,
 }
 
 pub(crate) struct DbftConsensusController {
-    system: Arc<neo_system::NeoSystem>,
+    // The node owns the controller. Only a live consensus actor owns a
+    // reference back to the node, released when stop_async joins the task.
+    system: std::sync::Weak<neo_system::NeoSystem>,
     settings: DbftSettings,
     signer: Arc<dyn ConsensusSigner>,
     running: Mutex<Option<RunningConsensus>>,
@@ -43,7 +46,7 @@ impl DbftConsensusController {
         }
         install_mempool_filter(&system, settings.max_block_system_fee);
         Self {
-            system,
+            system: Arc::downgrade(&system),
             settings,
             signer,
             running: Mutex::new(None),
@@ -53,7 +56,10 @@ impl DbftConsensusController {
 
     pub(crate) fn start(&self) -> bool {
         let mut guard = self.running.lock();
-        if guard.is_some() {
+        if guard
+            .as_ref()
+            .is_some_and(|running| !running.task.is_finished())
+        {
             return false;
         }
 
@@ -65,15 +71,23 @@ impl DbftConsensusController {
             return false;
         };
 
+        let Some(system) = self.system.upgrade() else {
+            return false;
+        };
         let actor = ConsensusActor::new_with_signer(
-            self.system.clone(),
+            system,
             self.settings.clone(),
             Arc::clone(&self.signer),
         );
         let cancel = CancellationToken::new();
         let manual_start = !self.settings.auto_start;
+        let round = Arc::clone(&actor.round);
         let task = handle.spawn(actor.run(cancel.child_token(), manual_start));
-        *guard = Some(RunningConsensus { cancel, task });
+        *guard = Some(RunningConsensus {
+            cancel,
+            task,
+            round,
+        });
         true
     }
 
@@ -106,7 +120,33 @@ impl DbftConsensusController {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.running.lock().is_some()
+        self.running
+            .lock()
+            .as_ref()
+            .is_some_and(|r| !r.task.is_finished())
+    }
+
+    /// Resolve the same seat as the actor without asking the signer to sign.
+    #[cfg(feature = "admin")]
+    pub(crate) fn selected_validator(&self, election: &Election) -> Option<usize> {
+        find_signing_key_for_signer(self.signer.as_ref(), &election.validators).map(usize::from)
+    }
+
+    /// None means stopped. A live task's decision is usable only for the
+    /// election observed by the caller, and only while that tip is current.
+    pub(crate) fn round_at(&self, committed: u32) -> Option<DbftRound> {
+        let shared = {
+            let running = self.running.lock();
+            let actor = running.as_ref().filter(|r| !r.task.is_finished())?;
+            Arc::clone(&actor.round)
+        };
+        let round = *shared.lock();
+        let system = self.system.upgrade()?;
+        if !round.matches_committed_height(committed) || !signing_tip_is_current(&system, committed)
+        {
+            return Some(DbftRound::Waiting);
+        }
+        Some(round)
     }
 }
 
@@ -184,7 +224,8 @@ pub(super) fn run_blocking_wait<T>(f: impl FnOnce() -> T) -> T {
 /// `multi_thread` or `current_thread` caller runtimes.
 pub(super) struct UnifiedConsensusSigner {
     network: u32,
-    key_resolver: Arc<neo_keystore::signing::SigningKeyResolver>,
+    runtime: Arc<crate::keystore::signing_provider::NodeSignerRuntime>,
+    check_local_binding: bool,
     policy_version: String,
     tx: std::sync::mpsc::Sender<UnifiedSignJob>,
 }
@@ -198,7 +239,8 @@ struct UnifiedSignJob {
 impl UnifiedConsensusSigner {
     pub(super) fn new(
         network: u32,
-        runtime: &crate::keystore::signing_provider::NodeSignerRuntime,
+        runtime: &Arc<crate::keystore::signing_provider::NodeSignerRuntime>,
+        check_local_binding: bool,
     ) -> anyhow::Result<Self> {
         let client = runtime
             .trusted_client(
@@ -207,7 +249,6 @@ impl UnifiedConsensusSigner {
                 "sign:consensus",
             )
             .map_err(|err| anyhow::anyhow!(err.to_string()))?;
-        let key_resolver = runtime.key_resolver();
         let policy_version = runtime.policy_version().to_string();
         let (tx, rx) = std::sync::mpsc::channel::<UnifiedSignJob>();
         std::thread::Builder::new()
@@ -234,7 +275,8 @@ impl UnifiedConsensusSigner {
             .map_err(|err| anyhow::anyhow!("failed to spawn consensus signer thread: {err}"))?;
         Ok(Self {
             network,
-            key_resolver,
+            runtime: Arc::clone(runtime),
+            check_local_binding,
             policy_version,
             tx,
         })
@@ -255,12 +297,13 @@ impl UnifiedConsensusSigner {
 
 impl ConsensusSigner for UnifiedConsensusSigner {
     fn can_sign(&self, script_hash: &UInt160) -> bool {
-        self.key_resolver
+        self.runtime
+            .key_resolver()
             .resolve(
                 &script_hash.to_string(),
                 &neo_keystore::signing::SignPurpose::Consensus,
             )
-            .is_ok()
+            .is_ok_and(|key| !self.check_local_binding || self.runtime.local_key_available(&key))
     }
 
     fn sign(
@@ -274,7 +317,7 @@ impl ConsensusSigner for UnifiedConsensusSigner {
         };
         let account = script_hash.to_string();
         let key_ref = self
-            .key_resolver
+            .runtime.key_resolver()
             .resolve(&account, &SignPurpose::Consensus)
             .map_err(|err| {
                 neo_consensus::ConsensusError::state_error(format!(

@@ -49,22 +49,26 @@ enum SecureSignJob {
 
 type SignReply = std::sync::mpsc::Sender<ConsensusResult<Vec<u8>>>;
 
+pub(crate) fn remote_signer_key(section: &DbftRemoteSignerSection) -> anyhow::Result<ECPoint> {
+    let pk_hex = section
+        .public_key
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| section.public_key.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| section.public_key.trim());
+    let pk_bytes = Hex::decode(pk_hex)
+        .map_err(|e| anyhow::anyhow!("dbft.remote_signer.public_key hex invalid: {e}"))?;
+    let point = ECPoint::new(ECCurve::Secp256r1, pk_bytes)
+        .map_err(|e| anyhow::anyhow!("dbft.remote_signer.public_key invalid P-256 point: {e}"))?;
+    Ok(point)
+}
+
 impl SecureSignGrpcConsensusSigner {
     pub(super) fn new(network: u32, section: &DbftRemoteSignerSection) -> anyhow::Result<Self> {
         if section.endpoint.trim().is_empty() {
             anyhow::bail!("dbft.remote_signer.endpoint must not be empty");
         }
-        let pk_hex = section
-            .public_key
-            .trim()
-            .strip_prefix("0x")
-            .or_else(|| section.public_key.trim().strip_prefix("0X"))
-            .unwrap_or_else(|| section.public_key.trim());
-        let pk_bytes = Hex::decode(pk_hex)
-            .map_err(|e| anyhow::anyhow!("dbft.remote_signer.public_key hex invalid: {e}"))?;
-        let point = ECPoint::new(ECCurve::Secp256r1, pk_bytes).map_err(|e| {
-            anyhow::anyhow!("dbft.remote_signer.public_key invalid P-256 point: {e}")
-        })?;
+        let point = remote_signer_key(section)?;
         // Normalize to 33-byte compressed SEC1 (matches SecureSign `PublicKey.Bytes()`).
         let compressed_pk = point.to_bytes();
         let script_hash = Contract::create_signature_contract(point).script_hash();

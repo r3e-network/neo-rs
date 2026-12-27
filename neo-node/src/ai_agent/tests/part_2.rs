@@ -383,10 +383,19 @@ async fn deterministic_transaction_evidence_quarantines_and_audits_binding() {
     system.shutdown().await.expect("shutdown");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn increase_sampling_reschedules_real_sampler() {
     let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system");
-    let runtime = AiAgentRuntime::new(&section("sampling"), system.clone()).expect("runtime");
+    let runtime = AiAgentRuntime::with_audit(
+        &section("sampling"),
+        system.clone(),
+        Arc::new(MemoryAuditLog::default()),
+    )
+    .expect("runtime");
+    let ticks = || runtime.inner.sampling_ticks.load(Ordering::Relaxed);
+    // Let the sampler arm its original 200 ms timer before changing the interval.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(ticks(), 0);
     let record = deterministic_record(&runtime, "sampling-rule", None, unix_time_ms());
     runtime.inner.registry.lock().insert(record.clone());
     assert_eq!(
@@ -399,8 +408,12 @@ async fn increase_sampling_reschedules_real_sampler() {
         runtime.inner.sampling_interval_ms.load(Ordering::Acquire),
         100
     );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert!(runtime.inner.sampling_ticks.load(Ordering::Relaxed) >= 2);
+    // The first tick must precede the old deadline, and the next tick must
+    // also use the shorter period. No wall-clock scheduling margin is needed.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(ticks(), 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(ticks(), 2);
     system.shutdown().await.expect("shutdown");
 }
 

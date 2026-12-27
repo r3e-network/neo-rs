@@ -16,7 +16,11 @@ use neo_protocol::payloads::{Block, Extensible, Header, Transaction};
 use rand::{RngCore, rngs::OsRng};
 use std::collections::HashMap;
 
+#[cfg(feature = "admin")]
+mod console;
 mod context_model;
+#[cfg(feature = "admin")]
+mod council;
 use context_model::ParsedContractContext;
 const HEADER_UNSIGNED_WIRE_SIZE: usize = 109;
 const EXTENSIBLE_TYPE_NAME: &str = "Neo.Network.P2P.Payloads.ExtensiblePayload";

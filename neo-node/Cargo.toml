@@ -19,10 +19,10 @@ path = "src/main.rs"
 
 [features]
 # Persistent MDBX + StaticFiles storage is enabled by default so bare
-# `cargo build --release` produces a runnable full node. Optional surfaces
-# (`admin`, `neofs-sync`, `sqlite-wallet`, `exex-wasm`) stay opt-in.
-default = ["mdbx"]
-full = ["mdbx", "neofs-sync", "sqlite-wallet"]
+# `cargo build --release` produces a runnable full node. The console and
+# independent Agent listener only start with --web and --agent respectively.
+default = ["mdbx", "admin", "mcp"]
+full = ["mdbx", "admin", "mcp", "neofs-sync", "sqlite-wallet"]
 mdbx = ["neo-storage/mdbx"]
 sqlite-wallet = ["neo-wallets/sqlite"]
 exex-wasm = ["neo-system/exex-wasm"]

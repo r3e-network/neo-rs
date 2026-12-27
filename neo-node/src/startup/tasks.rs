@@ -126,6 +126,18 @@ impl TaskHealthRegistry {
         *self.on_fatal.lock() = Some(cb);
     }
 
+    /// Fixed-size progress for a known task, without names or error messages.
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    pub(crate) fn task_progress(&self, name: &str) -> Option<(TaskState, u64, u64)> {
+        let entries = self.entries.lock();
+        let task = entries.get(name)?;
+        Some((
+            task.state,
+            task.restarts.load(Ordering::Acquire),
+            task.last_heartbeat_ms.load(Ordering::Acquire),
+        ))
+    }
+
     /// Returns a snapshot of every registered background task.
     pub(crate) fn snapshot(&self) -> Vec<TaskSupervisorStatus> {
         self.entries

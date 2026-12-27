@@ -112,7 +112,7 @@ fn main_layer(
 pub(crate) struct LogRotation {
     /// Bytes a log file may reach before it is moved aside. `None`: no limit.
     pub max_bytes: Option<u64>,
-    /// Log files kept besides the current one. `0`: any number.
+    /// Numbered archives to retain. 0 preserves existing files, 1 discards the old log.
     pub keep_files: u32,
 }
 
@@ -215,9 +215,8 @@ fn log_file_path(configured: &str) -> PathBuf {
 /// there to `.2` and so on, and the files beyond `keep_files` are deleted. The
 /// newest log is always at the configured path.
 ///
-/// A rotation that fails (a reader holds the file on Windows, a full disk)
-/// loses no line: the log goes on being written to the current file, and the
-/// rotation is tried again a minute later.
+/// A failed rename backs off for a minute. The writer continues appending
+/// while the active file is writable. Write errors still reach the caller.
 #[derive(Debug)]
 struct RotatingLogFile {
     path: PathBuf,
@@ -303,11 +302,25 @@ fn append_to(path: &Path) -> io::Result<(File, u64)> {
     Ok((file, written))
 }
 
+/// Only plain files belong to the rotation. Avoid moving a directory or
+/// following a link if the operator uses one of the archive names.
+fn archive_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("not a regular log archive: {}", path.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Moves `path` to `<path>.1`, the file there to `<path>.2`, and so on.
 ///
 /// `keep_files` is how many files besides `path` are kept: the move to
 /// `<path>.<keep_files>` replaces the file of that name, which drops the
-/// oldest log. `0` keeps any number, `1` keeps none: the log is deleted.
+/// oldest log. `0` preserves existing archives, `1` discards the old log.
 fn move_aside(path: &Path, keep_files: u32) -> io::Result<()> {
     let numbered = |index: u32| {
         let mut name = path.as_os_str().to_os_string();
@@ -317,31 +330,53 @@ fn move_aside(path: &Path, keep_files: u32) -> io::Result<()> {
     match keep_files {
         0 => {
             const MAX_UNLIMITED_ROTATIONS: u32 = 100_000;
-            let mut index: u32 = 1;
-            while index < MAX_UNLIMITED_ROTATIONS && numbered(index).exists() {
-                let Some(next) = index.checked_add(1) else {
-                    break;
-                };
-                index = next;
+            for index in 1..=MAX_UNLIMITED_ROTATIONS {
+                let slot = numbered(index);
+                if !archive_exists(&slot)? {
+                    return fs::rename(path, slot);
+                }
             }
-            fs::rename(path, numbered(index))
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "no vacant log archive slot",
+            ))
         }
         1 => fs::remove_file(path),
         _ => {
-            // Rename the active log to a staging sibling FIRST so a failed
-            // rename (e.g. open reader handle on Windows) never shifts and
-            // deletes historical `.1..keep_files` archives on retry.
+            // Stage the active log before shifting archives. A reader that
+            // blocks rename on Windows then leaves the entire history intact.
             let mut staging_name = path.as_os_str().to_os_string();
             staging_name.push(".rotating");
             let staging = PathBuf::from(staging_name);
+            if archive_exists(&staging)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("unfinished log rotation at {}", staging.display()),
+                ));
+            }
             fs::rename(path, &staging)?;
-            // Descending, so no file is moved onto one not moved yet.
-            for index in (1..keep_files).rev() {
-                if numbered(index).exists() {
+
+            let shift = || -> io::Result<()> {
+                // A partial shift leaves a gap. Stop there on retry to keep
+                // older archives from being moved or discarded a second time.
+                let mut end = 1;
+                while archive_exists(&numbered(end))? && end < keep_files {
+                    end += 1;
+                }
+                for index in (1..end).rev() {
                     fs::rename(numbered(index), numbered(index + 1))?;
                 }
+                fs::rename(&staging, numbered(1))
+            };
+            if let Err(error) = shift() {
+                // Reopen the original log for appends during backoff. If the
+                // rollback also fails, preserve the staged file for recovery.
+                if !archive_exists(path)? {
+                    fs::rename(&staging, path)?;
+                }
+                return Err(error);
             }
-            fs::rename(&staging, numbered(1))
+            Ok(())
         }
     }
 }
@@ -537,17 +572,6 @@ mod tests {
             .expect("the reader opens the log")
     }
 
-    /// Makes `dir` read-only, so that no file in it can be renamed or deleted.
-    #[cfg(unix)]
-    fn set_writable(dir: &Path, writable: bool) {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = fs::metadata(dir)
-            .expect("directory permissions")
-            .permissions();
-        permissions.set_mode(if writable { 0o755 } else { 0o555 });
-        fs::set_permissions(dir, permissions).expect("directory permissions set");
-    }
-
     #[test]
     fn a_failed_rotation_loses_no_line_and_is_tried_again() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -557,21 +581,22 @@ mod tests {
 
         #[cfg(windows)]
         let reader = hold_file(&path);
+        // A privileged Unix process can still rename in a 0555 directory.
         #[cfg(unix)]
-        set_writable(dir.path(), false);
+        fs::create_dir(dir.path().join("node.log.rotating")).unwrap();
 
         // The full file cannot be moved aside: the line still lands in it.
         log.write_all(&line(2)).expect("line is written");
         assert_eq!(contents(&path), "line 00\nline 01\nline 02\n");
         assert!(log.retry_at.is_some(), "the rotation is pending");
-        // Until the retry is due the lines go on to the same file.
-        log.write_all(&line(3)).expect("line is written");
-        assert_eq!(contents(&path).lines().count(), 4);
-
         #[cfg(windows)]
         drop(reader);
         #[cfg(unix)]
-        set_writable(dir.path(), true);
+        fs::remove_dir(dir.path().join("node.log.rotating")).unwrap();
+        // Even after the obstruction is removed the backoff still applies.
+        log.write_all(&line(3)).expect("line is written");
+        assert_eq!(contents(&path).lines().count(), 4);
+
         log.retry_at = Some(Instant::now() - Duration::from_secs(1));
         log.write_all(&line(4)).expect("line is written");
         assert_eq!(contents(&path), "line 04\n");
@@ -580,6 +605,63 @@ mod tests {
             "line 00\nline 01\nline 02\nline 03\n"
         );
         assert!(log.retry_at.is_none(), "the rotation succeeded");
+    }
+
+    #[test]
+    fn a_blocked_archive_does_not_lose_the_active_log_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.log");
+        let mut log = RotatingLogFile::open(&path, rotation(Some(20), 2)).unwrap();
+        write_lines(&mut log, 2);
+        fs::write(numbered(&path, 1), "prior\n").unwrap();
+        fs::create_dir(numbered(&path, 2)).unwrap();
+
+        log.write_all(&line(2)).unwrap();
+        assert!(log.retry_at.is_some());
+        fs::remove_dir(numbered(&path, 2)).unwrap();
+        log.write_all(&line(3)).unwrap();
+        log.retry_at = Some(Instant::now());
+        log.write_all(&line(4)).unwrap();
+        assert_eq!(contents(&path), "line 04\n");
+        assert_eq!(
+            contents(&numbered(&path, 1)),
+            "line 00\nline 01\nline 02\nline 03\n"
+        );
+        assert_eq!(contents(&numbered(&path, 2)), "prior\n");
+        assert!(!dir.path().join("node.log.rotating").exists());
+    }
+
+    #[test]
+    fn rotation_keeps_an_interrupted_staging_file_and_unrelated_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.log");
+        let staging = dir.path().join("node.log.rotating");
+        fs::write(&staging, "interrupted\n").unwrap();
+        fs::write(&path, "active\n").unwrap();
+        assert!(move_aside(&path, 3).is_err());
+        assert_eq!(contents(&staging), "interrupted\n");
+        assert_eq!(contents(&path), "active\n");
+
+        fs::remove_file(staging).unwrap();
+        fs::create_dir(numbered(&path, 1)).unwrap();
+        assert!(move_aside(&path, 3).is_err());
+        assert!(numbered(&path, 1).is_dir());
+        assert_eq!(contents(&path), "active\n");
+    }
+
+    #[test]
+    fn an_incomplete_archive_shift_fills_the_gap_without_aging_older_files_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.log");
+        fs::write(&path, "active\n").unwrap();
+        fs::write(numbered(&path, 1), "recent\n").unwrap();
+        fs::write(numbered(&path, 3), "old\n").unwrap();
+        fs::write(numbered(&path, 4), "oldest\n").unwrap();
+        move_aside(&path, 4).unwrap();
+        assert_eq!(contents(&numbered(&path, 1)), "active\n");
+        assert_eq!(contents(&numbered(&path, 2)), "recent\n");
+        assert_eq!(contents(&numbered(&path, 3)), "old\n");
+        assert_eq!(contents(&numbered(&path, 4)), "oldest\n");
     }
 
     #[test]

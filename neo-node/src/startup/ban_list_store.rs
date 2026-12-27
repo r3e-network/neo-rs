@@ -51,8 +51,7 @@ pub(crate) fn restore_ban_list(node_config: &NodeConfig, system: &NeoSystem) {
     );
 }
 
-/// Writes the bans in force. Called before the system shuts down; a failure is
-/// reported and the previous file, if any, is kept.
+/// Save the current bans on clean shutdown. Failures are logged.
 pub(crate) fn persist_ban_list(node_config: &NodeConfig, system: &NeoSystem) {
     let Some(path) = configured_path(node_config) else {
         return;
@@ -60,12 +59,31 @@ pub(crate) fn persist_ban_list(node_config: &NodeConfig, system: &NeoSystem) {
     let Some(local_node) = local_node(system) else {
         return;
     };
-    write_ban_list(&path, &local_node.banned_entries());
+    save_current_bans(&path, &local_node);
 }
 
-/// Writes the given bans, one JSON object per line. Also used right after an
-/// operator ban through the admin console, which must survive an unclean stop.
-pub(crate) fn write_ban_list(path: &Path, entries: &[BanEntry]) {
+/// Return the live list and whether its save was confirmed. Serialize the
+/// snapshot with the write so a slower request cannot overwrite newer bans
+/// or share the same staging file with the next request or shutdown.
+pub(crate) fn save_current_bans(path: &Path, local_node: &LocalNode) -> (Vec<BanEntry>, bool) {
+    static SAVE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = SAVE.lock();
+    let entries = local_node.banned_entries();
+    if let Err(error) = write_ban_list(path, &entries) {
+        warn!(target: "neo", path = %path.display(), %error, "ban list not written");
+        return (entries, false);
+    }
+    info!(
+        target: "neo",
+        path = %path.display(),
+        count = entries.len(),
+        "ban list written"
+    );
+    (entries, true)
+}
+
+/// Install only a complete snapshot that the next startup can load.
+fn write_ban_list(path: &Path, entries: &[BanEntry]) -> std::io::Result<()> {
     let mut bytes = Vec::new();
     for entry in entries {
         let record = BanRecord {
@@ -74,33 +92,16 @@ pub(crate) fn write_ban_list(path: &Path, entries: &[BanEntry]) {
             duration_secs: entry.duration.as_secs(),
             reason: entry.reason.clone(),
         };
-        match serde_json::to_vec(&record) {
-            Ok(mut line) => {
-                line.push(b'\n');
-                bytes.extend_from_slice(&line);
-            }
-            Err(error) => warn!(
-                target: "neo",
-                %error,
-                "ban skipped from the ban list: it does not encode"
-            ),
+        serde_json::to_writer(&mut bytes, &record)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ban list exceeds the startup read limit",
+            ));
         }
     }
-    if let Err(error) = neo_primitives::durable_fs::write_file_durable(path, &bytes) {
-        warn!(
-            target: "neo",
-            path = %path.display(),
-            %error,
-            "ban list not written"
-        );
-        return;
-    }
-    info!(
-        target: "neo",
-        path = %path.display(),
-        count = entries.len(),
-        "ban list written"
-    );
+    neo_primitives::durable_fs::write_file_durable(path, &bytes)
 }
 
 pub(crate) fn configured_path(node_config: &NodeConfig) -> Option<PathBuf> {
@@ -201,8 +202,31 @@ mod tests {
     fn write_to_temp(entries: &[BanEntry]) -> Vec<u8> {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("nested").join("banlist.json");
-        write_ban_list(&path, entries);
+        write_ban_list(&path, entries).expect("save ban list");
         std::fs::read(&path).expect("written ban list")
+    }
+
+    #[test]
+    fn oversized_save_keeps_the_last_readable_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bans.json");
+        let mut ban = entry(1, 3600);
+        let header = serde_json::to_vec(&BanRecord {
+            ip: ban.ip,
+            banned_at: ban.banned_at,
+            duration_secs: ban.duration.as_secs(),
+            reason: String::new(),
+        })
+        .unwrap();
+        ban.reason = "a".repeat(MAX_FILE_BYTES as usize - header.len() - 1);
+        write_ban_list(&path, std::slice::from_ref(&ban)).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(saved.len() as u64, MAX_FILE_BYTES);
+
+        ban.reason.push('b');
+        let err = write_ban_list(&path, &[ban]).expect_err("one byte over the limit");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(path).unwrap(), saved);
     }
 
     #[test]

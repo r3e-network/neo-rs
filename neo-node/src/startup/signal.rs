@@ -33,25 +33,35 @@ pub(crate) fn parse_watchdog_interval(
 /// `$NOTIFY_SOCKET` is unset.
 #[cfg(unix)]
 pub(crate) fn notify_systemd(state: &str) {
+    if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {
+        notify_systemd_to(&path, state);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn notify_systemd_to(socket_path: &std::ffi::OsStr, state: &str) {
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixDatagram;
-    let Ok(socket_path) = std::env::var("NOTIFY_SOCKET") else {
-        return;
-    };
     if socket_path.is_empty() {
         return;
     }
     let Ok(sock) = UnixDatagram::unbound() else {
         return;
     };
+    // A full manager queue must not block the supervisor's signal/child loop.
+    if sock.set_nonblocking(true).is_err() {
+        return;
+    }
     #[cfg(target_os = "linux")]
-    let target = if let Some(abstract_name) = socket_path.strip_prefix('@') {
+    let target = if let Some(abstract_name) = socket_path.as_bytes().strip_prefix(b"@") {
         use std::os::linux::net::SocketAddrExt;
-        std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes()).ok()
+        std::os::unix::net::SocketAddr::from_abstract_name(abstract_name).ok()
     } else {
-        std::os::unix::net::SocketAddr::from_pathname(&socket_path).ok()
+        std::os::unix::net::SocketAddr::from_pathname(socket_path).ok()
     };
     #[cfg(not(target_os = "linux"))]
-    let target = std::os::unix::net::SocketAddr::from_pathname(&socket_path).ok();
+    let target = std::os::unix::net::SocketAddr::from_pathname(socket_path).ok();
     if let Some(addr) = target {
         let _ = sock.send_to_addr(state.as_bytes(), &addr);
     }
@@ -199,6 +209,28 @@ pub(crate) async fn wait_for_shutdown_signal() {
             info!(target: "neo", "shutdown signal received (Ctrl+C)");
         }
     }
+}
+
+/// Normal process signals plus the supervising process pipe where requested.
+pub(crate) async fn stop_requested(watch_stdin: bool) -> std::io::Result<()> {
+    if watch_stdin {
+        // EOF also closes a child after a supervisor crash. Use a detached reader
+        // so an OS signal never has to wait for Tokio's blocking stdin thread.
+        let (closed, wait) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("devnet-lifetime".into())
+            .spawn(move || {
+                let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+                let _ = closed.send(());
+            })?;
+        tokio::select! {
+            () = wait_for_shutdown_signal() => {},
+            _ = wait => {},
+        }
+    } else {
+        wait_for_shutdown_signal().await;
+    }
+    Ok::<(), std::io::Error>(())
 }
 
 #[cfg(test)]

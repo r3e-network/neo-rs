@@ -9,18 +9,19 @@ use neo_cryptography::Hex;
 use neo_execution::helper::Helper as ContractHelper;
 use neo_keystore::signing::ALGORITHM_ECDSA_P256_SHA256;
 use neo_p2p::p2p::{BanEntry, DEFAULT_BAN_DURATION};
+use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
 use neo_rpc_server::admin::config_api::persist_document;
-use neo_rpc_server::admin::{AdminActions, BanInfo, ConfigValidator, JsonValue};
+use neo_rpc_server::admin::{AdminAction, AdminActions, BanInfo, ConfigValidator, JsonValue};
 use neo_system::NeoSystem;
-use neo_wallets::{KeyPair, Nep6Wallet, Wallet as _};
+use neo_wallets::{KeyPair, Nep6Wallet, Wallet as _, WalletAccount};
 use serde_json::json;
 use tracing::info;
 use zeroize::Zeroizing;
 
 use super::profile::{
-    apply_fields, ensure_table, insert_default_model_limits, load_profile_text, read_profile,
-    required_str, toml_str_array, wallet_paths_match,
+    apply_fields, ensure_table, insert_default_model_limits, load_profile_text, read_for_change,
+    required_str, set_field, toml_str_array, wallet_paths_match,
 };
 use super::reports::ACCOUNT_LISTING_CAP;
 #[cfg(feature = "ai-diagnostics")]
@@ -28,11 +29,22 @@ use crate::ai_agent::AiAgentRuntime;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
 use crate::ops::store_stat::StoreStatController;
-use crate::startup::ban_list_store::write_ban_list;
+use crate::startup::ban_list_store::{configured_path, save_current_bans};
 use crate::sync::backup::BackupController;
 
 mod config_actions;
-pub(super) use config_actions::{configure_role_action, configure_telemetry_action};
+mod identity;
+pub(super) use config_actions::configure_telemetry_action;
+
+#[cfg(test)]
+pub(super) fn configure_role_action(
+    params: JsonValue,
+    profile: &Path,
+    validator: &ConfigValidator,
+) -> Result<JsonValue, String> {
+    config_actions::configure_role_action(params, profile, validator, &Default::default())
+}
+
 /// Minimum wallet password length enforced by wallet creation through the
 /// console. NEP-2 accepts anything, but a trivial password would defeat the
 /// encrypted wallet file's purpose.
@@ -45,6 +57,31 @@ const DEFAULT_SIGNER_STATE_PATH: &str = "./data/signer-state.jsonl";
 const ALLOWED_SIGN_PURPOSES: [&str; 4] =
     ["transaction", "consensus", "oracle_response", "state_root"];
 
+pub(super) struct ActionPaths {
+    general: Arc<Vec<PathBuf>>,
+    backups: Vec<PathBuf>,
+    ban_list_path: Option<PathBuf>,
+}
+
+impl ActionPaths {
+    pub(super) fn new(profile: &Path, config: &NodeConfig, backup_root: Option<PathBuf>) -> Self {
+        let storage = config
+            .storage
+            .path
+            .as_deref()
+            .filter(|_| super::persistent_storage(config))
+            .map(Path::new);
+        let general = build_admin_allowed_roots(profile, storage);
+        let mut backups = general.clone();
+        backups.extend(backup_root);
+        Self {
+            general: Arc::new(general),
+            backups,
+            ban_list_path: configured_path(config),
+        }
+    }
+}
+
 /// Operator actions served by the console: NEP-6 wallet creation and
 /// inspection, `[unlock_wallet]` wiring, RPC credential rotation, signer
 /// service configuration, role/telemetry section writes, on-demand AI
@@ -54,31 +91,62 @@ const ALLOWED_SIGN_PURPOSES: [&str; 4] =
 #[allow(clippy::too_many_arguments)]
 pub(super) fn admin_actions(
     cli: &NodeCli,
+    files: Arc<super::profile::ConsoleFiles>,
+    council: Option<AdminAction>,
+    transaction_signing: Option<neo_rpc_server::admin::AdminSigning>,
     protocol_settings: &ProtocolSettings,
+    operator_pool: neo_rpc_server::admin::AdminMempool,
     validator: ConfigValidator,
     #[cfg(feature = "ai-diagnostics")] ai_agent_runtime: &Arc<AiAgentRuntime>,
     backup: Arc<BackupController>,
     store_stat: Arc<StoreStatController>,
-    system: &Arc<NeoSystem>,
-    ban_list_path: Option<PathBuf>,
+    paths: ActionPaths,
 ) -> AdminActions {
+    let system = Arc::clone(operator_pool.system());
     let settings = Arc::new(protocol_settings.clone());
+    let deployment_identity = identity::Identity {
+        role: cli.role,
+        pinned: cli.role_public_key.clone(),
+        host_managed_wallet: cli.admin_signing || crate::startup::cli_supplies_wallet(cli),
+        system: Arc::downgrade(&system),
+    };
     let profile = cli
         .config
         .clone()
         .unwrap_or_else(|| PathBuf::from("neo-node.toml"));
-    let allowed_roots: Arc<Vec<PathBuf>> =
-        Arc::new(build_admin_allowed_roots(&profile, cli.storage.as_deref()));
+    let ActionPaths {
+        general: allowed_roots,
+        backups,
+        ban_list_path,
+    } = paths;
     let attach_validator = validator;
     let rotate_validator = attach_validator.clone();
     let signer_validator = rotate_validator.clone();
     let role_validator = signer_validator.clone();
     let telemetry_validator = role_validator.clone();
-    AdminActions {
+    #[cfg(feature = "ai-diagnostics")]
+    let advisor = ai_agent_runtime.inner.model_provider_configured.then(|| {
+        let runtime = Arc::clone(ai_agent_runtime);
+        let handle = tokio::runtime::Handle::current();
+        Arc::new(move |evidence: JsonValue| {
+            handle
+                .block_on(runtime.advise_transaction(evidence))
+                .map_err(|_| "model review unavailable".to_owned())
+        }) as neo_rpc_server::admin::AdminAction
+    });
+    #[cfg(not(feature = "ai-diagnostics"))]
+    let advisor = None;
+    let mut actions = AdminActions {
+        mempool: Some(operator_pool.with_advisor(advisor)),
+        council,
+        transaction_signing,
         create_wallet: Some(Arc::new({
             let settings = settings.clone();
             let allowed_roots = Arc::clone(&allowed_roots);
-            move |params: JsonValue| create_wallet_action(params, &settings, &allowed_roots)
+            move |params: JsonValue| {
+                files.check_wallet_destination(Path::new(&required_str(&params, "path")?))?;
+                create_wallet_action(params, &settings, &allowed_roots)
+            }
         })),
         open_wallet: Some(Arc::new({
             let settings = settings.clone();
@@ -86,17 +154,24 @@ pub(super) fn admin_actions(
             move |params: JsonValue| open_wallet_action(params, &settings, &allowed_roots)
         })),
         attach_node_wallet: Some(Arc::new({
+            let identity = deployment_identity.clone();
             let profile = profile.clone();
+            let settings = settings.clone();
             let allowed_roots = Arc::clone(&allowed_roots);
             move |params: JsonValue| {
-                attach_node_wallet_action(params, &profile, &attach_validator, &allowed_roots)
+                attach_node_wallet_action(
+                    params,
+                    &settings,
+                    &profile,
+                    &attach_validator,
+                    &allowed_roots,
+                    &identity,
+                )
             }
         })),
-        rotate_rpc_credentials: Some(Arc::new({
-            let profile = profile.clone();
-            move |_params: JsonValue| rotate_rpc_credentials_action(&profile, &rotate_validator)
-        })),
+        rotate_rpc_credentials: rpc_rotation_action(cli, rotate_validator),
         configure_signer_service: Some(Arc::new({
+            let identity = deployment_identity.clone();
             let settings = settings.clone();
             let profile = profile.clone();
             let allowed_roots = Arc::clone(&allowed_roots);
@@ -107,12 +182,24 @@ pub(super) fn admin_actions(
                     &profile,
                     &signer_validator,
                     &allowed_roots,
+                    &identity,
                 )
             }
         })),
         configure_role: Some(Arc::new({
             let profile = profile.clone();
-            move |params: JsonValue| configure_role_action(params, &profile, &role_validator)
+            move |params: JsonValue| {
+                if params["role"] == "candidate" {
+                    deployment_identity.observe(params, &profile, &role_validator)
+                } else {
+                    config_actions::configure_role_action(
+                        params,
+                        &profile,
+                        &role_validator,
+                        &deployment_identity,
+                    )
+                }
+            }
         })),
         configure_telemetry: Some(Arc::new({
             let profile = profile.clone();
@@ -137,19 +224,37 @@ pub(super) fn admin_actions(
         #[cfg(not(feature = "ai-diagnostics"))]
         diagnose_ai_agent: None,
         start_backup: Some(Arc::new({
-            let allowed_roots = Arc::clone(&allowed_roots);
             move |params: JsonValue| {
                 let target = required_str(&params, "target")?;
-                let _ = validate_admin_path(&target, "backup target", &allowed_roots)?;
+                validate_admin_path(&target, "backup target", &backups)?;
                 backup.start(&target)
             }
         })),
         measure_storage: Some(Arc::new(move |_params: JsonValue| store_stat.start())),
         set_peer_ban: Some(Arc::new({
-            let system = Arc::clone(system);
             move |params: JsonValue| set_peer_ban_action(params, &system, ban_list_path.as_deref())
         })),
+    };
+    if cli.config.is_none() {
+        actions.attach_node_wallet = None;
+        actions.configure_signer_service = None;
+        actions.configure_role = None;
+        actions.configure_telemetry = None;
     }
+    if crate::startup::cli_supplies_wallet(cli) {
+        // CLI wallet overrides take precedence over the proposed profile.
+        actions.attach_node_wallet = None;
+        actions.configure_signer_service = None;
+    }
+    if cli.rpc_exchange || cli.rpc_hardened {
+        // A zero-wallet deployment must not materialize a key on the host
+        // through a second interface, even for an administrator.
+        actions.create_wallet = None;
+        actions.open_wallet = None;
+        actions.attach_node_wallet = None;
+        actions.configure_signer_service = None;
+    }
+    actions
 }
 
 /// The bans in force, as the console lists them.
@@ -165,10 +270,8 @@ pub(super) fn ban_infos(entries: Vec<BanEntry>) -> Vec<BanInfo> {
         .collect()
 }
 
-/// Bitcoin Core's `setban` for the console: adds or removes an operator ban
-/// and returns the bans in force. An added ban also drops the address's live
-/// sessions, and the ban list file is written at once, so the change survives
-/// an unclean stop.
+/// Apply an operator ban or unban immediately. Report persistence separately
+/// because an unsuccessful save cannot undo a live connection change.
 pub(super) fn set_peer_ban_action(
     params: JsonValue,
     system: &NeoSystem,
@@ -194,11 +297,13 @@ pub(super) fn set_peer_ban_action(
         }
     }
 
-    let entries = local_node.banned_entries();
-    if let Some(path) = ban_list_path {
-        write_ban_list(path, &entries);
-    }
-    Ok(json!({ "banned": ban_infos(entries) }))
+    let (entries, persistence) = if let Some(path) = ban_list_path {
+        let (entries, saved) = save_current_bans(path, &local_node);
+        (entries, if saved { "saved" } else { "failed" })
+    } else {
+        (local_node.banned_entries(), "disabled")
+    };
+    Ok(json!({ "banned": ban_infos(entries), "persistence": persistence }))
 }
 
 /// The two directions of Bitcoin Core's `setban`.
@@ -265,9 +370,6 @@ fn build_admin_allowed_roots(profile: &Path, storage: Option<&Path>) -> Vec<Path
     }
     if let Some(storage_dir) = storage {
         push_root(storage_dir);
-        if let Some(parent) = storage_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            push_root(parent);
-        }
     }
     roots
 }
@@ -321,44 +423,70 @@ fn validate_admin_path(
             }
         }
     };
-    if !allowed_roots.is_empty()
-        && !allowed_roots
-            .iter()
-            .any(|root| canonical_anchor.starts_with(root))
+    if !allowed_roots
+        .iter()
+        .any(|root| canonical_anchor.starts_with(root))
     {
         return Err(format!(
-            "{label} must reside inside the node working, profile, or storage directory"
+            "{label} must reside inside an allowed node directory"
         ));
     }
     Ok(candidate.to_path_buf())
 }
 
-/// Creates a NEP-6 wallet file with a freshly generated key. The private key
+/// Move a secret out of the JSON body without making a second plaintext
+/// String or silently trimming spaces from a wallet password.
+fn secret_field(params: &mut JsonValue, name: &str) -> Result<Zeroizing<String>, String> {
+    if let Some(JsonValue::String(value)) = params.get_mut(name) {
+        let value = Zeroizing::new(std::mem::take(value));
+        if !value.is_empty() && value.len() <= 1024 {
+            return Ok(value);
+        }
+    }
+    Err(format!(
+        "'{name}' is required and must be at most 1024 bytes"
+    ))
+}
+
+/// Creates a NEP-6 wallet with a fresh key or an encrypted NEP-2 key. The private key
 /// exists only inside this action: it is NEP-2 encrypted before the file is
 /// written and never returned, logged, or persisted anywhere else.
 fn create_wallet_action(
-    params: JsonValue,
+    mut params: JsonValue,
     settings: &Arc<ProtocolSettings>,
     allowed_roots: &[PathBuf],
 ) -> Result<JsonValue, String> {
     let path = required_str(&params, "path")?;
-    let password = Zeroizing::new(required_str(&params, "password")?);
-    if password.len() < MIN_WALLET_PASSWORD_LEN {
+    let password = secret_field(&mut params, "password")?;
+    if !params.as_object().is_some_and(|o| {
+        o.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "path" | "name" | "password" | "nep2" | "key_password"
+            )
+        })
+    }) {
+        return Err("only generated keys or encrypted NEP-2 imports are supported".into());
+    }
+    if password.chars().count() < MIN_WALLET_PASSWORD_LEN || password.trim().is_empty() {
         return Err(format!(
             "password must be at least {MIN_WALLET_PASSWORD_LEN} characters"
         ));
     }
     let path_buf = validate_admin_path(&path, "wallet path", allowed_roots)?;
+    if !path_buf
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Err("use a new .json file for the NEP-6 wallet".into());
+    }
     if path_buf.exists() {
         return Err(format!("wallet file already exists: {path}"));
     }
-    if let Some(parent) = path_buf
+    let parent = path_buf
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create wallet directory: {err}"))?;
-    }
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let name = params
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -373,18 +501,39 @@ fn create_wallet_action(
         );
 
     let wallet = Nep6Wallet::create(Some(name.clone()), Some(path.clone()), settings.clone());
-    let key = KeyPair::generate().map_err(|err| format!("key generation failed: {err}"))?;
+    let importing = params.get("nep2").is_some() || params.get("key_password").is_some();
+    let key = if importing {
+        let encrypted = secret_field(&mut params, "nep2")?;
+        let original = secret_field(&mut params, "key_password")?;
+        KeyPair::from_nep2_string(&encrypted, &original, settings.address_version).map_err(
+            |_| "NEP-2 import failed. Check the encrypted key, password and address version",
+        )?
+    } else {
+        KeyPair::generate().map_err(|_| "key generation failed")?
+    };
     let account = wallet
-        .import_wif(&key.to_wif())
+        .create_account(key.private_key())
         .map_err(|err| format!("account creation failed: {err}"))?;
     wallet
         .set_default_account(&account.script_hash())
         .map_err(|err| format!("default account selection failed: {err}"))?;
     // Persist with NEP-2 encryption before reporting success: an unsaved
     // wallet holding raw key material would otherwise vanish on drop.
+    std::fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create wallet directory: {err}"))?;
+    let staged = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|_| "cannot create wallet file")?
+        .into_temp_path();
     wallet
-        .export(&path, password.as_str())
+        .export(
+            staged.to_str().ok_or("invalid wallet path")?,
+            password.as_str(),
+        )
         .map_err(|err| format!("failed to write wallet file: {err}"))?;
+    staged
+        .persist_noclobber(&path_buf)
+        .map_err(|_| "cannot install wallet without replacing an existing file")?;
+    wallet.lock();
 
     info!(
         target: "neo::admin",
@@ -393,12 +542,14 @@ fn create_wallet_action(
     );
     Ok(json!({
         "path": path,
-        "name": name,
+        "name": name,"imported":importing,
         "accounts": [{
             "address": account.address(),
             "script_hash": account.script_hash().to_string(),
             "public_key_hex": Hex::encode(key.compressed_public_key()),
             "is_default": true,
+            "has_key": true,
+            "is_locked": false,
         }],
         "note": "the private key was NEP-2 encrypted into the file and never displayed or logged",
     }))
@@ -407,17 +558,21 @@ fn create_wallet_action(
 /// Opens an existing NEP-6 wallet, verifying the password against every
 /// encrypted account, and lists the public account metadata.
 fn open_wallet_action(
-    params: JsonValue,
+    mut params: JsonValue,
     settings: &Arc<ProtocolSettings>,
     allowed_roots: &[PathBuf],
 ) -> Result<JsonValue, String> {
     let path = required_str(&params, "path")?;
     let _ = validate_admin_path(&path, "wallet path", allowed_roots)?;
-    let password = Zeroizing::new(required_str(&params, "password")?);
+    let password = secret_field(&mut params, "password")?;
     let wallet = Nep6Wallet::open(&path, password.as_str(), settings.clone())
-        .map_err(|err| format!("failed to open wallet: {err}"))?;
-    let accounts: Vec<JsonValue> = wallet
-        .get_accounts()
+        .map_err(|_| "cannot open the selected NEP-6 wallet")?;
+    let mut accounts = wallet.get_accounts();
+    let count = accounts.len();
+    // NEP-6 stores accounts in a hash map. Order before truncation so a
+    // second inspection of the same file offers the same set of accounts.
+    accounts.sort_unstable_by_key(|account| (!account.is_default(), account.script_hash()));
+    let accounts: Vec<JsonValue> = accounts
         .into_iter()
         .take(ACCOUNT_LISTING_CAP)
         .map(|account| {
@@ -434,11 +589,12 @@ fn open_wallet_action(
                 "label": account.label(),
                 "is_default": account.is_default(),
                 "has_key": account.has_key(),
+                "is_locked": account.is_locked(),
                 "public_key_hex": public_key_hex,
             })
         })
         .collect();
-    let count = accounts.len();
+    wallet.lock();
     Ok(json!({
         "path": path,
         "name": wallet.name().to_string(),
@@ -448,83 +604,112 @@ fn open_wallet_action(
 }
 
 /// Points `[unlock_wallet]` in the profile at a wallet file. The wallet
-/// password is deliberately never written: operators supply it at boot via
-/// `NEO_WALLET_PASSWORD` / `--wallet-password`.
+/// password is never stored here. Council uses a locked session at boot.
 fn attach_node_wallet_action(
-    params: JsonValue,
+    mut params: JsonValue,
+    settings: &Arc<ProtocolSettings>,
     profile: &Path,
     validator: &ConfigValidator,
     allowed_roots: &[PathBuf],
+    identity: &identity::Identity,
 ) -> Result<JsonValue, String> {
     let path = required_str(&params, "path")?;
     let validated_path = validate_admin_path(&path, "wallet path", allowed_roots)?;
-    if !validated_path.exists() {
+    if !validated_path.is_file() {
         return Err(format!("wallet file not found: {path}"));
     }
-    let original = read_profile(profile)?;
+    let password = secret_field(&mut params, "password")?;
+    let wallet = Nep6Wallet::open(&path, &password, settings.clone())
+        .map_err(|_| "cannot open the selected NEP-6 wallet")?;
+    let accounts = identity::SigningAccounts::inspect_and_lock(&wallet);
+    let original = read_for_change(profile, &params)?;
+    let config = load_profile_text(&original)?;
     let mut document: toml_edit::DocumentMut = original
         .parse()
-        .map_err(|err| format!("failed to parse profile: {err}"))?;
+        .map_err(|_| "failed to parse profile".to_string())?;
     let root = document.as_table_mut();
-    if root.get("unlock_wallet").is_none() {
-        root.insert(
-            "unlock_wallet",
-            toml_edit::Item::Table(toml_edit::Table::new()),
-        );
+    if config.unlock_wallet.password.is_some() {
+        return Err("move the previous wallet password out of the profile before attaching a different wallet".into());
     }
-    let table = root
-        .get_mut("unlock_wallet")
-        .and_then(toml_edit::Item::as_table_mut)
-        .ok_or_else(|| "'unlock_wallet' is not a table".to_string())?;
-    table.insert("path", toml_edit::value(path.clone()));
-    table.insert("is_active", toml_edit::value(true));
+    let mut applied = vec![
+        "unlock_wallet.path".to_owned(),
+        "unlock_wallet.is_active".to_owned(),
+    ];
+    let council = identity.role.or(config.role) == Some(crate::config::NodeRole::Council);
+    identity.bind(&params, config, &accounts, root, &mut applied)?;
+    let table = ensure_table(root, "unlock_wallet")?;
+    super::profile::set_field(table, "path", toml_edit::value(path.clone()));
+    super::profile::set_field(table, "is_active", toml_edit::value(true));
 
     let updated = document.to_string();
     let report = persist_document(profile, &original, &updated, Some(validator))
         .map_err(|err| err.to_string())?;
     Ok(json!({
-        "applied": ["unlock_wallet.path", "unlock_wallet.is_active"],
+        "applied": applied,
         "backup": report.backup,
         "restart_required": true,
-        "note": "the wallet password is not stored in the profile; provide it at boot via NEO_WALLET_PASSWORD or --wallet-password",
+        "note": if council { "Council opens this wallet locked. Only provide its password for a manual approval." }
+            else { "the wallet password is not stored in the profile. Provide it at boot via --wallet-password-file." },
     }))
 }
 
-/// Generates fresh RPC credentials and writes them into `rpc.rpc_user` /
-/// `rpc.rpc_pass`, enabling `rpc.auth_enabled`. The new credentials are
-/// returned once; the previous profile is preserved as the `.bak` backup.
+/// Advertise rotation only for an existing file-based pair. Launch-time
+/// overrides take precedence over the profile and cannot be rotated here.
+pub(super) fn rpc_rotation_action(
+    cli: &NodeCli,
+    validator: ConfigValidator,
+) -> Option<AdminAction> {
+    let profile = cli.config.clone()?;
+    if cli.rpc_user.is_some()
+        || cli.rpc_pass.is_some()
+        || cli.rpc_pass_file.is_some()
+        || std::env::var_os("CREDENTIALS_DIRECTORY")
+            .is_some_and(|d| Path::new(&d).join("neo_rpc_pass").is_file())
+        || !profile.symlink_metadata().ok()?.is_file()
+    {
+        return None;
+    }
+    let text = Zeroizing::new(std::fs::read_to_string(&profile).ok()?);
+    let mut document = text.parse::<toml_edit::DocumentMut>().ok()?;
+    rpc_credential_table(&mut document)?;
+    Some(Arc::new(move |params| {
+        rotate_rpc_credentials_action(&profile, &validator, params)
+    }))
+}
+
+/// Use the same key spellings as `RpcSection` at startup and on every write.
+fn rpc_credential_table(document: &mut toml_edit::DocumentMut) -> Option<&mut toml_edit::Table> {
+    let rpc = document.as_table_mut().get_mut("rpc")?.as_table_mut()?;
+    for (key, alias) in [("rpc_user", "RpcUser"), ("rpc_pass", "RpcPass")] {
+        rpc.get(key).or_else(|| rpc.get(alias))?.as_str()?;
+    }
+    Some(rpc)
+}
+
+/// Return fresh credentials once and retain the previous profile in `.bak`.
 fn rotate_rpc_credentials_action(
     profile: &Path,
     validator: &ConfigValidator,
+    params: JsonValue,
 ) -> Result<JsonValue, String> {
-    let user_bytes = neo_primitives::random::random_array::<6>();
-    let pass_bytes = neo_primitives::random::random_array::<24>();
-    let user = format!("neo-{}", Hex::encode(user_bytes));
-    let password = Zeroizing::new(Hex::encode(pass_bytes));
-
-    let original = read_profile(profile)?;
+    let original = Zeroizing::new(read_for_change(profile, &params)?);
     let mut document: toml_edit::DocumentMut = original
         .parse()
-        .map_err(|err| format!("failed to parse profile: {err}"))?;
-    let rpc = document
-        .as_table_mut()
-        .get_mut("rpc")
-        .and_then(toml_edit::Item::as_table_mut)
-        .ok_or_else(|| "'rpc' section is missing from the profile".to_string())?;
-    if !rpc.contains_key("rpc_user") || !rpc.contains_key("rpc_pass") {
-        return Err(
-            "rpc.rpc_user / rpc.rpc_pass must exist in the profile before rotation".to_string(),
-        );
-    }
+        .map_err(|_| "failed to parse profile".to_string())?;
+    let rpc = rpc_credential_table(&mut document)
+        .ok_or("rpc.rpc_user / rpc.rpc_pass must exist in the profile before rotation")?;
+    let user_bytes = neo_primitives::random::random_array::<6>();
+    let user = format!("neo-{}", Hex::encode(user_bytes));
+    let password = Zeroizing::new(Hex::encode(neo_primitives::random::random_array::<24>()));
 
     let mut applied = vec!["rpc.rpc_user".to_string(), "rpc.rpc_pass".to_string()];
-    rpc.insert("rpc_user", toml_edit::value(user.clone()));
-    rpc.insert("rpc_pass", toml_edit::value(password.as_str()));
-    if rpc.contains_key("auth_enabled") {
-        rpc.insert("auth_enabled", toml_edit::value(true));
+    set_field(rpc, "rpc_user", toml_edit::value(user.clone()));
+    set_field(rpc, "rpc_pass", toml_edit::value(password.as_str()));
+    if rpc.contains_key("auth_enabled") || rpc.contains_key("AuthEnabled") {
+        set_field(rpc, "auth_enabled", toml_edit::value(true));
         applied.push("rpc.auth_enabled".to_string());
     }
-    let updated = document.to_string();
+    let updated = Zeroizing::new(document.to_string());
     let report = persist_document(profile, &original, &updated, Some(validator))
         .map_err(|err| err.to_string())?;
 
@@ -542,22 +727,73 @@ fn rotate_rpc_credentials_action(
     }))
 }
 
-/// Generates a complete `[signer_service]` section bound to the wallet's
-/// default key-backed account, validated with the node's own startup checks
+/// Preserve an explicit choice across wallet reopens. The ordinary wallet
+/// default falls back to hash-map order, which cannot identify an account
+/// for a persisted signer. Check file locks only after choosing the account
+/// so a locked default never redirects signing to another key.
+fn select_signer_account(
+    wallet: &Nep6Wallet,
+    requested: Option<&JsonValue>,
+) -> Result<Arc<dyn WalletAccount>, String> {
+    if let Some(requested) = requested {
+        let hash = requested
+            .as_str()
+            .and_then(|text| {
+                UInt160::parse(text)
+                    .ok()
+                    .filter(|hash| hash.to_string() == text)
+            })
+            .ok_or("account must be 0x followed by 40 lowercase hexadecimal digits")?;
+        return wallet
+            .get_account(&hash)
+            .filter(|account| account.has_key())
+            .ok_or_else(|| "the selected account has no key in this wallet".into());
+    }
+
+    const AMBIGUOUS: &str = "select a signing account explicitly by its script hash";
+    let accounts = wallet.get_accounts();
+    let mut defaults = accounts.iter().filter(|account| account.is_default());
+    let default = defaults.next();
+    if defaults.next().is_some() {
+        return Err(AMBIGUOUS.into());
+    }
+    if let Some(account) = default.filter(|account| account.has_key()) {
+        return Ok(Arc::clone(account));
+    }
+    let mut keyed = accounts.into_iter().filter(|account| account.has_key());
+    let account = keyed
+        .next()
+        .ok_or("the wallet has no key-backed account to bind")?;
+    if keyed.next().is_some() {
+        return Err(AMBIGUOUS.into());
+    }
+    Ok(account)
+}
+
+/// Generates a complete `[signer_service]` section bound to the selected
+/// key-backed account, validated with the node's own startup checks
 /// before the profile is written. Refuses to run when the profile does not
 /// unlock the wallet: an enabled signer service without a wallet would fail
 /// the next boot.
 fn configure_signer_service_action(
-    params: JsonValue,
+    mut params: JsonValue,
     settings: &Arc<ProtocolSettings>,
     profile: &Path,
     validator: &ConfigValidator,
     allowed_roots: &[PathBuf],
+    identity: &identity::Identity,
 ) -> Result<JsonValue, String> {
     let path = required_str(&params, "path")?;
     let _ = validate_admin_path(&path, "wallet path", allowed_roots)?;
-    let password = Zeroizing::new(required_str(&params, "password")?);
+    let password = secret_field(&mut params, "password")?;
     let purposes = parse_purposes(&params)?;
+    let max_fee_units = match params.get("max_fee_units") {
+        Some(value) => value
+            .as_i64()
+            .filter(|fee| *fee > 0)
+            .ok_or("max_fee_units must be a positive integer in datoshi")?,
+        None => 1000,
+    };
     let state_path = params
         .get("state_path")
         .and_then(serde_json::Value::as_str)
@@ -565,19 +801,26 @@ fn configure_signer_service_action(
         .filter(|value| !value.is_empty())
         .map_or_else(|| DEFAULT_SIGNER_STATE_PATH.to_string(), str::to_string);
     let _ = validate_admin_path(&state_path, "signer state_path", allowed_roots)?;
+    let original = read_for_change(profile, &params)?;
+    let probe = load_profile_text(&original)?;
+    identity::check_replacement(&probe, &params)?;
+    let council = identity.role.or(probe.role) == Some(crate::config::NodeRole::Council);
+    if council && purposes != ["transaction"] {
+        return Err("Council permits only manual transaction signing".into());
+    }
+    if !probe.unlock_wallet.is_active {
+        return Err("attach and activate the signing wallet first".into());
+    }
+    if wallet_paths_match(Path::new(&state_path), Path::new(&path))
+        || wallet_paths_match(Path::new(&state_path), profile)
+    {
+        return Err("use a separate file for signer state".into());
+    }
 
     let wallet = Nep6Wallet::open(&path, password.as_str(), settings.clone())
-        .map_err(|err| format!("failed to open wallet: {err}"))?;
-    let account = wallet
-        .get_default_account()
-        .filter(|account| account.has_key())
-        .or_else(|| {
-            wallet
-                .get_accounts()
-                .into_iter()
-                .find(|account| account.has_key())
-        })
-        .ok_or_else(|| "the wallet has no key-backed account to bind".to_string())?;
+        .map_err(|_| "cannot open the selected NEP-6 wallet")?;
+    let accounts = identity::SigningAccounts::inspect_and_lock(&wallet);
+    let account = select_signer_account(&wallet, params.get("account"))?;
     let contract = account
         .contract()
         .ok_or_else(|| "the account carries no signature contract".to_string())?;
@@ -586,12 +829,12 @@ fn configure_signer_service_action(
     }
     let public_key_hex = Hex::encode(&contract.script[2..35]);
     let script_hash = account.script_hash().to_string();
+    if !accounts.permits(&account.script_hash(), contract) {
+        return Err("the selected signing account is locked in the NEP-6 wallet".into());
+    }
 
-    // The node unlocks its wallet before the signer service initializes, so
-    // the profile must already point `[unlock_wallet]` at this wallet.
-    let original = read_profile(profile)?;
-    let probe: NodeConfig =
-        toml::from_str(&original).map_err(|err| format!("failed to parse profile: {err}"))?;
+    // The configured provider and the wallet opened at startup must agree,
+    // including when the role keeps it locked until manual approval.
     let attached = probe
         .unlock_wallet
         .path
@@ -609,7 +852,36 @@ fn configure_signer_service_action(
 
     let mut document: toml_edit::DocumentMut = original
         .parse()
-        .map_err(|err| format!("failed to parse profile: {err}"))?;
+        .map_err(|_| "failed to parse profile".to_string())?;
+    let mut applied = vec!["signer_service"];
+    if council {
+        // The wizard selects a single member. A different pinned or existing
+        // identity requires a deliberate host-side rotation, never an implicit change.
+        let selected = crate::config::parse_public_key(&public_key_hex, "Council account")
+            .map_err(|_| "invalid Council public key")?;
+        for existing in [identity.pinned.as_deref(), probe.role_public_key.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if crate::config::parse_public_key(existing, "Council identity")
+                .ok()
+                .as_ref()
+                != Some(&selected)
+            {
+                return Err(
+                    "the selected account must match the configured Council role public key".into(),
+                );
+            }
+        }
+        if probe.role_public_key.is_none() {
+            set_field(
+                document.as_table_mut(),
+                "role_public_key",
+                toml_edit::value(public_key_hex.clone()),
+            );
+            applied.push("role_public_key");
+        }
+    }
     document.as_table_mut().remove("signer_service");
 
     let encoding = crate::keystore::signing_provider::NEO_SIGN_DATA_ENCODING.to_string();
@@ -619,7 +891,7 @@ fn configure_signer_service_action(
     section.insert("state_path", toml_edit::value(state_path.clone()));
     section.insert("policy_version", toml_edit::value("node-signing-v1"));
     section.insert("request_timeout_ms", toml_edit::value(5_000i64));
-    section.insert("max_fee_units", toml_edit::value(1_000i64));
+    section.insert("max_fee_units", toml_edit::value(max_fee_units));
     section.insert("quota_limit_units", toml_edit::value(1_000i64));
     section.insert("quota_window_ms", toml_edit::value(60_000i64));
     section.insert("required_purposes", toml_str_array(&purposes));
@@ -671,14 +943,16 @@ fn configure_signer_service_action(
         .ok_or_else(|| "generated signer section is missing".to_string())?;
     crate::keystore::signing_provider::validate_service_config(section)
         .map_err(|err| format!("generated signer configuration is invalid: {err}"))?;
+    identity.check_consensus_wallet(&config, &accounts)?;
 
     let report = persist_document(profile, &original, &updated, Some(validator))
         .map_err(|err| err.to_string())?;
     Ok(json!({
-        "applied": ["signer_service"],
+        "applied": applied,
         "backup": report.backup,
         "restart_required": true,
         "provider": "local-nep6",
+        "max_fee_units":max_fee_units.to_string(),
         "state_path": state_path,
         "purposes": purposes,
         "account": {
@@ -686,26 +960,27 @@ fn configure_signer_service_action(
             "script_hash": script_hash,
             "public_key_hex": public_key_hex,
         },
-        "note": "the signer service starts on the next boot with the node wallet unlocked via NEO_WALLET_PASSWORD",
+        "note": if council {"Restart with --web --admin-signing. Council keeps the wallet locked between manual approvals."}
+            else {"the signer service starts on the next boot with the node wallet unlocked via NEO_WALLET_PASSWORD"},
     }))
 }
 
 /// Parses the purposes requested for a generated signer configuration,
 /// restricting them to the known single-sig wallet purposes.
 fn parse_purposes(params: &JsonValue) -> Result<Vec<String>, String> {
-    let requested: Vec<String> = params
-        .get("purposes")
-        .and_then(serde_json::Value::as_array)
-        .map_or_else(
-            || vec!["transaction".to_string()],
-            |values| {
-                values
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            },
-        );
+    let requested = match params.get("purposes") {
+        Some(value) => serde_json::from_value::<Vec<String>>(value.clone())
+            .map_err(|_| "purposes must be a list of names")?,
+        None => vec!["transaction".to_owned()],
+    };
+    if requested
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != requested.len()
+    {
+        return Err("duplicate signing purposes".into());
+    }
     if requested.is_empty() {
         return Err("at least one signing purpose is required".to_string());
     }
@@ -718,3 +993,6 @@ fn parse_purposes(params: &JsonValue) -> Result<Vec<String>, String> {
     }
     Ok(requested)
 }
+
+#[cfg(test)]
+mod wallet_tests;

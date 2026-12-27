@@ -341,7 +341,7 @@ impl RpcServerWallet {
     ) -> Result<Vec<u8>, RpcError> {
         let signature = if let Some(runtime) = server.signer_runtime() {
             Self::sign_transaction_with_service(
-                server,
+                server.system().settings().network,
                 runtime,
                 tx,
                 signer_account,
@@ -372,14 +372,13 @@ impl RpcServerWallet {
         Ok(signature)
     }
 
-    fn sign_transaction_with_service(
-        server: &RpcServer,
+    pub(super) fn sign_transaction_with_service(
+        network: u32,
         runtime: &RpcSignerRuntime,
         tx: &Transaction,
         signer_account: UInt160,
         canonical_data: Vec<u8>,
     ) -> Result<Vec<u8>, RpcError> {
-        let network = server.system().settings().network;
         let tx_hash = tx.hash().to_string();
         let account = signer_account.to_string();
         let request_id = format!("rpc:{network}:{tx_hash}:{account}");

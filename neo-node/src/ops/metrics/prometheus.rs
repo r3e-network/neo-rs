@@ -8,6 +8,56 @@ use super::acceleration::{AccelerationSnapshot, acceleration_snapshot};
 use super::enums::{FastPathDeclineReason, FastPathOutcome, MptStage, NativeHookPhase};
 use super::telemetry;
 
+/// Render the role sample attached to this health listener. The global
+/// registry can be shared by listeners with different readiness policies.
+pub(in crate::ops) fn write_role_metrics(
+    body: &mut Vec<u8>,
+    role: crate::config::NodeRole,
+    ready: bool,
+    current: bool,
+    worker: Option<crate::ops::role::DesignatedWorker>,
+) {
+    use std::io::Write as _;
+    let mut gauge = |name: &str, help: &str, value: usize| {
+        // The only label is a closed NodeRole variant, never operator data.
+        writeln!(body, "# HELP neo_node_role_{name} {help}\n# TYPE neo_node_role_{name} gauge\nneo_node_role_{name}{{role=\"{role}\"}} {value}")
+            .expect("writing into a Vec cannot fail");
+    };
+    gauge(
+        "ready",
+        "Whether the role passes the role-specific readiness checks.",
+        usize::from(ready),
+    );
+    gauge(
+        "sample_current",
+        "Fresh role observation at the sampled chain height.",
+        usize::from(current),
+    );
+    if current && let Some(worker) = worker {
+        gauge(
+            "worker_running",
+            "Whether the designated service worker is running.",
+            usize::from(worker.worker_running),
+        );
+        gauge(
+            "required_signatures",
+            "Signatures required by the sampled designation.",
+            worker.required_signatures,
+        );
+        if let Some(pending) = worker
+            .oracle
+            .map(|o| o.pending)
+            .or_else(|| worker.voting.map(|v| v.pending))
+        {
+            gauge(
+                "pending",
+                "Pending Oracle responses or state roots on this node.",
+                pending,
+            );
+        }
+    }
+}
+
 impl AccelerationSnapshot {
     /// Renders the acceleration families as Prometheus exposition text.
     pub(crate) fn export_prometheus(&self) -> String {

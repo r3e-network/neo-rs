@@ -55,20 +55,30 @@ pub(crate) fn maybe_enable_state_service_verification(
     }
     let signer = signer.context("state root verification requires the unified signer service")?;
 
-    let waiter_system = Arc::clone(system);
+    // The verifier is itself registered in this system. A strong reference
+    // here keeps the signing journal open after a clean node shutdown.
+    let waiter_system = Arc::downgrade(system);
     let verifier = StateServiceVerification::new(system.store(), system.settings().clone(), signer)
         .with_root_waiter(Arc::new(move |height| {
             waiter_system
+                .upgrade()
+                .ok_or_else(|| neo_system::state_service::StateVerificationError {
+                    message: "state root service has stopped".into(),
+                })?
                 .wait_until_state_root_height(height, std::time::Duration::from_secs(30))
                 .map(|_| ())
                 .map_err(|e| neo_system::state_service::StateVerificationError {
                     message: e.to_string(),
                 })
         }));
+    let verifier = Arc::new(verifier);
+    add_service::<StateServiceVerification, _>(
+        system,
+        Arc::clone(&verifier),
+        "state root verifier",
+    )?;
     system
-        .register_wallet_changed_handler(
-            Arc::new(verifier) as Arc<dyn WalletChangedHandler + Send + Sync>
-        )
+        .register_wallet_changed_handler(verifier as Arc<dyn WalletChangedHandler + Send + Sync>)
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("failed to register state verification handler")?;
 
@@ -230,7 +240,10 @@ pub(crate) fn maybe_enable_application_logs(
     let store_path = resolve_application_logs_store_path(&settings);
     let store = open_feature_store(system, &store_path, "ApplicationLogs")?;
 
-    let service = Arc::new(ApplicationLogsService::new(settings.clone(), store));
+    let service = Arc::new(
+        ApplicationLogsService::try_new(settings.clone(), store)
+            .context("failed to read ApplicationLogs startup cursor")?,
+    );
     add_service::<ApplicationLogsService, _>(
         system,
         Arc::clone(&service),
@@ -276,11 +289,11 @@ pub(crate) fn maybe_enable_tokens_tracker(
     }
     let store = open_feature_store(system, &store_path, "TokensTracker")?;
 
-    let tracker = Arc::new(TokensTracker::new(
-        settings.clone(),
-        store.clone(),
-        system.clone(),
-    ));
+    let tracker = Arc::new(
+        TokensTracker::open(settings.clone(), store.clone(), system.clone())
+            .map_err(anyhow::Error::msg)
+            .context("cannot inspect the token index before startup")?,
+    );
     register_block_persistence_handler(system, &tracker, "TokensTracker")?;
 
     let service = Arc::new(TokensTrackerService::with_runtime(
@@ -364,10 +377,13 @@ pub(crate) fn maybe_enable_oracle_service(
     system: &Arc<NeoSystem>,
 ) -> Result<Option<Arc<OracleService>>> {
     if !node_config.rpc.enabled {
-        warn!(
-            target: "neo",
-            "OracleService requires RPC server; skipping"
-        );
+        if node_config
+            .oracle_service
+            .as_ref()
+            .is_some_and(|s| s.enabled)
+        {
+            warn!(target: "neo", "OracleService requires RPC server; skipping");
+        }
         return Ok(None);
     }
 
@@ -379,10 +395,15 @@ pub(crate) fn maybe_enable_oracle_service(
         return Ok(None);
     }
 
-    let service = Arc::new(
-        OracleService::new(settings.clone(), system.clone())
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
-    );
+    let mut service = OracleService::new(settings.clone(), system.clone())
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    if node_config.role == Some(crate::config::NodeRole::Oracle)
+        && let Some(key) = node_config.role_key()?
+    {
+        service = service
+            .with_account(neo_execution::Contract::create_signature_contract(key).script_hash());
+    }
+    let service = Arc::new(service);
     service.set_self_ref();
     if let Some(storage_dir) = node_config.storage_path() {
         let journal_path = std::path::Path::new(&storage_dir).join("oracle_pending.jsonl");

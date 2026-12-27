@@ -29,6 +29,8 @@ mod tee;
 mod wallet;
 mod webhook;
 
+pub(crate) use webhook::RpcEvents;
+
 pub(crate) use features::{
     maybe_enable_application_logs, maybe_enable_cold_segment_height_tracker,
     maybe_enable_dbft_consensus, maybe_enable_oracle_service, maybe_enable_state_reads,
@@ -40,8 +42,8 @@ pub(crate) use privacy::install_privacy_rpc_endpoint;
 #[cfg(feature = "tee")]
 pub(crate) use tee::{maybe_enable_tee_runtime, maybe_enable_tee_wallet};
 pub(crate) use wallet::{
-    maybe_enable_hsm_wallet, maybe_open_wallet, open_wallet_by_extension, read_labeled_secret_file,
-    setup_wallet_provider,
+    council_wallet_path, maybe_enable_hsm_wallet, maybe_open_wallet, open_wallet_by_extension,
+    read_labeled_secret_file, resolve_wallet_config, setup_wallet_provider,
 };
 
 pub(crate) fn build_channels_config(node_config: &NodeConfig) -> ChannelsConfig {
@@ -87,34 +89,54 @@ fn register_node_rpc_handlers(
     }
 }
 
+fn parse_rpc_server_config(
+    mut rpc_config_json: Option<Value>,
+    network: u32,
+) -> Result<neo_rpc_server::RpcServerConfig> {
+    let parsed = RpcServerSettings::parse(rpc_config_json.as_ref())
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .context("failed to load rpc server settings");
+    // Wipe transient credentials even if parsing or network selection fails.
+    if let Some(value) = rpc_config_json.as_mut() {
+        scrub_rpc_plugin_json_secrets(value);
+    }
+    resolve_server_config_for_startup(
+        &parsed?,
+        network,
+        rpc_config_json.as_ref().map(|_| "<in-memory>"),
+    )
+}
+
+/// Exercise the listener's TLS loader during explicit CLI checks without binding a port.
+pub(super) async fn preflight_rpc_tls(
+    node_config: &NodeConfig,
+    protocol: &neo_protocol::ProtocolSettings,
+) -> Result<()> {
+    let Some(config) = node_config.build_rpc_server_plugin_config_value(protocol)? else {
+        return Ok(());
+    };
+    let settings = parse_rpc_server_config(Some(config), protocol.network)?;
+    let tls = neo_rpc_server::build_tls_config_from_settings(&settings)
+        .await
+        .map_err(|err| anyhow::anyhow!("RPC TLS configuration error: {err}"))?;
+    RpcServer::validate_auth_transport(settings.bind_address, &settings.rpc_user, tls.is_some())?;
+    Ok(())
+}
+
 pub(crate) async fn start_rpc_server_if_enabled(
     background_tasks: &crate::startup::tasks::BackgroundTasks,
     node_config: &NodeConfig,
     system: Arc<NeoSystem>,
     network: u32,
-    mut rpc_config_json: Option<Value>,
+    rpc_config_json: Option<Value>,
     expose_state_service_rpc: bool,
+    rpc_events: RpcEvents,
 ) -> Result<Option<Arc<ParkingRwLock<RpcServer>>>> {
     if !node_config.rpc.enabled {
         return Ok(None);
     }
 
-    let parsed_settings = RpcServerSettings::parse(rpc_config_json.as_ref())
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to load rpc server settings")?;
-
-    let settings = resolve_server_config_for_startup(
-        &parsed_settings,
-        network,
-        rpc_config_json.as_ref().map(|_| "<in-memory>"),
-    );
-    // Wipe plaintext secrets from the transient JSON once settings own them
-    // (Zeroizing in RpcServerConfig). Avoids keeping a second live copy.
-    if let Some(value) = rpc_config_json.as_mut() {
-        scrub_rpc_plugin_json_secrets(value);
-    }
-    drop(rpc_config_json);
-    let settings = settings?;
+    let settings = parse_rpc_server_config(rpc_config_json, network)?;
 
     let has_application_logs = system
         .get_service::<ApplicationLogsService>()
@@ -145,6 +167,7 @@ pub(crate) async fn start_rpc_server_if_enabled(
         &event_system,
         &mut server,
         network,
+        rpc_events,
     )?;
     register_node_rpc_handlers(
         &mut server,

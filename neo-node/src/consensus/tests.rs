@@ -296,6 +296,7 @@ async fn consensus_extensible_screen_and_prev_timestamp_ordering() {
             max_block_size: settings.max_transactions_per_block,
             max_block_system_fee: 900_000_000_000,
             exception_policy: UnhandledExceptionPolicy::Continue,
+            role: None,
             remote_signer: None,
         },
         wallet,
@@ -587,6 +588,7 @@ async fn rejected_proposal_fires_change_view_once_with_block_rejected_by_policy_
             max_block_size: settings.max_transactions_per_block,
             max_block_system_fee: 900_000_000_000,
             exception_policy: UnhandledExceptionPolicy::Continue,
+            role: None,
             remote_signer: None,
         },
         wallet,
@@ -765,6 +767,7 @@ async fn primary_prepare_request_broadcasts_inv_for_proposed_transactions() {
             max_block_size: settings.max_transactions_per_block,
             max_block_system_fee: 2_000_000_000,
             exception_policy: UnhandledExceptionPolicy::Continue,
+            role: None,
             remote_signer: None,
         },
         wallet,
@@ -823,8 +826,9 @@ async fn primary_prepare_request_broadcasts_inv_for_proposed_transactions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_active_round() {
-    use neo_consensus::ConsensusEvent;
+    use neo_consensus::{ConsensusContext, ConsensusEvent};
     use neo_primitives::UnhandledExceptionPolicy;
+    let dir = tempfile::tempdir().expect("flight recorder directory");
     let settings = ProtocolSettings::default();
     let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
     let wallet: Arc<dyn Wallet> = Arc::new(Nep6Wallet::create(
@@ -835,20 +839,39 @@ async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_activ
     let mut actor = ConsensusActor::new(
         system,
         DbftSettings {
-            recovery_logs: String::new(),
+            recovery_logs: dir.path().join("recovery").display().to_string(),
             ignore_recovery_logs: true,
             auto_start: false,
             network: settings.network,
             max_block_size: settings.max_transactions_per_block,
             max_block_system_fee: 2_000_000_000,
             exception_policy: UnhandledExceptionPolicy::Continue,
+            role: None,
             remote_signer: None,
         },
         wallet,
     );
 
+    let view_changes = || {
+        crate::ops::metrics::telemetry()
+            .export_prometheus()
+            .lines()
+            .find_map(|line| line.strip_prefix("neo_consensus_view_changes_total "))
+            .expect("view changes metric")
+            .parse::<u64>()
+            .expect("counter")
+    };
+    let before = view_changes();
+    let service_at = |view| {
+        let mut context = ConsensusContext::new(10, Vec::new(), None, None);
+        context.view_number = view;
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        ConsensusService::with_context(settings.network, context, Vec::new(), tx)
+    };
     actor.current_block_index = Some(10);
     actor.current_view = 2;
+    actor.service = Some(service_at(2));
+    actor.sync_view_from_service();
     actor.proposal_rejected = true;
     actor
         .proposal_transactions
@@ -872,6 +895,8 @@ async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_activ
     assert_eq!(actor.current_view, 2);
     assert!(actor.proposal_rejected);
     assert_eq!(actor.proposal_transactions.len(), 1);
+    assert_eq!(view_changes(), before);
+    assert_eq!(actor.flight_recorder.len(), 0);
 
     // Stale RequestTransactions from block 9 must be ignored.
     actor
@@ -882,6 +907,7 @@ async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_activ
         .await;
 
     // A newer ViewChanged for the active block advances current_view and clears round state.
+    actor.service = Some(service_at(3));
     actor
         .on_service_event(ConsensusEvent::ViewChanged {
             block_index: 10,
@@ -892,6 +918,27 @@ async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_activ
     assert_eq!(actor.current_view, 3);
     assert!(!actor.proposal_rejected);
     assert!(actor.proposal_transactions.is_empty());
+    actor.sync_view_from_service();
+    assert_eq!(view_changes(), before + 1);
+
+    // The timer and inbound relay paths observe the transition before the queued event.
+    actor.service = Some(service_at(4));
+    actor.sync_view_from_service();
+    assert_eq!(actor.current_view, 4);
+    actor.proposal_rejected = true;
+    actor
+        .on_service_event(ConsensusEvent::ViewChanged {
+            block_index: 10,
+            old_view: 3,
+            new_view: 4,
+        })
+        .await;
+    assert!(
+        actor.proposal_rejected,
+        "duplicate event must preserve the new view"
+    );
+    assert_eq!(view_changes(), before + 2);
+    assert_eq!(actor.flight_recorder.len(), 2);
 
     // A ChangeView payload stamped with old view 0 (target view 1) must still pass
     // the view fence when current_view == 1, and only be dropped once current_view > 1.
@@ -982,6 +1029,7 @@ fn consensus_controller_start_and_empty_wallet_change_do_not_panic_without_tokio
         max_block_size: 262_144,
         max_block_system_fee: 900_000_000_000,
         exception_policy: neo_primitives::UnhandledExceptionPolicy::Ignore,
+        role: None,
         remote_signer: None,
     };
     let wallet = Arc::new(Nep6Wallet::create(
@@ -1005,4 +1053,127 @@ fn consensus_controller_start_and_empty_wallet_change_do_not_panic_without_tokio
     rt.block_on(async {
         system.shutdown().await.expect("system shutdown");
     });
+}
+
+#[test]
+fn initial_sync_peer_shortage_only_applies_to_the_sampled_tip() {
+    let pending = DbftRound::InitialSyncPeers {
+        committed: 50,
+        observed: 1,
+        minimum: 2,
+    };
+    assert!(!pending.matches_committed_height(49));
+    assert!(pending.matches_committed_height(50));
+    assert!(!pending.matches_committed_height(51));
+    assert!(DbftRound::Standby(51).matches_committed_height(50));
+    assert!(!DbftRound::Standby(0).matches_committed_height(u32::MAX));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn candidate_initial_sync_peer_shortage_tracks_the_live_controller() {
+    use crate::config::{NodeConfig, NodeRole};
+    use crate::ops::role::RoleMonitor;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    let settings = ProtocolSettings {
+        network: 42,
+        validators_count: 4,
+        standby_committee: (1..=4)
+            .map(|n| {
+                KeyPair::from_private_key(&[n; 32])
+                    .unwrap()
+                    .get_public_key_point()
+                    .unwrap()
+            })
+            .collect(),
+        seed_list: Vec::new(),
+        ..Default::default()
+    };
+    let mut config = NodeConfig::parse_deployment(
+        "[dbft]\nenabled=true\nauto_start=true\nmin_sync_peers=2",
+        None,
+        Some(NodeRole::Candidate),
+    )
+    .unwrap();
+    config.role_public_key = Some(neo_cryptography::Hex::encode(
+        settings.standby_committee[0].as_bytes(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let mut dbft = config.dbft_settings(&settings).unwrap().unwrap();
+    dbft.recovery_logs = dir.path().join("recovery").display().to_string();
+    let wallet = Arc::new(Nep6Wallet::create(None, None, Arc::new(settings.clone())));
+    wallet.create_account(&[1; 32]).unwrap();
+    let system = neo_system::NeoSystem::new(settings, None, None).unwrap();
+    let monitor = RoleMonitor::install(&system, &config).unwrap().unwrap();
+    let controller = Arc::new(DbftConsensusController::new_with_signer(
+        system.clone(),
+        dbft,
+        Arc::new(WalletConsensusSigner::new(wallet)),
+    ));
+    system
+        .add_service::<DbftConsensusController, _>(controller.clone())
+        .unwrap();
+    let local = system.local_node_state().await.unwrap();
+    let first = SocketAddr::from((Ipv4Addr::LOCALHOST, 12001));
+    let second = SocketAddr::from((Ipv4Addr::LOCALHOST, 12002));
+    local.add_peer(first, None, 0, 0, 0);
+    assert!(controller.start());
+    monitor.update(&system, None, None);
+
+    // Reconcile without resampling the election, as health does between ticks.
+    // A spawned actor may still be waiting for the first peer table response.
+    let observe = || {
+        let mut status = monitor.status();
+        monitor.reconcile_round(&mut status);
+        serde_json::to_value(status).unwrap()
+    };
+    let wait = |state: &'static str, peers: Option<u64>| {
+        let observe = &observe;
+        async move {
+            tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    let live = observe();
+                    if live["state"] == state && live["initial_sync_peers"].as_u64() == peers {
+                        assert_eq!(live["min_sync_peers"].as_u64(), peers.map(|_| 2));
+                        if peers.is_none() {
+                            assert!(live.get("initial_sync_peers").is_none());
+                            assert!(live.get("min_sync_peers").is_none());
+                        }
+                        return live;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("expected {state} with peers {peers:?}, got {}", observe()))
+        }
+    };
+    let pending = wait("waiting_for_round", Some(1)).await;
+    assert_eq!(pending["validator_for_next_block"], true);
+    assert_eq!(pending["dbft_running"], true);
+    assert_eq!(pending["ready"], false);
+    assert!(pending["signing_height"].is_null());
+    monitor.update(&system, None, None);
+    assert_eq!(serde_json::to_value(monitor.status()).unwrap(), pending);
+
+    // Enough peers, but one is ahead. This still blocks initial sync for a
+    // different reason, so the cached shortage must no longer be reported.
+    local.add_peer(second, None, 0, 0, 1);
+    wait("waiting_for_round", None).await;
+    assert!(local.remove_peer(&second));
+    local.add_peer(second, None, 0, 0, 0);
+    let admitted = wait("validating", None).await;
+    assert_eq!(admitted["signing_height"], 1);
+    assert!(local.remove_peer(&second));
+    assert_eq!(observe()["ready"], true);
+
+    assert!(controller.stop_async(Duration::from_secs(2)).await);
+    wait("stopped", None).await;
+    assert!(local.remove_peer(&first));
+    assert!(controller.start());
+    wait("waiting_for_round", Some(0)).await;
+    assert!(controller.stop_async(Duration::from_secs(2)).await);
+    wait("stopped", None).await;
+    system.shutdown().await.unwrap();
 }

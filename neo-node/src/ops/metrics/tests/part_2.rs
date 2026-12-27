@@ -346,6 +346,23 @@ fn metrics_documentation_matches_the_exposition() {
     };
     full_tel.publish(sample);
     exposition.push_str(&full_tel.export_prometheus());
+    // Role gauges belong to a listener, so exercise the same writer the
+    // health handler uses instead of registering synthetic global series.
+    let mut role = Vec::new();
+    write_role_metrics(
+        &mut role,
+        crate::config::NodeRole::Oracle,
+        true,
+        true,
+        Some(crate::ops::role::DesignatedWorker {
+            worker_running: true,
+            service_active: true,
+            required_signatures: 1,
+            oracle: Some(Default::default()),
+            ..Default::default()
+        }),
+    );
+    exposition.push_str(std::str::from_utf8(&role).unwrap());
     let families: std::collections::BTreeSet<String> = exposition
         .lines()
         .filter_map(|line| line.strip_prefix("# TYPE "))

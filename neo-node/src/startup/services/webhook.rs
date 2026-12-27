@@ -6,9 +6,9 @@
 //! `CommittedHandler`, `CommittingHandler`, or mempool-callback overhead:
 //! * `NEO_WS_ENABLED=1` enables `/ws` and forwards committed blocks, contract
 //!   notifications, and mempool add/remove events to `WsEventBridge`.
-//! * `NEO_WEBHOOK_URL` enables `/ws` + `WsEventBridge` + bounded async HTTP webhook
-//!   delivery signed with `NEO_WEBHOOK_SECRET_FILE`, systemd credential
-//!   `neo_webhook_secret`, or `NEO_WEBHOOK_SECRET`.
+//! * `NEO_WEBHOOK_URL` enables bounded async HTTP delivery signed with
+//!   `NEO_WEBHOOK_SECRET_FILE`, systemd credential `neo_webhook_secret`, or
+//!   `NEO_WEBHOOK_SECRET`. This also enables `/ws` unless explicitly disabled.
 
 use super::wallet::read_labeled_secret_file;
 use crate::startup::tasks::BackgroundTasks;
@@ -206,18 +206,50 @@ fn attach_ws_mempool_hooks(pool: &mut MemoryPool, bridge: &Arc<WsEventBridge>) {
     }));
 }
 
-pub(crate) fn parse_webhook_config_from_env() -> Result<Option<WebhookConfig>> {
-    let url = std::env::var("NEO_WEBHOOK_URL").ok();
+/// Read the policy and credentials once during startup preflight. The target
+/// check and the HTTP resolver must use the same private-network setting.
+#[derive(Default)]
+pub(crate) struct RpcEvents {
+    expose_ws: bool,
+    webhook: Option<WebhookConfig>,
+    allow_private: bool,
+}
+
+impl RpcEvents {
+    #[cfg(feature = "admin")]
+    pub(crate) fn webhook_configured(&self) -> bool {
+        self.webhook.is_some()
+    }
+
+    pub(crate) fn from_env(rpc_enabled: bool) -> Result<Self> {
+        if !rpc_enabled {
+            return Ok(Self::default());
+        }
+        let allow_private = crate::env::flag("NEO_WEBHOOK_ALLOW_PRIVATE", false);
+        let webhook = parse_webhook_config_from_env(allow_private)?;
+        Ok(Self {
+            expose_ws: crate::env::flag("NEO_WS_ENABLED", webhook.is_some()),
+            webhook,
+            allow_private,
+        })
+    }
+}
+
+fn parse_webhook_config_from_env(allow_private: bool) -> Result<Option<WebhookConfig>> {
+    let Some(url) = crate::env::value("NEO_WEBHOOK_URL") else {
+        return Ok(None);
+    };
     let secret_file = std::env::var_os("NEO_WEBHOOK_SECRET_FILE").map(PathBuf::from);
     let secret_env = std::env::var("NEO_WEBHOOK_SECRET").ok().map(Zeroizing::new);
     let events_env = std::env::var("NEO_WEBHOOK_EVENTS").ok();
     let cred_dir = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
     parse_webhook_config_from(
-        url.as_deref(),
+        Some(&url),
         secret_file.as_deref(),
         secret_env.as_deref().map(String::as_str),
         events_env.as_deref(),
         cred_dir.as_deref(),
+        allow_private,
     )
 }
 
@@ -227,6 +259,7 @@ fn parse_webhook_config_from(
     secret_env: Option<&str>,
     events_env: Option<&str>,
     cred_dir: Option<&Path>,
+    allow_private: bool,
 ) -> Result<Option<WebhookConfig>> {
     let Some(raw_url) = url.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -263,7 +296,6 @@ fn parse_webhook_config_from(
             .collect()
     });
 
-    let allow_private = crate::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
     let target =
         WebhookTarget::new_with_policy(raw_url, secret.as_bytes().to_vec(), events, allow_private)
             .map_err(|err| anyhow::anyhow!("invalid webhook configuration: {err}"))?;
@@ -290,7 +322,7 @@ pub(crate) fn build_reqwest_webhook_transport(client: reqwest::Client) -> Webhoo
                 .body(delivery.body)
                 .send()
                 .await
-                .map_err(|err| format!("webhook delivery request failed: {err}"))?;
+                .map_err(|err| format!("webhook delivery request failed: {}", err.without_url()))?;
             if !response.status().is_success() {
                 return Err(format!("webhook returned HTTP {}", response.status()));
             }
@@ -299,21 +331,26 @@ pub(crate) fn build_reqwest_webhook_transport(client: reqwest::Client) -> Webhoo
     })
 }
 
-/// Enables `/ws`, registers block-commit forwarding, and starts the webhook
-/// dispatcher when `NEO_WS_ENABLED` or `NEO_WEBHOOK_URL` is configured.
+/// Share one event stream when both transports are enabled. A webhook-only
+/// node needs neither a public subscription route nor a replay buffer.
 pub(crate) fn start_ws_and_webhooks_if_enabled(
     background_tasks: &BackgroundTasks,
     system: &Arc<NeoSystem>,
     server: &mut RpcServer,
     network: u32,
+    events: RpcEvents,
 ) -> Result<()> {
-    let webhook_config = parse_webhook_config_from_env()?;
-    let ws_enabled = webhook_config.is_some() || crate::env::is_set("NEO_WS_ENABLED");
-    if !ws_enabled {
+    let bridge = if events.expose_ws {
+        info!(target: "neo", "WebSocket event stream (/ws) enabled");
+        server.enable_websocket(DEFAULT_WS_BRIDGE_CAPACITY)
+    } else if events.webhook.is_some() {
+        Arc::new(WsEventBridge::with_replay_capacity(
+            DEFAULT_WS_BRIDGE_CAPACITY,
+            0,
+        ))
+    } else {
         return Ok(());
-    }
-
-    let bridge = server.enable_websocket(DEFAULT_WS_BRIDGE_CAPACITY);
+    };
     let handler = Arc::new(WsBlockEventHandler::new(Arc::clone(&bridge)));
     system
         .register_committing_handler(
@@ -330,15 +367,12 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
         let mut guard = mempool.lock();
         attach_ws_mempool_hooks(&mut guard, &bridge);
     }
-    info!(target: "neo", "WebSocket event stream (/ws) enabled");
-
-    if let Some(config) = webhook_config {
-        let target_urls: Vec<String> = config.targets.iter().map(|t| t.url().to_string()).collect();
-        let allow_private = crate::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
+    if let Some(config) = events.webhook {
+        let target_count = config.targets.len();
         let mut client_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.request_timeout);
-        if !allow_private {
+        if !events.allow_private {
             client_builder =
                 client_builder.dns_resolver(Arc::new(neo_oracle::SsrfGuardDnsResolver::STRICT));
         }
@@ -373,7 +407,7 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
 
         info!(
             target: "neo",
-            targets = ?target_urls,
+            target_count,
             "HMAC-SHA256 webhook dispatcher started"
         );
     }
@@ -393,13 +427,20 @@ mod tests {
     #[test]
     fn parse_webhook_config_enforces_secret_sources_and_events() {
         assert!(
-            parse_webhook_config_from(None, None, None, None, None)
+            parse_webhook_config_from(None, None, None, None, None, false)
                 .expect("unset")
                 .is_none()
         );
         assert!(
-            parse_webhook_config_from(Some("https://example.test/hook"), None, None, None, None)
-                .is_err()
+            parse_webhook_config_from(
+                Some("https://example.test/hook"),
+                None,
+                None,
+                None,
+                None,
+                false
+            )
+            .is_err()
         );
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -417,6 +458,7 @@ mod tests {
             None,
             Some("block_added, notification ,"),
             None,
+            false,
         )
         .expect("valid file config")
         .expect("some config");
@@ -442,6 +484,7 @@ mod tests {
                 None,
                 None,
                 Some(&cred_dir),
+                false,
             )
             .is_err(),
             "loopback webhook URL must be rejected by default SSRF policy"
@@ -452,6 +495,7 @@ mod tests {
             None,
             None,
             Some(&cred_dir),
+            false,
         )
         .expect("systemd cred config")
         .expect("some config");

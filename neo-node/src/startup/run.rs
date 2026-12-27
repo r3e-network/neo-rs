@@ -3,15 +3,14 @@
 use super::anchor_store::restore_anchors_into_system;
 use super::ban_list_store::restore_ban_list;
 use super::cli::{
-    apply_cli_overrides, apply_import_memtable_default, apply_rpc_secret_files,
+    apply_deployment_overrides, apply_import_memtable_default, apply_rpc_secret_files,
     detect_plaintext_cli_secret_flags,
 };
 use super::config::{
-    build_feature_summary, build_state_service_settings, check_storage_access,
-    check_storage_genesis, check_storage_network, select_store_provider_with_profile,
-    validate_node_config_with_wallet,
+    build_feature_summary, check_storage_access, check_storage_genesis, check_storage_network,
+    select_store_provider_with_profile, validate_node_config_with_wallet,
 };
-use super::health_metrics::{spawn_metrics_pump, start_health_endpoint_if_enabled};
+use super::health_metrics::{spawn_metrics_pump, start_health_endpoints};
 use super::mempool_store::restore_mempool;
 use super::reference_roots::configure_live_reference_roots;
 #[cfg(feature = "tee")]
@@ -27,7 +26,7 @@ use super::tasks::BackgroundTasks;
 #[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
 use crate::cli::NodeCli;
-use crate::config::NodeConfig;
+use crate::config::{NodeConfig, NodeRole};
 use anyhow::{Context, Result, bail};
 use neo_protocol::ProtocolSettings;
 use neo_rpc_server::application_logs::ApplicationLogsService;
@@ -78,30 +77,70 @@ pub(crate) enum StartupOutcome {
     UpgradeSwap,
 }
 
-pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
+pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     if handle_offline_cli_commands(&cli).await? {
         return Ok(StartupOutcome::CleanExit);
     }
 
+    let mut node_config = NodeConfig::load_deployment_with_profile(
+        cli.network.as_deref(),
+        cli.config.as_deref(),
+        cli.role,
+        cli.network_magic,
+        |text| {
+            #[cfg(not(feature = "admin"))]
+            let _ = text;
+            #[cfg(feature = "admin")]
+            if cli.web {
+                cli.startup_profile_revision =
+                    Some(neo_rpc_server::admin::config_api::profile_revision(text));
+            }
+        },
+    )?;
+    apply_deployment_overrides(&mut cli, &mut node_config)?;
+    cli.check_autoupgrade_role(node_config.role)?;
+    let checking_upgrade = cli.autoupgrade && cli.check_config;
+    if cli.devnet_member {
+        crate::ops::devnet::validate_member(&cli, &node_config)?;
+    }
+    if cli.show_role && (cli.check_config || cli.check_all || cli.check_storage) {
+        bail!(
+            "--show-role is a preview. Use --check-config separately to validate credentials and settings"
+        );
+    }
+    if node_config.role == Some(NodeRole::NeoFs) {
+        crate::ops::neofs_node::run(&cli, &node_config).await?;
+        return Ok(StartupOutcome::CleanExit);
+    }
+    if cli.show_role {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&node_config.role_preview())?
+        );
+        return Ok(StartupOutcome::CleanExit);
+    }
+    // Reject incompatible package storage before opening logs, reading wallet
+    // material or starting any service, including during --check-config.
+    bootstrap::validate_acc_storage(&cli, node_config.storage_backend())?;
+    if cli.import_acc.is_some() || cli.fast_sync {
+        crate::sync::import_acc::import_stop_height_from_env()?;
+    }
     let live_stop_height =
         parse_live_stop_height(std::env::var("NEO_LIVE_STOP_HEIGHT").ok().as_deref())
             .map_err(anyhow::Error::msg)?;
     configure_library_runtime_flags();
-    let mut node_config = match (cli.network.as_deref(), cli.config.as_deref()) {
-        (Some(network), Some(path)) => NodeConfig::load_with_profile(network, path)?,
-        (Some(network), None) => NodeConfig::built_in_profile(network)?,
-        (None, Some(path)) => NodeConfig::load(path)?,
-        (None, None) => NodeConfig::built_in_profile("mainnet")?,
-    };
-    if cli.rpc_hardened && cli.rpc_exchange {
-        anyhow::bail!(
-            "--rpc-hardened and --rpc-exchange are mutually exclusive; choose one RPC profile"
-        );
-    }
-    apply_cli_overrides(&cli, &mut node_config);
     apply_rpc_secret_files(&cli, &mut node_config)?;
 
-    let logging_handles = crate::ops::logging::init_tracing(&node_config.logging, cli.daemon)?;
+    // A candidate checks the live profile, which can point at the active
+    // node's rotating log. Do not open or rotate that file in the probe.
+    let _log_guard = if checking_upgrade {
+        None
+    } else {
+        crate::ops::logging::init_tracing(&node_config.logging, cli.daemon)?.guard
+    };
+    if let Some(role) = node_config.role {
+        info!(target: "neo", %role, services = %node_config.role_preview(), "resolved deployment profile");
+    }
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let deprecated_secret_replacements = detect_plaintext_cli_secret_flags(&raw_args);
     if !deprecated_secret_replacements.is_empty() {
@@ -124,7 +163,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
             -600 Access denied."
         );
     }
-    let _log_guard = logging_handles.guard;
 
     // Legacy import memtable hook (no-op under MDBX + StaticFiles).
     if let Some(memtable_mb) = apply_import_memtable_default(&cli, &mut node_config) {
@@ -155,31 +193,66 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
              [unlock_wallet] is_active = true so private keys remain strictly in external HSM/MPC"
         );
     }
-    validate_node_config_with_wallet(
+    let services = validate_node_config_with_wallet(
         &node_config,
         storage_path.as_deref(),
         backend_name.as_deref(),
         &protocol_settings,
         cli.rpc_hardened || cli.rpc_exchange,
         has_cli_wallet,
+        Some(&cli),
     )?;
+    if cli.check_config || cli.check_all {
+        super::services::preflight_rpc_tls(&node_config, &protocol_settings).await?;
+    }
+    let mut state_service_settings = services.state_service;
+    // Council reads no startup password. Retain the exact locked NEP-6
+    // session checked here across bootstrap and manual signer registration.
+    let council_wallet = if node_config.role == Some(NodeRole::Council)
+        && let Some(path) = super::services::council_wallet_path(&cli, &node_config)?
+    {
+        let wallet = neo_wallets::Nep6Wallet::open_locked(
+            path.to_str().context("council wallet path must be UTF-8")?,
+            Arc::new(protocol_settings.clone()),
+        )
+        .map_err(|_| anyhow::anyhow!("cannot read the configured council NEP-6 wallet"))?;
+        Some(Arc::new(wallet))
+    } else {
+        None
+    };
 
-    if handle_early_cli_checks(
-        &cli,
-        backend_name.as_deref(),
-        storage_path.as_deref(),
-        read_only_storage,
-        &protocol_settings,
-    )? {
-        return Ok(StartupOutcome::CleanExit);
+    if matches!(
+        node_config.role,
+        Some(
+            NodeRole::Candidate | NodeRole::Consensus | NodeRole::Oracle | NodeRole::StateValidator
+        )
+    ) && let Some((path, _password)) =
+        super::services::resolve_wallet_config(&cli, &node_config)?
+        && !path.is_file()
+    {
+        bail!("wallet file not found: {}", path.display());
     }
 
-    log_startup_banner(
-        &protocol_settings,
+    #[cfg(feature = "admin")]
+    let admin_setup = crate::admin::prepare_admin(&cli, &node_config, storage_path.as_deref())?;
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    let agent_access = crate::admin::prepare_agent_access(
+        &cli,
         &node_config,
         storage_path.as_deref(),
-        backend_name.as_deref(),
-    );
+        admin_setup.as_ref(),
+    )?;
+    if !checking_upgrade
+        && handle_early_cli_checks(
+            &cli,
+            backend_name.as_deref(),
+            storage_path.as_deref(),
+            read_only_storage,
+            &protocol_settings,
+        )?
+    {
+        return Ok(StartupOutcome::CleanExit);
+    }
 
     if read_only_storage {
         bail!(
@@ -202,33 +275,63 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
         storage_path.as_deref(),
     )?;
 
+    // This also covers automatic downloads selected by the resolved profile.
+    if fast_sync_requested && !cli.fast_sync {
+        crate::sync::import_acc::import_stop_height_from_env()?;
+    }
+    let importing_ncsp = cli.import_ncsp.is_some()
+        || cli
+            .import_acc
+            .as_deref()
+            .is_some_and(|p| crate::sync::ncsp::is_ncsp_file(p).unwrap_or(false));
+    let effective_fast_sync_url = crate::sync::fast_sync::effective_fast_sync_url(
+        &node_config.fast_sync,
+        protocol_settings.network,
+    );
+    if cli.autoupgrade
+        && (importing_ncsp
+            || (fast_sync_requested
+                && effective_fast_sync_url
+                    .split(['?', '#'])
+                    .next()
+                    .is_some_and(|p| p.to_ascii_lowercase().ends_with(".ncsp"))))
+    {
+        bail!(
+            "finish the NCSP import first, then restart with --autoupgrade and no import arguments"
+        );
+    }
+    // The same bootstrap and storage constraints apply to the installed node
+    // and a probed replacement. The latter must never open the live store.
+    if checking_upgrade {
+        let dir = crate::ops::upgrade::resolve_upgrade_dir(cli.upgrade_dir.as_deref(), None);
+        crate::ops::upgrade::automatic::validate_directory(&dir)?;
+        crate::ops::upgrade::automatic::print_compatibility()?;
+        return Ok(StartupOutcome::CleanExit);
+    }
+    log_startup_banner(
+        &protocol_settings,
+        &node_config,
+        storage_path.as_deref(),
+        backend_name.as_deref(),
+    );
+
+    let bootstrap_requested = fast_sync_requested
+        || neofs_sync_requested
+        || cli.import_acc.is_some()
+        || cli.import_ncsp.is_some();
     let store_provider = prepare_storage_provider(
         backend_name.as_deref(),
         storage_path.as_deref(),
         storage_config,
         &protocol_settings,
         read_only_storage,
-        fast_sync_requested
-            || neofs_sync_requested
-            || cli.import_acc.is_some()
-            || cli.import_ncsp.is_some(),
+        bootstrap_requested,
     )?;
 
-    let importing_ncsp = cli.import_ncsp.is_some()
-        || cli
-            .import_acc
-            .as_deref()
-            .is_some_and(|p| crate::sync::ncsp::is_ncsp_file(p).unwrap_or(false));
-    let mut state_service_settings =
-        build_state_service_settings(&node_config, storage_path.as_deref(), &protocol_settings)?;
     // Preserve the operator's explicit StateService config so auto-enabling a
     // temporary verifier for `.ncsp` import never advertises StateService RPCs
     // on a default normal node.
     let configured_state_service_settings = state_service_settings.clone();
-    let effective_fast_sync_url = crate::sync::fast_sync::effective_fast_sync_url(
-        &node_config.fast_sync,
-        protocol_settings.network,
-    );
     let fast_sync_targets_ncsp = fast_sync_requested
         && !crate::sync::fast_sync::url_selects_ngd_package(effective_fast_sync_url)
         && {
@@ -270,17 +373,9 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
     let dbft_settings = node_config.dbft_settings(&protocol_settings)?;
 
     #[cfg(feature = "ai-diagnostics")]
-    let mut diagnostics_config = node_config.diagnostics.clone().unwrap_or_default();
+    let diagnostics_config = services.diagnostics;
     #[cfg(feature = "ai-diagnostics")]
     if cli.autopilot {
-        diagnostics_config.enabled = true;
-        diagnostics_config.observe_only = false;
-        diagnostics_config.allow_self_healing_sre = true;
-        diagnostics_config.allow_peer_quarantine = true;
-        diagnostics_config.allow_rpc_shield = true;
-        diagnostics_config.allow_mempool_fee_tuning = true;
-        diagnostics_config.allow_tx_blacklist = true;
-        diagnostics_config.allow_autonomous_tuning = true;
         if node_config.rpc.enable_mcp.is_none() {
             node_config.rpc.enable_mcp = Some(true);
         }
@@ -299,6 +394,12 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
         );
     }
 
+    // A memory backend can inherit a profile's storage path. Its history and
+    // restart markers must have the same lifetime as the in-memory ledger.
+    let persistent_storage_dir = storage_path
+        .as_deref()
+        .filter(|_| store_provider.is_some())
+        .map(std::path::PathBuf::from);
     let system = initialize_neo_system(
         &node_config,
         &protocol_settings,
@@ -311,9 +412,9 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
         && !state_verifier_is_temporary
         && let Some(handlers) = system.state_commit_handlers()
         && !handlers.is_full_state()
-        && let Some(storage_dir) = storage_path.as_deref()
+        && let Some(storage_dir) = persistent_storage_dir.as_deref()
     {
-        let history_dir = std::path::Path::new(storage_dir).join("history");
+        let history_dir = storage_dir.join("history");
         let chain_tip = system.current_block_index();
         if chain_tip > 0 && !history_dir.exists() {
             info!(
@@ -360,11 +461,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
         }
     }
 
-    let auto_async_bootstrap = fast_sync_requested
-        || neofs_sync_requested
-        || cli.import_acc.is_some()
-        || cli.import_ncsp.is_some();
-    if (cli.state_root_async || auto_async_bootstrap)
+    if (cli.state_root_async || bootstrap_requested)
         && !cli.state_root_sync
         && let Some(settings) = state_service_settings.as_ref()
     {
@@ -386,14 +483,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
     // Every startup service task joins this registry so the node shuts them
     // down cooperatively; it has to exist before the first service starts.
     let background_tasks = BackgroundTasks::new();
-    let persistent_storage_dir = storage_path
-        .as_deref()
-        .filter(|_| {
-            !backend_name
-                .as_deref()
-                .is_some_and(|b| b.eq_ignore_ascii_case("memory"))
-        })
-        .map(std::path::PathBuf::from);
     let node_flight_recorder = persistent_storage_dir.as_deref().map(|dir| {
         Arc::new(crate::ops::flight_recorder::FlightRecorder::new(
             crate::ops::flight_recorder::DEFAULT_FLIGHT_RECORDER_CAPACITY,
@@ -461,12 +550,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
     ai_agent_runtime
         .configure_mempool(&diagnostics_config)
         .context("failed to configure diagnostics quarantine")?;
-    #[cfg(not(feature = "ai-diagnostics"))]
-    if cli.autopilot || node_config.diagnostics.as_ref().is_some_and(|d| d.enabled) {
-        anyhow::bail!(
-            "AI diagnostics / --autopilot requested, but this neo-node binary was built without `--features ai-diagnostics`"
-        );
-    }
 
     #[cfg(feature = "tee")]
     let tee_runtime = maybe_enable_tee_runtime(&cli, &node_config, &protocol_settings, &system)
@@ -539,30 +622,18 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
         }
     }
 
-    if crate::sync::ncsp::has_incomplete_ncsp_import(&system.store())
-        && !importing_ncsp
-        && !fast_sync_requested
-    {
+    let interrupted_ncsp = crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
+    if interrupted_ncsp && !importing_ncsp && !fast_sync_requested {
         anyhow::bail!(
             "storage contains an incomplete or cryptographically rejected NCSP v3 import; \
              wipe --storage or re-run with --import-ncsp / --fast-sync before booting"
         );
     }
 
-    system
-        .persist_genesis_if_absent()
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to persist genesis block")?;
-    if let Some(logs) = application_logs_service.as_ref() {
-        logs.flush();
-    }
-    let _ = crate::keystore::watermark_reconcile::log_startup_watermarks(
-        &system,
-        application_logs_service.as_deref(),
-    );
-
-    if handle_post_genesis_maintenance(
+    if initialize_chain_and_run_maintenance(
         &cli,
+        // An interrupted NCSP recovery must replace its indexes first.
+        node_config.role.filter(|_| !interrupted_ncsp),
         &system,
         storage_path.as_deref(),
         application_logs_service.as_deref(),
@@ -621,16 +692,56 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
         return Ok(StartupOutcome::CleanExit);
     }
 
+    // An import can replace the ledger or append new receipts. Check the
+    // resulting tip before exposing these stores to live consumers.
+    if bootstrap_requested {
+        crate::keystore::watermark_reconcile::check_required_indexes(&system, node_config.role)?;
+    }
+
+    // Reserve optional listeners before creating RUNNING.lock or starting
+    // signing roles. Do not accept requests until the sources are ready.
+    let probes = crate::ops::listeners::reserve_health(&cli, &node_config).await?;
+    let explorer_task = if let Some(port) = cli.explorer_listener() {
+        use crate::ops::explorer;
+        Some(
+            explorer::bind(
+                port,
+                explorer::Source::Node(Arc::clone(&system)),
+                background_tasks.cancellation_token(),
+            )
+            .await
+            .context("could not start --explorer")?,
+        )
+    } else {
+        None
+    };
+    #[cfg(feature = "admin")]
+    let admin_setup = match admin_setup {
+        Some(setup) => Some(setup.bind().await.context("could not start --web")?),
+        None => None,
+    };
+
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    let agent_listener =
+        if let (Some(addr), Some(mut access)) = (cli.agent_listener(), agent_access) {
+            if let Some(web) = &admin_setup {
+                web.share_agent_policy(&mut access);
+            }
+            let socket = tokio::net::TcpListener::bind(addr)
+                .await
+                .context("could not start --agent")?;
+            Some((socket, access))
+        } else {
+            None
+        };
+
     let oracle_service = maybe_enable_oracle_service(&node_config, &protocol_settings, &system)
         .context("failed to initialise OracleService")?;
 
     if node_config.rpc.enable_deferred_relay.unwrap_or(false)
-        && let Some(path) = storage_path.as_deref()
-        && !backend_name
-            .as_deref()
-            .is_some_and(|b| b.eq_ignore_ascii_case("memory"))
+        && let Some(path) = persistent_storage_dir.as_deref()
     {
-        let escrow_path = std::path::Path::new(path).join("deferred_relay.jsonl");
+        let escrow_path = path.join("deferred_relay.jsonl");
         let deferred =
             crate::deferred_relay::DeferredRelayService::open(&escrow_path, Arc::clone(&system))
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -682,14 +793,21 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
     // Before the network can connect: a banned address stays banned and prior
     // subnet-diverse anchor peers seed outbound dials before public DNS seeds.
     restore_ban_list(&node_config, &system);
-    restore_anchors_into_system(&node_config, &system);
+    if !cli.devnet_member {
+        restore_anchors_into_system(&node_config, &system);
+    }
 
     let channels_config = build_channels_config(&node_config);
     system
         .start_node(channels_config)
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("failed to start P2P subsystem")?;
+    if cli.devnet_member {
+        crate::ops::devnet::maintain_topology(&background_tasks, &system, &node_config)?;
+    }
 
+    #[cfg(feature = "admin")]
+    let webhook_configured = services.rpc_events.webhook_configured();
     let rpc_server = start_rpc_server_if_enabled(
         &background_tasks,
         &node_config,
@@ -697,6 +815,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
         protocol_settings.network,
         rpc_plugin_config_json,
         configured_state_service_settings.is_some(),
+        services.rpc_events,
     )
     .await
     .context("failed to start RPC server")?;
@@ -731,6 +850,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
 
     #[cfg_attr(not(feature = "admin"), allow(unused_variables))]
     let signing = initialize_signing_and_roles(RoleInitContext {
+        tasks: &background_tasks,
         cli: &cli,
         node_config: &node_config,
         protocol_settings: &protocol_settings,
@@ -740,24 +860,41 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
         state_service_auto_verify,
         state_service_settings: &configured_state_service_settings,
         dbft_settings: &dbft_settings,
+        council_wallet,
         #[cfg(feature = "tee")]
         tee_runtime: tee_runtime.as_ref(),
     })
     .await?;
 
-    let health_state = Arc::new(RwLock::new(crate::ops::health::HealthState::default()));
-    start_health_endpoint_if_enabled(&background_tasks, &cli, &node_config, health_state.clone());
-    if let Some(raw_bind) = cli.state_sync_sidecar_bind.as_deref() {
-        let bind_addr: std::net::SocketAddr = raw_bind.parse().with_context(|| {
-            format!("invalid --state-sync-sidecar-bind address '{raw_bind}' (expected IP:PORT)")
-        })?;
-        crate::sync::state_sync_sidecar::spawn_sidecar_server(
-            bind_addr,
-            system.store(),
-            &background_tasks,
-        )
-        .await?;
+    let rebroadcast = super::rebroadcast::LocalRebroadcast::from_config(
+        &node_config,
+        #[cfg(all(feature = "mcp", feature = "admin"))]
+        &background_tasks,
+    );
+    let health_state = Arc::new(RwLock::new(crate::ops::health::HealthState {
+        #[cfg(all(feature = "mcp", feature = "admin"))]
+        local_rebroadcast: rebroadcast.clone(),
+        role: crate::ops::role::RoleMonitor::install(&system, &node_config)?,
+        devnet_member: cli.devnet_member,
+        ..Default::default()
+    }));
+    if let Some(task) = explorer_task {
+        background_tasks.spawn("block-explorer", task);
     }
+    let sidecar = if let Some(bind_addr) = cli.state_sync_sidecar_listener()? {
+        Some(
+            crate::sync::state_sync_sidecar::spawn_sidecar_server(
+                bind_addr,
+                system.store(),
+                &background_tasks,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "admin"))]
+    let _ = sidecar;
     spawn_metrics_pump(
         &background_tasks,
         system.clone(),
@@ -766,16 +903,65 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
         Some(Arc::clone(&crash_height_atomic)),
         Some(Arc::clone(&crash_fatal_flag)),
     );
-    super::health_metrics::spawn_local_tx_rebroadcaster_if_enabled(
-        &background_tasks,
+    if let Some(worker) = rebroadcast {
+        worker.start(&background_tasks, system.clone());
+    }
+
+    #[cfg(feature = "admin")]
+    let integrations = crate::ops::integrations::Integrations::new(
+        &cli,
         &node_config,
-        system.clone(),
+        rpc_server.as_ref().map(|r| r.read()).as_deref(),
+        webhook_configured,
+        &probes,
+        sidecar,
+    );
+    start_health_endpoints(
+        probes,
+        &background_tasks,
+        &cli,
+        &node_config,
+        health_state.clone(),
     );
 
-    // Web admin console: opt-in via --admin-port / NEO_ADMIN_PORT. The facts
+    // Construct one pool only if a local management transport was requested.
+    // Web and MCP must compete for the same simulation slot and use the
+    // running RPC budget, even when they have separate credentials.
+    #[cfg(feature = "admin")]
+    let rpc_max_gas_invoke = rpc_server
+        .as_ref()
+        .map(|rpc| rpc.read().settings().max_gas_invoke);
+    #[cfg(feature = "admin")]
+    let operator_pool = std::sync::LazyLock::new(|| {
+        let pool = neo_rpc_server::admin::AdminMempool::new(system.clone(), None);
+        match &rpc_server {
+            Some(rpc) => pool.with_rpc_policy(rpc.read().settings()),
+            None => pool,
+        }
+    });
+
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    if let Some((listener, access)) = agent_listener {
+        let service = crate::ops::agent::Server::new(
+            access,
+            operator_pool.clone(),
+            health_state.clone(),
+            rpc_server.clone(),
+            &cli,
+            &node_config,
+            dbft_settings.is_some(),
+            integrations.clone(),
+        );
+        background_tasks.spawn(
+            "local-agent",
+            crate::ops::agent::serve(service, listener, background_tasks.cancellation_token()),
+        );
+    }
+
+    // The web admin console starts only with an explicit --web. The facts
     // struct carries feature-gated startup state the adapter cannot observe.
     #[cfg(feature = "admin")]
-    {
+    if let Some(admin_setup) = admin_setup {
         #[cfg(feature = "tee")]
         let tee_runtime_active = tee_runtime.is_some();
         #[cfg(not(feature = "tee"))]
@@ -818,12 +1004,14 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
                     neo_keystore::signing::SecurityLevel::Software => "software",
                     neo_keystore::signing::SecurityLevel::Offline => "offline",
                 });
-        crate::admin::start_admin_console_if_enabled(
+        crate::admin::start_admin_console(
             &background_tasks,
+            admin_setup,
+            integrations.web(health_state.clone(), &cli, rpc_server.is_some()),
             &cli,
             &node_config,
             &protocol_settings,
-            system.clone(),
+            operator_pool.clone(),
             storage_path.clone(),
             backend_name.clone(),
             signing.wallet_provider.clone(),
@@ -837,21 +1025,28 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
                 tee_wallet_enabled: signing.tee_wallet_enabled,
                 hsm_wallet_enabled: signing.hsm_wallet_enabled,
                 nep6_wallet_enabled: signing.nep6_wallet_enabled,
+                wallet_pinned: has_cli_wallet,
                 signer_backend_label,
                 signer_security_level,
                 oracle_enabled: oracle_service.is_some(),
-                state_service_enabled: state_service_auto_verify,
+                state_service_enabled: configured_state_service_settings.is_some(),
+                state_signing: state_service_auto_verify,
+                transaction_signing: cli.admin_signing
+                    || (rpc_server.is_some() && !super::cli::rpc_wallet_disabled(&cli)),
                 consensus_enabled: dbft_settings.is_some(),
                 rpc_live: rpc_server.is_some(),
+                rpc_max_gas_invoke,
                 signer_live: signing.signer_runtime.is_some(),
                 #[cfg(feature = "ai-diagnostics")]
                 ai_agent_enabled: diagnostics_config.enabled,
                 #[cfg(not(feature = "ai-diagnostics"))]
                 ai_agent_enabled: false,
             },
-        );
+        )?;
     }
 
+    #[cfg(feature = "admin")]
+    drop(operator_pool);
     super::signal::notify_systemd("READY=1");
     super::signal::spawn_systemd_watchdog(&background_tasks);
     info!(target: "neo", "node running, press Ctrl+C to stop");
@@ -861,9 +1056,18 @@ pub(crate) async fn run(cli: NodeCli) -> Result<StartupOutcome> {
     .then(|| crate::ops::upgrade::resolve_upgrade_dir(cli.upgrade_dir.as_deref(), None));
 
     wait_and_shutdown(ShutdownContext {
+        devnet_member: cli.devnet_member,
+        stop_on_eof: cli.stop_on_eof,
         live_stop_height,
         shutdown_drain_secs: cli.shutdown_drain_secs,
         upgrade_watch_dir,
+        autoupgrade: cli.autoupgrade,
+        stagger_upgrades: roles::stagger_upgrades(
+            node_config.role,
+            dbft_settings.as_ref(),
+            oracle_service.is_some(),
+            state_service_auto_verify,
+        ),
         node_config: &node_config,
         storage_dir: persistent_storage_dir.as_deref(),
         system,
@@ -891,23 +1095,19 @@ use bootstrap::{
     resolve_bootstrap_sync_modes,
 };
 use early_checks::handle_early_cli_checks;
-use maintenance::{handle_post_genesis_maintenance, run_pre_p2p_bootstrap_syncs};
-#[cfg(test)]
-use offline::{
-    decode_signed_le_u32, inspect_wallet_offline, prune_storage_history_with_static_cfg,
-    rebuild_mpt_for_store,
-};
+use maintenance::{initialize_chain_and_run_maintenance, run_pre_p2p_bootstrap_syncs};
 use offline_commands::handle_offline_cli_commands;
 use runtime_flags::configure_library_runtime_flags;
 
 #[cfg(test)]
 mod sentinel_decode_tests {
+    #[cfg(feature = "sqlite-wallet")]
+    use super::offline::inspect_wallet_offline;
+    #[cfg(feature = "mdbx")]
+    use super::offline::prune_storage_history_with_static_cfg;
     #[cfg(feature = "ai-diagnostics")]
     use super::offline::verify_audit_log_file;
-    use super::{
-        decode_signed_le_u32, inspect_wallet_offline, prune_storage_history_with_static_cfg,
-        rebuild_mpt_for_store,
-    };
+    use super::offline::{decode_signed_le_u32, rebuild_mpt_for_store};
 
     #[cfg(feature = "sqlite-wallet")]
     #[test]

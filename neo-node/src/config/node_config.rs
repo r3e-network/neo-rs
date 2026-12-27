@@ -29,28 +29,108 @@ use super::plugin_settings::{
 use super::sections::*;
 
 impl NodeConfig {
-    /// Loads configuration from disk using the Neo CLI TOML schema.
-    pub(crate) fn load(path: &Path) -> Result<Self> {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("unable to read configuration at {}", path.display()))?;
-        let config = toml::from_str(&contents)
-            .with_context(|| format!("invalid node configuration in {}", path.display()))?;
-        Ok(config)
+    #[cfg(test)]
+    pub(crate) fn load_deployment(
+        network: Option<&str>,
+        path: Option<&Path>,
+        role: Option<super::NodeRole>,
+        network_magic: Option<u32>,
+    ) -> Result<Self> {
+        Self::load_deployment_with_profile(network, path, role, network_magic, |_| {})
     }
 
-    /// Loads a user TOML override on top of a built-in network profile (`mainnet` / `testnet`).
-    ///
-    /// Fields explicitly specified in `path` always win; omitted `Option` fields
-    /// and omitted sections (`state_service`, `mempool`, `p2p.seed_nodes`,
-    /// `rpc.enabled`, `rpc.disabled_methods`) inherit the built-in profile defaults.
-    pub(crate) fn load_with_profile(network: &str, path: &Path) -> Result<Self> {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("unable to read configuration at {}", path.display()))?;
-        let raw: toml::Table = toml::from_str(&contents)
-            .with_context(|| format!("invalid node configuration in {}", path.display()))?;
-        let mut loaded: Self = toml::from_str(&contents)
-            .with_context(|| format!("invalid node configuration in {}", path.display()))?;
-        let base = Self::built_in_profile(network)?;
+    /// Observe the parsed bytes once. A second disk read can race a profile edit.
+    pub(crate) fn load_deployment_with_profile(
+        network: Option<&str>,
+        path: Option<&Path>,
+        role: Option<super::NodeRole>,
+        network_magic: Option<u32>,
+        on_profile: impl FnOnce(&str),
+    ) -> Result<Self> {
+        if let Some(path) = path {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("unable to read configuration at {}", path.display()))?;
+            let config = Self::parse_deployment_with_magic(&text, network, role, network_magic)
+                .with_context(|| format!("invalid node configuration in {}", path.display()))?;
+            on_profile(&text);
+            Ok(config)
+        } else {
+            // The unprofiled CLI has historically defaulted to MainNet.
+            let network = network.or(role.is_none().then_some("mainnet"));
+            Self::parse_deployment_with_magic("", network, role, network_magic)
+        }
+    }
+
+    /// Preserve standalone TOML semantics when neither a network nor a role is selected.
+    pub(crate) fn parse_deployment(
+        text: &str,
+        network: Option<&str>,
+        role: Option<super::NodeRole>,
+    ) -> Result<Self> {
+        Self::parse_deployment_with_magic(text, network, role, None)
+    }
+
+    pub(crate) fn parse_deployment_with_magic(
+        text: &str,
+        network: Option<&str>,
+        role: Option<super::NodeRole>,
+        network_magic: Option<u32>,
+    ) -> Result<Self> {
+        let mut loaded: Self = toml::from_str(text)?;
+        if network.is_some() && loaded.network.private_committee.is_some() {
+            bail!("a private committee cannot inherit a public --network profile");
+        }
+        if let (Some(cli), Some(file)) = (role, loaded.role)
+            && cli != file
+        {
+            bail!("--role {cli} conflicts with configured role {file}");
+        }
+        let role = role.or(loaded.role);
+        let raw: toml::Table = toml::from_str(text)?;
+        loaded.p2p.seed_nodes_explicit = raw
+            .get("p2p")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|t| t.contains_key("seed_nodes") || t.contains_key("SeedList"));
+        if role.is_none() && network.is_none() {
+            return Ok(loaded);
+        }
+        if role == Some(super::NodeRole::NeoFs) {
+            if raw
+                .keys()
+                .any(|key| !matches!(key.as_str(), "role" | "neofs_node"))
+            {
+                bail!(
+                    "role neofs accepts only role and [neofs_node] in its wrapper. Configure all storage services in the native TOML"
+                );
+            }
+            loaded.role = role;
+            return Ok(loaded);
+        }
+        // A named role derives ports, seeds, protocol and storage together.
+        // Unnamed profiles retain the historical late handshake override.
+        let magic = if role.is_some() {
+            role_network_magic(&loaded.network, network_magic)?
+        } else {
+            loaded.network.network_magic
+        };
+        let mut base = match (network, magic) {
+            (Some(name), _) => Self::built_in_profile(name)?,
+            (None, Some(TESTNET_MAGIC)) => Self::built_in_profile("testnet")?,
+            (None, None | Some(MAINNET_MAGIC)) => Self::built_in_profile("mainnet")?,
+            // A private network must never inherit public seeds.
+            (None, Some(_)) => {
+                let mut base = Self::default();
+                base.network.network_type = Some("private".to_owned());
+                base.network.network_magic = magic;
+                base
+            }
+        };
+        if let Some(role) = role {
+            if magic.is_some() && magic != base.network.network_magic {
+                bail!("role {role} network conflicts with the selected network profile");
+            }
+            loaded.apply_role_defaults(role, &raw, &mut base)?;
+        }
 
         if loaded.network.network_type.is_none() {
             loaded.network.network_type = base.network.network_type;
@@ -89,10 +169,7 @@ impl NodeConfig {
         if loaded.p2p.broadcast_history_limit.is_none() {
             loaded.p2p.broadcast_history_limit = base.p2p.broadcast_history_limit;
         }
-        let raw_p2p = raw.get("p2p").and_then(toml::Value::as_table);
-        let p2p_has_seeds =
-            raw_p2p.is_some_and(|t| t.contains_key("seed_nodes") || t.contains_key("SeedList"));
-        if !p2p_has_seeds {
+        if !loaded.p2p.seed_nodes_explicit {
             loaded.p2p.seed_nodes = base.p2p.seed_nodes;
         }
 
@@ -247,8 +324,12 @@ impl NodeConfig {
         if let Some(magic) = self.network.network_magic {
             settings.network = magic;
         }
+        if let Some((committee, validators)) = &self.network.private_committee {
+            settings.standby_committee.clone_from(committee);
+            settings.validators_count = i32::from(*validators);
+        }
 
-        if !self.p2p.seed_nodes.is_empty() {
+        if self.role.is_some() || self.p2p.seed_nodes_explicit || !self.p2p.seed_nodes.is_empty() {
             settings.seed_list.clone_from(&self.p2p.seed_nodes);
         }
 
@@ -489,10 +570,45 @@ impl NodeConfig {
             if !section.enabled {
                 return Ok(None);
             }
-            return Ok(Some(dbft_section_settings(
-                section,
-                protocol_settings.network,
-            )));
+            let mut settings = dbft_section_settings(section, protocol_settings.network);
+            if matches!(
+                self.role,
+                Some(super::NodeRole::Consensus | super::NodeRole::Candidate)
+            ) {
+                let standby = self.role == Some(super::NodeRole::Candidate);
+                let account = self.role_key()?.map(|key| {
+                    neo_execution::Contract::create_signature_contract(key).script_hash()
+                });
+                if standby && account.is_none() {
+                    bail!("candidate standby requires role_public_key");
+                }
+                let public_network =
+                    matches!(protocol_settings.network, MAINNET_MAGIC | TESTNET_MAGIC);
+                let default_peers = if public_network {
+                    3
+                } else {
+                    u16::from(protocol_settings.validators_count > 1)
+                };
+                let peers = section.min_sync_peers.unwrap_or(default_peers);
+                if public_network && peers == 0 {
+                    bail!("dbft.min_sync_peers must be positive on mainnet and testnet");
+                }
+                if self
+                    .p2p
+                    .max_connections
+                    .is_some_and(|max| usize::from(peers) > max)
+                {
+                    bail!("dbft.min_sync_peers cannot exceed p2p.max_connections");
+                }
+                settings.role = Some(DbftRole {
+                    account,
+                    standby,
+                    min_sync_peers: peers.into(),
+                });
+            } else if section.min_sync_peers.is_some() {
+                bail!("dbft.min_sync_peers requires role consensus or candidate");
+            }
+            return Ok(Some(settings));
         }
 
         if let Some(consensus) = &self.consensus {
@@ -546,7 +662,8 @@ impl NodeConfig {
         // Fail closed: a lone user or password is never intentional.
         if has_user != has_pass {
             return Some(
-                "rpc.rpc_user and rpc.rpc_pass must both be set (non-blank), or both omitted"
+                "rpc.rpc_user and rpc.rpc_pass must both be set (non-blank). \
+                 Use --rpc-user <USER> and --rpc-pass-file <PATH>"
                     .into(),
             );
         }
@@ -557,8 +674,8 @@ impl NodeConfig {
 
         if !has_user || !has_pass {
             return Some(
-                "RPC authentication requires non-blank rpc_user and rpc_pass \
-                 (set both, or clear them and leave auth_enabled = false)"
+                "RPC authentication requires non-blank rpc_user and rpc_pass. \
+                 Set both with --rpc-user <USER> and --rpc-pass-file <PATH>"
                     .into(),
             );
         }
@@ -739,10 +856,40 @@ impl NodeConfig {
     }
 }
 
+pub(super) fn role_network_magic(
+    network: &NetworkSection,
+    cli_magic: Option<u32>,
+) -> Result<Option<u32>> {
+    if let (Some(file), Some(cli)) = (network.network_magic, cli_magic)
+        && file != cli
+    {
+        bail!("--network-magic {cli} conflicts with configured network_magic {file}");
+    }
+    let magic = network.network_magic.or(cli_magic);
+    if magic == Some(0) {
+        bail!("a deployment role requires a nonzero network_magic");
+    }
+    let Some(name) = network.network_type.as_deref() else {
+        return Ok(magic);
+    };
+    let inferred = infer_magic_from_type(name)
+        .with_context(|| format!("unsupported role network_type '{name}'"))?;
+    if let Some(explicit) = magic {
+        let conflict = match inferred {
+            MAINNET_MAGIC | TESTNET_MAGIC => explicit != inferred,
+            _ => matches!(explicit, MAINNET_MAGIC | TESTNET_MAGIC),
+        };
+        if conflict {
+            bail!("network_type '{name}' conflicts with network_magic {explicit}");
+        }
+    }
+    Ok(Some(magic.unwrap_or(inferred)))
+}
+
 pub(super) fn infer_magic_from_type(network_type: &str) -> Option<u32> {
     match network_type.to_ascii_lowercase().as_str() {
-        "mainnet" | "main" => Some(0x334F454E),
-        "testnet" | "test" => Some(0x3554334E),
+        "mainnet" | "main" => Some(MAINNET_MAGIC),
+        "testnet" | "test" => Some(TESTNET_MAGIC),
         "privatenet" | "private" => Some(0x4E454F50),
         _ => None,
     }
@@ -792,7 +939,8 @@ keep_package = true
         )
         .expect("write override toml");
 
-        let cfg = NodeConfig::load_with_profile("mainnet", &path).expect("merge profile");
+        let cfg = NodeConfig::load_deployment(Some("mainnet"), Some(&path), None, None)
+            .expect("merge profile");
         assert_eq!(cfg.network.network_magic, Some(MAINNET_MAGIC));
         assert_eq!(cfg.storage.backend.as_deref(), Some("mdbx"));
         assert!(!cfg.p2p.seed_nodes.is_empty());

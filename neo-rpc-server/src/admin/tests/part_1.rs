@@ -427,6 +427,20 @@ fn validate_admin_config_fails_closed() {
         trusted_proxy: None,
     };
     assert!(crate::admin::validate_admin_config(&ok).is_ok());
+    for (value, expected) in [
+        ("a".repeat(16), true),
+        ("a".repeat(4096), true),
+        ("a".repeat(4097), false),
+        (" ".repeat(24), false),
+        ("a".repeat(24) + "\n", false),
+        ("a".repeat(18) + "\tb", false),
+    ] {
+        let test = AdminServerConfig {
+            token: Some(Zeroizing::new(value)),
+            ..ok.clone()
+        };
+        assert_eq!(crate::admin::validate_admin_config(&test).is_ok(), expected);
+    }
 
     // A trusted proxy is a single address; an unspecified one would match
     // nobody or everybody depending on the stack, so it is refused.

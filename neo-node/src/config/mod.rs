@@ -2,9 +2,14 @@
 //!
 //! This module provides configuration parsing for the Neo N3 blockchain node.
 
+pub(crate) mod docker;
 mod node_config;
 mod plugin_settings;
+mod role;
 mod sections;
+#[cfg(feature = "admin")]
+pub(crate) use role::parse_public_key;
+pub(crate) use role::{NeoFsNodeSection, NodeRole};
 pub(crate) use sections::DbftRemoteSignerSection;
 
 pub(crate) use plugin_settings::{

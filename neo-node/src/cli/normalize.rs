@@ -1,9 +1,419 @@
 //! Maps optional subcommands onto the flat CLI fields.
 
 use super::args::NodeCli;
-use super::commands::{DbCommand, NodeCommand, SnapshotCommand, WalletCommand};
+use super::commands::{DbCommand, NodeCommand, SnapshotCommand, UpgradeCommand, WalletCommand};
+
+fn devnet_accepts_parent_arg(id: &str) -> bool {
+    matches!(
+        id,
+        "web"
+            | "agent"
+            | "agent_port"
+            | "agent_token_file"
+            | "agent_control_token_file"
+            | "admin_port"
+            | "admin_bind"
+            | "admin_token"
+            | "admin_token_file"
+            | "admin_trusted_proxy"
+            | "admin_public_origin"
+            | "admin_policy_file"
+            | "explorer"
+            | "explorer_port"
+            | "stop_on_eof"
+    )
+}
+
+fn autoupgrade_conflict(option: &str) -> clap::Error {
+    clap::Error::raw(
+        clap::error::ErrorKind::ArgumentConflict,
+        format!("--autoupgrade requires a running N3 node and cannot be combined with {option}\n"),
+    )
+}
+
+/// Check both command-line positions before normalizing. A global clap
+/// argument would collapse two explicit values into the last occurrence.
+fn check_deployment_arguments(matches: &clap::ArgMatches) -> clap::error::Result<()> {
+    use crate::config::NodeRole;
+    use clap::parser::ValueSource;
+    let Some((command @ ("run" | "init"), child)) = matches.subcommand() else {
+        return Ok(());
+    };
+    let repeated = |id: &str| {
+        matches.value_source(id) == Some(ValueSource::CommandLine)
+            && child.value_source(id) == Some(ValueSource::CommandLine)
+    };
+    let conflict = |name: &str| {
+        clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            format!("conflicting --{name} values before and after {command}\n"),
+        )
+    };
+    if repeated("role") && matches.get_one::<NodeRole>("role") != child.get_one::<NodeRole>("role")
+    {
+        return Err(conflict("role"));
+    }
+    if command == "run" {
+        if repeated("network_magic")
+            && matches.get_one::<u32>("network_magic") != child.get_one::<u32>("network_magic")
+        {
+            return Err(conflict("network-magic"));
+        }
+        for id in ["network", "role_public_key"] {
+            if repeated(id) {
+                let normalized = |args: &clap::ArgMatches| {
+                    let text = args
+                        .get_one::<String>(id)
+                        .expect("explicit value")
+                        .trim()
+                        .to_ascii_lowercase();
+                    match (id, text.as_str()) {
+                        ("network", "main" | "test") => format!("{text}net"),
+                        ("role_public_key", _) => {
+                            text.strip_prefix("0x").unwrap_or(&text).to_owned()
+                        }
+                        _ => text,
+                    }
+                };
+                if normalized(matches) != normalized(child) {
+                    return Err(conflict(&id.replace('_', "-")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Only explicit root paths apply to upgrade actions. Keep their existing
+/// environment defaults, with both CLI positions taking precedence.
+fn normalize_upgrade_paths(
+    root: &clap::ArgMatches,
+    action: &mut UpgradeCommand,
+) -> clap::error::Result<()> {
+    use clap::parser::ValueSource;
+    use std::path::PathBuf;
+
+    let (name, child) = root
+        .subcommand_matches("upgrade")
+        .and_then(clap::ArgMatches::subcommand)
+        .expect("parsed upgrade action");
+    let (directory, storage, config) = match action {
+        UpgradeCommand::Check { storage, .. } => (None, Some(storage), None),
+        UpgradeCommand::Stage {
+            upgrade_dir,
+            config,
+            ..
+        } => (Some(upgrade_dir), None, Some(config)),
+        UpgradeCommand::Apply { upgrade_dir, .. }
+        | UpgradeCommand::Rollback { upgrade_dir, .. } => (Some(upgrade_dir), None, None),
+        UpgradeCommand::Status {
+            upgrade_dir,
+            storage,
+            ..
+        } => (Some(upgrade_dir), Some(storage), None),
+    };
+    for (id, slot) in [
+        ("upgrade_dir", directory),
+        ("storage", storage),
+        ("config", config),
+    ] {
+        if root.value_source(id) != Some(ValueSource::CommandLine) {
+            continue;
+        }
+        let flag = id.replace('_', "-");
+        let Some(slot) = slot else {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("--{flag} cannot be combined with upgrade {name}\n"),
+            ));
+        };
+        let value = root.get_one::<PathBuf>(id).expect("explicit path");
+        if child.value_source(id) == Some(ValueSource::CommandLine) && slot.as_ref() != Some(value)
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("conflicting --{flag} values before and after upgrade {name}\n"),
+            ));
+        }
+        *slot = Some(value.clone());
+    }
+    Ok(())
+}
 
 impl NodeCli {
+    /// Called again after the startup profile has resolved a role from TOML.
+    pub(crate) fn check_autoupgrade_role(
+        &self,
+        role: Option<crate::config::NodeRole>,
+    ) -> clap::error::Result<()> {
+        if self.autoupgrade && role == Some(crate::config::NodeRole::NeoFs) {
+            return Err(autoupgrade_conflict("--role neofs"));
+        }
+        Ok(())
+    }
+
+    /// Check the actual normalized mode before the watchdog can start. A
+    /// regular .acc import or fast sync continues into a live N3 node.
+    fn check_autoupgrade(&self, command: Option<&str>) -> clap::error::Result<()> {
+        if let Some(other) = command.filter(|&name| name != "run") {
+            return Err(autoupgrade_conflict(other));
+        }
+        self.check_autoupgrade_role(self.role)?;
+        if let Some(option) = self.non_daemon_option(false) {
+            return Err(autoupgrade_conflict(option));
+        }
+        Ok(())
+    }
+
+    /// Both persistent services and the upgrade watcher require a process
+    /// that stays online and can safely start again with the same arguments.
+    pub(crate) fn non_daemon_option(&self, allow_neofs: bool) -> Option<&'static str> {
+        for (active, option) in [
+            (self.devnet_member, "--devnet-member"),
+            (self.show_role, "--show-role"),
+            (
+                !allow_neofs && self.neofs_config.is_some(),
+                "--neofs-config",
+            ),
+            (
+                !allow_neofs && self.neofs_binary.is_some(),
+                "--neofs-binary",
+            ),
+            (
+                !allow_neofs && self.neofs_wallet_pass_file.is_some(),
+                "--neofs-wallet-pass-file",
+            ),
+            (self.check_storage, "--check-storage"),
+            (self.check_all, "--check-all"),
+            (self.doctor, "--doctor"),
+            (self.init_config.is_some(), "--init-config"),
+            (self.decode_id.is_some(), "--decode-id"),
+            (self.import_only, "--import-only"),
+            // A completed NCSP import cannot run again on the next restart.
+            (self.import_ncsp.is_some(), "--import-ncsp"),
+            (self.export_acc.is_some(), "--export-acc"),
+            (self.export_ncsp.is_some(), "--export-ncsp"),
+            (self.backup_dir.is_some(), "--backup-dir"),
+            (self.db_stat, "--db-stat"),
+            (self.dump_storage.is_some(), "--dump-storage"),
+            (self.migrate_engine_from.is_some(), "--migrate-engine-from"),
+            // Internal offline flags are also accepted as flat arguments.
+            (self.tui_rpc.is_some(), "--tui-rpc"),
+            (self.mcp_rpc.is_some(), "--mcp-rpc"),
+            (self.verify_audit.is_some(), "--verify-audit"),
+            (self.wallet_info_path.is_some(), "--wallet-info-path"),
+            (self.verify_backup_dir.is_some(), "--verify-backup-dir"),
+            (self.restore_backup_dir.is_some(), "--restore-backup-dir"),
+            (self.rebuild_mpt, "--rebuild-mpt"),
+            (
+                self.prune_history_keep_from.is_some(),
+                "--prune-history-keep-from",
+            ),
+            (self.snap_sync_peer.is_some(), "--snap-sync-peer"),
+            (self.snapshot_export_dir.is_some(), "--snapshot-export-dir"),
+            (self.snapshot_import_dir.is_some(), "--snapshot-import-dir"),
+            (
+                self.neofs_snap_container.is_some(),
+                "--neofs-snap-container",
+            ),
+        ] {
+            if active {
+                return Some(option);
+            }
+        }
+        [
+            "NEO_EXIT_AFTER_GENESIS",
+            "NEO_REWRITE_PERSIST_VMSTATE",
+            "NEO_REWRITE_GAS_EXCEPTION",
+            "NEO_LIVE_STOP_HEIGHT",
+        ]
+        .into_iter()
+        .find(|name| crate::env::is_set(name))
+    }
+
+    /// Retain which arguments were supplied before normalization fills in
+    /// defaults. A NeoFS storage node must never silently ignore N3 options.
+    pub(crate) fn parse_startup_from(
+        args: impl IntoIterator<Item = std::ffi::OsString>,
+    ) -> clap::error::Result<Self> {
+        Self::parse_for_launch(args, true)
+    }
+
+    pub(crate) fn parse_service_args(args: &[String]) -> clap::error::Result<Self> {
+        let argv = std::iter::once(std::ffi::OsString::from("neo-node"))
+            .chain(args.iter().map(std::ffi::OsString::from));
+        Self::parse_for_launch(argv, false)
+    }
+
+    fn parse_for_launch(
+        args: impl IntoIterator<Item = std::ffi::OsString>,
+        inherit_env: bool,
+    ) -> clap::error::Result<Self> {
+        use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
+        fn explicit_only(cmd: clap::Command) -> clap::Command {
+            cmd.mut_args(|arg| arg.env(None::<&'static str>))
+                .mut_subcommands(explicit_only)
+        }
+        let mut command = Self::command();
+        if !inherit_env {
+            command = explicit_only(command);
+        }
+        // Maintenance commands can also resolve role-specific storage paths.
+        // Keep their inherited flags (including nested db/snapshot actions).
+        // Only run/init define local options so we can compare both positions.
+        let inherited = command
+            .get_arguments()
+            .filter(|arg| matches!(arg.get_id().as_str(), "role" | "role_public_key"))
+            .cloned()
+            .map(|arg| arg.global(true))
+            .collect::<Vec<_>>();
+        // clap skips propagating a global when the child has the same ID.
+        // Keep parsing these flags on either side for the conflict below.
+        let devnet_hidden = command
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .chain(inherited.iter())
+            .filter(|arg| !devnet_accepts_parent_arg(arg.get_id().as_str()))
+            .cloned()
+            .map(|arg| arg.hide(true))
+            .collect::<Vec<_>>();
+        // Keep explicit conflicts in both argument positions. Only the root
+        // and run start an N3 node. In particular, mcp is a client.
+        let hidden_node_options = command
+            .get_arguments()
+            .filter(|arg| {
+                matches!(
+                    arg.get_id().as_str(),
+                    "autoupgrade"
+                        | "agent"
+                        | "agent_port"
+                        | "agent_token_file"
+                        | "agent_control_token_file"
+                )
+            })
+            .cloned()
+            .map(|arg| arg.hide(true))
+            .collect::<Vec<_>>();
+        command = command.mut_subcommands(|cmd| match cmd.get_name() {
+            "run" => cmd,
+            "init" => cmd.args(hidden_node_options.iter().cloned()),
+            "devnet" => cmd.args(devnet_hidden.iter().cloned()),
+            _ => cmd
+                .args(inherited.iter().cloned())
+                .args(hidden_node_options.iter().cloned()),
+        });
+        let matches = command.try_get_matches_from_mut(args)?;
+        check_deployment_arguments(&matches)?;
+        if !inherit_env
+            && matches
+                .subcommand_name()
+                .is_some_and(|name| !matches!(name, "run" | "devnet"))
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "service arguments must start a node or devnet\n",
+            ));
+        }
+        if let Some((name @ ("service" | "agent"), child)) = matches.subcommand() {
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                if matches.value_source(id) == Some(ValueSource::CommandLine)
+                    || (child.try_contains_id(id).unwrap_or(false)
+                        && child.value_source(id) == Some(ValueSource::CommandLine))
+                {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        if name == "service" {
+                            "place node options after -- in service plan or install\n"
+                        } else {
+                            "agent init accepts provisioning options only\n"
+                        },
+                    ));
+                }
+            }
+        }
+        if matches.subcommand_name() == Some("devnet") {
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                if matches.value_source(id) == Some(ValueSource::CommandLine)
+                    && !devnet_accepts_parent_arg(id)
+                {
+                    let name = arg.get_long().unwrap_or(id);
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        format!(
+                            "--{name} cannot be combined with devnet. Use devnet --help for local network options\n"
+                        ),
+                    ));
+                }
+            }
+        }
+        let incompatible = |cmd: &clap::Command, matches: &clap::ArgMatches| {
+            cmd.get_arguments().find_map(|arg| {
+                let id = arg.get_id().as_str();
+                if matches!(
+                    id,
+                    "config"
+                        | "role"
+                        | "show_role"
+                        | "neofs_config"
+                        | "neofs_binary"
+                        | "neofs_wallet_pass_file"
+                        | "check_config"
+                        | "check_all"
+                        | "web"
+                        | "agent"
+                        | "agent_port"
+                        | "agent_token_file"
+                        | "agent_control_token_file"
+                        | "admin_port"
+                        | "admin_bind"
+                        | "admin_token"
+                        | "admin_token_file"
+                        | "admin_trusted_proxy"
+                        | "admin_public_origin"
+                        | "admin_policy_file"
+                ) || !matches!(
+                    matches.value_source(id),
+                    Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+                ) {
+                    return None;
+                }
+                Some(format!("--{}", arg.get_long().unwrap_or(id)))
+            })
+        };
+        let mut cli = Self::from_arg_matches(&matches)?;
+        cli.n3_only_option = incompatible(&command, &matches).or_else(|| {
+            let (name, child) = matches.subcommand()?;
+            if name != "run" {
+                return Some(name.to_owned());
+            }
+            incompatible(command.find_subcommand(name)?, child)
+        });
+        #[cfg(all(feature = "mcp", feature = "admin"))]
+        if cli.agent
+            && matches
+                .subcommand_name()
+                .is_some_and(|name| !matches!(name, "run" | "devnet"))
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--agent is a node listener. Connect with neo-node mcp --agent-url URL --token-file PATH\n",
+            ));
+        }
+        cli.normalize_subcommand();
+        if let Some(action) = cli.upgrade_command.as_mut() {
+            normalize_upgrade_paths(&matches, action)?;
+        }
+        if cli.autoupgrade {
+            cli.check_autoupgrade(matches.subcommand_name())?;
+            // A candidate preflight reuses the live arguments. Even an explicit
+            // --supervise must not start another watchdog during --check-config.
+            cli.supervise = !cli.check_config;
+        }
+        Ok(cli)
+    }
+
     /// Maps optional [`NodeCommand`] subcommands onto the flat CLI fields so
     /// subcommands and legacy top-level flags share one exact execution path.
     pub(crate) fn normalize_subcommand(&mut self) {
@@ -11,8 +421,15 @@ impl NodeCli {
             return;
         };
         match command {
+            #[cfg(all(feature = "mcp", feature = "admin"))]
+            NodeCommand::Agent { action } => self.agent_command = Some(action),
+            NodeCommand::Service { action } => self.service_command = Some(action),
+            NodeCommand::Devnet(args) => self.devnet = Some(args),
             NodeCommand::Run {
+                role,
+                role_public_key,
                 network,
+                network_magic,
                 config,
                 storage,
                 backend,
@@ -21,6 +438,7 @@ impl NodeCli {
                 health_min_peers,
                 health_max_block_age_secs,
                 shutdown_drain_secs,
+                supervise,
                 upgrade_dir,
                 rpc_user,
                 rpc_pass_file,
@@ -29,6 +447,11 @@ impl NodeCli {
                 rpc_exchange,
                 check_config,
             } => {
+                self.role = role.or(self.role);
+                if role_public_key.is_some() {
+                    self.role_public_key = role_public_key;
+                }
+                self.network_magic = network_magic.or(self.network_magic);
                 if network.is_some() {
                     self.network = network;
                 }
@@ -56,6 +479,7 @@ impl NodeCli {
                 if let Some(secs) = shutdown_drain_secs {
                     self.shutdown_drain_secs = secs;
                 }
+                self.supervise |= supervise;
                 if upgrade_dir.is_some() {
                     self.upgrade_dir = upgrade_dir;
                 }
@@ -79,9 +503,10 @@ impl NodeCli {
                 }
             }
             NodeCommand::Init { role, output } => {
-                self.init_config = Some(role);
+                self.init_config = Some(role.or(self.role.take()).unwrap_or_default());
                 self.init_output = output;
             }
+            NodeCommand::Roles => self.list_roles = true,
             NodeCommand::Doctor { repair } => {
                 self.doctor = true;
                 self.doctor_repair = repair;
@@ -139,8 +564,16 @@ impl NodeCli {
                 self.tui_interval_ms = interval_ms;
                 self.tui_once = once;
             }
-            NodeCommand::Mcp { rpc } => {
-                self.mcp_rpc = Some(rpc);
+            NodeCommand::Mcp {
+                rpc,
+                agent_url,
+                token_file,
+            } => {
+                if let Some(connection) = agent_url.zip(token_file) {
+                    self.mcp_agent = Some(connection);
+                } else {
+                    self.mcp_rpc = Some(rpc);
+                }
             }
             NodeCommand::Db { action } => match action {
                 DbCommand::ExportAcc { output, range } => {

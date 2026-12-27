@@ -50,6 +50,7 @@ pub(crate) struct NodeSignerRuntime {
     policy_version: String,
     request_timeout: Duration,
     key_resolver: Arc<SigningKeyResolver>,
+    local_providers: BTreeMap<String, LocalProvider>,
     purposes: BTreeSet<SignPurpose>,
     #[cfg_attr(not(feature = "admin"), allow(dead_code))]
     default_provider_kind: SignerProviderKind,
@@ -68,6 +69,20 @@ impl std::fmt::Debug for NodeSignerRuntime {
 }
 
 impl NodeSignerRuntime {
+    /// The transaction policy is shared by protected wallet RPC and the isolated
+    /// console signer. Startup installs it in at most one of these entry points.
+    pub(crate) fn transaction_runtime(&self) -> neo_rpc_server::RpcSignerRuntime {
+        neo_rpc_server::RpcSignerRuntime {
+            service: self.service(),
+            default_provider: self.default_provider().to_string(),
+            policy_version: self.policy_version().to_string(),
+            request_timeout: self.request_timeout(),
+            key_resolver: self.key_resolver(),
+            principal: RPC_SIGNING_PRINCIPAL.to_string(),
+            tenant: NODE_SIGNING_TENANT.to_string(),
+        }
+    }
+
     pub(crate) fn service(&self) -> Arc<dyn SignerService> {
         Arc::clone(&self.service)
     }
@@ -86,6 +101,14 @@ impl NodeSignerRuntime {
 
     pub(crate) fn key_resolver(&self) -> Arc<SigningKeyResolver> {
         Arc::clone(&self.key_resolver)
+    }
+
+    /// Check the exact local wallet binding using account metadata only.
+    /// Dedicated providers do not require a wallet or a hardware probe here.
+    pub(crate) fn local_key_available(&self, key: &KeyRef) -> bool {
+        self.local_providers
+            .get(&key.provider)
+            .is_none_or(|provider| provider.inner.public_key_for(key).is_ok())
     }
 
     pub(crate) fn ensure_purpose(&self, purpose: &SignPurpose) -> Result<()> {
@@ -261,7 +284,13 @@ fn watermark_slot_for_fields(
                 .get("root_index")
                 .or_else(|| fields.get("block_index"))
                 .and_then(|v| v.parse::<u32>().ok())?;
-            Some(WatermarkSlot::state_root(network, root_index))
+            Some(match fields.get("phase").map(String::as_str) {
+                Some("state-vote-envelope") => WatermarkSlot::state_root_vote(network, root_index),
+                Some("state-root-envelope") => {
+                    WatermarkSlot::state_root_announcement(network, root_index)
+                }
+                _ => WatermarkSlot::state_root(network, root_index),
+            })
         }
         SignPurpose::Consensus => {
             let block_height = fields
@@ -573,6 +602,39 @@ fn parse_provider_key(
     Ok((account, public_key))
 }
 
+fn signer_watermark_path(config: &SignerServiceSection) -> String {
+    format!("{}.watermark.jsonl", config.state_path)
+}
+
+/// Startup creates missing parent directories. Check the nearest existing
+/// component without creating a journal or taking the running signer's lock.
+fn validate_signer_journal_path(raw: &str) -> Result<()> {
+    use std::io::ErrorKind;
+    let path = std::path::Path::new(raw);
+    if path.file_name().is_none()
+        || matches!(raw.rsplit(std::path::is_separator).next(), Some("" | "."))
+    {
+        bail!("signer_service.state_path must name a journal file");
+    }
+    for component in path.ancestors() {
+        if component.as_os_str().is_empty() {
+            break;
+        }
+        match component.metadata() {
+            Ok(meta) if component == path && !meta.is_file() => {
+                bail!("signer_service.state_path must name a regular file");
+            }
+            Ok(meta) if component != path && !meta.is_dir() => {
+                bail!("signer_service.state_path requires a directory as its parent");
+            }
+            Ok(_) => break,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => return Err(e).context("cannot inspect signer_service.state_path"),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<()> {
     // Also exercised by the admin console before persisting a generated
     // `[signer_service]` section, so the profile cannot become unbootable.
@@ -586,6 +648,11 @@ pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<(
             "enabled signer service requires a durable state path, policy version, positive timeout and quota policy"
         );
     }
+    validate_signer_journal_path(&config.state_path)?;
+    DurableSigningStore::checked_lock_path(&config.state_path)
+        .context("signer_service.state_path must differ from its .lock file")?;
+    validate_signer_journal_path(&signer_watermark_path(config))
+        .context("invalid watermark journal for signer_service.state_path")?;
     let enabled: Vec<_> = config
         .providers
         .iter()
@@ -772,22 +839,27 @@ fn build_remote_tss_provider(
     })
 }
 
+type LocalProvider = Arc<GuardedSignerProvider<WalletSignerProvider>>;
+
 /// Binds `provider` to the loaded local wallet. The caller has already
 /// matched its kind and security level against the active backend.
 fn local_wallet_provider(
     wallet: Option<&Arc<dyn Wallet>>,
     provider: &crate::config::SignerProviderSection,
+    local_providers: &mut BTreeMap<String, LocalProvider>,
     watermark: Option<&Arc<DoubleSignGuard>>,
     shadow_canary: Option<&Arc<crate::ops::shadow_canary::ShadowCanaryGuard>>,
 ) -> Result<Arc<dyn SignerProvider>> {
-    Ok(Arc::new(GuardedSignerProvider::new(
+    let signer = Arc::new(GuardedSignerProvider::new(
         WalletSignerProvider::new(
             Arc::clone(wallet.context("local wallet is missing")?),
             provider,
         )?,
         watermark.cloned(),
         shadow_canary.cloned(),
-    )))
+    ));
+    local_providers.insert(provider.id.clone(), Arc::clone(&signer));
+    Ok(signer)
 }
 
 /// Admits a `hardware_tee` provider only against the enclave wallet of a
@@ -820,10 +892,115 @@ fn require_hardware_tee_backend(
     }
 }
 
+/// Every enabled provider is initialized, including non-default ones.
+/// Hardware TEE providers use the enclave wallet.
+pub(crate) fn signer_requires_wallet(config: &SignerServiceSection) -> bool {
+    config.enabled
+        && config.providers.iter().any(|provider| {
+            provider.enabled
+                && !matches!(
+                    provider.kind,
+                    SignerProviderKind::Remote
+                        | SignerProviderKind::RemoteTee
+                        | SignerProviderKind::RemoteTss
+                        | SignerProviderKind::Tpm2Cng
+                )
+        })
+}
+
+/// A council deployment can retain this binding in its profile while
+/// observing. Only the manual Web entry point activates it.
+pub(crate) fn validate_council_signer(config: &SignerServiceSection) -> Result<()> {
+    let mut enabled = config.providers.iter().filter(|p| p.enabled);
+    if !enabled.next().is_some_and(|provider| {
+        provider.default
+            && provider.kind == SignerProviderKind::Nep6
+            && provider.security_level == Some(SecurityLevel::Software)
+            && provider.purposes == [SignPurpose::Transaction]
+            && provider
+                .keys
+                .iter()
+                .all(|k| k.purposes == [SignPurpose::Transaction])
+    }) || enabled.next().is_some()
+    {
+        bail!("council permits only a single transaction-only NEP-6 signer provider");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "admin")]
+pub(crate) fn initialize_council_signer(
+    node: &crate::config::NodeConfig,
+    network: u32,
+    wallet: &Arc<neo_wallets::Nep6Wallet>,
+) -> Result<Arc<NodeSignerRuntime>> {
+    let config = node
+        .signer_service
+        .as_ref()
+        .filter(|s| s.enabled && s.max_fee_units > 0)
+        .context(
+            "council manual signing requires an enabled signer_service with a positive fee limit",
+        )?;
+    validate_council_signer(config)?;
+    // Recheck the actual locked session, which must match the sole binding
+    // selected at preflight. Approval still performs the normal key checks.
+    let bindings = node.role_signers(SignPurpose::Transaction)?;
+    let [(point, _)] = bindings.as_slice() else {
+        bail!("council manual signing requires exactly one transaction account");
+    };
+    if node.role != Some(crate::config::NodeRole::Council)
+        || node.role_key()?.as_ref() != Some(point)
+    {
+        bail!("council manual signing requires a matching role_public_key");
+    }
+    let contract = neo_execution::Contract::create_signature_contract(point.clone());
+    let account = contract.script_hash();
+    if wallet.is_account_locked_in_file(&account) != Some(false)
+        || !wallet.get_account(&account).is_some_and(|a| {
+            a.is_locked()
+                && a.has_key()
+                && a.contract().is_some_and(|c| c.script == contract.script)
+        })
+    {
+        bail!("council requires a locked NEP-6 session with a matching signable account");
+    }
+    initialize_signer(
+        Some(config),
+        network,
+        WalletSource::Council(wallet),
+        Some(ActiveSignerBackend {
+            kind: SignerProviderKind::Nep6,
+            security_level: SecurityLevel::Software,
+            hardware_attested: false,
+        }),
+    )?
+    .context("council manual signer unavailable")
+}
+
+enum WalletSource<'a> {
+    Automatic(Option<&'a Arc<NodeWalletProvider>>),
+    #[cfg(feature = "admin")]
+    Council(&'a Arc<neo_wallets::Nep6Wallet>),
+}
+
 pub(crate) fn initialize_signer_service(
     config: Option<&SignerServiceSection>,
     network: u32,
     wallet_provider: Option<&Arc<NodeWalletProvider>>,
+    active_backend: Option<ActiveSignerBackend>,
+) -> Result<Option<Arc<NodeSignerRuntime>>> {
+    initialize_signer(
+        config,
+        network,
+        WalletSource::Automatic(wallet_provider),
+        active_backend,
+    )
+}
+
+fn initialize_signer(
+    config: Option<&SignerServiceSection>,
+    network: u32,
+    source: WalletSource<'_>,
     active_backend: Option<ActiveSignerBackend>,
 ) -> Result<Option<Arc<NodeSignerRuntime>>> {
     let Some(config) = config.filter(|config| config.enabled) else {
@@ -847,41 +1024,32 @@ pub(crate) fn initialize_signer_service(
             require_hardware_tee_backend(active_backend, provider)?;
         }
     }
-    // A `hardware_tee` provider signs through the enclave wallet as well.
-    let has_local = enabled.iter().any(|provider| {
-        !matches!(
-            provider.kind,
-            SignerProviderKind::Remote
-                | SignerProviderKind::RemoteTee
-                | SignerProviderKind::RemoteTss
-                | SignerProviderKind::Tpm2Cng
-        )
-    });
-    let wallet = if has_local {
-        Some(
-            wallet_provider
-                .cloned()
-                .context("local signer service requires an attached node wallet provider")?
-                .get_wallet()
-                .context("local signer service requires a loaded wallet")?,
-        )
+    let wallet: Option<Arc<dyn Wallet>> = if signer_requires_wallet(config) {
+        match source {
+            WalletSource::Automatic(provider) => {
+                let wallet = provider
+                    .context("local signer service requires an attached node wallet provider")?
+                    .get_wallet()
+                    .context("local signer service requires a loaded wallet")?;
+                if wallet
+                    .get_accounts()
+                    .iter()
+                    .all(|a| a.is_locked() || !a.has_key())
+                {
+                    bail!("signer service wallet has no unlocked signable accounts");
+                }
+                Some(wallet)
+            }
+            #[cfg(feature = "admin")]
+            WalletSource::Council(wallet) => Some(wallet.clone()),
+        }
     } else {
         None
     };
-    if has_local
-        && wallet.as_ref().is_none_or(|wallet| {
-            wallet
-                .get_accounts()
-                .iter()
-                .all(|account| account.is_locked() || !account.has_key())
-        })
-    {
-        bail!("signer service wallet has no unlocked signable accounts");
-    }
 
     // Always enforce durable double-sign watermark locking and shadow canary
     // cross-checking for BOTH local and remote signer backends.
-    let wm_path = format!("{}.watermark.jsonl", config.state_path);
+    let wm_path = signer_watermark_path(config);
     let watermark_guard = Some(Arc::new(
         DoubleSignGuard::open(std::path::Path::new(&wm_path)).with_context(|| {
             format!("failed to open double-sign watermark ledger at '{wm_path}'")
@@ -890,6 +1058,7 @@ pub(crate) fn initialize_signer_service(
     let shadow_canary = crate::ops::shadow_canary::ShadowCanaryGuard::from_env()?.map(Arc::new);
 
     let mut registry = SignerProviderRegistry::new();
+    let mut local_providers = BTreeMap::new();
     for provider in &enabled {
         let registered: Arc<dyn SignerProvider> = match provider.kind {
             SignerProviderKind::Remote | SignerProviderKind::RemoteTee => {
@@ -958,6 +1127,7 @@ pub(crate) fn initialize_signer_service(
                 local_wallet_provider(
                     wallet.as_ref(),
                     provider,
+                    &mut local_providers,
                     watermark_guard.as_ref(),
                     shadow_canary.as_ref(),
                 )?
@@ -980,6 +1150,7 @@ pub(crate) fn initialize_signer_service(
                 local_wallet_provider(
                     wallet.as_ref(),
                     provider,
+                    &mut local_providers,
                     watermark_guard.as_ref(),
                     shadow_canary.as_ref(),
                 )?
@@ -1080,6 +1251,7 @@ pub(crate) fn initialize_signer_service(
         policy_version: config.policy_version.clone(),
         request_timeout: Duration::from_millis(config.request_timeout_ms),
         key_resolver,
+        local_providers,
         purposes,
         default_provider_kind: default.kind,
         default_security_level: default

@@ -1,41 +1,48 @@
 //! Wallet provider for propagating RPC wallet changes into NeoSystem.
 
 use neo_wallets::{Wallet, WalletProvider};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use std::sync::{Arc, mpsc};
 use tracing::warn;
 
 /// Type alias for optional wallet reference.
 type OptionalWallet = Option<Arc<dyn Wallet>>;
 
-/// Simple wallet provider that forwards wallet changes through an mpsc channel.
+/// Only changes made after subscription enter the listener queue. During
+/// startup the system synchronously replays the current wallet on attachment.
+#[derive(Default)]
 pub(crate) struct NodeWalletProvider {
-    sender: mpsc::Sender<OptionalWallet>,
-    receiver: Mutex<Option<mpsc::Receiver<OptionalWallet>>>,
-    current: RwLock<OptionalWallet>,
+    state: RwLock<ProviderState>,
+}
+
+#[derive(Default)]
+struct ProviderState {
+    sender: Option<mpsc::Sender<OptionalWallet>>,
+    current: OptionalWallet,
 }
 
 impl NodeWalletProvider {
     /// Creates a new provider with an empty wallet.
     pub(crate) fn new() -> Self {
-        let (sender, receiver) = mpsc::channel();
-        Self {
-            sender,
-            receiver: Mutex::new(Some(receiver)),
-            current: RwLock::new(None),
-        }
+        Self::default()
     }
 
     /// Updates the current wallet and notifies subscribers.
     pub(crate) fn set_wallet(&self, wallet: Option<Arc<dyn Wallet>>) {
-        (*self.current.write()).clone_from(&wallet);
-        let _ = self.sender.send(wallet);
+        let mut state = self.state.write();
+        state.current.clone_from(&wallet);
+        if let Some(sender) = &state.sender {
+            let _ = sender.send(wallet);
+        }
     }
 }
 
 impl WalletProvider for NodeWalletProvider {
     fn wallet_changed(&self) -> mpsc::Receiver<Option<Arc<dyn Wallet>>> {
-        if let Some(receiver) = self.receiver.lock().take() {
+        let (sender, receiver) = mpsc::channel();
+        let mut state = self.state.write();
+        if state.sender.is_none() {
+            state.sender = Some(sender);
             return receiver;
         }
 
@@ -43,18 +50,30 @@ impl WalletProvider for NodeWalletProvider {
             target: "neo",
             "wallet provider receiver already taken; returning disconnected receiver"
         );
-        let (_sender, receiver) = mpsc::channel();
         receiver
     }
 
     fn get_wallet(&self) -> Option<Arc<dyn Wallet>> {
-        self.current.read().clone()
+        self.state.read().current.clone()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_only_receives_changes_after_subscription() {
+        let provider = NodeWalletProvider::new();
+        provider.set_wallet(None);
+        let listener = provider.wallet_changed();
+        assert!(matches!(
+            listener.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        provider.set_wallet(None);
+        assert!(matches!(listener.try_recv(), Ok(None)));
+    }
 
     #[test]
     fn wallet_changed_can_be_called_more_than_once_without_panicking() {

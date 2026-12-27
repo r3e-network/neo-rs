@@ -63,6 +63,7 @@ impl ConsensusActor {
             settings,
             signer,
             service: None,
+            round: Arc::default(),
             event_rx: None,
             proposal_transactions: HashMap::new(),
             candidate_template: None,
@@ -100,32 +101,38 @@ impl ConsensusActor {
     }
 
     pub(super) fn sync_view_from_service(&mut self) {
-        let Some(view) = self.service.as_ref().map(|s| s.context().view_number) else {
-            return;
-        };
-        if view != self.current_view {
-            if view > 0 {
-                let height = self.current_block_index.unwrap_or(0);
-                if let Some(dump_path) = self.flight_recorder.record(
-                    crate::ops::flight_recorder::FlightEvent::ConsensusViewChange {
-                        timestamp_ms: Self::current_time_ms(),
-                        height,
-                        new_view: view,
-                        reason: "view_transition".to_string(),
-                    },
-                ) {
-                    warn!(
-                        target: "neo::consensus",
-                        height,
-                        new_view = view,
-                        path = %dump_path.display(),
-                        "dBFT view change recorded to flight-recorder snapshot"
-                    );
-                }
-            }
-            self.current_view = view;
-            self.reset_round_state();
+        if let Some(service) = &self.service {
+            let context = service.context();
+            self.apply_view(context.block_index, context.view_number);
         }
+    }
+
+    // A timer or relay callback can observe the new view before its queued ViewChanged.
+    fn apply_view(&mut self, height: u32, view: u8) {
+        if view == self.current_view {
+            return;
+        }
+        if view > self.current_view {
+            crate::ops::metrics::record_consensus_view_change(height, view);
+            if let Some(dump_path) = self.flight_recorder.record(
+                crate::ops::flight_recorder::FlightEvent::ConsensusViewChange {
+                    timestamp_ms: Self::current_time_ms(),
+                    height,
+                    new_view: view,
+                    reason: "view_transition".to_string(),
+                },
+            ) {
+                warn!(
+                    target: "neo::consensus",
+                    height,
+                    new_view = view,
+                    path = %dump_path.display(),
+                    "dBFT view change recorded to flight-recorder snapshot"
+                );
+            }
+        }
+        self.current_view = view;
+        self.reset_round_state();
     }
 
     fn export_consensus_snapshot(&self, event: &'static str) {
@@ -133,9 +140,17 @@ impl ConsensusActor {
             return;
         };
         let context = service.context();
-        let phase = if !context.commits.is_empty() {
+        let progress = DbftProgress::read(
+            context,
+            self.missing_transactions.as_ref().map(HashSet::len),
+            self.proposal_rejected,
+        );
+        self.round
+            .lock()
+            .publish(progress, std::time::Instant::now());
+        let phase = if progress.commits > 0 {
             "commit"
-        } else if context.proposed_block_hash.is_some() {
+        } else if progress.proposal_received {
             "prepare"
         } else {
             "proposal"
@@ -143,27 +158,36 @@ impl ConsensusActor {
         debug!(
             target: "neo::consensus",
             event,
+            height = progress.height,
             view = context.view_number,
             phase,
             role = if context.is_primary() { "primary" } else { "backup" },
-            prepare_votes = context.prepare_responses.len(),
-            commit_votes = context.commits.len(),
-            missing_transactions = self.missing_transactions.as_ref().map_or(0, HashSet::len),
+            quorum = progress.quorum,
+            prepare_votes = progress.preparations,
+            commit_votes = progress.commits,
+            height_commits = progress.height_commits,
+            change_view_votes = ?progress.change_view_votes,
+            requested_view = ?progress.requested_view,
+            missing_transactions = ?progress.missing_transactions,
             recovery_active = service.is_recovering(),
             signing_authority_available = self.my_index.is_some(),
-            active_validators = self.validators.len(),
+            active_validators = progress.observed_seats,
             expected_validators = self.validators.len(),
             "consensus state snapshot"
         );
         #[cfg(feature = "ai-diagnostics")]
         {
             let fields = std::collections::BTreeMap::from([
+                (
+                    "signing_height".to_owned(),
+                    serde_json::json!(progress.height),
+                ),
                 ("view".to_owned(), serde_json::json!(context.view_number)),
                 ("phase".to_owned(), serde_json::json!(phase)),
                 ("event".to_owned(), serde_json::json!(event)),
                 (
                     "active_validators".to_owned(),
-                    serde_json::json!(self.validators.len()),
+                    serde_json::json!(progress.observed_seats),
                 ),
                 (
                     "expected_validators".to_owned(),
@@ -207,15 +231,122 @@ impl ConsensusActor {
         self.service = Some(service);
     }
 
+    fn deactivate(&mut self, state: DbftRound) {
+        *self.round.lock() = state;
+        self.service = None;
+        self.event_rx = None;
+        self.my_index = None;
+        self.recovery_requested = false;
+        self.current_block_index = match state {
+            DbftRound::Standby(height) => Some(height),
+            _ => None,
+        };
+        self.current_prev_hash = None;
+        self.candidate_template = None;
+        self.reset_round_state();
+    }
+
+    fn refresh_role_round(&mut self) -> anyhow::Result<()> {
+        let next = self.system.current_block_index().checked_add(1);
+        let Some(next) = next.filter(|&h| at_signing_tip(&self.system, h)) else {
+            self.deactivate(DbftRound::Waiting);
+            return Ok(());
+        };
+        // A wallet can be locked mid-round or while waiting for a seat.
+        // Check only local availability, never unlock a key or request a signature.
+        let same_round = self.current_block_index == Some(next);
+        let account = self.settings.role.and_then(|r| r.account).or_else(|| {
+            self.my_index
+                .filter(|_| same_round)
+                .map(|index| self.validator_infos[usize::from(index)].script_hash)
+        });
+        if account.is_some_and(|key| !self.signer.can_sign(&key)) {
+            self.deactivate(DbftRound::SignerUnavailable(next));
+            return Ok(());
+        }
+        if same_round {
+            return Ok(());
+        }
+        let snapshot = self.system.try_read_snapshot()?;
+        let settings = self.system.settings();
+        let election = Election::read(&snapshot, settings)?;
+        anyhow::ensure!(
+            election.height.checked_add(1) == Some(next),
+            "chain moved during election check"
+        );
+        let next_consensus = election.next_consensus(&snapshot, settings, next)?;
+        drop(snapshot);
+        let was_active = self.service.is_some();
+        self.enter_round(
+            next,
+            election.hash,
+            election.timestamp,
+            election.validators,
+            next_consensus,
+        );
+        if self.service.is_some() {
+            if !was_active {
+                tracing::info!(target: "neo::consensus", next, "validator seat active");
+                self.request_recovery_on_start();
+            }
+        } else if was_active {
+            tracing::info!(target: "neo::consensus", next, "validator seat no longer active");
+        }
+        Ok(())
+    }
+
     fn start_round(&mut self, block_index: u32, prev_hash: UInt256, prev_timestamp: u64) {
+        let validators = self.load_validators();
+        let next_consensus = compute_next_consensus(&self.system, block_index, &validators);
+        self.enter_round(
+            block_index,
+            prev_hash,
+            prev_timestamp,
+            validators,
+            next_consensus,
+        );
+    }
+
+    fn enter_round(
+        &mut self,
+        block_index: u32,
+        prev_hash: UInt256,
+        prev_timestamp: u64,
+        validators: Vec<neo_cryptography::ECPoint>,
+        next_consensus: neo_primitives::UInt160,
+    ) {
+        self.start_or_resume_service(
+            block_index,
+            prev_hash,
+            prev_timestamp,
+            validators,
+            next_consensus,
+        );
+        // Both named roles and legacy [consensus] reach this point. A failed
+        // start clears the service and sets Waiting or Standby. Preserve it.
+        if self.service.is_some() {
+            *self.round.lock() = DbftRound::Validating {
+                height: block_index,
+                sample: None,
+            };
+            self.export_consensus_snapshot("round_started");
+        }
+    }
+
+    fn start_or_resume_service(
+        &mut self,
+        block_index: u32,
+        prev_hash: UInt256,
+        prev_timestamp: u64,
+        validators: Vec<neo_cryptography::ECPoint>,
+        next_consensus: neo_primitives::UInt160,
+    ) {
         self.reset_round_state();
         self.current_block_index = Some(block_index);
         self.current_view = 0;
         self.current_prev_hash = Some(prev_hash);
         self.prev_timestamp = Some(prev_timestamp);
 
-        let validators = self.load_validators();
-        let next_consensus = compute_next_consensus(&self.system, block_index, &validators);
         let validator_infos = Self::build_validator_infos(&validators);
         let my_index = self.find_signing_key(&validators);
         let network = self.system.settings().network;
@@ -226,12 +357,27 @@ impl ConsensusActor {
         self.my_index = my_index;
 
         let Some(my_index) = my_index else {
-            warn!(
-                target: "neo",
-                "dBFT wallet has no signable validator account; consensus disabled"
-            );
-            self.service = None;
-            self.event_rx = None;
+            // Explicit roles already report seat transitions. An incumbent
+            // can lose its seat and subsequently be elected again.
+            if self.settings.role.is_none() {
+                warn!(target: "neo", "dBFT wallet has no signable validator account; consensus disabled");
+            }
+            // Cache a missed seat only when the pinned account really is
+            // absent. An elected but temporarily locked account can become
+            // available again without another block being produced.
+            let standby = self.settings.role.is_none_or(|role| {
+                role.account.is_some_and(|account| {
+                    !self
+                        .validator_infos
+                        .iter()
+                        .any(|v| v.script_hash == account)
+                })
+            });
+            self.deactivate(if standby {
+                DbftRound::Standby(block_index)
+            } else {
+                DbftRound::Waiting
+            });
             return;
         };
         let expected_block_time = match self.system.time_per_block() {
@@ -242,8 +388,7 @@ impl ConsensusActor {
                     error = %err,
                     "ledger current-block pointer unreadable; consensus round refused"
                 );
-                self.service = None;
-                self.event_rx = None;
+                self.deactivate(DbftRound::Waiting);
                 return;
             }
         };
@@ -293,6 +438,7 @@ impl ConsensusActor {
         }
 
         if let Some(context) = use_recovery {
+            let restored_view = context.view_number;
             let resume_action = recovery_resume_action(&context);
             let (event_tx, event_rx) = mpsc::channel(256);
             let mut service =
@@ -304,7 +450,11 @@ impl ConsensusActor {
             service.set_next_consensus(next_consensus);
             if let Err(err) = service.resume(now, prev_hash, block_version) {
                 warn!(target: "neo", %err, "failed to resume consensus from recovery log");
+                self.deactivate(DbftRound::Waiting);
+                return;
             }
+            // Resuming an existing view is not a new transition.
+            self.current_view = restored_view;
             self.install_service(service, event_rx);
             self.sync_view_from_service();
             match resume_action {
@@ -326,6 +476,8 @@ impl ConsensusActor {
             service.set_max_transactions_per_block(max_transactions_per_block);
             if let Err(err) = service.start(block_index, now, prev_hash, block_version) {
                 warn!(target: "neo", %err, "failed to start consensus round");
+                self.deactivate(DbftRound::Waiting);
+                return;
             }
             service.set_prev_timestamp(prev_timestamp);
             service.set_next_consensus(next_consensus);
@@ -345,6 +497,8 @@ impl ConsensusActor {
         service.set_max_transactions_per_block(max_transactions_per_block);
         if let Err(err) = service.start(block_index, now, prev_hash, block_version) {
             warn!(target: "neo", %err, "failed to start consensus round");
+            self.deactivate(DbftRound::Waiting);
+            return;
         }
         service.set_prev_timestamp(prev_timestamp);
         service.set_next_consensus(next_consensus);
@@ -352,6 +506,13 @@ impl ConsensusActor {
     }
 
     fn start_from_chain(&mut self) {
+        if self.settings.role.is_some() {
+            if let Err(error) = self.refresh_role_round() {
+                self.deactivate(DbftRound::Waiting);
+                warn!(target: "neo::consensus", %error, "waiting for a consistent election snapshot");
+            }
+            return;
+        }
         let current_height = self.system.current_block_index();
         let prev_hash = self
             .system
@@ -414,10 +575,20 @@ impl ConsensusActor {
         self.candidate_template = None;
         #[cfg(feature = "ai-diagnostics")]
         crate::ai_agent_host::set_unpersisted_commit(&self.system, false);
-        self.start_round(next_index, hash, prev_timestamp);
+        if self.settings.role.is_some() {
+            self.start_from_chain();
+        } else {
+            self.start_round(next_index, hash, prev_timestamp);
+        }
     }
 
     fn on_timer_tick(&mut self) {
+        if self.settings.role.is_some() {
+            self.start_from_chain();
+            if self.service.is_none() {
+                return;
+            }
+        }
         let now = Self::current_time_ms();
         self.try_prepare_response(now);
         self.try_finalize_pending_block(now);
@@ -443,6 +614,9 @@ impl ConsensusActor {
     }
 
     pub(super) fn should_drop_broadcast_message(&self, payload: &ConsensusPayload) -> bool {
+        if self.settings.role.is_some() && !at_signing_tip(&self.system, payload.block_index) {
+            return true;
+        }
         // `ChangeView` payloads carry the view being left (`target_view - 1`),
         // so a view transition updates `self.current_view` to `target_view`
         // before this queued broadcast is delivered.
@@ -510,11 +684,7 @@ impl ConsensusActor {
                 {
                     return;
                 }
-                if new_view > self.current_view {
-                    self.current_view = new_view;
-                    crate::ops::metrics::record_consensus_view_change(block_index, new_view);
-                    self.reset_round_state();
-                }
+                self.apply_view(block_index, new_view);
                 self.export_consensus_snapshot("view_changed");
             }
         }
@@ -678,6 +848,34 @@ impl ConsensusActor {
 impl ConsensusActor {
     /// Runs the dBFT consensus event loop until cancelled.
     pub(super) async fn run(mut self, cancel: CancellationToken, manual_start: bool) {
+        if let Some(role) = self.settings.role {
+            use election::SyncCheck;
+            tracing::info!(target: "neo::consensus", min_peers = role.min_sync_peers, "waiting for initial chain synchronization");
+            loop {
+                let check = tokio::select! {
+                    () = cancel.cancelled() => return,
+                    check = election::sync_check(&self.system, role.min_sync_peers) => check,
+                };
+                *self.round.lock() = match check {
+                    SyncCheck::InsufficientPeers {
+                        committed,
+                        observed,
+                    } => DbftRound::InitialSyncPeers {
+                        committed,
+                        observed,
+                        minimum: role.min_sync_peers,
+                    },
+                    SyncCheck::Waiting | SyncCheck::Ready => DbftRound::Waiting,
+                };
+                if check == SyncCheck::Ready {
+                    break;
+                }
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {},
+                }
+            }
+        }
         let mut persist_rx = self.system.event_bus().subscribe_persist_completed();
         let mut relay_rx = self.system.event_bus().subscribe_relay_outcome();
         #[cfg(feature = "ai-diagnostics")]

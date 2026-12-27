@@ -25,6 +25,26 @@ pub(super) fn log_startup_banner(
     );
 }
 
+// Match the provider selection in startup::config. A storage path by itself
+// does not change the default in-memory store into a durable one.
+fn uses_memory(backend: Option<&str>) -> bool {
+    backend.is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("memory"))
+}
+
+/// Ordinary ACC checkpoints must flush the chain before committing dependent
+/// indexes. Preserve the NCSP auto-detection used by the actual importer.
+pub(super) fn validate_acc_storage(cli: &NodeCli, backend: Option<&str>) -> Result<()> {
+    if uses_memory(backend)
+        && let Some(path) = cli.import_acc.as_deref()
+        && !crate::sync::ncsp::is_ncsp_file(path)?
+    {
+        bail!(
+            "--import-acc requires persistent storage for .acc checkpoints. Use --backend mdbx --storage <directory> instead of the memory backend"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_bootstrap_sync_modes(
     cli: &NodeCli,
     node_config: &NodeConfig,
@@ -40,24 +60,29 @@ pub(super) fn resolve_bootstrap_sync_modes(
         .url
         .as_deref()
         .is_some_and(|u| !u.trim().is_empty());
-    let fresh_storage = storage_path.is_some_and(crate::sync::fast_sync::storage_dir_is_fresh);
+    let backend = backend_name
+        .filter(|name| !name.is_empty())
+        .unwrap_or("memory");
+    let persistent = !uses_memory(backend_name);
+    let local_import = cli.import_acc.is_some() || cli.import_ncsp.is_some();
+    let neofs_sync_requested = !local_import && (cli.neofs_sync || node_config.neofs_sync.enabled);
+    let explicit_fast_sync = cli.fast_sync || node_config.fast_sync.enabled || custom_fast_sync_url;
     let auto_fast_sync = node_config.fast_sync.auto
-        && fresh_storage
+        && persistent
+        && !neofs_sync_requested
+        && !explicit_fast_sync
+        && !local_import
         && !cli.no_fast_sync
         && matches!(
             node_config.network.network_magic,
             Some(
                 neo_primitives::constants::MAINNET_MAGIC | neo_primitives::constants::TESTNET_MAGIC
             )
-        );
-    let fast_sync_requested = !cli.no_fast_sync
-        && (cli.fast_sync
-            || node_config.fast_sync.enabled
-            || custom_fast_sync_url
-            || auto_fast_sync)
-        && cli.import_acc.is_none()
-        && cli.import_ncsp.is_none();
-    if auto_fast_sync && fast_sync_requested {
+        )
+        && storage_path.is_some_and(crate::sync::fast_sync::storage_dir_is_fresh);
+    let fast_sync_requested =
+        auto_fast_sync || (!cli.no_fast_sync && !local_import && explicit_fast_sync);
+    if auto_fast_sync {
         tracing::info!(
             target: "neo::fast_sync",
             storage = storage_path.unwrap_or(""),
@@ -71,31 +96,17 @@ pub(super) fn resolve_bootstrap_sync_modes(
             "fresh storage directory; starting automatic fast sync"
         );
     }
-    if fast_sync_requested {
-        let backend = backend_name.unwrap_or("memory");
-        if backend.eq_ignore_ascii_case("memory") {
-            bail!("fast sync requires a persistent storage backend (mdbx; configured '{backend}')");
+    if fast_sync_requested || neofs_sync_requested {
+        let mode = if fast_sync_requested {
+            "fast sync"
+        } else {
+            "NeoFS sync"
+        };
+        if !persistent {
+            bail!("{mode} requires a persistent storage backend (mdbx; configured '{backend}')");
         }
         if storage_path.is_none() {
-            bail!("fast sync requires a storage path (--storage or [storage.path])");
-        }
-    }
-
-    // NeoFS archive block sync (`--neofs-sync` or `[neofs_sync] enabled`):
-    // the same pre-P2P bootstrap shape as fast sync, streaming the archive
-    // container's block objects instead of an NGD data package.
-    let neofs_sync_requested = (cli.neofs_sync || node_config.neofs_sync.enabled)
-        && cli.import_acc.is_none()
-        && cli.import_ncsp.is_none();
-    if neofs_sync_requested {
-        let backend = backend_name.unwrap_or("memory");
-        if backend.eq_ignore_ascii_case("memory") {
-            bail!(
-                "NeoFS sync requires a persistent storage backend (mdbx; configured '{backend}')"
-            );
-        }
-        if storage_path.is_none() {
-            bail!("NeoFS sync requires a storage path (--storage or [storage.path])");
+            bail!("{mode} requires a storage path (--storage or [storage.path])");
         }
     }
 
@@ -174,13 +185,14 @@ pub(super) fn initialize_neo_system(
     }
     let force_full_verify = std::env::var("NEO_VERIFY_FULL_CHAIN_ON_STARTUP")
         .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
-    let unclean_marker = storage_path.as_deref().is_some_and(|dir| {
-        let p = std::path::Path::new(dir);
-        p.join(crate::ops::crash_recovery::RUNNING_LOCK_FILE)
-            .exists()
-            || p.join(crate::ops::crash_recovery::CRASH_LATEST_FILE)
+    let unclean_marker = store_provider.is_some()
+        && storage_path.as_deref().is_some_and(|dir| {
+            let p = std::path::Path::new(dir);
+            p.join(crate::ops::crash_recovery::RUNNING_LOCK_FILE)
                 .exists()
-    });
+                || p.join(crate::ops::crash_recovery::CRASH_LATEST_FILE)
+                    .exists()
+        });
     let use_full_chain = should_force_full_chain_hydration(force_full_verify, unclean_marker);
     let hydration_mode = if use_full_chain {
         "full_chain"
@@ -262,7 +274,76 @@ fn should_force_full_chain_hydration(force_full_verify: bool, _unclean_marker: b
 
 #[cfg(test)]
 mod tests {
-    use super::should_force_full_chain_hydration;
+    use super::{
+        NodeCli, NodeConfig, resolve_bootstrap_sync_modes, should_force_full_chain_hydration,
+    };
+    use clap::Parser;
+
+    #[test]
+    fn memory_boot_skips_automatic_download_but_rejects_explicit_fast_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str();
+        let mut cli = NodeCli::try_parse_from(["neo-node"]).unwrap();
+        let config = NodeConfig::built_in_profile("testnet").unwrap();
+        for backend in [None, Some(""), Some("memory"), Some("MeMoRy")] {
+            cli.fast_sync = false;
+            assert_eq!(
+                resolve_bootstrap_sync_modes(&cli, &config, backend, path).unwrap(),
+                (false, false)
+            );
+            cli.fast_sync = true;
+            let err = resolve_bootstrap_sync_modes(&cli, &config, backend, path).unwrap_err();
+            assert!(err.to_string().contains("persistent storage"));
+        }
+        cli.fast_sync = false;
+        cli.import_only = true;
+        assert!(resolve_bootstrap_sync_modes(&cli, &config, Some("memory"), path).is_err());
+    }
+
+    #[test]
+    fn acc_requires_persistence_but_ncsp_auto_detection_still_accepts_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("blocks.acc");
+        let mut cli = NodeCli::try_parse_from(["neo-node"]).unwrap();
+        std::fs::write(&input, [1, 0, 0, 0, 2, 0, 0, 0]).unwrap();
+        cli.import_acc = Some(input.clone());
+        for backend in [None, Some(""), Some("memory"), Some("MeMoRy")] {
+            let error = super::validate_acc_storage(&cli, backend).unwrap_err();
+            assert!(error.to_string().contains("--backend mdbx"));
+        }
+        for backend in ["mdbx", "hybrid", "tiered-mdbx"] {
+            super::validate_acc_storage(&cli, Some(backend)).unwrap();
+        }
+        std::fs::write(input, b"NCSP").unwrap();
+        super::validate_acc_storage(&cli, Some("memory")).unwrap();
+        cli.import_acc = Some(dir.path().join("archive.NCSP"));
+        super::validate_acc_storage(&cli, Some("memory")).unwrap();
+        cli.import_acc = None;
+        cli.import_ncsp = Some(dir.path().join("other"));
+        super::validate_acc_storage(&cli, None).unwrap();
+    }
+
+    #[test]
+    fn fresh_storage_prefers_the_explicit_source_over_automatic_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str();
+        let mut cli = NodeCli::try_parse_from(["neo-node"]).unwrap();
+        let mut config = NodeConfig::built_in_profile("mainnet").unwrap();
+        let resolve = |cli: &NodeCli, config: &NodeConfig| {
+            resolve_bootstrap_sync_modes(cli, config, Some("mdbx"), path).unwrap()
+        };
+        assert_eq!(resolve(&cli, &config), (true, false));
+        cli.neofs_sync = true;
+        assert_eq!(resolve(&cli, &config), (false, true));
+        cli.import_ncsp = Some(dir.path().join("local.ncsp"));
+        assert_eq!(resolve(&cli, &config), (false, false));
+        cli.import_ncsp = None;
+        cli.neofs_sync = false;
+        config.fast_sync.auto = false;
+        assert_eq!(resolve(&cli, &config), (false, false));
+        cli.fast_sync = true;
+        assert_eq!(resolve(&cli, &config), (true, false));
+    }
 
     #[test]
     fn unclean_marker_alone_keeps_trailing_window_fast_hydration() {

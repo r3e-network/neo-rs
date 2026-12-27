@@ -1,28 +1,15 @@
-//! Bearer-token authentication and brute-force throttling for `/api/*` routes.
+//! Token verification and backoff for console login and bearer automation.
 //!
-//! The presented token is compared against a stored SHA-256 digest in
-//! constant time (the same pattern neo-validator uses for its admin
-//! listener), so the comparison leaks neither content nor length.
+//! Token verification compares SHA-256 digests in constant time.
 //!
-//! On top of the comparison, failed attempts are throttled so online token
-//! guessing is impractical: a source that keeps presenting wrong tokens gets
-//! an exponentially growing backoff window, and failures spread over many
-//! distinct sources trip a global circuit breaker that throttles unauthenticated
-//! / invalid-token probes for a fixed period without locking out an operator
-//! presenting the valid token.
+//! The fixed per-source backoff applies before verification, including
+//! loopback. The global breaker applies to failed verification attempts
+//! from non-loopback clients after many distinct sources fail. Successful
+//! authentication from an eligible source can still clear its failure state.
 //!
-//! The breaker needs many sources on purpose. One address alone can only
-//! throttle itself, so a lone attacker cannot lock the operator out. The
-//! lock keeps its schedule too: attempts refused during a lock are not
-//! counted, and a caller reaching the console over loopback is never held by
-//! it (whatever can reach loopback can already read the token from the node
-//! log). The per-source backoff still applies to everyone.
-//!
-//! Behind a TLS terminating proxy every client shares the proxy's address and
-//! therefore one backoff window. `trusted_proxy` makes the console take the
-//! client address from the `X-Forwarded-For` hop the proxy appended and refuse
-//! every other connection. The policy is otherwise fixed (no knobs),
-//! fail-closed, and shared by every route.
+//! A configured proxy must append the client IP to `X-Forwarded-For`.
+//! The access module applies the configurable allow and deny lists,
+//! rate limits, temporary bans and session rules separately.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -46,8 +33,7 @@ const GLOBAL_SOURCE_LIMIT: usize = 32;
 const GLOBAL_SOURCE_WINDOW_MS: u64 = 60_000;
 /// How long authentication stays locked after the breaker trips.
 const GLOBAL_LOCK_MS: u64 = 60_000;
-/// Per-source table bound: an address flood resets the table, which only
-/// costs the flooding sources their accumulated backoff windows.
+/// Per-source table bound. At capacity, prune stale entries and then the oldest.
 const MAX_TRACKED_SOURCES: usize = 256;
 
 /// Outcome of one authentication attempt.
@@ -65,10 +51,11 @@ pub(crate) enum AuthDecision {
 /// Digest-backed token verifier with brute-force throttling.
 #[derive(Debug)]
 pub(crate) struct AdminAuth {
+    pub(super) access: super::access::Access,
     token_digest: [u8; 32],
     /// Per-source failure state (`None` = source address unknown).
     sources: Mutex<HashMap<Option<IpAddr>, SourceState>>,
-    /// Unix millisecond until which every non-loopback attempt is throttled.
+    /// Unix millisecond until which invalid non-loopback attempts are throttled.
     global_lock_until_ms: AtomicU64,
     /// Address of the reverse proxy every request must come through.
     trusted_proxy: Option<IpAddr>,
@@ -85,7 +72,7 @@ struct SourceState {
 /// Normalizes IPv6 client addresses to their `/64` prefix so an attacker on a
 /// single routed subnet cannot rotate interface IDs to bypass throttling or trip
 /// the global circuit breaker.
-fn canonical_source_key(ip: IpAddr) -> IpAddr {
+pub(super) fn canonical_source_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) if !v6.is_loopback() => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -103,6 +90,7 @@ impl AdminAuth {
     /// Builds the verifier from the static or ephemeral token.
     pub(crate) fn new(token: &str) -> Self {
         Self {
+            access: super::access::Access::default(),
             token_digest: Sha256::digest(token.as_bytes()).into(),
             sources: Mutex::new(HashMap::new()),
             global_lock_until_ms: AtomicU64::new(0),
@@ -115,6 +103,17 @@ impl AdminAuth {
     pub(crate) fn with_trusted_proxy(mut self, proxy: IpAddr) -> Self {
         self.trusted_proxy = Some(proxy);
         self
+    }
+
+    pub(super) fn behind_proxy(&self) -> bool {
+        self.trusted_proxy.is_some()
+    }
+
+    /// A confirmed unban also ends any residual backoff for this address.
+    pub(super) fn clear_backoff(&self, source: IpAddr) {
+        self.sources
+            .lock()
+            .remove(&Some(canonical_source_key(source)));
     }
 
     /// Resolves the address throttling is keyed on.
@@ -165,16 +164,21 @@ impl AdminAuth {
 
     /// Verifies one attempt and advances the throttling state machine.
     ///
-    /// While the global breaker is locked, or while the source sits in its
-    /// backoff window, the attempt is refused before the token is even
-    /// examined, so a throttled caller cannot distinguish a locked-out client
-    /// from an attacker.
-    ///
-    /// Backoff-window refusals still count as failures (they prove the caller
-    /// keeps guessing, and they keep the window of a hammering source open);
-    /// global-lock refusals do not, because counting them would let a flood
-    /// re-arm the breaker the moment each lock expires.
+    /// The per-source window is checked first. Refusals during that window
+    /// still count as failures. The global breaker is consulted only after
+    /// verification fails.
+    #[cfg(test)]
     pub(crate) fn authorize(&self, presented: &str, source: Option<IpAddr>) -> AuthDecision {
+        self.authorize_if(presented, source, || true)
+    }
+
+    /// Complete all configured factors before clearing any failed-attempt counters.
+    pub(super) fn authorize_if(
+        &self,
+        presented: &str,
+        source: Option<IpAddr>,
+        additional: impl FnOnce() -> bool,
+    ) -> AuthDecision {
         let now = unix_ms();
         let source_key = source.map(canonical_source_key);
 
@@ -192,19 +196,16 @@ impl AdminAuth {
             return AuthDecision::Throttled(retry_after.max(until.saturating_sub(now)));
         }
 
-        // Verify the constant-time token BEFORE applying the global circuit
-        // breaker so distributed unauthenticated probes can never lock out an
-        // operator presenting the valid bearer token.
-        if self.check(presented) {
+        // An eligible client that passes all checks can still authenticate
+        // while the global breaker is active.
+        if self.check(presented) && additional() {
             let mut sources = self.sources.lock();
             sources.remove(&source_key);
             return AuthDecision::Authorized;
         }
 
-        // Global circuit breaker: throttle invalid-token attempts from non-loopback
-        // sources AND still advance per-source backoff so an attacker cannot use an
-        // active global lock to brute-force unlimited tokens per second without
-        // entering `self.sources` (without re-arming `global_lock_until_ms`).
+        // While the global breaker is active, failed checks from remote
+        // sources advance the source's own backoff and keep the global deadline.
         let lock_until = self.global_lock_until_ms.load(Ordering::Acquire);
         if now < lock_until && !source.is_some_and(|ip| ip.is_loopback()) {
             let per_source_retry = self.record_per_source_failure(now, source_key);
@@ -330,11 +331,6 @@ fn unix_ms() -> u64 {
 /// did not arrive through it (or carried no usable `X-Forwarded-For`).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ForbiddenSource;
-
-/// Error raised when throttling refuses an attempt: carries the
-/// `Retry-After` window in milliseconds.
-#[derive(Debug)]
-pub(crate) struct AuthThrottled(pub(crate) u64);
 
 #[cfg(test)]
 mod tests {

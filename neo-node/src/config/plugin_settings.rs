@@ -512,6 +512,7 @@ fn build_dbft_settings(
     remote_signer: Option<super::sections::DbftRemoteSignerSection>,
 ) -> DbftSettings {
     let mut settings = DbftSettings {
+        role: None,
         recovery_logs: "ConsensusState".to_string(),
         ignore_recovery_logs: false,
         auto_start: false,
@@ -660,9 +661,13 @@ fn parse_primitives_exception_policy(
 }
 
 pub(super) fn validate_oracle_nodes(nodes: &[String]) -> Result<()> {
-    for node in nodes {
-        if let Err(err) = Url::parse(node) {
-            bail!("OracleService.Nodes entry '{node}' is not a valid absolute URI: {err}");
+    for (index, node) in nodes.iter().enumerate() {
+        // These are JSON-RPC peers, independent of the request's data protocol.
+        // Keep operator credentials and query parameters out of diagnostics.
+        if !Url::parse(node)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        {
+            bail!("OracleService.Nodes[{index}] must be an absolute HTTP or HTTPS URL");
         }
     }
     Ok(())
@@ -671,6 +676,23 @@ pub(super) fn validate_oracle_nodes(nodes: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oracle_coordination_requires_http_endpoints_without_echoing_the_url() {
+        for node in ["http://127.0.0.1:10100/", "https://oracle.example/rpc"] {
+            validate_oracle_nodes(&[node.to_owned()]).unwrap();
+        }
+        for node in [
+            "ftp://example.org/value",
+            "neofs://container/object",
+            "http://",
+            "local-entry",
+        ] {
+            let err = validate_oracle_nodes(&[node.to_owned()]).unwrap_err();
+            assert!(!err.to_string().contains(node));
+        }
+        validate_oracle_nodes(&[]).unwrap();
+    }
 
     #[test]
     fn tracker_paths_keep_the_network_component() {

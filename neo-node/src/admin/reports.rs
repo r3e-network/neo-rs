@@ -11,14 +11,20 @@ use neo_rpc_server::admin::{
 use serde_json::json;
 
 use super::AdminNodeFacts;
-use super::profile::load_profile;
 #[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
-use crate::config::{NodeConfig, SignerProviderKind};
-use crate::keystore::signing_provider::NodeSignerRuntime;
+use crate::config::{NodeConfig, NodeRole, SignerProviderKind};
+use crate::keystore::signing_provider::{
+    CONSENSUS_SIGNING_PRINCIPAL, NodeSignerRuntime, ORACLE_SIGNING_PRINCIPAL,
+    RPC_SIGNING_PRINCIPAL, STATE_SIGNING_PRINCIPAL,
+};
 use crate::keystore::wallet_provider::NodeWalletProvider;
 use crate::sync::backup::network_name;
+use neo_keystore::signing::{SignPurpose, SigningKeyResolver};
+use neo_rpc_server::admin::config_api::display_endpoint;
 use neo_wallets::WalletProvider;
+
+mod boot;
 
 /// Account listing cap: the console never enumerates unbounded account sets.
 pub(super) const ACCOUNT_LISTING_CAP: usize = 50;
@@ -80,15 +86,26 @@ pub(super) fn keys_source(
     facts: &AdminNodeFacts,
 ) -> KeysSource {
     let provider = wallet_provider;
-    let kind = facts.wallet_backend().to_string();
-    let security_level = facts.security_level().to_string();
-    let notes = facts.key_security_notes();
+    let startup = *facts;
+    // Retain no wallet after an RPC close or replacement. The RPC openwallet
+    // handler supports NEP-6 only, irrespective of the previous backend.
+    let initial = provider
+        .as_ref()
+        .and_then(|p| p.get_wallet())
+        .map(|wallet| Arc::downgrade(&wallet));
     Arc::new(move || {
         let wallet = provider.as_ref().and_then(|provider| provider.get_wallet());
+        let mut facts = startup;
+        if !matches!((&wallet, &initial), (Some(now), Some(first)) if first.ptr_eq(&Arc::downgrade(now)))
+        {
+            facts.hsm_wallet_enabled = false;
+            facts.tee_wallet_enabled = false;
+            facts.nep6_wallet_enabled = wallet.is_some();
+        }
         let wallet = wallet.map(|wallet| {
             let (accounts, account_count) = wallet.get_accounts_bounded(ACCOUNT_LISTING_CAP);
             WalletInfo {
-                kind: kind.clone(),
+                kind: facts.wallet_backend().to_owned(),
                 name: wallet.name().to_string(),
                 path: wallet.path().map(str::to_string),
                 account_count,
@@ -107,8 +124,8 @@ pub(super) fn keys_source(
         KeysReport {
             wallet,
             key_security: KeySecurity {
-                security_level: security_level.clone(),
-                notes: notes.clone(),
+                security_level: facts.security_level().to_owned(),
+                notes: facts.key_security_notes(),
             },
         }
     })
@@ -211,11 +228,15 @@ pub(super) fn signers_report(
             .map(|provider| SignerProviderInfo {
                 name: provider.id.clone(),
                 kind: provider_kind_label(provider.kind).to_string(),
-                endpoint: provider.endpoint.clone(),
+                endpoint: provider
+                    .endpoint
+                    .as_deref()
+                    .map(|text| display_endpoint(text).to_owned()),
             })
             .collect()
     });
 
+    let authorized = |purpose| signer_runtime.is_some_and(|runtime| runtime.has_purpose(&purpose));
     SignersReport {
         enabled,
         default_provider,
@@ -225,29 +246,43 @@ pub(super) fn signers_report(
         backend: facts.wallet_backend().to_string(),
         required_purposes,
         providers,
-        principals: vec![
-            PrincipalInfo {
-                name: "neo-rpc-wallet".to_string(),
-                scope: "sign:transaction".to_string(),
-                enabled: node_config.rpc.enabled,
-            },
-            PrincipalInfo {
-                name: "neo-state-service".to_string(),
-                scope: "sign:state-root".to_string(),
-                enabled: facts.state_service_enabled,
-            },
-            PrincipalInfo {
-                name: "neo-oracle-service".to_string(),
-                scope: "sign:oracle-response".to_string(),
-                enabled: facts.oracle_enabled,
-            },
-            PrincipalInfo {
-                name: "neo-consensus-service".to_string(),
-                scope: "sign:consensus".to_string(),
-                enabled: facts.consensus_enabled,
-            },
-        ],
+        principals: signing_principals(node_config, facts, authorized),
     }
+}
+
+pub(super) fn signing_principals(
+    node_config: &NodeConfig,
+    facts: &AdminNodeFacts,
+    authorized: impl Fn(SignPurpose) -> bool,
+) -> Vec<PrincipalInfo> {
+    vec![
+        PrincipalInfo {
+            name: RPC_SIGNING_PRINCIPAL.to_string(),
+            scope: "sign:transaction".to_string(),
+            enabled: facts.transaction_signing && authorized(SignPurpose::Transaction),
+        },
+        PrincipalInfo {
+            name: STATE_SIGNING_PRINCIPAL.to_string(),
+            scope: "sign:state-root".to_string(),
+            enabled: facts.state_signing && authorized(SignPurpose::StateRoot),
+        },
+        PrincipalInfo {
+            name: ORACLE_SIGNING_PRINCIPAL.to_string(),
+            scope: "sign:oracle-response".to_string(),
+            enabled: facts.oracle_enabled && authorized(SignPurpose::OracleResponse),
+        },
+        PrincipalInfo {
+            name: CONSENSUS_SIGNING_PRINCIPAL.to_string(),
+            scope: "sign:consensus".to_string(),
+            enabled: facts.consensus_enabled
+                && authorized(SignPurpose::Consensus)
+                && node_config
+                    .dbft
+                    .as_ref()
+                    .and_then(|d| d.remote_signer.as_ref())
+                    .is_none_or(|remote| !remote.enabled),
+        },
+    ]
 }
 
 fn provider_kind_label(kind: SignerProviderKind) -> &'static str {
@@ -324,26 +359,161 @@ pub(super) fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> Te
     }
 }
 
-/// Roles report source: one card per node role with the profile section
-/// values plus the startup facts of what is actually running. The profile is
-/// re-parsed on every request, so a saved-but-not-yet-restarted change shows
-/// up as config drift rather than being hidden.
-pub(super) fn roles_source(profile: &Path, network: u32, facts: AdminNodeFacts) -> JsonSource {
+/// Return the same effective settings as startup (including implicit role
+/// defaults) together with the revision from the very same read. Built-in
+/// profiles keep only a sanitized report, never the credential-bearing config.
+fn profile_source(
+    profile: &Path,
+    active: &NodeConfig,
+    cli: Arc<crate::cli::NodeCli>,
+    render: impl Fn(&NodeConfig) -> JsonValue + Send + Sync + 'static,
+) -> JsonSource {
     let profile = profile.to_path_buf();
-    let network = network_name(network).to_string();
-    Arc::new(move || match load_profile(&profile) {
-        Ok(config) => roles_report(&config, &network, facts),
-        Err(message) => json!({ "error": message }),
+    if profile.as_os_str().is_empty() {
+        let mut initial = render(active);
+        initial["editable"] = json!(false);
+        return Arc::new(move || initial.clone());
+    }
+    Arc::new(move || {
+        let read = super::profile::read_profile(&profile).and_then(|text| {
+            let config = super::profile::deployed(&text, &cli)?;
+            let mut next = render(&config);
+            let revision = neo_rpc_server::admin::config_api::profile_revision(&text);
+            if let Some(startup) = &cli.startup_profile_revision {
+                next["profile_changed"] = json!(*startup != revision);
+            }
+            next["revision"] = json!(revision);
+            next["editable"] = json!(true);
+            Ok(next)
+        });
+        read.unwrap_or_else(|message| json!({"error":message,"editable":false}))
     })
 }
 
-pub(super) fn roles_report(config: &NodeConfig, network: &str, facts: AdminNodeFacts) -> JsonValue {
+/// Project only public account identifiers and purposes from the running
+/// resolver. A profile saved for the next boot can name a different wallet.
+pub(super) fn local_signer_bindings(
+    active: &NodeConfig,
+    resolver: Option<&SigningKeyResolver>,
+    version: u8,
+) -> JsonValue {
+    let local: std::collections::HashSet<&str> = active
+        .signer_service
+        .iter()
+        .filter(|s| s.enabled)
+        .flat_map(|s| &s.providers)
+        .filter(|p| p.enabled && p.kind == SignerProviderKind::Nep6)
+        .map(|p| p.id.as_str())
+        .collect();
+    let mut items = Vec::new();
+    let mut total = 0usize;
+    for binding in resolver.into_iter().flat_map(SigningKeyResolver::bindings) {
+        if !local.contains(binding.key_ref.provider.as_str()) {
+            continue;
+        }
+        total += 1;
+        if items.len() == ACCOUNT_LISTING_CAP {
+            continue;
+        }
+        // Account selectors may be opaque for other providers. Never emit
+        // an arbitrary selector, a key id, a custom label or public key here.
+        let Ok(hash) = neo_primitives::UInt160::parse(&binding.account) else {
+            continue;
+        };
+        let purpose = match &binding.purpose {
+            SignPurpose::Custom(_) => json!("custom"),
+            purpose => json!(purpose),
+        };
+        items.push(json!({
+            "address": hash.to_address_with_version(version),
+            "script_hash": hash.to_string(),
+            "purpose": purpose,
+        }));
+    }
+    json!({ "total": total, "items": items })
+}
+
+/// The deployment and running status stay separate from the next-boot settings.
+pub(super) fn roles_source(
+    profile: &Path,
+    signer: Option<&NodeSignerRuntime>,
+    facts: AdminNodeFacts,
+    active: &NodeConfig,
+    cli: Arc<crate::cli::NodeCli>,
+    system: &Arc<neo_system::NeoSystem>,
+) -> anyhow::Result<JsonSource> {
+    let monitor = system.get_service::<crate::ops::role::RoleMonitor>()?;
+    let oracle = system.get_service::<neo_oracle::OracleService>()?;
+    let consensus = system.get_service::<crate::consensus::DbftConsensusController>()?;
+    let network = network_name(system.settings().network).to_string();
+    let bindings = local_signer_bindings(
+        active,
+        signer.map(NodeSignerRuntime::key_resolver).as_deref(),
+        system.settings().address_version,
+    );
+    let deployment = active.role_preview();
+    // Legacy profiles may enable a dBFT service independently of a role.
+    // A named validator must always use the role monitor's election evidence.
+    let independent = !matches!(active.role, Some(NodeRole::Consensus | NodeRole::Candidate));
+    let owner = Arc::downgrade(system);
+    let identity_locked = cli.role_public_key.is_some();
+    let current = boot::service_settings(profile, active, cli, network, facts);
+    Ok(Arc::new(move || {
+        let mut report = current();
+        if let Some(monitor) = &monitor {
+            let (live, progress) = monitor.live_status();
+            report["consensus"] = json!(progress);
+            report["live"] = json!(live);
+        } else {
+            report["live"] = JsonValue::Null;
+        }
+        if independent && let (Some(service), Some(node)) = (&consensus, owner.upgrade()) {
+            let height = node.current_block_index();
+            if let Some(progress) = service
+                .round_at(height)
+                .and_then(|r| r.progress(std::time::Instant::now()))
+            {
+                report["legacy_height"] = json!(height);
+                report["legacy_round"] = json!(progress);
+            }
+        }
+        // For a monitored validator, derive the service indicator from the
+        // same actor observation as the signing height and view.
+        let dbft_running = report["live"]["dbft_running"]
+            .as_bool()
+            .unwrap_or_else(|| consensus.as_ref().is_some_and(|s| s.is_running()));
+        // Read task state on every poll, including for built-in profiles.
+        // A configured service can be suspended or waiting for designation.
+        if let Some(services) = report["roles"].as_array_mut() {
+            for service in services {
+                let running = match service["id"].as_str() {
+                    Some("oracle") => oracle.as_ref().is_some_and(|s| s.is_running()),
+                    Some("consensus") => dbft_running,
+                    _ => continue,
+                };
+                service["running"] = json!(running);
+            }
+        }
+        report["identity_locked"] = json!(identity_locked);
+        report["local_signer_bindings"] = bindings.clone();
+        report["deployment"] = deployment.clone();
+        report
+    }))
+}
+
+pub(super) fn roles_report(
+    config: &NodeConfig,
+    network: &str,
+    facts: AdminNodeFacts,
+    autopilot: bool,
+) -> JsonValue {
     let oracle = config.oracle_service.clone().unwrap_or_default();
     let neofs = oracle.neofs.clone().unwrap_or_default();
     let consensus = config.consensus.clone().unwrap_or_default();
     let dbft = config.dbft.clone().unwrap_or_default();
     let state_service = config.state_service.clone().unwrap_or_default();
     let diagnostics = config.diagnostics.clone().unwrap_or_default();
+    let mempool = config.mempool.clone().unwrap_or_default();
     json!({
         "network": network,
         "roles": [
@@ -352,9 +522,12 @@ pub(super) fn roles_report(config: &NodeConfig, network: &str, facts: AdminNodeF
                 "running": facts.oracle_enabled,
                 "config": {
                     "enabled": oracle.enabled,
-                    "nodes": oracle.nodes,
+                    "nodes": oracle.nodes.iter().map(|value| display_endpoint(value)).collect::<Vec<_>>(),
+                    "auto_start": oracle.auto_start,
+                    "max_task_timeout": oracle.max_task_timeout,
+                    "max_oracle_timeout": oracle.max_oracle_timeout,
                     "neofs": {
-                        "endpoint": neofs.endpoint,
+                        "endpoint": neofs.endpoint.as_deref().map(display_endpoint),
                         "timeout": neofs.timeout,
                         "auto_sign_bearer": neofs.auto_sign_bearer,
                     },
@@ -372,6 +545,7 @@ pub(super) fn roles_report(config: &NodeConfig, network: &str, facts: AdminNodeF
                         "present": config.dbft.is_some(),
                         "enabled": dbft.enabled,
                         "auto_start": dbft.auto_start,
+                        "min_sync_peers": dbft.min_sync_peers,
                     },
                 },
             },
@@ -387,7 +561,34 @@ pub(super) fn roles_report(config: &NodeConfig, network: &str, facts: AdminNodeF
             {
                 "id": "rpc",
                 "running": facts.rpc_live,
-                "config": { "enabled": config.rpc.enabled },
+                "config": {
+                    "enabled": config.rpc.enabled,
+                    "port":config.rpc.port,
+                    "max_connections":config.rpc.max_connections,
+                    "max_batch_size":config.rpc.max_batch_size,
+                    "max_requests_per_second":config.rpc.max_requests_per_second,
+                    "rate_limit_burst":config.rpc.rate_limit_burst,
+                    "admission_requests_per_second":config.rpc.admission_requests_per_second,
+                    "admission_burst":config.rpc.admission_burst,
+                },
+            },
+            {
+                "id":"p2p",
+                "config":{
+                    "listen_port":config.p2p.listen_port,
+                    "max_connections":config.p2p.max_connections,
+                    "min_desired_connections":config.p2p.min_desired_connections,
+                    "max_connections_per_address":config.p2p.max_connections_per_address,
+                    "enable_compression":config.p2p.enable_compression,
+                },
+            },
+            {
+                "id":"mempool",
+                "config":{
+                    "max_transactions":mempool.max_transactions,
+                    "max_transactions_per_sender":mempool.max_transactions_per_sender,
+                    "rebroadcast_interval_secs":mempool.rebroadcast_interval_secs,
+                },
             },
             {
                 "id": "signer_service",
@@ -402,46 +603,55 @@ pub(super) fn roles_report(config: &NodeConfig, network: &str, facts: AdminNodeF
             {
                 "id": "ai_agent",
                 "running": facts.ai_agent_enabled,
-                "config": { "enabled": diagnostics.enabled },
+                "config": { "enabled": autopilot || diagnostics.enabled },
             },
         ],
     })
 }
 
 /// Monitoring report source: telemetry metrics configuration.
-pub(super) fn monitoring_source(profile: &Path) -> JsonSource {
-    let profile = profile.to_path_buf();
-    Arc::new(move || {
-        let telemetry = load_profile(&profile)
-            .ok()
-            .and_then(|config| config.telemetry)
+pub(super) fn monitoring_source(
+    profile: &Path,
+    active: &NodeConfig,
+    cli: Arc<crate::cli::NodeCli>,
+) -> JsonSource {
+    profile_source(profile, active, cli, |config| {
+        let metrics = config
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.metrics.clone())
             .unwrap_or_default();
-        let metrics = telemetry.metrics.clone().unwrap_or_default();
         json!({
             "metrics": {
                 "enabled": metrics.enabled,
-                "port": metrics.port,
-                "bind_address": metrics.bind_address,
+                "port": metrics.port.unwrap_or(crate::ops::health::DEFAULT_METRICS_PORT),
+                "bind_address": metrics.bind_address.unwrap_or_else(||crate::ops::health::DEFAULT_BIND.to_string()),
             },
         })
     })
 }
 
-/// AI agent report source: live worker status, the `[diagnostics]`
-/// configuration re-parsed per request, and a bounded tail of the durable
-/// audit trail.
+/// Report the saved diagnostics settings separately from live worker status.
+/// Always read the audit trail opened by the active deployment.
 #[cfg(feature = "ai-diagnostics")]
-pub(super) fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> JsonSource {
-    let profile = profile.to_path_buf();
-    Arc::new(move || {
-        let diagnostics = load_profile(&profile)
-            .ok()
-            .and_then(|config| config.diagnostics)
-            .unwrap_or_default();
+pub(super) fn ai_agent_source(
+    profile: &Path,
+    active: &NodeConfig,
+    cli: Arc<crate::cli::NodeCli>,
+    runtime: Arc<AiAgentRuntime>,
+) -> JsonSource {
+    // --autopilot can start the worker even without a [diagnostics] section.
+    // Use the audit path from startup, independent of any pending edit.
+    let audit_path = runtime
+        .is_enabled()
+        .then(|| active.diagnostics.clone().unwrap_or_default().audit_path);
+    let autopilot = cli.autopilot;
+    let current = profile_source(profile, active, cli, |config| {
+        let diagnostics = config.diagnostics.clone().unwrap_or_default();
         let model_provider = diagnostics.model_provider.as_ref().map(|provider| {
             json!({
                 "kind": serde_json::to_value(provider.kind).unwrap_or_default(),
-                "endpoint": provider.endpoint.to_string(),
+                "endpoint": display_endpoint(provider.endpoint.as_str()),
                 "model": provider.model,
                 "credential_env": provider
                     .credential_env
@@ -450,14 +660,6 @@ pub(super) fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> J
             })
         });
         json!({
-            "constitution_version": neo_probe::ai_agent::CONSTITUTION_VERSION,
-            "status": serde_json::to_value(runtime.status()).unwrap_or_default(),
-            "latest_perception": serde_json::to_value(runtime.latest_perception()).unwrap_or_default(),
-            "active_defense_leases": serde_json::to_value(runtime.active_defense_leases()).unwrap_or_default(),
-            "adaptive_thresholds": serde_json::to_value(runtime.adaptive_thresholds()).unwrap_or_default(),
-            "episodic_stats": serde_json::to_value(runtime.episodic_stats()).unwrap_or_default(),
-            "learned_skills": serde_json::to_value(runtime.list_learned_skills()).unwrap_or_default(),
-            "self_heal": runtime.self_heal_status(),
             "config": {
                 "enabled": diagnostics.enabled,
                 "observe_only": diagnostics.observe_only,
@@ -473,8 +675,26 @@ pub(super) fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> J
                 "sampling_interval_ms": diagnostics.sampling_interval_ms,
                 "model_provider": model_provider,
             },
-            "audit": read_audit_tail(&diagnostics.audit_path),
         })
+    });
+    Arc::new(move || {
+        let mut report = current();
+        let live = json!({
+            "constitution_version": neo_probe::ai_agent::CONSTITUTION_VERSION,
+            "autopilot": autopilot,
+            "status": serde_json::to_value(runtime.status()).unwrap_or_default(),
+            "latest_perception": serde_json::to_value(runtime.latest_perception()).unwrap_or_default(),
+            "active_defense_leases": serde_json::to_value(runtime.active_defense_leases()).unwrap_or_default(),
+            "adaptive_thresholds": serde_json::to_value(runtime.adaptive_thresholds()).unwrap_or_default(),
+            "episodic_stats": serde_json::to_value(runtime.episodic_stats()).unwrap_or_default(),
+            "learned_skills": serde_json::to_value(runtime.list_learned_skills()).unwrap_or_default(),
+            "self_heal": runtime.self_heal_status(),
+            "audit": audit_path.as_deref().map(read_audit_tail),
+        });
+        if let (Some(report), JsonValue::Object(live)) = (report.as_object_mut(), live) {
+            report.extend(live);
+        }
+        report
     })
 }
 

@@ -5,6 +5,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
+#[cfg_attr(feature = "admin", derive(Default))]
 #[command(
     name = "neo-node",
     about = "AI-driven Neo N3 blockchain full node",
@@ -23,6 +24,68 @@ pub(crate) struct NodeCli {
     #[arg(skip)]
     pub upgrade_command: Option<UpgradeCommand>,
 
+    /// Offline provisioning for a local Agent client.
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    #[arg(skip)]
+    pub agent_command: Option<crate::mcp_stdio::bootstrap::Action>,
+
+    /// Operation on an OS-managed node, never starts a second node in this process.
+    #[arg(skip)]
+    pub service_command: Option<crate::ops::service::Action>,
+
+    /// Options for the isolated local network launcher.
+    #[arg(skip)]
+    pub devnet: Option<crate::ops::devnet::DevnetArgs>,
+
+    /// Child lifetime is coupled to the local supervisor's stdin pipe.
+    #[arg(long, hide = true, requires = "config")]
+    pub devnet_member: bool,
+
+    /// Shut down on stdin EOF as well as Ctrl+C (for local supervisors and tests).
+    #[arg(long, global = true)]
+    pub stop_on_eof: bool,
+
+    /// Start the separate loopback MCP endpoint (read-only by default).
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    #[arg(
+        long,
+        global = true,
+        requires = "agent_token_file",
+        help_heading = "Local Agent"
+    )]
+    pub agent: bool,
+
+    /// Port for --agent on 127.0.0.1 (default 49342). Does not enable it.
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    #[arg(long, global = true, value_parser = clap::value_parser!(u16).range(1..), help_heading = "Local Agent")]
+    pub agent_port: Option<u16>,
+
+    /// Private file containing the read-only Agent token (32-128 ASCII characters).
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    #[arg(long, global = true, value_name = "PATH", help_heading = "Local Agent")]
+    pub agent_token_file: Option<PathBuf>,
+
+    /// Separate credential for local mempool and readiness controls or single-validator
+    /// devnet operations. Unsupported for NeoFS. Never grants signing or wallet access.
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        requires = "agent",
+        help_heading = "Local Agent"
+    )]
+    pub agent_control_token_file: Option<PathBuf>,
+
+    /// Start the separate read-only block explorer on 127.0.0.1.
+    #[arg(long, global = true, help_heading = "Block Explorer")]
+    pub explorer: bool,
+
+    /// Port to use with --explorer. A port on its own starts no listener.
+    #[arg(long, global = true, value_name = "PORT", help_heading = "Block Explorer",
+        value_parser = clap::value_parser!(u16).range(1..))]
+    pub explorer_port: Option<u16>,
+
     /// Optional path to a TOML configuration override file.
     ///
     /// When omitted, the node boots directly from the built-in golden profile
@@ -33,6 +96,54 @@ pub(crate) struct NodeCli {
     /// Built-in zero-config network profile (`mainnet` or `testnet`).
     #[arg(long, value_name = "NETWORK", env = "NEO_NETWORK")]
     pub network: Option<String>,
+
+    /// Deployment profile for this node. Use `neo-node roles` to inspect the available roles.
+    #[arg(long, env = "NEO_ROLE", value_enum, ignore_case = true)]
+    pub role: Option<crate::config::NodeRole>,
+
+    /// Startup fills in the effective role. Remember when it came only
+    /// from TOML so a subsequent profile edit cannot inherit it by mistake.
+    #[cfg(feature = "admin")]
+    #[arg(skip)]
+    pub role_from_profile: bool,
+
+    /// Opaque revision of the exact profile read at startup, if Web is enabled.
+    #[cfg(feature = "admin")]
+    #[arg(skip)]
+    pub startup_profile_revision: Option<String>,
+
+    /// Compressed N3 public key to monitor for votes, election or designation.
+    #[arg(long, env = "NEO_ROLE_PUBLIC_KEY", value_name = "HEX")]
+    pub role_public_key: Option<String>,
+
+    /// Print the resolved role and service settings as JSON without starting the node.
+    #[arg(long, global = true)]
+    pub show_role: bool,
+
+    #[arg(skip)]
+    pub list_roles: bool,
+
+    /// Explicit N3 option incompatible with the native storage process, if any.
+    #[arg(skip)]
+    pub n3_only_option: Option<String>,
+
+    /// Native NeoFS storage node configuration (separate from N3 archive sync).
+    #[arg(long, global = true, env = "NEO_NEOFS_CONFIG", value_name = "PATH")]
+    pub neofs_config: Option<PathBuf>,
+
+    /// Installed neofs-node executable. Defaults to a sibling of neo-node.
+    #[arg(long, global = true, env = "NEO_NEOFS_BINARY", value_name = "PATH")]
+    pub neofs_binary: Option<PathBuf>,
+
+    /// Password file for the separate NeoFS storage wallet.
+    #[arg(
+        long,
+        global = true,
+        env = "NEO_NEOFS_WALLET_PASS_FILE",
+        hide_env_values = true,
+        value_name = "PATH"
+    )]
+    pub neofs_wallet_pass_file: Option<PathBuf>,
 
     /// Overrides the configured storage path.
     #[arg(
@@ -137,20 +248,29 @@ pub(crate) struct NodeCli {
     #[arg(long, short = 'd', env = "NEO_DAEMON")]
     pub daemon: bool,
 
-    /// Enable the web admin console on this port (loopback by default).
+    /// Start the web administration console (default 127.0.0.1:49340).
+    /// Only this command-line flag starts the management listener.
+    #[cfg(feature = "admin")]
+    #[arg(long, global = true, help_heading = "Admin Console")]
+    pub web: bool,
+
+    /// Override the port used with --web. Setting a port alone never starts the console.
     #[cfg(feature = "admin")]
     #[arg(
         long,
+        global = true,
         value_name = "PORT",
         env = "NEO_ADMIN_PORT",
         help_heading = "Admin Console"
     )]
     pub admin_port: Option<u16>,
 
-    /// Admin console bind address (loopback unless a token is configured).
+    /// Admin console bind address. Non-loopback requires a fixed token,
+    /// --admin-trusted-proxy and --admin-public-origin.
     #[cfg(feature = "admin")]
     #[arg(
         long,
+        global = true,
         value_name = "ADDR",
         env = "NEO_ADMIN_BIND",
         default_value = "127.0.0.1",
@@ -158,12 +278,13 @@ pub(crate) struct NodeCli {
     )]
     pub admin_bind: String,
 
-    /// Admin console bearer token; required for non-loopback binds. When
-    /// unset on a loopback bind, an ephemeral token is generated per boot and
-    /// logged once.
+    /// Fixed admin token. Prefer --admin-token-file. Without either on
+    /// loopback, a temporary login token is shown on the terminal once.
+    /// Redirected stderr shows a temporary file path instead.
     #[cfg(feature = "admin")]
     #[arg(
         long,
+        global = true,
         value_name = "TOKEN",
         env = "NEO_ADMIN_TOKEN",
         hide_env_values = true,
@@ -178,11 +299,63 @@ pub(crate) struct NodeCli {
     #[cfg(feature = "admin")]
     #[arg(
         long,
+        global = true,
         value_name = "ADDR",
         env = "NEO_ADMIN_TRUSTED_PROXY",
         help_heading = "Admin Console"
     )]
     pub admin_trusted_proxy: Option<std::net::IpAddr>,
+
+    /// File containing the admin login token. Use owner-only permissions.
+    #[cfg(feature = "admin")]
+    #[arg(
+        long,
+        global = true,
+        env = "NEO_ADMIN_TOKEN_FILE",
+        value_name = "PATH",
+        hide_env_values = true,
+        conflicts_with = "admin_token",
+        help_heading = "Admin Console"
+    )]
+    pub admin_token_file: Option<PathBuf>,
+
+    /// Private JSON access policy with session limits, IP controls and authenticator data.
+    #[cfg(feature = "admin")]
+    #[arg(
+        long,
+        global = true,
+        env = "NEO_ADMIN_POLICY_FILE",
+        value_name = "PATH",
+        help_heading = "Admin Console"
+    )]
+    pub admin_policy_file: Option<PathBuf>,
+
+    /// Existing extra directory for online backups only. Does not permit wallet writes.
+    #[cfg(feature = "admin")]
+    #[arg(
+        long,
+        global = true,
+        env = "NEO_ADMIN_BACKUP_ROOT",
+        value_name = "PATH",
+        help_heading = "Admin Console"
+    )]
+    pub admin_backup_root: Option<PathBuf>,
+
+    /// Exact public HTTPS origin when the console runs behind a trusted proxy.
+    #[cfg(feature = "admin")]
+    #[arg(
+        long,
+        global = true,
+        env = "NEO_ADMIN_PUBLIC_ORIGIN",
+        value_name = "ORIGIN",
+        help_heading = "Admin Console"
+    )]
+    pub admin_public_origin: Option<String>,
+
+    /// Permit reviewed NEP-6 transfers or Council signatures after MFA enrollment. Isolates the signer from RPC.
+    #[cfg(feature = "admin")]
+    #[arg(long, global = true, requires = "web", help_heading = "Admin Console")]
+    pub admin_signing: bool,
 
     /// Override RPC bind address.
     #[arg(
@@ -232,7 +405,8 @@ pub(crate) struct NodeCli {
     #[arg(long, value_name = "PATH", help_heading = "RPC Server")]
     pub rpc_pass_file: Option<PathBuf>,
 
-    /// Override RPC TLS certificate path.
+    /// PEM file with the RPC server certificate chain and matching unencrypted private key.
+    /// Required for authenticated RPC on a non-loopback address.
     #[arg(
         long,
         value_name = "PATH",
@@ -241,7 +415,7 @@ pub(crate) struct NodeCli {
     )]
     pub rpc_tls_cert: Option<String>,
 
-    /// Override RPC TLS certificate password.
+    /// Legacy certificate password option. Leave unset. RPC TLS rejects password-protected bundles.
     #[arg(
         long,
         value_name = "PASS",
@@ -251,9 +425,8 @@ pub(crate) struct NodeCli {
     )]
     pub rpc_tls_cert_password: Option<String>,
 
-    /// Path to a file containing the RPC TLS certificate password (preferred
-    /// over passing secrets on the command line). When unset, systemd
-    /// `$CREDENTIALS_DIRECTORY/neo_rpc_tls_cert_password` is checked automatically.
+    /// Legacy certificate password file. Leave unset for PEM and omit the
+    /// systemd credential `neo_rpc_tls_cert_password` to avoid loading a password.
     #[arg(long, value_name = "PATH", help_heading = "RPC Server")]
     pub rpc_tls_cert_password_file: Option<PathBuf>,
 
@@ -408,7 +581,8 @@ pub(crate) struct NodeCli {
 
     /// Import blocks from a Neo `.acc` file before starting networking.
     ///
-    /// The file format is the standard offline package payload used by Neo tooling.
+    /// Standard .acc checkpoints require persistent storage (--backend mdbx --storage DIR).
+    /// NCSP packages detected by extension or header use their own import path.
     /// If you have a `.zip` package, unzip it first and pass the inner `.acc` path.
     #[arg(
         long,
@@ -499,11 +673,12 @@ pub(crate) struct NodeCli {
     #[arg(long, help_heading = "Sync & Maintenance")]
     pub import_only: bool,
 
-    /// Copy every open store into a consistent backup directory, then exit.
+    /// Back up the initialized ledger and its open stores, then exit.
     ///
     /// Each store is flushed and checkpointed by its provider (`MDBX + StaticFiles`),
     /// so the copy is a point in time rather than a raw file copy of a live store.
-    /// The directory must not exist. `scripts/restore-backup.sh` puts it back in place.
+    /// The directory must not exist. This command never initializes genesis.
+    /// `scripts/restore-backup.sh` puts the backup back in place.
     #[arg(
         long,
         value_name = "PATH",
@@ -548,6 +723,11 @@ pub(crate) struct NodeCli {
     #[arg(long, default_value_t = false, help_heading = "Sync & Maintenance")]
     pub supervise: bool,
 
+    /// Automatically check for and apply verified N3 node updates (implies --supervise).
+    /// With --check-config, validate the launch options without starting the watchdog or updating.
+    #[arg(long, global = true, help_heading = "Sync & Maintenance")]
+    pub autoupgrade: bool,
+
     /// Enable the constitutionally clamped local autonomous self-healing SRE runtime (`ai-diagnostics` feature).
     #[arg(long, default_value_t = false, help_heading = "Sync & Maintenance")]
     pub autopilot: bool,
@@ -556,14 +736,16 @@ pub(crate) struct NodeCli {
     #[arg(long, default_value_t = crate::ops::supervisor::DEFAULT_MAX_CRASH_RESTARTS, help_heading = "Sync & Maintenance")]
     pub max_crash_restarts: u32,
 
-    /// Generate a minimal role-tailored TOML config override (`full`, `rpc`, `validator`, `archive`, `exchange`, `dev`), then exit.
+    /// Generate a role-specific TOML configuration and exit.
     #[arg(
         long,
         value_name = "ROLE",
+        value_enum,
+        ignore_case = true,
         conflicts_with = "import_acc",
         help_heading = "Sync & Maintenance"
     )]
-    pub init_config: Option<String>,
+    pub init_config: Option<crate::config::NodeRole>,
 
     /// Destination path for `--init-config` (prints to stdout when omitted).
     #[arg(
@@ -842,9 +1024,10 @@ pub(crate) struct NodeCli {
     #[arg(long, help_heading = "Execution")]
     pub execution_serial: bool,
 
-    /// Path to NEP-6 wallet file for validator mode.
+    /// Path to a NEP-6 wallet for a signing role.
     #[arg(
         long,
+        global = true,
         value_name = "PATH",
         env = "NEO_WALLET",
         help_heading = "Security & Signers"
@@ -864,7 +1047,12 @@ pub(crate) struct NodeCli {
     /// Path to a file containing the NEP-6 wallet password (preferred over
     /// passing secrets on the command line). When unset, systemd
     /// `$CREDENTIALS_DIRECTORY/neo_wallet_password` is checked automatically.
-    #[arg(long, value_name = "PATH", help_heading = "Security & Signers")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help_heading = "Security & Signers"
+    )]
     pub wallet_password_file: Option<PathBuf>,
 
     /// Internal target RPC URL populated by `neo-node tui`.
@@ -967,6 +1155,10 @@ pub(crate) struct NodeCli {
     /// Internal RPC endpoint populated by `neo-node mcp --rpc`.
     #[arg(long, hide = true)]
     pub mcp_rpc: Option<String>,
+
+    /// Explicit external agent connection. Never enable a listener from a client option.
+    #[arg(skip)]
+    pub mcp_agent: Option<(String, PathBuf)>,
 
     /// Internal backup directory populated by `neo-node db verify-backup`.
     #[arg(long, hide = true)]

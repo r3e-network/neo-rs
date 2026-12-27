@@ -15,7 +15,12 @@ use tokio::task::JoinHandle;
 
 mod actor;
 mod controller;
+mod election;
+use election::at_signing_tip;
+pub(crate) use election::{Election, signing_tip_is_current, synchronized};
 mod policy;
+mod progress;
+pub(crate) use progress::DbftProgress;
 mod proposal;
 mod recovery;
 pub(crate) mod rpc;
@@ -26,6 +31,7 @@ mod signer_factory;
 mod tests;
 
 pub(crate) use controller::DbftConsensusController;
+pub(crate) use secure_signer::remote_signer_key;
 pub(crate) use signer_factory::build_consensus_signer;
 
 const CONSENSUS_STATE_KEY: [u8; 1] = [0xf4];
@@ -207,12 +213,46 @@ impl CandidateBlockTemplate {
     }
 }
 
-/// Wallet-changed handler that starts/stops the consensus actor.
+/// One coherent observation of the actor's admission decision for a height.
+/// A spawned task may still be waiting for its first peer or ledger snapshot.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum DbftRound {
+    #[default]
+    Waiting,
+    /// Only the initial admission check can report a peer shortage.
+    InitialSyncPeers {
+        committed: u32,
+        observed: usize,
+        minimum: usize,
+    },
+    SignerUnavailable(u32),
+    Standby(u32),
+    Validating {
+        height: u32,
+        sample: Option<progress::RoundSample>,
+    },
+}
+
+impl DbftRound {
+    fn matches_committed_height(self, height: u32) -> bool {
+        match self {
+            // Admission samples the committed tip. A later decision refers
+            // to the successor block the validator may sign.
+            Self::InitialSyncPeers { committed, .. } => committed == height,
+            Self::SignerUnavailable(next)
+            | Self::Standby(next)
+            | Self::Validating { height: next, .. } => height.checked_add(1) == Some(next),
+            Self::Waiting => false,
+        }
+    }
+}
+
 struct ConsensusActor {
     system: Arc<neo_system::NeoSystem>,
     settings: DbftSettings,
     signer: Arc<dyn neo_consensus::ConsensusSigner>,
     service: Option<ConsensusService>,
+    round: Arc<parking_lot::Mutex<DbftRound>>,
     event_rx: Option<tokio::sync::mpsc::Receiver<neo_consensus::ConsensusEvent>>,
     proposal_transactions: HashMap<UInt256, Transaction>,
     candidate_template: Option<CandidateBlockTemplate>,

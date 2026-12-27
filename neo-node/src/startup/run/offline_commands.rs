@@ -6,6 +6,19 @@ use super::offline::{inspect_wallet_offline, resolve_offline_wallet_password};
 use super::*;
 
 pub(super) async fn handle_offline_cli_commands(cli: &NodeCli) -> Result<bool> {
+    if cli.list_roles {
+        print!("{}", crate::config::NodeRole::catalog());
+        return Ok(true);
+    }
+    if let Some(role) = cli.init_config {
+        if let Some(path) = &cli.init_output {
+            crate::ops::init_config::write_role_config(role, path)?;
+            println!("Wrote {role} node configuration to {}.", path.display());
+        } else {
+            print!("{}", crate::ops::init_config::render_role_config(role));
+        }
+        return Ok(true);
+    }
     // Offline backup checksum verification (`neo-node db verify-backup <DIR>`).
     if let Some(backup_dir) = cli.verify_backup_dir.as_deref() {
         let verified =
@@ -69,6 +82,19 @@ pub(super) async fn handle_offline_cli_commands(cli: &NodeCli) -> Result<bool> {
         let summary = inspect_wallet_offline(wallet_path, password.as_str(), Arc::new(settings))?;
         println!("{summary}");
         return Ok(true);
+    }
+
+    if let Some((url, token)) = cli.mcp_agent.as_ref() {
+        #[cfg(feature = "mcp")]
+        {
+            crate::mcp_stdio::run_agent_stdio(url, token).await?;
+            return Ok(true);
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            let _ = (url, token);
+            bail!("MCP support requires building neo-node with --features mcp");
+        }
     }
 
     // Launch read-only MCP stdio bridge (`neo-node mcp --rpc <URL>`).

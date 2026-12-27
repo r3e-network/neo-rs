@@ -12,24 +12,23 @@ use super::super::services::{
 use super::super::signal::{wait_for_live_stop_height, wait_for_shutdown_signal};
 use super::super::tasks::{BackgroundTasks, DEFAULT_BACKGROUND_TASK_SHUTDOWN};
 use crate::cli::NodeCli;
-use crate::config::{DbftSettings, NodeConfig, SignerProviderKind};
+use crate::config::{DbftSettings, NodeConfig, NodeRole, SignerProviderKind};
 use crate::consensus::rpc::RpcServerConsensus;
 use crate::keystore::signing_provider::{
-    ActiveSignerBackend, NODE_SIGNING_TENANT, NodeSignerRuntime, ORACLE_SIGNING_PRINCIPAL,
-    RPC_SIGNING_PRINCIPAL, STATE_SIGNING_PRINCIPAL, initialize_signer_service,
+    ActiveSignerBackend, NodeSignerRuntime, ORACLE_SIGNING_PRINCIPAL, STATE_SIGNING_PRINCIPAL,
+    initialize_signer_service,
 };
 use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result};
 use neo_keystore::signing::SecurityLevel;
 use neo_oracle::OracleService;
 use neo_protocol::ProtocolSettings;
+use neo_rpc_server::RpcServer;
 use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_rpc_server::tokens_tracker::TokensTrackerService;
-use neo_rpc_server::{RpcServer, RpcSignerRuntime};
 use neo_system::NeoSystem;
-use neo_system::events::handlers::{CommittingHandler, WalletChangedHandler};
+use neo_system::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use neo_system::state_service::StateServiceSettings;
-use neo_wallets::WalletProvider;
 use parking_lot::RwLock as ParkingRwLock;
 use std::sync::Arc;
 #[cfg(feature = "tee")]
@@ -37,6 +36,7 @@ use tracing::error;
 use tracing::{info, warn};
 
 pub(super) struct RoleInitContext<'a> {
+    pub(super) tasks: &'a BackgroundTasks,
     pub(super) cli: &'a NodeCli,
     pub(super) node_config: &'a NodeConfig,
     pub(super) protocol_settings: &'a ProtocolSettings,
@@ -46,6 +46,7 @@ pub(super) struct RoleInitContext<'a> {
     pub(super) state_service_auto_verify: bool,
     pub(super) state_service_settings: &'a Option<StateServiceSettings>,
     pub(super) dbft_settings: &'a Option<DbftSettings>,
+    pub(super) council_wallet: Option<Arc<neo_wallets::Nep6Wallet>>,
     #[cfg(feature = "tee")]
     pub(super) tee_runtime: Option<&'a Arc<crate::keystore::tee_integration::TeeRuntime>>,
 }
@@ -60,7 +61,55 @@ pub(super) struct SigningSetup {
     pub(super) nep6_wallet_enabled: bool,
 }
 
+/// Council uses a private provider for Web metadata and explicit approvals
+/// only. Never attach it to RPC or automatic signing services.
+fn initialize_council(ctx: RoleInitContext<'_>) -> Result<SigningSetup> {
+    anyhow::ensure!(
+        ctx.dbft_settings.is_none()
+            && ctx.oracle_service.is_none()
+            && !ctx.state_service_auto_verify,
+        "council cannot run automatic signing services"
+    );
+    #[cfg(feature = "admin")]
+    let signer_runtime = if ctx.cli.admin_signing {
+        anyhow::ensure!(
+            ctx.cli.web,
+            "council manual signing requires --web --admin-signing"
+        );
+        let wallet = ctx
+            .council_wallet
+            .as_ref()
+            .context("council manual signing requires a locked NEP-6 wallet")?;
+        Some(
+            crate::keystore::signing_provider::initialize_council_signer(
+                ctx.node_config,
+                ctx.protocol_settings.network,
+                wallet,
+            )?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "admin"))]
+    let signer_runtime = None;
+    let wallet_provider = ctx.council_wallet.map(|wallet| {
+        let provider = Arc::new(NodeWalletProvider::new());
+        provider.set_wallet(Some(wallet));
+        provider
+    });
+    Ok(SigningSetup {
+        nep6_wallet_enabled: wallet_provider.is_some(),
+        wallet_provider,
+        signer_runtime,
+        hsm_wallet_enabled: false,
+        tee_wallet_enabled: false,
+    })
+}
+
 pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Result<SigningSetup> {
+    if ctx.node_config.role == Some(NodeRole::Council) {
+        return initialize_council(ctx);
+    }
     let needs_wallet_provider = ctx.state_service_auto_verify
         || ctx.oracle_service.is_some()
         || ctx.dbft_settings.is_some()
@@ -69,8 +118,17 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
             .signer_service
             .as_ref()
             .is_some_and(|settings| settings.enabled);
-    let wallet_provider = setup_wallet_provider(ctx.rpc_server, ctx.system, needs_wallet_provider)
-        .context("failed to initialise wallet provider")?;
+    let isolated = None;
+    let wallet_rpc = if super::super::cli::rpc_wallet_disabled(ctx.cli) {
+        &isolated
+    } else {
+        ctx.rpc_server
+    };
+    // Track the wallet already used by ordinary RPC and its change callback.
+    // Web alone must never cause an otherwise unused wallet to be loaded.
+    #[cfg(feature = "admin")]
+    let needs_wallet_provider = needs_wallet_provider || (ctx.cli.web && wallet_rpc.is_some());
+    let wallet_provider = needs_wallet_provider.then(|| Arc::new(NodeWalletProvider::new()));
     if let Some(server) = ctx.rpc_server.as_ref()
         && ctx
             .dbft_settings
@@ -165,22 +223,60 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
         active_signer_backend,
     )
     .context("failed to initialize unified signer service")?;
+    if matches!(
+        ctx.node_config.role,
+        Some(NodeRole::Oracle | NodeRole::StateValidator)
+    ) {
+        use neo_wallets::WalletProvider;
+        let key = ctx
+            .node_config
+            .role_key()?
+            .context("missing designated signing identity")?;
+        let hash = neo_execution::Contract::create_signature_contract(key).script_hash();
+        let account = wallet_provider
+            .as_ref()
+            .and_then(|provider| provider.get_wallet())
+            .and_then(|wallet| wallet.get_account(&hash))
+            .context("role signing account is absent from the active wallet")?;
+        anyhow::ensure!(
+            !account.is_locked() && account.has_key(),
+            "role signing account is locked or watch-only"
+        );
+    }
+    #[cfg(feature = "admin")]
+    if ctx.cli.admin_signing {
+        use neo_wallets::WalletProvider;
+        anyhow::ensure!(
+            nep6_wallet_enabled && signer_runtime.is_some(),
+            "manual web signing requires a dedicated NEP-6 wallet and transaction signer"
+        );
+        // The service has finished checking its bindings. Revoke access
+        // immediately, even if a later startup step fails.
+        wallet_provider
+            .as_ref()
+            .and_then(|provider| provider.get_wallet())
+            .context("manual signing wallet unavailable")?
+            .lock();
+    }
     if let Some(server) = ctx.rpc_server.as_ref()
         && !super::super::cli::rpc_wallet_disabled(ctx.cli)
     {
         server
             .write()
-            .set_signer_runtime(signer_runtime.as_ref().map(|runtime| RpcSignerRuntime {
-                service: runtime.service(),
-                default_provider: runtime.default_provider().to_string(),
-                policy_version: runtime.policy_version().to_string(),
-                request_timeout: runtime.request_timeout(),
-                key_resolver: runtime.key_resolver(),
-                principal: RPC_SIGNING_PRINCIPAL.to_string(),
-                tenant: NODE_SIGNING_TENANT.to_string(),
-            }))
+            .set_signer_runtime(
+                signer_runtime
+                    .as_ref()
+                    .map(|runtime| runtime.transaction_runtime()),
+            )
             .map_err(anyhow::Error::msg)
             .context("failed to install authenticated RPC signer runtime")?;
+    }
+
+    // Attachment replays the loaded wallet synchronously. Role handlers must
+    // see it immediately, even if the wallet listener has not been scheduled.
+    if let Some(provider) = &wallet_provider {
+        setup_wallet_provider(wallet_rpc, ctx.system, provider)
+            .context("failed to initialise wallet provider")?;
     }
 
     let state_signer = if ctx.state_service_auto_verify {
@@ -204,9 +300,19 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
         ctx.system,
         ctx.state_service_settings,
         wallet_provider.as_ref(),
-        state_signer,
+        state_signer.clone(),
     )
     .context("failed to initialise state service verification")?;
+    if ctx.node_config.role == Some(NodeRole::StateValidator) {
+        crate::state_validator::start(
+            ctx.tasks,
+            ctx.system,
+            ctx.node_config
+                .role_key()?
+                .context("missing state signing identity")?,
+            state_signer.context("missing state signing service")?,
+        )?;
+    }
 
     if let Some(oracle) = ctx.oracle_service.as_ref() {
         let runtime = signer_runtime
@@ -231,17 +337,17 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
             .map_err(|e| anyhow::anyhow!(e.to_string()))
             .context("failed to register OracleService committing handler")?;
         ctx.system
+            .register_committed_handler(
+                Arc::clone(oracle) as Arc<dyn CommittedHandler + Send + Sync>
+            )
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .context("failed to register OracleService committed handler")?;
+        ctx.system
             .register_wallet_changed_handler(
                 Arc::clone(oracle) as Arc<dyn WalletChangedHandler + Send + Sync>
             )
             .map_err(|e| anyhow::anyhow!(e.to_string()))
             .context("failed to register OracleService wallet handler")?;
-        if let Some(wallet) = wallet_provider
-            .as_ref()
-            .and_then(|provider| provider.get_wallet())
-        {
-            oracle.on_wallet_changed(Some(wallet));
-        }
     }
 
     maybe_enable_dbft_consensus(
@@ -262,10 +368,36 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
     })
 }
 
+/// Include legacy sections and plugin settings after resolution. Even a
+/// manually activated dBFT controller can start signing during a check.
+pub(super) fn stagger_upgrades(
+    role: Option<NodeRole>,
+    dbft: Option<&DbftSettings>,
+    oracle: bool,
+    state_signing: bool,
+) -> bool {
+    dbft.is_some()
+        || oracle
+        || state_signing
+        || matches!(
+            role,
+            Some(
+                NodeRole::Consensus
+                    | NodeRole::Candidate
+                    | NodeRole::StateValidator
+                    | NodeRole::Oracle
+            )
+        )
+}
+
 pub(super) struct ShutdownContext<'a> {
+    pub(super) devnet_member: bool,
+    pub(super) stop_on_eof: bool,
     pub(super) live_stop_height: Option<u32>,
     pub(super) shutdown_drain_secs: u64,
     pub(super) upgrade_watch_dir: Option<std::path::PathBuf>,
+    pub(super) autoupgrade: bool,
+    pub(super) stagger_upgrades: bool,
     pub(super) node_config: &'a NodeConfig,
     pub(super) storage_dir: Option<&'a std::path::Path>,
     pub(super) system: Arc<NeoSystem>,
@@ -282,7 +414,7 @@ pub(super) struct ShutdownContext<'a> {
 async fn wait_for_staged_upgrade_plan(system: Arc<NeoSystem>, upgrade_dir: std::path::PathBuf) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_rejected: Option<(u64, String)> = None;
+    let mut last_rejected = None;
     loop {
         ticker.tick().await;
         let current_height = system.current_block_index();
@@ -295,13 +427,19 @@ async fn wait_for_staged_upgrade_plan(system: Arc<NeoSystem>, upgrade_dir: std::
             if !crate::ops::upgrade::should_trigger_plan_at_height(&plan, current_height) {
                 return Ok(None);
             }
-            let key = (plan.staged_at_ms, plan.sha256.clone());
-            if prev_rejected.as_ref() == Some(&key) {
+            if prev_rejected.as_deref() == Some(&plan) {
                 return Ok(None);
             }
-            match crate::ops::upgrade::verify_staged_plan(&plan) {
-                Ok(()) => Ok(Some(plan)),
-                Err(err) => Err((key, err)),
+            if let Err(err) = crate::ops::upgrade::verify_staged_plan(&plan) {
+                return Err((Arc::new(plan), err));
+            }
+            match crate::ops::upgrade::record_upgrade_trigger(&dir, &plan, std::process::id()) {
+                Ok(true) => Ok(Some(plan)),
+                Ok(false) => Ok(None),
+                Err(err) => {
+                    warn!(target: "neo::upgrade", error = %err, "could not record upgrade trigger; retrying");
+                    Ok(None)
+                }
             }
         })
         .await;
@@ -317,13 +455,13 @@ async fn wait_for_staged_upgrade_plan(system: Arc<NeoSystem>, upgrade_dir: std::
                 return;
             }
             Ok(Ok(None)) => {}
-            Ok(Err((key, err))) => {
+            Ok(Err((plan, err))) => {
                 warn!(
                     target: "neo::upgrade",
                     error = %err,
                     "ignoring staged upgrade plan that failed SHA-256 verification (will retry only if plan changes)"
                 );
-                last_rejected = Some(key);
+                last_rejected = Some(plan);
             }
             Err(err) => {
                 warn!(target: "neo::upgrade", error = %err, "upgrade plan watcher task failed");
@@ -333,30 +471,29 @@ async fn wait_for_staged_upgrade_plan(system: Arc<NeoSystem>, upgrade_dir: std::
 }
 
 pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super::StartupOutcome> {
-    let upgrade_triggered = match (ctx.live_stop_height, ctx.upgrade_watch_dir.clone()) {
-        (Some(stop_height), Some(upgrade_dir)) => {
-            tokio::select! {
-                () = wait_for_shutdown_signal() => false,
-                () = wait_for_live_stop_height(ctx.system.clone(), stop_height) => false,
-                () = wait_for_staged_upgrade_plan(ctx.system.clone(), upgrade_dir) => true,
-            }
+    let stop = super::super::signal::stop_requested(ctx.devnet_member || ctx.stop_on_eof);
+    // A manual height plan or a shutdown can interrupt an in-flight release
+    // check. Only a supervised child with explicit consent can schedule one.
+    let upgrade = async {
+        let Some(dir) = ctx.upgrade_watch_dir.as_ref() else {
+            return std::future::pending::<()>().await;
+        };
+        let manual = wait_for_staged_upgrade_plan(ctx.system.clone(), dir.clone());
+        let Some(work) = crate::ops::upgrade::automatic::worker_dir(ctx.autoupgrade) else {
+            return manual.await;
+        };
+        tokio::select! {
+            biased;
+            () = manual => {}
+            () = crate::ops::upgrade::automatic::wait(dir, work, ctx.stagger_upgrades) => {}
         }
-        (Some(stop_height), None) => {
-            tokio::select! {
-                () = wait_for_shutdown_signal() => false,
-                () = wait_for_live_stop_height(ctx.system.clone(), stop_height) => false,
-            }
-        }
-        (None, Some(upgrade_dir)) => {
-            tokio::select! {
-                () = wait_for_shutdown_signal() => false,
-                () = wait_for_staged_upgrade_plan(ctx.system.clone(), upgrade_dir) => true,
-            }
-        }
-        (None, None) => {
-            wait_for_shutdown_signal().await;
-            false
-        }
+    };
+    let upgrade_triggered = tokio::select! {
+        biased;
+        result = stop => { result?; false },
+        () = wait_for_live_stop_height(ctx.system.clone(), ctx.live_stop_height.unwrap_or_default()),
+            if ctx.live_stop_height.is_some() => false,
+        () = upgrade => true,
     };
 
     // 0. Graceful load-balancer drain window: flip `/healthz` and `/readyz` to
@@ -366,13 +503,19 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
     if let Some(health) = ctx.health_state.as_ref() {
         health.write().await.is_draining = true;
     }
-    let drain_grace_usec = ctx
-        .shutdown_drain_secs
-        .saturating_add(90)
-        .saturating_mul(1_000_000);
-    super::super::signal::notify_systemd(&format!(
-        "STOPPING=1\nEXTEND_TIMEOUT_USEC={drain_grace_usec}"
-    ));
+    // A supervised swap is an internal restart. STOPPING is final for the
+    // entire systemd service, including the supervisor and its next child.
+    if upgrade_triggered {
+        super::super::signal::notify_systemd("STATUS=Applying node upgrade");
+    } else {
+        let drain_grace_usec = ctx
+            .shutdown_drain_secs
+            .saturating_add(90)
+            .saturating_mul(1_000_000);
+        super::super::signal::notify_systemd(&format!(
+            "STOPPING=1\nEXTEND_TIMEOUT_USEC={drain_grace_usec}"
+        ));
+    }
     if ctx.shutdown_drain_secs > 0 {
         info!(
             target: "neo",
@@ -406,6 +549,12 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
     if let Some(oracle) = ctx.oracle_service {
         oracle.stop();
     }
+    if let Ok(Some(voter)) = ctx
+        .system
+        .get_service::<crate::state_validator::StateVoter>()
+    {
+        voter.stop().await;
+    }
 
     // 3. Drain RPC & WebSocket server cleanly.
     if let Some(server) = ctx.rpc_server {
@@ -437,7 +586,9 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
     // 4. Persist live pool/bans/anchors while NeoSystem still owns state, then tear down TEE.
     persist_mempool(ctx.node_config, &ctx.system);
     persist_ban_list(ctx.node_config, &ctx.system);
-    persist_anchors_from_system(ctx.node_config, &ctx.system).await;
+    if !ctx.devnet_member {
+        persist_anchors_from_system(ctx.node_config, &ctx.system).await;
+    }
 
     #[cfg(feature = "tee")]
     if let Some(runtime) = ctx.tee_runtime {
@@ -528,4 +679,154 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
     } else {
         super::StartupOutcome::CleanExit
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "admin")]
+    #[tokio::test]
+    async fn council_wallet_is_locked_until_a_manual_approval_and_never_arms_rpc() {
+        use crate::startup::services::council_wallet_path;
+        use neo_cryptography::Hex;
+        use neo_keystore::signing::{KeyRef, SignPurpose};
+        use neo_wallets::{KeyPair, Nep6Wallet, Wallet, WalletProvider};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("council.json");
+        let journal = dir.path().join("manual.jsonl");
+        let key = KeyPair::generate().unwrap();
+        let public_key = Hex::encode(key.compressed_public_key());
+        let account = key.get_script_hash();
+        let profile = format!(
+            r#"
+role = 'council'
+role_public_key = '{public_key}'
+[p2p]
+seed_nodes = []
+[unlock_wallet]
+is_active = true
+path = '{}'
+[signer_service]
+enabled = true
+state_path = '{}'
+max_fee_units = 1000
+quota_limit_units = 100
+[[signer_service.providers]]
+id = "local"
+type = "nep6"
+enabled = true
+default = true
+security_level = "software"
+purposes = ["transaction"]
+canonical_encodings = ["neo-n3-sign-data-v1"]
+algorithms = ["ecdsa-p256-sha256"]
+[[signer_service.providers.keys]]
+key_id = "manual"
+version = 1
+account = "{account}"
+public_key_hex = "{public_key}"
+purposes = ["transaction"]
+"#,
+            wallet_path.display(),
+            journal.display()
+        );
+        let config = NodeConfig::parse_deployment(&profile, None, None).unwrap();
+        let settings = config.protocol_settings();
+        let mut cli = NodeCli {
+            role: config.role,
+            web: true,
+            ..Default::default()
+        };
+        assert!(council_wallet_path(&cli, &config).is_err());
+        let wallet = Nep6Wallet::create(None, None, Arc::new(settings.clone()));
+        wallet.create_account(key.private_key()).unwrap();
+        let password = "local council fixture";
+        wallet
+            .export(wallet_path.to_str().unwrap(), password)
+            .unwrap();
+        wallet.lock();
+        let selected = council_wallet_path(&cli, &config).unwrap().unwrap();
+        assert_eq!(selected, wallet_path);
+        let locked = Arc::new(
+            Nep6Wallet::open_locked(selected.to_str().unwrap(), Arc::new(settings.clone()))
+                .unwrap(),
+        );
+        let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+        let tasks = BackgroundTasks::new();
+        for manual in [false, true] {
+            cli.admin_signing = manual;
+            assert!(crate::startup::cli::rpc_wallet_disabled(&cli));
+            let setup = initialize_signing_and_roles(RoleInitContext {
+                tasks: &tasks,
+                cli: &cli,
+                node_config: &config,
+                protocol_settings: &settings,
+                rpc_server: &None,
+                system: &system,
+                oracle_service: &None,
+                state_service_auto_verify: false,
+                state_service_settings: &None,
+                dbft_settings: &None,
+                council_wallet: Some(locked.clone()),
+                #[cfg(feature = "tee")]
+                tee_runtime: None,
+            })
+            .await
+            .unwrap();
+            let provider = setup.wallet_provider.unwrap();
+            let session = provider.get_wallet().unwrap();
+            assert!(session.get_account(&account).unwrap().is_locked());
+            if !manual {
+                assert!(setup.signer_runtime.is_none());
+                assert!(!journal.exists());
+                let error = initialize_signer_service(
+                    config.signer_service.as_ref(),
+                    settings.network,
+                    Some(&provider),
+                    None,
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("unlocked signable accounts"));
+                continue;
+            }
+            let runtime = setup.signer_runtime.unwrap();
+            assert!(runtime.has_purpose(&SignPurpose::Transaction));
+            assert!(!runtime.has_purpose(&SignPurpose::Consensus));
+            let key_ref = KeyRef::new("local", "manual", 1);
+            assert!(!runtime.local_key_available(&key_ref));
+            assert!(session.unlock(password).unwrap());
+            assert!(runtime.local_key_available(&key_ref));
+            session.lock();
+            assert!(!runtime.local_key_available(&key_ref));
+        }
+        system.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn upgrade_stagger_includes_resolved_signing_services_without_named_roles() {
+        for role in [
+            NodeRole::Consensus,
+            NodeRole::Candidate,
+            NodeRole::StateValidator,
+            NodeRole::Oracle,
+        ] {
+            assert!(stagger_upgrades(Some(role), None, false, false));
+        }
+        for role in [None, Some(NodeRole::Full), Some(NodeRole::Exchange)] {
+            assert!(!stagger_upgrades(role, None, false, false));
+        }
+        assert!(stagger_upgrades(None, None, true, false));
+        assert!(stagger_upgrades(Some(NodeRole::Full), None, false, true));
+        for section in ["consensus", "dbft"] {
+            for start in [true, false] {
+                let cfg: NodeConfig =
+                    toml::from_str(&format!("[{section}]\nenabled=true\nauto_start={start}"))
+                        .unwrap();
+                let dbft = cfg.dbft_settings(&cfg.protocol_settings()).unwrap();
+                assert!(stagger_upgrades(cfg.role, dbft.as_ref(), false, false));
+            }
+        }
+    }
 }

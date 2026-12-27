@@ -5,8 +5,8 @@
 #   neo-node run --network testnet
 #   neo-anvil                                  # local Anvil-style sandbox
 #
-# Copy this file only when overriding defaults, or generate a role-tailored
-# override via: neo-node init --role <full|rpc|validator|archive|exchange|dev>
+# Use `neo-node roles` to list available profiles, then generate a template
+# with `neo-node init --role <role>`. Copy this file for manual overrides.
 
 [storage]
 # Storage engine: "mdbx" (MDBX + StaticFiles) or "memory" for ephemeral testing.

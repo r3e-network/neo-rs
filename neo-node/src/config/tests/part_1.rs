@@ -207,7 +207,7 @@ fn rpc_wallet_directory_defaults_under_storage_path() {
 fn shipped_profiles_load_and_validate() {
     let root = workspace_root();
     let example = root.join("config/config.example.toml");
-    let cfg = NodeConfig::load(&example)
+    let cfg = NodeConfig::load_deployment(None, Some(&example), None, None)
         .unwrap_or_else(|err| panic!("config/config.example.toml must load: {err:#}"));
     crate::startup::validate_node_config(
         &cfg,

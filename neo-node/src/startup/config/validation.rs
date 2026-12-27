@@ -25,11 +25,21 @@ pub(crate) fn validate_node_config(
         protocol_settings,
         rpc_hardened,
         false,
+        None,
     )
+    .map(|_| ())
 }
 
-/// Validates node configuration while accounting for CLI-supplied wallet/signer
-/// flags (`--wallet`, `--hsm`, `--tee`) that satisfy auto-start requirements.
+/// Startup consumes the same settings checked by preflight, including
+/// plugin configuration and file-backed credentials.
+pub(crate) struct ValidatedServices {
+    pub(crate) state_service: Option<neo_system::state_service::StateServiceSettings>,
+    #[cfg(feature = "ai-diagnostics")]
+    pub(crate) diagnostics: crate::config::DiagnosticsSection,
+    pub(crate) rpc_events: crate::startup::services::RpcEvents,
+}
+
+/// Account for CLI-supplied signers that satisfy auto-start requirements.
 pub(crate) fn validate_node_config_with_wallet(
     config: &crate::config::NodeConfig,
     storage_path: Option<&str>,
@@ -37,7 +47,8 @@ pub(crate) fn validate_node_config_with_wallet(
     protocol_settings: &ProtocolSettings,
     rpc_hardened: bool,
     has_cli_wallet: bool,
-) -> Result<()> {
+    cli: Option<&crate::cli::NodeCli>,
+) -> Result<ValidatedServices> {
     info!("Validating node configuration");
 
     config
@@ -47,8 +58,39 @@ pub(crate) fn validate_node_config_with_wallet(
         .map_err(anyhow::Error::msg)
         .context("invalid execution.mode")?;
 
+    let autopilot = cli.is_some_and(|cli| cli.autopilot);
+    #[cfg(feature = "ai-diagnostics")]
+    let diagnostics = {
+        // Apply the startup override to a copy. Keep the saved switches
+        // available to the console even when --autopilot takes precedence.
+        let mut section = config.diagnostics.clone().unwrap_or_default();
+        if autopilot {
+            section.enabled = true;
+            section.observe_only = false;
+            section.allow_self_healing_sre = true;
+            section.allow_peer_quarantine = true;
+            section.allow_rpc_shield = true;
+            section.allow_mempool_fee_tuning = true;
+            section.allow_tx_blacklist = true;
+            section.allow_autonomous_tuning = true;
+        }
+        section.validate_worker()?;
+        // Startup configures the pool even if the worker is disabled.
+        crate::ai_agent_host::mempool_quarantine_config(section.quarantine_config())
+            .validate()
+            .context("invalid diagnostics quarantine settings")?;
+        section
+    };
+    #[cfg(not(feature = "ai-diagnostics"))]
+    if autopilot || config.diagnostics.as_ref().is_some_and(|d| d.enabled) {
+        anyhow::bail!(
+            "AI diagnostics / --autopilot requested, but this neo-node binary was built without `--features ai-diagnostics`"
+        );
+    }
+
     // Validate network consistency across all plugins
     let expected_network = protocol_settings.network;
+    super::role::validate_role(config, protocol_settings, has_cli_wallet)?;
 
     if let Some(ref state_service) = config.state_service
         && let Some(network) = state_service.network
@@ -109,8 +151,8 @@ pub(crate) fn validate_node_config_with_wallet(
     if rpc_config.enabled && !parsed.is_loopback() {
         if !config.rpc_auth_effectively_enabled() {
             anyhow::bail!(
-                "RPC bind_address '{bind_addr}' is not loopback; set non-blank rpc_user and \
-                 rpc_pass (or auth_enabled = true with both credentials) before exposing RPC"
+                "RPC bind_address '{bind_addr}' is not loopback. Set non-blank rpc_user and \
+                 rpc_pass with --rpc-user and --rpc-pass-file, and configure TLS with --rpc-tls-cert"
             );
         }
         if rpc_config.max_requests_per_second == Some(0) {
@@ -119,6 +161,15 @@ pub(crate) fn validate_node_config_with_wallet(
                  bind '{bind_addr}'; set a positive limit or bind to loopback"
             );
         }
+        // Shared with Web drafts. Only explicit CLI checks and startup open the PEM file.
+        neo_rpc_server::RpcServer::validate_auth_transport(
+            parsed,
+            rpc_config.rpc_user.as_deref().map_or("", String::as_str),
+            rpc_config
+                .tls_cert_file
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty()),
+        )?;
     }
 
     // Validate P2P limits. The peer supervisor reads a zero limit as "no
@@ -241,12 +292,12 @@ pub(crate) fn validate_node_config_with_wallet(
     }
 
     // Validate oracle service configuration
-    if let Some(ref oracle) = config.oracle_service {
-        if oracle.enabled
-            && oracle.auto_start.unwrap_or(false)
-            && !has_config_wallet
-            && !has_cli_wallet
-        {
+    if let Some(oracle) = config
+        .oracle_service
+        .as_ref()
+        .filter(|service| service.enabled)
+    {
+        if oracle.auto_start.unwrap_or(false) && !has_config_wallet && !has_cli_wallet {
             anyhow::bail!(
                 "Oracle service auto-start enabled but no wallet unlock configuration found."
             );
@@ -288,67 +339,19 @@ pub(crate) fn validate_node_config_with_wallet(
         }
     }
 
-    // Reject overlapping TCP listener ports across enabled node listeners.
-    let mut listeners: Vec<(&'static str, std::net::IpAddr, u16)> = Vec::new();
-    if let Some(port) = config.p2p.listen_port.filter(|&p| p > 0) {
-        listeners.push((
-            "p2p.listen_port",
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            port,
-        ));
-    }
-    if config.rpc.enabled
-        && let Some(port) = config.rpc.port.filter(|&p| p > 0)
-    {
-        let ip = config
-            .rpc
-            .bind_address
-            .as_deref()
-            .and_then(|s| {
-                s.trim()
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse()
-                    .ok()
-            })
-            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        listeners.push(("rpc.port", ip, port));
-    }
-    if let Some(metrics) = config
-        .telemetry
-        .as_ref()
-        .and_then(|t| t.metrics.as_ref())
-        .filter(|m| m.enabled)
-        && let Some(port) = metrics.port.filter(|&p| p > 0)
-    {
-        let ip = metrics
-            .bind_address
-            .as_deref()
-            .and_then(|s| {
-                s.trim()
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse()
-                    .ok()
-            })
-            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        listeners.push(("telemetry.metrics.port", ip, port));
-    }
-    for i in 0..listeners.len() {
-        for j in (i + 1)..listeners.len() {
-            let (name_a, ip_a, port_a) = listeners[i];
-            let (name_b, ip_b, port_b) = listeners[j];
-            let overlaps = ip_a == ip_b || ip_a.is_unspecified() || ip_b.is_unspecified();
-            if port_a == port_b && overlaps {
-                anyhow::bail!(
-                    "Listener port collision: {name_a} and {name_b} both bind port {port_a} on overlapping addresses"
-                );
-            }
-        }
-    }
+    crate::ops::listeners::validate(config, cli)?;
 
+    let state_service =
+        super::build_state_service_settings(config, storage_path, protocol_settings)?;
+    let rpc_events = crate::startup::services::RpcEvents::from_env(rpc_config.enabled)
+        .context("invalid RPC event configuration")?;
     info!("Node configuration validated successfully");
-    Ok(())
+    Ok(ValidatedServices {
+        state_service,
+        #[cfg(feature = "ai-diagnostics")]
+        diagnostics,
+        rpc_events,
+    })
 }
 
 /// Flags `[storage]` sizes that look like byte counts typed into a MiB field.

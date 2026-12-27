@@ -33,6 +33,7 @@ mod tests;
 
 pub(crate) use acceleration::{AccelerationSnapshot, update_acceleration_metrics};
 pub(crate) use prometheus::gather_prometheus;
+pub(super) use prometheus::write_role_metrics;
 pub(crate) use telemetry::{NodeMetrics, Telemetry};
 
 /// Global telemetry instance for the node

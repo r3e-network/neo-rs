@@ -5,12 +5,16 @@
 //! with exponential backoff, healthy-uptime streak resets, crash-recovery
 //! environment markers, and a bounded crash-loop circuit breaker.
 
+use super::upgrade::automatic;
 use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
+
+#[cfg(unix)]
+mod notify;
 
 /// Environment variable set on the supervised child process to prevent recursion.
 pub(crate) const SUPERVISED_CHILD_ENV: &str = "NEO_SUPERVISED_CHILD";
@@ -55,10 +59,23 @@ pub(crate) fn classify_child_exit(status: Option<i32>) -> ChildExitAction {
 }
 
 /// Active canary probation window immediately following a live binary upgrade.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct CanaryProbation {
+    previous: Option<super::upgrade::RecoveryImage>,
     pub(crate) target_version: String,
+    pub(crate) sha256: String,
     pub(crate) probation_window: Duration,
+}
+
+impl CanaryProbation {
+    fn rollback(
+        &self,
+        dir: &Path,
+        target: &Path,
+        reason: &str,
+    ) -> Result<super::upgrade::UpgradeState> {
+        super::upgrade::rollback_canary(dir, target, reason, &self.sha256, self.previous.as_ref())
+    }
 }
 
 /// Returns `true` if a newly upgraded child exited prematurely during canary
@@ -69,6 +86,19 @@ pub(crate) fn should_trigger_canary_rollback(
     uptime: Duration,
 ) -> bool {
     canary.is_some_and(|probation| uptime < probation.probation_window)
+}
+
+/// End probation before classifying any exit. If a planned swap is cancelled,
+/// the same binary restarts with a fresh uptime clock.
+fn observe_child_exit(
+    status: Option<i32>,
+    uptime: Duration,
+    canary: &mut Option<CanaryProbation>,
+) -> ChildExitAction {
+    if !should_trigger_canary_rollback(canary.as_ref(), uptime) {
+        *canary = None;
+    }
+    classify_child_exit(status)
 }
 
 /// Computes bounded exponential backoff (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`).
@@ -178,6 +208,34 @@ impl SupervisorStopSignals {
     }
 }
 
+/// A service stop cancels any pending swap. The child may already have
+/// selected the upgrade path before the supervisor forwarded SIGTERM.
+fn requested_stop_exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return if code == EXIT_CODE_UPGRADE_SWAP {
+            0
+        } else {
+            code
+        };
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        use tokio::signal::unix::SignalKind;
+        if let Some(signal) = status.signal() {
+            let kind = SignalKind::from_raw(signal);
+            if kind == SignalKind::terminate() || kind == SignalKind::interrupt() {
+                return 0;
+            }
+            // Surface an abnormal termination, including a forced stop
+            // after the deadline, without restarting a stopped service.
+            return 128 + signal;
+        }
+    }
+    1
+}
+
 fn forward_graceful_stop_to_child(child: &tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
@@ -221,15 +279,20 @@ fn forward_graceful_stop_to_child(child: &tokio::process::Child) {
 /// supervisor never orphans a live node holding MDBX locks.
 pub(crate) fn run_process_supervisor(
     max_crash_restarts: u32,
+    autoupgrade: bool,
     upgrade_dir: Option<&Path>,
     shutdown_drain_secs: u64,
 ) -> Result<i32> {
+    // The parent never enters startup::run, where child logging is set up.
+    // Keep watchdog events on stderr without sharing the child's rotating file.
+    let _logging = crate::ops::logging::init_tracing(&Default::default(), false)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to initialize supervisor signal runtime")?;
     rt.block_on(run_process_supervisor_async(
         max_crash_restarts,
+        autoupgrade,
         upgrade_dir,
         shutdown_drain_secs,
     ))
@@ -237,6 +300,7 @@ pub(crate) fn run_process_supervisor(
 
 async fn run_process_supervisor_async(
     max_crash_restarts: u32,
+    autoupgrade: bool,
     upgrade_dir: Option<&Path>,
     shutdown_drain_secs: u64,
 ) -> Result<i32> {
@@ -254,6 +318,7 @@ async fn run_process_supervisor_async(
     let mut recovering = false;
     let mut active_canary: Option<CanaryProbation> = None;
     let mut stop_signals = SupervisorStopSignals::register();
+    let mut last_swap_attempt: Option<Instant> = None;
 
     info!(
         target: "neo::supervisor",
@@ -282,6 +347,31 @@ async fn run_process_supervisor_async(
                 .env_remove(CRASH_RESTART_COUNT_ENV);
         }
 
+        // Only this supervisor can give its child a private automatic plan.
+        // Any inherited environment from an outer service is discarded.
+        cmd.env_remove(automatic::HANDOFF_ENV)
+            .env_remove(automatic::DELAY_ENV);
+        let automatic_work = upgrade_dir.filter(|_| autoupgrade).and_then(|dir| {
+            match automatic::handoff(dir) {
+                Ok(work) => {
+                    cmd.env(automatic::HANDOFF_ENV, work.path());
+                    if let Some(attempt) = last_swap_attempt {
+                        let remaining = automatic::INTERVAL.saturating_sub(attempt.elapsed());
+                        cmd.env(automatic::DELAY_ENV, remaining.as_secs().to_string());
+                    }
+                    Some(work)
+                }
+                Err(error) => {
+                    warn!(target: "neo::upgrade", %error,
+                        "automatic upgrades disabled for this child; check upgrade directory permissions");
+                    None
+                }
+            }
+        });
+
+        #[cfg(unix)]
+        let relay =
+            notify::prepare(&mut cmd).context("failed to prepare child notification socket")?;
         let started = Instant::now();
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -292,7 +382,7 @@ async fn run_process_supervisor_async(
                         canary.target_version
                     );
                     error!(target: "neo::supervisor", %reason, "triggering automatic canary rollback on spawn failure");
-                    match crate::ops::upgrade::rollback_to_previous(dir, &exe, &reason) {
+                    match canary.rollback(dir, &exe, &reason) {
                         Ok(restored) => {
                             warn!(
                                 target: "neo::supervisor",
@@ -312,6 +402,7 @@ async fn run_process_supervisor_async(
                 });
             }
         };
+        let child_pid = child.id();
         let mut stop_requested = false;
         let mut force_killed = false;
         // Match the child's systemd shutdown extension (`shutdown_drain_secs + 90s`)
@@ -325,8 +416,27 @@ async fn run_process_supervisor_async(
         );
         let stop_deadline = tokio::time::sleep(Duration::from_secs(MAX_STOP_GRACE_SECS));
         tokio::pin!(stop_deadline);
+        // A healthy child may never exit. Release the recovery file as soon
+        // as its probation window closes, without adding a periodic task.
+        let expiry = active_canary
+            .as_ref()
+            .and_then(|canary| started.checked_add(canary.probation_window));
+        let retire = async {
+            if let Some(deadline) = expiry {
+                tokio::time::sleep_until(deadline.into()).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(retire);
         let status: ExitStatus = loop {
+            #[cfg(unix)]
+            let notification = notify::forward_one(relay.as_ref());
+            #[cfg(not(unix))]
+            let notification = std::future::pending::<()>();
             tokio::select! {
+                () = notification => {}
+                () = &mut retire, if active_canary.is_some() => active_canary = None,
                 res = child.wait() => {
                     break res.context("failed waiting on supervised neo-node child")?;
                 }
@@ -358,6 +468,10 @@ async fn run_process_supervisor_async(
             }
         };
         let uptime = started.elapsed();
+        #[cfg(unix)]
+        if let Some(relay) = relay {
+            relay.finish();
+        }
         if stop_requested {
             info!(
                 target: "neo::supervisor",
@@ -365,13 +479,12 @@ async fn run_process_supervisor_async(
                 uptime_secs = uptime.as_secs(),
                 "supervised child exited after forwarded shutdown signal; watchdog stopping"
             );
-            return Ok(status.code().unwrap_or(0));
+            return Ok(requested_stop_exit_code(status));
         }
 
-        match classify_child_exit(status.code()) {
+        match observe_child_exit(status.code(), uptime, &mut active_canary) {
             ChildExitAction::Stop(code) => {
                 if code == EXIT_CODE_NO_RETRY
-                    && should_trigger_canary_rollback(active_canary.as_ref(), uptime)
                     && let (Some(dir), Some(canary)) = (upgrade_dir, active_canary.take())
                 {
                     let reason = format!(
@@ -381,7 +494,7 @@ async fn run_process_supervisor_async(
                         canary.probation_window.as_secs()
                     );
                     error!(target: "neo::supervisor", %reason, "triggering automatic canary rollback");
-                    match crate::ops::upgrade::rollback_to_previous(dir, &exe, &reason) {
+                    match canary.rollback(dir, &exe, &reason) {
                         Ok(restored) => {
                             warn!(
                                 target: "neo::supervisor",
@@ -396,68 +509,66 @@ async fn run_process_supervisor_async(
                         }
                     }
                 }
-                info!(
-                    target: "neo::supervisor",
-                    exit_code = code,
-                    uptime_secs = uptime.as_secs(),
-                    "supervised child exited cleanly; watchdog stopping"
-                );
+                if code == EXIT_CODE_NO_RETRY {
+                    error!(
+                        target: "neo::supervisor",
+                        exit_code = code,
+                        uptime_secs = uptime.as_secs(),
+                        "supervised child stopped with a configuration error; check the service logs and upgrade status before restarting"
+                    );
+                } else {
+                    info!(
+                        target: "neo::supervisor",
+                        exit_code = code,
+                        uptime_secs = uptime.as_secs(),
+                        "supervised child exited cleanly"
+                    );
+                }
                 return Ok(code);
             }
             ChildExitAction::UpgradeSwap => {
-                if let Some(dir) = upgrade_dir {
-                    match crate::ops::upgrade::read_upgrade_plan(dir) {
-                        Ok(Some(plan)) => {
-                            match crate::ops::upgrade::apply_verified_plan(dir, &plan, &exe) {
-                                Ok(_) => {
-                                    info!(
-                                        target: "neo::supervisor",
-                                        target_version = %plan.target_version,
-                                        sha256 = %plan.sha256,
-                                        canary_probation_secs = canary_window.as_secs(),
-                                        "staged upgrade promoted atomically; respawning immediately"
-                                    );
-                                    active_canary = Some(CanaryProbation {
-                                        target_version: plan.target_version,
-                                        probation_window: canary_window,
-                                    });
-                                    streak = 0;
-                                    recovering = false;
-                                }
-                                Err(err) => {
-                                    error!(
-                                        target: "neo::supervisor",
-                                        error = %err,
-                                        "failed to promote staged upgrade; clearing bad plan and respawning current binary"
-                                    );
-                                    crate::ops::upgrade::clear_upgrade_plan(dir);
-                                    recovering = false;
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            warn!(
+                recovering = false;
+                if let (Some(dir), Some(pid)) = (upgrade_dir, child_pid) {
+                    // A failed install must not put the old binary straight
+                    // back into a download, drain and restart loop.
+                    last_swap_attempt = Some(Instant::now());
+                    match crate::ops::upgrade::apply_triggered_plan(
+                        dir,
+                        pid,
+                        &exe,
+                        automatic_work.as_ref().map(tempfile::TempDir::path),
+                    ) {
+                        Ok(Some((plan, previous))) => {
+                            info!(
                                 target: "neo::supervisor",
-                                "child exited with upgrade-swap code 75 but no upgrade-plan.json found; respawning current binary"
+                                target_version = %plan.target_version,
+                                sha256 = %plan.sha256,
+                                canary_probation_secs = canary_window.as_secs(),
+                                "staged upgrade promoted atomically; respawning immediately"
                             );
-                            recovering = false;
+                            active_canary = Some(CanaryProbation {
+                                previous: Some(previous),
+                                target_version: plan.target_version,
+                                sha256: plan.sha256,
+                                probation_window: canary_window,
+                            });
+                            streak = 0;
                         }
-                        Err(err) => {
-                            error!(
-                                target: "neo::supervisor",
-                                error = %err,
-                                "failed to read upgrade-plan.json; respawning current binary"
-                            );
-                            recovering = false;
-                        }
+                        Ok(None) => warn!(
+                            target: "neo::supervisor",
+                            "upgrade plan removed or replaced during drain; respawning current binary"
+                        ),
+                        Err(err) => error!(
+                            target: "neo::supervisor",
+                            error = %err,
+                            "failed to promote staged upgrade; respawning current binary"
+                        ),
                     }
                 }
                 // Intentional swap: zero backoff delay before next loop iteration.
             }
             ChildExitAction::Restart => {
-                if should_trigger_canary_rollback(active_canary.as_ref(), uptime)
-                    && let (Some(dir), Some(canary)) = (upgrade_dir, active_canary.take())
-                {
+                if let (Some(dir), Some(canary)) = (upgrade_dir, active_canary.take()) {
                     let reason = format!(
                         "upgraded binary '{}' crashed ({status}) after {}s (< {}s canary window)",
                         canary.target_version,
@@ -465,7 +576,7 @@ async fn run_process_supervisor_async(
                         canary.probation_window.as_secs()
                     );
                     error!(target: "neo::supervisor", %reason, "triggering automatic canary rollback");
-                    match crate::ops::upgrade::rollback_to_previous(dir, &exe, &reason) {
+                    match canary.rollback(dir, &exe, &reason) {
                         Ok(restored) => {
                             warn!(
                                 target: "neo::supervisor",
@@ -479,12 +590,6 @@ async fn run_process_supervisor_async(
                             error!(target: "neo::supervisor", error = %err, "automatic canary rollback failed");
                         }
                     }
-                } else if active_canary
-                    .as_ref()
-                    .is_some_and(|c| uptime >= c.probation_window)
-                {
-                    // Canary survived probation; commit permanently before normal crash handling.
-                    active_canary = None;
                 }
 
                 match record_crash_and_check_limit(
@@ -533,6 +638,28 @@ async fn run_process_supervisor_async(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn requested_stop_supersedes_the_internal_swap_without_hiding_errors() {
+        use std::os::unix::process::ExitStatusExt;
+        let stopped = |code| requested_stop_exit_code(ExitStatus::from_raw(code << 8));
+        assert_eq!(stopped(0), 0);
+        assert_eq!(stopped(EXIT_CODE_NO_RETRY), EXIT_CODE_NO_RETRY);
+        assert_eq!(stopped(1), 1);
+        assert_eq!(stopped(EXIT_CODE_UPGRADE_SWAP), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn requested_stop_reports_a_forced_kill_but_accepts_termination() {
+        use std::os::unix::process::ExitStatusExt;
+        use tokio::signal::unix::SignalKind;
+        let stopped = |signal| requested_stop_exit_code(ExitStatus::from_raw(signal));
+        assert_eq!(stopped(SignalKind::terminate().as_raw_value()), 0);
+        assert_eq!(stopped(SignalKind::interrupt().as_raw_value()), 0);
+        assert_eq!(stopped(9), 137); // SIGKILL
+    }
+
     #[test]
     fn exit_classification_distinguishes_clean_config_upgrade_and_crash() {
         assert_eq!(classify_child_exit(Some(0)), ChildExitAction::Stop(0));
@@ -549,7 +676,9 @@ mod tests {
         assert_eq!(classify_child_exit(None), ChildExitAction::Restart);
 
         let canary = CanaryProbation {
+            previous: None,
             target_version: "v1.3.0".to_string(),
+            sha256: "f".repeat(64),
             probation_window: Duration::from_secs(120),
         };
         assert!(should_trigger_canary_rollback(
@@ -564,6 +693,53 @@ mod tests {
             None,
             Duration::from_secs(1)
         ));
+
+        let just_before = canary.probation_window - Duration::from_nanos(1);
+        let mut active = Some(canary);
+        assert_eq!(
+            observe_child_exit(Some(EXIT_CODE_NO_RETRY), just_before, &mut active),
+            ChildExitAction::Stop(EXIT_CODE_NO_RETRY)
+        );
+        assert!(active.is_some());
+    }
+
+    #[test]
+    fn aborted_swap_cannot_rearm_an_expired_canary() {
+        use crate::ops::upgrade::{UPGRADE_PLAN_FILE, apply_triggered_plan};
+
+        let window = Duration::from_secs(120);
+        for (uptime, failed) in [(window, false), (window + Duration::from_secs(1), true)] {
+            let mut canary = Some(CanaryProbation {
+                previous: None,
+                target_version: "v1.3.0".to_owned(),
+                sha256: "f".repeat(64),
+                probation_window: window,
+            });
+            assert_eq!(
+                observe_child_exit(Some(EXIT_CODE_UPGRADE_SWAP), uptime, &mut canary),
+                ChildExitAction::UpgradeSwap
+            );
+
+            // During drain the second plan was either withdrawn or became unreadable.
+            let dir = tempfile::tempdir().unwrap();
+            if failed {
+                std::fs::write(dir.path().join(UPGRADE_PLAN_FILE), b"{").unwrap();
+            }
+            let outcome = apply_triggered_plan(dir.path(), 42, &dir.path().join("node"), None);
+            if failed {
+                assert!(outcome.is_err());
+            } else {
+                assert!(outcome.unwrap().is_none());
+            }
+            // A spawn error or a quick crash of the same, already proven
+            // binary must not restore the generation before it.
+            assert!(canary.is_none());
+            assert_eq!(
+                observe_child_exit(Some(1), Duration::ZERO, &mut canary),
+                ChildExitAction::Restart
+            );
+            assert!(canary.is_none());
+        }
     }
 
     #[test]

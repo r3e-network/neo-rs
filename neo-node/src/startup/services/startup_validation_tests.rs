@@ -15,6 +15,7 @@ fn dbft_settings(network: u32) -> Option<DbftSettings> {
         max_block_size: 65_536,
         max_block_system_fee: 150_000_000_000,
         exception_policy: neo_primitives::UnhandledExceptionPolicy::StopNode,
+        role: None,
         remote_signer: None,
     })
 }
@@ -110,11 +111,545 @@ async fn dbft_startup_accepts_the_next_validator_key_even_without_auto_start() {
     system.shutdown().await.expect("shutdown");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn candidate_standby_admits_only_the_configured_account_before_election() {
+    use crate::config::{NodeConfig, NodeRole};
+    use crate::consensus::build_consensus_signer;
+    use neo_execution::Contract;
+    let settings = validator_settings(&[0x41; 32]);
+    let current = settings.standby_committee[0].clone();
+    let candidate = validator_settings(&[0x42; 32]).standby_committee[0].clone();
+    let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+    let provider = Arc::new(NodeWalletProvider::new());
+    let signer_wallet = wallet(&settings, &[0x42; 32]);
+    provider.set_wallet(Some(signer_wallet.clone()));
+    let root = tempfile::tempdir().unwrap();
+    let mut config = NodeConfig::parse_deployment(
+        "[dbft]\nenabled = true\nauto_start = true",
+        None,
+        Some(NodeRole::Candidate),
+    )
+    .unwrap();
+    config.role_public_key = Some(neo_cryptography::Hex::encode(candidate.as_bytes()));
+    let mut dbft = config.dbft_settings(&settings).unwrap().unwrap();
+    dbft.recovery_logs = root.path().join("recovery").display().to_string();
+    let signer = build_consensus_signer(&system, &dbft, None, Some(&provider))
+        .expect("an authorized candidate can wait off the validator set");
+    let account = |key| Contract::create_signature_contract(key).script_hash();
+    assert!(signer.can_sign(&account(candidate.clone())));
+    signer_wallet.create_account(&[0x41; 32]).unwrap();
+    assert!(!signer.can_sign(&account(current)));
+    drop(signer);
+    provider.set_wallet(Some(wallet(&settings, &[0x41; 32])));
+    let error = build_consensus_signer(&system, &dbft, None, Some(&provider))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("role_public_key"), "{error}");
+    system.shutdown().await.unwrap();
+}
+
+async fn wait_for_round_status(
+    monitor: &crate::ops::role::RoleMonitor,
+    system: &NeoSystem,
+    expected: &str,
+) {
+    use std::time::Duration;
+    let result = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            monitor.update(system, None, None);
+            if monitor.status().state == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "expected {expected}, got {:?}",
+        monitor.status()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn devnet_health_sees_a_round_that_started_after_the_election_sample() {
+    check_round_change(crate::config::NodeRole::Consensus, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn devnet_health_stops_counting_a_signer_between_samples() {
+    check_round_change(crate::config::NodeRole::Consensus, true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_health_sees_round_changes_without_publishing_votes() {
+    use crate::config::NodeRole;
+    for role in [NodeRole::Candidate, NodeRole::Consensus] {
+        for stop in [true, false] {
+            check_round_change(role, false, stop).await;
+        }
+    }
+}
+
+async fn scrape_member_metrics(
+    state: Arc<tokio::sync::RwLock<crate::ops::health::HealthState>>,
+    limits: crate::ops::health::HealthThresholds,
+) -> String {
+    use crate::ops::health::{DEFAULT_BIND, serve_health_with_thresholds};
+    use tokio_util::sync::CancellationToken;
+
+    let listener = tokio::net::TcpListener::bind((DEFAULT_BIND, 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+    let stop = CancellationToken::new();
+    let shutdown = stop.clone().cancelled_owned();
+    let server = serve_health_with_thresholds(listener, limits, false, state, shutdown);
+    let scrape = async {
+        let metrics = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        stop.cancel();
+        metrics
+    };
+    let (result, metrics) = tokio::join!(server, scrape);
+    result.unwrap();
+    metrics
+}
+
+async fn check_round_change(
+    node_role: crate::config::NodeRole,
+    devnet_member: bool,
+    stop_actor: bool,
+) {
+    use crate::config::NodeConfig;
+    use crate::consensus::{DbftConsensusController, DbftRound};
+    use crate::ops::health::{HealthState, HealthThresholds, readiness};
+    use crate::ops::role::RoleMonitor;
+    use std::time::{Duration, Instant};
+    use tokio::sync::RwLock;
+
+    let key = [0x41; 32];
+    let settings = validator_settings(&key);
+    let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+    let mut config = NodeConfig::parse_deployment(
+        "[dbft]\nenabled=true\nauto_start=true",
+        None,
+        Some(node_role),
+    )
+    .unwrap();
+    config.role_public_key = Some(neo_cryptography::Hex::encode(
+        settings.standby_committee[0].as_bytes(),
+    ));
+    config.dbft.as_mut().unwrap().min_sync_peers = Some(0);
+    let monitor = RoleMonitor::install(&system, &config).unwrap().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut configured = config.dbft_settings(&settings).unwrap().unwrap();
+    configured.recovery_logs = root.path().join("recovery").display().to_string();
+    let provider = Arc::new(NodeWalletProvider::new());
+    provider.set_wallet(Some(wallet(&settings, &key)));
+    maybe_enable_dbft_consensus(&Some(configured), &settings, &system, Some(&provider), None)
+        .unwrap();
+    let controller = system
+        .get_service::<DbftConsensusController>()
+        .unwrap()
+        .unwrap();
+    wait_for_round_status(&monitor, &system, "validating").await;
+    let state = Arc::new(RwLock::new(HealthState {
+        devnet_member,
+        role: Some(monitor.clone()),
+        height_sampled_at: Some(Instant::now()),
+        ..Default::default()
+    }));
+    let limits = HealthThresholds::with_max_header_lag(0);
+    if stop_actor {
+        assert!(controller.stop_async(Duration::from_secs(2)).await);
+        assert!(monitor.status().ready); // the previous sample still said validating
+    } else {
+        // Freeze the election sample while the signer is waiting. Let the
+        // actor catch up without running the periodic sampler a second time.
+        system.context().enable_fast_sync_mode();
+        monitor.update(&system, None, None);
+        assert_eq!(monitor.status().state, "waiting_for_round");
+        system.context().disable_fast_sync_mode();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(
+                controller.round_at(0),
+                Some(DbftRound::Validating { height: 1, .. })
+            ) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!monitor.status().ready);
+    }
+
+    let (code, body) = readiness(&state, limits, false).await;
+    let metrics = scrape_member_metrics(state.clone(), limits).await;
+    let before = monitor.status();
+    if !stop_actor {
+        state.write().await.height_sampled_at = Some(Instant::now() - Duration::from_secs(10));
+        let (stale, report) = readiness(&state, limits, false).await;
+        assert_eq!(stale, 503);
+        assert_eq!(report["role_sample_current"], false);
+        assert!(report.get("consensus").is_none());
+        assert!(controller.stop_async(Duration::from_secs(2)).await);
+    }
+    system.shutdown().await.unwrap();
+
+    assert_eq!(body["role_sample_current"], true);
+    assert_eq!(code.as_u16(), if stop_actor { 503 } else { 200 }, "{body}");
+    if !devnet_member {
+        assert!(body.get("consensus").is_none());
+    }
+    let role = &body["role_status"];
+    assert_eq!(role["ready"], !stop_actor);
+    assert_eq!(role["dbft_running"], !stop_actor);
+    assert_eq!(role["signing_height"].as_u64(), (!stop_actor).then_some(1));
+    // Both observations concern the same election. The ready gauge follows
+    // the live signer, independent of unrelated endpoint readiness checks.
+    let role_ready = u8::from(role["ready"].as_bool().unwrap());
+    for (name, expected) in [("sample_current", 1), ("ready", role_ready)] {
+        let gauge = format!("neo_node_role_{name}{{role=\"{node_role}\"}}");
+        let observed = metrics.lines().find(|line| line.starts_with(&gauge));
+        let expected = format!("{gauge} {expected}");
+        assert_eq!(observed, Some(expected.as_str()));
+    }
+    assert_eq!(
+        before.ready, stop_actor,
+        "probing must not modify the cached role"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn candidate_health_distinguishes_observation_standby_and_a_live_round() {
+    use crate::config::{NodeConfig, NodeRole};
+    use crate::consensus::DbftConsensusController;
+    use crate::ops::role::RoleMonitor;
+    use std::time::Duration;
+
+    let settings = validator_settings(&[0x41; 32]);
+    use NodeRole::{Candidate, Consensus};
+    for (role, key, sign, min_peers, expected, ready) in [
+        (Candidate, 0x41, false, 0, "elected_observer", true),
+        (Candidate, 0x42, false, 0, "observer", true),
+        (Candidate, 0x42, true, 1, "waiting_for_round", false),
+        (Candidate, 0x42, true, 0, "standby", true),
+        (Candidate, 0x41, true, 0, "validating", true),
+        (Consensus, 0x42, true, 0, "standby", false),
+        (Consensus, 0x41, true, 0, "validating", true),
+    ] {
+        let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+        let identity = validator_settings(&[key; 32]).standby_committee[0].clone();
+        let mut config = NodeConfig::parse_deployment(
+            if sign {
+                "[dbft]\nenabled=true\nauto_start=true"
+            } else {
+                ""
+            },
+            None,
+            Some(role),
+        )
+        .unwrap();
+        config.role_public_key = Some(neo_cryptography::Hex::encode(identity.as_bytes()));
+        config.dbft.as_mut().unwrap().min_sync_peers = Some(min_peers);
+        let monitor = RoleMonitor::install(&system, &config).unwrap().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut configured = config.dbft_settings(&settings).unwrap();
+        if let Some(dbft) = configured.as_mut() {
+            dbft.recovery_logs = root.path().join("recovery").display().to_string();
+        }
+        let provider = Arc::new(NodeWalletProvider::new());
+        let loaded = wallet(&settings, &[key; 32]);
+        provider.set_wallet(Some(loaded.clone()));
+        if role == Consensus && key == 0x42 {
+            let mut unpinned = configured.clone().unwrap();
+            unpinned.role.as_mut().unwrap().account = None;
+            assert!(
+                crate::consensus::build_consensus_signer(&system, &unpinned, None, Some(&provider))
+                    .is_err()
+            );
+        }
+        maybe_enable_dbft_consensus(&configured, &settings, &system, Some(&provider), None)
+            .unwrap();
+        let controller = system.get_service::<DbftConsensusController>().unwrap();
+        // Spawning the task alone cannot make standby ready. Wait for a
+        // completed election check when the initial peer gate is open.
+        wait_for_round_status(&monitor, &system, expected).await;
+        let status = serde_json::to_value(monitor.status()).unwrap();
+        assert_eq!(status["state"], expected, "{status}");
+        assert_eq!(status["ready"], ready);
+        assert_eq!(status["validator_for_next_block"], key == 0x41);
+        assert_eq!(status["committee"], key == 0x41);
+        assert_eq!(status["dbft_running"], sign);
+        assert_eq!(
+            status["signing_height"].as_u64(),
+            (sign && key == 0x41).then_some(1)
+        );
+        assert!(
+            !status
+                .to_string()
+                .contains(config.role_public_key.as_ref().unwrap())
+        );
+        if let Some(controller) = controller {
+            if expected == "standby" {
+                let password = "temporary-test-wallet";
+                assert!(loaded.unlock(password).unwrap());
+                loaded.lock();
+                wait_for_round_status(&monitor, &system, "signer_unavailable").await;
+                assert!(!monitor.status().ready);
+                let locked = serde_json::to_value(monitor.status()).unwrap();
+                assert!(locked["signing_height"].is_null());
+                assert_eq!(locked["validator_for_next_block"], false);
+                // Restarting the actor must not inherit a ready standby round.
+                assert!(controller.stop_async(Duration::from_secs(2)).await);
+                monitor.update(&system, None, None);
+                assert_eq!(monitor.status().state, "stopped");
+                assert!(controller.start());
+                wait_for_round_status(&monitor, &system, "signer_unavailable").await;
+                assert!(loaded.unlock(password).unwrap());
+                wait_for_round_status(&monitor, &system, expected).await;
+                assert_eq!(monitor.status().ready, ready);
+            }
+            if min_peers == 0 {
+                system.context().enable_fast_sync_mode();
+                // Do not run the metrics pump. A console read between two
+                // samples must already revoke the old signing decision.
+                #[cfg(feature = "admin")]
+                {
+                    let (live, progress) = monitor.live_status();
+                    assert_eq!(live.state, "waiting_for_round");
+                    assert!(!live.ready);
+                    assert!(progress.is_none());
+                    let live = serde_json::to_value(live).unwrap();
+                    assert_eq!(live["dbft_running"], true);
+                    assert!(live["signing_height"].is_null());
+                    let health = monitor.status();
+                    assert_eq!(health.state, "waiting_for_round");
+                    assert!(!health.ready);
+                    assert!(serde_json::to_value(health).unwrap()["signing_height"].is_null());
+                }
+                monitor.update(&system, None, None);
+                assert!(!monitor.status().ready);
+                assert_eq!(monitor.status().state, "waiting_for_round");
+                system.context().disable_fast_sync_mode();
+                wait_for_round_status(&monitor, &system, expected).await;
+                assert_eq!(monitor.status().ready, ready);
+                let mut ahead = neo_protocol::payloads::Header::new();
+                ahead.set_index(1);
+                system.context().header_cache().reset_to_tip(Some(ahead));
+                assert!(!monitor.status().ready);
+                monitor.update(&system, None, None);
+                assert_eq!(monitor.status().state, "waiting_for_round");
+                assert!(!monitor.status().ready);
+                system.context().header_cache().reset_to_tip(None);
+                wait_for_round_status(&monitor, &system, expected).await;
+                assert_eq!(monitor.status().ready, ready);
+            }
+            assert!(controller.stop_async(Duration::from_secs(2)).await);
+            #[cfg(feature = "admin")]
+            {
+                let (live, progress) = monitor.live_status();
+                assert_eq!(live.state, "stopped");
+                assert!(!live.ready);
+                assert!(progress.is_none());
+                let live = serde_json::to_value(live).unwrap();
+                assert_eq!(live["dbft_running"], false);
+                assert!(live["signing_height"].is_null());
+            }
+            monitor.update(&system, None, None);
+            assert!(!monitor.status().ready);
+        }
+        system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn candidate_checks_the_bound_wallet_and_recovers_without_a_new_block() {
+    use crate::config::{NodeConfig, NodeRole, SignerProviderKind};
+    use crate::consensus::{DbftConsensusController, build_consensus_signer};
+    use crate::keystore::signing_provider::{ActiveSignerBackend, initialize_signer_service};
+    use crate::ops::role::RoleMonitor;
+    use neo_keystore::signing::SecurityLevel;
+    use std::time::Duration;
+
+    // No other validators are running, so a locked signer must recover at h+1
+    // even if no new block can arrive.
+    let mut settings = validator_settings(&[0x41; 32]);
+    for key in [0x43, 0x44, 0x45] {
+        settings
+            .standby_committee
+            .push(validator_settings(&[key; 32]).standby_committee.remove(0));
+    }
+    settings.validators_count = 4;
+    let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let key = KeyPair::from_private_key(&[0x41; 32]).unwrap();
+    let public = neo_cryptography::Hex::encode(key.compressed_public_key());
+    let mut config = NodeConfig::parse_deployment(
+        &format!(
+            r#"
+role_public_key = "{public}"
+[dbft]
+enabled = true
+auto_start = true
+min_sync_peers = 0
+[signer_service]
+enabled = true
+quota_limit_units = 100
+[[signer_service.providers]]
+enabled = true
+default = true
+id = "local"
+type = "nep6"
+security_level = "software"
+purposes = ["consensus"]
+canonical_encodings = ["neo-n3-sign-data-v1"]
+algorithms = ["ecdsa-p256-sha256"]
+[[signer_service.providers.keys]]
+key_id = "candidate"
+version = 1
+account = "{}"
+public_key_hex = "{public}"
+purposes = ["consensus"]
+"#,
+            key.get_script_hash()
+        ),
+        None,
+        Some(NodeRole::Candidate),
+    )
+    .unwrap();
+    config.signer_service.as_mut().unwrap().state_path =
+        root.path().join("signer").display().to_string();
+    let mut dbft = config.dbft_settings(&settings).unwrap().unwrap();
+    dbft.recovery_logs = root.path().join("recovery").display().to_string();
+    let loaded = wallet(&settings, &[0x42; 32]);
+    let provider = Arc::new(NodeWalletProvider::new());
+    provider.set_wallet(Some(loaded.clone()));
+    let runtime = initialize_signer_service(
+        config.signer_service.as_ref(),
+        settings.network,
+        Some(&provider),
+        Some(ActiveSignerBackend {
+            kind: SignerProviderKind::Nep6,
+            security_level: SecurityLevel::Software,
+            hardware_attested: false,
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    // An unrelated unlocked wallet key cannot satisfy this provider binding.
+    let error = build_consensus_signer(&system, &dbft, Some(&runtime), Some(&provider))
+        .err()
+        .expect("missing bound account");
+    assert!(error.to_string().contains("role_public_key"), "{error}");
+    loaded.create_account(&[0x41; 32]).unwrap();
+    let password = "temporary-test-wallet";
+    assert!(loaded.unlock(password).unwrap());
+    let monitor = RoleMonitor::install(&system, &config).unwrap().unwrap();
+    maybe_enable_dbft_consensus(
+        &Some(dbft),
+        &settings,
+        &system,
+        Some(&provider),
+        Some(&runtime),
+    )
+    .unwrap();
+    let controller = system
+        .get_service::<DbftConsensusController>()
+        .unwrap()
+        .unwrap();
+    wait_for_round_status(&monitor, &system, "validating").await;
+    loaded.lock();
+    wait_for_round_status(&monitor, &system, "signer_unavailable").await;
+    assert!(!monitor.status().ready);
+    // Allow one failed readmission before the account becomes available.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(loaded.unlock(password).unwrap());
+    wait_for_round_status(&monitor, &system, "validating").await;
+    assert!(monitor.status().ready);
+    assert_eq!(monitor.status().observed_height, Some(0));
+    assert!(controller.stop_async(Duration::from_secs(2)).await);
+    system.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn contract_management_integrity_validates_the_native_snapshot() {
     let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
     validate_contract_management_integrity(&system).expect("native snapshot integrity");
     system.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn rpc_transport_legacy_json_uses_the_selected_server_and_loaded_tls() {
+    let servers = serde_json::json!({"Servers": [
+        {"Network":1,"BindAddress":"0.0.0.0","RpcUser":"fixture","RpcPass":"fixture-pass","SslCert":"server.pem"},
+        {"Network":2,"BindAddress":"[::1]","RpcUser":"fixture","RpcPass":"fixture-pass"}
+    ]});
+    for source in [
+        servers.clone(),
+        serde_json::json!({"PluginConfiguration":servers}),
+    ] {
+        let remote = parse_rpc_server_config(Some(source.clone()), 1).unwrap();
+        assert_eq!(remote.ssl_cert, "server.pem");
+        let err = RpcServer::validate_auth_transport(remote.bind_address, &remote.rpc_user, false)
+            .expect_err("a configured path cannot substitute for loaded TLS on a live listener");
+        assert_eq!(err.code(), -32603);
+        RpcServer::validate_auth_transport(remote.bind_address, &remote.rpc_user, true).unwrap();
+        let local = parse_rpc_server_config(Some(source), 2).unwrap();
+        RpcServer::validate_auth_transport(local.bind_address, &local.rpc_user, false).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rpc_transport_preflight_loads_pem_only_for_enabled_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.pem");
+    let mut cfg = NodeConfig::default();
+    cfg.rpc.tls_cert_file = Some(format!("  {}  ", path.display()));
+    let settings = ProtocolSettings::testnet();
+    preflight_rpc_tls(&cfg, &settings).await.unwrap();
+
+    cfg.rpc.enabled = true;
+    cfg.rpc.bind_address = Some("0.0.0.0".into());
+    cfg.rpc.rpc_user = Some("fixture-user".to_string().into());
+    cfg.rpc.rpc_pass = Some("fixture-pass".to_string().into());
+    for (body, expected) in [
+        (None, "failed to read TLS certificate"),
+        (Some(""), "no PEM TLS certificates"),
+        (Some("not a certificate"), "no PEM TLS certificates"),
+    ] {
+        if let Some(body) = body {
+            std::fs::write(&path, body).unwrap();
+        }
+        crate::startup::validate_node_config(&cfg, None, None, &settings, false)
+            .expect("preview only checks for configured TLS");
+        let err = preflight_rpc_tls(&cfg, &settings)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("RPC TLS configuration error") && err.contains(expected),
+            "{err}"
+        );
+        assert!(!err.contains("fixture-"));
+    }
+    cfg.rpc.tls_cert_file = None;
+    cfg.rpc.bind_address = Some("[::1]".into());
+    preflight_rpc_tls(&cfg, &settings).await.unwrap();
 }
 
 #[test]

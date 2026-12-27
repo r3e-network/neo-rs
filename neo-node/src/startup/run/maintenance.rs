@@ -1,15 +1,75 @@
-//! Post-genesis import, prune, backup, and pre-P2P bootstrap sync.
+//! Genesis, offline maintenance, imports and pre-P2P bootstrap sync.
 
 use super::*;
 
-pub(super) async fn handle_post_genesis_maintenance(
+pub(super) async fn initialize_chain_and_run_maintenance(
     cli: &NodeCli,
+    role_for_index_check: Option<NodeRole>,
     system: &Arc<NeoSystem>,
     storage_path: Option<&str>,
     application_logs_service: Option<&ApplicationLogsService>,
 ) -> Result<bool> {
     let rewrite_vmstate = crate::env::is_set("NEO_REWRITE_PERSIST_VMSTATE");
     let rewrite_gas_exception = crate::env::is_set("NEO_REWRITE_GAS_EXCEPTION");
+    let exit_after_genesis = crate::env::is_set("NEO_EXIT_AFTER_GENESIS");
+    let explicit_maintenance = rewrite_vmstate || rewrite_gas_exception || exit_after_genesis;
+    if let Some(backup_dir) = cli.backup_dir.as_ref() {
+        // Offline backup copies an existing ledger. Running the genesis
+        // commit handlers on a missing primary volume could overwrite the
+        // last valid cursors in the separately mounted index stores.
+        if explicit_maintenance {
+            bail!("--backup-dir cannot be combined with a log rewrite or NEO_EXIT_AFTER_GENESIS");
+        }
+        {
+            let snapshot = system.try_read_snapshot()?;
+            let ledger = neo_execution::LedgerContract::new();
+            let genesis = system.genesis_block().hash();
+            if ledger.get_block_hash_by_index(&snapshot, 0)? != Some(genesis)
+                || !ledger.contains_block(&snapshot, &genesis)
+            {
+                bail!(
+                    "--backup-dir requires an initialized ledger on this network. Check the primary storage path before backing up"
+                );
+            }
+        }
+        let backup =
+            crate::sync::backup::create_backup(system, storage_path, backup_dir).map(|report| {
+                info!(
+                    target: "neo",
+                    backup = %report.target.display(),
+                    stores = report.stores.len(),
+                    block_height_at_start = report.block_height_at_start,
+                    block_height_at_end = report.block_height_at_end,
+                    "storage backup written; shutting down"
+                );
+            });
+        shut_down(Arc::clone(system), "after storage backup").await?;
+        backup.map_err(anyhow::Error::msg)?;
+        return Ok(true);
+    }
+
+    // Genesis uses the same committing handlers as a live block, and .acc
+    // resume skips blocks already in the ledger. Inspect both indexes before
+    // either operation can obscure an interrupted commit. Keep tools available.
+    if !explicit_maintenance {
+        crate::keystore::watermark_reconcile::prepare_required_indexes(
+            system,
+            role_for_index_check,
+        )?;
+    }
+
+    system
+        .persist_genesis_if_absent()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .context("failed to persist genesis block")?;
+    if let Some(logs) = application_logs_service {
+        logs.flush();
+    }
+    let _ = crate::keystore::watermark_reconcile::log_startup_watermarks(
+        system,
+        application_logs_service,
+    );
+
     if rewrite_vmstate || rewrite_gas_exception {
         if rewrite_vmstate {
             let rewritten = application_logs_service
@@ -44,29 +104,12 @@ pub(super) async fn handle_post_genesis_maintenance(
         return Ok(true);
     }
 
-    if crate::env::is_set("NEO_EXIT_AFTER_GENESIS") {
+    if exit_after_genesis {
         info!(
             target: "neo",
             "genesis persisted and NEO_EXIT_AFTER_GENESIS is set; shutting down"
         );
         shut_down(Arc::clone(system), "after genesis persist").await?;
-        return Ok(true);
-    }
-
-    if let Some(backup_dir) = cli.backup_dir.as_ref() {
-        let backup =
-            crate::sync::backup::create_backup(system, storage_path, backup_dir).map(|report| {
-                info!(
-                    target: "neo",
-                    backup = %report.target.display(),
-                    stores = report.stores.len(),
-                    block_height_at_start = report.block_height_at_start,
-                    block_height_at_end = report.block_height_at_end,
-                    "storage backup written; shutting down"
-                );
-            });
-        shut_down(Arc::clone(system), "after storage backup").await?;
-        backup.map_err(anyhow::Error::msg)?;
         return Ok(true);
     }
 

@@ -12,13 +12,8 @@ use tracing::{info, warn};
 pub(crate) fn setup_wallet_provider(
     rpc_server: &Option<Arc<ParkingRwLock<RpcServer>>>,
     system: &Arc<NeoSystem>,
-    enable: bool,
-) -> Result<Option<Arc<NodeWalletProvider>>> {
-    if !enable {
-        return Ok(None);
-    }
-
-    let provider = Arc::new(NodeWalletProvider::new());
+    provider: &Arc<NodeWalletProvider>,
+) -> Result<()> {
     let provider_trait: Arc<dyn WalletProvider + Send + Sync> = provider.clone();
     system
         .attach_wallet_provider(provider_trait)
@@ -26,7 +21,7 @@ pub(crate) fn setup_wallet_provider(
         .context("failed to attach wallet provider")?;
 
     if let Some(server) = rpc_server {
-        let callback_provider = Arc::clone(&provider);
+        let callback_provider = Arc::clone(provider);
         server
             .write()
             .set_wallet_change_callback(Some(Arc::new(move |wallet| {
@@ -40,7 +35,7 @@ pub(crate) fn setup_wallet_provider(
         );
     }
 
-    Ok(Some(provider))
+    Ok(())
 }
 pub(crate) async fn maybe_enable_hsm_wallet(
     cli: &NodeCli,
@@ -201,10 +196,45 @@ fn resolve_cli_or_systemd_password(cli: &NodeCli) -> Result<Option<zeroize::Zero
     Ok(None)
 }
 
+/// Council never reads wallet passwords during startup. The same path is
+/// checked by the manual-signing preflight and used for the locked session.
+pub(crate) fn council_wallet_path(cli: &NodeCli, config: &NodeConfig) -> Result<Option<PathBuf>> {
+    #[cfg(feature = "hsm")]
+    if cli.hsm {
+        bail!("council supports only a locked NEP-6 wallet, not --hsm");
+    }
+    #[cfg(feature = "tee")]
+    if cli.tee || cli.tee_auto {
+        bail!("council supports only a locked NEP-6 wallet, not --tee or --tee-auto");
+    }
+    let path = if let Some(path) = &cli.wallet {
+        path.clone()
+    } else if config.unlock_wallet.is_active {
+        PathBuf::from(
+            config
+                .unlock_wallet
+                .path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .context("council requires unlock_wallet.path when a wallet is attached")?,
+        )
+    } else {
+        return Ok(None);
+    };
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("db3"))
+        || !path.is_file()
+    {
+        bail!("council requires an existing NEP-6 wallet file");
+    }
+    Ok(Some(path))
+}
+
 pub(crate) fn resolve_wallet_config(
     cli: &NodeCli,
     node_config: &NodeConfig,
-) -> Result<Option<(PathBuf, String)>> {
+) -> Result<Option<(PathBuf, zeroize::Zeroizing<String>)>> {
     if let Some(path) = cli.wallet.clone() {
         let password = resolve_cli_or_systemd_password(cli)?
             .or_else(|| node_config.unlock_wallet.password.clone())
@@ -213,7 +243,7 @@ pub(crate) fn resolve_wallet_config(
                     "wallet password required (--wallet-password-file, --wallet-password, NEO_WALLET_PASSWORD, or $CREDENTIALS_DIRECTORY/neo_wallet_password)"
                 )
             })?;
-        return Ok(Some((path, password.to_string())));
+        return Ok(Some((path, password)));
     }
 
     if node_config.unlock_wallet.is_active {
@@ -235,7 +265,7 @@ pub(crate) fn resolve_wallet_config(
                      via --wallet-password-file / NEO_WALLET_PASSWORD / $CREDENTIALS_DIRECTORY/neo_wallet_password)"
                 )
             })?;
-        return Ok(Some((PathBuf::from(path), password.to_string())));
+        return Ok(Some((PathBuf::from(path), password)));
     }
 
     Ok(None)

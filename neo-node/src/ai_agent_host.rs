@@ -600,6 +600,7 @@ impl neo_rpc_server::mcp::McpAiOpsBridge for NodeMcpAiOpsBridge {
 /// Tokio reactor per request: reuses the active multi-threaded Tokio runtime
 /// via `block_in_place` when available, or a single lazily initialized fallback
 /// runtime otherwise.
+#[cfg(feature = "mcp")]
 fn run_async_bridge<T, F>(fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>> + Send + 'static,
@@ -725,20 +726,21 @@ impl ChainHost for SystemAiAgentHost {
     }
 }
 
+pub(crate) fn mempool_quarantine_config(config: QuarantineConfig) -> MempoolQuarantineConfig {
+    MempoolQuarantineConfig {
+        automatic_enabled: config.automatic_enabled,
+        max_entries: config.max_entries,
+        max_ttl_ms: config.max_ttl_ms,
+        selection_scan_budget: config.selection_scan_budget,
+    }
+}
+
 impl MempoolHost for SystemAiAgentHost {
     fn configure(&self, config: QuarantineConfig, now_unix_ms: u64) -> Result<(), String> {
         self.system
             .mempool()
             .lock()
-            .configure_quarantine(
-                MempoolQuarantineConfig {
-                    automatic_enabled: config.automatic_enabled,
-                    max_entries: config.max_entries,
-                    max_ttl_ms: config.max_ttl_ms,
-                    selection_scan_budget: config.selection_scan_budget,
-                },
-                now_unix_ms,
-            )
+            .configure_quarantine(mempool_quarantine_config(config), now_unix_ms)
             .map_err(|error| error.to_string())
     }
 

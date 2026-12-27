@@ -46,6 +46,79 @@ fn provider_section(public_key: &[u8], account: &str) -> SignerProviderSection {
     }
 }
 
+#[test]
+fn signer_journal_path_validation_preserves_creatable_files() {
+    let root = tempfile::tempdir().unwrap();
+    let existing = root.path().join("current.jsonl");
+    let pending = root.path().join("new").join("nested").join("next.jsonl");
+    std::fs::write(&existing, "").unwrap();
+    let key = KeyPair::generate().unwrap();
+    let provider = provider_section(&key.public_key(), &key.get_script_hash().to_string());
+    let validate = |path: &std::path::Path| {
+        validate_service_config(&service_section(provider.clone(), path.to_str().unwrap()))
+    };
+    validate(&existing).unwrap();
+    validate(&pending).unwrap();
+    for invalid in [
+        root.path().to_owned(),
+        existing.join("nested").join("next.jsonl"),
+        root.path().join("missing/"),
+    ] {
+        let error = validate(&invalid).unwrap_err().to_string();
+        assert!(error.contains("signer_service.state_path"), "{error}");
+    }
+    assert!(!root.path().join("new").exists());
+    assert!(!root.path().join("missing").exists());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"");
+}
+
+#[test]
+fn signer_journal_path_checks_watermark_without_creating_files() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("signer.jsonl");
+    let watermark = root.path().join("signer.jsonl.watermark.jsonl");
+    let key = KeyPair::generate().unwrap();
+    let provider = provider_section(&key.public_key(), &key.get_script_hash().to_string());
+    let config = service_section(provider, state.to_str().unwrap());
+
+    validate_service_config(&config).unwrap();
+    assert!(!state.exists() && !watermark.exists());
+    std::fs::create_dir(&watermark).unwrap();
+    let error = validate_service_config(&config).unwrap_err().to_string();
+    assert!(
+        error.contains("signer_service.state_path") && error.contains("watermark"),
+        "{error}"
+    );
+    assert!(!state.exists() && watermark.is_dir());
+
+    std::fs::remove_dir(&watermark).unwrap();
+    std::fs::write(&watermark, b"").unwrap();
+    validate_service_config(&config).unwrap();
+    assert!(!state.exists());
+    assert_eq!(std::fs::read(&watermark).unwrap(), b"");
+}
+
+#[test]
+fn signer_journal_path_preflight_allows_an_existing_distinct_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("signer.jsonl");
+    let lock = root.path().join("signer.lock");
+    let key = KeyPair::generate().unwrap();
+    let provider = provider_section(&key.public_key(), &key.get_script_hash().to_string());
+    let validate = |path: &std::path::Path| {
+        validate_service_config(&service_section(provider.clone(), path.to_str().unwrap()))
+    };
+    std::fs::write(&lock, b"running").unwrap();
+    validate(&state).unwrap();
+    let error = validate(&lock).unwrap_err().to_string();
+    assert!(
+        error.contains("signer_service.state_path") && error.contains(".lock"),
+        "{error}"
+    );
+    assert!(!state.exists());
+    assert_eq!(std::fs::read(&lock).unwrap(), b"running");
+}
+
 fn signing_request(account: &str) -> SignRequest {
     SignRequest {
         schema_version: SIGNING_SCHEMA_VERSION,

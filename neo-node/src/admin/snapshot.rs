@@ -118,7 +118,7 @@ async fn status_pump_loop(
             () = shutdown.cancelled() => break,
         };
         let block_height = system.current_block_index();
-        let header_height = system.ledger_context().highest_header_index();
+        let header_height = system.context().observed_header_height();
         let fast_sync = system.context().is_fast_sync_mode();
         let is_syncing = fast_sync || header_height > block_height;
 
@@ -226,6 +226,116 @@ fn sample_storage_disk(storage_path: Option<&str>) -> (Option<f64>, Option<f64>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_headers_reach_web_agent_and_readiness_on_the_same_node() {
+        use crate::cli::NodeCli;
+        use crate::ops::agent::{Server, Tools};
+        use crate::ops::health::{HealthState, HealthThresholds, max_header_lag, readiness};
+        use crate::ops::integrations::Integrations;
+        use neo_rpc_server::admin::api::{AgentAccess, AgentScope};
+        use serde_json::json;
+        use tokio::sync::RwLock;
+
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+        let node = NodeConfig::default();
+        let cli = NodeCli::parse_service_args(&[]).unwrap();
+        let health = Arc::new(RwLock::new(HealthState::default()));
+        let server = Server::new(
+            AgentAccess::new(Default::default(), &"a".repeat(32), None, None).unwrap(),
+            neo_rpc_server::admin::AdminMempool::new(system.clone(), None),
+            health.clone(),
+            None,
+            &cli,
+            &node,
+            false,
+            Integrations::new(&cli, &node, None, false, &[], None),
+        );
+        let store = NodeSnapshotStore::new(initial_snapshot(
+            &node,
+            &settings,
+            &system,
+            None,
+            None,
+            &AdminNodeFacts::default(),
+        ));
+        let mut header = neo_protocol::payloads::Header::new();
+        header.set_index(2);
+        system.context().header_cache().reset_to_tip(Some(header));
+        assert_eq!(system.ledger_context().current_height(), 0);
+        assert_eq!(system.ledger_context().highest_header_index(), 0);
+        let tasks = BackgroundTasks::new();
+        spawn_status_pump(
+            &tasks,
+            system.clone(),
+            None,
+            store.clone(),
+            PeerTableStore::new(),
+        );
+        crate::startup::spawn_metrics_pump(
+            &tasks,
+            system.clone(),
+            None,
+            health.clone(),
+            None,
+            None,
+        );
+        let web = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let view = store.read().await;
+                if view.updated_at_unix != 0 && health.read().await.height_sampled_at.is_some() {
+                    break view;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let agent = server
+            .call(AgentScope::Read, "neo_get_sync_status", json!({}))
+            .await
+            .unwrap();
+        let mut probes = Vec::new();
+        for configured in [0, 1, 2, 3] {
+            let limit = HealthThresholds::with_max_header_lag(max_header_lag(Some(configured)));
+            let (code, body) = readiness(&health, limit, false).await;
+            probes.push((code.as_u16(), body["lag"].as_u64()));
+        }
+        assert!(tasks.shutdown(Duration::from_secs(5)).await);
+        let snapshot = system.readiness(Some(1));
+        system.shutdown().await.unwrap();
+        assert_eq!(agent["header_lag"], 2);
+        assert_eq!(
+            (
+                web.header_height,
+                web.block_height,
+                web.is_syncing,
+                &probes[..]
+            ),
+            (
+                2,
+                0,
+                true,
+                &[
+                    (200, Some(2)),
+                    (503, Some(2)),
+                    (200, Some(2)),
+                    (200, Some(2))
+                ][..]
+            ),
+        );
+        assert_eq!(
+            (
+                snapshot.header_height,
+                snapshot.header_lag,
+                snapshot.healthy
+            ),
+            (2, 2, false)
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn admin_pump_skips_busy_pool_without_stalling_and_resumes() {

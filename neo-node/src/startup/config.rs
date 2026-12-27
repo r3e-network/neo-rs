@@ -3,6 +3,7 @@
 //! This module provides production-ready configuration validation, storage
 //! access checks, and provider selection logic.
 
+mod role;
 mod storage_checks;
 #[cfg(test)]
 mod tests;

@@ -90,6 +90,12 @@ impl Default for PrivacySection {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct NodeConfig {
+    /// Optional deployment profile. A plain config keeps the legacy defaults.
+    pub role: Option<super::NodeRole>,
+    /// Public identity to observe on-chain. Never a private key or a wallet.
+    pub role_public_key: Option<String>,
+    /// Native NeoFS storage service, independent of the N3 sync client.
+    pub neofs_node: Option<super::NeoFsNodeSection>,
     pub network: NetworkSection,
     pub p2p: P2PSection,
     pub storage: StorageSection,
@@ -129,12 +135,74 @@ pub(crate) struct NodeConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(try_from = "NetworkParameters")]
 pub(crate) struct NetworkSection {
-    #[serde(alias = "NetworkType")]
     pub network_type: Option<String>,
-    #[serde(alias = "Network")]
     pub network_magic: Option<u32>,
+    pub private_committee: Option<(Vec<neo_cryptography::ECPoint>, u8)>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct NetworkParameters {
+    #[serde(alias = "NetworkType")]
+    network_type: Option<String>,
+    #[serde(alias = "Network")]
+    network_magic: Option<u32>,
+    #[serde(alias = "StandbyCommittee")]
+    standby_committee: Option<Vec<String>>,
+    #[serde(alias = "ValidatorsCount")]
+    validators_count: Option<u8>,
+}
+
+impl TryFrom<NetworkParameters> for NetworkSection {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: NetworkParameters) -> Result<Self, Self::Error> {
+        use anyhow::ensure;
+        use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
+        let mut section = Self {
+            network_type: raw.network_type,
+            network_magic: raw.network_magic,
+            private_committee: None,
+        };
+        let Some(keys) = raw.standby_committee else {
+            ensure!(
+                raw.validators_count.is_none(),
+                "validators_count requires standby_committee"
+            );
+            return Ok(section);
+        };
+        ensure!(
+            section.network_type.as_deref().is_some_and(
+                |s| s.eq_ignore_ascii_case("private") || s.eq_ignore_ascii_case("privatenet")
+            ) && !matches!(
+                section.network_magic,
+                None | Some(0 | MAINNET_MAGIC | TESTNET_MAGIC)
+            ),
+            "standby_committee requires a private network_type and unique nonzero private network_magic"
+        );
+        ensure!(
+            (1..=neo_consensus::MAX_VALIDATORS).contains(&keys.len()),
+            "invalid private standby_committee size"
+        );
+        let validators = raw.validators_count.unwrap_or(u8::try_from(keys.len())?);
+        ensure!(
+            (1..=keys.len()).contains(&usize::from(validators)),
+            "validators_count must be between one and the committee size"
+        );
+        let mut committee = Vec::with_capacity(keys.len());
+        for key in keys {
+            let point = super::role::parse_public_key(&key, "standby_committee")?;
+            ensure!(
+                !committee.contains(&point),
+                "duplicate member in standby_committee"
+            );
+            committee.push(point);
+        }
+        section.private_committee = Some((committee, validators));
+        Ok(section)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -159,6 +227,9 @@ pub(crate) struct P2PSection {
     pub enable_compression: Option<bool>,
     #[serde(alias = "SeedList")]
     pub seed_nodes: Vec<String>,
+    /// Distinguish a deliberate empty list from omitted legacy network defaults.
+    #[serde(skip)]
+    pub seed_nodes_explicit: bool,
     /// File the ban list is written to on a clean shutdown (and right after an
     /// operator ban through the admin console) and read back before the node
     /// connects at the next start. Unset: bans do not outlive the process.
@@ -583,6 +654,8 @@ pub(crate) struct DbftSection {
     pub ignore_recovery_logs: Option<bool>,
     #[serde(alias = "AutoStart")]
     pub auto_start: Option<bool>,
+    /// Minimum connected peers for the first synchronized round of a signing role.
+    pub min_sync_peers: Option<u16>,
     #[serde(alias = "Network")]
     pub network: Option<u32>,
     #[serde(alias = "MaxBlockSize")]
@@ -621,8 +694,17 @@ pub(crate) struct DbftRemoteSignerSection {
     pub workload_token_file: Option<String>,
 }
 
+/// Runtime-only election policy. Legacy plugin users retain their existing start behavior.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DbftRole {
+    pub account: Option<neo_primitives::UInt160>,
+    pub standby: bool,
+    pub min_sync_peers: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DbftSettings {
+    pub role: Option<DbftRole>,
     pub recovery_logs: String,
     pub ignore_recovery_logs: bool,
     pub auto_start: bool,

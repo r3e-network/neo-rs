@@ -16,13 +16,17 @@ use neo_execution::LedgerContract;
 use neo_execution::ledger::{TransactionVerificationContext, verify_transaction};
 use neo_p2p::p2p::payloads::InvPayload;
 use neo_primitives::codec::Serializable;
-use neo_primitives::{InventoryType, VerifyResult};
+use neo_primitives::{InventoryType, TransactionRemovalReason, VerifyResult};
 use neo_protocol::payloads::extensible::Extensible as ExtensiblePayload;
 use neo_protocol::payloads::{Block, Header, Witness};
 use neo_vm::ScriptBuilder;
 #[cfg(feature = "tee")]
 use parking_lot::Mutex;
+use std::time::Instant;
 use tracing::{debug, error, warn};
+
+#[cfg(test)]
+mod tests;
 
 /// Node adapter for [`ProposalCandidateSource`].
 ///
@@ -191,15 +195,25 @@ const PROPOSAL_BUILD_TIME_BUDGET: std::time::Duration = std::time::Duration::fro
 
 impl ProposalCandidateSource for MempoolCandidateSource {
     fn proposal_candidate_hashes(&mut self, limit: usize) -> Vec<UInt256> {
-        let deadline = std::time::Instant::now() + PROPOSAL_BUILD_TIME_BUDGET;
+        self.collect_candidate_hashes(limit, Instant::now)
+    }
+}
+
+impl MempoolCandidateSource {
+    fn collect_candidate_hashes(
+        &mut self,
+        limit: usize,
+        mut clock: impl FnMut() -> Instant,
+    ) -> Vec<UInt256> {
+        let deadline = clock() + PROPOSAL_BUILD_TIME_BUDGET;
         let transactions = self.ordered_transactions(limit);
         let store_cache = self.system.store_cache();
         let snapshot = store_cache.data_cache();
         let settings = self.system.settings();
         let mut kept = Vec::with_capacity(transactions.len());
         let mut hashes = Vec::with_capacity(transactions.len());
-        let mut benign_evictions: Vec<UInt256> = Vec::new();
-        let mut evicted_entries: Vec<(UInt256, [u8; 32])> = Vec::new();
+        let mut unscored_evictions = Vec::new();
+        let mut witness_failures = Vec::new();
         #[cfg(feature = "tee")]
         let mut evicted_tee_hashes: Vec<[u8; 32]> = Vec::new();
         let mut dropped_slow = 0usize;
@@ -219,7 +233,7 @@ impl ProposalCandidateSource for MempoolCandidateSource {
         let mut accepted_conflicts: HashSet<UInt256> = HashSet::new();
         let total = transactions.len();
         for (idx, tx) in transactions.into_iter().enumerate() {
-            let now = std::time::Instant::now();
+            let now = clock();
             if now >= deadline {
                 dropped_slow += total - idx;
                 break;
@@ -229,7 +243,9 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                 .check_transaction(tx.as_ref(), now_unix_ms)
                 .is_some()
             {
-                evicted_entries.push((tx_hash, neo_system::mempool::script_sha256(tx.script())));
+                // Enforcing an existing rule provides no new evidence about
+                // the witness or the application script.
+                unscored_evictions.push((tx_hash, TransactionRemovalReason::NoLongerValid));
                 dropped_slow += 1;
                 continue;
             }
@@ -282,7 +298,7 @@ impl ProposalCandidateSource for MempoolCandidateSource {
             );
             if already_on_chain || conflicts_with_ledger || conflicts_with_accepted {
                 if in_public_pool_verified {
-                    benign_evictions.push(tx_hash);
+                    unscored_evictions.push((tx_hash, TransactionRemovalReason::NoLongerValid));
                 } else {
                     #[cfg(feature = "tee")]
                     evicted_tee_hashes.push(tx_hash.to_array());
@@ -323,19 +339,29 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                         )
                     });
                 if has_non_standard_witness {
-                    let tx_deadline =
-                        deadline.min(now + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT);
+                    let full_deadline =
+                        now + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
                     let res = neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_deadline(
                         tx.as_ref(),
                         settings,
                         snapshot,
                         None,
                         &[],
-                        Some(tx_deadline),
+                        Some(deadline.min(full_deadline)),
                     );
                     if res != VerifyResult::Succeed {
-                        evicted_entries
-                            .push((tx_hash, neo_system::mempool::script_sha256(tx.script())));
+                        if res == VerifyResult::LocalFailure {
+                            // A short proposal tail says nothing about the transaction.
+                            // After a full local budget, free the slot so the same
+                            // candidate cannot consume every subsequent proposal.
+                            if full_deadline <= deadline {
+                                unscored_evictions
+                                    .push((tx_hash, TransactionRemovalReason::CapacityExceeded));
+                            }
+                        } else {
+                            witness_failures
+                                .push((tx_hash, neo_system::mempool::script_sha256(tx.script())));
+                        }
                         dropped_slow += 1;
                         continue;
                     }
@@ -348,22 +374,16 @@ impl ProposalCandidateSource for MempoolCandidateSource {
             kept.push((tx_hash, tx));
         }
 
-        if !benign_evictions.is_empty() || !evicted_entries.is_empty() {
+        if !unscored_evictions.is_empty() || !witness_failures.is_empty() {
             let mempool = self.system.mempool();
             let mut pool = mempool.lock();
-            for tx_hash in &benign_evictions {
-                pool.evict_transaction(
-                    tx_hash,
-                    neo_primitives::TransactionRemovalReason::NoLongerValid,
-                );
+            for (tx_hash, reason) in unscored_evictions {
+                pool.evict_transaction(&tx_hash, reason);
             }
-            for (tx_hash, script_hash) in &evicted_entries {
-                pool.evict_transaction(
-                    tx_hash,
-                    neo_primitives::TransactionRemovalReason::NoLongerValid,
-                );
+            for (tx_hash, script_hash) in witness_failures {
+                pool.evict_transaction(&tx_hash, TransactionRemovalReason::NoLongerValid);
                 let _ = firewall.record_script_anomaly_strike(
-                    *script_hash,
+                    script_hash,
                     "proposal_witness_failure",
                     now_unix_ms,
                     2,
@@ -386,7 +406,7 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                 dropped_slow,
                 kept = hashes.len(),
                 budget_ms = PROPOSAL_BUILD_TIME_BUDGET.as_millis() as u64,
-                "primary proposal budget guard evicted slow or timed-out candidate transactions"
+                "primary proposal omitted candidates during validation or budget checks"
             );
         }
         self.by_hash = kept.into_iter().collect();

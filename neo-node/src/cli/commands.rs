@@ -6,11 +6,34 @@ use std::path::PathBuf;
 /// Optional modern subcommand interface (all legacy top-level flags remain supported).
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum NodeCommand {
+    /// Run an isolated local N3 network with 1, 4 or 7 validators.
+    #[command(visible_alias = "localnet")]
+    Devnet(crate::ops::devnet::DevnetArgs),
+    /// Initialize a local MCP client and owner-only credentials.
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    Agent {
+        #[command(subcommand)]
+        action: crate::mcp_stdio::bootstrap::Action,
+    },
+    /// Plan, install and operate an operating-system service for this node.
+    Service {
+        #[command(subcommand)]
+        action: crate::ops::service::Action,
+    },
     /// Run the Neo N3 node daemon (default when no subcommand is given).
     Run {
+        /// Deployment profile for the node.
+        #[arg(long, value_enum, ignore_case = true)]
+        role: Option<crate::config::NodeRole>,
+        /// Compressed N3 public key for election or designation.
+        #[arg(long, value_name = "HEX")]
+        role_public_key: Option<String>,
         /// Optional built-in profile (`mainnet` or `testnet`) for zero-config startup.
         #[arg(long, value_name = "NETWORK")]
         network: Option<String>,
+        /// Network magic for the selected deployment.
+        #[arg(long, value_name = "MAGIC")]
+        network_magic: Option<u32>,
         /// Optional path to a TOML configuration override file.
         #[arg(long, short = 'c', value_name = "PATH")]
         config: Option<PathBuf>,
@@ -35,6 +58,9 @@ pub(crate) enum NodeCommand {
         /// Graceful load-balancer drain seconds on SIGTERM before closing RPC listeners (0 disables).
         #[arg(long, value_name = "SECONDS")]
         shutdown_drain_secs: Option<u64>,
+        /// Restart the node after crashes under a parent watchdog.
+        #[arg(long)]
+        supervise: bool,
         /// Directory holding staged upgrade plans and rollback backups (`neo-node upgrade`).
         #[arg(long, value_name = "PATH")]
         upgrade_dir: Option<PathBuf>,
@@ -59,13 +85,15 @@ pub(crate) enum NodeCommand {
     },
     /// Generate a minimal role-tailored TOML config override.
     Init {
-        /// Node profile role (`full`, `rpc`, `validator`, `archive`, `exchange`, or `dev`).
-        #[arg(long, default_value = "full", value_name = "ROLE")]
-        role: String,
+        /// Deployment profile for the template.
+        #[arg(long, value_enum, ignore_case = true)]
+        role: Option<crate::config::NodeRole>,
         /// Optional destination path (prints to stdout when omitted).
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
+    /// List deployment roles, the services they start and the prerequisites.
+    Roles,
     /// Run read-only local health diagnostics (clock, storage layout, mmap limits).
     Doctor {
         /// Automatically repair recoverable torn JSONL tails (never touches consensus watermarks).
@@ -158,11 +186,22 @@ pub(crate) enum NodeCommand {
         #[arg(long)]
         once: bool,
     },
-    /// Run a read-only Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio`.
+    /// Connect an MCP client over stdio to local Agent tools or a read-only RPC snapshot.
     Mcp {
         /// Node JSON-RPC URL backing live read-only status queries.
         #[arg(long, default_value = "http://127.0.0.1:10332", value_name = "URL")]
         rpc: String,
+        /// Local --agent MCP endpoint, e.g. http://127.0.0.1:49342/mcp.
+        #[arg(
+            long,
+            conflicts_with = "rpc",
+            requires = "token_file",
+            value_name = "URL"
+        )]
+        agent_url: Option<String>,
+        /// Read-only or control token file for --agent-url. Never pass a raw token.
+        #[arg(long, requires = "agent_url", value_name = "PATH")]
+        token_file: Option<PathBuf>,
     },
     /// Database maintenance and offline inspection commands.
     Db {
@@ -622,12 +661,12 @@ pub(crate) enum UpgradeCommand {
         #[arg(long, value_name = "PATH")]
         binary: Option<PathBuf>,
         /// Optional expected lowercase/uppercase hex SHA-256 when staging a local `--binary`.
-        #[arg(long, value_name = "HEX")]
+        #[arg(long, value_name = "HEX", requires = "binary")]
         sha256: Option<String>,
         /// Optional block height at which a supervised node automatically drains and swaps binaries.
         #[arg(long, value_name = "HEIGHT")]
         apply_at_height: Option<u32>,
-        /// Optional TOML config file validated via `staged/neo-node --config <PATH> --check-config`.
+        /// Optional TOML config file validated by the candidate with `--config <PATH> --check-config`.
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
         /// Managed upgrade directory (defaults to `NEO_UPGRADE_DIR` or `~/.neo-node/upgrades`).

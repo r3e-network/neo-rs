@@ -68,20 +68,6 @@ pub(super) fn handle_early_cli_checks(
         return Ok(true);
     }
 
-    if let Some(role_name) = &cli.init_config {
-        let role = crate::ops::init_config::InitRole::parse(role_name)?;
-        if let Some(out_path) = &cli.init_output {
-            crate::ops::init_config::write_role_config(role, out_path)?;
-            println!(
-                "Wrote {role_name} node configuration to {}.",
-                out_path.display()
-            );
-        } else {
-            print!("{}", crate::ops::init_config::render_role_config(role));
-        }
-        return Ok(true);
-    }
-
     if cli.doctor {
         let backend = backend_name.unwrap_or("memory");
         if cli.doctor_repair

@@ -86,8 +86,16 @@ pub(crate) struct HealthThresholds {
     pub max_block_age_secs: u64,
 }
 
-#[cfg(test)]
 impl HealthThresholds {
+    pub(crate) fn from_cli(cli: &crate::cli::NodeCli) -> Self {
+        Self {
+            max_header_lag: max_header_lag(cli.health_max_header_lag),
+            min_peers: cli.health_min_peers.unwrap_or(0),
+            max_block_age_secs: cli.health_max_block_age_secs.unwrap_or(0),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) const fn with_max_header_lag(max_header_lag: u32) -> Self {
         Self {
             max_header_lag,
@@ -104,8 +112,21 @@ pub(crate) struct IndexerHealth {
     pub error_count: u64,
 }
 
+/// One nonblocking pool read, exposed only on managed loopback validators.
+#[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
+pub(crate) struct MempoolSample {
+    pub verified: usize,
+    pub unverified: usize,
+    pub capacity: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HealthState {
+    pub role: Option<Arc<crate::ops::role::RoleMonitor>>,
+    pub devnet_member: bool,
+    pub mempool_sample: Option<MempoolSample>,
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    pub local_rebroadcast: Option<Arc<crate::startup::rebroadcast::LocalRebroadcast>>,
     pub height_sampled_at: Option<Instant>,
     pub current_height: u32,
     pub header_height: u32,
@@ -118,10 +139,72 @@ pub(crate) struct HealthState {
     /// True during graceful load-balancer drain before RPC listeners close:
     /// `/healthz` and `/readyz` return `503` while `/live` remains `200 OK`.
     pub is_draining: bool,
+    /// An Agent can ask load balancers to take this node out of rotation
+    /// temporarily. This flag never stops networking, consensus or verification.
+    pub readiness_pause: Option<ReadinessPause>,
     pub is_shutting_down: bool,
     pub fatal_error: bool,
     pub application_logs: Option<IndexerHealth>,
     pub tokens_tracker: Option<IndexerHealth>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReadinessPause {
+    pub until: Instant,
+    #[cfg(all(feature = "admin", feature = "mcp"))]
+    pub id: [u8; 16],
+}
+
+impl std::fmt::Debug for ReadinessPause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadinessPause")
+            .field("until", &self.until)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Read once under the same health lock as the sampled height and index
+/// cursors. A role may have a newer observation than the height sampler.
+struct RoleObservation {
+    status: crate::ops::role::RoleStatus,
+    current: bool,
+    ready: bool,
+}
+
+impl RoleObservation {
+    fn capture(state: &HealthState, fresh: bool) -> Option<Self> {
+        let monitor = state.role.as_ref()?;
+        let status = monitor.status();
+        let current = fresh && status.observed_height == Some(state.current_height);
+        // Only gateways that require both indexes must reject an otherwise
+        // fresh role between ticks. Never publish stale readiness.
+        let aligned = !monitor.requires_current_indexes()
+            || (current
+                && crate::ops::role::current_index(state.application_logs, state.current_height)
+                && crate::ops::role::current_index(state.tokens_tracker, state.current_height));
+        let ready = fresh && status.ready && aligned;
+        Some(Self {
+            status,
+            current,
+            ready,
+        })
+    }
+
+    fn write_metrics(&self, body: &mut Vec<u8>) {
+        crate::ops::metrics::write_role_metrics(
+            body,
+            self.status.role,
+            self.ready,
+            self.current,
+            self.status.worker,
+        );
+    }
+}
+
+impl HealthState {
+    pub(crate) fn paused(&self, now: Instant) -> Option<&ReadinessPause> {
+        self.readiness_pause.as_ref().filter(|p| now < p.until)
+    }
 }
 
 use std::future::Future;
@@ -181,7 +264,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     serve_health_with_thresholds(
-        bind,
+        tokio::net::TcpListener::bind(bind).await?,
         HealthThresholds::with_max_header_lag(max_header_lag),
         rpc_enabled,
         health_state,
@@ -193,7 +276,7 @@ where
 /// Serves the health endpoint with explicit lag, peer-quorum, and stale-block
 /// readiness thresholds until `shutdown` resolves.
 pub(crate) async fn serve_health_with_thresholds<F>(
-    bind: std::net::SocketAddr,
+    listener: tokio::net::TcpListener,
     thresholds: HealthThresholds,
     rpc_enabled: bool,
     health_state: Arc<RwLock<HealthState>>,
@@ -202,20 +285,25 @@ pub(crate) async fn serve_health_with_thresholds<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    // Bound before the server starts, so an address in use is an error rather
-    // than a panic on a detached task.
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     let address = listener.local_addr()?;
     tracing::info!(target: "neo", %address, "health endpoint started");
 
-    serve_http1(
+    serve_local_http(
         listener,
         routes_with_thresholds(health_state, thresholds, rpc_enabled),
         shutdown,
-        Limits::DEFAULT,
     )
     .await;
     Ok(())
+}
+
+/// Host a bounded HTTP/1 router on an already reserved operator listener.
+pub(super) async fn serve_local_http(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_http1(listener, router, shutdown, Limits::DEFAULT).await;
 }
 
 /// Serves `router` on HTTP/1 connections until `shutdown` resolves, then on
@@ -245,7 +333,7 @@ async fn serve_http1<F>(
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
-                    tracing::warn!(target: "neo", %error, "health endpoint accept failed");
+                    tracing::warn!(target: "neo", %error, "local HTTP listener accept failed");
                     tokio::time::sleep(ACCEPT_RETRY).await;
                     continue;
                 }
@@ -274,7 +362,7 @@ async fn serve_http1<F>(
             tokio::select! {
                 result = &mut connection => {
                     if let Err(error) = result {
-                        tracing::debug!(target: "neo", %error, "health connection closed with an error");
+                        tracing::debug!(target: "neo", %error, "local HTTP connection closed with an error");
                     }
                 }
                 _ = closed.changed() => {
@@ -300,7 +388,7 @@ struct HealthRouteCtx {
     rpc_enabled: bool,
 }
 
-fn height_sample_age(sampled_at: Option<Instant>, now: Instant) -> (Option<u128>, bool) {
+pub(crate) fn height_sample_age(sampled_at: Option<Instant>, now: Instant) -> (Option<u128>, bool) {
     let age_ms = sampled_at
         .and_then(|at| now.checked_duration_since(at))
         .map(|age| age.as_millis());
@@ -314,6 +402,7 @@ fn evaluate_indexer_health(
     idx: IndexerHealth,
     current_height: u32,
     max_header_lag: u32,
+    exact: bool,
 ) -> (bool, serde_json::Value) {
     // When an enabled indexer has never recorded a block height (`None`), its
     // effective lag is `current_height`: a fresh node near genesis stays ready,
@@ -321,8 +410,11 @@ fn evaluate_indexer_health(
     let lag = idx.indexed_height.map_or(current_height, |height| {
         current_height.saturating_sub(height)
     });
-    let lag_ok = max_header_lag == u32::MAX || lag <= max_header_lag;
-    let healthy = !idx.disabled && idx.error_count == 0 && lag_ok;
+    let healthy = if exact {
+        crate::ops::role::current_index(Some(idx), current_height)
+    } else {
+        !idx.disabled && idx.error_count == 0 && lag <= max_header_lag
+    };
     let payload = serde_json::json!({
         "healthy": healthy,
         "disabled": idx.disabled,
@@ -334,10 +426,89 @@ fn evaluate_indexer_health(
 }
 
 async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse {
-    let state = ctx.state.read().await.clone();
-    let max_header_lag = ctx.thresholds.max_header_lag;
+    let (status, report) = readiness(&ctx.state, ctx.thresholds, ctx.rpc_enabled).await;
+    (status, Json(report))
+}
+
+/// One readiness calculation shared by HTTP probes and local MCP. A caller
+/// may query this even without binding an unauthenticated health port.
+pub(crate) async fn readiness(
+    current: &RwLock<HealthState>,
+    thresholds: HealthThresholds,
+    rpc_enabled: bool,
+) -> (StatusCode, serde_json::Value) {
+    readiness_with_role(current, thresholds, rpc_enabled, |r| serde_json::json!(r)).await
+}
+
+struct HealthObservation {
+    state: HealthState,
+    role: Option<RoleObservation>,
+    member_progress: Option<crate::consensus::DbftProgress>,
+    now: Instant,
+    age_ms: Option<u128>,
+    fresh: bool,
+}
+
+/// Readiness and metrics must agree when a signer starts or stops between
+/// election samples. Capture the role under the same lock as the height and
+/// index cursors, then query the controller with no health lock held.
+async fn observe_health(current: &RwLock<HealthState>) -> HealthObservation {
+    use crate::config::NodeRole;
+
+    let (state, mut role, now, age_ms, fresh) = {
+        let current = current.read().await;
+        let now = Instant::now();
+        let (age_ms, fresh) = height_sample_age(current.height_sampled_at, now);
+        (
+            current.clone(),
+            RoleObservation::capture(&current, fresh),
+            now,
+            age_ms,
+            fresh,
+        )
+    };
+    let mut member_progress = None;
+    if let (Some(sample), Some(monitor)) = (&mut role, &state.role)
+        && sample.current
+        && matches!(
+            sample.status.role,
+            NodeRole::Consensus | NodeRole::Candidate
+        )
+    {
+        let progress = monitor.reconcile_round(&mut sample.status);
+        sample.ready = sample.status.ready;
+        if state.devnet_member {
+            member_progress = progress;
+        }
+    }
+    HealthObservation {
+        state,
+        role,
+        member_progress,
+        now,
+        age_ms,
+        fresh,
+    }
+}
+
+/// Keep one evaluation of the health checks and one captured role for all
+/// consumers. Agent reports use their narrower set of allowed fields here.
+pub(crate) async fn readiness_with_role(
+    current: &RwLock<HealthState>,
+    thresholds: HealthThresholds,
+    rpc_enabled: bool,
+    project: impl FnOnce(&crate::ops::role::RoleStatus) -> serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let HealthObservation {
+        state,
+        role,
+        member_progress,
+        now,
+        age_ms,
+        fresh,
+    } = observe_health(current).await;
+    let max_header_lag = thresholds.max_header_lag;
     let lag = state.header_height.saturating_sub(state.current_height);
-    let (age_ms, fresh) = height_sample_age(state.height_sampled_at, Instant::now());
     let sample_status = if fresh {
         "fresh"
     } else if age_ms.is_some() {
@@ -346,8 +517,7 @@ async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse 
         "unavailable"
     };
     let lag_ok = max_header_lag == u32::MAX || (fresh && lag <= max_header_lag);
-    let peers_ok =
-        ctx.thresholds.min_peers == 0 || (fresh && state.peer_count >= ctx.thresholds.min_peers);
+    let peers_ok = thresholds.min_peers == 0 || (fresh && state.peer_count >= thresholds.min_peers);
 
     // Compute signed block timestamp delta against host UTC wall clock so we
     // detect both stalled/eclipsed chains (block too old) and severe host NTP
@@ -358,32 +528,42 @@ async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse 
         Some(ts) => (Some(0u64), Some((ts - now_ms) / 1_000)),
         None => (None, None),
     };
-    let block_age_ok = ctx.thresholds.max_block_age_secs == 0
+    let block_age_ok = thresholds.max_block_age_secs == 0
         || (fresh
-            && block_age_secs.is_some_and(|age| age <= ctx.thresholds.max_block_age_secs)
-            && clock_skew_future_secs
-                .is_some_and(|skew| skew <= ctx.thresholds.max_block_age_secs));
+            && block_age_secs.is_some_and(|age| age <= thresholds.max_block_age_secs)
+            && clock_skew_future_secs.is_some_and(|skew| skew <= thresholds.max_block_age_secs));
 
+    // The underlying stores can still advance independently during sampling.
+    let exact = state
+        .role
+        .as_ref()
+        .is_some_and(|m| m.requires_current_indexes());
     let mut indexers_ok = true;
     let mut indexers_map = serde_json::Map::new();
-    if let Some(app_logs) = state.application_logs {
-        let (ok, payload) = evaluate_indexer_health(app_logs, state.current_height, max_header_lag);
+    for (name, index) in [
+        ("application_logs", state.application_logs),
+        ("tokens_tracker", state.tokens_tracker),
+    ] {
+        let Some(index) = index else {
+            indexers_ok &= !exact;
+            continue;
+        };
+        let (ok, payload) =
+            evaluate_indexer_health(index, state.current_height, max_header_lag, exact);
         indexers_ok &= ok;
-        indexers_map.insert("application_logs".to_string(), payload);
-    }
-    if let Some(tokens) = state.tokens_tracker {
-        let (ok, payload) = evaluate_indexer_health(tokens, state.current_height, max_header_lag);
-        indexers_ok &= ok;
-        indexers_map.insert("tokens_tracker".to_string(), payload);
+        indexers_map.insert(name.to_owned(), payload);
     }
 
-    let healthy = !state.is_draining
+    let pause = state.paused(now);
+    let healthy = pause.is_none()
+        && !state.is_draining
         && !state.is_shutting_down
         && !state.fatal_error
         && lag_ok
         && peers_ok
         && block_age_ok
-        && indexers_ok;
+        && indexers_ok
+        && role.as_ref().is_none_or(|observation| observation.ready);
 
     let status = if healthy {
         StatusCode::OK
@@ -406,14 +586,44 @@ async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse 
         "lag": lag,
         "max_lag": (max_header_lag != u32::MAX).then_some(max_header_lag),
         "peer_count": state.peer_count,
-        "min_peers": (ctx.thresholds.min_peers > 0).then_some(ctx.thresholds.min_peers),
+        "min_peers": (thresholds.min_peers > 0).then_some(thresholds.min_peers),
         "latest_block_time_ms": state.latest_block_time_ms,
         "block_age_secs": block_age_secs,
-        "max_block_age_secs": (ctx.thresholds.max_block_age_secs > 0).then_some(ctx.thresholds.max_block_age_secs),
+        "max_block_age_secs": (thresholds.max_block_age_secs > 0).then_some(thresholds.max_block_age_secs),
         "clock_skew_future_secs": clock_skew_future_secs,
         "state_root_validated_index": state.state_root_validated_index,
-        "rpc_enabled": ctx.rpc_enabled,
+        "rpc_enabled": rpc_enabled,
     });
+    if let Some(pause) = pause {
+        response["readiness_pause_ms"] = serde_json::json!(
+            pause
+                .until
+                .saturating_duration_since(now)
+                .as_millis()
+                .max(1)
+        );
+    }
+    if let Some(RoleObservation {
+        status: role,
+        current: role_sample_current,
+        ..
+    }) = role
+    {
+        response["role_sample_current"] = serde_json::json!(role_sample_current);
+        // Only the local devnet supervisor consumes this. Ordinary public
+        // health responses must not expose the validator's voting progress.
+        if let Some(progress) = member_progress {
+            response["consensus"] = serde_json::json!(progress);
+        }
+        response["role"] = serde_json::json!(role.role);
+        response["role_status"] = project(&role);
+    }
+    if state.devnet_member
+        && fresh
+        && let Some(sample) = state.mempool_sample
+    {
+        response["mempool"] = serde_json::json!(sample);
+    }
     if !indexers_map.is_empty()
         && let Some(obj) = response.as_object_mut()
     {
@@ -422,14 +632,20 @@ async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse 
             serde_json::Value::Object(indexers_map),
         );
     }
-    (status, Json(response))
+    (status, response)
 }
 
-async fn metrics_handler() -> impl IntoResponse {
+async fn metrics_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse {
     // Emit standard Prometheus 0.0.4 exposition text unconditionally (matches
     // docs/METRICS.md and avoids violating strict OpenMetrics 1.0.0 grammar on
     // Prometheus 2.25+/3.x scrapers).
-    let body = crate::ops::metrics::gather_prometheus();
+    let mut body = crate::ops::metrics::gather_prometheus();
+    if let Some(role) = observe_health(&ctx.state).await.role {
+        if !body.is_empty() && !body.ends_with(b"\n") {
+            body.push(b'\n');
+        }
+        role.write_metrics(&mut body);
+    }
     (
         [(
             header::CONTENT_TYPE,
@@ -472,6 +688,18 @@ fn routes(
         HealthThresholds::with_max_header_lag(max_header_lag),
         rpc_enabled,
     )
+}
+
+#[cfg(test)]
+pub(crate) async fn probe_readiness(state: &Arc<RwLock<HealthState>>) -> StatusCode {
+    health_handler(State(HealthRouteCtx {
+        state: state.clone(),
+        thresholds: HealthThresholds::with_max_header_lag(DEFAULT_MAX_HEADER_LAG),
+        rpc_enabled: true,
+    }))
+    .await
+    .into_response()
+    .status()
 }
 
 fn routes_with_thresholds(
@@ -818,6 +1046,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_fresh_devnet_samples_report_pool_counts() {
+        let state = Arc::new(RwLock::new(HealthState {
+            height_sampled_at: Some(Instant::now()),
+            mempool_size: 9,
+            mempool_sample: Some(MempoolSample {
+                verified: 6,
+                unverified: 3,
+                capacity: 50,
+            }),
+            ..Default::default()
+        }));
+        let router = routes(state.clone(), 20, true);
+        let read = || async {
+            let (_, _, bytes) = send_router_request(&router, "GET", "/healthz").await;
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        assert!(read().await.get("mempool").is_none());
+        state.write().await.devnet_member = true;
+        assert_eq!(
+            read().await["mempool"],
+            serde_json::json!({
+                "verified": 6, "unverified": 3, "capacity": 50
+            })
+        );
+        state.write().await.height_sampled_at =
+            Some(Instant::now() - HEIGHT_SAMPLE_MAX_AGE - Duration::from_secs(1));
+        assert!(read().await.get("mempool").is_none());
+        state.write().await.height_sampled_at = Some(Instant::now());
+        state.write().await.mempool_sample = None;
+        assert!(read().await.get("mempool").is_none());
+    }
+
+    #[tokio::test]
     async fn health_routes_report_heights_but_no_host_paths() {
         let health_state = Arc::new(RwLock::new(HealthState {
             height_sampled_at: Some(Instant::now()),
@@ -878,6 +1139,294 @@ mod tests {
         let (unknown_status, _, _) =
             send_router_request(&filter, "GET", "/health/../etc/passwd").await;
         assert_ne!(unknown_status.as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn council_observes_the_committee_independently_of_validator_seats() {
+        use crate::config::{NodeConfig, NodeRole};
+        use crate::ops::role::RoleMonitor;
+        use neo_protocol::ProtocolSettings;
+
+        let public = ProtocolSettings::mainnet().standby_committee;
+        let settings = ProtocolSettings {
+            network: 42,
+            validators_count: 1,
+            standby_committee: public[..3].to_vec(),
+            seed_list: Vec::new(),
+            ..ProtocolSettings::default_settings()
+        };
+        for (index, member) in [
+            (None, None),
+            (Some(0), Some(true)),
+            (Some(2), Some(true)),
+            (Some(3), Some(false)),
+        ] {
+            let system = neo_system::NeoSystem::new(settings.clone(), None, None).unwrap();
+            let config = NodeConfig {
+                role: Some(NodeRole::Council),
+                role_public_key: index
+                    .map(|i: usize| neo_cryptography::Hex::encode(public[i].as_bytes())),
+                ..Default::default()
+            };
+            let monitor = RoleMonitor::install(&system, &config).unwrap().unwrap();
+            monitor.update(&system, None, None);
+            let health = RwLock::new(HealthState {
+                role: Some(monitor.clone()),
+                height_sampled_at: Some(Instant::now()),
+                ..Default::default()
+            });
+            let thresholds = HealthThresholds::with_max_header_lag(5);
+            let (code, body) = readiness(&health, thresholds, false).await;
+            assert_eq!(code, 200, "{body}");
+            assert_eq!(body["role"], "council");
+            assert_eq!(body["role_sample_current"], true);
+            let status = &body["role_status"];
+            assert_eq!(status["observed_height"], 0);
+            assert_eq!(status["committee_count"], 3);
+            assert_eq!(status.get("committee"), Some(&serde_json::json!(member)));
+            assert_eq!(
+                status["state"],
+                if member == Some(true) {
+                    "committee_member"
+                } else {
+                    "observer"
+                }
+            );
+            assert_eq!(status["dbft_running"], false);
+            assert!(status["signing_height"].is_null());
+            assert!(status.get("validator_for_next_block").is_none());
+            assert!(monitor.reconcile_round(&mut monitor.status()).is_none());
+            monitor.unavailable();
+            let (code, failed) = readiness(&health, thresholds, false).await;
+            assert_eq!(code, 503);
+            assert_eq!(failed["role_sample_current"], false);
+            assert!(failed["role_status"].get("committee").is_none());
+            system.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn role_observation_between_ticks_is_not_current_but_does_not_flap_readiness() {
+        use crate::config::{NodeConfig, NodeRole};
+        use crate::ops::role::RoleMonitor;
+        let settings = neo_protocol::ProtocolSettings {
+            network: 42,
+            validators_count: 1,
+            standby_committee: vec![
+                neo_protocol::ProtocolSettings::mainnet().standby_validators()[0].clone(),
+            ],
+            seed_list: Vec::new(),
+            ..neo_protocol::ProtocolSettings::default_settings()
+        };
+        let system = neo_system::NeoSystem::new(settings, None, None).unwrap();
+        let config = NodeConfig {
+            role: Some(NodeRole::Candidate),
+            ..Default::default()
+        };
+        let monitor = RoleMonitor::install(&system, &config).unwrap().unwrap();
+        monitor.update(&system, None, None);
+        let observed = monitor.status().observed_height.unwrap();
+        let health = RwLock::new(HealthState {
+            role: Some(monitor),
+            height_sampled_at: Some(Instant::now()),
+            current_height: observed,
+            header_height: observed,
+            ..Default::default()
+        });
+        let thresholds = HealthThresholds::with_max_header_lag(5);
+        let (code, current) = readiness(&health, thresholds, false).await;
+        assert_eq!(code, 200);
+        assert_eq!(current["role_sample_current"], true);
+
+        // Header tick arrived, the election sampler has not finished yet.
+        {
+            let mut state = health.write().await;
+            state.current_height += 1;
+            state.header_height += 1;
+        }
+        let (code, during) = readiness(&health, thresholds, false).await;
+        assert_eq!(code, 200);
+        assert_eq!(during["role_sample_current"], false);
+        assert_eq!(during["role_status"]["observed_height"], observed);
+        assert_eq!(during["current_height"], observed + 1);
+        assert!(during.get("consensus").is_none());
+    }
+
+    #[tokio::test]
+    async fn role_metrics_expire_worker_counts_and_keep_public_labels_bounded() {
+        use crate::config::{NodeConfig, NodeRole};
+        use crate::ops::role::RoleMonitor;
+        for role in [NodeRole::Oracle, NodeRole::StateValidator] {
+            let system = neo_system::NeoSystem::new(
+                neo_protocol::ProtocolSettings::default_settings(),
+                None,
+                None,
+            )
+            .unwrap();
+            let config = NodeConfig {
+                role: Some(role),
+                ..Default::default()
+            };
+            let monitor = RoleMonitor::install(&system, &config).unwrap().unwrap();
+            monitor.update(&system, None, None);
+            let state = HealthState {
+                role: Some(monitor),
+                height_sampled_at: Some(Instant::now()),
+                ..Default::default()
+            };
+            let mut sample = RoleObservation::capture(&state, true).unwrap();
+            let worker = sample.status.worker.as_mut().unwrap();
+            worker.worker_running = true;
+            worker.required_signatures = 3;
+            if role == NodeRole::Oracle {
+                worker.oracle = Some(neo_oracle::service::OracleProgress {
+                    pending: 9,
+                    last_rejection: Some("internal text"),
+                    ..Default::default()
+                });
+            } else {
+                worker.voting = Some(crate::state_validator::Progress {
+                    pending: 9,
+                    ..Default::default()
+                });
+            }
+            let render = |sample: &RoleObservation| {
+                let mut buf = Vec::new();
+                sample.write_metrics(&mut buf);
+                String::from_utf8(buf).unwrap()
+            };
+            let metrics = render(&sample);
+            for (key, value) in [
+                ("ready", 0),
+                ("sample_current", 1),
+                ("worker_running", 1),
+                ("required_signatures", 3),
+                ("pending", 9),
+            ] {
+                let line = format!("neo_node_role_{key}{{role=\"{role}\"}} {value}");
+                assert_eq!(metrics.lines().filter(|s| *s == line).count(), 1);
+            }
+            assert!(!metrics.contains("internal text"));
+            sample.current = false;
+            let expired = render(&sample);
+            assert!(!expired.contains("worker_running"));
+            assert!(!expired.contains("required_signatures"));
+            assert!(!expired.contains("pending"));
+            system.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_and_archive_require_one_height_across_readiness_samples() {
+        use crate::config::{NodeConfig, NodeRole};
+        use crate::ops::role::RoleMonitor;
+
+        let index = |height| {
+            Some(IndexerHealth {
+                disabled: false,
+                indexed_height: Some(height),
+                error_count: 0,
+            })
+        };
+        for role in [NodeRole::Exchange, NodeRole::Archive] {
+            let mut settings = neo_protocol::ProtocolSettings::default();
+            settings.seed_list.clear();
+            let system = neo_system::NeoSystem::new(settings, None, None).unwrap();
+            let config = NodeConfig {
+                role: Some(role),
+                ..Default::default()
+            };
+            let monitor = RoleMonitor::install(&system, &config).unwrap().unwrap();
+            system.ledger_context().record_tip(9);
+            monitor.update(&system, index(9), index(9));
+            let state = Arc::new(RwLock::new(HealthState {
+                role: Some(monitor.clone()),
+                height_sampled_at: Some(Instant::now()),
+                current_height: 9,
+                header_height: 9,
+                application_logs: index(9),
+                tokens_tracker: index(9),
+                ..Default::default()
+            }));
+            let router = routes(state.clone(), 30, true);
+            let ready = || send_router_request(&router, "GET", "/readyz");
+            let metric = || async {
+                let (code, _, bytes) = send_router_request(&router, "GET", "/metrics").await;
+                assert_eq!(code, 200);
+                String::from_utf8(bytes).unwrap()
+            };
+            let role_ready = |value| format!("neo_node_role_ready{{role=\"{role}\"}} {value}\n");
+            let current =
+                |value| format!("neo_node_role_sample_current{{role=\"{role}\"}} {value}\n");
+            assert_eq!(ready().await.0, 200);
+            assert!(metric().await.contains(&role_ready(1)));
+
+            // Even a partial publication must not route on an older observation.
+            system.ledger_context().record_tip(10);
+            {
+                let mut sample = state.write().await;
+                sample.current_height = 10;
+                sample.header_height = 10;
+            }
+            let (status, _, bytes) = ready().await;
+            assert_eq!(status, 503, "{role:?} must reject the previous height");
+            let metrics = metric().await;
+            assert!(
+                metrics.contains(&role_ready(0)),
+                "metrics retained {role} readiness at the previous height"
+            );
+            assert!(metrics.contains(&current(0)));
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["healthy"], false);
+            assert_eq!(body["indexers"]["tokens_tracker"]["healthy"], false);
+            assert_eq!(
+                body["role_status"],
+                serde_json::to_value(monitor.status()).unwrap()
+            );
+            assert_eq!(body["role_status"]["observed_height"], 9);
+            assert_eq!(body["role_sample_current"], false);
+            assert_eq!(body["current_height"], 10);
+
+            // Indexes alone cannot certify an older role observation, or vice versa.
+            state.write().await.application_logs = index(10);
+            state.write().await.tokens_tracker = index(10);
+            assert_eq!(ready().await.0, 503);
+            monitor.update(&system, index(10), index(10));
+            assert_eq!(ready().await.0, 200);
+            assert!(metric().await.contains(&current(1)));
+            state.write().await.height_sampled_at = Some(Instant::now() - Duration::from_secs(6));
+            assert_eq!(ready().await.0, 503);
+            assert!(metric().await.contains(&role_ready(0)));
+            state.write().await.height_sampled_at = Some(Instant::now());
+            let mut failed = index(10).unwrap();
+            failed.error_count = 1;
+            for cursor in [None, index(9), index(11), Some(failed)] {
+                state.write().await.tokens_tracker = cursor;
+                assert_eq!(ready().await.0, 503);
+                let metrics = metric().await;
+                assert!(metrics.contains(&current(1)));
+                assert!(metrics.contains(&role_ready(0)));
+            }
+            state.write().await.tokens_tracker = index(10);
+            state.write().await.application_logs = index(11);
+            let lag_off = routes(state.clone(), u32::MAX, true);
+            let (status, _, bytes) = send_router_request(&lag_off, "GET", "/healthz").await;
+            assert_eq!(status, 503);
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["indexers"]["application_logs"]["healthy"], false);
+            state.write().await.application_logs = index(10);
+            assert_eq!(ready().await.0, 200);
+            system.ledger_context().record_tip(11);
+            monitor.update(&system, index(11), index(11));
+            assert_eq!(ready().await.0, 503);
+
+            // Without a named role the configured lag allowance still applies.
+            state.write().await.role = None;
+            assert!(!metric().await.contains("neo_node_role_ready"));
+            state.write().await.application_logs = index(9);
+            assert_eq!(ready().await.0, 200);
+            system.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

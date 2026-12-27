@@ -68,7 +68,7 @@ fn test_rocksdb_is_removed_and_mdbx_is_opt_in_at_the_storage_owner() {
     );
     assert_eq!(
         manifest_assignment("neo-node/Cargo.toml", "[features]", "full"),
-        "[\"mdbx\", \"neofs-sync\", \"sqlite-wallet\"]"
+        "[\"mdbx\", \"admin\", \"mcp\", \"neofs-sync\", \"sqlite-wallet\"]"
     );
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let relative = "neo-storage/src/persistence/providers/mod.rs";
@@ -90,6 +90,30 @@ fn test_rocksdb_is_removed_and_mdbx_is_opt_in_at_the_storage_owner() {
 // it implicitly.
 #[test]
 fn test_optional_transports_and_extensions_are_feature_gated() {
+    // Ship both operator interfaces in the standard executable. The runtime
+    // tests independently require --web and --agent. Library users opt in.
+    assert_eq!(
+        manifest_assignment("neo-node/Cargo.toml", "[features]", "default"),
+        "[\"mdbx\", \"admin\", \"mcp\"]"
+    );
+    assert_eq!(
+        manifest_assignment("neo-node/Cargo.toml", "[features]", "mcp"),
+        "[\"neo-rpc-server/mcp\"]"
+    );
+    assert_eq!(
+        manifest_assignment("neo-rpc-server/Cargo.toml", "[features]", "mcp"),
+        "[]"
+    );
+    // Local Netmap reads use the storage client without enabling N3 archive
+    // import. Unix signal forwarding is only used by managed storage nodes.
+    assert_eq!(
+        manifest_assignment("neo-node/Cargo.toml", "[features]", "admin"),
+        "[\"neo-rpc-server/admin\", \"dep:nix\", \"dep:neo-neofs\", \"neo-neofs/neofs-grpc\"]"
+    );
+    assert_eq!(
+        manifest_assignment("neo-rpc-server/Cargo.toml", "[features]", "default"),
+        "[]"
+    );
     assert_eq!(
         manifest_assignment("neo-wallets/Cargo.toml", "[features]", "default"),
         "[\"bip39-all-languages\"]"

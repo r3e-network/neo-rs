@@ -2,24 +2,69 @@
 
 use super::*;
 
-fn snapshot_is_stale(sampled: u64, now: u64) -> bool {
-    sampled == 0
-        || now
-            .checked_sub(sampled)
-            .is_none_or(|age| age > SNAPSHOT_STALE_AFTER_SECS)
+/// Use the node clock. A sample at the age threshold is still valid this second.
+pub(super) fn snapshot_fresh_for_secs(sampled: u64, now: u64) -> u64 {
+    if sampled == 0 || sampled > now {
+        return 0;
+    }
+    (SNAPSHOT_STALE_AFTER_SECS + 1).saturating_sub(now - sampled)
+}
+
+pub(super) fn snapshot_is_stale(sampled: u64, now: u64) -> bool {
+    snapshot_fresh_for_secs(sampled, now) == 0
 }
 
 pub(super) async fn get_overview(state: Arc<AdminState>) -> Response {
     let snapshot = state.sources.snapshot.read().await;
     let now = unix_now();
-    let stale = snapshot_is_stale(snapshot.updated_at_unix, now);
+    let fresh_for_secs = snapshot_fresh_for_secs(snapshot.updated_at_unix, now);
+    let actions = &state.sources.actions;
     let uptime_secs = now.saturating_sub(snapshot.started_at_unix);
+    let vm_simulation = actions
+        .mempool
+        .as_ref()
+        .is_some_and(|p| p.simulation_limit > 0);
     json_ok(json!({
         "snapshot": snapshot,
-        "stale": stale,
+        "role": state.sources.snapshot.role,
+        "explorer_port": state.sources.snapshot.explorer_port,
+        "capabilities":{
+            "profile":!state.sources.config.path.as_os_str().is_empty(),
+            "wallet":actions.create_wallet.is_some() && actions.open_wallet.is_some(),
+            "attach":actions.attach_node_wallet.is_some(),
+            "signers":actions.configure_signer_service.is_some(),
+            "rotate":actions.rotate_rpc_credentials.is_some(),
+            "sign":actions.transaction_signing.is_some(),
+            "council":state.is_council() && actions.council.is_some(),
+            "vm_simulation":vm_simulation,
+            "council_inspection":state.is_council() && vm_simulation,
+            "diagnostics":state.sources.ai_agent.is_some(),
+            "transaction_advisor":actions.mempool.as_ref().is_some_and(|pool|pool.advisor.is_some()),
+            "ban":actions.set_peer_ban.is_some(),
+            "metrics":state.sources.metrics.is_some(),
+            "logs":state.sources.logs.is_some(),
+        },
+        "stale": fresh_for_secs == 0,
+        "fresh_for_secs": fresh_for_secs,
         "uptime_secs": uptime_secs,
         "server_time_unix": now,
     }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TimeRange {
+    hours: u32,
+}
+
+pub(super) fn history(state: &AdminState, range: TimeRange) -> Response {
+    let Some((bucket, samples)) = state.sources.snapshot.series(range.hours, unix_now()) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "hours must be 1, 6, 24 or 168".to_owned(),
+        );
+    };
+    json_ok(json!({"bucket_seconds":bucket, "samples":samples}))
 }
 
 pub(super) async fn get_config(state: Arc<AdminState>) -> Response {
@@ -27,6 +72,8 @@ pub(super) async fn get_config(state: Arc<AdminState>) -> Response {
     let path_display = path.display().to_string();
     match tokio::task::spawn_blocking(move || config_api::load_config_view(&path)).await {
         Ok(Ok(view)) => json_ok(json!({
+            "configured": true,
+            "revision":view.revision,
             "path": path_display,
             "tree": view.tree,
             "raw_masked": view.raw_masked,
@@ -39,11 +86,21 @@ pub(super) async fn get_config(state: Arc<AdminState>) -> Response {
     }
 }
 
-pub(super) async fn put_config(state: Arc<AdminState>, request: ConfigPatchRequest) -> Response {
+pub(super) async fn put_config(
+    state: Arc<AdminState>,
+    request: ConfigPatchRequest,
+    preview: bool,
+) -> Response {
     let path = state.sources.config.path.clone();
     let validator = state.sources.config.validator.clone();
     match tokio::task::spawn_blocking(move || {
-        config_api::apply_config_changes(&path, &request.changes, validator.as_ref())
+        config_api::edit_config(
+            &path,
+            &request.changes,
+            validator.as_ref(),
+            request.revision.as_deref(),
+            preview,
+        )
     })
     .await
     {
@@ -354,6 +411,10 @@ pub(super) async fn get_roles(state: Arc<AdminState>) -> Response {
     spawn_optional_report(state.sources.roles.as_ref(), "roles report").await
 }
 
+pub(super) async fn get_integrations(source: Option<JsonSource>) -> Response {
+    spawn_optional_report(source.as_ref(), "system integration report").await
+}
+
 pub(super) async fn get_monitoring(state: Arc<AdminState>) -> Response {
     spawn_optional_report(state.sources.monitoring.as_ref(), "monitoring report").await
 }
@@ -552,15 +613,11 @@ mod scorecard_tests {
                 100,
             )
         };
-        for (sampled, stale) in [
-            (0, true),
-            (89, true),
-            (90, false),
-            (100, false),
-            (101, true),
-        ] {
+        for (sampled, remaining) in [(0, 0), (89, 0), (90, 1), (100, 11), (101, 0)] {
+            let stale = remaining == 0;
             let mut snapshot = base_snapshot();
             snapshot.updated_at_unix = sampled;
+            assert_eq!(snapshot_fresh_for_secs(sampled, 100), remaining);
             assert_eq!(snapshot_is_stale(sampled, 100), stale);
             assert_eq!(score(&snapshot)["checks"][3]["status"] == "ok", !stale);
         }

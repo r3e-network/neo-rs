@@ -468,78 +468,66 @@ async fn api_responses_carry_security_headers() {
     assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
 }
 
+fn ui_source() -> String {
+    std::iter::once(crate::admin::api::INDEX_HTML)
+        .chain(
+            crate::admin::api::UI_FILES
+                .iter()
+                .filter_map(|(name, text)| name.ends_with(".js").then_some(*text)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn ui_never_splices_server_data_into_inline_handlers() {
-    // A value spliced into `onclick="...'${esc(x)}'..."` lands inside JS
-    // source, where HTML entity escaping does not protect it. Server data
-    // must travel in data-* attributes read by delegated listeners instead.
-    let mut checked = 0;
-    for (index, line) in crate::admin::api::INDEX_HTML.lines().enumerate() {
-        for attribute in [
-            "onclick=\"",
-            "oninput=\"",
-            "onchange=\"",
-            "onsubmit=\"",
-            "onload=\"",
-            "onerror=\"",
-        ] {
-            let Some(start) = line.find(attribute) else {
-                continue;
-            };
-            let value = &line[start + attribute.len()..];
-            let value = value.split('"').next().unwrap_or_default();
-            assert!(
-                !value.contains("${"),
-                "line {} interpolates data into an inline handler: {line}",
-                index + 1
-            );
-            checked += 1;
-        }
+    let source = ui_source();
+    for attr in [
+        "onclick=",
+        "oninput=",
+        "onchange=",
+        "onsubmit=",
+        "onload=",
+        "onerror=",
+        "style=",
+    ] {
+        assert!(!source.contains(attr), "inline {attr} in console markup");
     }
-    assert!(
-        checked > 0,
-        "expected the remaining static handlers to be scanned"
-    );
-
-    // The delegated handlers and the data attributes they read are in place.
+    // Every copy button uses one escaped data attribute and one delegated
+    // listener. All page modules participate in the check.
     for needle in [
-        "document.addEventListener('click'",
-        "document.addEventListener('input'",
-        "document.addEventListener('change'",
-        "data-copy=\"",
+        "root.addEventListener(type",
+        "on(document, 'click', '[data-copy]'",
+        "data-copy=\"$\x7besc(value)\x7d\"",
         "data-cfg-section=\"",
         "data-revert-section=\"",
+        "x-neo-csrf",
+        "credentials: 'same-origin'",
     ] {
-        assert!(
-            crate::admin::api::INDEX_HTML.contains(needle),
-            "console UI lost `{needle}`"
-        );
+        assert!(source.contains(needle), "console UI lost {needle}");
     }
-    assert!(
-        crate::admin::api::INDEX_HTML
-            .matches("data-copy=\"")
-            .count()
-            >= 12,
-        "copyable values must all be wired through data-copy"
-    );
+    assert!(source.matches("copy(").count() >= 12);
+    assert!(!source.contains("sessionStorage"));
+    assert!(!source.contains("document.cookie"));
 }
 
 #[test]
 fn ui_links_only_open_http_targets() {
-    // Every `href="${...}"` must go through safeUrl so a `javascript:`
-    // value stored in the profile cannot run in the console origin.
-    let html = crate::admin::api::INDEX_HTML;
-    let mut rest = html;
-    while let Some(start) = rest.find("href=\"${") {
-        let value = &rest[start + 6..];
-        let value = value.split('\"').next().unwrap_or_default();
+    let source = ui_source();
+    let mut count = 0;
+    for (_, tail) in source
+        .match_indices("href=\"$\x7b")
+        .map(|(i, m)| (i, &source[i + m.len()..]))
+    {
+        let expression = tail.split('"').next().unwrap();
         assert!(
-            value.contains("safeUrl("),
-            "dynamic href bypasses safeUrl: {value}"
+            expression.starts_with("safeUrl("),
+            "dynamic href bypassed URL validation"
         );
-        rest = &rest[start + 6..];
+        count += 1;
     }
-    assert!(html.contains("p.protocol === 'http:' || p.protocol === 'https:'"));
+    assert!(count > 0);
+    assert!(source.contains("p.protocol === 'http:' || p.protocol === 'https:'"));
 }
 
 #[tokio::test]

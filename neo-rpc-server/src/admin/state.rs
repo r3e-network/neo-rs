@@ -25,7 +25,7 @@ pub struct AdminServerConfig {
     /// Port to bind. The console is opt-in: the embedder decides whether to
     /// start it at all.
     pub port: u16,
-    /// Bearer token protecting every `/api/*` route.
+    /// Primary login credential, also usable for automation when permitted.
     ///
     /// `None` is only allowed together with a loopback bind (an ephemeral
     /// token is then generated at server construction and must be surfaced to
@@ -54,11 +54,20 @@ impl std::fmt::Debug for AdminServerConfig {
 /// Static token requirements enforced by [`validate_admin_config`].
 pub const MIN_STATIC_TOKEN_LEN: usize = 16;
 
+pub(super) fn validate_trusted_proxy(proxy: std::net::IpAddr) -> Result<(), super::AdminError> {
+    if proxy.is_unspecified() {
+        return Err(super::AdminError::InsecureConfiguration(
+            "trusted proxy must be a single address, not an unspecified one".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates the console configuration.
 ///
 /// Non-loopback binds without a static token are rejected (fail closed), and
-/// static tokens must be at least [`MIN_STATIC_TOKEN_LEN`] characters so the
-/// constant-time comparison cannot be brute-forced through the endpoint.
+/// static tokens must be usable as a single HTTP header value. Generate random
+/// credentials, as length alone does not guarantee sufficient entropy.
 ///
 /// # Errors
 ///
@@ -69,18 +78,16 @@ pub fn validate_admin_config(config: &AdminServerConfig) -> Result<(), crate::ad
             "remote admin bind requires NEO_ADMIN_TOKEN".to_string(),
         ));
     }
-    if let Some(proxy) = config.trusted_proxy
-        && proxy.is_unspecified()
-    {
-        return Err(crate::admin::AdminError::InsecureConfiguration(
-            "trusted proxy must be a single address, not an unspecified one".to_string(),
-        ));
+    if let Some(proxy) = config.trusted_proxy {
+        validate_trusted_proxy(proxy)?;
     }
     if let Some(token) = config.token.as_deref()
-        && token.len() < MIN_STATIC_TOKEN_LEN
+        && (!(MIN_STATIC_TOKEN_LEN..=4096).contains(&token.len())
+            || token.trim() != token.as_str()
+            || !token.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
     {
         return Err(crate::admin::AdminError::InsecureConfiguration(format!(
-            "admin token must be at least {MIN_STATIC_TOKEN_LEN} characters"
+            "admin token must be {MIN_STATIC_TOKEN_LEN} to 4096 printable ASCII characters without outer whitespace"
         )));
     }
     Ok(())
@@ -114,11 +121,85 @@ pub type JsonSource = Arc<dyn Fn() -> JsonValue + Send + Sync>;
 /// blocking pool; the embedder owns every node-specific side effect.
 pub type AdminAction = Arc<dyn Fn(JsonValue) -> Result<JsonValue, String> + Send + Sync>;
 
+/// The approval stage is selected only by the authenticated HTTP handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningStage {
+    /// Inspect a pending transaction without signing it.
+    Preview,
+    /// Sign only if the fresh review still has the approved effects.
+    Approve {
+        /// Digest of the server-side review, independent of the block number and hash.
+        review: [u8; 32],
+    },
+}
+
+impl SigningStage {
+    /// Bind the locally computed preview to the approval. The HTTP layer
+    /// stores this internally alongside the immutable request. Neither value
+    /// is supplied by the browser at approval time.
+    ///
+    /// Advancing a block alone must not invalidate a review (especially on
+    /// fast private networks). Expiry, the live tip and VM effects are checked
+    /// separately. All other fields, including exact fees, eligibility,
+    /// contract recipients and committee policy values, must still match.
+    #[must_use]
+    pub fn approved(preview: &JsonValue) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut stable = preview.clone();
+        if let Some(fields) = stable.as_object_mut() {
+            fields.remove("height");
+            fields.remove("block_height");
+            fields.remove("block_hash");
+            // The earliest possible designation advances with the reviewed
+            // block. Normalize only a correctly derived H+2. The actual keys,
+            // scheduled handoff and service thresholds stay in the approval.
+            if preview["kind"] == "council"
+                && let Some(earliest) = preview["block_height"]
+                    .as_u64()
+                    .and_then(|height| u32::try_from(height).ok()?.checked_add(2))
+                && let Some(calls) = fields.get_mut("calls").and_then(JsonValue::as_array_mut)
+            {
+                for call in calls {
+                    if call["method"] == "designateAsRole"
+                        && let Some(value) = call.pointer_mut("/handover/earliest_height")
+                        && *value == earliest
+                    {
+                        *value = JsonValue::from("H+2");
+                    }
+                }
+            }
+        }
+        Self::Approve {
+            review: Sha256::digest(stable.to_string().as_bytes()).into(),
+        }
+    }
+
+    pub(crate) fn require_unchanged(self, current: &JsonValue) -> Result<(), String> {
+        if self == Self::approved(current) {
+            Ok(())
+        } else {
+            Err("transaction details or policy changed. Review the transaction again".into())
+        }
+    }
+}
+
+/// Operator transaction review and signing. Never broadcasts a transaction.
+pub type AdminSigning =
+    Arc<dyn Fn(SigningStage, &JsonValue, Option<&str>) -> Result<JsonValue, String> + Send + Sync>;
+
 /// Write-capable operator actions the embedder may expose. Every entry is
 /// optional: an embedder that does not support an action leaves it `None` and
 /// the corresponding endpoint answers 503 instead of fabricating success.
 #[derive(Clone, Default)]
 pub struct AdminActions {
+    /// Local transaction inspection and pre-consensus operator actions.
+    pub mempool: Option<super::AdminMempool>,
+    /// Optional, explicitly enabled role-specific signing service.
+    pub transaction_signing: Option<AdminSigning>,
+    /// Council only. Fetch Neo3Scan proposals or submit a one-use ticket.
+    /// Local Council transaction review and approval use `transaction_signing`.
+    pub council: Option<AdminAction>,
     /// Create a NEP-6 wallet file with a freshly generated key:
     /// `{ "path", "password", "name"? }`.
     pub create_wallet: Option<AdminAction>,
@@ -161,6 +242,9 @@ pub struct AdminActions {
 impl std::fmt::Debug for AdminActions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdminActions")
+            .field("mempool", &self.mempool.is_some())
+            .field("transaction_signing", &self.transaction_signing.is_some())
+            .field("council", &self.council.is_some())
             .field("create_wallet", &self.create_wallet.is_some())
             .field("open_wallet", &self.open_wallet.is_some())
             .field("attach_node_wallet", &self.attach_node_wallet.is_some())
@@ -254,12 +338,109 @@ impl std::fmt::Debug for AdminSources {
 
 /// Shared, lock-protected snapshot the embedder updates once per second.
 #[derive(Debug, Clone)]
-pub struct NodeSnapshotStore(pub(crate) Arc<RwLock<NodeSnapshot>>);
+pub struct NodeSnapshotStore {
+    current: Arc<RwLock<NodeSnapshot>>,
+    history: Arc<parking_lot::Mutex<History>>,
+    pub(crate) role: Option<String>,
+    pub(crate) explorer_port: Option<u16>,
+}
+
+// At most 721 observations in each of four rings. Retain actual timestamps
+// and values, including when no progress is made. Never interpolate a gap.
+const WINDOWS: [u32; 4] = [1, 6, 24, 168];
+const POINTS: usize = 720;
+
+#[derive(Default, Debug)]
+struct History([std::collections::VecDeque<Observation>; WINDOWS.len()]);
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct Observation {
+    at: u64,
+    blocks: u32,
+    headers: u32,
+    peers: u32,
+    pool: u32,
+}
+
+impl History {
+    fn push(&mut self, s: &NodeSnapshot) {
+        let at = s.updated_at_unix;
+        if at == 0 || self.0[0].back().is_some_and(|last| last.at > at) {
+            return;
+        }
+        let observation = Observation {
+            at,
+            blocks: s.block_height,
+            headers: s.header_height,
+            peers: s.peer_count,
+            pool: s.mempool_total,
+        };
+        for (hours, samples) in WINDOWS.into_iter().zip(&mut self.0) {
+            let width = u64::from(hours) * 3600;
+            let bucket = width / POINTS as u64;
+            if samples
+                .back()
+                .is_some_and(|last| last.at / bucket == at / bucket)
+            {
+                samples.pop_back();
+            }
+            while samples
+                .front()
+                .is_some_and(|first| first.at < at.saturating_sub(width))
+            {
+                samples.pop_front();
+            }
+            samples.push_back(observation);
+        }
+    }
+
+    fn series(&self, hours: u32, now: u64) -> Option<(u64, Vec<Observation>)> {
+        let index = WINDOWS.iter().position(|h| *h == hours)?;
+        let since = now.saturating_sub(u64::from(hours) * 3600);
+        // A recently booted node can still use the finest available resolution.
+        let first = self.0[index].front().map_or(now, |s| s.at).max(since);
+        let best = (0..index)
+            .find(|i| self.0[*i].front().is_some_and(|s| s.at <= first))
+            .unwrap_or(index);
+        let bucket = u64::from(WINDOWS[best]) * 3600 / POINTS as u64;
+        let data = self.0[best]
+            .iter()
+            .copied()
+            .filter(|s| (since..=now).contains(&s.at))
+            .collect();
+        Some((bucket, data))
+    }
+}
 
 impl NodeSnapshotStore {
     /// Creates the store with the initial (mostly static) snapshot.
     pub fn new(initial: NodeSnapshot) -> Self {
-        Self(Arc::new(RwLock::new(initial)))
+        let mut history = History::default();
+        history.push(&initial);
+        Self {
+            current: Arc::new(RwLock::new(initial)),
+            history: Arc::new(parking_lot::Mutex::new(history)),
+            role: None,
+            explorer_port: None,
+        }
+    }
+
+    /// Labels the *running* deployment independently of pending profile edits.
+    #[must_use]
+    pub fn with_role(mut self, role: Option<String>) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// Advertise only the independent local explorer enabled for this run.
+    #[must_use]
+    pub fn with_explorer_port(mut self, port: Option<u16>) -> Self {
+        self.explorer_port = port.filter(|p| *p > 0);
+        self
+    }
+
+    pub(crate) fn series(&self, hours: u32, now: u64) -> Option<(u64, Vec<Observation>)> {
+        self.history.lock().series(hours, now)
     }
 
     /// Replaces the dynamic fields and stamps `updated_at_unix`.
@@ -274,7 +455,7 @@ impl NodeSnapshotStore {
     /// Publishes a sample with the time collection began, before any waits for
     /// node services, slow disks or the snapshot lock.
     pub async fn update_dynamic_at(&self, dynamic: DynamicStatus, sampled_at_unix: u64) {
-        let mut snapshot = self.0.write().await;
+        let mut snapshot = self.current.write().await;
         snapshot.block_height = dynamic.block_height;
         snapshot.header_height = dynamic.header_height;
         snapshot.header_lag = dynamic.header_height.saturating_sub(dynamic.block_height);
@@ -301,11 +482,12 @@ impl NodeSnapshotStore {
             snapshot.disk_total_gb = Some(total);
         }
         snapshot.updated_at_unix = sampled_at_unix;
+        self.history.lock().push(&snapshot);
     }
 
     /// Clones the current snapshot.
     pub async fn read(&self) -> NodeSnapshot {
-        self.0.read().await.clone()
+        self.current.read().await.clone()
     }
 }
 

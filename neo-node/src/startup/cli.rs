@@ -1,7 +1,7 @@
 //! CLI argument override application.
 
 use crate::cli::NodeCli;
-use crate::config::NodeConfig;
+use crate::config::{NodeConfig, NodeRole};
 use crate::startup::services::read_labeled_secret_file;
 use anyhow::Result;
 use std::ffi::OsString;
@@ -69,7 +69,100 @@ const EXCHANGE_DISABLED_METHODS: &[&str] = &[
 
 /// Returns `true` when CLI flags prohibit attaching any wallet to the RPC server.
 pub(crate) const fn rpc_wallet_disabled(cli: &NodeCli) -> bool {
-    cli.rpc_hardened || cli.rpc_exchange
+    #[cfg(feature = "admin")]
+    if cli.admin_signing {
+        return true;
+    }
+    cli.rpc_hardened
+        || cli.rpc_exchange
+        || matches!(
+            cli.role,
+            Some(
+                NodeRole::Oracle
+                    | NodeRole::Consensus
+                    | NodeRole::Candidate
+                    | NodeRole::Council
+                    | NodeRole::StateValidator
+            )
+        )
+}
+
+/// Resolve role-implied flags before applying the same overrides as legacy CLI users.
+pub(crate) fn apply_deployment_overrides(cli: &mut NodeCli, config: &mut NodeConfig) -> Result<()> {
+    if config.role != Some(NodeRole::NeoFs)
+        && (config.neofs_node.is_some()
+            || cli.neofs_config.is_some()
+            || cli.neofs_binary.is_some()
+            || cli.neofs_wallet_pass_file.is_some())
+    {
+        anyhow::bail!(
+            "NeoFS storage node options require --role neofs. Use --neofs-sync for N3 archive imports"
+        );
+    }
+    if (config.network.private_committee.is_some() || config.role.is_some())
+        && cli.network_magic.is_some()
+        && cli.network_magic != config.network.network_magic
+    {
+        anyhow::bail!("cannot override network_magic after resolving a role or private committee");
+    }
+    #[cfg(feature = "admin")]
+    {
+        cli.role_from_profile |= cli.role.is_none() && config.role.is_some();
+    }
+    cli.role = config.role;
+    if let Some(key) = &cli.role_public_key {
+        config.role_public_key = Some(key.clone());
+    }
+    cli.rpc_exchange |= cli.role == Some(NodeRole::Exchange);
+    cli.rpc_hardened |= cli.role == Some(NodeRole::Rpc);
+    if cli.rpc_hardened && cli.rpc_exchange {
+        anyhow::bail!(
+            "--rpc-hardened and --rpc-exchange are mutually exclusive, including role defaults"
+        );
+    }
+    if cli.rpc_exchange
+        && cli
+            .role
+            .is_some_and(|r| !matches!(r, NodeRole::Exchange | NodeRole::Archive | NodeRole::Full))
+    {
+        anyhow::bail!("--rpc-exchange cannot be combined with this role");
+    }
+    apply_cli_overrides(cli, config);
+    resolve_role_paths(config);
+    Ok(())
+}
+
+pub(crate) fn resolve_role_paths(config: &mut NodeConfig) {
+    if let Some(path) = config.storage.path.as_deref() {
+        if config.role == Some(NodeRole::Exchange)
+            && config
+                .storage
+                .backend
+                .as_deref()
+                .is_some_and(|b| !b.eq_ignore_ascii_case("memory"))
+        {
+            config
+                .mempool
+                .get_or_insert_default()
+                .persistence_path
+                .get_or_insert_with(|| {
+                    PathBuf::from(path)
+                        .join("mempool.bin")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+        }
+        if matches!(config.role, Some(NodeRole::Consensus | NodeRole::Candidate))
+            && let Some(dbft) = config.dbft.as_mut().filter(|s| s.enabled)
+        {
+            dbft.recovery_logs.get_or_insert_with(|| {
+                PathBuf::from(path)
+                    .join("ConsensusState")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        }
+    }
 }
 /// Legacy memtable auto-tuning hook retained as a no-op now that
 /// `MDBX + StaticFiles` is the sole persistent storage backend.
@@ -165,31 +258,39 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
             .disabled_methods
             .clone_from(&cli.rpc_disabled_methods);
     }
-    if cli.rpc_hardened {
+    if rpc_wallet_disabled(cli) {
         node_config.rpc.cors_enabled = Some(false);
-        node_config.rpc.auth_enabled = true;
+        node_config.rpc.auth_enabled |= cli.rpc_hardened || cli.rpc_exchange;
         node_config.rpc.allow_origins.clear();
         node_config.rpc.wallet_directory = Some(String::new());
-        let mut disabled = node_config.rpc.disabled_methods.clone();
-        for &method in HARDENED_DISABLED_METHODS {
+        let disabled = &mut node_config.rpc.disabled_methods;
+        let devnet_relay = cli.devnet_member
+            && node_config.network.private_committee.is_some()
+            && node_config.role == Some(NodeRole::Consensus)
+            && !cli.rpc_hardened;
+        let methods = if cli.rpc_exchange || devnet_relay {
+            EXCHANGE_DISABLED_METHODS
+        } else {
+            HARDENED_DISABLED_METHODS
+        };
+        for &method in methods {
             if !disabled.iter().any(|m| m.eq_ignore_ascii_case(method)) {
                 disabled.push(method.to_string());
             }
         }
-        node_config.rpc.disabled_methods = disabled;
-    }
-    if cli.rpc_exchange {
-        node_config.rpc.cors_enabled = Some(false);
-        node_config.rpc.auth_enabled = true;
-        node_config.rpc.allow_origins.clear();
-        node_config.rpc.wallet_directory = Some(String::new());
-        let mut disabled = node_config.rpc.disabled_methods.clone();
-        for &method in EXCHANGE_DISABLED_METHODS {
-            if !disabled.iter().any(|m| m.eq_ignore_ascii_case(method)) {
-                disabled.push(method.to_string());
+        #[cfg(feature = "admin")]
+        if cli.admin_signing {
+            for method in [
+                "experimental_agentpolicyregister",
+                "experimental_agentpolicyrevoke",
+                "experimental_agentpolicyevaluate",
+                "experimental_agentpolicyaudit",
+            ] {
+                if !disabled.iter().any(|m| m.eq_ignore_ascii_case(method)) {
+                    disabled.push(method.to_owned());
+                }
             }
         }
-        node_config.rpc.disabled_methods = disabled;
     }
     if cli.fast_sync && !cli.no_fast_sync {
         node_config.fast_sync.enabled = true;

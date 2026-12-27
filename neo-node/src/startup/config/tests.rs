@@ -6,6 +6,49 @@ use neo_system::NeoSystem;
 use std::path::{Path, PathBuf};
 
 #[test]
+fn state_service_preflight_returns_the_settings_used_at_boot() {
+    use crate::config::NodeConfig;
+    let resolve = |profile: &str, storage| {
+        let config: NodeConfig = toml::from_str(profile).unwrap();
+        validate_node_config_with_wallet(
+            &config,
+            storage,
+            None,
+            &config.protocol_settings(),
+            false,
+            false,
+            None,
+        )
+        .map(|services| services.state_service)
+    };
+    let original = "[state_service]\nenabled=true\npath=''";
+    let bad_path = resolve(original, None).unwrap_err();
+    assert!(bad_path.to_string().contains("State service path"));
+    let defaults = resolve(original, Some("ledger")).unwrap().unwrap();
+    assert_eq!(defaults.path, "ledger");
+    assert_eq!(defaults.max_find_result_items, 100);
+    for limit in [0, 1, 10_000, 10_001] {
+        let text = format!("{original}\nmax_find_result_items={limit}");
+        let result = resolve(&text, Some("ledger"));
+        if limit == 0 {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("max_find_result_items")
+            );
+        } else {
+            assert_eq!(result.unwrap().unwrap().max_find_result_items, limit);
+        }
+        assert!(
+            resolve(&text.replace("enabled=true", "enabled=false"), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn logging_without_any_sink_is_flagged() {
     let mut logging = crate::config::LoggingSection::default();
     assert!(logging.console_output && !logging.file_enabled);

@@ -1,10 +1,13 @@
-//! Read-only Model Context Protocol (MCP) `stdio` transport (`neo-node mcp`).
+//! Model Context Protocol (MCP) `stdio` transport (`neo-node mcp`).
 //!
-//! Speaks newline-delimited JSON-RPC 2.0 over `stdin`/`stdout`, reusing
-//! [`neo_rpc_server::mcp::handle_mcp_request`] so HTTP (`POST /mcp`) and
-//! `stdio` share one exact read-only tool catalog, taint-isolation sanitizer,
-//! and zero-signing security posture.
+//! `--rpc` combines read-only node snapshots with local utilities.
+//! `--agent-url` forwards MCP requests to a separately authorized local listener.
 #![forbid(unsafe_code)]
+
+mod agent;
+#[cfg(feature = "admin")]
+pub(crate) mod bootstrap;
+pub(crate) use agent::run_agent_stdio;
 
 use crate::ops::tui::{
     MAX_POOL_RESPONSE_BYTES, MAX_STATUS_RESPONSE_BYTES, RpcObject, count_items, decode_snapshot,
@@ -284,7 +287,25 @@ where
         }
         let chain_reader =
             snapshot_request(&req).map_or_else(SnapshotMcpReader::default, &mut load_chain_reader);
-        let resp = handle_mcp_request(&req, &chain_reader);
+        let mut resp = handle_mcp_request(&req, &chain_reader);
+        // The live HTTP reader also supports portfolio, contracts, application
+        // logs and simulation. The snapshot reader cannot perform those calls.
+        if req.method == "tools/list"
+            && let Some(tools) = resp.result.as_mut().and_then(|r| r["tools"].as_array_mut())
+        {
+            tools.retain(|tool| {
+                matches!(
+                    tool["name"].as_str(),
+                    Some(
+                        "neo_get_block_count"
+                            | "neo_get_node_status"
+                            | "neo_format_nep17_amount"
+                            | "neo_wrap_untrusted_text"
+                            | "neo_decode_address_or_hash"
+                    )
+                )
+            });
+        }
         write_json_line(writer, &resp)?;
     }
     Ok(())
@@ -500,7 +521,20 @@ mod tests {
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["serverInfo"]["readOnly"], true);
         assert_eq!(lines[1]["id"], 2);
-        assert!(lines[1]["result"]["tools"].as_array().expect("tools").len() >= 5);
+        let tools = lines[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "neo_get_block_count",
+                "neo_get_node_status",
+                "neo_format_nep17_amount",
+                "neo_wrap_untrusted_text",
+                "neo_decode_address_or_hash",
+            ]
+        );
         assert_eq!(lines[2]["id"], 3);
         let status_text = lines[2]["result"]["content"][0]["text"]
             .as_str()

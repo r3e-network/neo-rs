@@ -220,6 +220,9 @@ fn test_req() -> TestRequestBuilder {
     TestRequestBuilder::new()
 }
 
+mod console;
 mod listener;
+mod mempool;
 mod part_1;
 mod part_2;
+mod sessions;

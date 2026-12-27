@@ -3,6 +3,450 @@ use clap::CommandFactory;
 use clap::Parser;
 use std::path::PathBuf;
 
+fn parse_startup_args(args: &[&str]) -> clap::error::Result<NodeCli> {
+    NodeCli::parse_startup_from(
+        std::iter::once("neo-node")
+            .chain(args.iter().copied())
+            .map(Into::into),
+    )
+}
+
+#[test]
+fn stage_sha256_is_only_valid_for_a_local_binary() {
+    let digest = "a".repeat(64);
+    for source in [&[][..], &["--version", "v1.2.3"]] {
+        let args = [&["upgrade", "stage", "--sha256", &digest][..], source].concat();
+        assert_eq!(
+            parse_startup_args(&args).unwrap_err().kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+        );
+    }
+    assert!(
+        parse_startup_args(&["upgrade", "stage", "--binary", "app", "--sha256", &digest]).is_ok()
+    );
+}
+
+#[test]
+fn upgrade_paths_reach_the_selected_action_from_either_position() {
+    let action = |args: &[&str]| parse_startup_args(args).unwrap().upgrade_command.unwrap();
+    for args in [
+        &[
+            "--upgrade-dir",
+            "plans",
+            "-c",
+            "test.toml",
+            "upgrade",
+            "stage",
+        ][..],
+        &[
+            "upgrade",
+            "stage",
+            "--upgrade-dir",
+            "plans",
+            "--config",
+            "test.toml",
+        ],
+        &[
+            "--upgrade-dir",
+            "plans",
+            "--config",
+            "test.toml",
+            "upgrade",
+            "stage",
+            "--upgrade-dir",
+            "plans",
+            "--config",
+            "test.toml",
+        ],
+    ] {
+        let UpgradeCommand::Stage {
+            upgrade_dir,
+            config,
+            ..
+        } = action(args)
+        else {
+            panic!("expected upgrade stage");
+        };
+        assert_eq!(upgrade_dir, Some(PathBuf::from("plans")));
+        assert_eq!(config, Some(PathBuf::from("test.toml")));
+    }
+    for name in ["apply", "rollback"] {
+        let (UpgradeCommand::Apply { upgrade_dir, .. }
+        | UpgradeCommand::Rollback { upgrade_dir, .. }) =
+            action(&["--upgrade-dir", "plans", "upgrade", name])
+        else {
+            panic!("expected upgrade {name}");
+        };
+        assert_eq!(upgrade_dir, Some(PathBuf::from("plans")));
+    }
+    let UpgradeCommand::Check { storage, .. } = action(&["--storage", "db", "upgrade", "check"])
+    else {
+        panic!("expected upgrade check");
+    };
+    assert_eq!(storage, Some(PathBuf::from("db")));
+    let UpgradeCommand::Status {
+        storage,
+        upgrade_dir,
+        ..
+    } = action(&[
+        "--storage",
+        "db",
+        "upgrade",
+        "status",
+        "--upgrade-dir",
+        "plans",
+    ])
+    else {
+        panic!("expected upgrade status");
+    };
+    assert_eq!(storage, Some(PathBuf::from("db")));
+    assert_eq!(upgrade_dir, Some(PathBuf::from("plans")));
+}
+
+#[test]
+fn upgrade_paths_reject_conflicting_or_inapplicable_explicit_options() {
+    for (action, accepted) in [
+        ("check", &["--storage"][..]),
+        ("stage", &["--config", "--upgrade-dir"]),
+        ("apply", &["--upgrade-dir"]),
+        ("rollback", &["--upgrade-dir"]),
+        ("status", &["--storage", "--upgrade-dir"]),
+    ] {
+        for flag in ["--upgrade-dir", "--config", "--storage"] {
+            let mut args = vec![flag, "one", "upgrade", action];
+            if accepted.contains(&flag) {
+                args.extend([flag, "two"]);
+            }
+            let err = parse_startup_args(&args).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+            assert!(err.to_string().contains(flag), "{err}");
+        }
+    }
+}
+
+#[test]
+fn autoupgrade_is_opt_in_for_live_n3_nodes() {
+    use crate::config::NodeRole;
+
+    for args in [&[][..], &["run"]] {
+        let cli = parse_startup_args(args).unwrap();
+        assert!(!cli.autoupgrade && !cli.supervise);
+    }
+    let supervised = parse_startup_args(&["--supervise", "run"]).unwrap();
+    assert!(supervised.supervise && !supervised.autoupgrade);
+    for args in [
+        &["--autoupgrade"][..],
+        &["run", "--autoupgrade"],
+        &["--autoupgrade", "run", "--supervise"],
+        &["--supervise", "run", "--autoupgrade"],
+        &["--autoupgrade", "--import-acc", "chain.acc"],
+        &["--fast-sync", "run", "--autoupgrade"],
+        &["--neofs-sync", "--autoupgrade"],
+    ] {
+        let cli = parse_startup_args(args).unwrap();
+        assert!(cli.autoupgrade && cli.supervise, "{args:?}");
+    }
+    let cli = parse_startup_args(&[
+        "--explorer",
+        "run",
+        "--role",
+        "exchange",
+        "--autoupgrade",
+        "--upgrade-dir",
+        "stage",
+        #[cfg(feature = "admin")]
+        "--web",
+    ])
+    .unwrap();
+    assert!(cli.autoupgrade && cli.supervise && cli.explorer);
+    assert_eq!(cli.upgrade_dir, Some(PathBuf::from("stage")));
+    assert_eq!(cli.role, Some(NodeRole::Exchange));
+    #[cfg(feature = "admin")]
+    assert!(cli.web);
+}
+
+#[test]
+fn autoupgrade_preflight_never_starts_a_watchdog() {
+    for args in [
+        &["--autoupgrade", "--check-config"][..],
+        &["--supervise", "--check-config", "run", "--autoupgrade"],
+        &["--autoupgrade", "run", "--supervise", "--check-config"],
+        &[
+            "run",
+            "--role",
+            "validator",
+            "--autoupgrade",
+            "--check-config",
+        ],
+    ] {
+        let cli = parse_startup_args(args).unwrap();
+        assert!(
+            cli.autoupgrade && cli.check_config && !cli.supervise,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn autoupgrade_rejects_non_node_commands_and_offline_modes() {
+    for args in [
+        &["--autoupgrade", "roles"][..],
+        &["init", "--autoupgrade"],
+        &["devnet", "--autoupgrade"],
+        &["--autoupgrade", "localnet"],
+        &["upgrade", "status", "--autoupgrade"],
+        &["db", "restore", "backup", "--dry-run", "--autoupgrade"],
+        &["--autoupgrade", "--config", "node.toml", "--devnet-member"],
+        &["--role", "neofs", "run", "--autoupgrade"],
+        &["--autoupgrade", "run", "--role", "NeoFS", "--check-config"],
+        &["--neofs-config", "node.toml", "--autoupgrade"],
+        &["run", "--autoupgrade", "--show-role"],
+        &["--autoupgrade", "--check-all"],
+        &["--check-storage", "run", "--autoupgrade", "--check-config"],
+        &["--autoupgrade", "--backup-dir", "backup"],
+        &["--autoupgrade", "--doctor"],
+        &["--autoupgrade", "--db-stat"],
+        &["--autoupgrade", "--verify-audit", "audit.jsonl"],
+        &["--autoupgrade", "--import-ncsp", "chain.ncsp"],
+        &["--autoupgrade", "--fast-sync", "--import-only"],
+        &["--import-only", "run", "--autoupgrade", "--check-config"],
+    ] {
+        let err = parse_startup_args(args).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{args:?}"
+        );
+        assert!(err.to_string().contains("--autoupgrade"), "{args:?}");
+    }
+}
+
+#[test]
+fn autoupgrade_checks_the_resolved_profile_role() {
+    let profile =
+        crate::config::NodeConfig::parse_deployment("role = 'neofs'", None, None).unwrap();
+    let cli = parse_startup_args(&["--autoupgrade", "--config", "node.toml"]).unwrap();
+    let err = cli.check_autoupgrade_role(profile.role).unwrap_err();
+    assert!(err.to_string().contains("--role neofs"));
+    parse_startup_args(&[])
+        .unwrap()
+        .check_autoupgrade_role(profile.role)
+        .unwrap();
+}
+
+#[test]
+fn autoupgrade_help_only_advertises_the_option_for_node_startup() {
+    for args in [
+        &["--help"][..],
+        &["run", "--help"],
+        &["doctor", "--help"],
+        &["init", "--help"],
+        &["upgrade", "status", "--help"],
+    ] {
+        let err = parse_startup_args(args).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert_eq!(
+            err.to_string().contains("--autoupgrade"),
+            args.len() == 1 || args[0] == "run"
+        );
+    }
+}
+
+#[test]
+fn agent_help_distinguishes_node_options_from_the_stdio_client() {
+    for args in [
+        &["--help"][..],
+        &["run", "--help"],
+        &["mcp", "--help"],
+        &["roles", "--help"],
+        &["init", "--help"],
+        &["devnet", "--help"],
+        &["localnet", "-h"],
+        &["upgrade", "status", "--help"],
+    ] {
+        let err = parse_startup_args(args).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        // The client help mentions --agent in prose and offers --agent-url.
+        let lists = |flag: &str| {
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(flag))
+        };
+        let listener = cfg!(all(feature = "mcp", feature = "admin"))
+            && (args.len() == 1 || matches!(args[0], "run" | "devnet" | "localnet"));
+        for flag in [
+            "--agent",
+            "--agent-port",
+            "--agent-token-file",
+            "--agent-control-token-file",
+        ] {
+            assert_eq!(lists(flag), listener, "{args:?} / {flag}");
+        }
+        if args[0] == "mcp" {
+            assert!(lists("--agent-url") && lists("--token-file"));
+        }
+    }
+}
+
+#[cfg(all(feature = "mcp", feature = "admin"))]
+#[test]
+fn agent_listener_is_opt_in_and_conflicts_outside_node_startup() {
+    let port_only = parse_startup_args(&["run", "--agent-port", "49442"]).unwrap();
+    assert!(port_only.agent_listener().is_none());
+    let flags = &["--agent", "--agent-token-file", "read.token"][..];
+    let run = &["run"][..];
+    for args in [flags.to_vec(), [flags, run].concat(), [run, flags].concat()] {
+        assert!(parse_startup_args(&args).unwrap().agent);
+    }
+    for command in ["devnet", "localnet"] {
+        let action = &[command][..];
+        for args in [[flags, action].concat(), [action, flags].concat()] {
+            let cli = parse_startup_args(&args).unwrap();
+            assert!(cli.agent && cli.devnet.is_some() && !cli.web && !cli.explorer);
+        }
+        let cli = parse_startup_args(&[command, "--agent-port", "49352"]).unwrap();
+        assert!(cli.agent_listener().is_none());
+    }
+    for command in ["mcp", "roles", "init"] {
+        let action = &[command][..];
+        for args in [[flags, action].concat(), [action, flags].concat()] {
+            let err = parse_startup_args(&args).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+            assert!(err.to_string().contains("--agent"), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn devnet_help_lists_only_supported_options() {
+    let help = |args: &[&str]| {
+        let err = parse_startup_args(args).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        err.to_string()
+    };
+    for name in ["devnet", "localnet"] {
+        for flag in ["-h", "--help"] {
+            let text = help(&[name, flag]);
+            for option in ["--nodes", "--directory", "--explorer-port", "--stop-on-eof"] {
+                assert!(text.contains(option), "{name} {flag} omitted {option}");
+            }
+            #[cfg(feature = "admin")]
+            for option in [
+                "--web",
+                "--admin-port",
+                "--admin-token-file",
+                "--admin-policy-file",
+            ] {
+                assert!(text.contains(option), "{name} {flag} omitted {option}");
+            }
+            for option in [
+                "--role",
+                "--show-role",
+                "--neofs-",
+                "--wallet",
+                "--admin-signing",
+                "--admin-backup-root",
+                "--autoupgrade",
+                "--backup-dir",
+                "--verify-backup",
+                "--restore-backup",
+            ] {
+                assert!(!text.contains(option), "{name} {flag} advertised {option}");
+            }
+        }
+    }
+    assert!(help(&["run", "--help"]).contains("--show-role"));
+    for action in ["backup", "verify-backup", "restore"] {
+        assert!(help(&["db", action, "--help"]).contains("--role"));
+    }
+}
+
+#[test]
+fn devnet_hidden_flags_still_report_conflicts_in_both_positions() {
+    let rejected: &[&[&str]] = &[
+        &["--role", "consensus"],
+        &["--role-public-key", "02"],
+        &["--show-role"],
+        &["--wallet", "wallet.json"],
+        &["--neofs-config", "node.yaml"],
+        #[cfg(feature = "admin")]
+        &["--admin-backup-root", "backups"],
+        #[cfg(feature = "admin")]
+        &["--admin-signing", "--web"],
+    ];
+    for name in ["devnet", "localnet"] {
+        let cli = parse_startup_args(&["--explorer", name, "--explorer-port", "49441"]).unwrap();
+        assert!(cli.devnet.is_some() && cli.explorer);
+        assert_eq!(cli.explorer_port, Some(49441));
+        let command = &[name][..];
+        for &flags in rejected {
+            let message = format!("{} cannot be combined with devnet", flags[0]);
+            for args in [[flags, command].concat(), [command, flags].concat()] {
+                let err = parse_startup_args(&args).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "{args:?}"
+                );
+                assert!(err.to_string().contains(&message), "{args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn devnet_accepts_only_managed_sizes_and_options() {
+    let parse = parse_startup_args;
+    assert_eq!(parse(&["devnet"]).unwrap().devnet.unwrap().nodes, 1);
+    for count in ["1", "4", "7"] {
+        let parsed =
+            parse(&["devnet", "--nodes", count, "--explorer", "--dir", "private"]).unwrap();
+        assert!(parsed.explorer);
+        let network = parsed.devnet.unwrap();
+        assert_eq!(network.nodes.to_string(), count);
+        assert_eq!(
+            network.directory.as_deref(),
+            Some(std::path::Path::new("private"))
+        );
+    }
+    for args in [
+        ["devnet", "--nodes", "2"],
+        ["devnet", "--nodes", "0"],
+        ["devnet", "--nodes", "8"],
+        ["devnet", "--role", "full"],
+        ["--role", "consensus", "devnet"],
+        ["--network", "mainnet", "devnet"],
+        ["devnet", "--base-port", "65509"],
+        ["devnet", "--base-port", "1023"],
+        ["devnet", "--block-time-ms", "999"],
+        ["devnet", "--block-time-ms", "60001"],
+        ["devnet", "--explorer-port", "0"],
+    ] {
+        assert!(parse(&args).is_err(), "{args:?}");
+    }
+    assert!(parse(&["devnet", "--base-port", "65508", "--block-time-ms", "60000"]).is_ok());
+    assert!(parse(&["devnet", "--base-port", "1024", "--block-time-ms", "1000"]).is_ok());
+    #[cfg(feature = "admin")]
+    {
+        assert!(parse(&["devnet", "--admin-signing"]).is_err());
+        for args in [
+            ["--web", "devnet", "--explorer"],
+            ["--explorer", "devnet", "--web"],
+        ] {
+            let parsed = parse(&args).unwrap();
+            assert!(parsed.web && parsed.explorer);
+        }
+    }
+}
+
 fn looks_secret(text: &str) -> bool {
     ["pass", "secret", "token", "credential"]
         .iter()
@@ -37,18 +481,130 @@ fn secret_arguments_hide_their_environment_values() {
     }
     // The exact set, in every feature combination.
     let mut expected = vec![
+        "NEO_NEOFS_WALLET_PASS_FILE".to_string(),
         "NEO_RPC_PASS".to_string(),
         "NEO_RPC_TLS_PASS".to_string(),
         "NEO_WALLET_PASSWORD".to_string(),
     ];
     #[cfg(feature = "admin")]
-    expected.push("NEO_ADMIN_TOKEN".to_string());
+    expected.extend([
+        "NEO_ADMIN_TOKEN".to_string(),
+        "NEO_ADMIN_TOKEN_FILE".to_string(),
+    ]);
     guarded.sort_unstable();
     expected.sort_unstable();
     assert_eq!(
         guarded, expected,
         "the credential environment overrides are not all guarded"
     );
+}
+
+#[test]
+fn run_accepts_network_magic_on_either_side_and_rejects_conflicts() {
+    let parse = |args: &[&str]| {
+        NodeCli::parse_startup_from(
+            std::iter::once("neo-node")
+                .chain(args.iter().copied())
+                .map(Into::into),
+        )
+    };
+    for args in [
+        &["--network-magic", "99102612", "run"][..],
+        &["run", "--network-magic", "99102612"],
+        &[
+            "--network-magic=99102612",
+            "run",
+            "--network-magic",
+            "99102612",
+        ],
+    ] {
+        assert_eq!(parse(args).unwrap().network_magic, Some(99102612));
+    }
+    assert!(parse(&["--network", "main", "run", "--network", "MAINNET"]).is_ok());
+    assert!(parse(&["--role", "validator", "run", "--role", "consensus"]).is_ok());
+    assert!(parse(&["--role-public-key=0X02A", "run", "--role-public-key=02a"]).is_ok());
+    let joined = parse(&["--role", "candidate", "run", "--role-public-key", "0123"]).unwrap();
+    assert_eq!(joined.role, Some(crate::config::NodeRole::Candidate));
+    assert_eq!(joined.role_public_key.as_deref(), Some("0123"));
+    for args in [
+        ["--network", "mainnet", "run", "--network", "testnet"],
+        ["--network-magic", "1", "run", "--network-magic", "2"],
+        ["--role", "candidate", "run", "--role", "oracle"],
+        ["--role", "candidate", "init", "--role", "oracle"],
+        [
+            "--role-public-key",
+            "02a",
+            "run",
+            "--role-public-key",
+            "02b",
+        ],
+    ] {
+        let err = parse(&args).expect_err("a repeated option cannot change networks");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+}
+
+#[test]
+fn maintenance_commands_keep_role_specific_paths_after_the_subcommand() {
+    use crate::config::NodeRole;
+    for args in [
+        &["doctor", "--role", "archive"][..],
+        &[
+            "db",
+            "export-acc",
+            "--role=archive",
+            "--output",
+            "x.acc",
+            "--range",
+            "0..=1",
+        ],
+        &[
+            "db",
+            "--role",
+            "archive",
+            "dump-storage",
+            "--output",
+            "x.jsonl",
+        ],
+    ] {
+        let cli = NodeCli::parse_startup_from(
+            std::iter::once("neo-node")
+                .chain(args.iter().copied())
+                .map(Into::into),
+        )
+        .unwrap();
+        assert_eq!(cli.role, Some(NodeRole::Archive));
+    }
+}
+
+#[test]
+fn role_flags_work_before_and_after_subcommands() {
+    use crate::config::NodeRole;
+    for args in [
+        vec!["neo-node", "run", "--role", "consensus"],
+        vec!["neo-node", "--role", "VALIDATOR", "run"],
+        vec!["neo-node", "--role", "Consensus"],
+    ] {
+        let mut cli = NodeCli::try_parse_from(args).unwrap();
+        cli.normalize_subcommand();
+        assert_eq!(cli.role, Some(NodeRole::Consensus));
+        assert!(cli.init_config.is_none());
+    }
+    for args in [
+        vec!["neo-node", "init", "--role", "validator"],
+        vec!["neo-node", "--init-config", "consensus"],
+    ] {
+        let mut cli = NodeCli::try_parse_from(args).unwrap();
+        cli.normalize_subcommand();
+        assert_eq!(cli.init_config, Some(NodeRole::Consensus));
+    }
+    for args in [
+        vec!["neo-node", "run", "--role", "unknown"],
+        vec!["neo-node", "init", "--role", "unknown"],
+        vec!["neo-node", "--role", "oracle", "--role", "exchange"],
+    ] {
+        assert!(NodeCli::try_parse_from(args).is_err());
+    }
 }
 
 #[test]
@@ -113,7 +669,7 @@ fn empty_environment_values_behave_as_unset() {
 fn subcommands_normalize_into_legacy_cli_fields() {
     let mut cli = NodeCli::parse_from(["neo-node", "init", "--role", "rpc"]);
     cli.normalize_subcommand();
-    assert_eq!(cli.init_config.as_deref(), Some("rpc"));
+    assert_eq!(cli.init_config, Some(crate::config::NodeRole::Rpc));
 
     let mut doc = NodeCli::parse_from(["neo-node", "doctor"]);
     doc.normalize_subcommand();
