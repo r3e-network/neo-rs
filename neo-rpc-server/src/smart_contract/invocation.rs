@@ -432,11 +432,19 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
     result.insert("stack".to_string(), Value::Array(stack_items));
 
     if let Some((invocation_tree, traces_json, storage_entries)) = diagnostics_snapshot {
-        let diag_json = json!({
-            "invokedcontracts": diagnostic_invocation_opt_to_json(invocation_tree),
-            "traces": traces_json,
-            "storagechanges": diagnostic_storage_changes_to_json(storage_entries),
-        });
+        // These values are already JSON. Move the trees into the response
+        // without serializing and rebuilding every diagnostic node.
+        let diag_json = Value::Object(Map::from_iter([
+            (
+                "invokedcontracts".into(),
+                diagnostic_invocation_opt_to_json(invocation_tree),
+            ),
+            ("traces".into(), traces_json),
+            (
+                "storagechanges".into(),
+                diagnostic_storage_changes_to_json(storage_entries),
+            ),
+        ]));
         charge_response_budget(&diag_json, &mut diag_response_budget)?;
         result.insert("diagnostics".to_string(), diag_json);
     }

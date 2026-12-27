@@ -13,7 +13,7 @@ use neo_vm::{NotifyEventArgs, ScriptBuilder, StackItem, StackValue, VmState};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::diagnostic::DiagnosticInvocation;
+use crate::diagnostic::{DiagnosticInvocation, MAX_DIAGNOSTIC_JSON_FRAMES};
 use crate::model::signers_and_witnesses::SignersAndWitnesses;
 use crate::parameter_converter::{ConversionContext, ParameterConverter};
 use crate::rpc_error::RpcError;
@@ -494,7 +494,7 @@ pub(crate) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocatio
     };
 
     enum WorkItem {
-        Enter(DiagnosticInvocation),
+        Enter(DiagnosticInvocation, usize),
         Finish {
             hash: UInt160,
             has_calls: bool,
@@ -503,12 +503,18 @@ pub(crate) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocatio
         },
     }
 
-    let mut stack = vec![WorkItem::Enter(root)];
+    let mut stack = vec![WorkItem::Enter(root, 1)];
+    let mut cut_any = false;
     let mut results: Vec<Value> = Vec::new();
 
     while let Some(work) = stack.pop() {
         match work {
-            WorkItem::Enter(node) => {
+            WorkItem::Enter(mut node, depth) => {
+                if depth == MAX_DIAGNOSTIC_JSON_FRAMES && !node.children.is_empty() {
+                    node.truncated = true;
+                    cut_any = true;
+                    node.children.clear();
+                }
                 let child_count = node.children.len();
                 stack.push(WorkItem::Finish {
                     hash: node.hash,
@@ -516,8 +522,8 @@ pub(crate) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocatio
                     truncated: node.truncated,
                     child_count,
                 });
-                for child in node.children.into_iter().rev() {
-                    stack.push(WorkItem::Enter(child));
+                for child in node.children.drain(..).rev() {
+                    stack.push(WorkItem::Enter(child, depth + 1));
                 }
             }
             WorkItem::Finish {
@@ -541,7 +547,11 @@ pub(crate) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocatio
         }
     }
 
-    results.pop().unwrap_or(Value::Null)
+    let mut tree = results.pop().unwrap_or(Value::Null);
+    if cut_any {
+        tree["truncated"] = Value::Bool(true);
+    }
+    tree
 }
 
 #[cfg(test)]

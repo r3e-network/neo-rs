@@ -1,7 +1,6 @@
 use super::*;
 
-#[test]
-fn deep_tree_exceeding_node_cap_snapshots_iteratively_and_marks_truncated() {
+fn invocation_chain(nodes: usize) -> DiagnosticState {
     let mut state = DiagnosticState::default();
     let hash = UInt160::from([0x11; 20]);
     state.trace_nodes.push(TraceNode {
@@ -14,8 +13,7 @@ fn deep_tree_exceeding_node_cap_snapshots_iteratively_and_marks_truncated() {
     state.current_trace = Some(0);
 
     let mut current = 0usize;
-    // Build a deep chain reaching MAX_DIAGNOSTIC_NODES without overflow.
-    for _ in 1..MAX_DIAGNOSTIC_NODES {
+    for _ in 1..nodes {
         state.push_trace_child(
             current,
             TraceKind::Invocation {
@@ -29,6 +27,14 @@ fn deep_tree_exceeding_node_cap_snapshots_iteratively_and_marks_truncated() {
         );
         current = state.current_trace.expect("current trace updated");
     }
+    state
+}
+
+#[test]
+fn deep_tree_exceeding_node_cap_snapshots_iteratively_and_marks_truncated() {
+    let mut state = invocation_chain(MAX_DIAGNOSTIC_NODES);
+    let hash = UInt160::from([0x11; 20]);
+    let current = state.current_trace.unwrap();
     assert_eq!(state.trace_nodes.len(), MAX_DIAGNOSTIC_NODES);
 
     let root = state.root_snapshot().expect("root snapshot");
@@ -40,6 +46,8 @@ fn deep_tree_exceeding_node_cap_snapshots_iteratively_and_marks_truncated() {
     }
     assert_eq!(depth, MAX_DIAGNOSTIC_NODES);
     assert!(!root.truncated);
+    // Exercise the early-return path that discards an unrendered snapshot.
+    drop(root);
 
     // One more invocation hits MAX_DIAGNOSTIC_NODES and marks root truncated.
     state.push_trace_child(
@@ -55,6 +63,99 @@ fn deep_tree_exceeding_node_cap_snapshots_iteratively_and_marks_truncated() {
     );
     let truncated_root = state.root_snapshot().expect("truncated snapshot");
     assert!(truncated_root.truncated);
+    drop(truncated_root);
+}
+
+fn diagnostic_views(state: &DiagnosticState) -> [(Value, &'static str); 2] {
+    let mut budget = MAX_DIAGNOSTIC_TOTAL_BYTES;
+    let traces = state.trace_snapshot_json(None, &mut budget).unwrap();
+    let contracts =
+        crate::smart_contract::helpers::diagnostic_invocation_opt_to_json(state.root_snapshot());
+    [(traces, "calls"), (contracts, "call")]
+}
+
+#[test]
+fn deep_diagnostic_json_round_trips_in_a_normal_rpc_client() {
+    let state = invocation_chain(64);
+    for (view, key) in diagnostic_views(&state) {
+        let bytes = serde_json::to_vec(&view).unwrap();
+        let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, view, "{key}");
+    }
+}
+
+#[test]
+fn deep_diagnostic_arguments_fit_the_rpc_envelope_at_the_branch_limit() {
+    let mut state = invocation_chain(MAX_DIAGNOSTIC_JSON_FRAMES + 1);
+    let frame = &mut state.trace_nodes[MAX_DIAGNOSTIC_JSON_FRAMES - 1];
+    let TraceKind::Invocation { args, .. } = &mut frame.kind else {
+        panic!("expected contract invocation");
+    };
+    let mut item = StackItem::Boolean(true);
+    for _ in 0..31 {
+        item = StackItem::from_array(vec![item]);
+    }
+    args.push(item);
+    let [(traces, _), (contracts, _)] = diagnostic_views(&state);
+    let batch = json!([{
+        "jsonrpc": "2.0", "id": 1,
+        "result": { "diagnostics": { "traces": traces, "invokedcontracts": contracts } }
+    }]);
+    let bytes = serde_json::to_vec(&batch).unwrap();
+    let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut frame = &decoded[0]["result"]["diagnostics"]["traces"];
+    for _ in 1..MAX_DIAGNOSTIC_JSON_FRAMES {
+        frame = &frame["calls"][0];
+    }
+    assert_eq!(frame["truncated"], true);
+    let mut arg = &frame["args"][0];
+    for _ in 0..31 {
+        arg = &arg["value"][0];
+    }
+    assert_eq!(arg["value"], true);
+}
+
+#[test]
+fn diagnostic_json_limits_only_deeper_branches_and_marks_omissions() {
+    for depth in [
+        MAX_DIAGNOSTIC_JSON_FRAMES - 1,
+        MAX_DIAGNOSTIC_JSON_FRAMES,
+        MAX_DIAGNOSTIC_JSON_FRAMES + 1,
+        MAX_DIAGNOSTIC_NODES - 1,
+    ] {
+        let mut state = invocation_chain(depth);
+        let sibling = UInt160::from([0x22; 20]);
+        state.push_trace_child(
+            0,
+            TraceKind::Invocation {
+                hash: sibling,
+                method: "sibling".into(),
+                args: Vec::new(),
+                return_value: None,
+                is_native: false,
+            },
+            false,
+        );
+        let limited = depth > MAX_DIAGNOSTIC_JSON_FRAMES;
+        for (root, key) in diagnostic_views(&state) {
+            assert_eq!(root.get("truncated").is_some(), limited);
+            assert_eq!(root[key][1]["hash"], sibling.to_string());
+            assert!(root[key][1].get("truncated").is_none());
+            let mut node = &root;
+            let mut frames = 1;
+            while let Some(child) = node.get(key).and_then(|calls| calls.get(0)) {
+                frames += 1;
+                node = child;
+            }
+            assert_eq!(frames, depth.min(MAX_DIAGNOSTIC_JSON_FRAMES));
+            assert_eq!(node.get("truncated").is_some(), limited);
+            if limited {
+                assert_eq!(node[key], json!([]));
+            }
+        }
+        assert!(!state.trace_truncated);
+        assert_eq!(state.trace_nodes.len(), depth + 1);
+    }
 }
 
 #[test]

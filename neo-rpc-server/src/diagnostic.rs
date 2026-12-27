@@ -14,6 +14,10 @@ use std::sync::Arc;
 /// Maximum number of invocation-tree nodes captured per diagnostic run so
 /// adversarial `CALL` loops cannot allocate unbounded memory or stack frames.
 pub(crate) const MAX_DIAGNOSTIC_NODES: usize = 16_384;
+// Each frame adds an object and a child array. Reserve the rest of a
+// 128-level JSON document for VM values (up to 64), arguments and envelopes.
+// The capture budget and the internal snapshot remain independent.
+pub(crate) const MAX_DIAGNOSTIC_JSON_FRAMES: usize = 24;
 /// Maximum cumulative payload bytes deep-cloned across all diagnostic trace nodes.
 pub(crate) const MAX_DIAGNOSTIC_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum estimated byte size for a single captured diagnostic stack item.
@@ -53,12 +57,22 @@ impl Default for DiagnosticState {
     }
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct DiagnosticInvocation {
     pub(crate) hash: UInt160,
     pub(crate) children: Vec<DiagnosticInvocation>,
     pub(crate) has_calls: bool,
     pub(crate) truncated: bool,
+}
+
+impl Drop for DiagnosticInvocation {
+    fn drop(&mut self) {
+        // A snapshot can be discarded before rendering, e.g. when the trace
+        // exceeds its byte budget. Reuse this vector as a work list so each
+        // descendant is dropped with no children, even for a 16K-deep chain.
+        while let Some(mut node) = self.children.pop() {
+            self.children.append(&mut node.children);
+        }
+    }
 }
 
 enum TraceKind {
@@ -332,6 +346,7 @@ impl DiagnosticState {
             return Ok(Value::Null);
         };
 
+        let mut truncated = self.trace_truncated;
         let mut stack = vec![Frame {
             index: root_index,
             child_cursor: 0,
@@ -339,10 +354,11 @@ impl DiagnosticState {
         }];
 
         loop {
+            let at_limit = stack.len() == MAX_DIAGNOSTIC_JSON_FRAMES;
             let next_child = {
                 let frame = stack.last_mut().expect("trace frame present");
                 let node = &self.trace_nodes[frame.index];
-                if frame.child_cursor < node.calls.len() {
+                if !at_limit && frame.child_cursor < node.calls.len() {
                     let child = node.calls[frame.child_cursor];
                     frame.child_cursor += 1;
                     Some(child)
@@ -361,12 +377,18 @@ impl DiagnosticState {
             }
 
             let finished = stack.pop().expect("finished trace frame present");
-            let built = Self::trace_node_to_json(
-                &self.trace_nodes[finished.index].kind,
+            let node = &self.trace_nodes[finished.index];
+            let cut = at_limit && !node.calls.is_empty();
+            truncated |= cut;
+            let mut built = Self::trace_node_to_json(
+                &node.kind,
                 finished.built_calls,
                 max_stack_size,
                 remaining_budget,
             )?;
+            if cut || (truncated && finished.index == root_index) {
+                built["truncated"] = Value::Bool(true);
+            }
 
             if let Some(parent) = stack.last_mut() {
                 parent.built_calls.push(built);
