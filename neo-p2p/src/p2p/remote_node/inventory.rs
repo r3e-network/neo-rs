@@ -224,6 +224,20 @@ impl RemoteNode {
             .await
     }
 
+    /// Undo receipt deduplication when there will be no relay outcome to do so.
+    /// The pool, ledger, and sent-inventory history remain authoritative.
+    fn forget_unaccepted_transaction(&mut self, hash: UInt256) {
+        self.known_hashes.remove(&hash);
+        if let Err(error) = self.system.task_manager().forget_hash(hash) {
+            warn!(
+                target: "neo",
+                %hash,
+                %error,
+                "failed to release transaction hash after local ingress failure"
+            );
+        }
+    }
+
     pub(super) async fn on_transaction(
         &mut self,
         transaction: Transaction,
@@ -293,8 +307,14 @@ impl RemoteNode {
                 verdict = ?verdict,
                 "transaction dropped at P2P ingress before preverification"
             );
-            if verdict == VerifyResult::PolicyFail {
-                self.record_fault(PeerFault::InvalidTransaction).await;
+            match verdict {
+                // A witness cooldown covers only one encoding. The same ID
+                // can arrive with a different witness, or after a release.
+                VerifyResult::UnableToVerify | VerifyResult::LocalFailure => {
+                    self.forget_unaccepted_transaction(hash);
+                }
+                VerifyResult::PolicyFail => self.record_fault(PeerFault::InvalidTransaction).await,
+                _ => {}
             }
             return Ok(());
         }
@@ -304,17 +324,7 @@ impl RemoteNode {
             .enqueue_preverify(transaction, true, Some(self_ref.relay_reply()))
             .await
         {
-            // The transaction was not accepted by the preverification worker. Remove
-            // both deduplication records so a later announcement can be retried.
-            self.known_hashes.remove(&hash);
-            if let Err(forget_error) = self.system.task_manager().forget_hash(hash) {
-                warn!(
-                    target: "neo",
-                    %hash,
-                    error = %forget_error,
-                    "failed to forget transaction hash after preverification enqueue failure"
-                );
-            }
+            self.forget_unaccepted_transaction(hash);
             warn!(
                 target: "neo",
                 %hash,

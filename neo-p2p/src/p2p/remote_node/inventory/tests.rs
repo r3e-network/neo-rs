@@ -56,22 +56,30 @@ mod remote_node_backpressure_and_dedup {
     };
     use crate::p2p::ports::{PersistCompleted, PersistFailed, RelayReply};
     use crate::p2p::{
-        ChannelsConfig, ContainsTransactionType, InventoryType, LocalNode, P2PContext,
+        ChannelsConfig, ContainsTransactionType, InventoryType, LocalNode, P2PContext, PeerRef,
+        TaskManagerCommand, allocate_peer_id,
     };
     use async_trait::async_trait;
-    use neo_primitives::{UInt160, UInt256};
+    use neo_primitives::{UInt160, UInt256, VerifyResult, WitnessScope};
+    use neo_protocol::payloads::{Signer, Witness};
     use neo_protocol::protocol_settings::ProtocolSettings;
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
 
     #[derive(Debug, Default)]
     struct StubP2PContext {
         blocks_by_hash: HashMap<UInt256, Block>,
         blocks_by_index: HashMap<u32, UInt256>,
         mempool_txs: HashMap<UInt256, Transaction>,
+        ledger_hash: Option<UInt256>,
+        tasks: Option<TaskManagerHandle>,
+        ingress: Option<(Transaction, VerifyResult)>,
+        submitted: AtomicUsize,
     }
 
     #[async_trait]
@@ -85,8 +93,8 @@ mod remote_node_backpressure_and_dedup {
         fn contains_block(&self, hash: &UInt256) -> bool {
             self.blocks_by_hash.contains_key(hash)
         }
-        fn contains_ledger_transaction(&self, _hash: &UInt256) -> bool {
-            false
+        fn contains_ledger_transaction(&self, hash: &UInt256) -> bool {
+            self.ledger_hash.as_ref() == Some(hash)
         }
         fn subscribe_persist_completed(
             &self,
@@ -120,7 +128,7 @@ mod remote_node_backpressure_and_dedup {
             unimplemented!()
         }
         fn task_manager(&self) -> TaskManagerHandle {
-            unimplemented!()
+            self.tasks.clone().expect("task manager fixture")
         }
         fn mempool_capacity(&self) -> usize {
             100
@@ -159,6 +167,8 @@ mod remote_node_backpressure_and_dedup {
         fn contains_transaction(&self, hash: &UInt256) -> ContainsTransactionType {
             if self.mempool_txs.contains_key(hash) {
                 ContainsTransactionType::ExistsInPool
+            } else if self.contains_ledger_transaction(hash) {
+                ContainsTransactionType::ExistsInLedger
             } else {
                 ContainsTransactionType::NotExist
             }
@@ -169,6 +179,11 @@ mod remote_node_backpressure_and_dedup {
         fn is_recently_rejected(&self, _hash: &UInt256) -> bool {
             false
         }
+        fn precheck_transaction_ingress(&self, tx: &Transaction) -> Option<VerifyResult> {
+            let (blocked, verdict) = self.ingress.as_ref()?;
+            (blocked.hash() == tx.hash() && blocked.witnesses() == tx.witnesses())
+                .then_some(*verdict)
+        }
         fn mempool_transaction_hashes(&self) -> Vec<UInt256> {
             self.mempool_txs.keys().copied().collect()
         }
@@ -178,6 +193,7 @@ mod remote_node_backpressure_and_dedup {
             _relay: bool,
             _reply: Option<RelayReply>,
         ) -> Result<(), String> {
+            self.submitted.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
     }
@@ -207,6 +223,113 @@ mod remote_node_backpressure_and_dedup {
             false,
         );
         Some((node, peer))
+    }
+
+    #[tokio::test]
+    async fn local_ingress_timeout_releases_both_hash_records_for_a_new_witness() {
+        for verdict in [VerifyResult::UnableToVerify, VerifyResult::LocalFailure] {
+            let mut held = Transaction::new();
+            held.set_valid_until_block(42);
+            held.set_signers(vec![Signer::new(UInt160::zero(), WitnessScope::NONE)]);
+            held.set_script(vec![0x11]);
+            held.set_witnesses(vec![Witness::empty()]);
+            let mut replacement = held.clone();
+            replacement.set_witnesses(vec![Witness::new_with_scripts(vec![0x11], vec![0x11])]);
+            let hash = held.hash();
+            assert_eq!(replacement.hash(), hash);
+            let (commands, mut rx) = mpsc::channel(8);
+            let ctx = Arc::new(StubP2PContext {
+                tasks: Some(TaskManagerHandle::new(commands)),
+                ingress: Some((held.clone(), verdict)),
+                ..Default::default()
+            });
+            let (mut node, _socket) = build_test_remote_node(ctx.clone()).await.expect("loopback");
+            let peer = PeerRef::new(allocate_peer_id(), mpsc::channel(1).0, mpsc::channel(1).0);
+            let ip = node.endpoint.ip();
+            let tracker = node.local_node.reputation_tracker();
+            let before = tracker.get_reputation(ip).await.score;
+            let inv = InvPayload::create(InventoryType::Transaction, &[hash]);
+            node.on_inv(&inv, &peer);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(TaskManagerCommand::NewTasks { .. })
+            ));
+            node.on_transaction(held, &peer).await.unwrap();
+            assert!(
+                matches!(rx.try_recv(), Ok(TaskManagerCommand::InventoryCompleted { hash: h, .. }) if h == hash)
+            );
+            assert_eq!(ctx.submitted.load(Ordering::Relaxed), 0);
+            assert_eq!(tracker.get_reputation(ip).await.score, before);
+            assert!(!node.stop_requested);
+            assert!(
+                !node.should_skip_inventory(&hash),
+                "{verdict:?} blocked another witness on the same connection"
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(TaskManagerCommand::ForgetHash { hash: h }) if h == hash)
+            );
+
+            node.on_inv(&inv, &peer);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(TaskManagerCommand::NewTasks { .. })
+            ));
+            node.on_transaction(replacement.clone(), &peer)
+                .await
+                .unwrap();
+            node.on_transaction(replacement, &peer).await.unwrap();
+            assert_eq!(ctx.submitted.load(Ordering::Relaxed), 1);
+            assert!(node.should_skip_inventory(&hash));
+            assert!(
+                matches!(rx.try_recv(), Ok(TaskManagerCommand::InventoryCompleted { hash: h, .. }) if h == hash)
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn local_ingress_timeout_keeps_known_pool_ledger_and_policy_records() {
+        for known in [
+            ContainsTransactionType::ExistsInPool,
+            ContainsTransactionType::ExistsInLedger,
+            ContainsTransactionType::NotExist,
+        ] {
+            let tx = Transaction::new();
+            let hash = tx.hash();
+            let (commands, mut rx) = mpsc::channel(4);
+            let verdict = if known == ContainsTransactionType::NotExist {
+                VerifyResult::PolicyFail
+            } else {
+                VerifyResult::UnableToVerify
+            };
+            let mut ctx = StubP2PContext {
+                tasks: Some(TaskManagerHandle::new(commands)),
+                ingress: Some((tx.clone(), verdict)),
+                ..Default::default()
+            };
+            if known == ContainsTransactionType::ExistsInPool {
+                ctx.mempool_txs.insert(hash, tx.clone());
+            } else if known == ContainsTransactionType::ExistsInLedger {
+                ctx.ledger_hash = Some(hash);
+            }
+            let ctx = Arc::new(ctx);
+            let (mut node, _socket) = build_test_remote_node(ctx.clone()).await.expect("loopback");
+            let peer = PeerRef::new(allocate_peer_id(), mpsc::channel(1).0, mpsc::channel(1).0);
+            let ip = node.endpoint.ip();
+            let tracker = node.local_node.reputation_tracker();
+            let before = tracker.get_reputation(ip).await.score;
+            node.on_transaction(tx, &peer).await.unwrap();
+            assert!(node.should_skip_inventory(&hash));
+            assert_eq!(ctx.submitted.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                tracker.get_reputation(ip).await.score < before,
+                verdict == VerifyResult::PolicyFail
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(TaskManagerCommand::InventoryCompleted { hash: h, .. }) if h == hash)
+            );
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
