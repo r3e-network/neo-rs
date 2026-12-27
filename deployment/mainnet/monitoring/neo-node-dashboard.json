@@ -46,7 +46,7 @@
       "id": 3,
       "type": "stat",
       "title": "Sync lag",
-      "description": "Headers seen minus blocks persisted. /healthz answers 503 above 300.",
+      "description": "Blocks behind observed headers. The default readiness check fails above 300 blocks.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
       "fieldConfig": {
@@ -58,21 +58,21 @@
             "steps": [
               { "color": "green", "value": null },
               { "color": "orange", "value": 10 },
-              { "color": "red", "value": 300 }
+              { "color": "red", "value": 301 }
             ]
           }
         }
       },
       "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
       "targets": [
-        { "refId": "A", "expr": "neo_header_height - neo_block_height" }
+        { "refId": "A", "expr": "clamp_min(neo_header_height - neo_block_height, 0)" }
       ]
     },
     {
       "id": 4,
       "type": "stat",
       "title": "Peers",
-      "description": "Active P2P connections (neo_connections)",
+      "description": "Active P2P connections. Adjust thresholds to the network topology. Peer count alone cannot establish validator quorum.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
       "fieldConfig": {
@@ -106,25 +106,25 @@
         "tooltip": { "mode": "multi" }
       },
       "targets": [
-        { "refId": "A", "expr": "neo_header_height", "legendFormat": "headers" },
-        { "refId": "B", "expr": "neo_block_height", "legendFormat": "blocks" },
-        { "refId": "C", "expr": "neo_verified_height", "legendFormat": "verified" }
+        { "refId": "A", "expr": "neo_header_height", "legendFormat": "{{instance}} headers" },
+        { "refId": "B", "expr": "neo_block_height", "legendFormat": "{{instance}} blocks" },
+        { "refId": "C", "expr": "neo_verified_height", "legendFormat": "{{instance}} verified" }
       ]
     },
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Blocks per second",
-      "description": "Blocks persisted per second over a 5 minute window. MainNet targets one block every 15 s (0.067).",
+      "title": "Net height change (blocks/s, 5m)",
+      "description": "Net change in each node's reported height over five minutes, divided by 300. A negative value indicates a lower height than five minutes ago.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 8, "w": 10, "x": 14, "y": 4 },
-      "fieldConfig": { "defaults": { "unit": "pps", "min": 0 } },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 3 } },
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
         "tooltip": { "mode": "multi" }
       },
       "targets": [
-        { "refId": "A", "expr": "sum(increase(neo_block_height[5m])) / 300", "legendFormat": "blocks/s" }
+        { "refId": "A", "expr": "(neo_block_height - neo_block_height offset 5m) / 300", "legendFormat": "{{instance}}" }
       ]
     },
     {
@@ -139,7 +139,7 @@
         "tooltip": { "mode": "multi" }
       },
       "targets": [
-        { "refId": "A", "expr": "neo_connections", "legendFormat": "connections" }
+        { "refId": "A", "expr": "neo_connections", "legendFormat": "{{instance}} connections" }
       ]
     },
     {

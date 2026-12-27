@@ -39,8 +39,8 @@ monitoring/
 ├── .env.example
 ├── prometheus/
 │   ├── prometheus.yml          # scrapes host.docker.internal:9090
-│   └── alerts/                 # 15 rules in three groups
-│       ├── neo-blockchain.yml  # sync, peers, mempool, fast path
+│   └── alerts/                 # rules grouped by subsystem
+│       ├── neo-blockchain.yml  # sync, dBFT recovery, peers, mempool, fast path
 │       ├── neo-performance.yml # MPT stages, native hooks, speculation
 │       └── neo-resources.yml   # host CPU/memory, chain data volume
 ├── alertmanager/
@@ -61,16 +61,24 @@ monitoring/
 - `alertmanager-webhook` is not started by this stack. Add a service with that
   name that relays to your chat, pager or ticketing tool, or edit
   `alertmanager/alertmanager.yml`.
-- `HighHeaderLag` (300 blocks) mirrors the node's readiness limit; change both
-  together if you tune either.
+- `BlockSyncStalled` fires when a reachable node reports a height at or below
+  its height ten minutes earlier for five consecutive minutes. Compare with
+  another node and check for a recent restore. Grafana shows the net change
+  per second over five minutes for each node. The 15-second scrape interval
+  is independent of the network's block interval.
+- `HighHeaderLag` applies above 300 blocks, the default readiness limit.
+  Adjust the rule and panel thresholds if you change the limit.
+- `NoPeers` and `LowPeerCount` warn about zero and fewer than three P2P
+  connections respectively. Adjust them for your topology. A single-validator
+  private network can run without peers. Check validator participation
+  separately to assess quorum.
 - `neo_mpt_*` and `neo_native_hook_*` panels and rules need
   `[execution] profiling = true` in the node profile.
 
 ## Checks
 
-`neo-node/src/metrics/tests.rs` fails when a dashboard or rule queries a metric
-the node does not export, when a bind mount source is missing, or when the
-dashboards do not reference the provisioned datasource. Run them with:
+Run the tests in `neo-node/src/ops/metrics/tests/` to check exported metric
+names, bind mount sources and the Grafana datasource.
 
 ```bash
 cargo test -p neo-node --features full metrics::tests

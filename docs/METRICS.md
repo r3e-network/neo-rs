@@ -25,7 +25,7 @@ Related settings:
 |---------|---------|---------|
 | `--health-bind` / `NEO_HEALTH_BIND` | `127.0.0.1` | Bind address (must be an IP literal) |
 | `[telemetry.metrics] port` | `9090` | Port when the section does not set one |
-| `--health-max-header-lag` / `NEO_HEALTH_MAX_HEADER_LAG` | `300` | Header lag at which readiness fails; `0` disables the check |
+| `--health-max-header-lag` / `NEO_HEALTH_MAX_HEADER_LAG` | `300` | Maximum permitted header lag in blocks. `0` disables the check |
 
 When the flag and the profile name different sockets, both listeners open: a
 container can keep its health check on a private port while a scraper reaches
@@ -110,12 +110,12 @@ cannot. Readiness alone does not establish a network quorum.
 | `neo_node_role_worker_running` | gauge | Local Oracle or state validator worker running, only when sampled at that height |
 | `neo_node_role_required_signatures` | gauge | Threshold for the sampled designation, including other members |
 | `neo_node_role_pending` | gauge | Pending local Oracle responses or state roots when reported by a current worker sample |
-| `neo_block_height` | gauge | Highest block persisted |
+| `neo_block_height` | gauge | Current local persisted block height. It can fall after a restore |
 | `neo_header_height` | gauge | Highest header seen |
 | `neo_verified_height` | gauge | Reserved for a verified-height tracker. Remains zero when uncollected |
 | `neo_mempool_verified` | gauge | Verified transactions in the mempool |
 | `neo_mempool_unverified` | gauge | Unverified transactions in the mempool |
-| `neo_connections` | gauge | Active P2P connections |
+| `neo_connections` | gauge | Active P2P connections. This count alone cannot establish validator quorum |
 | `neo_timeouts_total` | counter | P2P timeouts since process start |
 | `neo_storage_free_bytes` | gauge | Free space on the volume holding the configured storage path |
 | `neo_storage_total_bytes` | gauge | Size of that volume |
@@ -276,15 +276,20 @@ rather than summing them.
 ## Useful queries
 
 ```promql
-# Sync lag in blocks (same value `/healthz` reports as `lag`)
-neo_header_height - neo_block_height
+# Header lag in blocks, floored at zero as in /healthz
+clamp_min(neo_header_height - neo_block_height, 0)
 
-# Blocks persisted per minute
-rate(neo_block_height[5m]) * 60
+# Net change in local block height per minute over five minutes
+(neo_block_height - neo_block_height offset 5m) / 5
 
 # Share of wall-clock time per MPT stage (profiling must be on)
 rate(neo_mpt_stage_seconds_total[5m])
 ```
+
+Compare each node with its own earlier sample. Both samples must be available.
+A negative result means the node reports a lower height. Counter functions such
+as `rate` or `increase` would treat a drop as a reset. During catch-up, local
+height can advance faster than the network produces blocks.
 
 ## Guards
 

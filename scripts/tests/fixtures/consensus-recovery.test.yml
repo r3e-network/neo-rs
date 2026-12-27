@@ -4,6 +4,40 @@ rule_files: [alerts.yml]
 evaluation_interval: 15s
 
 tests:
+  - name: Compare height gauges per online target across a restart
+    interval: 15s
+    input_series:
+      - {series: 'neo_block_height{job="neo-node",instance="moving"}', values: '10+1x62'}
+      - {series: 'up{job="neo-node",instance="moving"}', values: '1x62'}
+      - {series: 'neo_block_height{job="neo-node",instance="flat",service="neo-node"}', values: '42x60 43x1'}
+      - {series: 'up{job="neo-node",instance="flat",service="neo-node"}', values: '1x62'}
+      # At 10m this node drops from 439 to 345, then catches up after 15m.
+      - {series: 'neo_block_height{job="neo-node",instance="rewound"}', values: '400+1x39 345x20 500x1'}
+      - {series: 'up{job="neo-node",instance="rewound"}', values: '1x62'}
+      - {series: 'neo_block_height{job="neo-node",instance="offline"}', values: '50x59 _ _ _'}
+      - {series: 'up{job="neo-node",instance="offline"}', values: '1x59 0x2'}
+    alert_rule_test:
+      - {alertname: BlockSyncStalled, eval_time: 14m30s, exp_alerts: []}
+      - alertname: BlockSyncStalled
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels: {job: neo-node, instance: flat, service: neo-node, severity: critical, component: blockchain}
+            exp_annotations:
+              summary: "No net progress in local block height"
+              description: "For five minutes, flat has reported a height at or below its height ten minutes earlier."
+              runbook: "Compare heights with another node on this network. Check the block interval, peers, recent restarts and storage or verification errors."
+          - exp_labels: {job: neo-node, instance: rewound, severity: critical, component: blockchain}
+            exp_annotations:
+              summary: "No net progress in local block height"
+              description: "For five minutes, rewound has reported a height at or below its height ten minutes earlier."
+              runbook: "Compare heights with another node on this network. Check the block interval, peers, recent restarts and storage or verification errors."
+      - {alertname: BlockSyncStalled, eval_time: 15m30s, exp_alerts: []}
+    promql_expr_test:
+      - expr: (neo_block_height - neo_block_height offset 5m) / 300 < 0
+        eval_time: 10m
+        exp_samples:
+          - {labels: '{job="neo-node",instance="rewound"}', value: -0.25}
+
   - name: Monitor overdue heartbeats even with automatic recovery disabled
     interval: 15s
     input_series:

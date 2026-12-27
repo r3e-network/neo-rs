@@ -20,15 +20,16 @@ groups:
           runbook: "1. Check the node process. 2. curl http://127.0.0.1:9090/live on the host. 3. On Linux, see the note on host.docker.internal in monitoring/docker-compose.yml."
 
       - alert: BlockSyncStalled
-        expr: increase(neo_block_height[10m]) == 0
+        # Compare the same node's gauge. A counter function would treat a drop as a reset.
+        expr: (neo_block_height <= neo_block_height offset 10m) and (up == 1)
         for: 5m
         labels:
           severity: critical
           component: blockchain
         annotations:
-          summary: "No block persisted for 10 minutes"
-          description: "{{ $labels.instance }} has not persisted a block for 10 minutes; the network produces one every 15 seconds."
-          runbook: "Check neo_connections, then the node log for storage or verification errors."
+          summary: "No net progress in local block height"
+          description: "For five minutes, {{ $labels.instance }} has reported a height at or below its height ten minutes earlier."
+          runbook: "Compare heights with another node on this network. Check the block interval, peers, recent restarts and storage or verification errors."
 
       - alert: HighHeaderLag
         expr: neo_header_height - neo_block_height > 300
@@ -38,7 +39,7 @@ groups:
           component: blockchain
         annotations:
           summary: "Block persistence is more than 300 blocks behind the headers"
-          description: "{{ $labels.instance }} lags the headers by {{ $value }} blocks; /healthz answers 503 at this point."
+          description: "{{ $labels.instance }} lags the headers by {{ $value }} blocks. This exceeds the default readiness limit of 300."
           runbook: "Expected while importing a snapshot. Otherwise look at the MPT stage and native hook shares on the Latency dashboard."
 
       - alert: MempoolSaturation
@@ -107,8 +108,8 @@ groups:
           component: network
         annotations:
           summary: "No connected peers"
-          description: "{{ $labels.instance }} has no P2P connections. The node is isolated."
-          runbook: "1. Check that the P2P port is reachable from outside. 2. Review seed nodes and firewall rules."
+          description: "{{ $labels.instance }} reports no P2P connections."
+          runbook: "Check expected peers, configured seeds and P2P reachability. A single-validator private network can run without peers."
 
       - alert: LowPeerCount
         expr: neo_connections < 3
@@ -119,7 +120,7 @@ groups:
         annotations:
           summary: "Fewer than 3 peers for 10 minutes"
           description: "{{ $labels.instance }} is connected to {{ $value }} peers."
-          runbook: "Check network connectivity; a node below the consensus quorum cannot validate what it receives."
+          runbook: "Check expected peers and the initial dBFT sync threshold. Peer count alone cannot establish validator quorum."
 
       - alert: P2PTimeoutsHigh
         expr: rate(neo_timeouts_total[5m]) > 1
