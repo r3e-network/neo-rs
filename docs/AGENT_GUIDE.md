@@ -282,6 +282,10 @@ print(status["network_magic"], status["current_height"], status["reason"])
 
 先核对 `network_magic` 与预期部署，再比较连续样本的 `current_height`、`tip_hash`、`header_lag` 和 `sample_status`。若 `sample_status` 为 `unavailable`、`stale` 或 `height_changed`，等下一轮采样。`null` 不能当作零票、空交易池或角色落选。`fast_sync=true` 或区块头尚未追平时先排查同步。`reason` 可用于分类，`next_check` 供管理员阅读。
 
+`neo_get_node_status` 和 `neo_get_consensus_status` 的新鲜样本可包含 `consensus_recovery`。监控脚本会在 `node` 和启用的 `consensus` 下分别保留该对象。`enabled` 指看门狗的自动处置开关。结合 `heartbeat_age_ms`、`height_age_ms`、`last_action` 和 `retry_in_ms` 区分同伴断开、停高、任务无响应和退避。`peer_retries`、`recovery_requests`、`restarts` 只统计本进程的补连、成功排队的恢复请求和共识任务重启。出现 `exhausted` 时请转人工核实。缺少该对象时不能推断运行正常。参见[共识值守](NODE_ROLES.md#consensus-recovery)。
+
+`neo_get_mempool` 的 `counts.witness_bans` 给出本机当前隔离的见证版本数。超时本身不能证明无效或恶意。Agent 的读写令牌都不能列举、延长或解除这些隔离。遇到重复超时，先核对链上结果和节点负载，再请管理员从[见证超时列表](admin-console.md#witness-timeouts)复核。
+
 升级交接后，用 `neo_get_upgrade_status` 核对运行版本 `version`、上次升级时间 `last_upgraded_at_ms` 和回滚时间 `last_rollback_at_ms`。`autoupgrade.result=staged` 仅说明已交接。`rollback_available=true` 表示记录中的备份文件存在，且记录的备份摘要与当前程序摘要不同。查询不校验文件内容或剩余空间。回滚成功后两份摘要可能相同，即使备份仍在也会返回 `false`。子进程未能启动时，Agent 和 Web 均无法用于恢复，请按[主机恢复步骤](UPGRADE_GUIDE.md#failed-swap)处理。
 
 `council` 节点通过 `role_status` 报告 `observer` 或 `committee_member`。两种状态都可以[只读核对委员会交易](#council-review)。人工审批见[委员会治理](COUNCIL.md)。

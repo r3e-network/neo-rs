@@ -292,7 +292,7 @@ neo-node upgrade rollback --upgrade-dir /srv/validator/manual --install-path /sr
 
 The Web console and Agent run in the serving child. If the child stays down, use the host. While online, the console's **Rollback candidate** and the `rollback_available` flag from `neo_get_upgrade_status` only indicate whether a backup file exists with a different recorded digest from the active binary. They do not verify the bytes, installation target or free space. After a successful rollback the flag can be false even though the backup remains.
 
-1. **Identify the failed process.** Check the unit and supervisor journal before restarting. This example uses the generated user unit for `lab`. For a system unit omit `--user` and confirm the unit name. Generated units suppress automatic restart on exit **78**. Check the journal for a failed rollback or a configuration error in the restored child.
+1. **Identify the failed process.** Check the unit and supervisor journal before restarting. This example uses the generated user unit for `lab`. For a system unit omit `--user` and confirm the unit name. Generated units suppress automatic restart on exit **78**. Check the journal for a failed rollback, a configuration error or exhausted restart attempts. The supervisor returns 78 when its ordinary crash budget runs out or three dBFT timeouts have already triggered child restarts in 15 minutes. Read the original child status and verify the previous signer has stopped before considering another start.
 
    ```bash
    unit=neo-rs-lab.service
@@ -324,6 +324,7 @@ The Web console and Agent run in the serving child. If the child stays down, use
 ## Consensus validator upgrade checklist
 
 - A four-seat network needs three signatures. A seven-seat network needs five. Stop a rollout if any existing outage would leave fewer than the required signers. Follow [dBFT](https://developers.neo.org/docs/n3/foundation/consensus/dbft) and the network's activation schedule. Use a staged plan early enough to be operational **before** the applicable hard fork.
-- `neo-rs` persists its dBFT signing watermark durably with `fsync` (`NCON v1`) before broadcasting any `PrepareRequest` / `PrepareResponse` / `Commit`.
+- Preserve the signing journal and the dBFT recovery database separately. The `NCON` record encodes the consensus context. It cannot replace the signer's double-sign history. An outgoing Commit requires a durable, matching recovery record. If persistence fails for a finalized block, the node retries that same record with backoff while the height and view remain current.
+- The local `.lease` lock permits restart on the same path after the old process exits and a valid journal can be replayed. It cannot fence a second path, machine or legacy binary. An incompatible or unknown `.lock`, a missing initialized journal or an active owner requires investigation. Preserve both the journal and any marker files. Never delete a lock in a startup script or copy a live lease to another host. See [offline recovery](DEPLOYMENT.md#restore-from-backup).
 - Never run two validator processes with the same consensus signing key simultaneously (disable any external auto-restart watchdog before switching hosts).
 - To prepare before maintenance, use a future [scheduled height](#scheduled) or an [unwatched manual directory](#manual). Stagger the validators. For a manual restart, wait for a committed block outside your primary proposal slot. Verify `getversion`, `getblockcount` and `getconnectioncount` on return and confirm consensus participation before moving on.

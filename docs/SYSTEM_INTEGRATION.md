@@ -80,9 +80,10 @@ neo-node service plan --name node --system --user neo --work-dir /var/lib/neo --
 
 - Linux 用户单元位于 `$XDG_CONFIG_HOME/systemd/user` 或 `~/.config/systemd/user`，需要可用的用户级 systemd。用户级 `--boot` 随用户管理器启动。启停请求会排队，稍后再查状态。普通 N3 使用 `Type=notify`，私网和 NeoFS 使用 `Type=simple`。生成器只给未使用内置监督器的普通 N3 开启固定看门狗。
 - 使用 `--supervise` 或 `--autoupgrade` 原地换代时，监督器继续运行。systemd 收到 `Applying node upgrade` 后，只有子进程报告就绪才会显示 `Node running`。此时运行的可能是回滚后的旧版。请核对实际版本、健康端口的 `/readyz` 和区块进度。排空时主动停止服务会取消本次换代。若是手工计划，请在下次启动前用 `upgrade status --json` 检查尚未执行的计划和目标版本。
-- 内置崩溃重试上限仅对当前监督进程有效。生成的 systemd 单元遇到主进程退出码 `78` 时不会自动重启。若换代后服务停在 `failed`，先查该单元的日志，区分启动配置错误与自动回滚失败。子进程停机时 Web 和 Agent 也会离线，按[主机恢复步骤](UPGRADE_GUIDE.md#failed-swap)核对原安装路径、升级目录和磁盘空间。
+- 监督进程使用 `--supervise` 时，普通启动失败和崩溃默认最多重启 10 次，`--max-crash-restarts` 应放在 `run` 之前。配置预检只运行一次。dBFT 任务卡死的进程重启还有独立上限，详见[共识值守](NODE_ROLES.md#consensus-recovery)。生成的 systemd 单元遇到主进程退出码 `78` 时不会自动重启。若服务停在 `failed`，先查该单元的日志，区分重试次数耗尽、启动配置错误与自动回滚失败。子进程停机时 Web 和 Agent 也会离线，按[主机恢复步骤](UPGRADE_GUIDE.md#failed-swap)核对原安装路径、升级目录和磁盘空间。
 - 现有[手工 systemd 模板](../deployment/systemd/neo-node.service)叫 `neo-node.service`，由管理员用 systemd 单独维护。它要求 `/var/lib/neo` 已就绪，并限制可写路径。原生 CLI 不接管该模板。迁移前核对旧服务的路径、凭据与资源限制，避免重复启动。
-- macOS 用户级用 LaunchAgent，系统级用 LaunchDaemon。`--boot` 配置加载时启动和异常退出后重启。未设置时不配置自动保活，可用 `service start` 按需运行。只指定 `--boot` 而未加 `--start` 时，安装后可能显示 `not_loaded`。
+- macOS 用户级用 LaunchAgent，系统级用 LaunchDaemon。`--boot` 配置加载时启动。启用内置监督或自动升级时，launchd 仅在监督进程崩溃时重启，正常返回 78 会停下。未启用监督时，自动重启沿用 `SuccessfulExit=false`。未设置 `--boot` 时不配置自动保活，可用 `service start` 按需运行。只指定 `--boot` 而未加 `--start` 时，安装后可能显示 `not_loaded`。
+- Compose 示例给节点预留 180 秒清理时间。Kubernetes 示例另给首次导入留出 12 小时启动时间。自定义排空或超长导入时相应调整。`unless-stopped` 和 StatefulSet 的 `Always` 仍可在进程返回 78 后重启容器。叠加内置监督前先核对外层重启和告警策略，维护或切换主机前务必暂停原实例。
 
 ### Windows
 
@@ -94,10 +95,10 @@ neo-node service plan --name node --work-dir C:\ProgramData\neo-rs --boot -- run
 
 SCM 的 `pid` 是服务宿主进程号。宿主启动节点子进程后即报告 `running`，用节点的 `/readyz` 确认就绪。若需要 Web 或 Agent，在上例 `--` 后的节点参数末尾按需添加 `--web --admin-token-file web.token` 或 `--agent --agent-token-file read.token`，先让 `LocalService` 可以读取相应文件。
 
-也可用 [PowerShell 脚本](../deployment/windows/install-service.ps1)。它只传入 `run`、配置、存储和健康端口参数，不能启用 Web 或 Agent。默认程序路径为 `C:\Program Files\neo-rs\neo-node.exe`，工作目录默认取配置文件的父目录。个人安装脚本 `install.ps1` 默认把程序放在 `$HOME\.neo-rs\bin`，配置示例放在 `$HOME\.neo-rs\config`。个人安装或从解压目录试用时，请在预览命令中显式指定 `-BinaryPath`、`-ConfigPath` 和 `-StoragePath`，并确认服务账户有相应权限。脚本中的相对路径按调用时的目录转成绝对路径。按需设置 `-ServiceName`、`-BinaryPath`、`-ConfigPath`、`-StoragePath`、`-HealthPort` 和 `-WorkDir`。在含 `deployment` 的目录执行以下任一条命令，只预览计划。
+也可用 [PowerShell 脚本](../deployment/windows/install-service.ps1)。它默认传入 `run`、配置、存储和健康端口参数。可加 `-Supervise` 传入 `--supervise`，该开关默认关闭。脚本不能启用 Web 或 Agent。默认程序路径为 `C:\Program Files\neo-rs\neo-node.exe`，工作目录默认取配置文件的父目录。个人安装脚本 `install.ps1` 默认把程序放在 `$HOME\.neo-rs\bin`，配置示例放在 `$HOME\.neo-rs\config`。个人安装或从解压目录试用时，请在预览命令中显式指定 `-BinaryPath`、`-ConfigPath` 和 `-StoragePath`，并确认服务账户有相应权限。脚本中的相对路径按调用时的目录转成绝对路径。按需设置 `-ServiceName`、`-BinaryPath`、`-ConfigPath`、`-StoragePath`、`-HealthPort` 和 `-WorkDir`。在含 `deployment` 的目录执行以下任一条命令，只预览计划。
 
 ```powershell
-.\deployment\windows\install-service.ps1 -Action Plan
+.\deployment\windows\install-service.ps1 -Action Plan -Supervise
 .\deployment\windows\install-service.ps1 -Action Install -WhatIf
 ```
 

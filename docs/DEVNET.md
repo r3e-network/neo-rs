@@ -153,7 +153,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:49341/chain/lookup/0
 
 ## 重跑验收
 
-以下验收脚本与测试夹具仅随源码提供。在仓库根目录任选一条命令。需要 Rust、MDBX 的构建依赖和 Python 3.8 以上版本，无需安装 Python 第三方包。
+以下验收脚本与测试夹具仅随源码提供。在仓库根目录任选一条命令。需要 Rust、MDBX 的构建依赖和 Python 3.11 及以上版本，无需安装 Python 第三方包。
 
 ```powershell
 ./scripts/verify-local.ps1 roles
@@ -207,6 +207,13 @@ GitHub Actions 的 [Private network acceptance](../.github/workflows/private-net
 
 ### 与官方 C# 验证人共同出块
 
-另有可选的[跨客户端验收](../tools/parity-oracle/README.md#live-dbft-interoperability)。需要 .NET 10 和本地构建的 Neo v3.11.6 参考程序，不属于以上三个工作流分组。工具在临时目录创建全新的私网，四席只开两名 Rust 验证人与一名 C# 验证人，七席只开四名 Rust 验证人与一名 C# 验证人。每块都必须收到所有在线成员的签名。验收核对完整区块、主节点轮换、测试 GAS 转账执行结果与余额，结束时关闭进程并移除这次的测试目录。
+`recovery` 组另有两项真实进程演练。在 Linux 上需要支持 pidfd，在 Windows 上需要对自己启动的进程有查询和停止权限。使用独立临时网络和测试密钥，无需指定数据目录。单席演练会核对进程身份后中断测试子进程，检查重启次数、原链区块和签名水位。四席演练按 4、3、2、3、4 席在线的顺序停机和重入，验证只有两席时无法出块，恢复到三席后继续在同一条链上出块。`--prepared-minority` 要求确实观察到两份准备、零提交和两张换视图票。全量 `verify_roles.py` 也会运行恢复组，其他平台的进程中断测试可能跳过。
+
+```sh
+python3 -B scripts/test_consensus_recovery.py --binary target/release/neo-node --require-injection
+python3 -B scripts/test_consensus_quorum.py --binary target/release/neo-node --prepared-minority
+```
+
+另有可选的[跨客户端验收](../tools/parity-oracle/README.md#live-dbft-interoperability)。需要 .NET 10 和本地构建的 Neo v3.11.6 参考程序，不属于上述验收分组。工具在临时目录创建全新的私网，四席只开两名 Rust 验证人与一名 C# 验证人，七席只开四名 Rust 验证人与一名 C# 验证人。每块都必须收到所有在线成员的签名。验收核对完整区块、主节点轮换、测试 GAS 转账执行结果与余额，结束时关闭进程并移除这次的测试目录。
 
 普通验收只生成 v0 区块。给 C# 验收程序追加 `--iara` 可在临时链上用委员会多签安排升级。程序检查激活前一块、首个 v1 区块以及后续省略验证脚本的区块。重启一名 Rust 成员后，程序核对原有区块哈希，提交第二笔测试转账，并在所有在线成员比对交易结果和最终余额。这个选项只供混合共识验收程序使用。

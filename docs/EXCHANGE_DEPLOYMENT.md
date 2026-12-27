@@ -465,6 +465,8 @@ With `simulate=true` (the default), `System.Runtime.GasLeft` observes the transa
 
 `simulation.timed_out=true` means this node reached the local 200 ms execution deadline. The response retains `valid=false` and `simulation.vmstate="FAULT"`. Treat the VM trial as inconclusive and inspect the independent admission result. Check load and transaction expiry before a bounded retry. A contract can supply its own fault message, so use the typed flag to classify a timeout. Keep the signed transaction out of the broadcast queue while its preflight is unresolved.
 
+If the local witness cooldown matches the signed transaction, the node skips verification and simulation. For an unconfirmed transaction the preflight reports `verify_result="UnableToVerify"`, `reason="witness_timeout"`, `retry_after_ms`, `firewall_blocked=true` and `simulation=null`. The same cooldown in `sendrawtransaction` returns code `-500`. Decode `error.data` as a JSON **string** containing `verify_result`, `reason` and `retry_after_ms`. These fields are specific to this local delay. Check the transaction status first. A confirmed withdrawal takes precedence (`-501` on resubmission). If still unconfirmed, wait at least the indicated interval and recheck validity and expiry before retrying the same bytes. Do not create a replacement payment on a timeout. See [operator review](admin-console.md#witness-timeouts).
+
 Save the request body `{"tx":"<BASE64_SIGNED_TX>","simulate":true}` with the actual signed bytes in a private file named `withdrawal-preflight.json`.
 
 ```bash
