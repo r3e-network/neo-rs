@@ -122,7 +122,7 @@ impl AgentPool {
         };
         tool(
             LIST,
-            "Inspect local mempool counts, review flags, a bounded page and process-wide witness worker load. Held entries are outside the pool. Witness isolations expose only an active count.",
+            "Inspect local mempool counts, review flags, a bounded page and separate process-wide worker loads for witnesses and application simulations. Held entries are outside the pool. Witness isolations expose only an active count.",
             json!({"status":{"type":"string","enum":["all","verified","unverified","held","quarantined","attention"]},
             "q":{"type":"string","maxLength":66},"limit":{"type":"integer","minimum":1,"maximum":100},
             "offset":{"type":"integer","minimum":0}}),

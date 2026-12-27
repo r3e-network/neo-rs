@@ -2601,6 +2601,37 @@ for (const lang of ['zh','en']) {
     }
   });
 
+  test(lang+' simulation workers have an independent summary only after use',async()=>{
+    const ui=open('pool',lang), page=ui.module.pool(ui.root);
+    const idle={capacity:0,in_flight:0,overdue:0,oldest_overdue_ms:0,deferred_total:0};
+    const witness_workers={...idle,capacity:4,in_flight:1,deferred_total:3};
+    const trial=ui.element('#trial-info');
+    const sample=async trial_workers=>{
+      ui.replies.set('/mempool?status=all&q=&offset=0&limit=15',
+        {items:[],counts:{total:0},filtered:0,limit:15,offset:0,witness_workers,trial_workers});
+      await page.tick();
+      const summary=ui.element('#pool-info').textContent;
+      assert.match(summary,lang==='zh'?/本进程见证线程占用 1 \/ 4/:/Process witness workers in use 1 \/ 4/);
+      assert.doesNotMatch(summary,/37 ms|应用模拟|simulation workers/);
+    };
+    await sample({...idle,capacity:2,in_flight:2,overdue:1,oldest_overdue_ms:37,deferred_total:9});
+    assert.equal(trial.hidden,false);
+    assert.match(trial.textContent,lang==='zh'?/应用模拟线程占用 2 \/ 2/:/simulation workers in use 2 \/ 2/);
+    assert.match(trial.textContent,/37 ms/);
+    assert.match(trial.textContent,lang==='zh'?/累计暂缓模拟 9 次/:/Simulations deferred since start 9/);
+    await sample({...idle,capacity:2});
+    assert.match(trial.textContent,/0 \/ 2/);
+    assert.doesNotMatch(trial.textContent,/37 ms|暂缓|deferred/);
+    await sample({...idle,deferred_total:1});
+    assert.equal(trial.hidden,false);
+    assert.match(trial.textContent,lang==='zh'?/暂无应用模拟线程/:/No simulation workers/);
+    for (const absent of [idle,undefined,{...idle,in_flight:1}]) {
+      await sample(absent);
+      assert.equal(trial.hidden,true);
+      assert.equal(trial.textContent,'');
+    }
+  });
+
   test(lang+' witness timeouts stay separate from the pool and release only the selected record',async()=>{
     const ui=open('pool',lang), page=ui.module.pool(ui.root);
     const id='18446744073709551611', hash='0x'+'b'.repeat(64), digest='c'.repeat(64);

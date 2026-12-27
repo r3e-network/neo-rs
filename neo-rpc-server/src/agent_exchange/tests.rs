@@ -399,24 +399,28 @@ fn partial_receipts_and_oversized_ranges_never_look_like_complete_results() {
 
 #[test]
 fn preflight_retry_hints_reach_agents_without_a_fabricated_vm_outcome() {
-    for reason in [
-        "preflight_witness_timeout",
-        "preflight_simulation_timeout",
-        "witness_timeout",
+    for (reason, verify_result, retry) in [
+        ("preflight_witness_timeout", "UnableToVerify", 4000),
+        ("preflight_simulation_timeout", "Succeed", 4000),
+        ("preflight_witness_busy", "UnableToVerify", 250),
+        ("preflight_simulation_busy", "Succeed", 250),
+        ("witness_timeout", "UnableToVerify", 4000),
     ] {
         let blocked = reason == "witness_timeout";
         let result = output::finish(
             VALIDATE,
             1,
             json!({
-                "valid":false,"verify_result":"UnableToVerify",
+                "valid":false,"verify_result":verify_result,
                 "firewall_blocked":blocked, "firewall_reason":"private",
-                "reason":reason,"retry_after_ms":4000,"simulation":null
+                "reason":reason,"retry_after_ms":retry,"simulation":null
             }),
         )
         .unwrap();
         assert_eq!(result["reason"], reason);
-        assert_eq!(result["retry_after_ms"], 4000);
+        assert_eq!(result["retry_after_ms"], retry);
+        assert_eq!(result["verify_result"], verify_result);
+        assert_eq!(result["valid"], false);
         assert_eq!(result["firewall_blocked"], blocked);
         assert!(result["simulation"].is_null());
         assert!(result.get("firewall_reason").is_none());

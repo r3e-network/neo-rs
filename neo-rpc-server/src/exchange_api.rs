@@ -16,6 +16,7 @@ use crate::rpc_server::RpcServer;
 use crate::rpc_server_node::{WITNESS_TIMEOUT_REASON, witness_retry_after_ms};
 use neo_cryptography::{Hex, MerkleTree};
 use neo_execution::application_engine::{ApplicationEngine, FEE_FACTOR};
+use neo_execution::ledger::validation::transaction_workers::{TrialFailure, run_transaction_trial};
 use neo_execution::native::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_execution::native::trimmed_block::TrimmedBlock;
 use neo_execution::native::{ContractManagement, GasToken, NeoToken, PolicyContract};
@@ -1265,22 +1266,50 @@ fn resolve_status(
     Ok(result)
 }
 
-/// Execute a transaction on a disposable snapshot, without committing it.
-/// The caller checks the local firewall and owns the snapshot exclusively.
-/// Application code observes the signed fee budget, even when we cap VM work.
+type TrialResult = Result<(bool, Value), RpcError>;
+
+// The VM checks its own 200 ms deadline cooperatively. Give it a short
+// interval to return an explicit timeout fault. A late success, an unavailable
+// worker or no reply at all cannot approve a payment or a signing review.
+fn bounded_trial(
+    tx: &Transaction,
+    view: StoreCache,
+    trial: impl FnOnce(&Transaction, &StoreCache) -> TrialResult + Send + 'static,
+) -> Result<TrialResult, TrialFailure> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT;
+    let reply_limit = deadline + Duration::from_millis(10);
+    let (finished, result) = run_transaction_trial(tx, view, reply_limit, move |tx, view| {
+        let result = trial(tx, view);
+        (Instant::now(), result)
+    })?;
+    if finished >= deadline
+        && !matches!(&result, Ok((false, report)) if report["timed_out"] == true)
+    {
+        return Err(TrialFailure::TimedOut);
+    }
+    Ok(result)
+}
+
+/// Run an operator or Council preview on an owned, disposable snapshot.
+/// The caller checks the local firewall. Only a completed trial can be reviewed.
 pub(crate) fn simulate_application(
     tx: &Transaction,
-    store_cache: &StoreCache,
+    store_cache: StoreCache,
     settings: &neo_protocol::ProtocolSettings,
     work_limit: i64,
-) -> Result<(bool, Value), RpcError> {
-    simulate_application_with_timeout(
-        tx,
-        store_cache,
-        settings,
-        work_limit,
-        crate::session::DEFAULT_RPC_VM_TIMEOUT,
-    )
+) -> TrialResult {
+    let settings = settings.clone();
+    bounded_trial(tx, store_cache, move |tx, view| {
+        simulate_application_with_timeout(
+            tx,
+            view,
+            &settings,
+            work_limit,
+            crate::session::DEFAULT_RPC_VM_TIMEOUT,
+        )
+    })
+    .map_err(|_| internal_error("Application trial unavailable"))?
 }
 
 fn simulate_application_with_timeout(
@@ -1340,12 +1369,20 @@ pub(crate) fn validate_raw_transaction(
     params: &[Value],
 ) -> Result<Value, RpcError> {
     let settings = server.system_ref().settings();
+    let trial_settings = settings.clone();
+    let work_limit = server.settings().max_gas_invoke;
     validate_with(
         server,
         params,
         |check, snapshot| check.verify(snapshot.data_cache(), settings),
-        |tx, snapshot| {
-            simulate_application(tx, snapshot, settings, server.settings().max_gas_invoke)
+        move |tx, snapshot| {
+            simulate_application_with_timeout(
+                tx,
+                snapshot,
+                &trial_settings,
+                work_limit,
+                crate::session::DEFAULT_RPC_VM_TIMEOUT,
+            )
         },
     )
 }
@@ -1357,7 +1394,7 @@ fn validate_with(
         neo_system::mempool::memory_pool::TransactionPreflight<'_>,
         &StoreCache,
     ) -> VerifyResult,
-    trial: impl FnOnce(&Transaction, &StoreCache) -> Result<(bool, Value), RpcError>,
+    trial: impl FnOnce(&Transaction, &StoreCache) -> TrialResult + Send + 'static,
 ) -> Result<Value, RpcError> {
     let text = params
         .first()
@@ -1440,21 +1477,32 @@ fn validate_with(
     // An unresolved witness must never trigger an application VM run.
     // Only a real deadline can create a timeout record.
     let local_failure = verify_result == VerifyResult::LocalFailure;
+    let mut trial_failure = None;
     let simulation =
         if simulate && key.is_some() && delay.is_none() && !local_failure && !witness_busy {
-            Some(trial(&tx, &store_cache)?)
+            match bounded_trial(&tx, store_cache, trial) {
+                Ok(result) => Some(result?),
+                Err(TrialFailure::Unavailable) => {
+                    return Err(internal_error("Application trial view unavailable"));
+                }
+                Err(reason) => {
+                    trial_failure = Some(reason);
+                    None
+                }
+            }
         } else {
+            drop(store_cache);
             None
         };
-    drop(store_cache);
     if let Some(key) = key
         && delay.is_none()
     {
         let timeout = if local_failure {
             Some(preflight::Phase::Witness)
-        } else if simulation
-            .as_ref()
-            .is_some_and(|(_, result)| result["timed_out"] == true)
+        } else if trial_failure == Some(TrialFailure::TimedOut)
+            || simulation
+                .as_ref()
+                .is_some_and(|(_, result)| result["timed_out"] == true)
         {
             Some(preflight::Phase::Simulation)
         } else {
@@ -1469,6 +1517,7 @@ fn validate_with(
 
     let sim_ok = simulation.as_ref().is_none_or(|(halted, _)| *halted);
     let valid = firewall_match.is_none()
+        && trial_failure.is_none()
         && delay.is_none()
         && verify_result == VerifyResult::Succeed
         && sim_ok;
@@ -1503,9 +1552,13 @@ fn validate_with(
     } else if let Some(delay) = delay {
         response["reason"] = json!(delay.reason());
         response["retry_after_ms"] = json!(delay.retry_after_ms(std::time::Instant::now()));
-    } else if witness_busy {
+    } else if witness_busy || trial_failure == Some(TrialFailure::Busy) {
         // A scheduling hint only. No per-transaction cooldown on worker contention.
-        response["reason"] = json!("preflight_witness_busy");
+        response["reason"] = json!(if witness_busy {
+            "preflight_witness_busy"
+        } else {
+            "preflight_simulation_busy"
+        });
         response["retry_after_ms"] = json!(250);
     }
     Ok(response)
@@ -2154,15 +2207,16 @@ mod tests {
         let key = neo_wallets::KeyPair::from_private_key(&[7; 32]).unwrap();
         let tx = build_signed_transaction(system.settings(), &key, 8, 1_000_000);
         let params = [json!(Base64::encode(tx.to_bytes()))];
+        let settings = system.settings().clone();
         let initial = validate_with(
             &server,
             &params,
             |_, _| VerifyResult::Succeed,
-            |tx, store| {
+            move |tx, store| {
                 simulate_application_with_timeout(
                     tx,
                     store,
-                    system.settings(),
+                    &settings,
                     tx.system_fee(),
                     std::time::Duration::ZERO,
                 )
@@ -2222,6 +2276,110 @@ mod tests {
         assert!(confirmed.get("retry_after_ms").is_none());
         assert_eq!(system.tx_firewall().active_count(), 0);
         assert_eq!(system.mempool().lock().count(), 0);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_application_trial_cannot_approve_a_payment_or_clear_the_delay() {
+        use crate::test_support::{build_signed_transaction, test_system};
+        use std::time::{Duration, Instant};
+        let system = test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = neo_wallets::KeyPair::from_private_key(&[7; 32]).unwrap();
+        let tx = build_signed_transaction(system.settings(), &key, 60, 1_000_000);
+        let raw = json!(Base64::encode(tx.to_bytes()));
+        let (release, wait) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        let result = validate_with(
+            &server,
+            std::slice::from_ref(&raw),
+            |_, _| VerifyResult::Succeed,
+            move |_, _| {
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+                let _ = done.send(());
+                Ok((true, json!({"vmstate":"HALT","timed_out":false})))
+            },
+        )
+        .unwrap();
+        assert_eq!(result["valid"], false);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(result["reason"], "preflight_simulation_timeout");
+        assert_eq!(result["verify_result"], "Succeed");
+        assert!(result["simulation"].is_null());
+        assert_eq!(result["firewall_blocked"], false);
+        assert!((1..=5_000).contains(&result["retry_after_ms"].as_u64().unwrap()));
+        let skipped = validate_with(
+            &server,
+            &[raw.clone(), json!(false)],
+            |_, _| VerifyResult::Succeed,
+            |_, _| panic!("admission only"),
+        )
+        .unwrap();
+        assert_eq!(skipped["valid"], true);
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        let retry = validate_with(
+            &server,
+            &[raw],
+            |_, _| panic!("the late result must not clear the delay"),
+            |_, _| panic!("the late result must not trigger another trial"),
+        )
+        .unwrap();
+        assert_eq!(retry["reason"], "preflight_simulation_timeout");
+        assert_eq!(retry["valid"], false);
+        assert_eq!(system.tx_firewall().active_count(), 0);
+        assert_eq!(system.mempool().lock().count(), 0);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_application_trial_is_deferred_without_a_negative_cache_entry() {
+        use crate::test_support::{build_signed_transaction, test_system};
+        use std::time::Duration;
+        let system = test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = neo_wallets::KeyPair::from_private_key(&[7; 32]).unwrap();
+        let tx = build_signed_transaction(system.settings(), &key, 61, 1_000_000);
+        let params = [json!(Base64::encode(tx.to_bytes()))];
+        let (release, wait) = std::sync::mpsc::channel();
+        let (entered, pending) = std::sync::mpsc::channel();
+        let check = || {
+            validate_with(
+                &server,
+                &params,
+                |_, _| VerifyResult::Succeed,
+                |_, _| Ok((true, json!({"vmstate":"HALT","timed_out":false}))),
+            )
+            .unwrap()
+        };
+        let busy = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                validate_with(
+                    &server,
+                    &params,
+                    |_, _| VerifyResult::Succeed,
+                    move |_, _| {
+                        entered.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                        Ok((true, json!({"vmstate":"HALT","timed_out":false})))
+                    },
+                )
+                .unwrap()
+            });
+            pending.recv_timeout(Duration::from_secs(2)).unwrap();
+            let duplicate = check();
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap()["valid"], true);
+            duplicate
+        });
+        assert_eq!(busy["reason"], "preflight_simulation_busy");
+        assert_eq!(busy["retry_after_ms"], 250);
+        assert_eq!(busy["valid"], false);
+        assert!(busy["simulation"].is_null());
+        assert_eq!(busy["verify_result"], "Succeed");
+        assert_eq!(check()["valid"], true);
+        assert_eq!(system.tx_firewall().active_count(), 0);
         system.shutdown().await.unwrap();
     }
 

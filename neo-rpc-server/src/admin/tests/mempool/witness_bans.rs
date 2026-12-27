@@ -2,18 +2,20 @@ use super::*;
 use neo_system::mempool::tx_firewall::{WITNESS_BAN_TTL_MS, WitnessPhase};
 
 fn assert_worker_summary(page: &Value) {
-    // Other tests can use this process-wide pool concurrently. Assert the
+    // Other tests can use both process-wide pools concurrently. Assert the
     // public shape and relationships within one sample, not an idle process.
-    let workers = &page["witness_workers"];
-    assert_eq!(workers.as_object().unwrap().len(), 5);
-    let count = |field: &str| workers[field].as_u64().unwrap();
-    assert!(count("in_flight") <= count("capacity"));
-    assert!(count("overdue") <= count("in_flight"));
-    let oldest = count("oldest_overdue_ms");
-    if count("overdue") == 0 {
-        assert_eq!(oldest, 0);
+    for name in ["witness_workers", "trial_workers"] {
+        let workers = &page[name];
+        assert_eq!(workers.as_object().expect(name).len(), 5);
+        let count = |field: &str| workers[field].as_u64().unwrap();
+        assert!(count("in_flight") <= count("capacity"));
+        assert!(count("overdue") <= count("in_flight"));
+        let oldest = count("oldest_overdue_ms");
+        if count("overdue") == 0 {
+            assert_eq!(oldest, 0);
+        }
+        assert!(workers["deferred_total"].is_u64());
     }
-    assert!(workers["deferred_total"].is_u64());
 }
 
 #[tokio::test]

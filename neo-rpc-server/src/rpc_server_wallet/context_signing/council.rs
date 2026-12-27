@@ -173,12 +173,11 @@ impl CheckedCouncil {
         impact::annotate(&mut calls, cache, settings, height);
         let issuance = impact::issuance(&calls, cache, settings, height);
         let (ok, simulation) =
-            crate::exchange_api::simulate_application(tx, &snapshot, settings, max_gas)
+            crate::exchange_api::simulate_application(tx, snapshot, settings, max_gas)
                 .map_err(|_| "Council VM simulation unavailable")?;
         if !ok {
             return Err("Council call failed local VM simulation or its fee budget".into());
         }
-        drop(snapshot);
         let payload = ctx
             .verifiable
             .sign_data(network)
