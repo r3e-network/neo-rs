@@ -49,6 +49,64 @@ async fn timer_tick_triggers_change_view_broadcast() {
 }
 
 #[tokio::test]
+async fn retried_change_view_preserves_the_first_vote_for_recovery() {
+    // Validator 2 asks seats 3, 4 and 5 for recovery. With 3 and 4 offline,
+    // the fifth vote must be recoverable from validator 5's reply alone.
+    let (validators, keys) = create_validators_with_keys(7);
+    let (tx, mut events) = mpsc::channel(16);
+    let node = |index: u8| {
+        let mut service = ConsensusService::new(
+            0x4E454F,
+            validators.clone(),
+            Some(index),
+            keys[usize::from(index)].to_vec(),
+            tx.clone(),
+        );
+        service.start(1, 0, UInt256::zero(), 0).unwrap();
+        service
+    };
+    let mut broadcast = || loop {
+        if let ConsensusEvent::BroadcastMessage(payload) = events.try_recv().unwrap() {
+            break payload;
+        }
+    };
+
+    let mut responder = node(5);
+    let mut lagging = node(2);
+    for time in [1_000, 11_000] {
+        responder
+            .request_change_view(ChangeViewReason::Timeout, time)
+            .unwrap();
+        let vote = broadcast();
+        assert_eq!(vote.message_type, ConsensusMessageType::ChangeView);
+        assert_eq!(
+            vote.data,
+            ChangeViewMessage::new(1, 0, 5, time, ChangeViewReason::Timeout).serialize()
+        );
+    }
+    for index in [0, 1, 6] {
+        node(index)
+            .request_change_view(ChangeViewReason::Timeout, 11_100)
+            .unwrap();
+        responder.process_message(broadcast()).unwrap();
+    }
+    assert_eq!(responder.context().view_number, 0);
+    lagging
+        .request_change_view(ChangeViewReason::Timeout, 11_200)
+        .unwrap();
+    responder.process_message(broadcast()).unwrap();
+    assert_eq!(responder.context().view_number, 1);
+    assert_eq!(responder.context().last_change_views[&5].timestamp, 1_000);
+
+    lagging.request_recovery().unwrap();
+    responder.process_message(broadcast()).unwrap();
+    let recovery = broadcast();
+    assert_eq!(recovery.message_type, ConsensusMessageType::RecoveryMessage);
+    lagging.process_message(recovery).unwrap();
+    assert_eq!(lagging.context().view_number, 1);
+}
+
+#[tokio::test]
 async fn view_change_rotates_primary_by_view() {
     let network = 0x4E454F;
     let (tx, _rx) = mpsc::channel(100);
@@ -631,6 +689,13 @@ async fn tx_invalid_change_view_broadcasts_rejected_hashes_without_compact_invoc
     .expect("deserialize ChangeView");
     assert_eq!(parsed.reason, ChangeViewReason::TxInvalid);
     assert_eq!(parsed.rejected_hashes, vec![rejected_hash]);
+
+    // A retry without hashes cannot supply a compact witness for the first vote.
+    service
+        .request_change_view(ChangeViewReason::Timeout, 3_000)
+        .unwrap();
+    assert_eq!(service.context().last_change_view_timestamps[&1], 2_000);
+    assert!(!service.context().change_view_invocations.contains_key(&1));
 }
 
 #[tokio::test]

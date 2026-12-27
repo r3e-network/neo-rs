@@ -72,13 +72,24 @@ fn test_primary_index() {
 }
 
 #[test]
+fn empty_roster_still_requires_a_preparation_hash() {
+    let ctx = ConsensusContext::new(1, Vec::new(), None, None);
+    assert_eq!(ctx.m(), 0);
+    assert_eq!(ctx.count_preparations(), 0);
+    assert!(!ctx.has_enough_prepare_responses());
+    // The other two predicates only compare their counts with M.
+    assert_eq!(ctx.count_commits_for_current_view(), 0);
+    assert!(ctx.has_enough_commits());
+    assert_eq!(ctx.count_change_views(1), 0);
+    assert!(ctx.has_enough_change_views(1));
+}
+
+#[test]
 fn test_has_enough_responses() {
     let validators = create_test_validators(7);
     let mut ctx = ConsensusContext::new(0, validators, Some(0), None);
     let preparation_hash = UInt256::from_bytes(&[0x11; 32]).expect("hash");
     ctx.preparation_hash = Some(preparation_hash);
-
-    // Need M = 5 responses
     assert!(!ctx.has_enough_prepare_responses());
 
     ctx.prepare_request_received = true;
@@ -86,10 +97,12 @@ fn test_has_enough_responses() {
         ctx.prepare_responses.insert(idx, vec![idx]);
         ctx.prepare_response_hashes.insert(idx, preparation_hash);
     }
+    assert_eq!(ctx.count_preparations(), 4);
     assert!(!ctx.has_enough_prepare_responses()); // 4 < 5
 
     ctx.prepare_responses.insert(4, vec![4]);
     ctx.prepare_response_hashes.insert(4, preparation_hash);
+    assert_eq!(ctx.count_preparations(), 5);
     assert!(ctx.has_enough_prepare_responses()); // 5 >= 5
 }
 
@@ -99,14 +112,18 @@ fn mismatched_prepare_response_hashes_do_not_count_toward_quorum() {
     let mut ctx = ConsensusContext::new(0, validators, Some(1), None);
     let expected = UInt256::from_bytes(&[0x11; 32]).expect("hash");
     let other = UInt256::from_bytes(&[0x22; 32]).expect("hash");
-    ctx.preparation_hash = Some(expected);
-    ctx.prepare_request_received = true; // primary (0) implicit vote
-
     for idx in 1u8..=4 {
         ctx.prepare_responses.insert(idx, vec![idx]);
         ctx.prepare_response_hashes.insert(idx, other);
     }
+    // Responses can precede the proposal they refer to.
+    assert_eq!(ctx.count_preparations(), 0);
+    assert!(!ctx.has_enough_prepare_responses());
+
+    ctx.preparation_hash = Some(expected);
+    ctx.prepare_request_received = true; // primary (0) implicit vote
     // 1 (PrepareRequest) + 0 matching responses < M=5
+    assert_eq!(ctx.count_preparations(), 1);
     assert!(!ctx.has_enough_prepare_responses());
 
     ctx.prepare_response_hashes.insert(1, expected);
@@ -156,11 +173,55 @@ fn prepare_request_and_primary_response_do_not_double_count() {
         ctx.prepare_response_hashes.insert(idx, expected);
     }
     // primary once + backups 1..=3 = 4 < 5
+    assert_eq!(ctx.count_preparations(), 4);
     assert!(!ctx.has_enough_prepare_responses());
 
     ctx.prepare_responses.insert(4, vec![4]);
     ctx.prepare_response_hashes.insert(4, expected);
     assert!(ctx.has_enough_prepare_responses());
+}
+
+#[test]
+fn current_view_commit_count_excludes_pending_and_other_views() {
+    let mut ctx = ConsensusContext::new(1, create_test_validators(7), Some(0), None);
+    for index in 0..4 {
+        ctx.add_commit(index, 0, vec![index]).unwrap();
+    }
+    ctx.pending_commit_validators.insert(4);
+    ctx.add_commit(5, 1, vec![5]).unwrap();
+    assert_eq!(ctx.count_committed(), 6);
+    assert_eq!(ctx.count_commits_for_current_view(), 4);
+    assert!(!ctx.has_enough_commits());
+
+    ctx.add_commit(4, 0, vec![4]).unwrap();
+    assert_eq!(ctx.count_commits_for_current_view(), 5);
+    assert!(ctx.has_enough_commits());
+
+    ctx.reset_for_new_view(1, 1_000);
+    assert_eq!(ctx.count_committed(), 6);
+    // The stored future-view slot still awaits reconciliation with a proposal.
+    assert!(ctx.proposed_block_hash.is_none());
+    assert_eq!(ctx.count_commits_for_current_view(), 1);
+    assert!(!ctx.has_enough_commits());
+}
+
+#[test]
+fn change_view_count_uses_the_highest_target_per_validator() {
+    let mut ctx = ConsensusContext::new(1, create_test_validators(4), Some(0), None);
+    for (index, target) in [(0, 1), (1, 2), (2, 3), (2, 2)] {
+        ctx.add_change_view(index, target, ChangeViewReason::Timeout, 100)
+            .unwrap();
+    }
+    assert_eq!(ctx.count_change_views(1), 3);
+    assert!(ctx.has_enough_change_views(1));
+    ctx.reset_for_new_view(1, 200);
+    assert_eq!(ctx.count_change_views(2), 2);
+    assert!(!ctx.has_enough_change_views(2));
+    assert_eq!(ctx.count_change_views(3), 1);
+    ctx.add_change_view(0, 2, ChangeViewReason::Timeout, 300)
+        .unwrap();
+    assert_eq!(ctx.count_change_views(2), 3);
+    assert!(ctx.has_enough_change_views(2));
 }
 
 #[test]

@@ -52,9 +52,10 @@ impl ConsensusContext {
         })
     }
 
-    /// Returns true if we have enough prepare responses (M signatures)
+    /// Counts matching preparation votes, including the primary's request once.
+    /// Buffered responses count only after the preparation hash is known.
     #[must_use]
-    pub fn has_enough_prepare_responses(&self) -> bool {
+    pub fn count_preparations(&self) -> usize {
         // The primary holds exactly one preparation vote: its PrepareRequest
         // is the implicit vote, and an explicit PrepareResponse from the
         // primary occupies the same validator slot (R01 — a malicious primary
@@ -63,7 +64,7 @@ impl ConsensusContext {
         // A primary PrepareResponse with a divergent hash must not fill the
         // primary slot when PrepareRequest has not been verified locally.
         let Some(expected_hash) = self.preparation_hash else {
-            return false;
+            return 0;
         };
 
         let primary_index = self.primary_index();
@@ -80,9 +81,14 @@ impl ConsensusContext {
         // PrepareRequest always votes for `expected_hash` (it is the source of
         // that hash). Add it only when the primary is not already counted via
         // a matching PrepareResponse.
-        let count = matching_responses
-            + usize::from(self.prepare_request_received && !primary_match_in_responses);
-        count >= self.m()
+        matching_responses
+            + usize::from(self.prepare_request_received && !primary_match_in_responses)
+    }
+
+    /// A preparation quorum requires a known hash even when the roster is empty (M = 0).
+    #[must_use]
+    pub fn has_enough_prepare_responses(&self) -> bool {
+        self.preparation_hash.is_some() && self.count_preparations() >= self.m()
     }
 
     /// Returns true if this node has verified a proposal and may sign a
@@ -121,11 +127,12 @@ impl ConsensusContext {
             .is_some_and(|validators| validators.len() > self.f())
     }
 
-    /// Returns true if we have enough commits (M signatures)
+    /// Counts stored commits tagged with this view, excluding pending commits.
+    /// A commit retained from a future view still needs reconciliation once
+    /// the proposal hash for that view is known.
     #[must_use]
-    pub fn has_enough_commits(&self) -> bool {
-        let count = self
-            .commits
+    pub fn count_commits_for_current_view(&self) -> usize {
+        self.commits
             .keys()
             .filter(|idx| {
                 match self.commit_view_numbers.get(idx).copied() {
@@ -141,20 +148,29 @@ impl ConsensusContext {
                     }
                 }
             })
-            .count();
-        count >= self.m()
+            .count()
     }
 
-    /// Returns true if we have enough change view requests (M requests).
-    /// Matches C# `DBFTPlugin`'s `CheckExpectedView` logic: counts `NewViewNumber` >= requested view.
+    /// Returns true when the current view has at least M stored commits.
     #[must_use]
-    pub fn has_enough_change_views(&self, new_view: u8) -> bool {
-        let count = self
-            .change_views
+    pub fn has_enough_commits(&self) -> bool {
+        self.count_commits_for_current_view() >= self.m()
+    }
+
+    /// Counts validators whose latest requested view is at least `new_view`,
+    /// matching the C# `DBFTPlugin` check in `CheckExpectedView`.
+    #[must_use]
+    pub fn count_change_views(&self, new_view: u8) -> usize {
+        self.change_views
             .values()
             .filter(|(v, _)| *v >= new_view)
-            .count();
-        count >= self.m()
+            .count()
+    }
+
+    /// Returns true when at least M validators support the requested view.
+    #[must_use]
+    pub fn has_enough_change_views(&self, new_view: u8) -> bool {
+        self.count_change_views(new_view) >= self.m()
     }
 
     /// Gets the timeout duration for the current view.

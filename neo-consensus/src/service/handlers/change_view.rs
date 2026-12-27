@@ -237,6 +237,13 @@ impl ConsensusService {
             .then(|| invocation_script_from_signature(&payload.witness));
 
         self.broadcast(payload)?;
+        // A retry carries a fresh timestamp. add_change_view keeps the first
+        // vote for this target, so compact recovery must keep its witness too.
+        if let Some((recorded_view, _)) = self.context.change_views.get(&my_index)
+            && target_view <= *recorded_view
+        {
+            return Ok(());
+        }
         self.context
             .add_change_view(my_index, target_view, reason, timestamp)?;
         // RecoveryMessage compact ChangeView entries do not carry rejected_hashes,
