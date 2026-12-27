@@ -635,7 +635,8 @@ impl ConsensusActor {
             ) {
                 return Some(template);
             }
-            // Only a full, unfiltered prefix can be insensitive to tail churn.
+            // A full, unfiltered prefix survives tail churn only if the witnesses
+            // still match. Replacing them can leave the hash and order intact.
             if template.matches_meta_without_revision(
                 round,
                 quarantine_revision,
@@ -646,7 +647,12 @@ impl ConsensusActor {
                 .system
                 .mempool()
                 .lock()
-                .top_verified_hashes_match(&template.hashes)
+                .top_verified_transactions_match(&template.hashes, |hash, current| {
+                    template
+                        .transactions
+                        .get(hash)
+                        .is_some_and(|cached| cached.witnesses() == current.witnesses())
+                })
             {
                 template.verified_revision = verified_revision;
                 return Some(template);
