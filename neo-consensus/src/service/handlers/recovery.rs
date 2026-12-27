@@ -380,7 +380,31 @@ impl ConsensusService {
             return Ok(());
         }
 
-        let recovery = self.build_recovery_message()?;
+        let mut recovery = self.build_recovery_message()?;
+        // In a partition, the last member needed for quorum can return after
+        // the others voted to leave this view. A same-view RecoveryMessage
+        // carries no pending ChangeViews. Replaying the incomplete proposal
+        // would let the returning member commit alone while the others refuse
+        // its PrepareResponse. It could then no longer join the view change.
+        //
+        // Keep evidence for earlier view transitions. Defer only the partial
+        // preparations we no longer accept, with more than F independent
+        // ChangeViews and no sign of a commit. A single timeout is insufficient.
+        // Do not discard local votes, modify timers, or authorize a new view.
+        if request_payload.view_number == self.context.view_number
+            && self.context.not_accepting_payloads_due_to_view_changing()
+            && self
+                .context
+                .count_change_views(self.context.view_number.saturating_add(1))
+                > self.context.f()
+            && !self.context.has_enough_prepare_responses()
+            && self.context.commits.is_empty()
+            && self.pending_commits.is_empty()
+        {
+            recovery.prepare_request_message = None;
+            recovery.preparation_hash = None;
+            recovery.preparation_messages.clear();
+        }
         let payload =
             self.create_payload(ConsensusMessageType::RecoveryMessage, recovery.serialize())?;
         self.broadcast(payload)?;

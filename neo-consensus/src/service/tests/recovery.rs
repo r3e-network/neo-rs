@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 mod part_1;
 mod part_2;
+mod rejoin;
 
 pub(super) fn invocation_script(signature: &[u8]) -> Vec<u8> {
     let mut builder = ScriptBuilder::new();
