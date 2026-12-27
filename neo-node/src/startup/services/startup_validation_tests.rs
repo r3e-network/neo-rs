@@ -6,9 +6,11 @@ use neo_protocol::ProtocolSettings;
 use neo_wallets::Wallet as CoreWallet;
 use neo_wallets::{KeyPair, Nep6Wallet};
 
-fn dbft_settings(network: u32) -> Option<DbftSettings> {
+fn dbft_settings(root: &tempfile::TempDir, network: u32) -> Option<DbftSettings> {
     Some(DbftSettings {
-        recovery_logs: "ConsensusState".to_string(),
+        // The signer stores its durable watermark alongside the recovery
+        // directory even when auto_start is false.
+        recovery_logs: root.path().join("ConsensusState").display().to_string(),
         ignore_recovery_logs: false,
         auto_start: false,
         network,
@@ -47,7 +49,8 @@ fn wallet(settings: &ProtocolSettings, private_key: &[u8; 32]) -> Arc<Nep6Wallet
 async fn dbft_startup_rejects_missing_provider_wallet_and_network_mismatch() {
     let settings = ProtocolSettings::default();
     let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
-    let configured = dbft_settings(settings.network);
+    let root = tempfile::tempdir().unwrap();
+    let configured = dbft_settings(&root, settings.network);
 
     let error = maybe_enable_dbft_consensus(&configured, &settings, &system, None, None)
         .expect_err("missing provider must fail");
@@ -58,7 +61,7 @@ async fn dbft_startup_rejects_missing_provider_wallet_and_network_mismatch() {
         .expect_err("missing wallet must fail");
     assert!(error.to_string().contains("requires a loaded wallet"));
 
-    let mismatched = dbft_settings(settings.network.wrapping_add(1));
+    let mismatched = dbft_settings(&root, settings.network.wrapping_add(1));
     let error = maybe_enable_dbft_consensus(&mismatched, &settings, &system, None, None)
         .expect_err("network mismatch must fail before provider setup");
     assert!(error.to_string().contains("network mismatch"));
@@ -73,8 +76,9 @@ async fn dbft_startup_rejects_a_wallet_without_the_next_validator_key() {
     let provider = Arc::new(NodeWalletProvider::new());
     provider.set_wallet(Some(wallet(&settings, &[0x42; 32])));
 
+    let root = tempfile::tempdir().unwrap();
     let error = maybe_enable_dbft_consensus(
-        &dbft_settings(settings.network),
+        &dbft_settings(&root, settings.network),
         &settings,
         &system,
         Some(&provider),
@@ -99,14 +103,22 @@ async fn dbft_startup_accepts_the_next_validator_key_even_without_auto_start() {
     let provider = Arc::new(NodeWalletProvider::new());
     provider.set_wallet(Some(wallet));
 
+    let root = tempfile::tempdir().unwrap();
     maybe_enable_dbft_consensus(
-        &dbft_settings(settings.network),
+        &dbft_settings(&root, settings.network),
         &settings,
         &system,
         Some(&provider),
         None,
     )
     .expect("manual-start validator mode still requires and accepts signing authority");
+
+    let watermark = root.path().join(format!(
+        "consensus-watermark-{:08x}.jsonl",
+        settings.network
+    ));
+    assert!(watermark.is_file());
+    assert!(watermark.with_extension("jsonl.lease").is_file());
 
     system.shutdown().await.expect("shutdown");
 }

@@ -210,6 +210,8 @@ neofs-wallet.json
 /.wrangler/
 /Microsoft/
 /neo-node/consensus-watermark-*.jsonl
+/neo-node/consensus-watermark-*.jsonl.lease
+/neo-node/consensus-watermark-*.jsonl.lock
 
 # Local agent workflows and parity oracle build outputs
 /.agents/
