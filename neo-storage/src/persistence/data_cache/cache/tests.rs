@@ -640,6 +640,124 @@ fn pinned_contract_view_excludes_only_writes_to_the_requested_contract() {
     assert_eq!(live.data_cache().pinned_view_for_contract(-7), None);
 }
 
+fn check_detached_pinned_read(store: &dyn Store) {
+    use crate::persistence::StoreCache;
+
+    let key = StorageKey::create(-7, 1);
+    let write = |value| {
+        let mut writer = StoreCache::new_from_snapshot(store.snapshot());
+        writer.update(key.clone(), item(&[value]));
+        writer.try_commit().unwrap();
+    };
+    write(1);
+    let source = StoreCache::new_from_snapshot(store.snapshot());
+    let root = source.data_cache();
+    let view = root.immutable_backing_view().unwrap();
+    let generation = root.store_generation();
+    write(2);
+    let detached = root.detached_pinned_read().unwrap();
+    assert!(Arc::ptr_eq(
+        root.backing_snapshot().unwrap(),
+        detached.backing_snapshot().unwrap()
+    ));
+    assert!(!Arc::ptr_eq(&root.shared, &detached.shared));
+    assert_eq!(detached.store_generation(), generation);
+    assert!(detached.is_read_only());
+    assert!(!detached.config.track_reads_in_write_cache);
+    assert!(detached.hot_key_cache.is_none());
+    assert_eq!(
+        detached.try_update(key.clone(), item(&[9])),
+        Err(DataCacheError::ReadOnly)
+    );
+    assert_eq!(detached.commit_and_drain(), Err(DataCacheError::ReadOnly));
+
+    // Delay the first read until the source (including its local edit) is
+    // gone and the backing store has advanced again. No sleeps or live reads.
+    let (resume, wait) = std::sync::mpsc::channel();
+    let worker_key = key.clone();
+    let worker = std::thread::spawn(move || {
+        wait.recv().unwrap();
+        assert_eq!(detached.immutable_backing_view(), Some(view));
+        assert_eq!(detached.get(&worker_key), Some(item(&[1])));
+        assert_eq!(state_of(&detached, &worker_key), None);
+    });
+    root.update(key.clone(), item(&[8]));
+    assert!(root.detached_pinned_read().is_none());
+    drop(source);
+    write(3);
+    write(4);
+    let latest = store.snapshot();
+    assert_ne!(latest.pinned_rpc_view(), Some(view));
+    assert_eq!(latest.try_get_bytes(&key.to_array()), Some(vec![4]));
+    resume.send(()).unwrap();
+    worker.join().unwrap();
+
+    latest.release_read_pin();
+    let released = StoreCache::new_from_snapshot(latest);
+    assert!(released.data_cache().detached_pinned_read().is_none());
+}
+
+#[test]
+fn memory_detached_pinned_read_outlives_source() {
+    use crate::persistence::providers::MemoryStore;
+    check_detached_pinned_read(&MemoryStore::new());
+}
+
+#[test]
+#[cfg(feature = "mdbx")]
+fn mdbx_detached_pinned_read_outlives_source() {
+    use crate::persistence::providers::{MdbxConfig, MdbxStoreProvider};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = MdbxConfig::default().with_max_map_size(128 * 1024 * 1024);
+    config.storage.path = dir.path().to_path_buf();
+    let store = MdbxStoreProvider::new(config).open_mdbx_store("").unwrap();
+    check_detached_pinned_read(store.as_ref());
+}
+
+#[test]
+fn detached_pinned_read_rejects_live_observed_and_overlay_views() {
+    use crate::persistence::{StoreCache, providers::MemoryStore, write_store::WriteStore};
+
+    struct Observer;
+    impl StorageAccessObserver for Observer {
+        fn on_read(&self, _: &StorageKey, _: bool) {}
+        fn on_find(&self, _: Option<&StorageKey>, _: &[StorageKey]) {}
+        fn on_write(&self, _: &StorageKey) {}
+    }
+
+    let mut store = MemoryStore::new();
+    let empty = StoreCache::new_from_snapshot(store.snapshot());
+    assert!(empty.data_cache().detached_pinned_read().is_none());
+    let key = StorageKey::create(-7, 1);
+    store.put(key.to_array(), vec![1]).unwrap();
+    let current = StoreCache::new_from_snapshot(store.snapshot());
+    let root = current.data_cache();
+    assert!(root.detached_pinned_read().is_some());
+    assert!(root.clone_cache().detached_pinned_read().is_none());
+    assert!(root.fork_isolated().detached_pinned_read().is_none());
+    let mut dynamic = root.clone();
+    dynamic.set_generation_source(|| 1);
+    assert!(dynamic.detached_pinned_read().is_none());
+    let hooked = root.clone();
+    hooked.on_read(Arc::new(|_, _, _| {}));
+    assert!(hooked.detached_pinned_read().is_none());
+    let hooked = root.clone();
+    hooked.on_update(Arc::new(|_, _, _| {}));
+    assert!(hooked.detached_pinned_read().is_none());
+    root.set_access_observer(Some(Arc::new(Observer)));
+    assert!(root.detached_pinned_read().is_none());
+    root.set_access_observer(None);
+    root.set_state_reads_collector(Some(Arc::new(BlockStateReadsCollector::new())));
+    assert!(root.detached_pinned_read().is_none());
+    root.set_state_reads_collector(None);
+    assert!(root.detached_pinned_read().is_some());
+    root.delete(&key);
+    assert!(root.detached_pinned_read().is_none());
+    let live = StoreCache::new_from_store(Arc::new(store), true);
+    assert!(live.data_cache().detached_pinned_read().is_none());
+}
+
 fn check_committed_mirrors_do_not_alias_pinned_views(store: &dyn Store) {
     use crate::persistence::StoreCache;
 
@@ -672,6 +790,7 @@ fn check_committed_mirrors_do_not_alias_pinned_views(store: &dyn Store) {
         assert_eq!(cache.pinned_view_for_contract(-7), None);
         assert_eq!(cache.mvcc_epoch_for_contract(-7), None);
         assert_eq!(cache.mvcc_epoch(), None);
+        assert!(cache.detached_pinned_read().is_none());
         assert_eq!(cache.pinned_view_for_contract(-1), Some(view));
         let expected = vec![(key.clone(), item(&[2]))];
         for direction in [SeekDirection::Forward, SeekDirection::Backward] {

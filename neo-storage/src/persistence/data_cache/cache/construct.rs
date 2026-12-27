@@ -161,6 +161,44 @@ impl PersistenceDataCache {
         }
     }
 
+    /// Creates an independent read-only root for work that can outlive this cache.
+    /// Only a clean pinned snapshot without overlays, hooks or read observers
+    /// can be detached. The returned cache shares the snapshot's original pin.
+    ///
+    /// Keep the detached cache alive until the worker finishes. Dropping the
+    /// source is safe, but no holder may manually release the shared read pin
+    /// (including age-based release) while the worker can still read it.
+    #[must_use]
+    pub fn detached_pinned_read(&self) -> Option<Self> {
+        self.immutable_backing_view()?;
+        if self.isolated_fork
+            || self.commit_apply.is_some()
+            || self.generation_source.is_some()
+            || self.on_read.get().is_some()
+            || self.on_update.get().is_some()
+            || self.is_observing_reads()
+            || self.shared.overlay_mirrors_mask.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+
+        // A snapshot's state_generation() can already report the next commit.
+        // Keep the original cache's metadata without querying the live store.
+        let mut reader = Self::with_config(
+            true,
+            DataCacheConfig {
+                track_reads_in_write_cache: false,
+                enable_hot_key_cache: false,
+                ..self.config
+            },
+        );
+        reader.backing = Some(StoreBacking::Snapshot(Arc::clone(self.backing_snapshot()?)));
+        reader.set_snapshot_generation(self.store_generation());
+        reader.store_token = self.store_token;
+        reader.benefits_from_prewarm = self.benefits_from_prewarm;
+        Some(reader)
+    }
+
     pub(super) fn callbacks_mut(&mut self) -> &mut CallbackBacking {
         if !matches!(self.backing, Some(StoreBacking::Callbacks(_))) {
             self.backing = Some(StoreBacking::Callbacks(
