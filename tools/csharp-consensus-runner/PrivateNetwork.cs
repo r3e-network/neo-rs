@@ -12,12 +12,15 @@ using Neo.Wallets.NEP6;
 internal sealed class PrivateNetwork(string binary, int seats, CancellationToken timeout) : IAsyncDisposable
 {
     private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("neo-mixed-");
-    private readonly List<Process> members = [];
+    private readonly Dictionary<int, Process> members = [];
     private readonly HttpClient http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
     private string Member(int slot) => Path.Combine(root.FullName, "chain", $"node-{slot}");
 
     public int BasePort { get; private set; }
     public int RustCount => seats - (seats - 1) / 3 - 1;
+    public int[] RustSlots { get; private set; } = [];
+    public int CSharpSlot { get; private set; }
+    public int SpareSlot { get; private set; }
 
     private int FreePorts()
     {
@@ -59,11 +62,11 @@ internal sealed class PrivateNetwork(string binary, int seats, CancellationToken
         return Process.Start(info) ?? throw new IOException("Cannot start neo-node");
     }
 
-    public async Task<ProtocolSettings> Initialize()
+    public async Task<ProtocolSettings> Initialize(bool rejoin)
     {
         BasePort = FreePorts();
         using var init = Start(root.FullName, "devnet", "--nodes", seats.ToString(), "--directory", ".",
-            "--base-port", BasePort.ToString(), "--block-time-ms", "2500", "--init-only");
+            "--base-port", BasePort.ToString(), "--block-time-ms", rejoin ? "4000" : "2500", "--init-only");
         try { await init.WaitForExitAsync(timeout); }
         finally
         {
@@ -82,12 +85,23 @@ internal sealed class PrivateNetwork(string binary, int seats, CancellationToken
         if (magic is 0 or 0x334F_454E or 0x3554_334E || net.GetProperty("base_port").GetInt32() != BasePort ||
             committee.Length != seats || committee.Distinct().Count() != seats)
             throw new InvalidDataException("Unexpected private committee");
+        RustSlots = Enumerable.Range(1, RustCount).ToArray();
+        CSharpSlot = seats;
+        if (rejoin)
+        {
+            // H1 primaries in views 0, 1, 2 have indices 1, 0, N-1. Slot
+            // numbers name generated wallets, not their sorted dBFT indices.
+            var order = Enumerable.Range(1, seats).OrderBy(i => committee[i - 1]).ToArray();
+            CSharpSlot = order[1];
+            RustSlots = [order[0], .. order.Skip(2).Take(RustCount - 2), order[^1]];
+            SpareSlot = order[RustCount];
+        }
         return ProtocolSettings.Default with {
             Network = magic,
             MillisecondsPerBlock = net.GetProperty("block_time_ms").GetUInt32(),
             StandbyCommittee = committee,
             ValidatorsCount = seats,
-            SeedList = Enumerable.Range(1, RustCount).Select(i => $"127.0.0.1:{BasePort + i}").ToArray()
+            SeedList = RustSlots.Select(i => $"127.0.0.1:{BasePort + i}").ToArray()
         };
     }
 
@@ -104,10 +118,10 @@ internal sealed class PrivateNetwork(string binary, int seats, CancellationToken
     private Process Validator(int slot) => Start(Member(slot), "--devnet-member", "--config", "node.toml",
         "--wallet-password-file", "wallet.password", "--no-fast-sync");
 
-    public async Task StartRust(UInt256 genesis)
+    public async Task StartRust(UInt256 genesis, params int[] slots)
     {
-        for (var i = 1; i <= RustCount; i++) members.Add(Validator(i));
-        for (var i = 1; i <= RustCount; i++)
+        foreach (var i in slots) members.Add(i, Validator(i));
+        foreach (var i in slots)
         {
             await WaitForHeight(i, 0);
             if ((await Rpc(i, "getblockhash", 0)).GetString() != genesis.ToString())
@@ -115,21 +129,34 @@ internal sealed class PrivateNetwork(string binary, int seats, CancellationToken
         }
     }
 
+    public Task StopRust(int slot)
+    {
+        var process = members[slot];
+        members.Remove(slot);
+        return Stop(process);
+    }
+
     public async Task RestartLast(uint height, UInt256 hash)
     {
         await WaitForHeight(RustCount, height);
-        var last = members[^1];
-        members.RemoveAt(members.Count - 1);
-        await Stop(last);
-        members.Add(Validator(RustCount));
+        await StopRust(RustCount);
+        members.Add(RustCount, Validator(RustCount));
         await WaitForHeight(RustCount, 0);
         if ((await Rpc(RustCount, "getblockhash", height)).GetString() != hash.ToString())
             throw new InvalidDataException($"Restart lost block {height}");
     }
 
+    public async Task<JsonElement> Health(int slot)
+    {
+        if (members[slot].HasExited) throw new IOException($"node-{slot} exited before health sample");
+        using var response = await http.GetAsync($"http://127.0.0.1:{BasePort + 20 + slot}/healthz", timeout);
+        if (response.StatusCode != HttpStatusCode.ServiceUnavailable) response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<JsonElement>(timeout);
+    }
+
     public async Task<JsonElement> Rpc(int slot, string method, params object[] values)
     {
-        if (members[slot - 1].HasExited) throw new IOException($"node-{slot} exited before {method}");
+        if (members[slot].HasExited) throw new IOException($"node-{slot} exited before {method}");
         var req = new { jsonrpc = "2.0", method, @params = values, id = 1 };
         // The validator RPC listener requires an explicit Content-Length.
         using var body = new StringContent(JsonSerializer.Serialize(req), System.Text.Encoding.UTF8, "application/json");
@@ -171,7 +198,7 @@ internal sealed class PrivateNetwork(string binary, int seats, CancellationToken
     public async ValueTask DisposeAsync()
     {
         http.Dispose();
-        try { await Task.WhenAll(members.Select(Stop)); }
+        try { await Task.WhenAll(members.Values.Select(Stop)); }
         finally { root.Delete(recursive: true); }
     }
 }

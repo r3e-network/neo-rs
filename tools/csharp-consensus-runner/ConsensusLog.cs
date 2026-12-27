@@ -17,10 +17,14 @@ internal sealed class ConsensusLog : IDisposable
     private readonly Logger logger;
     private readonly List<(DateTime Time, string Summary, int Count)> recent = [];
 
-    public ConsensusLog()
+    public ConsensusLog(Rejoin? rejoin)
     {
         var fallback = Logs.RuntimeLogger;
-        logger = new LoggerConfiguration().WriteTo.Sink(new Sink(Record)).CreateLogger();
+        logger = new LoggerConfiguration().WriteTo.Sink(new Sink(entry =>
+        {
+            Record(entry);
+            rejoin?.ObservePlugin(entry);
+        })).CreateLogger();
         Logs.LoggerFactory = source => source == "Plugin_DBFTPlugin"
             ? logger : previous?.Invoke(source) ?? fallback;
     }

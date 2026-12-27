@@ -58,13 +58,13 @@ dotnet tools/csharp-consensus-runner/bin/Release/net10.0/csharp-consensus-runner
 dotnet tools/csharp-consensus-runner/bin/Release/net10.0/csharp-consensus-runner.dll target/release/neo-node 7
 ```
 
-For each of the first 8 or 14 blocks the runner verifies the actual
+In the default run, for each of the first 8 or 14 blocks the runner verifies the actual
 quorum signatures and compares the full block bytes at every Rust peer.
 Both clients must serve as primary. A GAS transfer signed by the temporary
 multisig must halt successfully, produce the expected transfer event on
 every Rust peer and leave the exact balance on both implementations.
 The recipient starts empty and receives no committee or primary rewards.
-The default run keeps version 0 headers. Both modes use a fixed validator
+The default run keeps version 0 headers. All three modes use a fixed validator
 set. The separate [Rust network tests](../../docs/DEVNET.md) exercise
 candidate turnover. Check the exit code after shutdown. Each run allows
 six minutes plus validator shutdown time.
@@ -77,7 +77,7 @@ the private network number and listening port. On failure it emits a bounded
 summary of the latest dBFT stages without rendering transaction payloads.
 Success is reported after shutdown.
 
-Exactly a quorum is online here, so every block needs the same signers.
+Exactly a quorum signs in the default run, so every block needs the same signers.
 With more members online, two validators can persist different valid sets
 of signatures for the same block. For that topology, verify the signatures
 on each copy and compare the block hash and all bytes outside the block
@@ -94,6 +94,23 @@ bytes served by each Rust validator. After a header omitting the script is
 persisted, the runner reopens one Rust validator on the same data and submits
 a second transfer. Both transfers must halt and the new balance must be
 24,690 smallest GAS units on every member.
+
+For recovery, append `--rejoin` to the four- or seven-seat command. This
+mode keeps the reference node's P2P service online and delays its dBFT
+plugin. A temporary Rust seat enables the first view change at height 1,
+then exits before the proposal. The remaining two or four Rust validators
+must report the proposal, one vote short of quorum, no commits and all
+their votes for view 2. Only then does C# start signing.
+
+The runner requires an accepted Rust recovery reply carrying the full
+change-of-view proof for view 1 without abandoned preparations or commits.
+It checks the reference plugin's own re-verification results and first
+commit at view 2 or later. It compares all 5 or 8 blocks including witnesses
+and checks the only transfer in block 1. This test does not restart the
+C# process. The separate `--iara` mode covers a Rust process restart.
+The manual [private network workflow](../../.github/workflows/private-network.yml)
+runs both `--rejoin` topologies in separate containers without external
+connectivity.
 
 ## Historical replay
 

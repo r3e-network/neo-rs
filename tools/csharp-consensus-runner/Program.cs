@@ -17,16 +17,17 @@ using Neo.SmartContract;
 using Neo.SmartContract.Native;
 using Neo.VM;
 
-if (args.Length is not (2 or 3) || (args.Length == 3 && args[2] != "--iara") ||
+if (args.Length is not (2 or 3) || (args.Length == 3 && args[2] is not ("--iara" or "--rejoin")) ||
     !File.Exists(args[0]) || !int.TryParse(args[1], out var seats) || seats is not (4 or 7))
 {
-    Console.Error.WriteLine("Usage: csharp-consensus-runner <path-to-neo-node> <4|7> [--iara]");
+    Console.Error.WriteLine("Usage: csharp-consensus-runner <path-to-neo-node> <4|7> [--iara|--rejoin]");
     return 2;
 }
 
 const int amount = 12_345;
 const uint delay = 4;
-var scheduleIara = args.Length == 3;
+var scheduleIara = args.Length == 3 && args[2] == "--iara";
+var rejoin = args.Length == 3 && args[2] == "--rejoin" ? new Rejoin(seats) : null;
 uint? activation = null;
 using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(6));
 Console.CancelKeyPress += (_, e) =>
@@ -35,7 +36,7 @@ Console.CancelKeyPress += (_, e) =>
     deadline.Cancel();
 };
 var timeout = deadline.Token;
-using var progress = new ConsensusLog();
+using var progress = new ConsensusLog(rejoin);
 try
 {
     // Only report success once every temporary validator has shut down.
@@ -58,9 +59,9 @@ catch (Exception ex)
 async Task<string> RunAsync()
 {
     await using var net = new PrivateNetwork(Path.GetFullPath(args[0]), seats, timeout);
-    var settings = await net.Initialize();
+    var settings = await net.Initialize(rejoin != null);
     var committee = settings.StandbyCommittee;
-    var live = Enumerable.Range(1, net.RustCount).Append(seats).ToArray();
+    var live = net.RustSlots.Append(net.CSharpSlot).ToArray();
     var active = live.Select(slot => committee[slot - 1]).Order().ToArray();
     var multisig = Contract.CreateMultiSigContract(live.Length, committee);
     // For seven members a committee majority is four signatures. The funded
@@ -76,7 +77,7 @@ async Task<string> RunAsync()
     }).Build();
     var dbft = new DBFTPlugin(new DbftSettings(config.GetSection("Dbft")));
     using var neo = new NeoSystem(settings);
-    var local = committee[^1];
+    var local = committee[net.CSharpSlot - 1];
 
     ECPoint[] validators;
     using (var view = neo.GetSnapshotCache())
@@ -94,26 +95,33 @@ async Task<string> RunAsync()
     }
     // Completing the mesh lets the Rust seats begin their first round. Do all
     // wallet work first so a slow key derivation cannot make C# join mid-view.
-    var wallet = net.Wallet(seats, settings);
+    var wallet = net.Wallet(net.CSharpSlot, settings);
     var payment = SignTransfer(0x12345678, scheduleIara);
     Transaction? afterRestart = null;
-    await net.StartRust(neo.GenesisBlock.Hash);
+    rejoin?.ObserveNetwork(neo, net, validators, payment.Hash);
+    await net.StartRust(neo.GenesisBlock.Hash, net.RustSlots);
     neo.StartNode(new ChannelsConfig {
-        Tcp = new IPEndPoint(IPAddress.Loopback, net.BasePort + seats),
+        Tcp = new IPEndPoint(IPAddress.Loopback, net.BasePort + net.CSharpSlot),
         MinDesiredConnections = net.RustCount, MaxConnections = 10, MaxConnectionsPerAddress = 10
     });
-    dbft.Start(wallet);
+    if (rejoin == null) dbft.Start(wallet);
     var node = await neo.LocalNode.Ask<LocalNode>(new LocalNode.GetInstance(), timeout);
     await ConnectValidators();
     await Submit(payment);
+    if (rejoin != null)
+    {
+        await rejoin.WaitForStall(neo, net, node, timeout);
+        dbft.Start(wallet);
+    }
     Console.WriteLine($"{net.RustCount} Rust + 1 C# (index {Array.IndexOf(validators, local)}) of {seats} seats. Genesis {neo.GenesisBlock.Hash}");
 
     var primaries = new HashSet<ECPoint>();
     var blocks = new List<Block>();
-    var target = (uint)(2 * seats) + (scheduleIara ? delay + 2 : 0);
+    var target = rejoin != null ? (uint)seats + 1 : (uint)(2 * seats) + (scheduleIara ? delay + 2 : 0);
     while (blocks.Count < target)
     {
         await Task.Delay(250, timeout);
+        rejoin?.CheckFirstCommit();
         ReadCommitted();
         if (activation is uint fork && blocks.Count > fork && afterRestart == null)
         {
@@ -158,7 +166,8 @@ async Task<string> RunAsync()
 
     // Keep dBFT alive until even the last Rust member has persisted the tail.
     // Compare full wire bytes because block hashes omit witnesses.
-    await Task.WhenAll(Enumerable.Range(1, net.RustCount).Select(CheckRust));
+    await Task.WhenAll(net.RustSlots.Select(CheckRust));
+    rejoin?.Verify(blocks);
     return $"Verified {target} blocks, every witness, application logs, balance {expectedBalance}";
 
     void ReadCommitted()
@@ -196,7 +205,7 @@ async Task<string> RunAsync()
     {
         // TCP actor counts include connections before Version and transient
         // duplicates. Require each expected validator's own announced endpoint.
-        var expected = Enumerable.Range(net.BasePort + 1, net.RustCount).ToArray();
+        var expected = net.RustSlots.Select(slot => net.BasePort + slot).ToArray();
         for (var poll = 0; ; poll++)
         {
             var connected = node.GetRemoteNodes()

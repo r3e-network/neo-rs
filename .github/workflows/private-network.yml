@@ -109,6 +109,63 @@ jobs:
             --mount "type=bind,src=$RUNNER_TEMP/private-network,dst=$BIN_DIR,readonly" \
             python:3.13-slim-trixie python3 -B scripts/verify_roles.py --prepared "$BIN_DIR" --group "$GROUP"
 
+  mixed:
+    name: Rust and C# dBFT rejoin (4 and 7 seats)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUNTIME: mcr.microsoft.com/dotnet/aspnet:10.0@sha256:482bca7e7729e4a3231f67968b91a9ae167943e8d9f1c9b3e8f4ec0216c3afeb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Build the reference plugin from the two v3.11.6 source trees.
+      - uses: actions/checkout@v4
+        with:
+          repository: neo-project/neo
+          ref: 475c814673e1067e52bd7e96c085e795c10dfe7c
+          path: neo-core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: neo-project/neo-node
+          ref: 8183b517e203f58645940976c8bf3ae4d8f52855
+          path: reference-node
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: private-network-programs
+          path: ${{ runner.temp }}/private-network
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build C# runner and prepare the isolated network
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build tools/parity-oracle/csharp-oracle -c Release \
+            --source https://api.nuget.org/v3/index.json \
+            -p:NeoCoreSrc="$PWD/neo-core" -p:NeoNodeSrc="$PWD/reference-node"
+          dotnet build tools/csharp-consensus-runner -c Release
+          chmod 755 "$RUNNER_TEMP/private-network/neo-node"
+          docker pull "$RUNTIME"
+      - name: Verify recovery evidence, full block bytes and one transfer per network
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          for n in 4 7; do
+            docker run --rm --init --pull=never --network none --cap-drop ALL \
+              --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+              --stop-signal=SIGINT --stop-timeout=150 --read-only \
+              --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=2g \
+              --env HOME=/tmp --workdir /tmp \
+              --mount "type=bind,src=$PWD/tools/csharp-consensus-runner/bin/Release/net10.0,dst=/runner,readonly" \
+              --mount "type=bind,src=$RUNNER_TEMP/private-network/neo-node,dst=/checks/neo-node,readonly" \
+              "$RUNTIME" dotnet /runner/csharp-consensus-runner.dll /checks/neo-node "$n" --rejoin
+          done
+
   neofs:
     name: Loopback acceptance (NeoFS v0.59.0)
     needs: build

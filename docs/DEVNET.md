@@ -193,27 +193,32 @@ python3 -B scripts/test_devnet_explorer.py target/release/neo-node --agent
 node --test scripts/test_admin_refresh.mjs scripts/test_explorer_refresh.mjs
 ```
 
-GitHub Actions 的 [Private network acceptance](../.github/workflows/private-network.yml) 只接受手动调度。先运行上述两组页面测试、Agent 监控脚本和发布计划的离线测试以及 Docker 入口参数检查，再编译两份程序并保留一天。随后在只允许回环通信的独立容器内并行验收以下三组，组内各私网按顺序运行。每项 N3 作业限时 15 分钟。测试只使用临时生成的身份，不读取线上密钥或上传测试数据。该流程不覆盖公共网络或真实模型。
+GitHub Actions 的 [Private network acceptance](../.github/workflows/private-network.yml) 只接受手动调度。先运行上述两组页面测试、Agent 监控脚本和发布计划的离线测试以及 Docker 入口参数检查，再编译两份程序并保留一天。随后在只允许回环通信的独立容器内并行验收以下四组，组内各私网按顺序运行。这四项作业各限时 15 分钟。测试只使用临时生成的身份，不读取线上密钥或上传测试数据。该流程不覆盖公共网络或真实模型。
 
-| 分组 | Rust 测试数 | 验收范围 |
+| 分组 | Rust 集成测试数 | 验收范围 |
 | --- | ---: | --- |
 | `network` | 3 | 单、四、七节点出块，委员会调整及恢复出块间隔，成员切换，独立候选人从单个锚点重连，浏览器分页及失败恢复 |
 | `roles` | 6 | 单席和四席候选人交接、Oracle 指定和回调、状态根签名与多签门槛 |
 | `operations` | 5 | 交易所重启与重播、Webhook 通知、交易审核、人工转账审批、多账户绑定、Agent、升级与独立服务开关 |
+| `recovery` | 0 | 两个 Python 驱动的 Rust 节点进程演练，覆盖单席自动拉起、四席失去法定人数及重入 |
 
-本地默认串行运行全部三组。单独复核时可运行 `python3 scripts/verify_roles.py --group network` 等命令。
+本地默认串行运行全部四组。单独复核时可运行 `python3 scripts/verify_roles.py --group network` 等命令。
 
 同一工作流还并行执行[独立的 NeoFS 存储验收](NODE_ROLES.md#neofs-storage)，限时 35 分钟。作业对照[官方 v0.59.0 发布清单](https://github.com/nspcc-dev/neofs-node/releases/expanded_assets/v0.59.0)中固定的四个 SHA-256 值核对程序，再在无外网的容器中创建临时 FS 链，分别测试不开管理入口的单节点、只开 Agent 的单节点，以及 Web 和 Agent 同时启用的双副本存储。
 
-### 与官方 C# 验证人共同出块
+### 自动拉起和共识恢复
 
-`recovery` 组另有两项真实进程演练。在 Linux 上需要支持 pidfd，在 Windows 上需要对自己启动的进程有查询和停止权限。使用独立临时网络和测试密钥，无需指定数据目录。单席演练会核对进程身份后中断测试子进程，检查重启次数、原链区块和签名水位。四席演练按 4、3、2、3、4 席在线的顺序停机和重入，验证只有两席时无法出块，恢复到三席后继续在同一条链上出块。`--prepared-minority` 要求确实观察到两份准备、零提交和两张换视图票。全量 `verify_roles.py` 也会运行恢复组，其他平台的进程中断测试可能跳过。
+`recovery` 组运行两项真实进程演练。在 Linux 上需要支持 pidfd，在 Windows 上需要对自己启动的进程有查询和停止权限。使用独立临时网络和测试密钥，无需指定数据目录。单席演练会核对进程身份后中断测试子进程，检查重启次数、原链区块和签名水位。四席演练按 4、3、2、3、4 席在线的顺序停机和重入，验证只有两席时无法出块，恢复到三席后继续在同一条链上出块。`--prepared-minority` 要求确实观察到两份准备、零提交和两张换视图票。全量 `verify_roles.py` 也会运行恢复组，其他平台的进程中断测试可能跳过。
 
 ```sh
 python3 -B scripts/test_consensus_recovery.py --binary target/release/neo-node --require-injection
 python3 -B scripts/test_consensus_quorum.py --binary target/release/neo-node --prepared-minority
 ```
 
+### 与官方 C# 验证人共同出块
+
 另有可选的[跨客户端验收](../tools/parity-oracle/README.md#live-dbft-interoperability)。需要 .NET 10 和本地构建的 Neo v3.11.6 参考程序，不属于上述验收分组。工具在临时目录创建全新的私网，四席只开两名 Rust 验证人与一名 C# 验证人，七席只开四名 Rust 验证人与一名 C# 验证人。每块都必须收到所有在线成员的签名。验收核对完整区块、主节点轮换、测试 GAS 转账执行结果与余额，结束时关闭进程并移除这次的测试目录。
 
-普通验收只生成 v0 区块。给 C# 验收程序追加 `--iara` 可在临时链上用委员会多签安排升级。程序检查激活前一块、首个 v1 区块以及后续省略验证脚本的区块。重启一名 Rust 成员后，程序核对原有区块哈希，提交第二笔测试转账，并在所有在线成员比对交易结果和最终余额。这个选项只供混合共识验收程序使用。
+手动工作流的独立 `mixed` 作业按顺序运行四席和七席 `--rejoin`，限时 30 分钟。它分别构建固定版本的参考实现，在禁用外部网络的容器里推迟启动 C# 共识插件，保留其 P2P 连接。Rust 成员先进入视图 1，再退出一席。剩余成员缺一票、没有提交，且都要求换视图。C# 恢复签名后必须复核 Rust 返回的换视图证据，首块只能在视图 2 或更高视图提交。随后核对四席链前 5 块和七席链前 8 块，确认第一笔转账只执行一次。本地 `verify_roles.py` 不依赖 .NET，也不会启动 `mixed` 作业。
+
+默认混合验收只生成 v0 区块。给 C# 验收程序追加 `--iara` 可在临时链上用委员会多签安排升级。程序检查激活前一块、首个 v1 区块以及后续省略验证脚本的区块。重启一名 Rust 成员后，程序核对原有区块哈希，提交第二笔测试转账，并在所有在线成员比对交易结果和最终余额。这个选项只供混合共识验收程序使用。
