@@ -412,6 +412,655 @@ fn write_both_balances(store: &Arc<dyn Store>, user: UInt160, asset: UInt160) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn reconciliation_checks_tracker_binding_in_the_balance_snapshot() {
+    let (server, store) = limited_balance_server();
+    let system = server.system();
+    let network = system.settings().network;
+    let genesis = system.genesis_block().hash();
+    let balances = || {
+        crate::exchange_api::get_batch_nep17_balances(
+            &server,
+            &[json!([UInt160::zero().to_string()])],
+        )
+        .unwrap()
+    };
+    let service = system
+        .get_service::<TokensTrackerService>()
+        .unwrap()
+        .unwrap();
+    service
+        .commit_external_deltas_at(Default::default(), 0)
+        .unwrap();
+    let legacy = balances();
+    assert_eq!(legacy["height_consistent"], true);
+    assert_eq!(legacy["tracker_binding_verified"], false);
+    assert_eq!(legacy["tracker_indexed_height"], 0);
+    assert_eq!(service.last_indexed_height(), Some(0));
+    let set_marker = |value: Vec<u8>| {
+        let mut snapshot = store.try_snapshot().unwrap();
+        let snapshot = Arc::get_mut(&mut snapshot).unwrap();
+        snapshot.put(vec![0xfd], value).unwrap();
+        snapshot.try_commit().unwrap();
+    };
+    for value in [vec![], vec![0; 39], vec![0; 41]] {
+        set_marker(value);
+        let report = balances();
+        assert_eq!(report["height_consistent"], false);
+        assert_eq!(report["tracker_binding_verified"], false);
+    }
+    for (magic, height, hash) in [
+        (network, 0_u32, UInt256::zero()),
+        (network ^ 1, 0, genesis),
+        (network, 1, genesis),
+    ] {
+        let mut value = magic.to_be_bytes().to_vec();
+        value.extend_from_slice(&height.to_be_bytes());
+        value.extend_from_slice(hash.as_byte_slice());
+        set_marker(value);
+        let report = balances();
+        assert_eq!(report["height_consistent"], false);
+        assert_eq!(report["tracker_binding_verified"], false);
+    }
+    service.reset_store_after_rollback().unwrap();
+    service
+        .commit_external_deltas_with_tip(Default::default(), 0, Some(genesis))
+        .unwrap();
+    let report = balances();
+    assert_eq!(report["height_consistent"], true);
+    assert_eq!(report["tracker_binding_verified"], true);
+    service
+        .commit_external_deltas_with_tip(Default::default(), 1, Some(UInt256::zero()))
+        .unwrap();
+    let ahead = balances();
+    assert_eq!(ahead["tracker_indexed_height"], 1);
+    assert_eq!(ahead["height_consistent"], false);
+    assert_eq!(ahead["tracker_binding_verified"], false);
+
+    // Move the ledger past the tracker and then publish the matching cursor.
+    let tip = UInt256::from_bytes(&[0x22; 32]).unwrap();
+    let ledger = neo_execution::native::LedgerContract::new();
+    let mut chain = system.context().store_snapshot_cache();
+    let (key, value) = ledger.encode_block_hash_entry(2, &tip);
+    chain.add(key, value);
+    ledger
+        .set_current_block_state(chain.data_cache(), &tip, 2)
+        .unwrap();
+    chain.try_commit().unwrap();
+    let behind = balances();
+    assert_eq!(behind["blockindex"], 2);
+    assert_eq!(behind["tracker_indexed_height"], 1);
+    assert_eq!(behind["height_consistent"], false);
+    assert_eq!(behind["tracker_binding_verified"], false);
+    service
+        .commit_external_deltas_with_tip(Default::default(), 2, Some(tip))
+        .unwrap();
+    let caught_up = balances();
+    assert_eq!(caught_up["height_consistent"], true);
+    assert_eq!(caught_up["tracker_binding_verified"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn reconciliation_reports_skipped_nep17_balances_even_at_the_bound_tip() {
+    let (server, store) = limited_balance_server();
+    let system = server.system();
+    let network = system.settings().network;
+    let hash = system.genesis_block().hash();
+    let balances = || {
+        crate::exchange_api::get_batch_nep17_balances(
+            &server,
+            &[json!([
+                UInt160::zero().to_string(),
+                UInt160::zero().to_string()
+            ])],
+        )
+        .unwrap()
+    };
+    for standard in ["NEP-17", "NEP-11"] {
+        let writer = TokensTrackerService::new(
+            TokensTrackerSettings {
+                network,
+                enabled_trackers: vec![standard.into()],
+                track_history: false,
+                ..Default::default()
+            },
+            store.clone(),
+        );
+        writer.reset_store_after_rollback().unwrap();
+        writer
+            .commit_external_deltas_with_tip(Default::default(), 0, Some(hash))
+            .unwrap();
+        let report = balances();
+        assert_eq!(report["height_consistent"], true);
+        assert_eq!(report["tracker_binding_verified"], true);
+        assert_eq!(report["accounts"].as_array().unwrap().len(), 2);
+        let missing = standard == "NEP-11";
+        assert_eq!(report["accounts"][0]["balances_complete"], !missing);
+        assert_eq!(report["accounts"][1]["balances_complete"], !missing);
+        assert_eq!(
+            report["nep17_balance_gap"],
+            if missing {
+                json!({"reason":"skipped","height":0})
+            } else {
+                Value::Null
+            }
+        );
+    }
+    let mut view = store.try_snapshot().unwrap();
+    let writer = Arc::get_mut(&mut view).unwrap();
+    writer.put(b"\xfeTCAP\x01".to_vec(), vec![0; 2]).unwrap();
+    writer.try_commit().unwrap();
+    drop(view);
+    let report = balances();
+    assert_eq!(
+        report["nep17_balance_gap"],
+        json!({"reason":"invalid_record"})
+    );
+    assert_eq!(report["accounts"][0]["balances_complete"], false);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn reconciliation_tracks_unresolved_nep17_balances_across_retries_and_ranges() {
+    use crate::tokens_tracker::{Tracker, trackers::tracker_base::TEST_RPC_TIMEOUT};
+    use neo_execution::ledger::ApplicationExecuted;
+    use neo_storage::persistence::DeltaRecordingStore;
+    use neo_vm::NotifyEventArgs;
+
+    let system = test_system();
+    let store = create_tracker_store();
+    attach_tokens_tracker(&system, store.clone(), vec!["NEP-17".into()], false);
+    let server = RpcServer::new(system.clone(), RpcServerConfig::default());
+    let token = |amount: i32| {
+        let mut script = ScriptBuilder::new();
+        script.emit_push_int(0);
+        script.emit_opcode(OpCode::RET);
+        let symbol = script.len() as i32;
+        script.emit_push_string("TEST");
+        script.emit_opcode(OpCode::RET);
+        let offset = script.len() as i32;
+        script.emit_opcode(OpCode::DROP);
+        script.emit_push_int(amount.into());
+        script.emit_opcode(OpCode::RET);
+        let mut contract = token_with_metadata(script, symbol);
+        contract.id += amount;
+        contract.manifest.supported_standards.push("NEP-17".into());
+        let owner =
+            ContractParameterDefinition::new("owner".into(), ContractParameterType::Hash160)
+                .unwrap();
+        contract.manifest.abi.methods.push(
+            ContractMethodDescriptor::new(
+                "balanceOf".into(),
+                vec![owner],
+                ContractParameterType::Integer,
+                offset,
+                true,
+            )
+            .unwrap(),
+        );
+        persist_contract(&system, &contract);
+        contract.hash
+    };
+    let (positive, cleared) = (token(7), token(0));
+    let [stale, missing, untouched] = [1, 2, 3].map(|byte| UInt160::from([byte; 20]));
+    write_tracker_entry(
+        &store,
+        Nep17Tracker::rpc_prefixes().0,
+        &Nep17BalanceKey::new(stale, cleared),
+        &TokenBalance {
+            balance: 42.into(),
+            last_updated_block: 0,
+        },
+    );
+    let event = |asset, account: UInt160| {
+        NotifyEventArgs::new_with_optional_container(
+            None,
+            asset,
+            "Transfer",
+            vec![
+                StackItem::null(),
+                StackItem::from_byte_string(account.to_bytes()),
+                StackItem::from_int(1),
+            ],
+        )
+    };
+    let block = system.genesis_block();
+    let view = system.context().store_snapshot_cache();
+    let persist = |db: Arc<dyn Store>, events| {
+        let mut tracker = Nep17Tracker::new(db, 100, false, system.clone());
+        let execution = ApplicationExecuted::new(
+            None,
+            TriggerType::PostPersist,
+            VMState::HALT,
+            None,
+            0,
+            Vec::new(),
+            events,
+            Vec::new(),
+        );
+        tracker.reset_batch();
+        tracker.on_persist(&block, view.data_cache(), &[execution]);
+        tracker.commit().unwrap();
+    };
+    let report = || {
+        crate::exchange_api::get_batch_nep17_balances(
+            &server,
+            &[json!([
+                stale.to_string(),
+                missing.to_string(),
+                untouched.to_string(),
+                stale.to_string()
+            ])],
+        )
+        .unwrap()
+    };
+
+    // Only index-time balanceOf fails. Metadata is available at read time.
+    let timeout = TEST_RPC_TIMEOUT.replace(std::time::Duration::ZERO);
+    persist(
+        store.clone(),
+        vec![
+            event(positive, stale),
+            event(positive, missing),
+            event(cleared, stale),
+        ],
+    );
+    TEST_RPC_TIMEOUT.set(timeout);
+    let first = report();
+    assert_eq!(first["height_consistent"], true);
+    assert_eq!(first["tracker_binding_verified"], true);
+    assert_eq!(first["nep17_balance_gap"], Value::Null);
+    assert_eq!(first["accounts"][0]["balance"][0]["amount"], "42");
+    assert_eq!(first["accounts"][1]["balance"], json!([]));
+    assert_eq!(first["accounts"][2]["balances_complete"], true);
+    for index in [0, 1, 3] {
+        assert_eq!(first["accounts"][index]["metadata_timed_out"], false);
+        assert_eq!(
+            first["accounts"][index]["balances_complete"], false,
+            "{first}"
+        );
+    }
+    let standard =
+        RpcServerTokensTracker::get_nep17_balances(&server, &[json!(stale.to_string())]).unwrap();
+    assert_eq!(standard["balance"], first["accounts"][0]["balance"]);
+    assert!(standard.get("balances_complete").is_none());
+
+    // Resolving one asset cannot clear a different unresolved asset on the same account.
+    persist(
+        store.clone(),
+        vec![event(positive, stale), event(positive, missing)],
+    );
+    let partial = report();
+    assert_eq!(partial["accounts"][0]["balances_complete"], false);
+    assert_eq!(partial["accounts"][1]["balances_complete"], true);
+    assert_eq!(partial["accounts"][1]["balance"][0]["amount"], "7");
+
+    // A fresh range worker sees neither the stale row nor the pending repair.
+    let delta = Arc::new(DeltaRecordingStore::new());
+    persist(delta.clone(), vec![event(cleared, stale)]);
+    let rows = delta.take_deltas();
+    assert_eq!(rows.values().filter(|row| row.is_none()).count(), 2);
+    system
+        .get_service::<TokensTrackerService>()
+        .unwrap()
+        .unwrap()
+        .commit_external_range(rows, Some(0), 0, Some(block.hash()))
+        .unwrap();
+    let repaired = report();
+    assert_eq!(repaired["height_consistent"], true);
+    assert_eq!(repaired["tracker_binding_verified"], true);
+    for index in [0, 1, 3] {
+        let account = &repaired["accounts"][index];
+        assert_eq!(account["balances_complete"], true, "{repaired}");
+        assert_eq!(account["balance"].as_array().unwrap().len(), 1);
+        assert_eq!(account["balance"][0]["amount"], "7");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn reconciliation_reports_only_ncsp_seeds_matching_the_pinned_chain() {
+    let (server, store) = limited_balance_server();
+    let system = server.system();
+    let network = system.settings().network;
+    let cutoff = UInt256::from([0x11; 32]);
+    let tip = UInt256::from([0x22; 32]);
+    let ledger = neo_execution::native::LedgerContract::new();
+    let mut chain = system.context().store_snapshot_cache();
+    for (height, hash) in [(1, cutoff), (2, tip)] {
+        let (key, value) = ledger.encode_block_hash_entry(height, &hash);
+        chain.add(key, value);
+    }
+    ledger
+        .set_current_block_state(chain.data_cache(), &tip, 2)
+        .unwrap();
+    chain.try_commit().unwrap();
+    let service = system
+        .get_service::<TokensTrackerService>()
+        .unwrap()
+        .unwrap();
+    service
+        .commit_external_deltas_with_tip(Default::default(), 2, Some(tip))
+        .unwrap();
+    let balances = || {
+        crate::exchange_api::get_batch_nep17_balances(
+            &server,
+            &[json!([UInt160::zero().to_string()])],
+        )
+        .unwrap()
+    };
+    let write = |bytes: Vec<u8>| {
+        let mut snapshot = store.try_snapshot().unwrap();
+        let snapshot = Arc::get_mut(&mut snapshot).unwrap();
+        snapshot.put(b"\xfeNCSP\x01".to_vec(), bytes).unwrap();
+        snapshot.try_commit().unwrap();
+    };
+    let marker = |network: u32, height: u32, hash: UInt256, hints: u64, verified: u64| {
+        let mut bytes = network.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(hash.as_byte_slice());
+        bytes.extend_from_slice(&hints.to_be_bytes());
+        bytes.extend_from_slice(&verified.to_be_bytes());
+        bytes
+    };
+    assert!(balances()["ncsp_balance_seed"].is_null());
+    for invalid in [
+        vec![0; 55],
+        vec![0; 57],
+        marker(network ^ 1, 1, cutoff, 0, 0),
+        marker(network, 0, system.genesis_block().hash(), 0, 0),
+        marker(network, 1, tip, 0, 0),
+        marker(network, 3, tip, 0, 0),
+        marker(network, 1, cutoff, 1, 2),
+        marker(network, 1, cutoff, 50_000_001, 0),
+    ] {
+        write(invalid);
+        let report = balances();
+        assert!(report["ncsp_balance_seed"].is_null());
+        assert_eq!(report["tracker_binding_verified"], true);
+        assert_eq!(report["height_consistent"], true);
+    }
+    for (hints, verified) in [(0, 0), (1, 0), (3, 1), (50_000_000, 0)] {
+        write(marker(network, 1, cutoff, hints, verified));
+        let report = balances();
+        assert_eq!(
+            report["ncsp_balance_seed"],
+            json!({
+                "cutoff_height": 1,
+                "cutoff_hash": cutoff.to_string(),
+                "holder_hints": hints,
+                "nep17_verified_rows": verified,
+            })
+        );
+        assert_eq!(report["accounts"][0]["balances_complete"], true);
+    }
+    // Replace the origin immediately after the tracker pins its read. Only
+    // the next request can see this change, even with the same cursor.
+    let mut next = store.try_snapshot().unwrap();
+    Arc::get_mut(&mut next)
+        .unwrap()
+        .delete(b"\xfeNCSP\x01".to_vec())
+        .unwrap();
+    let pending = parking_lot::Mutex::new(Some(next));
+    store.on_new_snapshot(Box::new(move |_, _| {
+        if let Some(mut snapshot) = pending.lock().take() {
+            Arc::get_mut(&mut snapshot).unwrap().try_commit().unwrap();
+        }
+    }));
+    assert_eq!(balances()["ncsp_balance_seed"]["holder_hints"], 50_000_000);
+    assert!(balances()["ncsp_balance_seed"].is_null());
+
+    write(marker(network, 1, cutoff, 0, 0));
+    let mut legacy = store.try_snapshot().unwrap();
+    let legacy = Arc::get_mut(&mut legacy).unwrap();
+    legacy.delete(vec![0xfd]).unwrap();
+    legacy.try_commit().unwrap();
+    let anonymous = balances();
+    assert_eq!(anonymous["height_consistent"], true);
+    assert_eq!(anonymous["tracker_binding_verified"], false);
+    assert!(anonymous["ncsp_balance_seed"].is_null());
+    service
+        .commit_external_deltas_with_tip(Default::default(), 2, Some(tip))
+        .unwrap();
+    assert!(balances()["ncsp_balance_seed"].is_null());
+    write(marker(network, 1, cutoff, 0, 0));
+    service
+        .commit_external_deltas_with_tip(Default::default(), 3, Some(tip))
+        .unwrap();
+    let ahead = balances();
+    assert_eq!(ahead["height_consistent"], false);
+    assert!(ahead["ncsp_balance_seed"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn tracker_metadata_timeout_allows_retry_on_the_same_snapshot() {
+    check_metadata_timeout(false);
+    check_metadata_timeout(true);
+}
+
+fn check_metadata_timeout(by_offset: bool) {
+    use crate::tokens_tracker::trackers::tracker_base::TEST_RPC_TIMEOUT;
+    let (server, store) = limited_balance_server();
+    let system = server.system();
+    if by_offset {
+        // Exercise the alternate native-hash path with a stored non-native ID.
+        let mut contract = clock_sensitive_token();
+        contract.hash = GasToken::contract_hash();
+        let mut chain = system.context().store_snapshot_cache();
+        stage_token_deployment(&BalanceContext::new(chain.data_cache()), &contract);
+        chain.try_commit().unwrap();
+    }
+    let user = UInt160::zero();
+    let second = UInt160::from([1; 20]);
+    let empty = UInt160::from([2; 20]);
+    for account in [user, second] {
+        write_tracker_entry(
+            &store,
+            Nep17Tracker::rpc_prefixes().0,
+            &Nep17BalanceKey::new(account, GasToken::contract_hash()),
+            &TokenBalance {
+                balance: BigInt::from(12345),
+                last_updated_block: 0,
+            },
+        );
+    }
+    system
+        .get_service::<TokensTrackerService>()
+        .unwrap()
+        .unwrap()
+        .commit_external_deltas_with_tip(Default::default(), 0, Some(system.genesis_block().hash()))
+        .unwrap();
+    let report = |server: &RpcServer| {
+        crate::exchange_api::get_batch_nep17_balances(
+            server,
+            &[json!([
+                user.to_string(),
+                second.to_string(),
+                empty.to_string(),
+                user.to_string()
+            ])],
+        )
+    };
+    let standard = |server: &RpcServer| {
+        RpcServerTokensTracker::get_nep17_balances(server, &[json!(user.to_string())])
+    };
+    let other = RpcServer::new(system.clone(), RpcServerConfig::default());
+    let timeout = TEST_RPC_TIMEOUT.replace(std::time::Duration::ZERO);
+    let first = report(&server);
+    let legacy = standard(&other);
+    TEST_RPC_TIMEOUT.set(timeout);
+
+    let first = first.unwrap();
+    assert_eq!(first["height_consistent"], true);
+    assert_eq!(first["tracker_binding_verified"], true);
+    for index in [0, 1, 3] {
+        let account = &first["accounts"][index];
+        assert_eq!(account["balances_complete"], false);
+        assert_eq!(account["metadata_timed_out"], true);
+        assert_eq!(account["balance"], json!([]));
+    }
+    assert_eq!(first["accounts"][2]["metadata_timed_out"], false);
+    assert_eq!(first["accounts"][2]["balances_complete"], true);
+    let legacy = legacy.unwrap();
+    assert_eq!(legacy["balance"], json!([]));
+    assert!(legacy.get("metadata_timed_out").is_none());
+    // Cross-check both cache writers and both readers without a new block.
+    let retry = report(&other).unwrap();
+    assert_eq!(retry["blockhash"], first["blockhash"]);
+    assert_eq!(retry["accounts"][0]["balances_complete"], true, "{retry}");
+    assert_eq!(retry["accounts"][0]["metadata_timed_out"], false);
+    assert_eq!(
+        retry["accounts"][0]["balance"][0]["symbol"],
+        if by_offset { "DYN" } else { "GAS" }
+    );
+    assert_eq!(retry["accounts"][0]["balance"][0]["amount"], "12345");
+    assert_eq!(standard(&server).unwrap()["balance"][0]["amount"], "12345");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn tracker_consistency_rejects_balance_rows_ahead_of_the_checkpoint() {
+    let (server, store) = limited_balance_server();
+    let system = server.system();
+    let service = system
+        .get_service::<TokensTrackerService>()
+        .unwrap()
+        .unwrap();
+    service
+        .commit_external_deltas_with_tip(Default::default(), 0, Some(system.genesis_block().hash()))
+        .unwrap();
+    let user = UInt160::zero();
+    let other = UInt160::from_bytes(&[1; 20]).unwrap();
+    let report = || {
+        crate::exchange_api::get_batch_nep17_balances(
+            &server,
+            &[json!([user.to_string(), other.to_string()])],
+        )
+        .unwrap()
+    };
+    let update = |height| {
+        write_tracker_entry(
+            &store,
+            Nep17Tracker::rpc_prefixes().0,
+            &Nep17BalanceKey::new(user, GasToken::contract_hash()),
+            &TokenBalance {
+                balance: BigInt::from(1),
+                last_updated_block: height,
+            },
+        );
+    };
+    update(0);
+    let healthy = report();
+    assert_eq!(healthy["height_consistent"], true);
+    assert_eq!(healthy["tracker_binding_verified"], true);
+    assert_eq!(healthy["accounts"][0]["balances_complete"], true);
+
+    // A tracker can have published rows for one standard before the other
+    // failed, leaving the shared checkpoint at the height of a restored chain.
+    update(1);
+    let partial = report();
+    assert_eq!(partial["tracker_indexed_height"], 0);
+    assert_eq!(partial["height_consistent"], false);
+    assert_eq!(partial["tracker_binding_verified"], true);
+    assert_eq!(partial["accounts"][0]["balance"][0]["lastupdatedblock"], 1);
+    assert_eq!(partial["accounts"][0]["balances_complete"], false);
+    assert_eq!(partial["accounts"][1]["balances_complete"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn reconciliation_reports_incomplete_balances_and_preserves_address_order() {
+    let (server, store) = limited_balance_server();
+    let user = UInt160::from_bytes(&[42; 20]).unwrap();
+    let other = UInt160::from_bytes(&[43; 20]).unwrap();
+    let balances = || {
+        crate::exchange_api::get_batch_nep17_balances(
+            &server,
+            &[json!([
+                user.to_string(),
+                other.to_string(),
+                user.to_string()
+            ])],
+        )
+        .unwrap()
+    };
+    write_both_balances(&store, user, GasToken::contract_hash());
+    let first = balances();
+    assert_eq!(first["accounts"][0]["balance"].as_array().unwrap().len(), 1);
+    assert_eq!(first["accounts"][0]["balances_complete"], true);
+    assert_eq!(first["height_consistent"], false);
+    assert_eq!(first["tracker_binding_verified"], false);
+    assert!(first["tracker_indexed_height"].is_null());
+    write_both_balances(
+        &store,
+        user,
+        neo_execution::native::NeoToken::contract_hash(),
+    );
+    let next = balances();
+    assert_eq!(next["accounts"][0]["balances_complete"], false);
+    assert_eq!(next["accounts"][0]["metadata_timed_out"], false);
+    assert_eq!(next["accounts"][0]["balance"].as_array().unwrap().len(), 1);
+    assert_eq!(next["accounts"][1]["balances_complete"], true);
+    assert_eq!(next["accounts"][1]["balance"], json!([]));
+    assert_eq!(next["accounts"][0], next["accounts"][2]);
+    write_both_balances(&store, other, UInt160::from_bytes(&[1; 20]).unwrap());
+    let unavailable = balances();
+    assert_eq!(unavailable["accounts"][1]["balances_complete"], false);
+    assert_eq!(unavailable["accounts"][1]["metadata_timed_out"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn tracker_consistency_never_combines_balance_pages_across_commits() {
+    let system = test_system();
+    let store = create_tracker_store();
+    attach_tokens_tracker(&system, store.clone(), vec!["NEP-11".into()], true);
+    let server = RpcServer::new(system, RpcServerConfig::default());
+    let user = UInt160::zero();
+    let params = [json!(user.to_string())];
+    let prepare = |height| {
+        let value = TokenBalance {
+            balance: BigInt::from(height),
+            last_updated_block: height,
+        }
+        .to_array()
+        .unwrap();
+        let mut snapshot = store.snapshot();
+        let writer = Arc::get_mut(&mut snapshot).unwrap();
+        for id in 0..65 {
+            let mut key = vec![Nep11Tracker::rpc_prefixes().0];
+            key.extend(
+                Nep11BalanceKey::new(user, GasToken::contract_hash(), vec![id])
+                    .to_array()
+                    .unwrap(),
+            );
+            writer.put(key, value.clone()).unwrap();
+        }
+        snapshot
+    };
+    Arc::get_mut(&mut prepare(1)).unwrap().try_commit().unwrap();
+    let pending = parking_lot::Mutex::new(Some(prepare(2)));
+    store.on_new_snapshot(Box::new(move |_, _| {
+        if let Some(mut snapshot) = pending.lock().take() {
+            Arc::get_mut(&mut snapshot).unwrap().try_commit().unwrap();
+        }
+    }));
+    let read = || RpcServerTokensTracker::get_nep11_balances(&server, &params);
+    match read() {
+        Ok(result) => {
+            let tokens = result["balance"][0]["tokens"].as_array().unwrap();
+            assert_eq!(tokens.len(), 65);
+            assert_eq!(tokens[0]["amount"], tokens[64]["amount"]);
+        }
+        Err(err) => {
+            assert_eq!(err.code(), -32603);
+            assert!(err.data().unwrap().contains("retry"));
+        }
+    }
+    let stable = read().unwrap();
+    let tokens = stable["balance"][0]["tokens"].as_array().unwrap();
+    assert_eq!(tokens.len(), 65);
+    assert!(tokens.iter().all(|row| row["amount"] == "2"));
+    let raw = RpcServerTokensTracker::get_nep11_balances_raw(&server, &params).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), stable);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn balance_pages_count_results_instead_of_missing_contracts() {
     let (server, store) = limited_balance_server();
     let gas = GasToken::new().hash();
@@ -970,6 +1619,51 @@ async fn native_metadata_requires_the_entire_active_script() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn native_metadata_deadline_is_distinct_from_gas_exhaustion() {
+    use neo_execution::application_engine::contract::{
+        run_rpc_native_token_metadata, run_rpc_native_token_metadata_with_status,
+    };
+    let system = test_system();
+    let snapshot = system.try_read_snapshot().unwrap();
+    let context = BalanceContext::new(snapshot.data_cache());
+    let settings = system.settings();
+    let block = context.block(settings).unwrap();
+    let asset = GasToken::contract_hash();
+    let timeout = crate::session::DEFAULT_RPC_VM_TIMEOUT;
+    let run = |gas, deadline| {
+        run_rpc_native_token_metadata_with_status(
+            context.snapshot,
+            block,
+            settings,
+            asset,
+            gas,
+            deadline,
+        )
+        .unwrap()
+    };
+    let normal = run(TEST_MODE_GAS, timeout);
+    assert!(normal.stack.is_some());
+    assert!(!normal.timed_out);
+    let legacy = run_rpc_native_token_metadata(
+        context.snapshot,
+        block,
+        settings,
+        asset,
+        TEST_MODE_GAS,
+        timeout,
+    )
+    .unwrap();
+    assert_eq!(legacy, (normal.fee_consumed, normal.stack));
+
+    let short = run(normal.fee_consumed - 1, timeout);
+    assert!(short.stack.is_none());
+    assert!(!short.timed_out);
+    let expired = run(TEST_MODE_GAS, std::time::Duration::ZERO);
+    assert!(expired.stack.is_none());
+    assert!(expired.timed_out);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn native_metadata_rejects_other_contracts() {
     let system = test_system();
     let snapshot = system.try_read_snapshot().unwrap();
@@ -1029,13 +1723,13 @@ async fn balance_metadata_accepts_exact_csharp_script_budget() {
             query_asset_metadata_budgeted(&context, system.settings(), &asset, budget, None)
         };
         let mut short = fee - 1;
-        assert!(query(&mut short).is_none());
+        assert_eq!(query(&mut short), Err(MetadataFailure::Unavailable));
         assert!(short <= 0);
         for extra in [0, 1] {
             let mut budget = fee + extra;
             assert_eq!(
                 query(&mut budget),
-                Some((Some(symbol.to_string()), decimals.to_string()))
+                Ok((Some(symbol.to_string()), decimals.to_string()))
             );
             assert_eq!(budget, extra);
         }
@@ -1053,22 +1747,28 @@ async fn failed_metadata_calls_still_consume_the_balance_budget() {
     let missing = StdLib::new().hash();
     let gas = GasToken::new().hash();
     let mut budget = TEST_MODE_GAS;
-    assert!(query(&missing, &mut budget).is_none());
+    assert_eq!(
+        query(&missing, &mut budget),
+        Err(MetadataFailure::Unavailable)
+    );
     assert!(budget < TEST_MODE_GAS, "remaining budget: {budget}");
     let fault_fee = TEST_MODE_GAS - budget;
-    assert!(query(&missing, &mut budget).is_none());
+    assert_eq!(
+        query(&missing, &mut budget),
+        Err(MetadataFailure::Unavailable)
+    );
     assert_eq!(budget, TEST_MODE_GAS - 2 * fault_fee);
 
     let mut fresh = TEST_MODE_GAS;
     let expected = query(&gas, &mut fresh).unwrap();
     let fee = TEST_MODE_GAS - fresh;
     let mut short = fee - 1;
-    assert!(query(&gas, &mut short).is_none());
+    assert_eq!(query(&gas, &mut short), Err(MetadataFailure::Unavailable));
     assert!(short <= 0);
     let mut exact = fee;
-    assert_eq!(query(&gas, &mut exact), Some(expected));
+    assert_eq!(query(&gas, &mut exact), Ok(expected));
     assert_eq!(exact, 0);
-    assert!(query(&gas, &mut exact).is_none());
+    assert_eq!(query(&gas, &mut exact), Err(MetadataFailure::Unavailable));
     assert_eq!(exact, 0);
 }
 

@@ -3,6 +3,8 @@ use crate::rpc_helpers::{
     address_hash, internal_error, invalid_params, invalid_read_text, invalid_read_value,
     read_integer, required_read_address,
 };
+use crate::tokens_tracker::Nep17BalanceGap;
+use crate::tokens_tracker::service::NcspBalanceSeed;
 use crate::tokens_tracker::trackers::token_balance::MAX_AMOUNT_BYTES;
 use crate::tokens_tracker::trackers::tracker_base::TokenTransferKeyView;
 use crate::tokens_tracker::trackers::tracker_base::{BalanceContext, TrackerBase};
@@ -593,22 +595,53 @@ pub(super) fn asset_row(
     contract: ContractState,
     remaining_vm_gas: &mut i64,
 ) -> Option<AssetBalances> {
-    asset_row_deployment(
+    let head = asset_head_deployment(
         context,
         settings,
         asset,
         BalanceDeployment::Owned(contract),
         remaining_vm_gas,
     )
+    .ok()?;
+    Some(asset_balances_from_parts(
+        asset,
+        head.name.clone(),
+        head.symbol.clone(),
+        head.decimals.clone(),
+    ))
 }
 
-fn asset_row_deployment(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MetadataFailure {
+    Unavailable,
+    TimedOut,
+}
+
+type AssetHeadResult = Result<Arc<CachedAssetHead>, MetadataFailure>;
+
+/// A hash mismatch in a native asset's stored deployment is not a valid
+/// balance row. A standalone metadata call can still reload its own record.
+fn indexed_asset_head(
     context: &BalanceContext<'_>,
     settings: &neo_protocol::ProtocolSettings,
     asset: &UInt160,
     deployment: BalanceDeployment,
     remaining_vm_gas: &mut i64,
-) -> Option<AssetBalances> {
+) -> AssetHeadResult {
+    if deployment.contract().hash != *asset && native_deployment_slot(asset).is_some() {
+        return Err(MetadataFailure::Unavailable);
+    }
+    asset_head_deployment(context, settings, asset, deployment, remaining_vm_gas)
+}
+
+fn asset_head_deployment(
+    context: &BalanceContext<'_>,
+    settings: &neo_protocol::ProtocolSettings,
+    asset: &UInt160,
+    deployment: BalanceDeployment,
+    remaining_vm_gas: &mut i64,
+) -> AssetHeadResult {
+    use MetadataFailure::{TimedOut, Unavailable};
     let token_id = if *asset == GasToken::contract_hash() {
         Some(GasToken::ID)
     } else if *asset == NeoToken::contract_hash() {
@@ -630,24 +663,26 @@ fn asset_row_deployment(
     let (name, (symbol, decimals)) = if by_offset {
         let gas = (*remaining_vm_gas).clamp(0, TEST_MODE_GAS);
         if gas == 0 {
-            return None;
+            return Err(Unavailable);
         }
-        let (fee, stack) =
-            neo_execution::application_engine::contract::run_rpc_native_token_metadata(
+        let outcome =
+            neo_execution::application_engine::contract::run_rpc_native_token_metadata_with_status(
                 context.snapshot,
-                context.block(settings)?,
+                context.block(settings).ok_or(Unavailable)?,
                 settings,
                 *asset,
                 gas,
-                crate::session::DEFAULT_RPC_VM_TIMEOUT,
+                TrackerBase::rpc_vm_timeout(),
             )
-            .ok()?;
-        *remaining_vm_gas = remaining_vm_gas.saturating_sub(fee.max(0));
-        let stack = stack?;
-        let [.., decimals, symbol] = stack.as_slice() else {
-            return None;
+            .map_err(|_| Unavailable)?;
+        *remaining_vm_gas = remaining_vm_gas.saturating_sub(outcome.fee_consumed.max(0));
+        if outcome.timed_out {
+            return Err(TimedOut);
+        }
+        let Some([.., decimals, symbol]) = outcome.stack.as_deref() else {
+            return Err(Unavailable);
         };
-        let metadata = decode_asset_metadata(symbol, decimals)?;
+        let metadata = decode_asset_metadata(symbol, decimals).ok_or(Unavailable)?;
         let name = match deployment {
             BalanceDeployment::Owned(c) => c.manifest.name,
             BalanceDeployment::Shared(c) => c.manifest.name.clone(),
@@ -655,9 +690,6 @@ fn asset_row_deployment(
         (name, metadata)
     } else {
         let is_canonical_native = token_id == Some(contract.id) && contract.hash == *asset;
-        if is_canonical_native {
-            context.block(settings)?;
-        }
         let (name_src, native) = match deployment {
             BalanceDeployment::Shared(shared) => {
                 let native = is_canonical_native.then(|| Arc::clone(&shared));
@@ -680,15 +712,7 @@ fn asset_row_deployment(
         };
         (name, metadata)
     };
-    Some(AssetBalances {
-        head: Map::from_iter([
-            ("assethash".to_string(), Value::String(asset.to_string())),
-            ("name".to_string(), Value::String(name)),
-            ("symbol".to_string(), Value::from(symbol)),
-            ("decimals".to_string(), Value::String(decimals)),
-        ]),
-        entries: Vec::new(),
-    })
+    Ok(CachedAssetHead::new(*asset, name, symbol, decimals))
 }
 
 // Recover the v3.11.6 MemoryReader diagnostic only on a failed row.
@@ -917,6 +941,28 @@ pub(crate) struct AssetMetadataCache {
 }
 
 impl AssetMetadataCache {
+    fn insert_metadata(
+        &self,
+        view: (usize, u64),
+        asset: UInt160,
+        head: &AssetHeadResult,
+        fee_consumed: i64,
+    ) {
+        let entry = match head {
+            Ok(head) => CachedAssetMetadata::Present {
+                head: Arc::clone(head),
+                fee_consumed,
+            },
+            // A wall-clock timeout can depend on host load. The failed
+            // request still pays its GAS, but a retry on this tip can work.
+            Err(MetadataFailure::TimedOut) => return,
+            Err(MetadataFailure::Unavailable) => {
+                CachedAssetMetadata::MetadataFailed { fee_consumed }
+            }
+        };
+        self.insert(view, asset, entry);
+    }
+
     fn get(&self, view: (usize, u64), asset: &UInt160) -> Option<CachedAssetMetadata> {
         self.inner.try_read().and_then(|guard| {
             guard
@@ -986,12 +1032,12 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
     let mut prefix = [0u8; 1 + UInt160::LENGTH];
     prefix[0] = (standard.prefixes)().0;
     prefix[1..].copy_from_slice(script_hash.as_byte_slice());
-    // Collect bounded rows from the tracker store and drop its snapshot
-    // Page through the tracker store in bounded chunks, dropping the tracker
-    // snapshot before any chain/VM work on each page so two MDBX read
-    // transactions are never held across VM calls and spam accounts cannot
-    // force an unbounded `.collect()` into RAM.
+    // Release each MDBX tracker reader before resolving metadata in the VM.
+    // A later page must still belong to the same view. The shared height
+    // alone cannot detect a partial commit or writes by a legacy tracker.
     const BALANCE_SCAN_PAGE: usize = 64;
+    let mut tracker_view = None;
+    let mut unversioned = None;
     let mut cursor: Option<Vec<u8>> = None;
     let mut chain_snapshot: Option<Arc<dyn StoreSnapshot>> = None;
     let mut view = None;
@@ -1006,13 +1052,27 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
             break;
         }
         let page = {
-            let tracker = service.store().try_snapshot().map_err(internal_error)?;
-            tracker.seek_limited_bytes(
+            let tracker = match unversioned.take() {
+                Some(snapshot) => snapshot,
+                None => service.store().try_snapshot().map_err(internal_error)?,
+            };
+            let page = tracker.seek_limited_bytes(
                 Some(&prefix),
                 cursor.as_deref(),
                 SeekDirection::Forward,
                 BALANCE_SCAN_PAGE,
-            )
+            );
+            let current = tracker.pinned_rpc_view();
+            if tracker_view.is_some() && current != tracker_view {
+                return Err(RpcError::internal_server_error()
+                    .with_data("Token balances changed during pagination, retry the request"));
+            }
+            tracker_view = current;
+            if current.is_none() && page.len() == BALANCE_SCAN_PAGE {
+                // Stores without a comparable view ID must reuse the reader.
+                unversioned = Some(tracker);
+            }
+            page
         };
         if page.is_empty() {
             break;
@@ -1094,57 +1154,22 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
                                 last_missing = Some(asset);
                                 continue;
                             };
-                            let row_opt = if deployment.contract().hash != asset
-                                && (asset == GasToken::contract_hash()
-                                    || asset == NeoToken::contract_hash())
-                            {
-                                None
-                            } else {
-                                asset_row_deployment(
-                                    &context,
-                                    settings,
-                                    &asset,
-                                    deployment,
-                                    &mut remaining_vm_gas,
-                                )
-                            };
-                            let head_opt = row_opt.map(|r| {
-                                let name = r
-                                    .head
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let symbol = r
-                                    .head
-                                    .get("symbol")
-                                    .and_then(Value::as_str)
-                                    .map(ToOwned::to_owned);
-                                let decimals = r
-                                    .head
-                                    .get("decimals")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string();
-                                CachedAssetHead::new(asset, name, symbol, decimals)
-                            });
+                            let head = indexed_asset_head(
+                                &context,
+                                settings,
+                                &asset,
+                                deployment,
+                                &mut remaining_vm_gas,
+                            );
                             if can_use_view_cache {
-                                let fee_consumed =
-                                    gas_before.saturating_sub(remaining_vm_gas).max(0);
-                                let entry = match &head_opt {
-                                    Some(head) => CachedAssetMetadata::Present {
-                                        head: Arc::clone(head),
-                                        fee_consumed,
-                                    },
-                                    None => CachedAssetMetadata::MetadataFailed { fee_consumed },
-                                };
-                                server.asset_metadata_cache.insert(
+                                server.asset_metadata_cache.insert_metadata(
                                     view.expect("verified Some"),
                                     asset,
-                                    entry,
+                                    &head,
+                                    gas_before.saturating_sub(remaining_vm_gas).max(0),
                                 );
                             }
-                            head_opt.map(|head| RawAssetBalances {
+                            head.ok().map(|head| RawAssetBalances {
                                 head,
                                 entries: Vec::new(),
                             })
@@ -1228,15 +1253,26 @@ pub(crate) struct BatchNep17BalancesSnapshot {
     pub state_root_hash: Option<neo_primitives::UInt256>,
     pub state_root_validated: Option<bool>,
     pub tracker_indexed_height: Option<u32>,
+    pub tracker_binding_verified: bool,
     pub height_consistent: bool,
-    /// `(script_hash, nep17_balances, unclaimed_gas_datoshi)`.
-    pub accounts: Vec<(UInt160, Vec<Value>, String)>,
+    pub nep17_balance_gap: Option<Nep17BalanceGap>,
+    pub ncsp_balance_seed: Option<NcspBalanceSeed>,
+    pub accounts: Vec<BatchNep17Account>,
 }
 
-/// Reads NEP-17 balances for every account in `addresses` from **one**
-/// `TokensTracker` snapshot and resolves all asset metadata from **one**
-/// chain snapshot (sharing `server.asset_metadata_cache`), guaranteeing zero
-/// cross-block skew for exchange Proof-of-Reserves and sweep reconciliation.
+#[derive(Clone)]
+pub(crate) struct BatchNep17Account {
+    pub script_hash: UInt160,
+    pub balances: Vec<Value>,
+    pub unclaimed_gas: String,
+    /// False for known gaps, omitted rows, missing metadata or updates beyond the cursor.
+    pub balances_complete: bool,
+    /// A VM deadline prevented reading metadata for at least one asset.
+    pub metadata_timed_out: bool,
+}
+
+/// Read every account from one tracker snapshot and resolve asset metadata
+/// from one chain snapshot. The two stores can be at different heights.
 pub(crate) fn nep17_balances_batch_snapshot(
     server: &RpcServer,
     addresses: &[UInt160],
@@ -1272,39 +1308,41 @@ pub(crate) fn nep17_balances_batch_snapshot(
             unique_hashes.push(script_hash);
         }
     }
-    let mut raw_per_unique: Vec<(UInt160, Vec<(Vec<u8>, Vec<u8>)>)> =
-        Vec::with_capacity(unique_hashes.len());
-    // Capture the tracker height watermark from the exact same snapshot used to
-    // read balances so Proof-of-Reserves responses never exhibit cross-block skew.
-    let tracker_indexed_height = {
+    let mut raw_per_unique = Vec::with_capacity(unique_hashes.len());
+    // The live watermark may already describe a later commit. Only the
+    // marker stored with these rows can establish height consistency.
+    let per_account_scan_cap = if max_results == 0 {
+        0
+    } else {
+        max_results.saturating_mul(16).clamp(1024, 16_384)
+    };
+    let (checkpoint, nep17_balance_gap, ncsp_balance_seed) = {
         let tracker = service.store().try_snapshot().map_err(internal_error)?;
-        let snapshot_height =
-            crate::tokens_tracker::TrackerBase::load_persisted_height_from_snapshot(
+        let mut prefix = [0u8; 1 + UInt160::LENGTH];
+        prefix[0] = balance_prefix;
+        for &script_hash in &unique_hashes {
+            prefix[1..].copy_from_slice(script_hash.as_byte_slice());
+            // One row of lookahead distinguishes an exact fit from truncation.
+            let rows = tracker_rows(
                 tracker.as_ref(),
-            );
-        if max_results > 0 {
-            let per_account_scan_cap = max_results.saturating_mul(16).clamp(1024, 16_384);
-            let mut prefix = [0u8; 1 + UInt160::LENGTH];
-            prefix[0] = balance_prefix;
-            for &script_hash in &unique_hashes {
-                prefix[1..].copy_from_slice(script_hash.as_byte_slice());
-                let rows = tracker_rows(
-                    tracker.as_ref(),
-                    &prefix,
-                    SeekDirection::Forward,
-                    None,
-                    max_results,
-                )
-                .take(per_account_scan_cap)
-                .collect();
-                raw_per_unique.push((script_hash, rows));
-            }
-        } else {
-            for &script_hash in &unique_hashes {
-                raw_per_unique.push((script_hash, Vec::new()));
-            }
+                &prefix,
+                SeekDirection::Forward,
+                None,
+                max_results.max(1),
+            )
+            .take(per_account_scan_cap + 1)
+            .collect::<Vec<_>>();
+            // Failed balanceOf calls can leave a stale row or no row at all.
+            let unresolved = Nep17Tracker::has_unresolved_balance(tracker.as_ref(), &script_hash);
+            raw_per_unique.push((script_hash, rows, unresolved));
         }
-        snapshot_height.or_else(|| service.last_indexed_height())
+        // An invalid binding invalidates this checkpoint. Never fall back to
+        // the legacy height-only interpretation for a damaged record.
+        let checkpoint = crate::tokens_tracker::TrackerCheckpoint::load(tracker.as_ref())
+            .ok()
+            .flatten();
+        let gap = Nep17BalanceGap::read(tracker.as_ref(), system.settings().network, checkpoint);
+        (checkpoint, gap, NcspBalanceSeed::load(tracker.as_ref()))
     };
 
     // 2. Pin one chain snapshot for tip height/hash + shared asset metadata resolution.
@@ -1323,49 +1361,55 @@ pub(crate) fn nep17_balances_batch_snapshot(
     let block_hash = ledger
         .get_block_hash_by_index(&chain_cache, block_index)
         .map_err(internal_error)?;
-    let (state_root_hash, state_root_validated) =
-        match neo_system::state_service::commit_handlers::read_validated_state_root_record(
-            &chain_cache,
-            block_index,
-        )
-        .ok()
-        .flatten()
-        {
-            Some(root) => (Some(root.root_hash), Some(true)),
-            None => match neo_system::state_service::commit_handlers::read_state_root_record(
-                &chain_cache,
-                block_index,
-            )
-            .ok()
-            .flatten()
-            {
-                Some(root) => (Some(root.root_hash), Some(false)),
-                None => (None, None),
-            },
-        };
-    let height_consistent = tracker_indexed_height == Some(block_index);
+    let state_root = crate::rpc_helpers::state_root_at_height(&chain_cache, block_index)?;
+    let state_root_hash = state_root.as_ref().map(|root| root.root_hash);
+    let state_root_validated = state_root.map(|root| root.witness.is_some());
+    let tracker_indexed_height = checkpoint.map(|cursor| cursor.height);
+    let tracker_binding_verified = checkpoint.is_some_and(|cursor| {
+        block_hash.is_some_and(|hash| cursor.verifies(system.settings().network, block_index, hash))
+    });
+    let mut height_consistent = checkpoint.is_some_and(|cursor| {
+        cursor.height == block_index && (cursor.binding.is_none() || tracker_binding_verified)
+    });
     let neo_token = NeoToken::new();
-    let unclaimed_end_height = block_index.wrapping_add(1);
+    let unclaimed_end_height = block_index
+        .checked_add(1)
+        .ok_or_else(|| internal_error("unclaimed GAS end height exceeds u32"))?;
 
     let snapshot = chain_cache.data_cache();
     let context = BalanceContext::new(snapshot);
-    let mut local_heads: std::collections::HashMap<UInt160, Option<Arc<CachedAssetHead>>> =
+    // Within this batch, every account depending on the same failed asset
+    // must see the same reason. Only deterministic outcomes cross requests.
+    let mut local_heads: std::collections::HashMap<UInt160, AssetHeadResult> =
         std::collections::HashMap::new();
     let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(20);
-    let mut resolved_by_account: std::collections::HashMap<UInt160, (Vec<Value>, String)> =
-        std::collections::HashMap::with_capacity(raw_per_unique.len());
+    let mut resolved_by_account = std::collections::HashMap::with_capacity(raw_per_unique.len());
 
-    for (script_hash, raw_balances) in raw_per_unique {
-        let mut balances = Vec::with_capacity(raw_balances.len());
-        for (raw_key, raw_value) in raw_balances {
+    for (script_hash, raw_balances, unresolved) in raw_per_unique {
+        let mut balances = Vec::with_capacity(raw_balances.len().min(max_results));
+        let mut balances_complete = !unresolved
+            && nep17_balance_gap.is_none()
+            && raw_balances.len() <= per_account_scan_cap;
+        let mut metadata_timed_out = false;
+        for (raw_key, raw_value) in raw_balances.into_iter().take(per_account_scan_cap) {
+            if balances.len() >= max_results {
+                balances_complete = false;
+                break;
+            }
             let key = Nep17BalanceKey::deserialize(&mut MemoryReader::new(&raw_key[1..]))
                 .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
             let mut reader = MemoryReader::new(&raw_value);
             let (amount, last_updated_block) =
                 TokenBalance::read_parts(&mut reader).map_err(|_| balance_decode_error(&reader))?;
+            // Each standard commits separately. On a partial commit even a
+            // valid checkpoint can coexist with rows from a later block.
+            if tracker_indexed_height.is_some_and(|height| last_updated_block > height) {
+                height_consistent = false;
+                balances_complete = false;
+            }
             let asset = key.asset_script_hash;
 
-            let head_opt = if let Some(cached) = local_heads.get(&asset) {
+            let head = if let Some(cached) = local_heads.get(&asset) {
                 cached.clone()
             } else {
                 let can_use_view_cache = view.is_some() && remaining_vm_gas >= TEST_MODE_GAS;
@@ -1377,14 +1421,14 @@ pub(crate) fn nep17_balances_batch_snapshot(
                     None
                 };
                 let resolved = match view_cached {
-                    Some(CachedAssetMetadata::Absent) => None,
+                    Some(CachedAssetMetadata::Absent) => Err(MetadataFailure::Unavailable),
                     Some(CachedAssetMetadata::MetadataFailed { fee_consumed }) => {
                         remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
-                        None
+                        Err(MetadataFailure::Unavailable)
                     }
                     Some(CachedAssetMetadata::Present { head, fee_consumed }) => {
                         remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
-                        Some(head)
+                        Ok(head)
                     }
                     None if remaining_vm_gas <= 0 => {
                         return Err(internal_error(
@@ -1402,62 +1446,25 @@ pub(crate) fn nep17_balances_batch_snapshot(
                                         CachedAssetMetadata::Absent,
                                     );
                                 }
-                                None
+                                Err(MetadataFailure::Unavailable)
                             }
                             Some(deployment) => {
-                                let row_opt = if deployment.contract().hash != asset
-                                    && (asset == GasToken::contract_hash()
-                                        || asset == NeoToken::contract_hash())
-                                {
-                                    None
-                                } else {
-                                    asset_row_deployment(
-                                        &context,
-                                        settings,
-                                        &asset,
-                                        deployment,
-                                        &mut remaining_vm_gas,
-                                    )
-                                };
-                                let head_opt = row_opt.map(|r| {
-                                    let name = r
-                                        .head
-                                        .get("name")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string();
-                                    let symbol = r
-                                        .head
-                                        .get("symbol")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned);
-                                    let decimals = r
-                                        .head
-                                        .get("decimals")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string();
-                                    CachedAssetHead::new(asset, name, symbol, decimals)
-                                });
+                                let head = indexed_asset_head(
+                                    &context,
+                                    settings,
+                                    &asset,
+                                    deployment,
+                                    &mut remaining_vm_gas,
+                                );
                                 if can_use_view_cache {
-                                    let fee_consumed =
-                                        gas_before.saturating_sub(remaining_vm_gas).max(0);
-                                    let entry = match &head_opt {
-                                        Some(head) => CachedAssetMetadata::Present {
-                                            head: Arc::clone(head),
-                                            fee_consumed,
-                                        },
-                                        None => {
-                                            CachedAssetMetadata::MetadataFailed { fee_consumed }
-                                        }
-                                    };
-                                    server.asset_metadata_cache.insert(
+                                    server.asset_metadata_cache.insert_metadata(
                                         view.expect("verified Some"),
                                         asset,
-                                        entry,
+                                        &head,
+                                        gas_before.saturating_sub(remaining_vm_gas).max(0),
                                     );
                                 }
-                                head_opt
+                                head
                             }
                         }
                     }
@@ -1466,8 +1473,13 @@ pub(crate) fn nep17_balances_batch_snapshot(
                 resolved
             };
 
-            let Some(head) = head_opt else {
-                continue;
+            let head = match head {
+                Ok(head) => head,
+                Err(reason) => {
+                    balances_complete = false;
+                    metadata_timed_out |= reason == MetadataFailure::TimedOut;
+                    continue;
+                }
             };
             let mut amount_str = Vec::with_capacity(32);
             write_signed_le_decimal(amount, &mut amount_str);
@@ -1479,27 +1491,40 @@ pub(crate) fn nep17_balances_batch_snapshot(
                 "amount": String::from_utf8(amount_str).expect("ASCII decimal"),
                 "lastupdatedblock": last_updated_block,
             }));
-            if balances.len() >= max_results {
-                break;
-            }
         }
         let unclaimed_gas = neo_token
             .unclaimed_gas(&chain_cache, &script_hash, unclaimed_end_height)
             .map_err(|err| internal_error(err.to_string()))?
             .to_string();
-        resolved_by_account.insert(script_hash, (balances, unclaimed_gas));
+        resolved_by_account.insert(
+            script_hash,
+            BatchNep17Account {
+                script_hash,
+                balances,
+                unclaimed_gas,
+                balances_complete,
+                metadata_timed_out,
+            },
+        );
     }
+    // The source is advisory. A legacy cursor, incomplete observation or
+    // unavailable historical hash cannot establish the origin of this view.
+    let ncsp_balance_seed = ncsp_balance_seed.filter(|seed| {
+        tracker_binding_verified
+            && height_consistent
+            && seed.network == settings.network
+            && seed.cutoff_height <= block_index
+            && ledger
+                .get_block_hash_by_index(&chain_cache, seed.cutoff_height)
+                .ok()
+                .flatten()
+                == Some(seed.cutoff_hash)
+    });
     drop(chain_cache);
 
     let accounts_out = addresses
         .iter()
-        .map(|&script_hash| {
-            let (balances, unclaimed_gas) = resolved_by_account
-                .get(&script_hash)
-                .cloned()
-                .unwrap_or_else(|| (Vec::new(), "0".to_string()));
-            (script_hash, balances, unclaimed_gas)
-        })
+        .map(|hash| resolved_by_account[hash].clone())
         .collect();
 
     Ok(BatchNep17BalancesSnapshot {
@@ -1508,7 +1533,10 @@ pub(crate) fn nep17_balances_batch_snapshot(
         state_root_hash,
         state_root_validated,
         tracker_indexed_height,
+        tracker_binding_verified,
         height_consistent,
+        nep17_balance_gap,
+        ncsp_balance_seed,
         accounts: accounts_out,
     })
 }
@@ -1527,6 +1555,7 @@ pub(super) fn query_asset_metadata(
         &mut budget,
         None,
     )
+    .ok()
 }
 
 pub(super) fn query_asset_metadata_budgeted(
@@ -1535,15 +1564,16 @@ pub(super) fn query_asset_metadata_budgeted(
     asset: &UInt160,
     remaining_vm_gas: &mut i64,
     native: Option<Arc<ContractState>>,
-) -> Option<(Option<String>, String)> {
+) -> Result<(Option<String>, String), MetadataFailure> {
+    use MetadataFailure::{TimedOut, Unavailable};
     let per_call_gas = (*remaining_vm_gas).clamp(0, TEST_MODE_GAS);
     if per_call_gas <= 0 {
-        return None;
+        return Err(Unavailable);
     }
-    let block = context.block(settings)?;
+    let block = context.block(settings).ok_or(Unavailable)?;
     let mut script = ScriptBuilder::new();
-    emit_contract_call(&mut script, asset, "decimals").ok()?;
-    emit_contract_call(&mut script, asset, "symbol").ok()?;
+    emit_contract_call(&mut script, asset, "decimals").map_err(|_| Unavailable)?;
+    emit_contract_call(&mut script, asset, "symbol").map_err(|_| Unavailable)?;
 
     // A fault can consume GAS too. Retain the engine long enough to debit
     // this request's budget, then discard every non-HALT result as before.
@@ -1557,7 +1587,7 @@ pub(super) fn query_asset_metadata_budgeted(
             script,
             native,
         )
-        .ok()?
+        .map_err(|_| Unavailable)?
     } else {
         TrackerBase::run_script_allow_fault(
             context.snapshot,
@@ -1567,17 +1597,20 @@ pub(super) fn query_asset_metadata_budgeted(
             &script,
             None,
         )
-        .ok()?
+        .map_err(|_| Unavailable)?
     };
     *remaining_vm_gas = remaining_vm_gas.saturating_sub(engine.fee_consumed().max(0));
+    if engine.execution_timed_out() {
+        return Err(TimedOut);
+    }
     if engine.state() != VMState::HALT {
-        return None;
+        return Err(Unavailable);
     }
 
     let result_stack = engine.result_stack();
-    let symbol_item = result_stack.peek(0).ok()?;
-    let decimals_item = result_stack.peek(1).ok()?;
-    decode_asset_metadata(symbol_item, decimals_item)
+    let symbol_item = result_stack.peek(0).map_err(|_| Unavailable)?;
+    let decimals_item = result_stack.peek(1).map_err(|_| Unavailable)?;
+    decode_asset_metadata(symbol_item, decimals_item).ok_or(Unavailable)
 }
 
 fn decode_asset_metadata(

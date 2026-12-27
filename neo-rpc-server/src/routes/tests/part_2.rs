@@ -550,6 +550,7 @@ async fn exchange_rest_v1_routes_work_without_experimental_rpc_and_enforce_auth(
     // and executes read-only dry-run validation when properly framed.
     let mut sample_tx = neo_protocol::payloads::transaction::Transaction::new();
     sample_tx.set_valid_until_block(100);
+    sample_tx.set_system_fee(1_000_000);
     sample_tx.set_signers(vec![neo_protocol::payloads::signer::Signer::new(
         neo_primitives::UInt160::from([0x11; 20]),
         neo_primitives::WitnessScope::CALLED_BY_ENTRY,
@@ -581,4 +582,179 @@ async fn exchange_rest_v1_routes_work_without_experimental_rpc_and_enforce_auth(
     assert_eq!(parsed["result"]["txid"], sample_tx.hash().to_string());
     assert_eq!(parsed["result"]["simulation"]["vmstate"], "HALT");
     assert_eq!(parsed["result"]["already_in_mempool"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exchange_receipt_is_read_only_and_shares_status_access_rules() {
+    let system = test_system();
+    let hash = neo_primitives::UInt256::from([0x47; 32]);
+    // A status query would prune this expired registration. A receipt read must not.
+    system.track_local_transaction(hash, 0);
+    let config = RpcServerConfig {
+        enable_experimental_methods: false,
+        ..Default::default()
+    };
+    let server = Arc::new(RwLock::new(RpcServer::new(system.clone(), config)));
+    let routes = routes_for(&server, Some(test_credentials()));
+    let path = format!("/api/v1/transactions/{hash}/receipt");
+    let unauthenticated = axum::http::Request::get(path.as_str())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (status, headers, _) = send_test_request(&routes, unauthenticated).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.contains_key(WWW_AUTHENTICATE));
+
+    let get = |path: &str| {
+        axum::http::Request::get(path)
+            .header(AUTHORIZATION, basic_header("testuser", "testpass"))
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let (status, _, body) = send_test_request(&routes, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    let result = &response["result"];
+    assert_eq!(result["status"], "not_found", "{response}");
+    assert_eq!(result["txid"], hash.to_string());
+    assert_eq!(result["current_height"], 0);
+    assert_eq!(result["confirmations"], 0);
+    assert_eq!(result["execution_evidence"], "unknown");
+    assert!(result["vmstate"].is_null());
+    assert!(result.get("tracked_for_rebroadcast").is_none());
+    assert!(system.is_local_transaction_tracked(&hash));
+
+    // Compact history can retain an inclusion height without the block body.
+    {
+        let ledger = neo_execution::LedgerContract::new();
+        let mut store = system.context().store_snapshot_cache();
+        let (key, record) = ledger.encode_transaction_hash_only_entry(&hash, 1).unwrap();
+        store.add(key, record);
+        let tip = neo_primitives::UInt256::from([2; 32]);
+        ledger
+            .set_current_block_state(store.data_cache(), &tip, 2)
+            .unwrap();
+        store.try_commit().unwrap();
+    }
+    system.track_local_transaction(hash, 100);
+    let (status, _, body) = send_test_request(&routes, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    let result = &response["result"];
+    assert_eq!(result["status"], "confirmed", "{response}");
+    assert_eq!(result["txid"], hash.to_string());
+    assert_eq!(result["blockindex"], 1);
+    assert_eq!(result["current_height"], 2);
+    assert_eq!(result["confirmations"], 2);
+    assert_eq!(result["transaction_available"], false);
+    assert_eq!(result["execution_evidence"], "unknown");
+    assert!(result["blockhash"].is_null() && result["blocktime"].is_null());
+    assert!(result["vmstate"].is_null());
+    assert!(system.is_local_transaction_tracked(&hash));
+
+    let (_, _, body) =
+        send_test_request(&routes, get("/api/v1/transactions/invalid/receipt")).await;
+    assert_eq!(
+        error_code(&serde_json::from_slice(&body).unwrap()),
+        Some(i64::from(RpcError::invalid_params().code()))
+    );
+
+    let mut filters = filters_for(&server, Some(test_credentials()));
+    Arc::make_mut(&mut filters.disabled).insert("experimental_gettransactionstatus".to_owned());
+    let disabled = attach_rest_v1_routes(Router::new(), filters);
+    let (_, _, body) = send_test_request(&disabled, get(&path)).await;
+    assert_eq!(
+        error_code(&serde_json::from_slice(&body).unwrap()),
+        Some(ACCESS_DENIED)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exchange_json_rpc_validation_requires_opt_in_and_matches_rest() {
+    use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
+
+    const METHOD: &str = "experimental_validaterawtransaction";
+    let system = test_system();
+    let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+    let mut store = system.context().store_snapshot_cache();
+    crate::test_support::mint_gas(
+        &mut store,
+        system.settings(),
+        key.get_script_hash(),
+        150_000_000.into(),
+    );
+    store.try_commit().unwrap();
+    let tx = build_signed_transaction(system.settings(), &key, 1, 1_000_000);
+    let encoded = Base64::encode(tx.to_bytes());
+    let auth = basic_header("testuser", "testpass");
+    assert_eq!(RateLimitTier::from_method(METHOD), RateLimitTier::Expensive);
+    assert!(handlers::is_heavy_rpc_method(METHOD));
+
+    for enabled in [false, true] {
+        let config = RpcServerConfig {
+            enable_experimental_methods: enabled,
+            ..Default::default()
+        };
+        let mut rpc = RpcServer::new(system.clone(), config);
+        // Embedded servers can install the whole handler list without the node's filter.
+        rpc.register_handlers(RpcServerBlockchain::register_handlers());
+        let server = Arc::new(RwLock::new(rpc));
+        let mut filters = filters_for(&server, Some(test_credentials()));
+        let request = |params: Value| {
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","method":METHOD,"id":71,"params":params}))
+                .unwrap()
+        };
+        let (denied, unauthorized) = process_body(&filters, None, &request(json!([encoded])), None);
+        assert!(unauthorized);
+        assert_eq!(error_code(&denied.unwrap()), Some(ACCESS_DENIED));
+        let call = |filters: &RpcFilters, params| {
+            let (body, unauthorized) = process_body(filters, Some(&auth), &request(params), None);
+            assert!(!unauthorized);
+            let body = body.unwrap();
+            assert_eq!(body["id"], 71);
+            body
+        };
+        let response = call(&filters, json!([encoded]));
+        if !enabled {
+            assert_eq!(
+                error_code(&response),
+                Some(i64::from(RpcError::method_not_found().code()))
+            );
+            continue;
+        }
+        assert_eq!(response["result"]["valid"], true, "{response}");
+        assert_eq!(response["result"]["txid"], tx.hash().to_string());
+        assert_eq!(response["result"]["simulation"]["vmstate"], "HALT");
+        let rest_body = json!({"tx":encoded,"simulate":true}).to_string();
+        let req = axum::http::Request::post("/api/v1/transactions/validate")
+            .header(AUTHORIZATION, auth.as_str())
+            .header(CONTENT_LENGTH, rest_body.len())
+            .body(axum::body::Body::from(rest_body))
+            .unwrap();
+        let routes = routes_for(&server, Some(test_credentials()));
+        let (status, _, body) = send_test_request(&routes, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let rest: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["result"], rest["result"]);
+        let skipped = call(&filters, json!([encoded, false]));
+        assert_eq!(skipped["result"]["valid"], true);
+        assert!(skipped["result"]["simulation"].is_null());
+        let oversized = Base64::encode(vec![0; MAX_TRANSACTION_SIZE + 1]);
+        for (params, expected) in [
+            (json!([encoded, 1]), RpcError::invalid_params()),
+            (json!(["invalid!"]), RpcError::invalid_params()),
+            (json!([oversized]), RpcError::invalid_size()),
+        ] {
+            assert_eq!(
+                error_code(&call(&filters, params)),
+                Some(i64::from(expected.code()))
+            );
+        }
+        Arc::make_mut(&mut filters.disabled).insert(METHOD.to_owned());
+        assert_eq!(
+            error_code(&call(&filters, json!([encoded]))),
+            Some(ACCESS_DENIED)
+        );
+    }
+    assert_eq!(system.mempool().lock().count(), 0);
+    assert_eq!(system.tracked_local_tx_count(), 0);
 }

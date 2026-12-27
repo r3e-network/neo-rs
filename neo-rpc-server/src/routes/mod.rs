@@ -312,7 +312,7 @@ const MAX_VALIDATE_TX_BODY_BYTES: usize = 192 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
 struct TransferFilterQuery {
-    #[serde(default)]
+    #[serde(default, alias = "assets")]
     asset: Option<String>,
     #[serde(default)]
     address: Option<String>,
@@ -326,7 +326,7 @@ struct TransferRangeQuery {
     from: Option<String>,
     #[serde(default)]
     to: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "assets")]
     asset: Option<String>,
     #[serde(default)]
     address: Option<String>,
@@ -340,13 +340,13 @@ fn filter_object_from_query(
     verified_only: Option<String>,
 ) -> Option<Value> {
     let mut map = Map::new();
-    if let Some(a) = asset.filter(|s| !s.trim().is_empty()) {
+    if let Some(a) = asset {
         map.insert("asset".to_string(), Value::String(a));
     }
-    if let Some(a) = address.filter(|s| !s.trim().is_empty()) {
+    if let Some(a) = address {
         map.insert("address".to_string(), Value::String(a));
     }
-    if let Some(v) = verified_only.filter(|s| !s.trim().is_empty()) {
+    if let Some(v) = verified_only {
         map.insert("verified_only".to_string(), Value::String(v));
     }
     (!map.is_empty()).then_some(Value::Object(map))
@@ -518,6 +518,24 @@ async fn dispatch_rest_validate_transaction(filters: RpcFilters, req: Request) -
     .await
 }
 
+// Both transaction views share the status method's access and rate limits.
+fn transaction_view(
+    filters: RpcFilters,
+    callback: fn(&RpcServer, &[Value]) -> Result<Value, RpcError>,
+) -> routing::MethodRouter {
+    routing::get(
+        move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
+            dispatch_rest_exchange(
+                filters.clone(),
+                req,
+                "experimental_gettransactionstatus",
+                vec![Value::String(hash)],
+                callback,
+            )
+        },
+    )
+}
+
 fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
     let f_height = filters.clone();
     let f_version = filters.clone();
@@ -535,8 +553,7 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
     let f_reconcile_balances = filters.clone();
     let f_validate_tx = filters.clone();
     let f_tx = filters.clone();
-    let f_tx_status = filters.clone();
-    let f_log = filters;
+    let f_log = filters.clone();
 
     router
         .route(
@@ -778,21 +795,11 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
         )
         .route(
             "/api/v1/transactions/{hash}/status",
-            routing::get(
-                move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
-                    let f = f_tx_status.clone();
-                    async move {
-                        dispatch_rest_exchange(
-                            f,
-                            req,
-                            "experimental_gettransactionstatus",
-                            vec![Value::String(hash)],
-                            crate::exchange_api::get_transaction_status,
-                        )
-                        .await
-                    }
-                },
-            ),
+            transaction_view(filters.clone(), crate::exchange_api::get_transaction_status),
+        )
+        .route(
+            "/api/v1/transactions/{hash}/receipt",
+            transaction_view(filters, crate::exchange_api::get_transaction_receipt),
         )
         .route(
             "/api/v1/applicationlog/{hash}",

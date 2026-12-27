@@ -19,6 +19,28 @@ use tower::ServiceExt;
 
 use crate::test_support::{build_signed_transaction, persist_transaction_record, test_system};
 
+#[test]
+fn rest_transfer_filters_keep_asset_alias_and_reject_duplicates() {
+    let query: TransferFilterQuery = serde_urlencoded::from_str("assets=one%2Ctwo").unwrap();
+    assert_eq!(query.asset.as_deref(), Some("one,two"));
+    let range: TransferRangeQuery = serde_urlencoded::from_str("from=1&to=2&assets=one").unwrap();
+    assert_eq!(range.asset.as_deref(), Some("one"));
+    let both = "asset=one&assets=two";
+    assert!(serde_urlencoded::from_str::<TransferFilterQuery>(both).is_err());
+    assert!(serde_urlencoded::from_str::<TransferRangeQuery>(both).is_err());
+}
+
+#[test]
+fn empty_rest_transfer_filters_reach_validation() {
+    assert!(filter_object_from_query(None, None, None).is_none());
+    let value =
+        filter_object_from_query(Some(String::new()), Some("  ".into()), Some(String::new()));
+    assert_eq!(
+        value,
+        Some(serde_json::json!({"asset": "", "address": "  ", "verified_only": ""}))
+    );
+}
+
 async fn send_test_request(
     routes: &Router,
     req: axum::http::Request<axum::body::Body>,
@@ -635,17 +657,19 @@ async fn saturated_heavy_rpc_preserves_request_id_and_cancelling_waiter_leaks_no
     let limiter = server.read().heavy_rpc_limiter();
     limiter.set_effective_cap(1);
     let permit = limiter.try_acquire().unwrap();
+    let occupied = limiter.stats();
     let cancelled = tokio::time::timeout(
         std::time::Duration::from_millis(25),
         send_test_request(&router, test_rpc_post("invokescript", json!(19))),
     )
     .await;
     assert!(cancelled.is_err());
-    assert_eq!(limiter.stats().0, 1);
+    assert_eq!(limiter.stats(), occupied);
     let (_, _, body) = send_test_request(&router, test_rpc_post("invokescript", json!(20))).await;
     let response: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(response["error"]["code"], -32000);
     assert_eq!(response["id"], 20, "{response}");
+    assert_eq!(limiter.stats().3, occupied.3 + 1);
     drop(permit);
     assert_eq!(limiter.stats().0, 0);
     assert!(limiter.try_acquire().is_some());
@@ -658,17 +682,22 @@ async fn heavy_notifications_and_oversized_batches_need_no_execution_permit() {
     let limiter = server.read().heavy_rpc_limiter();
     limiter.set_effective_cap(1);
     let _permit = limiter.try_acquire().unwrap();
+    // Hold the sole slot through both requests. An attempted acquisition
+    // must either return busy or increment rejected_total. Measuring route
+    // latency instead also counts unrelated blocking-pool scheduling.
+    let occupied = limiter.stats();
+    assert_eq!(occupied.0, 1);
+    assert_eq!(occupied.1, 1);
+    let watchdog = std::time::Duration::from_secs(10);
     let batch = br#"[{"method":"invokescript"},{"method":"getblockcount","id":3}]"#;
     let request = axum::http::Request::post("/")
         .header(CONTENT_LENGTH, batch.len())
         .body(axum::body::Body::from(&batch[..]))
         .unwrap();
-    let (status, _, body) = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        send_test_request(&router, request),
-    )
-    .await
-    .expect("notification waited on an execution permit");
+    let (status, _, body) = tokio::time::timeout(watchdog, send_test_request(&router, request))
+        .await
+        .expect("notification batch did not complete");
+    assert_eq!(limiter.stats(), occupied, "notification consumed a permit");
     assert_eq!(status, StatusCode::OK);
     let reply: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(reply.as_array().unwrap().len(), 1);
@@ -680,16 +709,17 @@ async fn heavy_notifications_and_oversized_batches_need_no_execution_permit() {
         .header(CONTENT_LENGTH, body.len())
         .body(axum::body::Body::from(body))
         .unwrap();
-    let (status, _, body) = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        send_test_request(&router, request),
-    )
-    .await
-    .expect("oversized batch waited on an execution permit");
+    let (status, _, body) = tokio::time::timeout(watchdog, send_test_request(&router, request))
+        .await
+        .expect("oversized batch did not complete");
     assert_eq!(status, StatusCode::OK);
     let reply: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(reply["error"]["code"], -32600);
-    assert_eq!(limiter.stats().0, 1);
+    assert_eq!(
+        limiter.stats(),
+        occupied,
+        "oversized batch consumed a permit"
+    );
 }
 
 #[tokio::test]

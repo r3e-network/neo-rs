@@ -57,7 +57,7 @@ pub fn openapi_spec_for(node_version: &str, caps: DiscoveryCapabilities) -> Valu
     }
     if caps.experimental {
         rpc_desc.push_str(
-            ", and extensions (experimental_debugtracescript, experimental_debugtracetransaction, experimental_debugtraceblock, experimental_agentsimulatetransaction, experimental_getstoragewithproof, experimental_getblockapplicationlogs, experimental_getblocktransfers, experimental_getblocktransfersrange, experimental_gettransactionstatus, experimental_getfeeinfo, experimental_getbatchnep17balances, experimental_agentpolicyregister [auth], experimental_agentpolicyrevoke [auth], experimental_agentpolicyevaluate [auth], experimental_agentpolicyaudit [auth])",
+            ", and extensions (experimental_debugtracescript, experimental_debugtracetransaction, experimental_debugtraceblock, experimental_agentsimulatetransaction, experimental_getstoragewithproof, experimental_getblockapplicationlogs, experimental_getblocktransfers, experimental_getblocktransfersrange, experimental_gettransactionstatus, experimental_getfeeinfo, experimental_validaterawtransaction, experimental_getbatchnep17balances, experimental_agentpolicyregister [auth], experimental_agentpolicyrevoke [auth], experimental_agentpolicyevaluate [auth], experimental_agentpolicyaudit [auth])",
         );
     }
     rpc_desc.push('.');
@@ -234,6 +234,19 @@ pub fn openapi_spec_for(node_version: &str, caps: DiscoveryCapabilities) -> Valu
                     "responses": { "200": { "description": "JSON-RPC 2.0 response envelope" } }
                 }
             },
+            "/api/v1/transactions/{hash}/receipt": {
+                "get": {
+                    "summary": "Read a committed transaction receipt without changing local rebroadcast tracking",
+                    "description": "A confirmed receipt reports inclusion, confirmations, transaction availability and execution evidence. Check vmstate and execution_evidence separately. A null vmstate is unresolved. not_found means there is no receipt in this node's ledger and says nothing about the mempool.",
+                    "parameters": [
+                        { "name": "hash", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Hexadecimal transaction hash (UInt256)" }
+                    ],
+                    "responses": {
+                        "200": { "description": "JSON-RPC 2.0 envelope with a confirmed or not_found result, or an RPC error" },
+                        "401": { "description": "Missing or invalid RPC credentials" }
+                    }
+                }
+            },
             "/api/v1/applicationlog/{hash}": {
                 "get": {
                     "summary": "RESTful application log lookup (delegates to getapplicationlog)",
@@ -300,7 +313,7 @@ pub fn llms_txt_for(node_version: &str, caps: DiscoveryCapabilities) -> String {
     }
     if caps.experimental {
         rpc_methods.push_str(
-            ", `experimental_debugtracescript`, `experimental_debugtracetransaction`, `experimental_debugtraceblock`, `experimental_agentsimulatetransaction`, `experimental_getstoragewithproof`, `experimental_getblockapplicationlogs`, `experimental_getblocktransfers`, `experimental_getblocktransfersrange`, `experimental_gettransactionstatus`, `experimental_getfeeinfo`, `experimental_getbatchnep17balances`, `experimental_agentpolicyregister` [auth], `experimental_agentpolicyrevoke` [auth], `experimental_agentpolicyevaluate` [auth], `experimental_agentpolicyaudit` [auth]",
+            ", `experimental_debugtracescript`, `experimental_debugtracetransaction`, `experimental_debugtraceblock`, `experimental_agentsimulatetransaction`, `experimental_getstoragewithproof`, `experimental_getblockapplicationlogs`, `experimental_getblocktransfers`, `experimental_getblocktransfersrange`, `experimental_gettransactionstatus`, `experimental_getfeeinfo`, `experimental_validaterawtransaction`, `experimental_getbatchnep17balances`, `experimental_agentpolicyregister` [auth], `experimental_agentpolicyrevoke` [auth], `experimental_agentpolicyevaluate` [auth], `experimental_agentpolicyaudit` [auth]",
         );
     }
     let mcp_line = if caps.mcp_active() {
@@ -315,7 +328,7 @@ pub fn llms_txt_for(node_version: &str, caps: DiscoveryCapabilities) -> String {
          \n\
          ## Endpoints\n\
          - POST `/` : Neo N3 JSON-RPC 2.0 ({rpc_methods})\n\
-         - GET  `/api/v1/*` : Read-only RESTful gateway (`height`, `version`, `stateheight`, `mempool`, `fees`, `peers`, `committee`, `validators`, `contracts/{{hash}}`, `blocks/transfers`, `blocks/{{id}}`, `blocks/{{id}}/applicationlogs`, `blocks/{{id}}/transfers`, `transactions/{{hash}}`, `transactions/{{hash}}/status`, `applicationlog/{{hash}}`, POST `reconcile/balances`, POST `transactions/validate`)\n\
+         - GET  `/api/v1/*` : Read-only RESTful gateway (`height`, `version`, `stateheight`, `mempool`, `fees`, `peers`, `committee`, `validators`, `contracts/{{hash}}`, `blocks/transfers`, `blocks/{{id}}`, `blocks/{{id}}/applicationlogs`, `blocks/{{id}}/transfers`, `transactions/{{hash}}`, `transactions/{{hash}}/status`, `transactions/{{hash}}/receipt`, `applicationlog/{{hash}}`, POST `reconcile/balances`, POST `transactions/validate`)\n\
          - GET  `/ws` : WebSocket event stream (`block_added`, `transaction_added`, `transaction_removed`, `notification`)\n\
          {mcp_line}\
          - GET  `/openapi.json` : OpenAPI v3.1 document\n\
@@ -363,6 +376,14 @@ mod tests {
         assert!(spec["paths"]["/api/v1/blocks/{id}/applicationlogs"].is_object());
         assert!(spec["paths"]["/api/v1/blocks/{id}/transfers"].is_object());
         assert!(spec["paths"]["/api/v1/transactions/{hash}/status"].is_object());
+        assert!(spec["paths"]["/api/v1/transactions/{hash}/receipt"]["get"].is_object());
+        assert!(spec["paths"]["/api/v1/transactions/validate"].is_object());
+        assert!(
+            spec["paths"]["/"]["post"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("experimental_validaterawtransaction")
+        );
         let txt = llms_txt("1.0.0");
         assert!(txt.contains("untrusted_onchain_data"));
         assert_eq!(txt.contains("/mcp"), cfg!(feature = "mcp"));
@@ -372,8 +393,10 @@ mod tests {
         assert!(txt.contains("committee"));
         assert!(txt.contains("validators"));
         assert!(txt.contains("contracts/{hash}"));
+        assert!(txt.contains("transactions/{hash}/receipt"));
         assert!(txt.contains("experimental_getstoragewithproof"));
         assert!(txt.contains("experimental_agentsimulatetransaction"));
+        assert!(txt.contains("experimental_validaterawtransaction"));
         assert!(txt.contains("experimental_agentpolicyregister"));
         assert!(txt.contains("experimental_agentpolicyevaluate"));
         assert!(txt.contains("experimental_agentpolicyaudit"));

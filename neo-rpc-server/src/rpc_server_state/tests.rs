@@ -273,6 +273,8 @@ async fn getproof_serves_a_proof_that_verifies_to_the_stored_value() {
 async fn getstateroot_serves_the_signed_root_once_accepted() {
     let (system, server, _temp) = make_server();
     let root = seed_state(&system);
+    let local = RpcServerState::get_state_root(&server, &[Value::from(1)]).expect("local root");
+    assert_eq!(local["witnesses"], json!([]));
 
     // The store files an accepted signed root under the validated key and
     // leaves the local record as it is; `getstateroot` answers with the signed one.

@@ -16,6 +16,21 @@ use crate::runtime_bridge::block_on_send;
 use crate::rpc_error::RpcError;
 use neo_cryptography::Base64;
 
+/// Resolve the exact height using the same pinned chain view as the caller.
+/// The validation cursor can advance past unsigned or missing heights.
+pub(crate) fn state_root_at_height(
+    store: &neo_storage::persistence::StoreCache,
+    height: u32,
+) -> Result<Option<neo_system::state_service::StateRoot>, RpcError> {
+    use neo_system::state_service::commit_handlers::{
+        read_state_root_record, read_validated_state_root_record,
+    };
+    match read_validated_state_root_record(store, height).map_err(internal_error)? {
+        Some(root) => Ok(Some(root)),
+        None => read_state_root_record(store, height).map_err(internal_error),
+    }
+}
+
 /// Registration uses ASCII folding. Borrow the common lowercase spelling and
 /// leave the original method available for errors and diagnostics.
 #[inline]

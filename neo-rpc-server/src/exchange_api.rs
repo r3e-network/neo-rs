@@ -1,7 +1,8 @@
 //! Exchange-oriented atomic read endpoints for deposit scanning and withdrawal lifecycle tracking.
 //!
 //! Exposed via REST v1 (`/api/v1/blocks/{id}/applicationlogs`,
-//! `/api/v1/blocks/{id}/transfers`, `/api/v1/transactions/{hash}/status`) and
+//! `/api/v1/blocks/{id}/transfers`, `/api/v1/transactions/{hash}/receipt`,
+//! and `/api/v1/transactions/{hash}/status`) and
 //! opt-in `experimental_*` JSON-RPC methods without modifying any standard
 //! Neo N3 C# `v3.11.6` RPC semantics.
 
@@ -9,12 +10,13 @@ use crate::application_logs::ApplicationLogsService;
 use crate::rpc_error::RpcError;
 use crate::rpc_helpers::{
     address_hash, decode_read_base64, expect_hex_hash_param, internal_error, invalid_params,
+    state_root_at_height,
 };
 use crate::rpc_server::RpcServer;
-use neo_cryptography::Hex;
-use neo_execution::application_engine::ApplicationEngine;
-use neo_execution::ledger::validation::{TransactionVerificationContext, verify_transaction};
+use neo_cryptography::{Hex, MerkleTree};
+use neo_execution::application_engine::{ApplicationEngine, FEE_FACTOR};
 use neo_execution::native::ledger_contract::{HashOrIndex, LedgerContract};
+use neo_execution::native::trimmed_block::TrimmedBlock;
 use neo_execution::native::{ContractManagement, GasToken, NeoToken, PolicyContract};
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, VerifyResult};
 use neo_protocol::Hardfork;
@@ -27,13 +29,21 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod receipt;
+pub(crate) use receipt::get_transaction_receipt;
+use receipt::{ConfirmedStatus, read_confirmations, resolve_confirmation};
+pub use receipt::{TransactionReceipt, read_transaction_receipt};
+
+#[cfg(any(feature = "admin", feature = "mcp"))]
+pub(crate) const TRANSACTION_STATUS_METHOD: &str = "experimental_gettransactionstatus";
+
 const MAX_BIGINT_BYTES: usize = 32;
 /// Maximum inclusive block span permitted in one `/api/v1/blocks/transfers` range query.
 pub(crate) const MAX_TRANSFER_RANGE_BLOCKS: u32 = 64;
 /// Maximum addresses permitted in one `/api/v1/reconcile/balances` batch query.
 pub(crate) const MAX_BATCH_BALANCE_ADDRESSES: usize = 200;
 /// Maximum listed-asset script hashes accepted in one transfer whitelist filter.
-const MAX_ASSET_FILTER_ENTRIES: usize = 64;
+pub(crate) const MAX_ASSET_FILTER_ENTRIES: usize = 64;
 /// Maximum verified mempool transactions sampled for fee-per-byte percentile estimation.
 const MAX_FEE_SAMPLE_TXS: usize = 512;
 /// Default `ValidUntilBlock` headroom recommended to offline withdrawal signers (~50 minutes).
@@ -68,8 +78,54 @@ fn parse_block_id_param(params: &[Value]) -> Result<HashOrIndex, RpcError> {
     }
 }
 
+/// Bind a retained block to its canonical index and transaction list. A
+/// compact ledger can retain the previous hash without the corresponding body.
+pub fn checked_block(
+    ledger: &LedgerContract,
+    store: &StoreCache,
+    hash: UInt256,
+    index: Option<u32>,
+    tip: u32,
+) -> Result<Option<TrimmedBlock>, RpcError> {
+    let block = ledger
+        .get_trimmed_block(store, &hash)
+        .map_err(internal_error)?;
+    // An indexed tip and the current-block pointer are independent ledger
+    // entries. Check both pointers even if the block body was pruned.
+    let known_height = index.or_else(|| block.as_ref().map(TrimmedBlock::index));
+    if known_height == Some(tip) && ledger.current_hash(store).map_err(internal_error)? != hash {
+        return Err(internal_error("inconsistent ledger tip hash"));
+    }
+    let Some(block) = block else {
+        return Ok(None);
+    };
+    let height = block.index();
+    let canonical = match index {
+        // The caller already resolved this height to the requested hash.
+        Some(expected) => expected == height,
+        None => {
+            ledger
+                .get_block_hash_by_index(store, height)
+                .map_err(internal_error)?
+                == Some(hash)
+        }
+    };
+    if !canonical || height > tip || block.try_hash().map_err(internal_error)? != hash {
+        return Err(internal_error("inconsistent ledger block header"));
+    }
+    let ids = block.hashes();
+    if MerkleTree::compute_root(ids).unwrap_or_default() != *block.header.merkle_root()
+        || (ids.len() > 1 && ids.iter().collect::<HashSet<_>>().len() != ids.len())
+    {
+        return Err(internal_error("inconsistent ledger transaction list"));
+    }
+    Ok(Some(block))
+}
+
 struct AtomicBlockLogsBundle {
+    store: StoreCache,
     block_hash: UInt256,
+    previous_hash: UInt256,
     block_index: u32,
     block_time: u64,
     confirmations: u64,
@@ -99,23 +155,25 @@ fn load_atomic_block_logs(
 
     // 1. Single chain snapshot using TrimmedBlock (header + tx hashes only;
     // avoids loading & deserializing full transaction bodies/witnesses from MDBX).
-    let (block_hash, block_index, block_time, current_index, tx_hashes) = {
-        let store_cache = system.try_read_snapshot().map_err(internal_error)?;
+    let store_cache = system.try_read_snapshot().map_err(internal_error)?;
+    let (block_hash, previous_hash, block_index, block_time, current_index, tx_hashes) = {
         let ledger = LedgerContract::new();
-        let resolved_hash = match target {
-            HashOrIndex::Hash(hash) => hash,
-            HashOrIndex::Index(idx) => ledger
-                .get_block_hash_by_index(&store_cache, idx)
-                .map_err(internal_error)?
-                .ok_or_else(RpcError::unknown_block)?,
+        let (resolved_hash, index) = match target {
+            HashOrIndex::Hash(hash) => (hash, None),
+            HashOrIndex::Index(idx) => (
+                ledger
+                    .get_block_hash_by_index(&store_cache, idx)
+                    .map_err(internal_error)?
+                    .ok_or_else(RpcError::unknown_block)?,
+                Some(idx),
+            ),
         };
-        let trimmed = ledger
-            .get_trimmed_block(&store_cache, &resolved_hash)
-            .map_err(internal_error)?
-            .ok_or_else(RpcError::unknown_block)?;
         let current_index = ledger.current_index(&store_cache).map_err(internal_error)?;
+        let trimmed = checked_block(&ledger, &store_cache, resolved_hash, index, current_index)?
+            .ok_or_else(RpcError::unknown_block)?;
         (
             resolved_hash,
+            *trimmed.header.prev_hash(),
             trimmed.header.index(),
             trimmed.header.timestamp(),
             current_index,
@@ -123,10 +181,8 @@ fn load_atomic_block_logs(
         )
     };
     let confirmations = u64::from(current_index.saturating_sub(block_index)).saturating_add(1);
-    let state_root_validated = system.state_store_typed().ok().flatten().map(|state| {
-        let (_, validated) = state.root_indices();
-        validated.is_some_and(|validated_idx| block_index <= validated_idx)
-    });
+    let state_root_validated =
+        state_root_at_height(&store_cache, block_index)?.map(|root| root.witness.is_some());
 
     // 2. Single ApplicationLogs snapshot for the block log + every tx log.
     let (block_log_opt, tx_log_entries) = logs_service
@@ -149,7 +205,9 @@ fn load_atomic_block_logs(
     }
 
     Ok(AtomicBlockLogsBundle {
+        store: store_cache,
         block_hash,
+        previous_hash,
         block_index,
         block_time,
         confirmations,
@@ -179,6 +237,7 @@ pub(crate) fn get_block_application_logs(
         .collect();
     Ok(json!({
         "blockhash": bundle.block_hash.to_string(),
+        "previousblockhash": bundle.previous_hash.to_string(),
         "index": bundle.block_index,
         "time": bundle.block_time,
         "confirmations": bundle.confirmations,
@@ -259,17 +318,17 @@ impl TransferFilter {
         let obj = value
             .as_object()
             .ok_or_else(|| invalid_params("transfer filter must be a JSON object"))?;
+        if obj.contains_key("asset") && obj.contains_key("assets") {
+            return Err(invalid_params("specify either 'asset' or 'assets'"));
+        }
         let raw_assets = obj.get("asset").or_else(|| obj.get("assets"));
         let assets = match raw_assets.filter(|v| !v.is_null()) {
             None => None,
             Some(Value::String(s)) => {
                 let mut set = HashSet::new();
-                for part in s.split(',') {
+                for (index, part) in s.split(',').enumerate() {
                     let trimmed = part.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if set.len() >= MAX_ASSET_FILTER_ENTRIES {
+                    if index >= MAX_ASSET_FILTER_ENTRIES {
                         return Err(invalid_params(format!(
                             "asset filter exceeds maximum of {MAX_ASSET_FILTER_ENTRIES} entries"
                         )));
@@ -279,7 +338,7 @@ impl TransferFilter {
                             .map_err(|_| invalid_params("invalid asset script hash filter"))?,
                     );
                 }
-                (!set.is_empty()).then_some(set)
+                Some(set)
             }
             Some(Value::Array(arr)) => {
                 if arr.len() > MAX_ASSET_FILTER_ENTRIES {
@@ -293,15 +352,12 @@ impl TransferFilter {
                         invalid_params("asset filter entries must be UInt160 hex strings")
                     })?;
                     let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
                     set.insert(
                         UInt160::parse(trimmed)
                             .map_err(|_| invalid_params("invalid asset script hash filter"))?,
                     );
                 }
-                (!set.is_empty()).then_some(set)
+                Some(set)
             }
             Some(_) => {
                 return Err(invalid_params(
@@ -311,11 +367,10 @@ impl TransferFilter {
         };
         let address = match obj.get("address").filter(|v| !v.is_null()) {
             None => None,
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(
+            Some(Value::String(s)) => Some(
                 address_hash(s.trim(), address_version)
                     .map_err(|_| invalid_params("invalid address filter"))?,
             ),
-            Some(Value::String(_)) => None,
             Some(_) => {
                 return Err(invalid_params(
                     "address filter must be a Neo N3 address or UInt160 hex string",
@@ -327,7 +382,7 @@ impl TransferFilter {
             Some(Value::Bool(b)) => *b,
             Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" => true,
-                "false" | "0" | "" => false,
+                "false" | "0" => false,
                 _ => {
                     return Err(invalid_params(
                         "verified_only filter must be a boolean ('true' or 'false')",
@@ -343,77 +398,105 @@ impl TransferFilter {
         })
     }
 
-    fn matches(&self, asset: UInt160, from: Option<UInt160>, to: Option<UInt160>) -> bool {
-        if let Some(allowed) = &self.assets
-            && !allowed.contains(&asset)
-        {
-            return false;
-        }
-        if let Some(expected_addr) = self.address
-            && from != Some(expected_addr)
-            && to != Some(expected_addr)
-        {
-            return false;
-        }
-        true
+    fn matches_asset(&self, asset: UInt160) -> bool {
+        self.assets.as_ref().is_none_or(|set| set.contains(&asset))
+    }
+
+    fn matches_address(&self, from: Option<UInt160>, to: Option<UInt160>) -> bool {
+        self.address
+            .is_none_or(|addr| from == Some(addr) || to == Some(addr))
     }
 }
 
-/// Lazily caches on-chain `ContractManagement` manifest `supported_standards`
-/// lookups per emitting contract hash so fake-deposit `"Transfer"` notifications
-/// from non-standard contracts are flagged (and optionally dropped under
-/// `verified_only = true`), while empty blocks and pure native NEO/GAS blocks
-/// open **zero** extra MDBX read snapshots.
+/// Resolve each manifest once in the same chain view as the block headers.
 struct StandardVerifier<'a> {
-    system: Option<&'a neo_system::NeoSystem>,
-    store: Option<StoreCache>,
+    store: &'a StoreCache,
     cache: HashMap<UInt160, (bool, bool)>,
 }
 
 impl<'a> StandardVerifier<'a> {
-    fn new(system: Option<&'a neo_system::NeoSystem>) -> Self {
+    fn new(store: &'a StoreCache) -> Self {
         Self {
-            system,
-            store: None,
+            store,
             cache: HashMap::new(),
         }
     }
 
-    fn supports(&mut self, contract: UInt160, is_nep11: bool) -> bool {
+    fn supports(&mut self, contract: UInt160, is_nep11: bool) -> Result<bool, RpcError> {
         if contract == NeoToken::contract_hash() || contract == GasToken::contract_hash() {
-            return !is_nep11;
+            return Ok(!is_nep11);
         }
-        if let Some(&(nep17, nep11)) = self.cache.get(&contract) {
-            return if is_nep11 { nep11 } else { nep17 };
-        }
-        let result = if let Some(system) = self.system {
-            if self.store.is_none() {
-                self.store = system.try_read_snapshot().ok();
+        let result = match self.cache.entry(contract) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let state =
+                    ContractManagement::get_contract_from_store_cache(self.store, &contract)
+                        .map_err(internal_error)?;
+                let supported = state.map_or((false, false), |state| {
+                    let standards = &state.manifest.supported_standards;
+                    (
+                        standards.iter().any(|s| s.eq_ignore_ascii_case("NEP-17")),
+                        standards.iter().any(|s| s.eq_ignore_ascii_case("NEP-11")),
+                    )
+                });
+                *entry.insert(supported)
             }
-            if let Some(store) = self.store.as_ref()
-                && let Ok(Some(state)) =
-                    ContractManagement::get_contract_from_store_cache(store, &contract)
-            {
-                let nep17 = state
-                    .manifest
-                    .supported_standards
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case("NEP-17"));
-                let nep11 = state
-                    .manifest
-                    .supported_standards
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case("NEP-11"));
-                (nep17, nep11)
-            } else {
-                (false, false)
-            }
-        } else {
-            (false, false)
         };
-        self.cache.insert(contract, result);
-        if is_nep11 { result.1 } else { result.0 }
+        Ok(if is_nep11 { result.1 } else { result.0 })
     }
+}
+
+fn is_application_execution(execution: &Value) -> bool {
+    // Older transaction records omitted the trigger. An explicit trigger
+    // must identify the application, never block or verification activity.
+    execution.is_object() && execution.get("trigger").is_none_or(|t| t == "Application")
+}
+
+pub(crate) fn transaction_execution(log: &Value) -> Option<&Value> {
+    let [execution] = log.get("executions")?.as_array()?.as_slice() else {
+        return None;
+    };
+    is_application_execution(execution).then_some(execution)
+}
+
+// The ledger and ApplicationLogs commit separately. A log with the right hash
+// can still contradict the chain's execution result. Fail the whole scan in
+// either direction, even if this asset or address would have been filtered out.
+fn check_transfer_execution(
+    store: &StoreCache,
+    hash: &UInt256,
+    height: u32,
+    huyao: bool,
+    log: &Value,
+) -> Result<(), RpcError> {
+    let state = LedgerContract::new()
+        .confirmed_transaction_vm_state(store.data_cache(), hash, height)
+        .map_err(internal_error)?;
+    let expected = match state {
+        // Compact imports retain the inclusion height but not the body.
+        None => return Ok(()),
+        Some(VmState::NONE) if !huyao => return Ok(()),
+        Some(state) => state.final_name().ok_or_else(|| {
+            internal_error("ledger transaction has no valid final execution state")
+        })?,
+    };
+    let matches = log
+        .get("executions")
+        .and_then(Value::as_array)
+        .is_some_and(|executions| {
+            !executions.is_empty()
+                && executions.iter().all(|entry| {
+                    entry["vmstate"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+                })
+        });
+    if !matches {
+        return Err(internal_error(
+            "transaction log disagrees with ledger VM state",
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,30 +509,60 @@ fn extract_halt_transfers_from_log(
     nep17_out: &mut Vec<Value>,
     nep11_out: &mut Vec<Value>,
     faulted_tx_count: &mut u64,
-) {
-    let Some(executions) = log.get("executions").and_then(Value::as_array) else {
-        return;
-    };
+) -> Result<(), RpcError> {
+    let executions = log
+        .get("executions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| internal_error("ApplicationLog missing executions"))?;
+    if txid.is_some() && transaction_execution(log).is_none() {
+        // Legacy repeated failures still count once. Never emit a prefix of
+        // transfers from a contradictory or duplicated success record.
+        if executions.len() > 1
+            && executions.iter().all(|entry| {
+                is_application_execution(entry)
+                    && entry["vmstate"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("FAULT"))
+            })
+        {
+            *faulted_tx_count = faulted_tx_count.saturating_add(1);
+            return Ok(());
+        }
+        return Err(internal_error(
+            "transaction ApplicationLog needs one application execution",
+        ));
+    }
     let txid_value = txid.map_or(Value::Null, |h| Value::String(h.to_string()));
 
     for (exec_idx, execution) in executions.iter().enumerate() {
         let vmstate = execution
             .get("vmstate")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !vmstate.eq_ignore_ascii_case("HALT") {
+            .ok_or_else(|| internal_error("ApplicationLog execution missing VM state"))?;
+        let trigger = execution.get("trigger").and_then(Value::as_str);
+        let legacy_halt =
+            txid.is_none() && ApplicationLogsService::legacy_native_halt(trigger, Some(vmstate));
+        if !vmstate.eq_ignore_ascii_case("HALT") && !legacy_halt {
+            if !vmstate.eq_ignore_ascii_case("FAULT") {
+                return Err(internal_error(
+                    "ApplicationLog execution has no final VM state",
+                ));
+            }
             if txid.is_some() {
                 *faulted_tx_count = faulted_tx_count.saturating_add(1);
             }
             continue;
         }
-        let trigger = execution
-            .get("trigger")
-            .and_then(Value::as_str)
-            .unwrap_or("Application");
-        let Some(notifications) = execution.get("notifications").and_then(Value::as_array) else {
-            continue;
-        };
+        if ApplicationLogsService::notifications_truncated(execution) {
+            return Err(internal_error(
+                "HALT notification coverage uncertain: recover complete ApplicationLogs before advancing the scan",
+            ));
+        }
+        let trigger = trigger.unwrap_or("Application");
+        let notifications = execution
+            .get("notifications")
+            .and_then(Value::as_array)
+            .ok_or_else(|| internal_error("HALT execution missing notifications array"))?;
         for (notif_idx, notif) in notifications.iter().enumerate() {
             if notif.get("eventname").and_then(Value::as_str) != Some("Transfer") {
                 continue;
@@ -460,6 +573,9 @@ fn extract_halt_transfers_from_log(
             let Ok(asset_hash) = UInt160::parse(asset) else {
                 continue;
             };
+            if !filter.matches_asset(asset_hash) {
+                continue;
+            }
             let Some(state) = notif.get("state") else {
                 continue;
             };
@@ -472,6 +588,20 @@ fn extract_halt_transfers_from_log(
             if items.len() != 3 && items.len() != 4 {
                 continue;
             }
+            // A rendering failure is an "error: ..." string in place of
+            // a typed VM item. Silently skipping it can leak a partial total.
+            let is_nep11 = items.len() == 4;
+            if items
+                .iter()
+                .any(|item| item.as_str().is_some_and(|s| s.starts_with("error: ")))
+            {
+                if filter.verified_only && !standards.supports(asset_hash, is_nep11)? {
+                    continue;
+                }
+                return Err(internal_error(
+                    "ApplicationLog Transfer argument unavailable",
+                ));
+            }
             let Some(from_opt) = decode_optional_hash160(&items[0]) else {
                 continue;
             };
@@ -481,11 +611,10 @@ fn extract_halt_transfers_from_log(
             let Some(amount) = decode_transfer_amount(&items[2]) else {
                 continue;
             };
-            if !filter.matches(asset_hash, from_opt, to_opt) {
+            if !filter.matches_address(from_opt, to_opt) {
                 continue;
             }
-            let is_nep11 = items.len() == 4;
-            let asset_standard_verified = standards.supports(asset_hash, is_nep11);
+            let asset_standard_verified = standards.supports(asset_hash, is_nep11)?;
             if filter.verified_only && !asset_standard_verified {
                 continue;
             }
@@ -532,6 +661,7 @@ fn extract_halt_transfers_from_log(
             }
         }
     }
+    Ok(())
 }
 
 /// Returns strictly `HALT`-verified canonical NEP-17 and NEP-11 `Transfer`
@@ -545,8 +675,7 @@ pub(crate) fn get_block_transfers(server: &RpcServer, params: &[Value]) -> Resul
     let mut faulted_tx_count = 0u64;
     let mut nep17_transfers = Vec::new();
     let mut nep11_transfers = Vec::new();
-    let system = server.system();
-    let mut standards = StandardVerifier::new(Some(system.as_ref()));
+    let mut standards = StandardVerifier::new(&bundle.store);
 
     extract_halt_transfers_from_log(
         &bundle.block_log,
@@ -557,8 +686,13 @@ pub(crate) fn get_block_transfers(server: &RpcServer, params: &[Value]) -> Resul
         &mut nep17_transfers,
         &mut nep11_transfers,
         &mut faulted_tx_count,
-    );
+    )?;
+    let huyao = server
+        .system()
+        .settings()
+        .is_hardfork_enabled(Hardfork::HfHuyao, bundle.block_index);
     for (tx_hash, tx_log) in &bundle.tx_logs {
+        check_transfer_execution(&bundle.store, tx_hash, bundle.block_index, huyao, tx_log)?;
         extract_halt_transfers_from_log(
             tx_log,
             Some(tx_hash),
@@ -568,12 +702,12 @@ pub(crate) fn get_block_transfers(server: &RpcServer, params: &[Value]) -> Resul
             &mut nep17_transfers,
             &mut nep11_transfers,
             &mut faulted_tx_count,
-        );
+        )?;
     }
-    drop(standards);
 
     Ok(json!({
         "blockhash": bundle.block_hash.to_string(),
+        "previousblockhash": bundle.previous_hash.to_string(),
         "index": bundle.block_index,
         "time": bundle.block_time,
         "confirmations": bundle.confirmations,
@@ -642,44 +776,50 @@ pub(crate) fn get_block_transfers_range(
     }
 
     // 1. Single chain snapshot for tip height + TrimmedBlock headers & tx hashes
-    // in `from..=to` (zero full Transaction body reads or re-hashing).
-    let (current_index, block_meta) = {
-        let store_cache = system.try_read_snapshot().map_err(internal_error)?;
+    // in `from..=to`. Transaction states are checked against this snapshot
+    // below without decoding transaction bodies or recomputing their hashes.
+    let store_cache = system.try_read_snapshot().map_err(internal_error)?;
+    let (current_index, tip_hash, block_meta) = {
         let ledger = LedgerContract::new();
         let tip = ledger.current_index(&store_cache).map_err(internal_error)?;
         if to > tip {
             return Err(RpcError::unknown_block());
         }
         let mut meta = Vec::with_capacity(span as usize);
+        // The caller may only have the previous page's checkpoint. Include
+        // the first link even when earlier block bodies have been pruned.
+        let mut previous = (from == 0).then(UInt256::zero);
         for height in from..=to {
             let block_hash = ledger
                 .get_block_hash_by_index(&store_cache, height)
                 .map_err(internal_error)?
                 .ok_or_else(RpcError::unknown_block)?;
-            let trimmed = ledger
-                .get_trimmed_block(&store_cache, &block_hash)
-                .map_err(internal_error)?
+            let trimmed = checked_block(&ledger, &store_cache, block_hash, Some(height), tip)?
                 .ok_or_else(RpcError::unknown_block)?;
+            let parent = *trimmed.header.prev_hash();
+            if previous.is_some_and(|hash| hash != parent) {
+                return Err(internal_error("inconsistent ledger block range"));
+            }
+            previous = Some(block_hash);
             meta.push((
                 height,
                 block_hash,
+                parent,
                 trimmed.header.timestamp(),
                 trimmed.hashes,
             ));
         }
-        (tip, meta)
+        let tip_hash = ledger.current_hash(&store_cache).map_err(internal_error)?;
+        (tip, tip_hash, meta)
     };
 
-    let validated_root_index = system
-        .state_store_typed()
-        .ok()
-        .flatten()
-        .and_then(|state| state.root_indices().1);
+    let validated_root_index = neo_system::state_service::read_validated_root_cursor(&store_cache)
+        .map_err(internal_error)?;
 
     // 2. Single ApplicationLogs snapshot for every block and transaction in range.
     let log_keys: Vec<(UInt256, Vec<UInt256>)> = block_meta
         .iter()
-        .map(|(_, hash, _, txs)| (*hash, txs.clone()))
+        .map(|(_, hash, _, _, txs)| (*hash, txs.clone()))
         .collect();
     let raw_logs = logs_service
         .get_blocks_and_tx_logs_atomic(&log_keys)
@@ -688,9 +828,9 @@ pub(crate) fn get_block_transfers_range(
     let mut total_tx_count = 0usize;
     let mut total_faulted_tx_count = 0u64;
     let mut blocks_json = Vec::with_capacity(block_meta.len());
-    let mut standards = StandardVerifier::new(Some(system.as_ref()));
+    let mut standards = StandardVerifier::new(&store_cache);
 
-    for ((height, block_hash, block_time, _), (block_log_opt, tx_log_entries)) in
+    for ((height, block_hash, previous_hash, block_time, _), (block_log_opt, tx_log_entries)) in
         block_meta.into_iter().zip(raw_logs)
     {
         let block_log = block_log_opt.ok_or_else(|| {
@@ -713,13 +853,17 @@ pub(crate) fn get_block_transfers_range(
             &mut nep17_transfers,
             &mut nep11_transfers,
             &mut faulted_tx_count,
-        );
+        )?;
+        let huyao = system
+            .settings()
+            .is_hardfork_enabled(Hardfork::HfHuyao, height);
         for (tx_hash, tx_log_opt) in tx_log_entries {
             let tx_log = tx_log_opt.ok_or_else(|| {
                 internal_error(format!(
                     "ApplicationLog missing for transaction {tx_hash} in block {height}"
                 ))
             })?;
+            check_transfer_execution(&store_cache, &tx_hash, height, huyao, &tx_log)?;
             extract_halt_transfers_from_log(
                 &tx_log,
                 Some(&tx_hash),
@@ -729,14 +873,16 @@ pub(crate) fn get_block_transfers_range(
                 &mut nep17_transfers,
                 &mut nep11_transfers,
                 &mut faulted_tx_count,
-            );
+            )?;
         }
         total_faulted_tx_count = total_faulted_tx_count.saturating_add(faulted_tx_count);
         let confirmations = u64::from(current_index.saturating_sub(height)).saturating_add(1);
-        let state_root_validated = validated_root_index.map(|validated| height <= validated);
+        let state_root_validated =
+            state_root_at_height(&store_cache, height)?.map(|root| root.witness.is_some());
 
         blocks_json.push(json!({
             "blockhash": block_hash.to_string(),
+            "previousblockhash": previous_hash.to_string(),
             "index": height,
             "time": block_time,
             "confirmations": confirmations,
@@ -747,7 +893,6 @@ pub(crate) fn get_block_transfers_range(
             "nep11_transfers": nep11_transfers,
         }));
     }
-    drop(standards);
 
     let asset_filter_json = filter.assets.as_ref().map(|set| {
         let mut sorted: Vec<String> = set.iter().map(ToString::to_string).collect();
@@ -759,6 +904,7 @@ pub(crate) fn get_block_transfers_range(
         "from": from,
         "to": to,
         "current_height": current_index,
+        "tip_hash": tip_hash.to_string(),
         "state_root_validated_index": validated_root_index,
         "address_version": address_version,
         "asset_filter": asset_filter_json,
@@ -780,8 +926,8 @@ fn percentile_sorted(sorted: &[i64], numerator: usize, denominator: usize) -> i6
 }
 
 /// Returns current on-chain `PolicyContract` fee parameters, `ValidUntilBlock`
-/// recommendation, and live verified mempool fee-per-byte distribution in one
-/// consistent snapshot for offline HSM/MPC withdrawal builders.
+/// recommendation from one ledger snapshot, and a live sample of verified
+/// mempool fees for offline HSM/MPC withdrawal builders.
 pub(crate) fn get_fee_info(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
     let system = server.system();
     let settings = system.settings();
@@ -789,7 +935,7 @@ pub(crate) fn get_fee_info(server: &RpcServer, _params: &[Value]) -> Result<Valu
     let (
         current_height,
         fee_per_byte,
-        exec_fee_factor,
+        exec_fee_factor_with_decimals,
         storage_price,
         milliseconds_per_block,
         max_valid_until_block_increment,
@@ -801,23 +947,31 @@ pub(crate) fn get_fee_info(server: &RpcServer, _params: &[Value]) -> Result<Valu
         let fee_per_byte = policy
             .get_fee_per_byte_snapshot(&store_cache)
             .map_err(internal_error)?;
-        let exec_fee_factor = policy
-            .get_exec_fee_factor_snapshot(&store_cache, settings, height)
-            .map_err(internal_error)?;
+        if fee_per_byte < 0 {
+            return Err(internal_error("invalid Policy fee per byte"));
+        }
         let faun = settings.is_hardfork_enabled(Hardfork::HfFaun, height);
-        let storage_price = policy
+        let (exec_fee_factor_with_decimals, storage_price) = policy
             .get_fee_settings_snapshot(&store_cache, faun)
-            .map_or(PolicyContract::DEFAULT_STORAGE_PRICE, |(_, sp)| sp);
+            .ok_or_else(|| {
+                internal_error("invalid Policy execution fee factor or storage price")
+            })?;
         let ms_per_block =
             PolicyContract::rpc_milliseconds_per_block_cache(store_cache.data_cache(), settings)
-                .unwrap_or(settings.milliseconds_per_block);
+                .filter(|ms| *ms > 0)
+                .ok_or_else(|| internal_error("invalid Policy block interval"))?;
         let max_vub_inc = policy
             .get_max_valid_until_block_increment_snapshot(&store_cache, settings)
             .map_err(internal_error)?;
+        if max_vub_inc == 0 || height == u32::MAX {
+            return Err(internal_error(
+                "no valid transaction expiry height is available",
+            ));
+        }
         (
             height,
             fee_per_byte,
-            exec_fee_factor,
+            exec_fee_factor_with_decimals,
             storage_price,
             ms_per_block,
             max_vub_inc,
@@ -848,7 +1002,9 @@ pub(crate) fn get_fee_info(server: &RpcServer, _params: &[Value]) -> Result<Valu
     };
 
     let recommended_vub = current_height
-        .saturating_add(DEFAULT_RECOMMENDED_VUB_DELTA.min(max_valid_until_block_increment.max(1)));
+        .saturating_add(DEFAULT_RECOMMENDED_VUB_DELTA.min(max_valid_until_block_increment));
+    let exec_fee_factor =
+        u32::try_from(exec_fee_factor_with_decimals / FEE_FACTOR).map_err(internal_error)?;
 
     Ok(json!({
         "current_height": current_height,
@@ -859,6 +1015,8 @@ pub(crate) fn get_fee_info(server: &RpcServer, _params: &[Value]) -> Result<Valu
         "milliseconds_per_block": milliseconds_per_block,
         "fee_per_byte": fee_per_byte,
         "exec_fee_factor": exec_fee_factor,
+        "exec_fee_factor_with_decimals": exec_fee_factor_with_decimals,
+        "exec_fee_factor_scale": FEE_FACTOR,
         "storage_price": storage_price,
         "mempool_verified_count": verified_count,
         "mempool_unverified_count": unverified_count,
@@ -906,12 +1064,14 @@ pub(crate) fn get_batch_nep17_balances(
     let accounts: Vec<Value> = snapshot
         .accounts
         .into_iter()
-        .map(|(script_hash, balance, unclaimed_gas)| {
+        .map(|account| {
             json!({
-                "address": WalletHelper::to_address(&script_hash, address_version),
-                "scripthash": script_hash.to_string(),
-                "unclaimed_gas": unclaimed_gas,
-                "balance": balance,
+                "address": WalletHelper::to_address(&account.script_hash, address_version),
+                "scripthash": account.script_hash.to_string(),
+                "unclaimed_gas": account.unclaimed_gas,
+                "balance": account.balances,
+                "balances_complete": account.balances_complete,
+                "metadata_timed_out": account.metadata_timed_out,
             })
         })
         .collect();
@@ -922,7 +1082,15 @@ pub(crate) fn get_batch_nep17_balances(
         "state_root_hash": snapshot.state_root_hash.map(|h| h.to_string()),
         "state_root_validated": snapshot.state_root_validated,
         "tracker_indexed_height": snapshot.tracker_indexed_height,
+        "tracker_binding_verified": snapshot.tracker_binding_verified,
         "height_consistent": snapshot.height_consistent,
+        "nep17_balance_gap": snapshot.nep17_balance_gap,
+        "ncsp_balance_seed": snapshot.ncsp_balance_seed.map(|seed| json!({
+            "cutoff_height": seed.cutoff_height,
+            "cutoff_hash": seed.cutoff_hash.to_string(),
+            "holder_hints": seed.holder_hints,
+            "nep17_verified_rows": seed.nep17_verified_rows,
+        })),
         "address_version": address_version,
         "accounts": accounts,
     }))
@@ -937,92 +1105,128 @@ pub(crate) fn get_transaction_status(
     params: &[Value],
 ) -> Result<Value, RpcError> {
     let tx_hash = expect_hex_hash_param(params, 0, "gettransactionstatus")?;
-    let system = server.system();
-    let tracked_for_rebroadcast = system.is_local_transaction_tracked(&tx_hash);
+    transaction_status(server.system_ref(), tx_hash, StatusView::Rpc)
+}
 
+pub(crate) enum StatusView {
+    /// The exchange RPC also retires confirmed and expired local registrations.
+    Rpc,
+    /// Include local operator policy without changing the pool or tracking table.
+    #[cfg(any(feature = "admin", feature = "mcp"))]
+    Inspect,
+}
+
+pub(crate) fn transaction_status(
+    system: &neo_system::NeoSystem,
+    tx_hash: UInt256,
+    view: StatusView,
+) -> Result<Value, RpcError> {
     // 1. Check persisted chain ledger in one snapshot.
     let store_cache = system.try_read_snapshot().map_err(internal_error)?;
     let ledger = LedgerContract::new();
     let current_height = ledger.current_index(&store_cache).map_err(internal_error)?;
-    if let Some(tx_state) = ledger
-        .get_transaction_state(&store_cache, &tx_hash)
-        .map_err(internal_error)?
-    {
-        let block_index = tx_state.block_index();
-        let block_hash = ledger
-            .get_block_hash_by_index(&store_cache, block_index)
-            .map_err(internal_error)?;
-        let block_time = block_hash.and_then(|hash| {
-            ledger
-                .get_trimmed_block(&store_cache, &hash)
-                .ok()
-                .flatten()
-                .map(|b| b.header.timestamp())
-        });
-        drop(store_cache);
+    let confirmed = read_confirmations(&ledger, &store_cache, &[tx_hash], current_height)?
+        .pop()
+        .flatten();
+    drop(store_cache);
+    resolve_status(system, tx_hash, current_height, confirmed, view)
+}
 
-        let confirmations = u64::from(current_height.saturating_sub(block_index)).saturating_add(1);
-        let state_root_validated = system.state_store_typed().ok().flatten().map(|state| {
-            let (_, validated) = state.root_indices();
-            validated.is_some_and(|validated_idx| block_index <= validated_idx)
-        });
+/// Pin the ledger once for all requested hashes. Release it before consulting
+/// independently persisted application logs or taking any live pool locks.
+#[cfg(any(feature = "admin", feature = "mcp"))]
+pub(crate) fn inspect_transaction_statuses(
+    system: &neo_system::NeoSystem,
+    hashes: &[UInt256],
+) -> Result<(u32, UInt256, Vec<Value>), RpcError> {
+    let store = system.try_read_snapshot().map_err(internal_error)?;
+    let ledger = LedgerContract::new();
+    let height = ledger.current_index(&store).map_err(internal_error)?;
+    let tip = ledger.current_hash(&store).map_err(internal_error)?;
+    let records = read_confirmations(&ledger, &store, hashes, height)?;
+    drop(store);
+    let statuses = hashes
+        .iter()
+        .zip(records)
+        .map(|(&hash, record)| resolve_status(system, hash, height, record, StatusView::Inspect))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((height, tip, statuses))
+}
 
-        let (vmstate, exception) = system
-            .get_service::<ApplicationLogsService>()
-            .ok()
-            .flatten()
-            .and_then(|logs| logs.get_transaction_log(&tx_hash))
-            .and_then(|log| {
-                let exec = log.get("executions")?.as_array()?.first()?;
-                let state = exec
-                    .get("vmstate")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let exc = exec
-                    .get("exception")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                Some((state, exc))
-            })
-            .unwrap_or((None, None));
-
-        let tx = tx_state.transaction();
-        let sender = tx.sender().map(|s| s.to_string());
-        // Once confirmed on-chain, remove from the pending rebroadcast tracker
-        // immediately so callers and gauges never observe stale pending status.
-        if tracked_for_rebroadcast {
+fn resolve_status(
+    system: &neo_system::NeoSystem,
+    tx_hash: UInt256,
+    current_height: u32,
+    confirmed: Option<ConfirmedStatus>,
+    view: StatusView,
+) -> Result<Value, RpcError> {
+    if let Some(record) = confirmed {
+        let receipt = resolve_confirmation(system, tx_hash, current_height, record)?;
+        // Do not retire a withdrawal when the read failed. Operator inspection
+        // must never mutate the tracking table, even after a successful read.
+        if matches!(view, StatusView::Rpc) {
             system.untrack_local_transaction(&tx_hash);
         }
-        return Ok(json!({
-            "txid": tx_hash.to_string(),
-            "status": "confirmed",
-            "current_height": current_height,
-            "blockhash": block_hash.map(|h| h.to_string()),
-            "blockindex": block_index,
-            "blocktime": block_time,
-            "confirmations": confirmations,
-            "state_root_validated": state_root_validated,
-            "vmstate": vmstate,
-            "exception": exception,
-            "valid_until_block": tx.valid_until_block(),
-            "network_fee": tx.network_fee().to_string(),
-            "system_fee": tx.system_fee().to_string(),
-            "sender": sender,
-            "tracked_for_rebroadcast": false,
-        }));
+        let tx = receipt.transaction.as_ref();
+        let sender = tx.and_then(Transaction::sender).map(|s| s.to_string());
+        let mut row = receipt.summary(tx_hash, current_height);
+        row["exception"] = json!(receipt.exception);
+        row["valid_until_block"] = json!(tx.map(Transaction::valid_until_block));
+        row["network_fee"] = json!(tx.map(|tx| tx.network_fee().to_string()));
+        row["system_fee"] = json!(tx.map(|tx| tx.system_fee().to_string()));
+        row["sender"] = json!(sender);
+        row["tracked_for_rebroadcast"] = Value::Bool(false);
+        return Ok(row);
     }
-    drop(store_cache);
 
     // 2. Check live mempool (verified vs unverified).
-    let pool_entry = {
+    let tracked_expiry = match view {
+        StatusView::Rpc => system
+            .context()
+            .pending_local_transaction_expiry_or_prune_at(&tx_hash, current_height),
+        #[cfg(any(feature = "admin", feature = "mcp"))]
+        StatusView::Inspect => system
+            .context()
+            .pending_local_transaction_expiry_at(&tx_hash, current_height),
+    };
+    let tracked_for_rebroadcast = tracked_expiry.is_some();
+    let (pool_entry, local_policy) = {
         let mempool = system.mempool();
         let pool = mempool.lock();
-        pool.try_get_with_verified(&tx_hash)
+        let entry = pool.try_get_with_verified(&tx_hash);
+        match view {
+            StatusView::Rpc => (entry, None::<Value>),
+            #[cfg(any(feature = "admin", feature = "mcp"))]
+            StatusView::Inspect => {
+                use neo_system::mempool::tx_firewall::OperatorHold;
+
+                // Observe holds and quarantine under the same lock as membership.
+                // The mutable quarantine lookup would also purge expired episodes.
+                let now = neo_primitives::time_provider::unix_millis();
+                let held = if entry.is_none() {
+                    system.tx_firewall().operator_hold(&tx_hash, now)
+                } else {
+                    None
+                };
+                let quarantined = pool.has_live_quarantine(&tx_hash, now);
+                let policy = json!({
+                    "held": held.is_some(),
+                    "quarantined": quarantined,
+                    "hold_expires_at_ms": held.as_ref().and_then(OperatorHold::expires_at_ms),
+                    "hold_expires_at_block": held.as_ref().and_then(OperatorHold::expires_at_block),
+                    "mempool_verified": entry.as_ref().map(|(_, verified)| *verified),
+                });
+                (
+                    entry.or_else(|| held.map(|h| (h.transaction, h.was_verified))),
+                    Some(policy),
+                )
+            }
+        }
     };
-    if let Some((tx, is_verified)) = pool_entry {
+    let mut result = if let Some((tx, is_verified)) = pool_entry {
         let vub = tx.valid_until_block();
         let blocks_until_expiry = vub.saturating_sub(current_height);
-        return Ok(json!({
+        json!({
             "txid": tx_hash.to_string(),
             "status": if is_verified { "mempool_verified" } else { "mempool_unverified" },
             "current_height": current_height,
@@ -1032,25 +1236,100 @@ pub(crate) fn get_transaction_status(
             "system_fee": tx.system_fee().to_string(),
             "sender": tx.sender().map(|s| s.to_string()),
             "tracked_for_rebroadcast": tracked_for_rebroadcast,
-        }));
-    }
-
-    // 3. Distinguish recently rejected from unknown.
-    let status = if system.is_recently_rejected(&tx_hash) {
-        "recently_rejected"
+        })
     } else {
-        "not_found"
+        // 3. A local submission can leave the pool before its registration
+        // expires. Surface the deadline without implying relay or admission.
+        let mut row = json!({
+            "txid": tx_hash.to_string(),
+            "status": if system.is_recently_rejected(&tx_hash) { "recently_rejected" } else { "not_found" },
+            "current_height": current_height,
+            "tracked_for_rebroadcast": tracked_for_rebroadcast,
+        });
+        if let Some(expiry) = tracked_expiry {
+            row["valid_until_block"] = json!(expiry);
+            row["blocks_until_expiry"] = json!(expiry - current_height);
+        }
+        row
     };
-    Ok(json!({
-        "txid": tx_hash.to_string(),
-        "status": status,
-        "current_height": current_height,
-        "tracked_for_rebroadcast": tracked_for_rebroadcast,
-    }))
+    if let Some(policy) = local_policy {
+        if policy["held"] == true {
+            result["status"] = json!("held");
+        } else if policy["quarantined"] == true {
+            result["status"] = json!("quarantined");
+        }
+        result["local_policy"] = policy;
+    }
+    Ok(result)
+}
+
+/// Execute a transaction on a disposable snapshot, without committing it.
+/// The caller checks the local firewall and owns the snapshot exclusively.
+/// Application code observes the signed fee budget, even when we cap VM work.
+pub(crate) fn simulate_application(
+    tx: &Transaction,
+    store_cache: &StoreCache,
+    settings: &neo_protocol::ProtocolSettings,
+    work_limit: i64,
+) -> Result<(bool, Value), RpcError> {
+    simulate_application_with_timeout(
+        tx,
+        store_cache,
+        settings,
+        work_limit,
+        crate::session::DEFAULT_RPC_VM_TIMEOUT,
+    )
+}
+
+fn simulate_application_with_timeout(
+    tx: &Transaction,
+    store_cache: &StoreCache,
+    settings: &neo_protocol::ProtocolSettings,
+    work_limit: i64,
+    timeout: std::time::Duration,
+) -> Result<(bool, Value), RpcError> {
+    let tx_arc: Arc<dyn neo_primitives::Verifiable> = Arc::new(tx.clone());
+    let persisting_block =
+        crate::session::Session::dummy_persisting_block_for_snapshot(store_cache, settings)?;
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(tx_arc),
+        store_cache.data_cache_arc(),
+        Some(persisting_block),
+        settings.clone(),
+        tx.system_fee(),
+        None,
+        neo_execution::native::composition::default_native_services(),
+    )
+    .map_err(|err| internal_error(err.to_string()))?;
+    let rpc_gas_capped = engine.cap_rpc_execution_gas(work_limit);
+    engine
+        .load_script(tx.script().to_vec(), CallFlags::ALL, None)
+        .map_err(|err| internal_error(err.to_string()))?;
+    engine.set_execution_deadline(Some(std::time::Instant::now() + timeout));
+    engine.execute_allow_fault();
+    let halted = engine.state() == VmState::HALT;
+    let vmstate = if halted { "HALT" } else { "FAULT" };
+    let gas_consumed = engine.fee_consumed();
+    let system_fee_sufficient = tx.system_fee() >= gas_consumed;
+    let exception = engine
+        .fault_exception()
+        .map(crate::application_logs::csharp_fault_exception_message);
+    Ok((
+        halted && system_fee_sufficient,
+        json!({
+            "vmstate": vmstate,
+            "timed_out": engine.execution_timed_out(),
+            "gasconsumed": gas_consumed.to_string(),
+            "system_fee_sufficient": system_fee_sufficient,
+            "rpc_gas_capped": rpc_gas_capped,
+            "exception": exception,
+        }),
+    ))
 }
 
 /// Validates a signed raw Neo N3 transaction against the node's anomaly firewall,
-/// full consensus verification (`verify_transaction`), and optional read-only VM
+/// pool admission rules and optional read-only VM
 /// `Application` dry-run **without** inserting into the mempool or broadcasting
 /// to P2P peers (`testmempoolaccept` equivalent for offline HSM/MPC withdrawal
 /// pipelines).
@@ -1091,66 +1370,29 @@ pub(crate) fn validate_raw_transaction(
     let already_confirmed = ledger
         .contains_transaction(&store_cache, &tx_hash)
         .map_err(internal_error)?;
-    let already_in_mempool = {
+    let preflight = {
         let mempool = system.mempool();
         let pool = mempool.lock();
-        pool.contains_key(&tx_hash)
+        pool.prepare_preflight(&tx)
     };
+    let already_in_mempool = matches!(preflight, Err(VerifyResult::AlreadyInPool));
 
     let verify_result = if already_confirmed {
         VerifyResult::AlreadyExists
-    } else if already_in_mempool {
-        VerifyResult::AlreadyInPool
     } else {
-        let verify_ctx = TransactionVerificationContext::new();
-        verify_transaction(
-            &tx,
-            settings,
-            store_cache.data_cache(),
-            Some(&verify_ctx),
-            &[],
-        )
+        match preflight {
+            Ok(check) => check.verify(store_cache.data_cache(), settings),
+            Err(result) => result,
+        }
     };
 
     let simulation = if simulate && firewall_match.is_none() {
-        let max_gas = server.settings().max_gas_invoke.max(0);
-        let tx_arc: Arc<dyn neo_primitives::Verifiable> = Arc::new(tx.clone());
-        let persisting_block =
-            crate::session::Session::dummy_persisting_block_for_snapshot(&store_cache, settings)?;
-        let mut engine = ApplicationEngine::new(
-            TriggerType::Application,
-            Some(tx_arc),
-            store_cache.data_cache_arc(),
-            Some(persisting_block),
-            settings.clone(),
-            max_gas,
-            None,
-            neo_execution::native::composition::default_native_services(),
-        )
-        .map_err(|err| internal_error(err.to_string()))?;
-        engine
-            .load_script(tx.script().to_vec(), CallFlags::ALL, None)
-            .map_err(|err| internal_error(err.to_string()))?;
-        engine.set_execution_deadline(Some(
-            std::time::Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT,
-        ));
-        engine.execute_allow_fault();
-        let halted = engine.state() == VmState::HALT;
-        let vmstate = if halted { "HALT" } else { "FAULT" };
-        let gas_consumed = engine.fee_consumed();
-        let system_fee_sufficient = tx.system_fee() >= gas_consumed;
-        let exception = engine
-            .fault_exception()
-            .map(crate::application_logs::csharp_fault_exception_message);
-        Some((
-            halted && system_fee_sufficient,
-            json!({
-                "vmstate": vmstate,
-                "gasconsumed": gas_consumed.to_string(),
-                "system_fee_sufficient": system_fee_sufficient,
-                "exception": exception,
-            }),
-        ))
+        Some(simulate_application(
+            &tx,
+            &store_cache,
+            settings,
+            server.settings().max_gas_invoke,
+        )?)
     } else {
         None
     };
@@ -1186,9 +1428,168 @@ mod tests {
     use crate::application_logs::ApplicationLogsSettings;
     use neo_cryptography::Base64;
     use neo_protocol::ProtocolSettings;
+    use neo_storage::persistence::Store;
     use neo_storage::persistence::providers::MemoryStore;
     use neo_system::NeoSystem;
     use std::sync::Arc;
+
+    #[test]
+    fn explicit_asset_filters_never_turn_into_an_unfiltered_scan() {
+        let gas = GasToken::contract_hash();
+        let filter = TransferFilter::parse(Some(&json!({"assets": []})), 53).unwrap();
+        assert!(!filter.matches_asset(gas));
+        assert!(TransferFilter::parse(None, 53).unwrap().matches_asset(gas));
+        for bad in [
+            json!({"asset": "  "}),
+            json!({"asset": format!("{gas},")}),
+            json!({"assets": [""]}),
+            json!({"asset": gas.to_string(), "assets": []}),
+            json!({"address": ""}),
+            json!({"verified_only": ""}),
+        ] {
+            assert!(TransferFilter::parse(Some(&bad), 53).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn standard_verification_uses_the_callers_pinned_manifest() {
+        use neo_execution::contract_state::ContractState;
+
+        let store = MemoryStore::new();
+        let before = StoreCache::new_from_snapshot(store.snapshot());
+        let hash = UInt160::from_bytes(&[0x33; 20]).unwrap();
+        let mut contract = ContractState::new_native(42, hash, "Example".to_string());
+        contract.manifest.supported_standards = vec!["NEP-17".into()];
+        crate::test_support::store_contract_state(
+            &mut StoreCache::new_from_snapshot(store.snapshot()),
+            &contract,
+        );
+        let after = StoreCache::new_from_snapshot(store.snapshot());
+        assert!(
+            !StandardVerifier::new(&before)
+                .supports(hash, false)
+                .unwrap()
+        );
+        let mut verifier = StandardVerifier::new(&after);
+        assert!(verifier.supports(hash, false).unwrap());
+        assert!(!verifier.supports(hash, true).unwrap());
+    }
+
+    #[test]
+    fn incomplete_transaction_logs_do_not_become_empty_transfer_lists() {
+        let store = StoreCache::new_from_snapshot(MemoryStore::new().snapshot());
+        let mut standards = StandardVerifier::new(&store);
+        for malformed in [
+            json!({}),
+            json!({"executions":[]}),
+            json!({"executions":[{"notifications":[]}]}),
+            json!({"executions":[{"vmstate":"HALT"}]}),
+            json!({"executions":[{"vmstate":"HALT","notifications":{}}]}),
+            json!({"executions":[{"vmstate":"HALT","notifications":[]},{"vmstate":"FAULT"}]}),
+            json!({"executions":[{"vmstate":"FAULT"},{"vmstate":"HALT","notifications":[]}]}),
+            json!({"executions":[{"vmstate":"HALT","notifications":[]},{"vmstate":"HALT","notifications":[]}]}),
+            json!({"executions":[{"trigger":"Verification","vmstate":"HALT","notifications":[]}]}),
+            json!({"executions":[{"trigger":null,"vmstate":"HALT","notifications":[]}]}),
+            json!({"executions":[{"trigger":"OnPersist","vmstate":"FAULT"}]}),
+        ] {
+            assert!(
+                extract_halt_transfers_from_log(
+                    &malformed,
+                    Some(&UInt256::zero()),
+                    53,
+                    &TransferFilter::default(),
+                    &mut standards,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut 0,
+                )
+                .is_err(),
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_budget_never_turns_partial_evidence_into_a_successful_scan() {
+        let store = StoreCache::new_from_snapshot(MemoryStore::new().snapshot());
+        let asset = GasToken::contract_hash();
+        let transfer = json!({
+            "contract": asset.to_string(),
+            "eventname": "Transfer",
+            "state": {"type":"Array","value":[
+                {"type":"Any"}, {"type":"ByteString","value":"AQEBAQEBAQEBAQEBAQEBAQEBAQE="},
+                {"type":"Integer","value":"1"}
+            ]}
+        });
+        let scan = |execution: &Value, filter: &TransferFilter| {
+            let mut rows = Vec::new();
+            extract_halt_transfers_from_log(
+                &json!({"executions":[execution]}),
+                Some(&UInt256::zero()),
+                53,
+                filter,
+                &mut StandardVerifier::new(&store),
+                &mut rows,
+                &mut Vec::new(),
+                &mut 0,
+            )
+            .map(|()| rows)
+        };
+        let all = TransferFilter::default();
+        let mut receipt = json!({"vmstate":"HALT", "notifications":[transfer]});
+        assert_eq!(scan(&receipt, &all).unwrap().len(), 1);
+        receipt["notifications_truncated"] = json!(true);
+        assert!(scan(&receipt, &all).is_err(), "known missing suffix");
+        receipt["notifications_truncated"] = json!("false");
+        assert!(scan(&receipt, &all).is_err(), "invalid completeness flag");
+        receipt
+            .as_object_mut()
+            .unwrap()
+            .remove("notifications_truncated");
+        receipt["stack"] = json!(["x".repeat(2 * 1024 * 1024)]);
+        assert!(scan(&receipt, &all).is_err(), "ambiguous legacy budget");
+        receipt["notifications_truncated"] = json!(false);
+        assert_eq!(scan(&receipt, &all).unwrap().len(), 1);
+        receipt["stack"] = json!([]);
+
+        let mut missing = transfer.clone();
+        missing["state"]["value"][2] = json!("error: item size limit exceeded");
+        receipt["notifications"] = json!([transfer, missing]);
+        assert!(
+            scan(&receipt, &all).is_err(),
+            "failed to render a transfer argument"
+        );
+        // A truncated argument on another contract cannot hide a matched GAS
+        // event. A FAULT log also has no committed transfers to recover.
+        receipt["notifications"][1]["contract"] = json!(NeoToken::contract_hash().to_string());
+        let gas = TransferFilter {
+            assets: Some(HashSet::from([asset])),
+            ..Default::default()
+        };
+        assert_eq!(scan(&receipt, &gas).unwrap().len(), 1);
+        receipt["vmstate"] = json!("FAULT");
+        receipt["notifications_truncated"] = json!(true);
+        assert!(scan(&receipt, &all).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_executions_count_once_per_transaction() {
+        let mut faulted = 0;
+        let store = StoreCache::new_from_snapshot(MemoryStore::new().snapshot());
+        let mut standards = StandardVerifier::new(&store);
+        extract_halt_transfers_from_log(
+            &json!({"executions": [{"vmstate": "FAULT"}, {"vmstate": "FAULT"}]}),
+            Some(&UInt256::zero()),
+            53,
+            &TransferFilter::default(),
+            &mut standards,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut faulted,
+        )
+        .unwrap();
+        assert_eq!(faulted, 1);
+    }
 
     #[test]
     fn extract_halt_transfers_filters_fault_and_decodes_nep17_and_nep11() {
@@ -1259,7 +1660,8 @@ mod tests {
         let mut nep11 = Vec::new();
         let mut faulted = 0u64;
         let default_filter = TransferFilter::default();
-        let mut standards = StandardVerifier::new(None);
+        let store = StoreCache::new_from_snapshot(MemoryStore::new().snapshot());
+        let mut standards = StandardVerifier::new(&store);
         extract_halt_transfers_from_log(
             &halt_log,
             Some(&tx_halt),
@@ -1269,7 +1671,8 @@ mod tests {
             &mut nep17,
             &mut nep11,
             &mut faulted,
-        );
+        )
+        .unwrap();
         extract_halt_transfers_from_log(
             &fault_log,
             Some(&tx_fault),
@@ -1279,7 +1682,8 @@ mod tests {
             &mut nep17,
             &mut nep11,
             &mut faulted,
-        );
+        )
+        .unwrap();
 
         assert_eq!(faulted, 1, "FAULT tx must be counted and never credited");
         assert_eq!(nep17.len(), 1);
@@ -1295,6 +1699,41 @@ mod tests {
             WalletHelper::to_address(&from, 53)
         );
         assert_eq!(nep17[0]["to_address"], WalletHelper::to_address(&to, 53));
+
+        // Older native persist handlers left the initial BREAK state in the
+        // block log. The same state in an application log is never final.
+        for trigger in ["OnPersist", "PostPersist"] {
+            let mut legacy = halt_log.clone();
+            legacy["executions"][0]["trigger"] = json!(trigger);
+            legacy["executions"][0]["vmstate"] = json!("BREAK");
+            let mut native = Vec::new();
+            extract_halt_transfers_from_log(
+                &legacy,
+                None,
+                53,
+                &default_filter,
+                &mut standards,
+                &mut native,
+                &mut Vec::new(),
+                &mut 0,
+            )
+            .expect("legacy native log");
+            assert_eq!(native.len(), 1);
+            assert!(native[0]["txid"].is_null());
+            assert!(
+                extract_halt_transfers_from_log(
+                    &legacy,
+                    Some(&tx_halt),
+                    53,
+                    &default_filter,
+                    &mut standards,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut 0,
+                )
+                .is_err()
+            );
+        }
 
         assert_eq!(nep11.len(), 1);
         assert_eq!(nep11[0]["asset_standard_verified"], false);
@@ -1336,7 +1775,8 @@ mod tests {
             &mut neg17,
             &mut neg11,
             &mut faulted,
-        );
+        )
+        .unwrap();
         assert!(
             neg17.is_empty(),
             "negative Transfer amounts must be rejected"
@@ -1363,7 +1803,8 @@ mod tests {
             &mut filtered17,
             &mut filtered11,
             &mut faulted,
-        );
+        )
+        .unwrap();
         assert_eq!(filtered17.len(), 1);
         assert!(
             filtered11.is_empty(),
@@ -1380,6 +1821,7 @@ mod tests {
 
         let mut tx = Transaction::new();
         tx.set_valid_until_block(100);
+        tx.set_system_fee(1_000_000);
         tx.set_signers(vec![neo_protocol::payloads::signer::Signer::new(
             UInt160::from([0x11; 20]),
             neo_primitives::WitnessScope::CALLED_BY_ENTRY,
@@ -1398,6 +1840,7 @@ mod tests {
         // Unsigned tx fails consensus witness/signer verification, yet VM simulation runs cleanly.
         assert_eq!(res["valid"], false);
         assert_eq!(res["simulation"]["vmstate"], "HALT");
+        assert_eq!(res["simulation"]["timed_out"], false);
         // Strictly read-only: must never touch mempool or local tracker.
         assert_eq!(system.mempool().lock().count(), 0);
         assert_eq!(system.tracked_local_tx_count(), 0);
@@ -1405,6 +1848,940 @@ mod tests {
         let bad_err = validate_raw_transaction(&server, &[Value::String("not-valid-b64!".into())])
             .expect_err("malformed base64 must return invalid params");
         assert_eq!(bad_err.code(), RpcError::invalid_params().code());
+    }
+
+    #[tokio::test]
+    async fn dry_run_distinguishes_local_timeout_from_contract_fault() {
+        use neo_vm::OpCode;
+        use std::time::Duration;
+
+        let system = crate::test_support::test_system();
+        let normal = crate::session::DEFAULT_RPC_VM_TIMEOUT;
+        for (opcode, timeout, state, timed_out) in [
+            (OpCode::PUSH1, Duration::ZERO, "FAULT", true),
+            (OpCode::ABORT, normal, "FAULT", false),
+            (OpCode::PUSH1, normal, "HALT", false),
+        ] {
+            let mut tx = Transaction::new();
+            tx.set_system_fee(1_000_000);
+            tx.set_script(vec![opcode as u8]);
+            let view = system.try_read_snapshot().unwrap();
+            let (ok, result) = simulate_application_with_timeout(
+                &tx,
+                &view,
+                system.settings(),
+                tx.system_fee(),
+                timeout,
+            )
+            .unwrap();
+            assert_eq!(result["vmstate"], state, "{result}");
+            assert_eq!(result["timed_out"], timed_out, "{result}");
+            assert_eq!(ok, state == "HALT");
+        }
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dry_run_gas_left_uses_the_signed_transaction_budget() {
+        use crate::test_support::{build_signed_transaction_custom, mint_gas};
+        use neo_vm::{OpCode, ScriptBuilder};
+        use neo_wallets::KeyPair;
+
+        let system = crate::test_support::test_system();
+        let settings = system.settings();
+        let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+        let mut store = system.context().store_snapshot_cache();
+        mint_gas(
+            &mut store,
+            settings,
+            key.get_script_hash(),
+            BigInt::from(500_000_000),
+        );
+        store.try_commit().unwrap();
+        let mut script = ScriptBuilder::new();
+        script.emit_syscall("System.Runtime.GasLeft").unwrap();
+        script.emit_push_int(5_000_000);
+        script.emit_opcode(OpCode::GT);
+        script.emit_opcode(OpCode::ASSERT);
+        let script = script.to_array();
+        for (budget, cap, expected) in [
+            (0, 100_000_000, "FAULT"),
+            (1_000_000, 100_000_000, "FAULT"),
+            (10_000_000, 100_000_000, "HALT"),
+            (10_000_000, 10_000_000, "HALT"),
+            (10_000_000, 100_000, "HALT"),
+            (10_000_000, 1, "FAULT"),
+        ] {
+            let server = RpcServer::new(
+                system.clone(),
+                crate::rpc_server_settings::RpcServerConfig {
+                    max_gas_invoke: cap,
+                    ..Default::default()
+                },
+            );
+            let tx = build_signed_transaction_custom(
+                settings,
+                &key,
+                1,
+                budget,
+                100_000_000,
+                script.clone(),
+            );
+            let result =
+                validate_raw_transaction(&server, &[json!(Base64::encode(tx.to_bytes()))]).unwrap();
+            assert_eq!(result["verify_result"], "Succeed");
+            assert_eq!(
+                result["simulation"]["vmstate"], expected,
+                "budget {budget}: {result}"
+            );
+            assert_eq!(result["simulation"]["rpc_gas_capped"], cap < budget);
+            assert_eq!(result["valid"], expected == "HALT");
+        }
+        assert_eq!(system.mempool().lock().count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fee_info_preserves_fractional_policy_prices_across_faun() {
+        use neo_storage::{StorageItem, StorageKey};
+        let mut settings = ProtocolSettings::mainnet();
+        settings.seed_list.clear();
+        let faun = settings.hardforks[&Hardfork::HfFaun];
+        let system = crate::test_support::test_system_with(settings);
+        let server = RpcServer::new(system.clone(), Default::default());
+        for (height, stored, expected) in [
+            (faun - 1, 30_i64, 30 * FEE_FACTOR),
+            (faun, 30 * FEE_FACTOR, 30 * FEE_FACTOR),
+            (faun + 1, 12345, 12345),
+            (faun + 2, 1, 1),
+        ] {
+            let mut store = system.context().store_snapshot_cache();
+            LedgerContract::new()
+                .set_current_block_state(store.data_cache(), &UInt256::zero(), height)
+                .unwrap();
+            store
+                .try_update(
+                    StorageKey::create(PolicyContract::ID, PolicyContract::PREFIX_EXEC_FEE_FACTOR),
+                    StorageItem::from_bytes(stored.to_le_bytes().to_vec()),
+                )
+                .unwrap();
+            store.try_commit().unwrap();
+            let fees = get_fee_info(&server, &[]).unwrap();
+            assert_eq!(fees["current_height"], height);
+            assert_eq!(fees["exec_fee_factor"], expected / FEE_FACTOR);
+            assert_eq!(fees["exec_fee_factor_with_decimals"], expected);
+            assert_eq!(fees["exec_fee_factor_scale"], FEE_FACTOR);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fee_info_distinguishes_absent_policy_values_from_invalid_values() {
+        use neo_storage::{StorageItem, StorageKey};
+        let system = crate::test_support::test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        for (prefix, field, value) in [
+            (
+                PolicyContract::PREFIX_STORAGE_PRICE,
+                "storage_price",
+                25_000u32,
+            ),
+            (21, "milliseconds_per_block", 4_000),
+            (22, "max_valid_until_block_increment", 99),
+        ] {
+            let key = StorageKey::create(PolicyContract::ID, prefix);
+            let set = |bytes| {
+                let mut store = system.context().store_snapshot_cache();
+                let item = StorageItem::from_bytes(bytes);
+                if store.get(&key).is_some() {
+                    store.try_update(key.clone(), item).unwrap();
+                } else {
+                    store.try_add(key.clone(), item).unwrap();
+                }
+                store.try_commit().unwrap();
+            };
+            for invalid in [vec![0xff], vec![0]] {
+                set(invalid);
+                assert!(get_fee_info(&server, &[]).is_err(), "{field}");
+            }
+            set(value.to_le_bytes().to_vec());
+            assert_eq!(get_fee_info(&server, &[]).unwrap()[field], value);
+        }
+        let fees = get_fee_info(&server, &[]).unwrap();
+        assert_eq!(fees["recommended_valid_until_block"], 99);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn validation_reserves_pending_fees_and_honors_replacement_without_pool_changes() {
+        use crate::test_support::{build_signed_transaction, mint_gas, sign_transaction};
+        use neo_protocol::payloads::{TransactionAttribute, conflicts::Conflicts};
+        use neo_wallets::KeyPair;
+
+        let system = crate::test_support::test_system();
+        let settings = system.settings();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+        let mut store = system.context().store_snapshot_cache();
+        mint_gas(
+            &mut store,
+            settings,
+            key.get_script_hash(),
+            BigInt::from(150_000_000),
+        );
+        store.try_commit().unwrap();
+        let pending = build_signed_transaction(settings, &key, 1, 1000);
+        let mut next = build_signed_transaction(settings, &key, 2, 1000);
+        let check = |tx: &Transaction| {
+            validate_raw_transaction(
+                &server,
+                &[json!(Base64::encode(tx.to_bytes())), json!(false)],
+            )
+            .unwrap()
+        };
+        assert_eq!(check(&next)["valid"], true);
+        let snapshot = system.try_read_snapshot().unwrap();
+        let pool = system.mempool();
+        assert_eq!(
+            pool.lock()
+                .try_add(pending.clone(), snapshot.data_cache(), settings),
+            VerifyResult::Succeed
+        );
+        let duplicate = check(&pending);
+        assert_eq!(duplicate["already_in_mempool"], true);
+        assert_eq!(duplicate["verify_result"], "AlreadyInPool");
+        let exceeds_balance = check(&next);
+        assert_eq!(exceeds_balance["verify_result"], "InsufficientFunds");
+        assert_eq!(exceeds_balance["valid"], false);
+        assert_eq!(
+            pool.lock()
+                .try_add(next.clone(), snapshot.data_cache(), settings),
+            VerifyResult::InsufficientFunds
+        );
+        next.set_attributes(vec![TransactionAttribute::Conflicts(Conflicts {
+            hash: pending.hash(),
+        })]);
+        sign_transaction(&mut next, settings, &key);
+        assert_eq!(check(&next)["verify_result"], "HasConflicts");
+        next.set_network_fee(pending.network_fee() + 1);
+        sign_transaction(&mut next, settings, &key);
+        assert_eq!(check(&next)["valid"], true);
+        assert_eq!(pool.lock().count(), 1);
+        assert!(pool.lock().contains_key(&pending.hash()));
+        assert!(!pool.lock().contains_key(&next.hash()));
+        assert_eq!(system.tracked_local_tx_count(), 0);
+        assert_eq!(
+            pool.lock().try_add(next, snapshot.data_cache(), settings),
+            VerifyResult::Succeed
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebroadcast_status_expires_at_the_queried_ledger_height() {
+        use crate::test_support::build_signed_transaction;
+        use neo_wallets::KeyPair;
+
+        let system = crate::test_support::test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+        let status =
+            |hash: UInt256| get_transaction_status(&server, &[json!(hash.to_string())]).unwrap();
+        let absent = build_signed_transaction(system.settings(), &key, 1, 1000);
+        let queued = build_signed_transaction(system.settings(), &key, 2, 1000);
+        for tx in [&absent, &queued] {
+            system.track_local_transaction(tx.hash(), tx.valid_until_block());
+            let result = status(tx.hash());
+            assert_eq!(result["tracked_for_rebroadcast"], true);
+            assert_eq!(result["valid_until_block"], tx.valid_until_block());
+            assert_eq!(result["blocks_until_expiry"], tx.valid_until_block());
+            #[cfg(feature = "mcp")]
+            {
+                let read = transaction_status(&system, tx.hash(), StatusView::Inspect).unwrap();
+                assert_eq!(read["status"], "not_found");
+                assert_eq!(read["valid_until_block"], result["valid_until_block"]);
+                assert_eq!(read["blocks_until_expiry"], result["blocks_until_expiry"]);
+                assert!(read["local_policy"]["mempool_verified"].is_null());
+            }
+        }
+        assert!(system.mempool().lock().insert_unverified(queued.clone()));
+        for (tx, height, expected) in [
+            (&absent, 1, "not_found"),
+            (&queued, 2, "mempool_unverified"),
+        ] {
+            let mut store = system.context().store_snapshot_cache();
+            LedgerContract::new()
+                .set_current_block_state(store.data_cache(), &UInt256::zero(), height)
+                .unwrap();
+            store.try_commit().unwrap();
+            #[cfg(feature = "mcp")]
+            {
+                let read = transaction_status(&system, tx.hash(), StatusView::Inspect).unwrap();
+                assert_eq!(read["tracked_for_rebroadcast"], false);
+                assert!(system.is_local_transaction_tracked(&tx.hash()));
+            }
+            let result = status(tx.hash());
+            assert_eq!(result["current_height"], height);
+            assert_eq!(result["status"], expected);
+            assert_eq!(result["tracked_for_rebroadcast"], false);
+            assert!(!system.is_local_transaction_tracked(&tx.hash()));
+            if expected == "not_found" {
+                assert!(result.get("valid_until_block").is_none());
+                assert!(result.get("blocks_until_expiry").is_none());
+            } else {
+                assert_eq!(result["blocks_until_expiry"], 0);
+            }
+        }
+        assert_eq!(system.tracked_local_tx_count(), 0);
+    }
+
+    fn funded_rebroadcast_pool() -> (Arc<NeoSystem>, impl Fn(u32, u32) -> Transaction) {
+        use crate::test_support::{build_signed_transaction, mint_gas, sign_transaction};
+        use neo_wallets::KeyPair;
+
+        let system = crate::test_support::test_system();
+        let settings = system.settings();
+        let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+        let mut store = system.context().store_snapshot_cache();
+        mint_gas(
+            &mut store,
+            settings,
+            key.get_script_hash(),
+            BigInt::from(300_i64 * 100_000_000),
+        );
+        store.try_commit().unwrap();
+        let template = build_signed_transaction(settings, &key, 0, 1000);
+        let node = Arc::clone(&system);
+        (system, move |nonce, expiry| {
+            let mut tx = template.clone();
+            tx.set_nonce(nonce);
+            tx.set_valid_until_block(expiry);
+            sign_transaction(&mut tx, node.settings(), &key);
+            tx
+        })
+    }
+
+    fn track_verified(system: &NeoSystem, snapshot: &StoreCache, tx: Transaction) -> UInt256 {
+        let hash = tx.hash();
+        let expiry = tx.valid_until_block();
+        assert_eq!(
+            system
+                .mempool()
+                .lock()
+                .try_add(tx, snapshot.data_cache(), system.settings()),
+            VerifyResult::Succeed
+        );
+        system.track_local_transaction(hash, expiry);
+        hash
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn agent_status_distinguishes_local_policy_without_rpc_or_pool_changes() {
+        let (system, signed) = funded_rebroadcast_pool();
+        let snapshot = system.try_read_snapshot().unwrap();
+        let hash = track_verified(&system, &snapshot, signed(1, 80));
+        track_verified(&system, &snapshot, signed(2, 90));
+        let pool = system.mempool();
+        let read = || {
+            let single = crate::agent_exchange::call(
+                &system,
+                None,
+                "neo_get_transaction_status",
+                &json!({"tx_hash":hash.to_string()}),
+            )
+            .unwrap();
+            let batch = crate::agent_exchange::call(
+                &system,
+                None,
+                "neo_get_transaction_statuses",
+                &json!({"tx_hashes":[hash.to_string()]}),
+            )
+            .unwrap();
+            assert_eq!(batch["statuses"][0], single);
+            single
+        };
+        assert_eq!(read()["status"], "mempool_verified");
+        let now = neo_primitives::time_provider::unix_millis();
+        #[cfg(feature = "admin")]
+        {
+            use neo_system::mempool::{QuarantineConfig, QuarantineMetadata};
+            pool.lock()
+                .configure_quarantine(
+                    QuarantineConfig {
+                        automatic_enabled: true,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .unwrap();
+            pool.lock()
+                .quarantine_transaction(
+                    QuarantineMetadata {
+                        transaction_hash: hash,
+                        context: "internal".into(),
+                        rule_version: "test".into(),
+                        episode: 0,
+                        cumulative_active_ms: 0,
+                        created_at_unix_ms: now,
+                        expires_at_unix_ms: now + 60_000,
+                        evidence_refs: vec!["private".into()],
+                    },
+                    now,
+                )
+                .unwrap();
+            let status = read();
+            assert_eq!(status["status"], "quarantined");
+            assert_eq!(status["local_policy"]["mempool_verified"], true);
+            assert!(!status.to_string().contains("private"));
+            assert_eq!(pool.lock().verified_count(), 2);
+        }
+        pool.lock()
+            .hold_transaction_until_expiry(&hash, "private note", 0, now)
+            .unwrap();
+        let held = read();
+        assert_eq!(held["status"], "held");
+        assert_eq!(held["local_policy"]["hold_expires_at_block"], 80);
+        assert!(held["local_policy"]["mempool_verified"].is_null());
+        #[cfg(feature = "admin")]
+        assert_eq!(held["local_policy"]["quarantined"], true);
+        assert!(!held.to_string().contains("private"));
+        assert!(!held.to_string().contains("script"));
+        assert_eq!(system.tx_firewall().operator_holds(now).len(), 1);
+        assert_eq!(pool.lock().verified_count(), 1);
+        assert_eq!(system.tracked_local_tx_count(), 2);
+        let server = RpcServer::new(system.clone(), Default::default());
+        let rpc = get_transaction_status(&server, &[json!(hash.to_string())]).unwrap();
+        assert_eq!(rpc["status"], "not_found");
+        assert!(rpc.get("local_policy").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebroadcast_batches_cover_the_verified_set_once_per_round() {
+        let (system, signed) = funded_rebroadcast_pool();
+        let snapshot = system.try_read_snapshot().unwrap();
+        let pool = system.mempool();
+        let add = |nonce, expiry| track_verified(&system, &snapshot, signed(nonce, expiry));
+        let urgent = add(1, 1);
+        let mut tied = [add(2, 2), add(3, 2)];
+        tied.sort_unstable_by_key(UInt256::as_bytes);
+        system.track_local_transaction(urgent, 1);
+        let queued = signed(4, 1);
+        system.track_local_transaction(queued.hash(), queued.valid_until_block());
+        assert!(pool.lock().insert_unverified(queued));
+        assert_eq!(system.tracked_local_tx_count(), 4);
+
+        let batch = |n| system.collect_pending_local_txs_for_rebroadcast(n);
+        assert_eq!(batch(2), [urgent, tied[0]]);
+        assert!(batch(0).is_empty());
+        assert_eq!(batch(2), [tied[1]]);
+        assert_eq!(batch(2), [urgent, tied[0]]);
+
+        // Removing the previous boundary must not skip the next pending hash.
+        pool.lock()
+            .hold_transaction_until_expiry(&tied[0], "review", 0, 1)
+            .unwrap();
+        assert_eq!(batch(2), [tied[1]]);
+        assert_eq!(batch(2), [urgent, tied[1]]);
+        assert!(pool.lock().try_remove_verified_tx(&urgent));
+        assert_eq!(batch(usize::MAX), [tied[1]]);
+        assert_eq!(system.tracked_local_tx_count(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebroadcast_257_verified_withdrawals_survive_a_changing_batch_boundary() {
+        const BATCH: usize = 256;
+        let (system, signed) = funded_rebroadcast_pool();
+        let snapshot = system.try_read_snapshot().unwrap();
+        let mut pending: Vec<_> = (1..=257)
+            .map(|nonce| track_verified(&system, &snapshot, signed(nonce, 2)))
+            .collect();
+        pending.sort_unstable_by_key(UInt256::as_bytes);
+        let boundary = pending[BATCH - 1];
+        system.track_local_transaction(boundary, 2);
+        assert_eq!(system.mempool().lock().verified_count(), 257);
+        assert_eq!(system.tracked_local_tx_count(), 257);
+        let batch = || system.collect_pending_local_txs_for_rebroadcast(BATCH);
+        assert_eq!(batch(), &pending[..BATCH]);
+        assert_eq!(batch(), [pending[BATCH]]);
+
+        // Repeat the first page, then confirm its last transaction and add a
+        // later expiry. A positional offset would now skip the 257th hash.
+        assert_eq!(batch(), &pending[..BATCH]);
+        assert!(system.mempool().lock().try_remove_verified_tx(&boundary));
+        let late = track_verified(&system, &snapshot, signed(258, 3));
+        drop(snapshot);
+        let advance = |height| {
+            let mut store = system.context().store_snapshot_cache();
+            let ledger = LedgerContract::new();
+            if height == 1 {
+                let (key, item) = ledger
+                    .encode_transaction_hash_only_entry(&boundary, height)
+                    .unwrap();
+                store.add(key, item);
+            }
+            ledger
+                .set_current_block_state(store.data_cache(), &UInt256::zero(), height)
+                .unwrap();
+            store.try_commit().unwrap();
+            system.ledger_context().record_tip(height);
+        };
+        advance(1);
+        assert_eq!(batch(), [pending[BATCH], late]);
+        assert!(!system.is_local_transaction_tracked(&boundary));
+        pending.remove(BATCH - 1);
+        assert_eq!(batch(), pending);
+
+        // Even before pool maintenance, VUB == tip ends eligibility.
+        advance(2);
+        assert_eq!(batch(), [late]);
+        assert_eq!(system.tracked_local_tx_count(), 1);
+        advance(3);
+        assert!(batch().is_empty());
+        assert_eq!(system.tracked_local_tx_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn confirmed_status_uses_persisted_vm_state_without_application_logs() {
+        use crate::test_support::build_signed_transaction;
+        use neo_wallets::KeyPair;
+
+        let system = crate::test_support::test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+        for state in [VmState::HALT, VmState::FAULT, VmState::NONE] {
+            let tx =
+                build_signed_transaction(system.settings(), &key, u32::from(state.to_byte()), 1000);
+            let hash = tx.hash();
+            let (k, v) = LedgerContract::new()
+                .encode_transaction_entry(&tx, &hash, 1, state)
+                .unwrap();
+            let mut store = system.context().store_snapshot_cache();
+            // Keep the transaction and no body, distinct from the empty genesis.
+            LedgerContract::new()
+                .set_current_block_state(store.data_cache(), &UInt256::from([1; 32]), 1)
+                .unwrap();
+            store.add(k, v);
+            store.try_commit().unwrap();
+            system.track_local_transaction(hash, tx.valid_until_block());
+            #[cfg(feature = "mcp")]
+            {
+                let read = transaction_status(&system, hash, StatusView::Inspect).unwrap();
+                assert_eq!(read["vmstate"], json!(state.final_name()));
+                assert_eq!(read["tracked_for_rebroadcast"], false);
+                assert!(system.is_local_transaction_tracked(&hash));
+            }
+            let status = get_transaction_status(&server, &[json!(hash.to_string())]).unwrap();
+            assert_eq!(status["status"], "confirmed");
+            assert_eq!(status["tracked_for_rebroadcast"], false);
+            assert!(!system.is_local_transaction_tracked(&hash));
+            assert_eq!(status["transaction_available"], true);
+            assert_eq!(status["vmstate"], json!(state.final_name()));
+            if state.is_final() {
+                assert_eq!(status["execution_evidence"], "ledger_only");
+            }
+            assert!(status["exception"].is_null());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_confirmation_only_uses_matching_final_transaction_logs() {
+        use neo_storage::persistence::with_exclusive_snapshot;
+        let system = crate::test_support::test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let hash = UInt256::from([0x45; 32]);
+        let (key, item) = LedgerContract::new()
+            .encode_transaction_hash_only_entry(&hash, 1)
+            .unwrap();
+        let mut ledger = system.context().store_snapshot_cache();
+        let tip = UInt256::from([1; 32]);
+        let contract = LedgerContract::new();
+        contract
+            .set_current_block_state(ledger.data_cache(), &tip, 1)
+            .unwrap();
+        // A compact snapshot can retain an index without the block body.
+        contract.stage_block_hash_index(ledger.data_cache(), 1, &tip);
+        ledger.add(key, item);
+        ledger.try_commit().unwrap();
+        let logs_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let logs = Arc::new(ApplicationLogsService::new(
+            ApplicationLogsSettings::default(),
+            logs_store.clone(),
+        ));
+        system
+            .add_service::<ApplicationLogsService, _>(logs)
+            .unwrap();
+        let request = || get_transaction_status(&server, &[json!(hash.to_string())]);
+        let write_log = |id: UInt256, executions: Value| {
+            let log = json!({"txid":id.to_string(),"executions":executions});
+            let mut key = vec![0x41];
+            key.extend_from_slice(hash.as_byte_slice());
+            with_exclusive_snapshot(&mut logs_store.snapshot(), "write log", |s| {
+                s.put(key, serde_json::to_vec(&log).unwrap())
+                    .map_err(|e| e.to_string())?;
+                s.try_commit().map_err(|e| e.to_string())
+            })
+            .unwrap();
+        };
+        write_log(hash, json!([{"vmstate":"HALT"}]));
+        let compact = request().unwrap();
+        assert_eq!(compact["vmstate"], "HALT");
+        assert_eq!(compact["blockhash"], tip.to_string());
+        assert!(compact["blocktime"].is_null());
+
+        // A missing body does not excuse a contradiction between two
+        // persisted pointers at the same height.
+        let set_tip = |hash: UInt256| {
+            let mut store = system.context().store_snapshot_cache();
+            contract
+                .set_current_block_state(store.data_cache(), &hash, 1)
+                .unwrap();
+            store.try_commit().unwrap();
+        };
+        system.track_local_transaction(hash, 1000);
+        set_tip(UInt256::from([2; 32]));
+        assert!(request().is_err());
+        #[cfg(feature = "mcp")]
+        assert!(inspect_transaction_statuses(&system, &[hash]).is_err());
+        assert!(system.is_local_transaction_tracked(&hash));
+        set_tip(tip);
+        for executions in [
+            json!([{"vmstate":"BREAK"}]),
+            json!([{"vmstate":"HALT"},{"vmstate":"FAULT"}]),
+            json!([{"vmstate":"FAULT"},{"vmstate":"HALT"}]),
+            json!([{"vmstate":"HALT","trigger":"Verification"}]),
+            json!([{"vmstate":"HALT","trigger":null}]),
+        ] {
+            write_log(hash, executions.clone());
+            let status = request().unwrap();
+            assert_eq!(status["status"], "confirmed");
+            assert!(status["vmstate"].is_null(), "{executions}");
+            assert_eq!(status["execution_evidence"], "ambiguous_log");
+        }
+        system.track_local_transaction(hash, 1000);
+        write_log(UInt256::zero(), json!([{"vmstate":"HALT"}]));
+        assert!(request().is_err());
+        assert!(system.is_local_transaction_tracked(&hash));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transfer_scans_reject_disagreement_with_persisted_execution() {
+        use crate::test_support::build_signed_transaction;
+        use neo_protocol::payloads::Block;
+        use neo_wallets::KeyPair;
+
+        let mut settings = ProtocolSettings::mainnet();
+        settings.seed_list.clear();
+        let fork = settings.hardforks[&Hardfork::HfHuyao];
+        let system = crate::test_support::test_system_with(settings);
+        let server = RpcServer::new(system.clone(), Default::default());
+        let logs = Arc::new(ApplicationLogsService::new(
+            ApplicationLogsSettings {
+                network: system.settings().network,
+                ..Default::default()
+            },
+            Arc::new(MemoryStore::new()),
+        ));
+        system
+            .add_service::<ApplicationLogsService, _>(logs.clone())
+            .unwrap();
+        let ledger = LedgerContract::new();
+        let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+        let mut previous = system.genesis_block().hash();
+        for (height, persisted) in [
+            (fork - 1, VmState::NONE),
+            (fork, VmState::FAULT),
+            (fork + 1, VmState::HALT),
+        ] {
+            let tx = build_signed_transaction(system.settings(), &key, height, 1000);
+            let hash = tx.hash();
+            let mut block = Block::new();
+            block.header.set_prev_hash(previous);
+            block.header.set_index(height);
+            block.transactions = vec![tx];
+            block.rebuild_merkle_root();
+            let block_hash = block.hash();
+            previous = block_hash;
+            {
+                let mut store = system.context().store_snapshot_cache();
+                ledger
+                    .stage_anchor_block_with_vm_states(
+                        store.data_cache(),
+                        &block,
+                        &[persisted.to_byte()],
+                    )
+                    .unwrap();
+                ledger
+                    .set_current_block_state(store.data_cache(), &block_hash, height)
+                    .unwrap();
+                store.try_commit().unwrap();
+            }
+            // Leave a valid receipt at the previous height for the next page.
+            // A receipt can be fetched before log indexing finishes. It
+            // reads only committed data, leaving local registrations intact.
+            let params = [json!(hash.to_string())];
+            let receipt = || get_transaction_receipt(&server, &params);
+            system.track_local_transaction(hash, height + 2);
+            let early = receipt().unwrap();
+            assert_eq!(early["vmstate"], json!(persisted.final_name()));
+            assert_eq!(
+                early["execution_evidence"],
+                if persisted.is_final() {
+                    "ledger_only"
+                } else {
+                    "unknown"
+                }
+            );
+            assert!(system.is_local_transaction_tracked(&hash));
+
+            let states = if persisted == VmState::FAULT {
+                ["HALT", "FAULT"]
+            } else {
+                ["FAULT", "HALT"]
+            };
+            for logged in states {
+                let transfer = json!({
+                    "contract": GasToken::contract_hash().to_string(), "eventname":"Transfer",
+                    "state":{"type":"Array","value":[
+                        {"type":"ByteString","value":"AgICAgICAgICAgICAgICAgICAgI="},
+                        {"type":"ByteString","value":"AQEBAQEBAQEBAQEBAQEBAQEBAQE="},
+                        {"type":"Integer","value":"12345"}
+                    ]}
+                });
+                let records = [
+                    (
+                        0x40,
+                        block_hash,
+                        json!({"blockhash":block_hash.to_string(),"executions":[]}),
+                    ),
+                    (
+                        0x41,
+                        hash,
+                        json!({"txid":hash.to_string(),"executions":[{
+                            "vmstate": logged, "trigger":"Application", "notifications":[transfer]
+                        }]}),
+                    ),
+                ]
+                .map(|(prefix, id, log)| {
+                    let mut key = vec![prefix];
+                    key.extend_from_slice(id.as_byte_slice());
+                    (key, serde_json::to_vec(&log).unwrap())
+                });
+                logs.commit_external_batch(Vec::from(records), (height, block_hash))
+                    .unwrap();
+                let status = get_transaction_status(&server, &[json!(hash.to_string())]).unwrap();
+                let expected = persisted.final_name().unwrap_or(logged);
+                assert_eq!(status["vmstate"], expected);
+                let evidence = if logged != expected {
+                    "conflict"
+                } else if persisted.is_final() {
+                    "consistent"
+                } else {
+                    "log_only"
+                };
+                assert_eq!(status["execution_evidence"], evidence);
+                let observed = receipt().unwrap();
+                for field in [
+                    "txid",
+                    "current_height",
+                    "blockhash",
+                    "blockindex",
+                    "blocktime",
+                    "confirmations",
+                    "transaction_available",
+                    "status",
+                    "vmstate",
+                    "execution_evidence",
+                    "state_root_validated",
+                ] {
+                    assert_eq!(observed.get(field), status.get(field), "{field}");
+                }
+                for field in [
+                    "sender",
+                    "tracked_for_rebroadcast",
+                    "notifications",
+                    "script",
+                    "exception",
+                    "stack",
+                    "witnesses",
+                ] {
+                    assert!(observed.get(field).is_none(), "{field}");
+                }
+                let one = get_block_transfers(&server, &[json!(height)]);
+                // A conflict at the end of a non-empty page must not return
+                // an earlier prefix, including when the filter selects no assets.
+                let range = get_block_transfers_range(&server, &[json!(fork - 1), json!(height)]);
+                if logged != expected {
+                    assert!(
+                        one.is_err() && range.is_err(),
+                        "height={height} ledger={expected} log={logged}"
+                    );
+                    let filtered = get_block_transfers_range(
+                        &server,
+                        &[json!(fork - 1), json!(height), json!({"assets":[]})],
+                    );
+                    assert!(filtered.is_err());
+                    // Raw logs remain available for operator diagnosis.
+                    assert!(get_block_application_logs(&server, &[json!(height)]).is_ok());
+                } else {
+                    let one = one.unwrap();
+                    assert_eq!(
+                        one["nep17_transfers"].as_array().unwrap().len(),
+                        usize::from(logged == "HALT")
+                    );
+                    assert_eq!(
+                        range.unwrap()["blocks"][height.saturating_sub(fork - 1) as usize]["nep17_transfers"],
+                        one["nep17_transfers"]
+                    );
+                }
+            }
+            if height == fork + 1 {
+                let request =
+                    || get_transaction_status(&server, &[json!(hash.to_string())]).unwrap();
+                let transfers = || get_block_transfers(&server, &[json!(height)]);
+                // Full entries must contain a final decision after activation.
+                let mut store = system.context().store_snapshot_cache();
+                LedgerContract::update_transaction_vm_state_static(
+                    store.data_cache(),
+                    &hash,
+                    VmState::NONE,
+                )
+                .unwrap();
+                store.try_commit().unwrap();
+                assert!(transfers().is_err());
+                assert!(request()["vmstate"].is_null());
+                assert_eq!(request()["execution_evidence"], "invalid_ledger");
+                let invalid = receipt().unwrap();
+                assert!(invalid["vmstate"].is_null());
+                assert_eq!(invalid["execution_evidence"], "invalid_ledger");
+
+                // Compact history must still agree on the inclusion height.
+                let compact = |index| {
+                    let mut store = system.context().store_snapshot_cache();
+                    let (key, item) = ledger
+                        .encode_transaction_hash_only_entry(&hash, index)
+                        .unwrap();
+                    store.try_update(key, item).unwrap();
+                    store.try_commit().unwrap();
+                };
+                compact(height - 1);
+                assert!(transfers().is_err());
+                system.track_local_transaction(hash, height + 2);
+                let misplaced = get_transaction_status(&server, &[json!(hash.to_string())]);
+                assert!(misplaced.is_err(), "{misplaced:?}");
+                assert!(receipt().is_err());
+                #[cfg(feature = "mcp")]
+                assert!(inspect_transaction_statuses(&system, &[UInt256::zero(), hash]).is_err());
+                assert!(system.is_local_transaction_tracked(&hash));
+                compact(height);
+                assert_eq!(
+                    transfers().unwrap()["nep17_transfers"][0]["amount"],
+                    "12345"
+                );
+                let pruned = receipt().unwrap();
+                assert_eq!(pruned["transaction_available"], false);
+                assert_eq!(pruned["execution_evidence"], "log_only");
+                assert!(system.is_local_transaction_tracked(&hash));
+                assert_eq!(request()["execution_evidence"], "log_only");
+                assert!(!system.is_local_transaction_tracked(&hash));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_does_not_retire_tracking_for_inconsistent_records() {
+        use crate::test_support::build_signed_transaction;
+        use neo_protocol::payloads::Block;
+        use neo_wallets::KeyPair;
+
+        let system = crate::test_support::test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let ledger = LedgerContract::new();
+        let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+        let signed = |nonce| build_signed_transaction(system.settings(), &key, nonce, 1000);
+        let tx = signed(15);
+        let hash = tx.hash();
+        let mut block = Block::new();
+        block.header.set_index(2);
+        block.transactions = vec![tx.clone()];
+        block.rebuild_merkle_root();
+        let block_hash = block.hash();
+        let write = |tx: &Transaction, height, hashes: &[UInt256]| {
+            let mut store = system.context().store_snapshot_cache();
+            let (index, body) = ledger
+                .encode_block_entries(&block.header, &block_hash, hashes)
+                .unwrap();
+            let record = ledger
+                .encode_transaction_entry(tx, &hash, height, VmState::HALT)
+                .unwrap();
+            for (key, item) in [index, body, record] {
+                store.try_update(key, item).unwrap();
+            }
+            ledger
+                .set_current_block_state(store.data_cache(), &block_hash, 2)
+                .unwrap();
+            store.try_commit().unwrap();
+        };
+        let query = || get_transaction_status(&server, &[json!(hash.to_string())]);
+        let wrong_tx = signed(16);
+        // Even without a height index, the current hash can identify a
+        // retained block. A different transaction cannot claim inclusion.
+        {
+            let mut store = system.context().store_snapshot_cache();
+            let (key, item) = ledger
+                .encode_trimmed_block_entry(&block.header, &block_hash, &[hash])
+                .unwrap();
+            store.add(key, item);
+            let (key, item) = ledger
+                .encode_transaction_entry(&wrong_tx, &wrong_tx.hash(), 2, VmState::HALT)
+                .unwrap();
+            store.add(key, item);
+            ledger
+                .set_current_block_state(store.data_cache(), &block_hash, 2)
+                .unwrap();
+            store.try_commit().unwrap();
+        }
+        system.track_local_transaction(wrong_tx.hash(), 1000);
+        assert!(get_transaction_status(&server, &[json!(wrong_tx.hash().to_string())]).is_err());
+        #[cfg(feature = "mcp")]
+        assert!(inspect_transaction_statuses(&system, &[wrong_tx.hash()]).is_err());
+        assert!(system.is_local_transaction_tracked(&wrong_tx.hash()));
+
+        let mut rejected = Vec::new();
+        for (entry, height, hashes) in [
+            (&wrong_tx, 2, vec![hash]),
+            (&tx, 2, vec![hash, wrong_tx.hash()]),
+            (&tx, 2, vec![hash, hash]),
+            (&tx, 3, vec![hash]),
+        ] {
+            write(entry, height, &hashes);
+            system.track_local_transaction(hash, 1000);
+            let status = query();
+            rejected.push((status.is_err(), system.is_local_transaction_tracked(&hash)));
+        }
+        assert_eq!(rejected, [(true, true); 4]);
+        // An invalid pre-Huyao state byte decodes to NONE in the legacy VM
+        // projection. It must not be eligible for a successful log fallback.
+        let (k, item) = ledger
+            .encode_transaction_entry(&tx, &hash, 2, VmState::HALT)
+            .unwrap();
+        let mut bytes = item.value_bytes().to_vec();
+        assert_eq!(bytes.last(), Some(&VmState::HALT.to_byte()));
+        *bytes.last_mut().unwrap() = 3;
+        let mut store = system.context().store_snapshot_cache();
+        store
+            .try_update(k, neo_storage::StorageItem::from_bytes(bytes))
+            .unwrap();
+        store.try_commit().unwrap();
+        assert!(query().is_err());
+        assert!(system.is_local_transaction_tracked(&hash));
+
+        write(&tx, 2, &[hash]);
+        assert_eq!(query().unwrap()["confirmations"], 1);
+        assert!(!system.is_local_transaction_tracked(&hash));
+    }
+
+    #[test]
+    fn a_pruned_transaction_body_keeps_the_trimmed_block_log_path() {
+        let store = StoreCache::new_from_snapshot(MemoryStore::new().snapshot());
+        let log = json!({"executions":[{"vmstate":"HALT","notifications":[]}]});
+        check_transfer_execution(&store, &UInt256::zero(), 100, true, &log).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1460,6 +2837,59 @@ mod tests {
             get_transaction_status(&server, &[Value::String(tx_hash.to_string())]).expect("status");
         assert_eq!(res["status"], "not_found");
         assert_eq!(res["tracked_for_rebroadcast"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transfer_confirmation_uses_the_exact_signed_root_even_with_gaps() {
+        use neo_protocol::payloads::Witness;
+        use neo_system::state_service::{
+            StateRoot, commit_handlers::stage_validated_state_root_record,
+        };
+
+        let system = crate::test_support::test_system();
+        let block = system.genesis_block();
+        let logs = ApplicationLogsService::new(
+            ApplicationLogsSettings {
+                network: system.settings().network,
+                ..ApplicationLogsSettings::default()
+            },
+            Arc::new(MemoryStore::new()),
+        );
+        logs.commit_external_batch(
+            logs.encode_block_logs(&block, &[]).unwrap(),
+            (0, block.hash()),
+        )
+        .unwrap();
+        system
+            .add_service::<ApplicationLogsService, _>(logs)
+            .unwrap();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let stage = |height| {
+            let mut store = system.context().store_snapshot_cache();
+            let mut root = StateRoot::new_current(height, UInt256::from([0x55; 32]));
+            root.witness = Some(Witness::new_with_scripts(vec![1], vec![2]));
+            stage_validated_state_root_record(&store, &root).unwrap();
+            store.try_commit().unwrap();
+        };
+        let check = |signed| {
+            let one = get_block_transfers(&server, &[json!(0)]).unwrap();
+            let range = get_block_transfers_range(&server, &[json!(0), json!(0)]).unwrap();
+            let logs = get_block_application_logs(&server, &[json!(0)]).unwrap();
+            assert_eq!(range["state_root_validated_index"], 2);
+            for row in [&one, &range["blocks"][0], &logs] {
+                assert_eq!(row["previousblockhash"], UInt256::zero().to_string());
+            }
+            assert_eq!(
+                range["blocks"][0]["state_root_validated"],
+                one["state_root_validated"]
+            );
+            assert_eq!(logs["state_root_validated"], one["state_root_validated"]);
+            assert_eq!(one["state_root_validated"] == true, signed);
+        };
+        stage(2);
+        check(false);
+        stage(0);
+        check(true);
     }
 
     #[tokio::test(flavor = "multi_thread")]

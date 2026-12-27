@@ -240,6 +240,7 @@ impl RpcServerBlockchain {
             "getcommittee" => Self::get_committee,
             "experimental_gettransactionstatus" => crate::exchange_api::get_transaction_status,
             "experimental_getfeeinfo" => crate::exchange_api::get_fee_info,
+            "experimental_validaterawtransaction" => Self::validate_raw_transaction,
         ];
         for handler in &mut handlers {
             let name = handler.descriptor().name.as_str();
@@ -283,6 +284,15 @@ impl RpcServerBlockchain {
             }
         }
         handlers
+    }
+
+    fn validate_raw_transaction(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
+        // Embedders may register this entire list without the node's experimental
+        // filter. Keep the opt-in here so REST can still call the shared check.
+        if !server.settings().enable_experimental_methods {
+            return Err(RpcError::method_not_found());
+        }
+        crate::exchange_api::validate_raw_transaction(server, params)
     }
 
     /// Live MDBX point reads can panic if no MVCC reader slot is available.
@@ -1405,10 +1415,10 @@ impl RpcServerBlockchain {
         let store = Self::point_read_store(&server.system())?;
         let ledger = LedgerContract::new();
         let state = ledger
-            .get_transaction_state(&store, &hash)
+            .get_transaction_confirmation(&store, &hash)
             .map_err(internal_error)?
             .ok_or_else(RpcError::unknown_transaction)?;
-        Ok(state.block_index())
+        Ok(state.block_index)
     }
 
     fn get_transaction_height(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {

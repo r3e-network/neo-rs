@@ -9,12 +9,16 @@
 
 #[cfg(feature = "admin")]
 pub mod admin;
+/// Bounded exchange reads exposed by the optional local agent server.
+#[cfg(feature = "mcp")]
+pub mod agent_exchange;
 pub mod application_logs;
 mod client_identity;
 /// Structured transaction/block trace and `.neodbg`-compatible export builder.
 pub mod debug_trace;
 mod diagnostic;
 mod exchange_api;
+pub use exchange_api::{TransactionReceipt, checked_block, read_transaction_receipt};
 /// Read-only Model Context Protocol (MCP) JSON-RPC 2.0 handler.
 #[cfg(feature = "mcp")]
 pub mod mcp;
