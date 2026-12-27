@@ -15,13 +15,20 @@ Contract
   campaign restarts from where it stopped. Checkpointed heights are trusted and
   skipped on resume (they were proven equal); every non-checkpointed height is
   re-fetched fresh.
+  The first new entry is saved immediately. Later matches are flushed on batch
+  or time thresholds and on shutdown. A hard stop may recheck the last batch.
+  One verifier at a time may use each checkpoint. Its sibling .lock file stays
+  in place. The operating system releases the lock when the process exits.
+  Choose --checkpoint for JSON or --checkpoint-db for incremental SQLite
+  writes. An existing database must belong to the same RPC setup.
 * Parallel + connection-reusing: heights are fetched with a bounded thread pool,
   and each worker holds ONE persistent HTTP (keep-alive) connection per endpoint.
   Opening a fresh TCP connection per request exhausts the Windows ephemeral-port
   range (WinError 10048 / TIME_WAIT), which both destroys throughput and, worse,
   surfaces as spurious "missing" roots that abort a fail-closed run. Reference
   calls are fanned out across all configured endpoints.
-* Auditable: a JSON report is written under ``--report-dir`` even on failure.
+* Auditable: a JSON report is written to ``--report`` or, if omitted, under
+  ``--report-dir`` even on verification failure.
 * Sampling: ``--stride N`` checks only ``start, start+N, start+2N, ...``. A run
   with ``stride > 1`` is marked ``sampled`` in the report and NEVER emits a
   ``claimable_contiguous`` claim -- a sampled sweep proves those sampled heights
@@ -38,24 +45,51 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import http.client
+import ipaddress
 import json
+import math
+import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from queue import SimpleQueue
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-# A value that can never collide with a real root; used by the negative self-test.
+# Synthetic marker for the negative control. The alternate handles an equal reference.
 SENTINEL_ROOT = "0x" + "de" * 32
 
 # Official N3 MainNet seeds; all serve getstateroot with identical roots.
 DEFAULT_REFERENCE_SEEDS = [f"http://seed{i}.neo.org:10332" for i in range(1, 6)]
+
+
+class DuplicateField(ValueError):
+    """Ambiguous JSON object from an endpoint or a checkpoint."""
+
+
+def unique_fields(pairs):
+    """Never resolve duplicate JSON keys by trusting the last occurrence."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateField("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def endpoint_label(url: str) -> str:
+    # Keep query routing on the wire and bind resume data to it without
+    # copying query values to diagnostics, checkpoints or reports.
+    if "?" not in url:
+        return url
+    return url.partition("?")[0] + "?sha256=" + hashlib.sha256(url.encode()).hexdigest()
 
 
 class PooledRpcClient:
@@ -68,14 +102,16 @@ class PooledRpcClient:
     """
 
     def __init__(self, url: str, timeout: float = 30.0) -> None:
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in ("http", "https"):
-            raise ValueError(f"unsupported RPC scheme in {url!r}")
-        self.url = url
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("expected an HTTP(S) endpoint with a host")
+        self.url = endpoint_label(url)
         self.scheme = parsed.scheme
-        self.host = parsed.hostname or "127.0.0.1"
-        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
         self.path = parsed.path or "/"
+        if parsed.query:
+            self.path += "?" + parsed.query
         self.timeout = timeout
         self._tls = threading.local()
 
@@ -130,8 +166,19 @@ class PooledRpcClient:
                     )
                 if raw.startswith(b"\x1f\x8b"):
                     raw = gzip.decompress(raw)
-                obj = json.loads(raw.decode("utf-8"))
-                if obj.get("error"):
+                try:
+                    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+                except DuplicateField as exc:
+                    raise _JsonRpcError("duplicate JSON-RPC field") from exc
+                if (
+                    not isinstance(obj, dict)
+                    or obj.get("jsonrpc") != "2.0"
+                    or type(obj.get("id")) is not int
+                    or obj["id"] != 1
+                    or ("error" in obj) == ("result" in obj)
+                ):
+                    raise _JsonRpcError("unexpected JSON-RPC response envelope")
+                if "error" in obj:
                     err = obj["error"]
                     code = err.get("code") if isinstance(err, dict) else None
                     if code in TRANSIENT_RPC_CODES:
@@ -197,6 +244,8 @@ def fetch_stateroot(client: PooledRpcClient, height: int, retries: int) -> dict:
     root_value = result.get("roothash", result.get("rootHash"))
     try:
         root = normalize_root(root_value)
+        if "rootHash" in result and normalize_root(result["rootHash"]) != root:
+            raise ValueError("conflicting roothash and rootHash")
     except ValueError as exc:
         raise RuntimeError(f"getstateroot({height}) returned invalid root: {exc}") from exc
     index = result.get("index")
@@ -216,49 +265,112 @@ def fetch_stateroot(client: PooledRpcClient, height: int, retries: int) -> dict:
     }
 
 
-class Checkpoint:
-    """Append-only record of heights proven equal for one exact RPC setup."""
+def _checkpoint_lock_path(path: Path) -> Path:
+    return path.parent / (path.name + ".lock")
 
-    def __init__(self, path: Path, local: str, reference: str) -> None:
+
+@contextmanager
+def _checkpoint_writer(path: Path | None):
+    if path is None:
+        yield
+        return
+    # Lock a stable sibling from before the first read through the final flush.
+    # Replacing the checkpoint or unlinking the lock file would split ownership.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _checkpoint_lock_path(path).open("a+b") as guard:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                guard.seek(0)
+                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise OSError(f"cannot lock checkpoint {path}: {exc}") from exc
+        yield
+
+
+def _reference_key(labels: str) -> list[str]:
+    # Old labels retained the original case, default ports and empty root path.
+    return sorted(canonical_rpc_url(label) for label in labels.split(","))
+
+
+class Checkpoint:
+    """Record of proven heights for one RPC setup. Only the coordinator writes."""
+
+    BATCH_SIZE = 1024
+    FLUSH_SECONDS = 15.0
+
+    def __init__(
+        self, path: Path, local: str, reference: str, *,
+        legacy_local: str = "", legacy_reference: str = "",
+    ) -> None:
         self.path = path
         self.local = local
         self.reference = reference
-        self._lock = threading.Lock()
+        self._pending = 0
+        self._last_save = None
         self.heights: dict[int, str] = {}
-        if path.exists():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
-                    raise ValueError("checkpoint must be a JSON object")
-                if data.get("local") != local:
-                    raise ValueError(
-                        f"checkpoint local {data.get('local')!r} != {local!r}"
-                    )
-                if data.get("reference") != reference:
-                    raise ValueError(
-                        f"checkpoint reference {data.get('reference')!r} != {reference!r}"
-                    )
-                raw_heights = data.get("heights")
-                if not isinstance(raw_heights, dict):
-                    raise ValueError("checkpoint heights must be an object")
-                heights: dict[int, str] = {}
-                for raw_height, raw_root in raw_heights.items():
-                    if not isinstance(raw_height, str) or not raw_height.isdecimal():
-                        raise ValueError(f"invalid checkpoint height {raw_height!r}")
-                    height = int(raw_height)
-                    if str(height) != raw_height:
-                        raise ValueError(f"invalid checkpoint height {raw_height!r}")
-                    heights[height] = normalize_root(raw_root)
-                self.heights = heights
-            except (OSError, ValueError, TypeError) as exc:
-                print(f"ignoring invalid checkpoint {path}: {exc}", file=sys.stderr)
+        try:
+            # An accidental flag change must not load a large database as
+            # malformed JSON and overwrite it on the first successful RPC.
+            with path.open("rb") as source:
+                if source.read(16) == b"SQLite format 3\0":
+                    raise OSError("SQLite checkpoint requires --checkpoint-db")
+            data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+            if not isinstance(data, dict):
+                raise ValueError("checkpoint must be a JSON object")
+            previous = data.get("local")
+            if not isinstance(previous, str) or (
+                (not legacy_local or previous != legacy_local)
+                and canonical_rpc_url(previous) != canonical_rpc_url(local)
+            ):
+                raise ValueError("checkpoint local endpoint differs")
+            previous = data.get("reference")
+            if not isinstance(previous, str):
+                raise ValueError("checkpoint reference endpoints missing")
+            saved = _reference_key(previous)
+            if saved != _reference_key(reference) and (
+                not legacy_reference or saved != _reference_key(legacy_reference)
+            ):
+                raise ValueError("checkpoint reference endpoints differ")
+            raw_heights = data.get("heights")
+            if not isinstance(raw_heights, dict):
+                raise ValueError("checkpoint heights must be an object")
+            count = data.get("count", len(raw_heights))  # Legacy files omit the count.
+            if type(count) is not int or count != len(raw_heights):
+                raise ValueError("checkpoint count disagrees with its heights")
+            heights: dict[int, str] = {}
+            for raw_height, raw_root in raw_heights.items():
+                if not isinstance(raw_height, str) or not raw_height.isdecimal():
+                    raise ValueError(f"invalid checkpoint height {raw_height!r}")
+                height = int(raw_height)
+                if str(height) != raw_height or height > 0xFFFF_FFFF:
+                    raise ValueError(f"invalid checkpoint height {raw_height!r}")
+                heights[height] = normalize_root(raw_root)
+            self.heights = heights
+        except FileNotFoundError:
+            return
+        except (ValueError, TypeError) as exc:
+            print(f"ignoring invalid checkpoint {path}: {exc}", file=sys.stderr)
 
-    def add(self, height: int, root: str) -> None:
-        with self._lock:
-            self.heights[height] = root
-            self._flush_locked()
+    def add(self, height: int, root: str, *, batch: bool = False) -> None:
+        self.heights[height] = root
+        self._pending += 1
+        if (
+            not batch
+            or self._last_save is None
+            or self._pending >= self.BATCH_SIZE
+            or time.monotonic() - self._last_save >= self.FLUSH_SECONDS
+        ):
+            self.flush()
 
-    def _flush_locked(self) -> None:
+    def flush(self) -> None:
+        if not self._pending:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -267,9 +379,110 @@ class Checkpoint:
             "count": len(self.heights),
             "heights": {str(k): v for k, v in sorted(self.heights.items())},
         }
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        tmp.replace(self.path)
+        out = tempfile.NamedTemporaryFile(
+            dir=self.path.parent, mode="w", encoding="utf-8", delete=False
+        )
+        tmp = Path(out.name)
+        try:
+            with out:
+                json.dump(payload, out)
+            tmp.replace(self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self._pending = 0
+        self._last_save = time.monotonic()
+
+
+class DatabaseCheckpoint:
+    """Versioned SQLite checkpoint with one row per successful comparison."""
+
+    # Validate the schema before relying on quick_check to verify every row's
+    # constraints, including heights outside the current sample. A 32-byte
+    # BLOB is the lossless binary form of a normalized state root.
+    SCHEMA = (
+        "CREATE TABLE matches (height INTEGER PRIMARY KEY CHECK(height BETWEEN 0 AND 4294967295), "
+        "root BLOB NOT NULL CHECK(typeof(root)='blob' AND length(root)=32))",
+        "CREATE TABLE metadata (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, "
+        "local TEXT NOT NULL, reference TEXT NOT NULL, count INTEGER NOT NULL)",
+    )
+
+    @classmethod
+    @contextmanager
+    def open(cls, path, local, reference):
+        try:
+            import sqlite3
+        except ImportError as exc:
+            raise OSError("--checkpoint-db requires Python sqlite3") from exc
+        create = not path.exists()
+        try:
+            with closing(sqlite3.connect(path)) as db:
+                yield cls(db, local, reference, create)
+        except sqlite3.Error as exc:
+            raise OSError(f"checkpoint database error: {exc}") from exc
+
+    def __init__(self, db, local, reference, create):
+        self.db = db
+        self.pending = []
+        self.last_save = None
+        if create:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                for statement in self.SCHEMA:
+                    db.execute(statement)
+                db.execute("INSERT INTO metadata VALUES (1, 1, ?, ?, 0)", (local, reference))
+            return
+
+        schema = db.execute("SELECT sql FROM sqlite_master ORDER BY name LIMIT 3")
+        if tuple(row[0] for row in schema) != self.SCHEMA:
+            raise OSError("invalid checkpoint database schema")
+        metadata = db.execute("SELECT id, version, local, reference, count FROM metadata LIMIT 2")
+        row = metadata.fetchone()
+        if not row or metadata.fetchone() or row[:4] != (1, 1, local, reference):
+            raise OSError("checkpoint database version or RPC endpoints differ")
+        if (db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",)
+                or row[4] != db.execute("SELECT count(*) FROM matches").fetchone()[0]):
+            raise OSError("checkpoint database integrity or count check failed")
+
+    def plan(self, heights: range, forced: int | None):
+        # Only one height can fit a stride larger than the u32 domain. Clamp
+        # the SQL operand to avoid overflowing SQLite's signed integer binding.
+        def saved(selection, part):
+            return self.db.execute(
+                f"SELECT {selection} FROM matches WHERE height BETWEEN ? AND ? "
+                "AND (height - ?) % ? = 0 AND height != ?",
+                (part[0], part[-1], part[0], min(part.step, 2**32), -1 if forced is None else forced),
+            )
+
+        resumed, = saved("count(*)", heights).fetchone()
+        if not resumed:
+            return 0, heights
+        if resumed == len(heights):
+            return resumed, ()
+
+        def missing():
+            # Finish each bounded SELECT before yielding to the writer. Batches
+            # committed during the run cannot change any later window.
+            for offset in range(0, len(heights), 4096):
+                part = heights[offset:offset + 4096]
+                known = {row[0] for row in saved("height", part)}
+                yield from (h for h in part if h not in known)
+
+        return resumed, missing()
+
+    def add(self, height: int, root: str, *, batch: bool = False) -> None:
+        self.pending.append((height, bytes.fromhex(normalize_root(root)[2:])))
+        if (not batch or self.last_save is None or len(self.pending) >= Checkpoint.BATCH_SIZE
+                or time.monotonic() - self.last_save >= Checkpoint.FLUSH_SECONDS):
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.pending:
+            return
+        with self.db:
+            self.db.executemany("INSERT INTO matches VALUES (?, ?)", self.pending)
+            self.db.execute("UPDATE metadata SET count=count+?", (len(self.pending),))
+        self.pending.clear()
+        self.last_save = time.monotonic()
 
 
 def _verify_height(
@@ -310,7 +523,7 @@ def _verify_height(
         return row
 
     if force_mismatch_at is not None and height == force_mismatch_at:
-        row["local"] = SENTINEL_ROOT
+        row["local"] = SENTINEL_ROOT if row["reference"] != SENTINEL_ROOT else "0x" + "00" * 32
         row["injected"] = True
 
     row["status"] = "match" if row["local"] == row["reference"] else "mismatch"
@@ -319,53 +532,93 @@ def _verify_height(
 
 def _parse_reference_urls(raw: list[str] | None) -> list[str]:
     """Accept repeated flags and/or comma-separated lists; default to all seeds."""
-    if not raw:
+    if raw is None:
         return list(DEFAULT_REFERENCE_SEEDS)
     urls: list[str] = []
     for item in raw:
         urls.extend(part.strip() for part in item.split(",") if part.strip())
-    return urls or list(DEFAULT_REFERENCE_SEEDS)
+    if not urls:
+        raise ValueError("explicit --reference list is empty")
+    return urls
 
 
-def canonical_rpc_url(url: str) -> str:
+def canonical_rpc_url(url: str, *, normalize_ipv6: bool = True) -> str:
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"invalid RPC URL {url!r}")
+        raise ValueError("expected an HTTP(S) endpoint with a host")
+    if parsed.username is not None or parsed.fragment or parsed.port == 0:
+        raise ValueError("RPC URL cannot contain user info, a fragment, or port zero")
     host = parsed.hostname.lower()
     if ":" in host:
+        address = ipaddress.IPv6Address(host)
+        # Python versions differ in how they format IPv4-mapped IPv6 addresses.
+        if normalize_ipv6:
+            if address.ipv4_mapped and "%" not in host:
+                host = f"::ffff:{address.ipv4_mapped}"
+            else:
+                host = str(address)
         host = f"[{host}]"
-    userinfo = ""
-    if parsed.username is not None:
-        userinfo = parsed.username
-        if parsed.password is not None:
-            userinfo += f":{parsed.password}"
-        userinfo += "@"
-    port = f":{parsed.port}" if parsed.port is not None else ""
+    default = 443 if parsed.scheme == "https" else 80
+    port = f":{parsed.port}" if parsed.port not in (None, default) else ""
     return urllib.parse.urlunsplit(
-        (
-            parsed.scheme.lower(),
-            f"{userinfo}{host}{port}",
-            parsed.path or "/",
-            parsed.query,
-            "",
-        )
+        (parsed.scheme.lower(), f"{host}{port}", parsed.path or "/", parsed.query, "")
     )
+
+
+def _comparison_key(url: str) -> tuple:
+    # Reject ambiguous loopback comparisons without DNS. Do not merge these
+    # hosts for checkpoints or change the actual destination of any request.
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    if host in {"localhost", "localhost.", "127.0.0.1", "::1", "::ffff:127.0.0.1"}:
+        host = "localhost"
+    return parsed.scheme, host, parsed.port, parsed.path, parsed.query
+
+
+def _verification_rows(pool, heights, local, references, args):
+    """At most a small window of calls wait for workers or the coordinator."""
+    # Queue completions once instead of re-scanning every outstanding future.
+    ready = SimpleQueue()
+    window = max(128, 2 * args.parallel)
+    heights = iter(heights)
+    pending = set()
+    try:
+        while True:
+            while len(pending) < window:
+                height = next(heights, None)
+                if height is None:
+                    break
+                future = pool.submit(
+                    _verify_height, height, local, references, args.retries, args.force_mismatch_at
+                )
+                pending.add(future)
+                future.add_done_callback(ready.put)
+            if not pending:
+                return
+            completed = ready.get()
+            pending.remove(completed)
+            yield completed.result()
+    finally:
+        for future in pending:
+            future.cancel()
 
 
 def run(args: argparse.Namespace) -> int:
     start, end = args.start, args.end
-    if end < start:
-        print("end must be >= start", file=sys.stderr)
+    if not 0 <= start <= end <= 0xFFFF_FFFF:
+        print("expected 0 <= start <= end <= 4294967295", file=sys.stderr)
+        return 2
+    if args.parallel < 1 or args.retries < 1 or args.progress_every < 0:
+        print("parallel and retries must be positive, progress-every nonnegative", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print("timeout must be positive and finite", file=sys.stderr)
         return 2
     if args.stride < 1:
         print("--stride must be >= 1", file=sys.stderr)
         return 2
 
     stride = args.stride
-    sampled = stride > 1
-    span = end - start + 1
-    sample_heights = list(range(start, end + 1, stride))
-    sample_count = len(sample_heights)
 
     # A forced mismatch must land on a sampled height; otherwise the negative
     # control would silently no-op and we could ship an always-green verifier.
@@ -379,45 +632,84 @@ def run(args: argparse.Namespace) -> int:
             )
             return 2
 
-    reference_urls = _parse_reference_urls(args.reference)
-    # Key the checkpoint on the SORTED endpoint set so re-ordering --reference
-    # does not needlessly invalidate an otherwise-compatible checkpoint.
-    reference_label = ",".join(sorted(reference_urls))
-
     try:
-        local_label = canonical_rpc_url(args.local)
-        local_client = PooledRpcClient(local_label, timeout=args.timeout)
-        ref_clients = [
-            PooledRpcClient(url, timeout=args.timeout) for url in reference_urls
-        ]
+        local_url = canonical_rpc_url(args.local)
+        supplied = _parse_reference_urls(args.reference)
+        reference_urls = [canonical_rpc_url(url) for url in supplied]
+        if _comparison_key(local_url) in {_comparison_key(url) for url in reference_urls}:
+            raise ValueError("the local node cannot be its own reference")
     except ValueError as exc:
         print(f"invalid RPC url: {exc}", file=sys.stderr)
         return 2
 
-    checkpoint = (
-        Checkpoint(Path(args.checkpoint), local_label, reference_label)
-        if args.checkpoint
-        else None
-    )
+    database = getattr(args, "checkpoint_db", None)
+    if database is not None and (not database or args.checkpoint is not None):
+        print("expected a single nonempty --checkpoint-db path", file=sys.stderr)
+        return 2
+    resume = Path(args.checkpoint) if args.checkpoint else None
+    try:
+        if database is not None:
+            resume = Path(database).resolve()
+        if resume is not None and (args.report or database is not None):
+            report = Path(args.report or args.report_dir)
+            target = report.resolve()
+            reserved_paths = [resume, _checkpoint_lock_path(resume)]
+            if database is not None:
+                reserved_paths.extend(Path(str(resume) + s) for s in ("-journal", "-wal", "-shm"))
+            for reserved in reserved_paths:
+                if target == reserved.resolve() or (
+                    report.exists() and reserved.exists() and report.samefile(reserved)
+                ):
+                    if database is not None:
+                        print("report destination conflicts with checkpoint database files", file=sys.stderr)
+                    else:
+                        print("--report conflicts with the checkpoint or its lock", file=sys.stderr)
+                    return 2
+        with _checkpoint_writer(resume), ExitStack() as resources:
+            # Earlier query digests used the caller's original URL spelling.
+            legacy = ",".join(sorted(endpoint_label(url) for url in supplied))
+            return _compare(args, local_url, reference_urls, resume, legacy, resources)
+    except OSError as exc:
+        print(f"verification I/O error: {exc}", file=sys.stderr)
+        return 1
 
-    # Identify the heights that still need work (resume support). Under a stride
-    # only the sampled heights are considered at all.
-    todo: list[int] = []
-    resumed = 0
-    for h in sample_heights:
-        if (
-            checkpoint is not None
-            and h in checkpoint.heights
-            and h != args.force_mismatch_at
-        ):
-            resumed += 1
-            continue
-        todo.append(h)
+
+def _compare(args, local_url, reference_urls, resume, legacy_reference, resources):
+    start, end, stride = args.start, args.end, args.stride
+    sampled = stride > 1
+    span = end - start + 1
+    sample_heights = range(start, end + 1, stride)
+    sample_count = len(sample_heights)
+    local_label = endpoint_label(local_url)
+    reference_labels = [endpoint_label(url) for url in reference_urls]
+    reference_label = ",".join(sorted(reference_labels))
+    checkpoint = None
+    if getattr(args, "checkpoint_db", None) is not None:
+        checkpoint = resources.enter_context(DatabaseCheckpoint.open(resume, local_label, reference_label))
+    elif resume is not None:
+        checkpoint = Checkpoint(
+            resume, local_label, reference_label,
+            legacy_local=endpoint_label(canonical_rpc_url(args.local, normalize_ipv6=False)),
+            legacy_reference=legacy_reference,
+        )
+    local_client = PooledRpcClient(local_url, timeout=args.timeout)
+    ref_clients = [PooledRpcClient(url, timeout=args.timeout) for url in reference_urls]
+
+    # The range may contain millions of heights. Do not allocate a list or
+    # a future per height. Previously matched heights can only be skipped if
+    # they belong to this run's sample and are not the negative control.
+    if isinstance(checkpoint, DatabaseCheckpoint):
+        resumed, todo = checkpoint.plan(sample_heights, args.force_mismatch_at)
+    else:
+        known = checkpoint.heights if checkpoint else {}
+        resumed = sum(h in sample_heights and h != args.force_mismatch_at for h in known)
+        todo = (h for h in sample_heights if h not in known or h == args.force_mismatch_at)
+    todo_count = sample_count - resumed
 
     print(
         f"verify plan: [{start}, {end}] stride={stride} "
         f"{'SAMPLED' if sampled else 'FULL'} span={span} sample={sample_count} "
-        f"resumed={resumed} todo={len(todo)} parallel={args.parallel} "
+        f"resumed={resumed} todo={todo_count} parallel={args.parallel} "
         f"references={len(ref_clients)}",
         file=sys.stderr,
     )
@@ -427,29 +719,17 @@ def run(args: argparse.Namespace) -> int:
     missing_local: list[dict] = []
     missing_reference: list[dict] = []
     processed = 0
-    started = time.time()
+    started = time.monotonic()
 
     try:
         with ThreadPoolExecutor(max_workers=args.parallel) as pool:
-            futures = {
-                pool.submit(
-                    _verify_height,
-                    h,
-                    local_client,
-                    ref_clients,
-                    args.retries,
-                    args.force_mismatch_at,
-                ): h
-                for h in todo
-            }
-            for fut in as_completed(futures):
-                row = fut.result()
+            for row in _verification_rows(pool, todo, local_client, ref_clients, args):
                 processed += 1
                 status = row["status"]
                 if status == "match":
                     matched += 1
                     if checkpoint is not None:
-                        checkpoint.add(row["height"], row["local"])
+                        checkpoint.add(row["height"], row["local"], batch=True)
                 elif status == "mismatch":
                     mismatches.append(
                         {
@@ -476,9 +756,9 @@ def run(args: argparse.Namespace) -> int:
                     print(f"REF-MISS {row['height']}\t{row['error']}", file=sys.stderr)
 
                 if args.progress_every and processed % args.progress_every == 0:
-                    rate = processed / max(time.time() - started, 1e-9)
+                    rate = processed / max(time.monotonic() - started, 1e-9)
                     print(
-                        f"progress {processed}/{len(todo)} "
+                        f"progress {processed}/{todo_count} "
                         f"({rate:.1f} heights/s, matched={matched})",
                         file=sys.stderr,
                     )
@@ -486,6 +766,8 @@ def run(args: argparse.Namespace) -> int:
         local_client.close()
         for client in ref_clients:
             client.close()
+        if checkpoint is not None:
+            checkpoint.flush()
 
     bad = (
         {m["height"] for m in mismatches}
@@ -497,11 +779,7 @@ def run(args: argparse.Namespace) -> int:
     # stride the gaps between sampled heights were never checked, so emitting a
     # contiguous claim would be an overclaim; we refuse to do so.
     if not sampled:
-        claim_end = start - 1
-        for h in range(start, end + 1):
-            if h in bad:
-                break
-            claim_end = h
+        claim_end = min(bad, default=end + 1) - 1
         claimable = (
             {"start": start, "end": claim_end} if claim_end >= start else None
         )
@@ -512,14 +790,14 @@ def run(args: argparse.Namespace) -> int:
         passed = not bad and matched == sample_count
         claim_type = "sampled"
 
-    elapsed = time.time() - started
+    elapsed = time.monotonic() - started
     elapsed_secs = round(elapsed, 3)
     hps = round(processed / elapsed, 2) if elapsed > 0 else 0.0
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "local": local_label,
         "reference": reference_label,
-        "reference_urls": reference_urls,
+        "reference_urls": reference_labels,
         "start": start,
         "end": end,
         "stride": stride,
@@ -541,15 +819,24 @@ def run(args: argparse.Namespace) -> int:
         "heights_per_sec": hps,
     }
 
-    report_dir = Path(args.report_dir)
-    report_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    report_path = report_dir / f"mainnet-full-verify-{start}-{end}-{stamp}.json"
     if args.report:
         report_path = Path(args.report)
         report_path.parent.mkdir(parents=True, exist_ok=True)
-    report["report_path"] = str(report_path)
-    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        output = report_path.open("w", encoding="utf-8")
+    else:
+        directory = Path(args.report_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        # A quick retry must preserve the previous result, including failures.
+        output = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, delete=False,
+            prefix=f"mainnet-full-verify-{start}-{end}-{stamp}-", suffix=".json",
+        )
+        report_path = directory / Path(output.name).name
+    with output:
+        report["report_path"] = str(report_path)
+        json.dump(report, output, indent=2)
+        output.write("\n")
     print(f"Report -> {report_path}")
 
     if not passed:
@@ -612,17 +899,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--parallel",
         type=int,
         default=64,
-        help="worker threads (keep-alive; scales near-linearly, no socket exhaustion)",
+        help="worker threads sharing a bounded work queue, with keep-alive per thread",
     )
     parser.add_argument("--timeout", type=float, default=30.0, help="per-call timeout (s)")
-    parser.add_argument("--retries", type=int, default=6, help="per-call retries")
     parser.add_argument(
+        "--retries", type=int, default=6, help="maximum attempts per RPC call, including the first"
+    )
+    checkpoints = parser.add_mutually_exclusive_group()
+    checkpoints.add_argument(
         "--checkpoint",
         default=None,
-        help="path to resumable checkpoint JSON (omit to disable resume)",
+        help="path to resumable checkpoint JSON",
+    )
+    checkpoints.add_argument(
+        "--checkpoint-db",
+        metavar="FILE",
+        help="incremental SQLite checkpoint for large runs (new file or matching database)",
     )
     parser.add_argument("--report-dir", default="outputs", help="where to write the report")
-    parser.add_argument("--report", default=None, help="explicit report file path")
+    parser.add_argument("--report", default=None, help="explicit report file, overrides --report-dir")
     parser.add_argument(
         "--progress-every", type=int, default=500, help="progress log interval (heights)"
     )

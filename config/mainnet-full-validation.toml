@@ -1,0 +1,66 @@
+# Local MainNet replay for scripts/mainnet-full-validation.sh.
+# Keep this store separate from a live node. Import a local .acc before serving RPC.
+
+[network]
+network_type = "MainNet"
+network_magic = 0x334F454E
+
+[storage]
+backend = "mdbx"
+path = "./data/mainnet-full-validation"
+
+[fast_sync]
+enabled = false
+auto = false
+
+[p2p]
+listen_address = "127.0.0.1"
+listen_port = 10343
+min_desired_connections = 0
+seed_nodes = []
+
+[rpc]
+enabled = true
+bind_address = "127.0.0.1"
+port = 10332
+cors_enabled = false
+max_connections = 40
+max_requests_per_second = 100
+rate_limit_burst = 200
+wallet_directory = ""
+disabled_methods = [
+    "openwallet", "closewallet", "listplugins", "dumpprivkey", "importprivkey",
+    "getnewaddress", "getwalletbalance", "getwalletunclaimedgas", "listaddress",
+    "sendfrom", "sendtoaddress", "sendmany", "canceltransaction", "sendrawtransaction",
+    "relay", "submitblock", "sign", "signmsg", "startconsensus",
+]
+
+[state_service]
+enabled = true
+# getstateroot reads the stored roots by height. Historical proofs need full_state.
+full_state = false
+auto_verify = false
+
+# Explicit sections take precedence over plugin files left by other profiles.
+[application_logs]
+enabled = false
+
+[tokens_tracker]
+enabled = false
+
+[state_reads]
+enabled = false
+
+[oracle_service]
+enabled = false
+
+[dbft]
+enabled = false
+auto_start = false
+
+[telemetry.metrics]
+enabled = false
+
+[logging]
+format = "json"
+file_enabled = false
