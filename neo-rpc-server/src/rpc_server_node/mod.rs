@@ -341,6 +341,60 @@ pub(super) fn witness_retry_after_ms(matched: &BlacklistMatch, now: u64) -> Opti
         .then(|| matched.expires_at_ms.saturating_sub(now))
 }
 
+fn confirmed_during_delay(server: &RpcServer, tx: &Transaction) -> Result<bool, RpcError> {
+    let snapshot = server
+        .system_ref()
+        .try_read_snapshot()
+        .map_err(internal_error)?;
+    LedgerContract::new()
+        .contains_transaction(&snapshot, &tx.hash())
+        .map_err(internal_error)
+}
+
+fn witness_delay_error(retry_after_ms: u64) -> RpcError {
+    // N3 RpcError.data is a string. Keep its wire type and the
+    // UnableToVerify code, with only public, machine-readable facts.
+    let data = json!({
+        "verify_result": "UnableToVerify",
+        "reason": WITNESS_TIMEOUT_REASON,
+        "retry_after_ms": retry_after_ms
+    });
+    RpcError::with_code(
+        RpcError::verification_failed().code(),
+        "Witness verification temporarily deferred on this node",
+    )
+    .with_data(data.to_string())
+}
+
+/// Admission may establish a cooldown after the RPC ingress check. Report
+/// that exact verdict on this request without treating it as another hit.
+pub(super) fn map_transaction_relay_result(
+    server: &RpcServer,
+    tx: &Transaction,
+    result: neo_p2p::p2p::ports::RelayOutcome,
+) -> Result<Value, RpcError> {
+    if matches!(
+        result.result,
+        VerifyResult::LocalFailure | VerifyResult::UnableToVerify
+    ) && result.inventory_type == neo_p2p::p2p::InventoryType::Transaction
+        && result.hash == tx.hash()
+    {
+        let now = neo_primitives::time_provider::unix_millis();
+        if let Some(delay) = server
+            .system_ref()
+            .tx_firewall()
+            .inspect_transaction(tx, now)
+            .and_then(|matched| witness_retry_after_ms(&matched, now))
+        {
+            if confirmed_during_delay(server, tx)? {
+                return Err(RpcError::already_exists().with_data("AlreadyExists"));
+            }
+            return Err(witness_delay_error(delay));
+        }
+    }
+    rpc_relay::map_relay_result(result)
+}
+
 /// Shared firewall, audit, metrics, local-tx tracking, and preverify relay path
 /// used by both `sendrawtransaction` and `relay`.
 pub(super) fn admit_raw_transaction(
@@ -363,14 +417,7 @@ pub(super) fn admit_raw_transaction(
     if let Some(matched) = system.tx_firewall().check_transaction(&transaction, now) {
         crate::rpc_server::RPC_TX_REJECTED_TOTAL.inc();
         let retry = witness_retry_after_ms(&matched, now);
-        let confirmed = if retry.is_some() {
-            let snapshot = system.try_read_snapshot().map_err(internal_error)?;
-            LedgerContract::new()
-                .contains_transaction(&snapshot, &tx_hash)
-                .map_err(internal_error)?
-        } else {
-            false
-        };
+        let confirmed = retry.is_some() && confirmed_during_delay(server, &transaction)?;
         let reason = if confirmed {
             "AlreadyExists"
         } else if retry.is_some() {
@@ -396,32 +443,21 @@ pub(super) fn admit_raw_transaction(
             return Err(RpcError::already_exists().with_data("AlreadyExists"));
         }
         if let Some(retry_after_ms) = retry {
-            // N3 RpcError.data is a string. Keep its wire type and the
-            // UnableToVerify code, with only public, machine-readable facts.
-            let data = json!({
-                "verify_result": "UnableToVerify",
-                "reason": WITNESS_TIMEOUT_REASON,
-                "retry_after_ms": retry_after_ms
-            });
-            return Err(RpcError::with_code(
-                RpcError::verification_failed().code(),
-                "Witness verification temporarily deferred on this node",
-            )
-            .with_data(data.to_string()));
+            return Err(witness_delay_error(retry_after_ms));
         }
         return Err(RpcError::policy_failed().with_data(format!(
             "Transaction blocked by anomaly firewall ({}): {}",
             matched.target_display, matched.reason
         )));
     }
-    let relay_result = rpc_relay::with_relay_responder(server, move |reply| {
+    let relay_result = rpc_relay::with_relay_responder(server, |reply| {
         server
             .system()
             .tx_router_actor()
-            .try_enqueue_preverify_from(transaction, true, Some(reply))
+            .try_enqueue_preverify_from(transaction.clone(), true, Some(reply))
             .map_err(|err| internal_error(err.clone()))
     })?;
-    let mapped = rpc_relay::map_relay_result(relay_result);
+    let mapped = map_transaction_relay_result(server, &transaction, relay_result);
     match &mapped {
         Ok(_) => {
             crate::rpc_server::RPC_TX_ACCEPTED_TOTAL.inc();

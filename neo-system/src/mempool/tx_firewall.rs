@@ -473,6 +473,22 @@ impl TxAnomalyFirewall {
     /// Returns `None` in one atomic load when the firewall is empty.
     #[must_use]
     pub fn check_transaction(&self, tx: &Transaction, now_ms: u64) -> Option<BlacklistMatch> {
+        self.match_transaction(tx, now_ms, true)
+    }
+
+    /// Inspect the current disposition after admission without recording
+    /// another blocked attempt. Uses the same precedence as the ingress gate.
+    #[must_use]
+    pub fn inspect_transaction(&self, tx: &Transaction, now_ms: u64) -> Option<BlacklistMatch> {
+        self.match_transaction(tx, now_ms, false)
+    }
+
+    fn match_transaction(
+        &self,
+        tx: &Transaction,
+        now_ms: u64,
+        count_hit: bool,
+    ) -> Option<BlacklistMatch> {
         if self.active_entries.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -483,6 +499,9 @@ impl TxAnomalyFirewall {
             && hold.is_active_at(now_ms)
         {
             let matched = BlacklistMatch::from(&hold.entry);
+            if !count_hit {
+                return Some(matched);
+            }
             let id = hold.id;
             drop(guard);
             self.hits_total.fetch_add(1, Ordering::Relaxed);
@@ -535,7 +554,10 @@ impl TxAnomalyFirewall {
         let Some(dim) = matched_dim else {
             let lease = guard.witness_bans.find(&hash?, tx, now_ms)?.clone();
             drop(guard);
-            return Some(self.witness_hit(lease));
+            if count_hit {
+                self.record_witness_hit(&lease);
+            }
+            return Some(BlacklistMatch::from(&lease));
         };
         let matched = match dim {
             BlacklistDimension::TxHash(h) => guard.tx_hashes.get(&h).map(BlacklistMatch::from),
@@ -549,7 +571,9 @@ impl TxAnomalyFirewall {
         }?;
         drop(guard);
 
-        self.record_hit(&dim);
+        if count_hit {
+            self.record_hit(&dim);
+        }
         Some(matched)
     }
 

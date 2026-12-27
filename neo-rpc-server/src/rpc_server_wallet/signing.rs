@@ -45,7 +45,7 @@ impl RpcServerWallet {
                 .map_err(|err| internal_error(err.clone()))
         }) {
             Ok(relay_result) => {
-                rpc_relay::map_relay_result(relay_result)?;
+                crate::rpc_server_node::map_transaction_relay_result(server, &tx, relay_result)?;
                 Ok(tx.to_json(server.system().settings()))
             }
             Err(err) => Err(err),

@@ -586,6 +586,88 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
     assert_eq!(reward, expected_reward, "notary node reward");
 }
 
+#[tokio::test]
+async fn relay_reports_a_new_exact_witness_delay_without_counting_a_second_hit() {
+    use neo_p2p::p2p::{InventoryType, ports::RelayOutcome};
+    use neo_primitives::time_provider::unix_millis;
+    use neo_system::mempool::tx_firewall::{BlacklistDimension, WITNESS_BAN_TTL_MS, WitnessPhase};
+    let system = test_system();
+    let server = RpcServer::new(system.clone(), RpcServerConfig::default());
+    let key = KeyPair::from_private_key(&[7; 32]).unwrap();
+    let tx = build_signed_transaction(system.settings(), &key, 8, 1_000_000);
+    let mut other = tx.clone();
+    other.set_witnesses(vec![neo_protocol::payloads::Witness::empty()]);
+    assert_eq!(tx.hash(), other.hash());
+    let firewall = system.tx_firewall();
+    let report = |submitted: &Transaction, result| {
+        let reply = RelayOutcome {
+            inventory_type: InventoryType::Transaction,
+            hash: submitted.hash(),
+            block_index: None,
+            result,
+        };
+        map_transaction_relay_result(&server, submitted, reply).unwrap_err()
+    };
+    let first = report(&tx, VerifyResult::LocalFailure);
+    assert_eq!(first.code(), RpcError::internal_server_error().code());
+    let ban = firewall
+        .record_witness_timeout(&tx, WitnessPhase::Admission, unix_millis())
+        .unwrap();
+    for result in [VerifyResult::LocalFailure, VerifyResult::UnableToVerify] {
+        let late = report(&tx, result);
+        assert_eq!(late.code(), RpcError::verification_failed().code());
+        let hint: Value = serde_json::from_str(late.data().unwrap()).unwrap();
+        assert_eq!(hint["reason"], "witness_timeout");
+        assert_eq!(hint["verify_result"], "UnableToVerify");
+        assert!((1..=WITNESS_BAN_TTL_MS).contains(&hint["retry_after_ms"].as_u64().unwrap()));
+    }
+    // Generic local error text has a fresh reference on each call.
+    assert_eq!(
+        report(&other, VerifyResult::LocalFailure).code(),
+        first.code()
+    );
+    for (kind, hash) in [
+        (InventoryType::Block, tx.hash()),
+        (InventoryType::Transaction, neo_primitives::UInt256::zero()),
+    ] {
+        let unrelated = RelayOutcome {
+            inventory_type: kind,
+            hash,
+            block_index: None,
+            result: VerifyResult::LocalFailure,
+        };
+        assert_eq!(
+            map_transaction_relay_result(&server, &tx, unrelated)
+                .unwrap_err()
+                .code(),
+            first.code()
+        );
+    }
+    assert_eq!(
+        report(&other, VerifyResult::UnableToVerify).data(),
+        Some("UnableToVerify")
+    );
+    assert_eq!(
+        report(&tx, VerifyResult::InvalidSignature).data(),
+        Some("InvalidSignature")
+    );
+    let target = BlacklistDimension::TxHash(tx.hash());
+    firewall.blacklist(target, 10_000, "manual", "operator", false, unix_millis());
+    assert_eq!(report(&tx, VerifyResult::LocalFailure).code(), first.code());
+    assert!(firewall.unblacklist(&target));
+    persist_transaction_record(&mut system.context().store_snapshot_cache(), &tx, 1);
+    assert_eq!(
+        report(&tx, VerifyResult::LocalFailure),
+        RpcError::already_exists().with_data("AlreadyExists")
+    );
+    assert_eq!(firewall.hits_total(), 0);
+    assert_eq!(firewall.witness_ban_metrics(unix_millis()).1.hits, 0);
+    assert_eq!(firewall.witness_bans(unix_millis()), [ban]);
+    assert_eq!(system.tracked_local_tx_count(), 0);
+    assert_eq!(system.mempool().lock().count(), 0);
+    system.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn witness_cooldown_send_and_relay_report_local_retry_without_admission() {
     use neo_primitives::time_provider::unix_millis;

@@ -487,7 +487,7 @@ impl TxAnomalyFirewall {
         removed
     }
 
-    pub(super) fn witness_hit(&self, matched: WitnessBan) -> BlacklistMatch {
+    pub(super) fn record_witness_hit(&self, matched: &WitnessBan) {
         self.hits_total.fetch_add(1, Ordering::Relaxed);
         self.witness_hits.fetch_add(1, Ordering::Relaxed);
         if let Some(mut state) = self.state.try_write()
@@ -496,6 +496,11 @@ impl TxAnomalyFirewall {
         {
             item.hits = item.hits.saturating_add(1);
         }
+    }
+}
+
+impl From<&WitnessBan> for BlacklistMatch {
+    fn from(matched: &WitnessBan) -> Self {
         let dimension = BlacklistDimension::TxHash(matched.tx_hash);
         BlacklistMatch {
             dimension,
