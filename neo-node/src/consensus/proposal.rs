@@ -627,8 +627,8 @@ impl ConsensusActor {
             ) {
                 return Some((template.hashes.clone(), template.transactions.clone()));
             }
-            // If only tail transactions outside the top `max_count` churned, reuse
-            // the cached block template without re-running witness checks.
+            // A full template survives churn below the cap. A replacement
+            // witness can leave both the hash and the priority order intact.
             if template.matches_meta_without_revision(
                 round,
                 quarantine_revision,
@@ -639,7 +639,12 @@ impl ConsensusActor {
                 .system
                 .mempool()
                 .lock()
-                .top_verified_hashes_match(&template.hashes)
+                .top_verified_transactions_match(&template.hashes, |hash, current| {
+                    template
+                        .transactions
+                        .get(hash)
+                        .is_some_and(|cached| cached.witnesses() == current.witnesses())
+                })
             {
                 template.verified_revision = verified_revision;
                 return Some((template.hashes.clone(), template.transactions.clone()));

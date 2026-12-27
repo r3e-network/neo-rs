@@ -501,6 +501,54 @@ async fn proposal_parent_mismatch_defers_cached_primary_until_original_view_retu
     system.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn full_proposal_template_follows_replaced_witnesses_on_an_unchanged_hash() {
+    let (system, original) = fixture();
+    let mut actor = proposal_actor(&system, None);
+    let hash = original.hash();
+    let select = |actor: &mut ConsensusActor| {
+        let (hashes, mut bodies) = actor
+            .select_or_reuse_candidate_template(1, &HashSet::new())
+            .unwrap();
+        assert_eq!(hashes, [hash]);
+        bodies.remove(&hash).unwrap()
+    };
+    assert_eq!(select(&mut actor).witnesses(), original.witnesses());
+
+    // Ordinary churn below the cap should still reuse the verified prefix.
+    let pool = system.mempool();
+    let state = system.store_cache();
+    let admit = |tx| {
+        pool.lock()
+            .try_add(tx, state.data_cache(), system.settings())
+    };
+    let mut tail = original.clone();
+    tail.set_network_fee(original.network_fee() / 2);
+    assert_eq!(admit(tail), VerifyResult::Succeed);
+    DEFER_ONCE.set(true);
+    assert_eq!(select(&mut actor).witnesses(), original.witnesses());
+    assert!(DEFER_ONCE.replace(false), "tail churn re-ran verification");
+
+    // A different, independently accepted invocation of the same PUSH1
+    // witness keeps its unsigned hash and its position in the priority list.
+    let mut next = original.clone();
+    next.set_witnesses(vec![Witness::new_with_scripts(
+        vec![OpCode::NOP.byte()],
+        vec![OpCode::PUSH1.byte()],
+    )]);
+    assert_eq!(next.hash(), hash);
+    assert_ne!(next.witnesses(), original.witnesses());
+    assert!(
+        pool.lock()
+            .evict_transaction(&hash, TransactionRemovalReason::CapacityExceeded)
+    );
+    assert_eq!(admit(next.clone()), VerifyResult::Succeed);
+    assert!(pool.lock().top_verified_hashes_match(&[hash]));
+    let body = select(&mut actor);
+    assert_eq!(body.witnesses(), next.witnesses());
+    system.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proposal_parent_change_invalidates_same_height_template_even_without_pool_churn() {
     let (system, tx) = fixture();

@@ -114,9 +114,19 @@ impl MemoryPool {
 
     /// Returns `true` when the top `expected.len()` verified transactions match
     /// `expected` in exact priority order (and automatic quarantine is inactive
-    /// or empty), allowing tail churn to reuse the cached block template.
+    /// or empty). Neo transaction hashes alone do not identify the witnesses.
     #[must_use]
     pub fn top_verified_hashes_match(&self, expected: &[UInt256]) -> bool {
+        self.top_verified_transactions_match(expected, |_, _| true)
+    }
+
+    /// Check a verified prefix in priority order, including the caller's
+    /// requirements on each live body. No pool entries are cloned.
+    pub fn top_verified_transactions_match(
+        &self,
+        expected: &[UInt256],
+        mut matches: impl FnMut(&UInt256, &Transaction) -> bool,
+    ) -> bool {
         #[cfg(feature = "quarantine")]
         if self.quarantine_config.automatic_enabled && !self.quarantine.is_empty() {
             return false;
@@ -124,11 +134,12 @@ impl MemoryPool {
         if expected.len() > self.verified.sorted_len() {
             return false;
         }
-        self.verified
-            .by_priority_descending()
-            .take(expected.len())
-            .map(|item| item.priority.hash)
-            .eq(expected.iter().copied())
+        let mut entries = self.verified.by_priority_descending();
+        expected.iter().all(|hash| {
+            entries
+                .next()
+                .is_some_and(|item| item.priority.hash == *hash && matches(hash, &item.transaction))
+        })
     }
 
     /// Returns true if the pool has capacity for a transaction with at least the given priority.
