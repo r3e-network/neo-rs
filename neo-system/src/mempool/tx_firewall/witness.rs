@@ -317,7 +317,7 @@ impl TxAnomalyFirewall {
             return None;
         }
         let lease = WitnessBan {
-            id: self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1),
+            id: self.next_review_id(),
             stage: phase.label(),
             tx_hash,
             witness_digest,
@@ -423,6 +423,36 @@ mod tests {
         tx.set_valid_until_block(100);
         tx.set_witnesses(vec![Witness::new_with_scripts(vec![index], vec![0x11])]);
         tx
+    }
+
+    #[test]
+    fn stale_review_cannot_release_records_after_the_firewall_restarts() {
+        let sample_records = |fw: &TxAnomalyFirewall| {
+            let tx = sample(1, 0);
+            let witness = fw
+                .record_witness_timeout(&tx, WitnessPhase::Proposal, 10)
+                .unwrap();
+            let hold = fw
+                .install_hold(
+                    std::sync::Arc::new(tx),
+                    true,
+                    "review",
+                    HoldDuration::Timed(10_000),
+                    11,
+                )
+                .unwrap();
+            (witness, hold)
+        };
+        let (previous, old_hold) = sample_records(&TxAnomalyFirewall::new());
+        let fresh = TxAnomalyFirewall::new();
+        let (current, hold) = sample_records(&fresh);
+        let hash = current.tx_hash;
+        assert_eq!(previous.tx_hash, hash);
+        assert!(!fresh.release_witness_ban(&hash, previous.id, 13));
+        assert!(fresh.take_hold(&hash, old_hold.id, 13).is_none());
+        assert_eq!(fresh.revision(), 2);
+        assert!(fresh.release_witness_ban(&hash, current.id, 14));
+        assert!(fresh.take_hold(&hash, hold.id, 14).is_some());
     }
 
     #[test]

@@ -304,6 +304,7 @@ pub struct TxAnomalyFirewall {
     active_entries: AtomicUsize,
     pending_witness: AtomicBool,
     revision: AtomicU64,
+    review_id_origin: u64,
     hits_total: AtomicU64,
     auto_strike_enabled: AtomicBool,
     state: RwLock<FirewallState>,
@@ -323,10 +324,19 @@ impl TxAnomalyFirewall {
             active_entries: AtomicUsize::new(0),
             pending_witness: AtomicBool::new(false),
             revision: AtomicU64::new(0),
+            review_id_origin: neo_primitives::random::random_u64(),
             hits_total: AtomicU64::new(0),
             auto_strike_enabled: AtomicBool::new(true),
             state: RwLock::new(FirewallState::default()),
         }
+    }
+
+    // A browser or CLI can outlive this process. Keep the local revision
+    // monotonic from zero while allocating opaque IDs in a fresh range per
+    // firewall. They identify reviewed records, never authenticate a caller.
+    fn next_review_id(&self) -> u64 {
+        self.review_id_origin
+            .wrapping_add(self.revision.fetch_add(1, Ordering::AcqRel))
     }
 
     /// Clamps a requested TTL to constitutional bounds (`5s..=15m`).

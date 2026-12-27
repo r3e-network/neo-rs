@@ -130,7 +130,7 @@ impl TxAnomalyFirewall {
         }
         state.prune_expired(now_ms);
         let hold = OperatorHold {
-            id: self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1),
+            id: self.next_review_id(),
             entry: BlacklistEntry {
                 dimension,
                 target_display: dimension.display_spec(),
