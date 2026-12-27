@@ -64,6 +64,16 @@ groups:
           description: "{{ $labels.instance }} has a transaction simulation at least 30 seconds past its deadline."
           runbook: "Check CPU pressure, storage latency and preflight, console or Council review load. Block execution does not use this pool. This warning does not trigger a restart."
 
+      - alert: BlockVmExecutionDelayed
+        expr: (neo_block_vm_oldest_seconds >= 30) and (up == 1)
+        labels:
+          severity: warning
+          component: execution
+        annotations:
+          summary: "A block application VM execution is taking unusually long"
+          description: "{{ $labels.instance }} has a block application VM attempt running for at least 30 seconds."
+          runbook: "Check CPU pressure, storage latency and block progress. Do not force a skip, delete the database or restart automatically."
+
       - alert: SustainedWitnessDeferrals
         # Compare the two-minute count directly to avoid rounding a rate at 1/s.
         expr: (increase(neo_mempool_witness_ban_hits_total[2m]) >= 120) and (up == 1)

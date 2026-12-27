@@ -12,6 +12,7 @@ use neo_system::{
     ExecutionMode, ExecutionProfileSnapshot, FastPathStatsSnapshot, ParallelExecutionSnapshot,
 };
 use std::fs;
+use std::sync::Weak;
 use std::time::Duration;
 
 #[test]
@@ -135,14 +136,14 @@ fn present_components_report_enabled() {
 fn gather_prometheus_includes_acceleration_families() {
     let _guard = TEST_LOCK.lock();
     update_acceleration_metrics(populated_snapshot());
-    let text = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let text = String::from_utf8(gather_prometheus(&Weak::new())).expect("utf-8 exposition");
 
     assert!(text.contains("neo_fast_path_direct_attempts_total"));
     assert!(text.contains("neo_block_height"), "node families are kept");
     assert_eq!(acceleration_snapshot().fast_path.direct_attempts, 11);
 
     update_acceleration_metrics(AccelerationSnapshot::default());
-    let cleared = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let cleared = String::from_utf8(gather_prometheus(&Weak::new())).expect("utf-8 exposition");
     assert_eq!(
         value_of(&cleared, "neo_fast_path_direct_attempts_total"),
         0.0
@@ -197,7 +198,7 @@ fn witness_worker_metrics_are_unlabelled_and_keep_millisecond_precision() {
         }
     }
 
-    let text = String::from_utf8(gather_prometheus()).unwrap();
+    let text = String::from_utf8(gather_prometheus(&Weak::new())).unwrap();
     for family in families {
         for (field, _) in fields {
             let prefix = format!("{family}_{field} ");
@@ -212,9 +213,46 @@ fn witness_worker_metrics_are_unlabelled_and_keep_millisecond_precision() {
 }
 
 #[test]
+fn block_vm_metrics_expose_only_unlabelled_activity_and_preserve_milliseconds() {
+    for (oldest_ms, seconds) in [(29_999, "29.999"), (30_000, "30"), (30_001, "30.001")] {
+        let activity = neo_system::BlockVmActivity {
+            tracked: 2,
+            oldest_ms,
+            untracked_total: u64::MAX,
+            slow_total: 17,
+            oldest_block: (oldest_ms >= 30_000).then_some(987_654),
+            oldest_txid: (oldest_ms >= 30_000).then(|| "tx-must-remain-private".into()),
+        };
+        let mut text = String::new();
+        super::super::prometheus::write_block_vm_metrics(&mut text, &activity);
+        assert!(!text.contains(['{', '}']));
+        assert!(!text.contains("987654") && !text.contains("tx-must-remain-private"));
+        assert_eq!(
+            text.lines().filter(|line| !line.starts_with('#')).count(),
+            4
+        );
+        for (field, kind, value) in [
+            ("tracked", "gauge", "2"),
+            ("oldest_seconds", "gauge", seconds),
+            ("untracked_total", "counter", "18446744073709551615"),
+            ("slow_total", "counter", "17"),
+        ] {
+            let name = format!("neo_block_vm_{field}");
+            assert!(text.contains(&format!("# TYPE {name} {kind}\n{name} {value}\n")));
+        }
+    }
+}
+
+fn monitored_exposition() -> String {
+    let stats = Arc::new(neo_system::ExecutionStats::default());
+    stats.enable_block_vm_monitor();
+    String::from_utf8(gather_prometheus(&Arc::downgrade(&stats))).expect("utf-8 exposition")
+}
+
+#[test]
 fn monitoring_assets_only_reference_exported_metrics() {
     let _guard = TEST_LOCK.lock();
-    let mut exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let mut exposition = monitored_exposition();
     exposition.push_str(&crate::ops::health::recovery_tests::recovery_exposition());
     let families: std::collections::BTreeSet<&str> = exposition
         .lines()
@@ -392,7 +430,7 @@ fn metrics_documentation_matches_the_exposition() {
     // instance that activates optional MDBX, StateService, and deferred-relay
     // gauges so documentation is checked against every exportable family
     // without mutating process-global state for sibling tests.
-    let mut exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let mut exposition = monitored_exposition();
     let full_tel = Telemetry::new("neo-node", "1.0.0");
     full_tel.update_mdbx_stats(4096, 1024, 112, 87);
     let sample = NodeMetrics {

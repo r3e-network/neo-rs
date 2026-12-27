@@ -466,9 +466,13 @@ pub(crate) fn start_admin_console(
         tee: reports::tee_report(node_config, &facts),
         peers: Some(peer_store),
         logs: reports::logs_source(),
-        metrics: Some(Arc::new(|| {
-            String::from_utf8_lossy(&crate::ops::metrics::gather_prometheus()).into_owned()
-        })),
+        metrics: Some({
+            let execution_stats = Arc::downgrade(&system.execution_stats());
+            Arc::new(move || {
+                String::from_utf8_lossy(&crate::ops::metrics::gather_prometheus(&execution_stats))
+                    .into_owned()
+            })
+        }),
         roles: Some(reports::roles_source(
             &config_path,
             signer_runtime.as_deref(),

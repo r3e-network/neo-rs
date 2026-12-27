@@ -12,6 +12,7 @@ use neo_system::{
     ExecutionMode, ExecutionProfileSnapshot, FastPathStatsSnapshot, ParallelExecutionSnapshot,
 };
 use std::fs;
+use std::sync::Weak;
 use std::time::Duration;
 
 #[test]
@@ -39,7 +40,7 @@ fn update_metrics_exports_prometheus_format() {
         witness_bans: Default::default(),
     };
     update_node_metrics(sample);
-    let exported = gather_prometheus();
+    let exported = gather_prometheus(&Weak::new());
     let text = String::from_utf8(exported).unwrap();
 
     assert!(text.contains("neo_block_height"));
@@ -53,7 +54,7 @@ fn update_metrics_exports_prometheus_format() {
     sample.validated_root_index = None;
     sample.deferred_pending = None;
     update_node_metrics(sample);
-    let busy = String::from_utf8(gather_prometheus()).unwrap();
+    let busy = String::from_utf8(gather_prometheus(&Weak::new())).unwrap();
     assert!(busy.contains("\nneo_block_height 101\n"));
     assert!(busy.contains("\nneo_header_height 102\n"));
     assert!(busy.contains("\nneo_connections 6\n"));
@@ -63,7 +64,7 @@ fn update_metrics_exports_prometheus_format() {
     assert!(busy.contains("\nneo_mempool_unverified 10\n"));
     sample.mempool_counts = Some((0, 0));
     update_node_metrics(sample);
-    let recovered = String::from_utf8(gather_prometheus()).unwrap();
+    let recovered = String::from_utf8(gather_prometheus(&Weak::new())).unwrap();
     assert!(recovered.contains("\nneo_mempool_verified 0\n"));
     assert!(recovered.contains("\nneo_mempool_unverified 0\n"));
 }
@@ -72,7 +73,7 @@ fn update_metrics_exports_prometheus_format() {
 fn storage_metrics_work() {
     const BYTES_PER_GB: u64 = 1024 * 1024 * 1024;
     update_storage_metrics(50 * BYTES_PER_GB, 100 * BYTES_PER_GB);
-    let exported = gather_prometheus();
+    let exported = gather_prometheus(&Weak::new());
     let text = String::from_utf8(exported).unwrap();
 
     // Base unit bytes, as Prometheus expects: no unit in the name.

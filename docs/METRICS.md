@@ -212,6 +212,34 @@ Free share of that volume:
 neo_storage_free_bytes / neo_storage_total_bytes
 ```
 
+### Block application VM activity
+
+A running node with a metrics listener samples its own live VM activity on
+each scrape, without opening a ledger snapshot or waiting for a new block.
+The four series carry no labels or identifiers. They are absent when the
+monitor is disabled or the node instance is gone.
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `neo_block_vm_tracked` | gauge | Tracked block application VM attempts still running |
+| `neo_block_vm_oldest_seconds` | gauge | Elapsed time of the oldest tracked attempt in seconds with millisecond resolution, zero when idle |
+| `neo_block_vm_untracked_total` | counter | Attempts that could not reserve a monitoring slot and continued without observation |
+| `neo_block_vm_slow_total` | counter | Tracked attempts that ended after running for at least 30 seconds |
+
+These metrics cover ordinary execution, speculative attempts, re-execution
+and replay while monitoring is enabled. A transaction can run more than
+once. No count establishes confirmation or a successful execution. The
+monitor excludes preflight, witness checks and simple native transfers that
+bypass the VM. An increase in `neo_block_vm_untracked_total` means the
+gauges and slow count may understate actual activity.
+
+The bundled rules evaluate `BlockVmExecutionDelayed` every 30 seconds.
+They warn when the latest sample from a reachable target shows an attempt
+running for at least 30 seconds. An attempt can finish between evaluations
+and increment the slow counter without triggering a warning. Check CPU
+pressure, storage latency and block progress. Do not skip transactions,
+delete the database or trigger an automatic restart in response to this alert.
+
 ### dBFT consensus and SecureSign
 
 Counters and gauges tracking live validator dBFT participation and remote

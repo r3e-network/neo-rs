@@ -1,10 +1,11 @@
 use std::fmt::Display;
 use std::fmt::Write as _;
+use std::sync::Weak;
 
 use neo_execution::ledger::validation::transaction_workers::{
     WorkerStatus, trial_worker_status, witness_worker_status,
 };
-use neo_system::ExecutionMode;
+use neo_system::{BlockVmActivity, ExecutionMode, ExecutionStats};
 use prometheus::Encoder as _;
 
 use super::acceleration::{AccelerationSnapshot, acceleration_snapshot};
@@ -439,6 +440,39 @@ pub(super) fn write_worker_metrics(out: &mut String, witness: &WorkerStatus, tri
     }
 }
 
+/// Only aggregates belong on an unauthenticated listener. In particular,
+/// never export the block or transaction associated with the oldest attempt.
+pub(super) fn write_block_vm_metrics(out: &mut String, activity: &BlockVmActivity) {
+    metric(
+        out,
+        "neo_block_vm_tracked",
+        "gauge",
+        "Tracked block application VM attempts still running",
+        activity.tracked,
+    );
+    metric(
+        out,
+        "neo_block_vm_oldest_seconds",
+        "gauge",
+        "Elapsed seconds of the oldest running tracked block application VM attempt, zero if idle",
+        std::time::Duration::from_millis(activity.oldest_ms).as_secs_f64(),
+    );
+    metric(
+        out,
+        "neo_block_vm_untracked_total",
+        "counter",
+        "Block application VM attempts without a tracking slot",
+        activity.untracked_total,
+    );
+    metric(
+        out,
+        "neo_block_vm_slow_total",
+        "counter",
+        "Completed tracked block application VM attempts lasting at least 30 seconds",
+        activity.slow_total,
+    );
+}
+
 /// Declares the unlabeled metric `name` and writes its current `value`.
 fn metric(out: &mut String, name: &str, kind: &str, help: &str, value: impl Display) {
     header(out, name, kind, help);
@@ -482,11 +516,18 @@ fn nanos_to_seconds(nanos: u64) -> f64 {
     nanos as f64 / 1_000_000_000.0
 }
 
-/// Gathers Prometheus metrics
-pub(crate) fn gather_prometheus() -> Vec<u8> {
+/// Read live VM activity at scrape time, even if a block has not yet finished
+/// and the ledger sampler has not published another height.
+pub(crate) fn gather_prometheus(execution_stats: &Weak<ExecutionStats>) -> Vec<u8> {
     neo_rpc_server::RpcServer::ensure_prometheus_metrics_registered();
     let mut text = telemetry().export_prometheus();
     write_worker_metrics(&mut text, &witness_worker_status(), &trial_worker_status());
+    if let Some(activity) = execution_stats
+        .upgrade()
+        .and_then(|stats| stats.block_vm_activity())
+    {
+        write_block_vm_metrics(&mut text, &activity);
+    }
     text.push_str(&acceleration_snapshot().export_prometheus());
     let families = prometheus::gather();
     if !families.is_empty() {

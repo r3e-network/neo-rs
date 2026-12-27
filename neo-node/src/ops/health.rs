@@ -122,6 +122,8 @@ pub(crate) struct MempoolSample {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HealthState {
+    /// Live per-node execution counters, independent of the height sampler.
+    pub execution_stats: std::sync::Weak<neo_system::ExecutionStats>,
     pub role: Option<Arc<crate::ops::role::RoleMonitor>>,
     pub devnet_member: bool,
     pub mempool_sample: Option<MempoolSample>,
@@ -736,8 +738,8 @@ async fn metrics_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse
     // Emit standard Prometheus 0.0.4 exposition text unconditionally (matches
     // docs/METRICS.md and avoids violating strict OpenMetrics 1.0.0 grammar on
     // Prometheus 2.25+/3.x scrapers).
-    let mut body = crate::ops::metrics::gather_prometheus();
     let sample = observe_health(&ctx.state).await;
+    let mut body = crate::ops::metrics::gather_prometheus(&sample.state.execution_stats);
     if let Some(role) = sample.role {
         if !body.is_empty() && !body.ends_with(b"\n") {
             body.push(b'\n');
@@ -1192,6 +1194,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn block_vm_metrics_follow_only_the_live_listener_without_height_samples() {
+        fn listener(stats: &Arc<neo_system::ExecutionStats>) -> Router {
+            let state = HealthState {
+                execution_stats: Arc::downgrade(stats),
+                ..HealthState::default()
+            };
+            routes(Arc::new(RwLock::new(state)), 20, false)
+        }
+
+        async fn scrape(router: &Router) -> String {
+            let (status, _, body) = send_router_request(router, "GET", "/metrics").await;
+            assert_eq!(status, StatusCode::OK);
+            String::from_utf8(body).unwrap()
+        }
+
+        let first = Arc::new(neo_system::ExecutionStats::default());
+        let second = Arc::new(neo_system::ExecutionStats::default());
+        let a = listener(&first);
+        let b = listener(&second);
+        assert!(!scrape(&a).await.contains("neo_block_vm_"));
+        first.enable_block_vm_monitor();
+        let text = scrape(&a).await;
+        for field in ["tracked", "oldest_seconds", "untracked_total", "slow_total"] {
+            let expected = format!("neo_block_vm_{field} 0");
+            assert_eq!(text.lines().filter(|line| *line == expected).count(), 1);
+        }
+        assert!(!scrape(&b).await.contains("neo_block_vm_"));
+        second.enable_block_vm_monitor();
+        drop(first);
+        assert!(!scrape(&a).await.contains("neo_block_vm_"));
+        assert!(scrape(&b).await.contains("\nneo_block_vm_tracked 0\n"));
+    }
+
+    #[tokio::test]
     async fn health_routes_report_heights_but_no_host_paths() {
         let health_state = Arc::new(RwLock::new(HealthState {
             height_sampled_at: Some(Instant::now()),
@@ -1244,7 +1280,8 @@ mod tests {
             headers.get("content-type").is_some(),
             "metrics are served as text"
         );
-        assert!(!bytes.is_empty() || crate::ops::metrics::gather_prometheus().is_empty());
+        assert!(!bytes.is_empty());
+        assert!(!String::from_utf8_lossy(&bytes).contains("neo_block_vm_"));
 
         // Read-only endpoints: other methods and non-matching paths are refused.
         let (post_status, _, _) = send_router_request(&filter, "POST", "/health").await;

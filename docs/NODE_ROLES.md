@@ -141,6 +141,12 @@ neo-node --role consensus --config ./validator.toml --supervise
 
 这些时限不能抢占本机调用，也不保证整个提案一定在 400 毫秒内完成。四个线程若全部占用，新来的自定义见证会暂缓。标准签名仍走原路径。库调用方传入带未提交修改或读监听器的视图时，仍由当前线程做 VM 协作式超时检查。区块验证、历史重放和链上费用规则不受这些本机策略影响。
 
+### 区块执行长时间没有返回
+
+共识、候选和交易所节点在启动服务时开启区块应用 VM 监控。其他角色启动健康或指标监听、Web 管理台或 Agent 也会开启。每个节点最多跟踪 128 次并发执行。容量不足时继续正常执行，并增加 `neo_block_vm_untracked_total`。本机统计包含推测、重算和重放，一笔交易可能被观察多次。
+
+正在执行的最慢一项达到 30 秒时，可从[管理台](admin-console.md#block-vm-activity)或[Agent](AGENT_GUIDE.md#block-vm-activity)读取高度和交易 ID。公开指标只报告数量和耗时。先核对其他节点的高度和区块哈希，再检查本机磁盘、CPU 和日志。单凭耗时无法证明交易恶意或已确认。不能用本机隔离规则跳过区块内交易，也不要据此重启或重新签名。参见[告警说明](METRICS.md#block-application-vm-activity)。
+
 ## Oracle、状态验证人与签名器
 
 先用 `init --role oracle` 或 `init --role state-validator` 生成模板。两个角色均需在节点上配置相应钱包和统一签名服务。只有一个合适的服务密钥时可以自动识别公钥。多个候选密钥时必须显式指定 `role_public_key`。配置身份、钱包账户和签名用途必须相符。

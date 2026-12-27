@@ -735,6 +735,21 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
             None
         };
 
+    // Observe live block execution without changing the VM budget. Offline
+    // imports and standalone library users pay no tracking cost by default.
+    let observe_vm = probes.iter().any(|endpoint| endpoint.listener.is_some())
+        || matches!(
+            node_config.role,
+            Some(NodeRole::Consensus | NodeRole::Candidate | NodeRole::Exchange)
+        );
+    #[cfg(feature = "admin")]
+    let observe_vm = observe_vm || admin_setup.is_some();
+    #[cfg(all(feature = "mcp", feature = "admin"))]
+    let observe_vm = observe_vm || agent_listener.is_some();
+    if observe_vm {
+        system.execution_stats().enable_block_vm_monitor();
+    }
+
     let oracle_service = maybe_enable_oracle_service(&node_config, &protocol_settings, &system)
         .context("failed to initialise OracleService")?;
 
@@ -872,6 +887,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         &background_tasks,
     );
     let health_state = Arc::new(RwLock::new(crate::ops::health::HealthState {
+        execution_stats: Arc::downgrade(&system.execution_stats()),
         #[cfg(all(feature = "mcp", feature = "admin"))]
         local_rebroadcast: rebroadcast.clone(),
         role: crate::ops::role::RoleMonitor::install(&system, &node_config)?,

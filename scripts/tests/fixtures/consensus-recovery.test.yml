@@ -70,6 +70,43 @@ tests:
       - {alertname: TrialWorkerOverdue, eval_time: 1m30s, exp_alerts: [*trial_a]}
       - {alertname: TrialWorkerOverdue, eval_time: 2m, exp_alerts: []}
 
+  - name: A running block VM warns at 30 seconds only while its target is online
+    interval: 15s
+    input_series:
+      - {series: 'up{job="neo-node",instance="a:9090",service="neo-node"}', values: '1x8'}
+      - {series: 'neo_block_vm_oldest_seconds{job="neo-node",instance="a:9090",service="neo-node"}', values: '0 15 30 45 60 0x3'}
+      - {series: 'neo_block_vm_slow_total{job="neo-node",instance="a:9090",service="neo-node"}', values: '0x4 1x3'}
+      - {series: 'up{job="neo-node",instance="b:9090"}', values: '1x8'}
+      - {series: 'neo_block_vm_oldest_seconds{job="neo-node",instance="b:9090"}', values: '0 0 0.001 15.001 30.001 45.001 60.001 0 0'}
+      - {series: 'up{job="neo-node",instance="short"}', values: '1x8'}
+      - {series: 'neo_block_vm_oldest_seconds{job="neo-node",instance="short"}', values: '0 14.999 29.999 0 15 0x3'}
+      # A different scrape job for the same address is offline with an old sample.
+      - {series: 'up{job="other",instance="b:9090"}', values: '1x1 0x6'}
+      - {series: 'neo_block_vm_oldest_seconds{job="other",instance="b:9090"}', values: '15 30 _ _ _ _ _ _ _'}
+    alert_rule_test:
+      - {alertname: BlockVmExecutionDelayed, eval_time: 0s, exp_alerts: []}
+      - alertname: BlockVmExecutionDelayed
+        eval_time: 30s
+        exp_alerts:
+          - &vm_a
+            exp_labels: {job: neo-node, instance: "a:9090", service: neo-node, severity: warning, component: execution}
+            exp_annotations:
+              summary: "A block application VM execution is taking unusually long"
+              description: "a:9090 has a block application VM attempt running for at least 30 seconds."
+              runbook: "Check CPU pressure, storage latency and block progress. Do not force a skip, delete the database or restart automatically."
+      - alertname: BlockVmExecutionDelayed
+        eval_time: 1m
+        exp_alerts:
+          - *vm_a
+          - &vm_b
+            exp_labels: {job: neo-node, instance: "b:9090", severity: warning, component: execution}
+            exp_annotations:
+              summary: "A block application VM execution is taking unusually long"
+              description: "b:9090 has a block application VM attempt running for at least 30 seconds."
+              runbook: "Check CPU pressure, storage latency and block progress. Do not force a skip, delete the database or restart automatically."
+      - {alertname: BlockVmExecutionDelayed, eval_time: 1m30s, exp_alerts: [*vm_b]}
+      - {alertname: BlockVmExecutionDelayed, eval_time: 2m, exp_alerts: []}
+
   - name: A sustained witness hit rate warns once per reachable target
     interval: 15s
     input_series:
