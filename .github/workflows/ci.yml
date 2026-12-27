@@ -221,6 +221,39 @@ jobs:
     - name: cargo deny (advisories)
       run: cargo deny check advisories
 
+  operator-integration:
+    name: Operator integration and offline clients
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Render the single-node example and check exchange monitoring offline
+      run: |
+        kubectl version --client
+        python -m pip install --only-binary=:all: PyYAML==6.0.3
+        python -B -m unittest scripts.tests.test_kubernetes scripts.tests.test_exchange_monitoring
+    - name: Verify per-instance alert timing and recovery
+      working-directory: deployment/exchange/monitoring
+      env:
+        PROMETHEUS: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+      run: |
+        docker pull "$PROMETHEUS"
+        docker run --rm --pull never --network none --read-only --entrypoint /bin/promtool \
+          --tmpfs /prometheus:rw,nosuid,noexec,size=8m --tmpfs /tmp:rw,nosuid,noexec,size=32m \
+          --workdir /checks --mount "type=bind,source=$PWD,target=/checks,readonly" \
+          "$PROMETHEUS" test rules alerts.test.yml
+    - name: Test dashboards, Agent, exchange outbox and native release contents
+      run: |
+        node --test scripts/test_admin_refresh.mjs scripts/test_explorer_refresh.mjs
+        python -B -m unittest scripts.test_agent_monitor scripts.test_agent_consensus scripts.test_agent_receipt scripts.test_agent_scan scripts.test_agent_outbox scripts.test_agent_council
+        python -B -m unittest scripts.tests.test_rolling_upgrade scripts.tests.test_docker_entrypoint
+        python -B scripts/test_release_workflow.py
+
   protocol-consistency-goldens:
     name: Protocol consistency goldens
     runs-on: ubuntu-latest
@@ -230,6 +263,8 @@ jobs:
     - uses: actions/setup-python@v5
       with:
         python-version: "3.12"
+    - name: Test offline import, recovery, comparisons and parity runners
+      run: bash scripts/verify-local.sh offline
     - name: Verify C# state-root goldens against live seed
       run: python scripts/verify-protocol-consistency.py verify-goldens-online --reference http://seed1.neo.org:10332
     - name: Verify protocol presets against live MainNet/TestNet seeds

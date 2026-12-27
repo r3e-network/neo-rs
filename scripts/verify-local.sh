@@ -14,13 +14,15 @@
 #   fmt       rustfmt
 #   clippy    workspace, all targets, warnings are errors
 #   test      workspace tests and doctests (nextest when it is installed)
-#   parity    protocol surface and preset checks against the C# node
+#   offline   MainNet import, sampling, comparison and recovery tests without RPC
+#   parity    offline tests, then protocol surface and preset checks against the C# node
 #   deny      licence, ban and source policy (advisories are reported, as in CI)
 #   stable    workspace check with the latest stable toolchain
 #   features  every optional feature set of the node and its crates
 #   runtime   tests behind a feature: state verifier, consensus, RPC server, validator
 #   full      the node with every feature: check and test
 #   backup    checkpoint tests of the storage layer and the in-process drill
+#   roles     private 1/4/7-validator networks, operating roles, web and explorer
 #   miri      the interpreted tests of neo-primitives and neo-json
 #   coverage  line and region coverage of the workspace (target/coverage/lcov.info)
 #   bench     the benchmark regression gate (about ten minutes)
@@ -33,7 +35,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 QUICK=(fmt clippy test parity deny)
-EVERY=(fmt clippy test parity deny stable features runtime full backup miri coverage bench fuzz formal release)
+EVERY=(fmt clippy test parity deny stable features runtime full backup roles miri coverage bench fuzz formal release)
 
 run() {
   echo "+ $*"
@@ -77,13 +79,20 @@ lane_test() {
   tests --workspace --no-fail-fast && run cargo test --workspace --doc
 }
 
+lane_offline() {
+  python -B -m unittest discover -s scripts/tests -p 'test_mainnet_*.py' &&
+    python -B -m unittest scripts/tests/test_download_reference_roots.py scripts/tests/test_compare_offline_runs.py scripts/tests/test_compare_state_roots.py scripts/tests/test_verify_protocol_consistency.py scripts/tests/test_parity_runners.py scripts/tests/test_reconcile_vector_report.py &&
+    python -B -m unittest discover -s tools/parity-oracle -p 'test_*.py'
+}
+
 lane_parity() {
-  run python scripts/verify-protocol-consistency.py verify-goldens-online --reference http://seed1.neo.org:10332 &&
-    run python scripts/verify-protocol-presets.py &&
-    run python scripts/verify-native-parity.py &&
-    run python scripts/verify-syscall-parity.py &&
-    run python scripts/verify-opcode-parity.py &&
-    run python scripts/verify-p2p-parity.py
+  lane_offline &&
+    python scripts/verify-protocol-consistency.py verify-goldens-online --reference http://seed1.neo.org:10332 &&
+    python scripts/verify-protocol-presets.py &&
+    python scripts/verify-native-parity.py &&
+    python scripts/verify-syscall-parity.py &&
+    python scripts/verify-opcode-parity.py &&
+    python scripts/verify-p2p-parity.py
 }
 
 lane_deny() {
@@ -137,6 +146,12 @@ lane_full() {
 lane_backup() {
   run cargo test -p neo-storage --features mdbx --lib checkpoint &&
     run cargo test -p neo-node --features full backup
+}
+
+lane_roles() {
+  need cargo
+  type -P python3 >/dev/null || type -P python >/dev/null || skip "Python 3 is required for private network acceptance"
+  python scripts/verify_roles.py
 }
 
 lane_miri() {

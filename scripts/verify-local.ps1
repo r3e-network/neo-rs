@@ -12,13 +12,15 @@ The exit code is 1 when a lane failed.
   fmt       rustfmt
   clippy    workspace, all targets, warnings are errors
   test      workspace tests and doctests (nextest when it is installed)
-  parity    protocol surface and preset checks against the C# node
+  offline   MainNet import, sampling, comparison and recovery tests without RPC
+  parity    offline tests, then protocol surface and preset checks against the C# node
   deny      licence, ban and source policy (advisories are reported, as in CI)
   stable    workspace check with the latest stable toolchain
   features  every optional feature set of the node and its crates
   runtime   tests behind a feature: state verifier, consensus, RPC server, validator
   full      the node with every feature: check and test
   backup    checkpoint tests of the storage layer and the in-process drill
+  roles     private 1/4/7-validator networks, operating roles, web and explorer
   miri      the interpreted tests of neo-primitives and neo-json
   coverage  line and region coverage of the workspace (target/coverage/lcov.info)
   bench     the benchmark regression gate (about ten minutes, needs bash)
@@ -48,7 +50,7 @@ $ErrorActionPreference = 'Continue'
 Set-Location (Split-Path -Parent $PSScriptRoot) -ErrorAction Stop
 
 $quick = 'fmt', 'clippy', 'test', 'parity', 'deny'
-$every = 'fmt', 'clippy', 'test', 'parity', 'deny', 'stable', 'features', 'runtime', 'full', 'backup',
+$every = 'fmt', 'clippy', 'test', 'parity', 'deny', 'stable', 'features', 'runtime', 'full', 'backup', 'roles',
     'miri', 'coverage', 'bench', 'fuzz', 'formal', 'release'
 
 function Has([string]$tool) {
@@ -73,7 +75,10 @@ function Tool([string[]]$names) {
 $cargo = Tool 'cargo.exe', 'cargo'
 $rustup = Tool 'rustup.exe', 'rustup'
 $python = Tool 'python3.exe', 'python3', 'python.exe', 'python'
-if (-not $cargo) { Write-Host 'cargo is not installed'; exit 1 }
+if (-not $cargo -and ($Lanes.Count -ne 1 -or $Lanes[0] -ne 'offline')) {
+    Write-Host 'cargo is not installed'
+    exit 1
+}
 
 class LaneSkipped : System.Exception {
     LaneSkipped([string]$reason) : base($reason) {}
@@ -142,6 +147,13 @@ $miriEnvironment = @{
     MIRIFLAGS = '-Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE -Zmiri-env-forward=PROPTEST_CASES'
 }
 
+function Invoke-OfflineVerification {
+    if (-not $python) { Skip 'python is not installed' }
+    Run $python -B -m unittest discover -s scripts/tests -p 'test_mainnet_*.py'
+    Run $python -B -m unittest scripts/tests/test_download_reference_roots.py scripts/tests/test_compare_offline_runs.py scripts/tests/test_compare_state_roots.py scripts/tests/test_verify_protocol_consistency.py scripts/tests/test_parity_runners.py scripts/tests/test_reconcile_vector_report.py
+    Run $python -B -m unittest discover -s tools/parity-oracle -p 'test_*.py'
+}
+
 $checks = [ordered]@{
     fmt = { Cargo fmt --all --check }
     clippy = {
@@ -153,8 +165,9 @@ $checks = [ordered]@{
         Tests --workspace --no-fail-fast
         Cargo test --workspace --doc
     }
+    offline = { Invoke-OfflineVerification }
     parity = {
-        if (-not $python) { Skip 'python is not installed' }
+        Invoke-OfflineVerification
         Run $python scripts/verify-protocol-consistency.py verify-goldens-online --reference http://seed1.neo.org:10332
         Run $python scripts/verify-protocol-presets.py
         Run $python scripts/verify-native-parity.py
@@ -194,6 +207,10 @@ $checks = [ordered]@{
     backup = {
         Cargo test -p neo-storage --features mdbx --lib checkpoint
         Cargo test -p neo-node --features full backup
+    }
+    roles = {
+        if (-not $python) { Skip 'Python 3 is required for private network acceptance' }
+        Run $python scripts/verify_roles.py
     }
     miri = {
         if (-not $rustup) { Skip 'rustup is not installed' }
@@ -243,7 +260,7 @@ if (-not $Lanes) {
     Write-Host "No lane named: the quick gate, as CI runs it. 'all' runs every lane."
 }
 if ($Lanes -contains 'all') { $Lanes = $every }
-$unknown = @($Lanes | Where-Object { -not $every.Contains($_) })
+$unknown = @($Lanes | Where-Object { -not $checks.Contains($_) })
 if ($unknown) {
     Write-Host "No lane named '$($unknown -join "', '")'. The lanes are listed at the top of this script."
     exit 2
