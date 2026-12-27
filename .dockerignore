@@ -17,5 +17,21 @@ reports
 .github
 formal
 rust_out
-scripts/__pycache__
-.env
+**/__pycache__
+tools/csharp-*/bin
+tools/csharp-*/obj
+tools/parity-oracle/csharp-oracle/bin
+tools/parity-oracle/csharp-oracle/obj
+
+# Local operator state, credentials and devnet identities
+**/.env
+**/.env.*.local
+deployment/exchange/secrets
+**/*.admin.json
+**/admin-access.json
+**/neo-admin-[0-9]*.json
+**/*.password
+**/admin.token
+**/neofs-wallet.json
+**/.neo-devnet
+**/chain/node-*/wallet.json

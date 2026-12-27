@@ -1,0 +1,44 @@
+# Native neofs-node v0.59.0 profile. Replace the example announcement,
+# price, wallet and FS chain endpoints before starting the storage service.
+# Paths in this file are relative to the storage service's working directory.
+[node]
+relay = false
+addresses = ["grpc://storage.example.invalid:8080"]
+attributes = ["Price:100000", "Deployed:SelfHosted"]
+# Add the location, for example "UN-LOCODE:DE FRA", when applicable.
+
+[node.wallet]
+path = "./neofs-wallet.json"
+# Set address if the wallet contains multiple accounts.
+# Supply the password to neofs-node using NEOFS_NODE_WALLET_PASSWORD.
+
+[node.persistent_state]
+path = "./neofs-state.db"
+
+[[grpc]]
+endpoint = "0.0.0.0:8080"
+# For grpcs, also configure [grpc.tls] and advertise a grpcs URI.
+
+[fschain]
+endpoints = ["wss://fschain.example.invalid:51331/ws"]
+dial_timeout = "1m"
+
+[[storage.shards]]
+[storage.shards.metabase]
+path = "./metabase"
+perm = 0o600
+[storage.shards.blobstor]
+type = "fstree"
+path = "./objects"
+perm = 0o600
+depth = 4
+[storage.shards.writecache]
+enabled = false
+
+[prometheus]
+enabled = true
+address = "127.0.0.1:9191"
+shutdown_timeout = "15s"
+
+[logger]
+level = "info"

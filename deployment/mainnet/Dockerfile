@@ -59,6 +59,7 @@ COPY benches-package/ benches-package/
 COPY tools/ tools/
 COPY scripts/ scripts/
 COPY config/config.example.toml ./config/config.example.toml
+COPY deployment/neofs/neofs-storage.toml ./deployment/neofs/neofs-storage.toml
 
 # Build the node daemon with MDBX + full sync, AI-first autonomous runtime, and TEE support.
 RUN cargo build --release --locked -p neo-node --features full,ai-first,tee

@@ -195,6 +195,17 @@ Data_MPT_*/
 # Temporary replay data
 state-root-diff-memory/
 
+# Generated access policies can contain a TOTP secret. Keep local
+# credentials and the devnet wallets out of source control.
+*.admin.json
+admin-access.json
+neo-admin-[0-9]*.json
+*.password
+admin.token
+neofs-wallet.json
+.neo-devnet/
+**/chain/node-*/wallet.json
+
 # Local tool caches and runtime leftovers that are not sources
 /.wrangler/
 /Microsoft/

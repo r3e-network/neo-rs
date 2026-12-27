@@ -54,6 +54,7 @@ COPY benches-package/ benches-package/
 COPY tools/ tools/
 COPY scripts/ scripts/
 COPY config/config.example.toml ./config/config.example.toml
+COPY deployment/neofs/neofs-storage.toml ./deployment/neofs/neofs-storage.toml
 
 # Build the node daemon with MDBX + full sync, AI-first autonomous runtime, and TEE support.
 RUN cargo build --release --locked -p neo-node --features full,ai-first,tee
@@ -118,10 +119,9 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${NEO_HEALTH_PORT:-8080}/live >/dev/null"]
 
-# Environment variables
-ENV NEO_NETWORK=testnet \
-    NEO_BACKEND=mdbx \
-    NEO_PLUGINS_DIR=/data/Plugins \
+# The entrypoint supplies ordinary TestNet/MDBX defaults after checking the
+# selected profile. ENV would make them explicit overrides in clap.
+ENV NEO_PLUGINS_DIR=/data/Plugins \
     RUST_LOG=info
 
 # Default command for neo-node (configurable via env)
