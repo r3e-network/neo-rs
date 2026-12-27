@@ -16,6 +16,7 @@ use neo_execution::LedgerContract;
 use neo_execution::ledger::{
     DEFAULT_MEMPOOL_WITNESS_TIMEOUT, TransactionVerificationContext,
     verify_transaction_state_dependent_classified_refs_with_gate,
+    verify_transaction_state_dependent_preverified_refs_with_gate,
     verify_transaction_state_independent_classified_inline,
 };
 use neo_p2p::p2p::payloads::{InvPayload, inv_payload::MAX_HASHES_COUNT};
@@ -23,15 +24,22 @@ use neo_primitives::codec::Serializable;
 use neo_primitives::{InventoryType, TransactionRemovalReason, VerifyResult};
 use neo_protocol::payloads::extensible::Extensible as ExtensiblePayload;
 use neo_protocol::payloads::{Block, Header, Witness};
+use neo_storage::persistence::StoreCache;
 use neo_system::mempool::tx_firewall::WitnessPhase;
 use neo_vm::ScriptBuilder;
-#[cfg(feature = "tee")]
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 #[cfg(test)]
 mod tests;
+
+// Exercise local queue pressure at the custom-witness boundary without
+// saturating a shared worker pool or changing any standard witness checks.
+#[cfg(test)]
+const WITNESS_GATE: Option<&dyn Fn() -> Result<(), VerifyResult>> = Some(&tests::witness_gate);
+#[cfg(not(test))]
+const WITNESS_GATE: Option<&dyn Fn() -> Result<(), VerifyResult>> = None;
 
 // BroadcastRestartTasks cancels outstanding requests for these hashes. Allow
 // neo-p2p's 60s inventory timeout and one maintenance tick before reissuing.
@@ -41,6 +49,28 @@ const MAX_FETCH_ATTEMPTS: u8 = 4;
 pub(super) struct ProposalFetch {
     attempts: u8,
     retry_at: tokio::time::Instant,
+}
+
+// Both the policy lookup and any outstanding custom witness must refer to
+// this same committed view. A local read failure is not a proposal verdict.
+fn proposal_snapshot(system: &neo_system::NeoSystem) -> Option<(StoreCache, u32)> {
+    let view = system.try_read_snapshot().and_then(|store_cache| {
+        let max_traceable = system.max_traceable_blocks_at(&store_cache)?;
+        Ok((store_cache, max_traceable))
+    });
+    match view {
+        Ok(view) => Some(view),
+        Err(error) => {
+            static LAST_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut last = LAST_WARNING.lock();
+            if last.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+                *last = Some(Instant::now());
+                drop(last);
+                warn!(target: "neo::consensus", %error, "ledger snapshot unavailable; deferring proposal checks");
+            }
+            None
+        }
+    }
 }
 
 /// Node adapter for [`ProposalCandidateSource`].
@@ -53,15 +83,22 @@ pub(super) struct ProposalFetch {
 /// fail-closed TEE ordering directly.
 pub(super) struct MempoolCandidateSource {
     system: Arc<neo_system::NeoSystem>,
+    store_cache: StoreCache,
+    max_traceable_blocks: u32,
     by_hash: HashMap<UInt256, Arc<Transaction>>,
+    verification_deferred: bool,
 }
 
 impl MempoolCandidateSource {
-    fn new(system: Arc<neo_system::NeoSystem>) -> Self {
-        Self {
+    fn new(system: Arc<neo_system::NeoSystem>) -> Option<Self> {
+        let (store_cache, max_traceable_blocks) = proposal_snapshot(&system)?;
+        Some(Self {
             system,
+            store_cache,
+            max_traceable_blocks,
             by_hash: HashMap::new(),
-        }
+            verification_deferred: false,
+        })
     }
 
     fn transaction(&self, hash: &UInt256) -> Option<Arc<Transaction>> {
@@ -250,7 +287,7 @@ fn verify_candidate(
         Some(context),
         &[],
         Some(deadline),
-        None,
+        WITNESS_GATE,
     )
 }
 
@@ -267,9 +304,9 @@ impl MempoolCandidateSource {
         mut clock: impl FnMut() -> Instant,
     ) -> Vec<UInt256> {
         let deadline = clock() + PROPOSAL_BUILD_TIME_BUDGET;
+        self.verification_deferred = false;
         let transactions = self.ordered_transactions(limit);
-        let store_cache = self.system.store_cache();
-        let snapshot = store_cache.data_cache();
+        let snapshot = self.store_cache.data_cache();
         let settings = self.system.settings();
         let mut kept = Vec::with_capacity(transactions.len());
         let mut hashes = Vec::with_capacity(transactions.len());
@@ -282,13 +319,6 @@ impl MempoolCandidateSource {
         let now_unix_ms = ConsensusActor::current_time_ms();
 
         let ledger = LedgerContract::new();
-        let Ok(max_traceable_blocks) = self.system.max_traceable_blocks() else {
-            warn!(
-                target: "neo::consensus",
-                "ledger current-block pointer unreadable; refusing proposal candidates"
-            );
-            return Vec::new();
-        };
         let mut verification_context = TransactionVerificationContext::new();
         let mut accepted_hashes: HashSet<UInt256> = HashSet::new();
         let mut accepted_conflicts: HashSet<UInt256> = HashSet::new();
@@ -342,7 +372,7 @@ impl MempoolCandidateSource {
                 snapshot,
                 &tx_hash,
                 &signer_accounts(tx.as_ref()),
-                max_traceable_blocks,
+                self.max_traceable_blocks,
             ) {
                 Ok(value) => value,
                 Err(error) => {
@@ -385,6 +415,11 @@ impl MempoolCandidateSource {
                     &verification_context,
                     deadline.min(full_deadline),
                 );
+                if res == VerifyResult::UnableToVerify {
+                    // A busy verifier has no verdict on a sealed candidate.
+                    self.verification_deferred = true;
+                    continue;
+                }
                 if res != VerifyResult::Succeed {
                     let timeout = res == VerifyResult::LocalFailure;
                     if timeout && full_deadline <= deadline {
@@ -416,14 +451,19 @@ impl MempoolCandidateSource {
                     });
                 if has_non_standard_witness {
                     let full_deadline = clock() + DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
-                    let res = neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_deadline(
+                    let res = verify_transaction_state_dependent_preverified_refs_with_gate(
                         tx.as_ref(),
                         settings,
                         snapshot,
                         None,
                         &[],
                         Some(deadline.min(full_deadline)),
+                        WITNESS_GATE,
                     );
+                    if res == VerifyResult::UnableToVerify {
+                        self.verification_deferred = true;
+                        continue;
+                    }
                     if res != VerifyResult::Succeed {
                         if res == VerifyResult::LocalFailure {
                             // A short proposal tail says nothing about the transaction.
@@ -550,7 +590,11 @@ impl ConsensusActor {
         &mut self,
         max_count: usize,
         rejected: &HashSet<UInt256>,
-    ) -> (Vec<UInt256>, HashMap<UInt256, Transaction>) {
+    ) -> Option<(Vec<UInt256>, HashMap<UInt256, Transaction>)> {
+        let Some(mut source) = MempoolCandidateSource::new(self.system.clone()) else {
+            self.candidate_template = None;
+            return None;
+        };
         let block_index = self.current_block_index;
         let (verified_revision, quarantine_revision) = {
             let pool = self.system.mempool();
@@ -572,7 +616,7 @@ impl ConsensusActor {
                 max_count,
                 rejected,
             ) {
-                return (template.hashes.clone(), template.transactions.clone());
+                return Some((template.hashes.clone(), template.transactions.clone()));
             }
             // If only tail transactions outside the top `max_count` churned, reuse
             // the cached block template without re-running witness checks.
@@ -589,7 +633,7 @@ impl ConsensusActor {
                 .top_verified_hashes_match(&template.hashes)
             {
                 template.verified_revision = verified_revision;
-                return (template.hashes.clone(), template.transactions.clone());
+                return Some((template.hashes.clone(), template.transactions.clone()));
             }
         }
 
@@ -599,7 +643,6 @@ impl ConsensusActor {
             &self.validators,
             self.carries_verification_script,
         );
-        let mut source = MempoolCandidateSource::new(self.system.clone());
         // Skip transactions already rejected by >F validators; re-proposing
         // them only burns views (C# InvalidTransactions).
         let selection = policy.select_from(&mut source, max_count, rejected);
@@ -617,7 +660,10 @@ impl ConsensusActor {
             .filter_map(|hash| source.transaction(hash).map(|tx| (*hash, (*tx).clone())))
             .collect();
 
-        if cacheable && let Some(idx) = block_index {
+        if source.verification_deferred {
+            // Capacity can return without changing any mempool revision.
+            self.candidate_template = None;
+        } else if cacheable && let Some(idx) = block_index {
             self.candidate_template = Some(CandidateBlockTemplate {
                 block_index: idx,
                 verified_revision,
@@ -629,10 +675,16 @@ impl ConsensusActor {
                 transactions: transactions.clone(),
             });
         }
-        (hashes, transactions)
+        Some((hashes, transactions))
     }
 
     pub(super) fn prewarm_candidate_template(&mut self) {
+        // RequestTransactions is emitted only once in a view. A real request
+        // waiting for a snapshot takes precedence over speculative prewarming.
+        if let Some(max_count) = self.pending_proposal_request {
+            self.propose_transactions(max_count);
+            return;
+        }
         if Self::is_tee_privacy_active() {
             return;
         }
@@ -673,8 +725,31 @@ impl ConsensusActor {
         let _ = self.select_or_reuse_candidate_template(max_count, &rejected);
     }
 
+    fn can_retry_proposal(&self) -> bool {
+        let Some(service) = &self.service else {
+            return false;
+        };
+        let ctx = service.context();
+        service.is_running()
+            && ctx.is_primary()
+            && ctx.proposal_requested()
+            && !ctx.prepare_request_received
+            && !ctx.has_sent_commit()
+            && !ctx.view_changing()
+            && !self.proposal_rejected
+            && self.my_index == ctx.my_index
+            && self.current_block_index == Some(ctx.block_index)
+            && self.current_prev_hash == Some(ctx.prev_hash)
+            && self.current_view == ctx.view_number
+            && !self.stopping.is_cancelled()
+            && !self.system.is_draining()
+            && !self.system.is_persistence_poisoned()
+            && at_signing_tip(&self.system, ctx.block_index)
+    }
+
     pub(super) fn propose_transactions(&mut self, max_count: usize) {
-        if self.service.is_none() {
+        let retry = self.pending_proposal_request.take().is_some();
+        if self.service.is_none() || (retry && !self.can_retry_proposal()) {
             return;
         }
 
@@ -686,7 +761,16 @@ impl ConsensusActor {
                 .collect()
         });
 
-        let (hashes, transactions) = self.select_or_reuse_candidate_template(max_count, &rejected);
+        let Some((hashes, transactions)) =
+            self.select_or_reuse_candidate_template(max_count, &rejected)
+        else {
+            // Never turn a missing ledger view into an empty proposal.
+            self.pending_proposal_request = Some(max_count);
+            return;
+        };
+        if retry && !self.can_retry_proposal() {
+            return;
+        }
         self.proposal_transactions = transactions;
 
         if let Some(service) = self.service.as_mut()
@@ -817,7 +901,9 @@ impl ConsensusActor {
             &self.validators,
             self.carries_verification_script,
         );
-        let store_cache = self.system.store_cache();
+        let Some((store_cache, max_traceable_blocks)) = proposal_snapshot(&self.system) else {
+            return;
+        };
         let snapshot = store_cache.data_cache();
         let pool = self.system.mempool();
         let pool_guard = pool.lock();
@@ -832,17 +918,9 @@ impl ConsensusActor {
         let mut accepted_conflicts: HashSet<UInt256> = HashSet::new();
         let mut transactions = HashMap::new();
         let mut missing = HashSet::new();
+        let mut verification_deferred = false;
 
         let ledger = LedgerContract::new();
-        let Ok(max_traceable_blocks) = self.system.max_traceable_blocks() else {
-            warn!(
-                target: "neo",
-                "ledger current-block pointer unreadable; refusing prepare-response transactions"
-            );
-            let _ = service.request_change_view(ChangeViewReason::BlockRejectedByPolicy, now);
-            self.proposal_rejected = true;
-            return;
-        };
         for (hash, entry) in resolved {
             let already_on_chain = match ledger.contains_transaction(snapshot, &hash) {
                 Ok(value) => value,
@@ -926,6 +1004,12 @@ impl ConsensusActor {
                     &verification_context,
                     Instant::now() + DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
                 );
+                if result == VerifyResult::UnableToVerify {
+                    // This body is already here. Retry on the next consensus
+                    // tick without inventing a missing hash or rejecting it.
+                    verification_deferred = true;
+                    continue;
+                }
                 if result == VerifyResult::LocalFailure {
                     // A local deadline says nothing about the proposed block.
                     // Await fresh data and let dBFT's normal timers decide.
@@ -988,6 +1072,10 @@ impl ConsensusActor {
         if !missing.is_empty() {
             self.request_missing_transactions(&missing, now);
             self.missing_transactions = Some(missing);
+            return;
+        }
+        if verification_deferred {
+            self.missing_transactions = None;
             return;
         }
 

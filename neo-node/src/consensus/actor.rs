@@ -84,6 +84,7 @@ impl ConsensusActor {
             event_rx: None,
             proposal_transactions: HashMap::new(),
             candidate_template: None,
+            pending_proposal_request: None,
             pending_authorization: None,
             pending_block: None,
             missing_transactions: None,
@@ -114,6 +115,7 @@ impl ConsensusActor {
 
     pub(super) fn reset_round_state(&mut self) {
         self.proposal_transactions.clear();
+        self.pending_proposal_request = None;
         self.pending_authorization = None;
         self.pending_block = None;
         self.missing_transactions = None;
