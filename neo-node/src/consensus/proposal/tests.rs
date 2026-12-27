@@ -448,6 +448,15 @@ async fn full_witness_budget_evicts_once_without_a_script_strike() {
     system.shutdown().await.unwrap();
 }
 
+// Expire the first witness only. The verifier uses the live monotonic
+// clock, so later transactions need a fresh start even if this task paused.
+fn expire_first_witness() -> impl FnMut() -> Instant {
+    let expired = Instant::now() - DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
+    let first = expired - DEFAULT_MEMPOOL_WITNESS_TIMEOUT;
+    let mut scripted = [expired - Duration::from_millis(100), first, first].into_iter();
+    move || scripted.next().unwrap_or_else(Instant::now)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_timeout_does_not_exclude_the_next_good_candidate_in_the_same_proposal() {
     let (system, first) = fixture();
@@ -463,17 +472,8 @@ async fn a_full_timeout_does_not_exclude_the_next_good_candidate_in_the_same_pro
         VerifyResult::Succeed
     );
     let mut source = candidate_source(&system);
-    let now = Instant::now();
-    let mut clock = [
-        now - Duration::from_millis(100),
-        now - DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
-        now - DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
-        now,
-        now,
-    ]
-    .into_iter();
     assert_eq!(
-        source.collect_candidate_hashes(2, || clock.next().unwrap()),
+        source.collect_candidate_hashes(2, expire_first_witness()),
         vec![other.hash()]
     );
     assert_eq!(
@@ -524,20 +524,10 @@ async fn later_ledger_read_error_defers_selection_but_finishes_witness_timeout_e
         store.try_commit().unwrap();
     }
     let mut source = candidate_source(&system);
-    let now = Instant::now();
-    let mut clock = [
-        now - Duration::from_millis(100),
-        now - DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
-        now - DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
-        now,
-        now,
-        now,
-    ]
-    .into_iter();
     // A previous read from this source must not supply a body on failure.
     let cached = pool.lock().try_get_with_verified(&valid).unwrap().0;
     source.by_hash.insert(valid, cached);
-    let hashes = source.collect_candidate_hashes(4, || clock.next().unwrap());
+    let hashes = source.collect_candidate_hashes(4, expire_first_witness());
     assert!(source.ledger_read_failed);
     assert!(hashes.is_empty() && source.by_hash.is_empty());
     drop(source);
