@@ -83,6 +83,17 @@ def run(node, suite, group=None):
     env = os.environ.copy()
     env.setdefault("RAYON_NUM_THREADS", "2")
     env.setdefault("TOKIO_WORKER_THREADS", "2")
+    if group in (None, "recovery"):
+        injection = ["--require-injection"] if group or sys.platform in ("win32", "linux") else []
+        for script, options in (("test_consensus_recovery.py", injection),
+                                ("test_consensus_quorum.py", ["--prepared-minority"])):
+            subprocess.run(
+                [sys.executable, "-B", ROOT / "scripts" / script, "--binary", node, *options],
+                env=env,
+                check=True,
+            )
+        if group:
+            return
     selection = ["--exact", *GROUPS[group]] if group else []
     subprocess.run(
         [suite, "--ignored", "--test-threads=1", *selection],
@@ -115,7 +126,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--stage", type=Path, help="copy only the two Linux CI binaries")
     modes.add_argument("--prepared", type=Path, help="run the staged Linux binaries")
-    parser.add_argument("--group", choices=GROUPS, help="run a subset on an isolated worker")
+    parser.add_argument("--group", choices=[*GROUPS, "recovery"], help="run a subset on an isolated worker")
     args = parser.parse_args()
     if args.stage and args.group:
         parser.error("--stage only builds binaries, omit --group")

@@ -35,7 +35,7 @@ jobs:
           python3 -B -m unittest scripts.test_agent_monitor scripts.test_agent_consensus scripts.test_agent_receipt scripts.test_agent_scan scripts.test_agent_outbox scripts.test_agent_council
           python3 -B scripts/test_release_workflow.py
           bash -n scripts/rolling-upgrade.sh
-          python3 -B -m unittest scripts/tests/test_rolling_upgrade.py
+          python3 -B -m unittest scripts/tests/test_rolling_upgrade.py scripts/tests/test_service_restarts.py
       - name: Check Docker entrypoint defaults and argument forwarding
         run: |
           bash -n scripts/docker-entrypoint.sh
@@ -76,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [network, roles, operations]
+        group: [network, roles, operations, recovery]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,9 +96,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Only the upgrade drill executes a temporary copy of neo-node.
+          # The upgrade and supervised crash drills execute private node copies.
           tmp=rw,noexec,nosuid,nodev,mode=1777,size=2g
-          if [[ "$GROUP" == operations ]]; then
+          if [[ "$GROUP" == operations || "$GROUP" == recovery ]]; then
             tmp=rw,exec,nosuid,nodev,mode=1777,size=2g
           fi
           docker run --rm --pull=never --network none --cap-drop ALL \

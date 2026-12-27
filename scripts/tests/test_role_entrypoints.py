@@ -39,6 +39,19 @@ class RoleEntrypoints(unittest.TestCase):
             self.assertEqual(explorer.args[0][-2:], [node, "--agent"])
             self.assertTrue(rust.kwargs["check"] and explorer.kwargs["check"])
 
+    def test_recovery_group_requires_both_process_drills(self):
+        node = Path("isolated node/neo-node")
+        with patch.object(roles.subprocess, "run") as run, \
+                patch.object(roles.subprocess, "check_output", return_value=self.inventory):
+            roles.run(node, "suite", "recovery")
+        self.assertEqual(len(run.call_args_list), 2)
+        for call, script, option in zip(run.call_args_list,
+                                        ["test_consensus_recovery.py", "test_consensus_quorum.py"],
+                                        ["--require-injection", "--prepared-minority"]):
+            self.assertEqual(call.args[0], [sys.executable, "-B", roles.ROOT / "scripts" / script,
+                                            "--binary", node, option])
+            self.assertTrue(call.kwargs["check"])
+
     def test_missing_prepared_node_cannot_fall_back_to_an_old_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             suite = Path(tmp) / roles.SUITE
