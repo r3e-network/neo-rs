@@ -79,7 +79,7 @@ neo-node --config lab/node.toml --web
 6. 出块异常时先检查采样时间、区块头差距、对等节点和共识状态。进入 **交易池 → 需关注**，
    按交易哈希或发送方定位，核对费用、有效高度、签名范围和脚本摘要。符合条件时可用 **本地试运行** 检查 VM 结果和消耗。
    如果本机试运行超时，结果未定。请核对节点负载、剩余有效高度和费用限制，避免仅凭超时暂扣或放行。
-   普通 N3 节点可在 **交易池** 搜索完整交易哈希，点 **查本机交易结果**。交易已离池也能查，无需启动浏览器服务或 RPC。
+   普通 N3 节点可在 **交易池** 搜索完整交易哈希，点 **查本机交易结果**。若正在查看 **见证超时**，先记下交易哈希，切回普通列表再输入。见证摘要不能查询交易结果。交易已离池也能查，无需启动浏览器服务或 RPC。
    只输入哈希不会查询账本。查到已入块后，还要核对执行状态与实际转账或治理结果。见[本机交易查询](#check-a-local-transaction)。
    发送方上限显示采样时实际生效的限制。诊断摘要分别列出共识判定与同步情况，同步已追平仍需检查席位和轮次。
    填写原因并选择 **暂扣时长**，可设为 **至交易到期**。点击 **暂扣交易** 核对并确认。已有提案隔离的交易也可以直接暂扣。
@@ -1117,7 +1117,9 @@ basis of this observation.
 #### Check a local transaction
 
 In **Mempool**, search for a full transaction hash, even if the entry
-has left the queue. Click **Check local transaction**, then
+has left the queue. If **Witness timeouts** is selected, copy the transaction
+hash before leaving that filter, then paste it in the regular list. A witness
+digest cannot identify a receipt. Click **Check local transaction**, then
 **Refresh local result** for another sample. The same check is available
 from a transaction detail and after transfer or Council signing.
 Searching or refreshing the list alone does not read the receipt.

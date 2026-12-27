@@ -1,12 +1,11 @@
 # Monitoring and alerting
 
 The repository ships a ready-made Prometheus, Alertmanager and Grafana stack.
-It scrapes the node's `/metrics` listener, evaluates fifteen alert rules over
-the node and host series, and provisions five Grafana dashboards. Nothing in it
-needs to be assembled by hand.
+It scrapes the node's `/metrics` listener, evaluates the [alert rules](#alerts)
+for the node and host, and provisions five Grafana dashboards.
 
 The metric names, routes and limits below are checked by tests in
-`neo-node/src/metrics/tests.rs`: every PromQL expression in `monitoring/` must
+`neo-node/src/ops/metrics/tests.rs`. Every PromQL expression in `monitoring/` must
 query a family the node exports, and `docs/METRICS.md` must document exactly
 the families the node exports.
 
@@ -110,6 +109,9 @@ a tenth of the shipped profile's capacity.
 | `NodeMetricsDown` | critical | The metrics endpoint could not be scraped for 2 minutes |
 | `BlockSyncStalled` | critical | For 5 consecutive minutes, a successful scrape reports a height no higher than 10 minutes earlier |
 | `HighHeaderLag` | warning | Block persistence is more than 300 blocks behind the headers for 10 minutes |
+| `WitnessWorkerOverdue` | warning | A custom witness check on a reachable node is still running at least 30 seconds past its deadline |
+| `TrialWorkerOverdue` | warning | An application simulation on a reachable node is still running at least 30 seconds past its reply deadline |
+| `BlockVmExecutionDelayed` | warning | A tracked block VM attempt on a reachable node has run for at least 30 seconds |
 | `SustainedWitnessDeferrals` | warning | A reachable node defers at least one check per second on average over 2 minutes, sustained for 2 minutes |
 | `MempoolSaturation` | warning | More than 5000 transactions in the mempool for 10 minutes |
 | `FastPathVerificationMismatch` | warning | A direct-dispatch transfer produced a different fingerprint than the canonical interpreter in the last hour |
@@ -120,7 +122,9 @@ a tenth of the shipped profile's capacity.
 | `ConsensusRecoveryExhausted` | critical | The worker restart budget is exhausted |
 | `ConsensusWorkerRestarted` | warning | At least one local dBFT worker restart was observed in the last 5 minutes |
 
-The witness alert counts local checks, including withdrawal preflight. Review the [signed versions](admin-console.md#witness-timeouts), client retry intervals and node load before making a policy change. Adjust the threshold to the traffic on this node.
+The three duration alerts measure a single outstanding operation. They fire on the first qualifying sample. Check CPU pressure and storage latency. For a [block VM attempt](admin-console.md#block-vm-activity), compare the observed height and transaction ID with local block progress. The alert alone cannot establish that a transaction is invalid or authorize a restart.
+
+`SustainedWitnessDeferrals` counts local checks, including withdrawal preflight. Review the [signed versions](admin-console.md#witness-timeouts), client retry intervals and node load before making a policy change. Adjust the threshold to the traffic on this node.
 
 The recovery counters belong to the current process. Check the supervisor log for process replacements. Compare the tip with an independent node on the same network before taking a validator offline. A peer count does not measure voting quorum. See [consensus recovery](NODE_ROLES.md#consensus-recovery).
 

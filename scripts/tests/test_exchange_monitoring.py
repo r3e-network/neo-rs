@@ -1,4 +1,4 @@
-"""Check the optional dual-node monitoring files without Docker or any local secrets."""
+"""Check monitoring rules, documentation and the optional exchange stack offline."""
 
 import json
 from pathlib import Path
@@ -17,6 +17,22 @@ EXCHANGE = ROOT / "deployment/exchange"
 
 def load(relative):
     return yaml.safe_load((EXCHANGE / relative).read_text(encoding="utf-8"))
+
+
+@unittest.skipUnless(yaml, "requires PyYAML")
+class MonitoringGuide(unittest.TestCase):
+    def test_guide_lists_each_provisioned_alert_and_severity(self):
+        alerts = []
+        for path in (ROOT / "monitoring/prometheus/alerts").glob("*.yml"):
+            for group in yaml.safe_load(path.read_text(encoding="utf-8"))["groups"]:
+                for rule in group["rules"]:
+                    if "alert" in rule:
+                        alerts.append((rule["alert"], rule["labels"]["severity"]))
+        self.assertTrue(alerts)
+        guide = (ROOT / "docs/MONITORING.md").read_text(encoding="utf-8")
+        section = guide.split("## Alerts\n", 1)[1].split("\n## ", 1)[0]
+        rows = re.findall(r"^\| `([^`]+)` \| (\w+) \|", section, re.MULTILINE)
+        self.assertCountEqual(rows, alerts)
 
 
 @unittest.skipUnless(yaml, "requires PyYAML")
