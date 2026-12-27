@@ -211,7 +211,7 @@ pub struct WebhookTarget {
 impl std::fmt::Debug for WebhookTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebhookTarget")
-            .field("url", &self.url)
+            .field("url", &"<redacted>")
             .field("events", &self.events)
             .field("secret", &"<redacted>")
             .finish()
@@ -264,7 +264,7 @@ impl WebhookTarget {
 }
 
 /// Signed outbound webhook HTTP delivery request passed to a [`WebhookTransport`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WebhookDelivery {
     /// Target URL to receive the HTTP POST request.
     pub url: String,
@@ -276,6 +276,16 @@ pub struct WebhookDelivery {
     pub signature_header: String,
     /// UTF-8 JSON body bytes matching [`WebhookEnvelope`].
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for WebhookDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookDelivery")
+            .field("event", &self.event)
+            .field("timestamp_unix_secs", &self.timestamp_unix_secs)
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Async transport callback performing one outbound HTTP POST delivery.
@@ -400,7 +410,7 @@ impl WebhookDispatcher {
                         continue;
                     }
                 };
-                for target in &config.targets {
+                for (target_index, target) in config.targets.iter().enumerate() {
                     if !target.matches_event(&envelope.event) {
                         continue;
                     }
@@ -411,7 +421,7 @@ impl WebhookDispatcher {
                     ) {
                         Ok(sig) => sig,
                         Err(err) => {
-                            warn!(target: "neo::rpc::webhook", url = %target.url, error = %err, "failed to sign webhook");
+                            warn!(target: "neo::rpc::webhook", target_index, error = %err, "failed to sign webhook");
                             worker_stats.failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
@@ -423,7 +433,8 @@ impl WebhookDispatcher {
                         signature_header,
                         body: body.clone(),
                     };
-                    deliver_with_retry(&transport, delivery, &config, &worker_stats).await;
+                    deliver_with_retry(&transport, delivery, &config, &worker_stats, target_index)
+                        .await;
                 }
             }
         });
@@ -436,6 +447,7 @@ async fn deliver_with_retry(
     delivery: WebhookDelivery,
     config: &WebhookConfig,
     stats: &WebhookStats,
+    target_index: usize,
 ) {
     for attempt in 0..=config.max_retries {
         if attempt > 0 {
@@ -454,7 +466,7 @@ async fn deliver_with_retry(
             Ok(Err(err)) => {
                 debug!(
                     target: "neo::rpc::webhook",
-                    url = %delivery.url,
+                    target_index,
                     event = %delivery.event,
                     attempt,
                     error = %err,
@@ -464,7 +476,7 @@ async fn deliver_with_retry(
             Err(_) => {
                 debug!(
                     target: "neo::rpc::webhook",
-                    url = %delivery.url,
+                    target_index,
                     event = %delivery.event,
                     attempt,
                     "webhook delivery timed out"
@@ -519,6 +531,24 @@ pub fn spawn_ws_webhook_pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webhook_diagnostics_omit_delivery_credentials_and_payloads() {
+        let url = "https://events.example.test/push?dest=private-route";
+        let target = WebhookTarget::new(url, b"private-secret".to_vec(), vec![]).unwrap();
+        let delivery = WebhookDelivery {
+            url: url.into(),
+            event: "notification".into(),
+            timestamp_unix_secs: 1,
+            signature_header: "private-signature".into(),
+            body: b"private-body".to_vec(),
+        };
+        let report = format!("{target:?} {delivery:?}");
+        assert!(!report.contains("private-"));
+        assert!(!report.contains(&format!("{:?}", delivery.body)));
+        assert!(!report.contains(&format!("{:?}", b"private-secret")));
+        assert!(report.contains("notification"));
+    }
 
     #[test]
     fn webhook_hmac_signs_verifies_and_rejects_tamper_wrong_secret_and_replay() {
