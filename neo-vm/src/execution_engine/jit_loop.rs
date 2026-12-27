@@ -1610,6 +1610,8 @@ pub(crate) fn try_execute_jit_loop(
     };
 
     if completed_iters > 0 {
+        #[cfg(test)]
+        tests::NATIVE_ITERATIONS.set(tests::NATIVE_ITERATIONS.get() + completed_iters);
         for idx in 0..compiled.max_local_needed {
             if (compiled.write_mask & (1u8 << idx)) != 0 {
                 // SAFETY: Every written slot was verified `is_trivial_drop` before calling JIT.
@@ -1642,6 +1644,12 @@ mod tests {
     use crate::execution_engine::{ExecutionEngine, VMState};
     use crate::{ExecutionEngineLimits, ReferenceCounter, ScriptBuilder};
 
+    // Count completed iterations on this test thread. A successful compile
+    // alone does not prove the VM executed the native path.
+    std::thread_local! {
+        pub(super) static NATIVE_ITERATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
     fn run_step_by_step(
         script: Script,
         limits: ExecutionEngineLimits,
@@ -1664,18 +1672,22 @@ mod tests {
         )
     }
 
-    fn assert_jit_parity(bytes: Vec<u8>, limits: ExecutionEngineLimits) {
+    fn assert_jit_parity(bytes: Vec<u8>, limits: ExecutionEngineLimits) -> u64 {
         let script = Script::new(bytes, true).expect("valid script");
         let mut fast = ExecutionEngine::new_with_limits(None, ReferenceCounter::new(), limits);
         fast.load_script(script.clone(), 1, 0).expect("load");
+        NATIVE_ITERATIONS.set(0);
         let fast_state = fast.execute();
+        let iterations = NATIVE_ITERATIONS.replace(0);
         let fast_stack: Vec<StackItem> = fast.result_stack().iter().cloned().collect();
         let fast_insns = fast.instructions_executed;
 
         let (step_state, step_stack, step_insns) = run_step_by_step(script, limits);
+        assert_eq!(NATIVE_ITERATIONS.get(), 0, "reference must single-step");
         assert_eq!(fast_state, step_state, "vm state mismatch");
         assert_eq!(fast_stack, step_stack, "stack mismatch");
         assert_eq!(fast_insns, step_insns, "instructions_executed mismatch");
+        iterations
     }
 
     fn build_bm1_script(iters: i64) -> Vec<u8> {
@@ -1718,7 +1730,12 @@ mod tests {
     #[test]
     fn jit_bm1_loop_matches_canonical_across_limits() {
         let bytes = build_bm1_script(500);
-        assert_jit_parity(bytes.clone(), ExecutionEngineLimits::default());
+        let iterations = assert_jit_parity(bytes.clone(), ExecutionEngineLimits::default());
+        // The first back edge triggers compilation. Environments that disable
+        // executable mappings must still run all parity assertions below.
+        if ExecutableCode::from_bytes(&[0xc3]).is_some() {
+            assert_eq!(iterations, 499);
+        }
 
         // Tight instruction budgets stopping mid-iteration and at exact boundaries.
         for max_insns in [1, 10, 24, 25, 26, 40, 43, 44, 45, 100, 500] {
@@ -1745,8 +1762,8 @@ mod tests {
 
     #[test]
     fn jit_overflow_bailouts_preserve_exact_pre_iteration_state() {
-        // Starts 10 iterations below i64::MAX so iterations 0..9 run in JIT and
-        // iteration 10 overflows i64 -> seamlessly falls back to canonical i128/BigInt.
+        // The first iteration runs before the first back edge. Four more reach
+        // i64::MAX, then the overflowing addition must resume in the interpreter.
         let mut sb = ScriptBuilder::new();
         sb.emit_instruction(OpCode::INITSLOT, &[2, 0]);
         sb.emit_push_int(0);
@@ -1773,7 +1790,10 @@ mod tests {
         bytes.push(OpCode::LDLOC1.byte());
         bytes.push(OpCode::RET.byte());
 
-        assert_jit_parity(bytes, ExecutionEngineLimits::default());
+        let iterations = assert_jit_parity(bytes, ExecutionEngineLimits::default());
+        if ExecutableCode::from_bytes(&[0xc3]).is_some() {
+            assert_eq!(iterations, 4);
+        }
     }
 
     #[test]
