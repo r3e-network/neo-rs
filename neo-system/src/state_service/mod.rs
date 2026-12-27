@@ -70,7 +70,7 @@ pub use snap_sync::{
     verify_state_range_proof,
 };
 pub use state_root::{STATE_SERVICE_CATEGORY, StateRoot};
-pub use store::StateRootStore;
+pub use store::{StateRootStore, read_validated_root_cursor};
 pub use undo_ring::{
     DEFAULT_PRUNED_UNDO_DEPTH, DEFAULT_PRUNED_UNDO_MAX_BYTES, OverlayMptSnapshot, StateUndoRing,
 };

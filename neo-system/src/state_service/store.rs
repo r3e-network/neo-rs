@@ -651,6 +651,12 @@ fn progress_key(prefix: u8) -> StorageKey {
     StorageKey::create(STATE_ROOT_STORAGE_ID, prefix)
 }
 
+/// Highest validator-signed root recorded in this snapshot. Earlier
+/// heights can have gaps and must be checked individually.
+pub fn read_validated_root_cursor(cache: &StoreCache) -> Result<Option<u32>, StateServiceError> {
+    read_progress(cache, PREFIX_VALIDATED_ROOT_INDEX)
+}
+
 fn read_progress(cache: &StoreCache, prefix: u8) -> Result<Option<u32>, StateServiceError> {
     let Some(item) = cache.get(&progress_key(prefix)) else {
         return Ok(None);

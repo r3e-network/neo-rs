@@ -216,36 +216,10 @@ impl StateReadsService {
     pub fn reset_all(&self) -> Result<(), String> {
         let _disk_guard = self.disk_write_lock.lock();
         if let Some(store) = self.disk_store.get() {
-            let keys: Vec<Vec<u8>> = {
-                let snapshot = store.snapshot();
-                ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::find(
-                    snapshot.as_ref(),
-                    None,
-                    neo_storage::persistence::SeekDirection::Forward,
-                )
-                .map(|(k, _)| k)
-                .collect()
-            };
-            for chunk in keys.chunks(4096) {
-                let mut snapshot = store.snapshot();
-                with_exclusive_snapshot(&mut snapshot, "state-reads wipe", |snap| {
-                    for key in chunk {
-                        WriteStore::delete(snap, key.clone())
-                            .map_err(|e| format!("delete state-reads key: {e}"))?;
-                    }
-                    snap.try_commit()
-                        .map_err(|e| format!("commit state-reads wipe: {e}"))
-                })?;
-            }
-            match store.try_flush_durable() {
-                Ok(()) => {}
-                Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
-                Err(err) => {
-                    return Err(format!(
-                        "state-reads durable flush after wipe failed: {err}"
-                    ));
-                }
-            }
+            neo_storage::persistence::store_snapshot::clear_store_for_recovery(
+                store.as_ref(),
+                None,
+            )?;
         }
         let mut inner = self.inner.lock();
         inner.pending.clear();
