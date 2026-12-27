@@ -115,6 +115,59 @@ fn hydrate_ledger_from_empty_store_is_noop() {
     assert_eq!(header_cache.count(), 0);
 }
 
+#[tokio::test]
+async fn traceable_blocks_follow_the_pinned_echidna_tip_across_new_commits() {
+    use neo_execution::NativeContract;
+    use neo_protocol::Hardfork;
+    use neo_storage::{StorageItem, StorageKey};
+    let mut settings = ProtocolSettings::default();
+    settings.hardforks.insert(Hardfork::HfEchidna, 2);
+    let fallback = settings.max_traceable_blocks;
+    let system = NeoSystem::new(settings, None, None).unwrap();
+    let mut empty = StoreCache::new_from_snapshot(MemoryStore::new().snapshot());
+    let ledger = LedgerContract::new();
+    // Before genesis, the ledger deliberately exposes height zero. A store
+    // with genesis must have a decodable current-block pointer.
+    assert_eq!(system.max_traceable_blocks_at(&empty).unwrap(), fallback);
+    ledger
+        .store_block_state(empty.data_cache(), &system.genesis_block(), &[])
+        .unwrap();
+    assert!(system.max_traceable_blocks_at(&empty).is_err());
+    empty.update(
+        StorageKey::create(
+            ledger.id(),
+            neo_execution::native::ledger_contract::PREFIX_CURRENT_BLOCK,
+        ),
+        StorageItem::from_bytes(vec![0xff]),
+    );
+    assert!(system.max_traceable_blocks_at(&empty).is_err());
+    let mut views = Vec::new();
+    for block in test_chain(4).into_iter().skip(1) {
+        let height = block.index();
+        let mut update = system.context().store_snapshot_cache();
+        ledger
+            .set_current_block_state(update.data_cache(), &block.hash(), height)
+            .unwrap();
+        let value = 6_000 + height;
+        // PolicyContract.Prefix_MaxTraceableBlocks
+        update.update(
+            StorageKey::create(PolicyContract::ID, 23),
+            StorageItem::from_bytes(value.to_le_bytes().to_vec()),
+        );
+        update.try_commit().unwrap();
+        let expected = if height < 2 { fallback } else { value };
+        assert_eq!(system.max_traceable_blocks().unwrap(), expected);
+        let view = system.context().try_read_snapshot_cache().unwrap();
+        assert!(view.data_cache().detached_pinned_read().is_some());
+        views.push((view, height, expected));
+    }
+    for (view, height, expected) in views {
+        assert_eq!(ledger.current_index(&view).unwrap(), height);
+        assert_eq!(system.max_traceable_blocks_at(&view).unwrap(), expected);
+    }
+    system.shutdown().await.unwrap();
+}
+
 #[test]
 fn hydrate_ledger_restores_height_and_headers() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());

@@ -180,7 +180,15 @@ impl NeoSystemContext {
     /// Opens a lightweight read-only snapshot cache for short-lived verification
     /// and query paths (skips hot-key cache allocation and write-cache read mirroring).
     pub fn read_snapshot_cache(&self) -> StoreCache {
-        let snapshot = self.store.snapshot();
+        Self::verification_view(self.store.snapshot())
+    }
+
+    /// Pin one verification view without panicking when all readers are busy.
+    pub fn try_read_snapshot_cache(&self) -> CoreResult<StoreCache> {
+        Ok(Self::verification_view(self.store.try_snapshot()?))
+    }
+
+    fn verification_view(snapshot: Arc<dyn neo_storage::persistence::StoreSnapshot>) -> StoreCache {
         StoreCache::new_from_snapshot_with_config(
             snapshot,
             DataCacheConfig {

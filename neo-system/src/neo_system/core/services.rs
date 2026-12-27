@@ -100,15 +100,7 @@ impl NeoSystem {
     /// private hot-key cache has no reuse across requests and sharing the live
     /// cache here could mix entries from another commit with this snapshot.
     pub fn try_read_snapshot(&self) -> CoreResult<StoreCache> {
-        let snapshot = self.store().try_snapshot()?;
-        Ok(StoreCache::new_from_snapshot_with_config(
-            snapshot,
-            DataCacheConfig {
-                enable_hot_key_cache: false,
-                track_reads_in_write_cache: false,
-                ..DataCacheConfig::default()
-            },
-        ))
+        self.context.try_read_snapshot_cache()
     }
 
     /// Reads the block interval, maximum traceable blocks and valid-until
@@ -122,31 +114,36 @@ impl NeoSystem {
 
     /// Convenience wrapper returning `Duration` between blocks.
     ///
-    /// A missing or corrupt current-block pointer fails closed instead of
-    /// treating the tip as height `0` and flipping the Echidna fee/time gate.
+    /// An initialized store with a missing or corrupt tip fails closed.
+    /// A store without genesis still presents height zero.
     pub fn time_per_block(&self) -> CoreResult<Duration> {
-        let store_cache = StoreCache::new_from_snapshot(self.store().snapshot());
-        Ok(self.policy_view(&store_cache)?.time_per_block())
+        Ok(self
+            .policy_view(&self.try_read_snapshot()?)?
+            .time_per_block())
     }
 
     /// Returns the max valid-until-block increment with Policy overrides after HF_Echidna.
     ///
-    /// A missing or corrupt current-block pointer fails closed instead of
-    /// treating the tip as height `0`.
+    /// An initialized store with a missing or corrupt tip fails closed.
+    /// A store without genesis still presents height zero.
     pub fn max_valid_until_block_increment(&self) -> CoreResult<u32> {
-        let store_cache = StoreCache::new_from_snapshot(self.store().snapshot());
         Ok(self
-            .policy_view(&store_cache)?
+            .policy_view(&self.try_read_snapshot()?)?
             .max_valid_until_block_increment())
     }
 
     /// Returns the max traceable blocks with Policy overrides after HF_Echidna.
     ///
-    /// A missing or corrupt current-block pointer fails closed instead of
-    /// treating the tip as height `0`.
+    /// An initialized store with a missing or corrupt tip fails closed.
+    /// A store without genesis still presents height zero.
     pub fn max_traceable_blocks(&self) -> CoreResult<u32> {
-        let store_cache = StoreCache::new_from_snapshot(self.store().snapshot());
-        Ok(self.policy_view(&store_cache)?.max_traceable_blocks())
+        self.max_traceable_blocks_at(&self.try_read_snapshot()?)
+    }
+
+    /// Read the traceability policy at the same pinned ledger height used
+    /// for a proposal's transaction lookups, including the Echidna boundary.
+    pub fn max_traceable_blocks_at(&self, snapshot: &StoreCache) -> CoreResult<u32> {
+        Ok(self.policy_view(snapshot)?.max_traceable_blocks())
     }
 
     /// Typed command handle for the blockchain loop.
