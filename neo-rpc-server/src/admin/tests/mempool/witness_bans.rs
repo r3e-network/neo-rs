@@ -19,6 +19,49 @@ fn assert_worker_summary(page: &Value) {
 }
 
 #[tokio::test]
+async fn block_vm_activity_is_opt_in_and_shared_by_pool_readers() {
+    let system = test_system();
+    let app = router(&system, None).await;
+    #[cfg(feature = "mcp")]
+    let agent = crate::admin::api::AgentPool::new(AdminMempool::new(Arc::clone(&system), None));
+    let idle = json!({
+        "tracked":0, "oldest_ms":0, "untracked_total":0, "slow_total":0,
+        "oldest_block":null, "oldest_txid":null,
+    });
+    for enabled in [false, true] {
+        if enabled {
+            system.execution_stats().enable_block_vm_monitor();
+        }
+        let expected = enabled.then_some(&idle);
+        for path in ["/api/mempool", "/api/mempool?status=witness_bans"] {
+            let page = ok(read(path), &app).await;
+            assert_eq!(page.get("block_vm_activity"), expected);
+            assert_eq!(page["counts"]["witness_bans"], 0);
+            assert_eq!(page["items"], json!([]));
+        }
+        #[cfg(feature = "mcp")]
+        {
+            use crate::admin::api::{AgentAccess, AgentScope};
+            let access = AgentAccess::new(
+                Default::default(),
+                &"r".repeat(32),
+                Some(&"c".repeat(32)),
+                None,
+            )
+            .unwrap();
+            for scope in [AgentScope::Read, AgentScope::Control] {
+                let page = agent
+                    .call(&access, scope, "neo_get_mempool", json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(page.get("block_vm_activity"), expected);
+            }
+        }
+    }
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn timeouts_have_a_separate_paged_metadata_view_and_watch() {
     let system = test_system();
     let key = fund(&system);

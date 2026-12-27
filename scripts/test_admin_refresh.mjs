@@ -2632,6 +2632,87 @@ for (const lang of ['zh','en']) {
     }
   });
 
+  test(lang+' slow block VM activity is a read-only observation distinct from queue actions',async()=>{
+    const ui=open('pool',lang), page=ui.module.pool(ui.root);
+    const url='/mempool?status=all&q=&offset=0&limit=15', box=ui.element('#block-vm-info');
+    const id='0x'+'ab'.repeat(32);
+    const active={tracked:3,oldest_ms:30000,oldest_block:42001,oldest_txid:id,slow_total:7,untracked_total:2};
+    assert.match(ui.root.innerHTML,/id="block-vm-info"[^>]*hidden/);
+    const sample=async block_vm_activity=>{
+      ui.replies.set(url,{items:[],counts:{total:0,witness_bans:1},filtered:0,limit:15,offset:0,block_vm_activity});
+      await page.tick();
+    };
+    await sample(active);
+    assert.equal(box.hidden,false);
+    assert.ok(box.innerHTML.includes(id));
+    assert.match(box.innerHTML,lang==='zh'?/区块应用 VM.*42,001.*30 秒/:/Block application VM.*42,001.*30 s/);
+    assert.match(box.innerHTML,lang==='zh'?/观测中 3.*已结束.*7.*容量不足.*2/:/Tracking 3.*[Cc]ompleted.*7.*capacity.*2/);
+    assert.match(box.innerHTML,lang==='zh'?/推测.*重算.*重放/:/speculative.*recomputed.*replayed/);
+    assert.match(box.innerHTML,lang==='zh'?/预检.*见证验证.*模拟.*原生调用.*隔离/:/preflight.*witness checks.*simulations.*native calls.*isolation/);
+    assert.match(box.innerHTML,lang==='zh'?/确认或拒绝.*跳过区块.*拉黑.*重签.*重启/:/confirmation or rejection.*skip a block.*blacklist.*sign again.*restart/);
+    assert.doesNotMatch(box.innerHTML,/<button|<a\b|data-(?:outcome|tx|copy|ban)/i);
+    assert.doesNotMatch(ui.element('#pool-info').textContent,/42,001/);
+    assert.match(ui.element('#filters').innerHTML,lang==='zh'?/见证超时 1/:/Witness timeouts 1/);
+    for (const sampleValue of [
+      undefined,null,{...active,oldest_ms:29999},{...active,tracked:0},
+      {...active,oldest_block:null},{...active,oldest_block:0x100000000},{...active,oldest_txid:null},
+      {...active,oldest_txid:'0x'+id.slice(2).toUpperCase()},{...active,oldest_txid:id.slice(1)},
+      {...active,untracked_total:true},{...active,slow_total:-1},{...active,oldest_ms:'30000'},
+      {tracked:0,oldest_ms:0,oldest_block:null,oldest_txid:null,slow_total:7,untracked_total:2},
+    ]) {
+      await sample(active);
+      await sample(sampleValue);
+      assert.equal(box.hidden,true);
+      assert.equal(box.innerHTML,'');
+    }
+    await sample({...active,oldest_block:0,untracked_total:0,slow_total:0});
+    assert.equal(box.hidden,false);
+    assert.doesNotMatch(box.innerHTML,/已结束|容量不足|[Cc]ompleted|capacity/);
+    assert.ok(ui.calls.every(path=>path===url));
+    assert.deepEqual(ui.changes,[]);
+  });
+
+  test(lang+' block VM observation expires and cannot resurface from a failed or older read',async()=>{
+    const ui=open('pool',lang), page=ui.module.pool(ui.root);
+    const url='/mempool?status=all&q=&offset=0&limit=15', box=ui.element('#block-vm-info');
+    const data={items:[],counts:{total:0},filtered:0,limit:15,offset:0,block_vm_activity:{
+      tracked:1,oldest_ms:42001,oldest_block:1,oldest_txid:'0x'+'a'.repeat(64),slow_total:0,untracked_total:0}};
+    const active=async()=>{
+      ui.replies.set(url,data);
+      await page.tick();
+      assert.equal(box.hidden,false);
+    };
+    await active();
+    ui.timeout(10000);
+    assert.equal(box.innerHTML,'');
+    await active();
+    ui.replies.set(url,new Error('list unavailable'));
+    await assert.rejects(page.tick(),/list unavailable/);
+    assert.equal(box.hidden,true);
+    assert.equal(box.innerHTML,'');
+    await active();
+    let finish;
+    const pending=()=>{ ui.replies.set(url,new Promise(resolve=>{finish=resolve;})); return page.tick(); };
+    const expired=pending();
+    page.expire();
+    finish(data);
+    await expired;
+    assert.equal(box.innerHTML,'');
+    const late=pending();
+    ui.advance(10000);
+    finish(data);
+    await late;
+    assert.equal(box.innerHTML,'');
+    const older=pending();
+    ui.replies.set(url,{...data,block_vm_activity:null});
+    await page.tick();
+    finish(data);
+    await older;
+    assert.equal(box.hidden,true);
+    assert.equal(box.innerHTML,'');
+    await active();
+  });
+
   test(lang+' witness timeouts stay separate from the pool and release only the selected record',async()=>{
     const ui=open('pool',lang), page=ui.module.pool(ui.root);
     const id='18446744073709551611', hash='0x'+'b'.repeat(64), digest='c'.repeat(64);

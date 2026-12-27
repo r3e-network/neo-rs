@@ -256,10 +256,31 @@ function workerInfo(sample, trial = false) {
   return info;
 }
 
+function blockVmNotice(sample) {
+  if (!sample) return '';
+  const {tracked,oldest_ms,oldest_block,oldest_txid,slow_total,untracked_total} = sample;
+  if (![tracked,oldest_ms,oldest_block,slow_total,untracked_total].every(n => Number.isSafeInteger(n) && n >= 0)
+    || !tracked || oldest_ms < 30_000 || oldest_block > 0xffffffff ||
+    typeof oldest_txid !== 'string' || !/^0x[0-9a-f]{64}$/.test(oldest_txid)) return '';
+  const height = fmt(oldest_block), seconds = fmt(Math.floor(oldest_ms / 1000));
+  const title = t(`区块应用 VM · 高度 ${height} · 最长已运行 ${seconds} 秒`,
+    `Block application VM · Height ${height} · Longest running ${seconds} s`);
+  const stats = [t('观测中 ','Tracking ') + fmt(tracked)];
+  if (slow_total) stats.push(t(`已结束的慢执行（≥30 秒）累计 ${fmt(slow_total)} 次`,
+    `Completed runs of ≥30 s (${fmt(slow_total)})`));
+  if (untracked_total) stats.push(t(`观测容量不足累计漏记 ${fmt(untracked_total)} 次`,
+    `Runs missed at capacity (${fmt(untracked_total)})`));
+  const hint = t('请核对本机区块进度和日志。统计含常规执行、推测、重算和重放，不含预检、见证验证、模拟或跳过 VM 的原生调用。未确认交易隔离单独处理。此观测不能证明交易已确认或拒绝。请勿据此跳过区块、拉黑交易、重签或重启。',
+    'Check local block progress and logs. Runs may be regular, speculative, recomputed or replayed. This excludes preflight, witness checks, simulations and native calls that bypass the VM. Pending transaction isolation is separate. This observation cannot establish confirmation or rejection. Do not skip a block, blacklist a transaction, sign again or restart on this basis.');
+  return `<div><strong>${esc(title)}</strong><p>${hashLabel} <code>${esc(oldest_txid)}</code></p>
+    <p>${esc(stats.join(' · '))}</p><p>${esc(hint)}</p></div>`;
+}
+
 export function pool(root,arg) {
   let filter = 'all', query = '', offset = 0, tx = null, selected = arg || '', data;
   let stage = '', ban = null, banDeadline, banTimer, sampledFrom;
   let listRequest = 0, detailRequest = 0, typing, changed = false, pendingReview;
+  let vmTimer, vmExpiredThrough = 0;
   const limit = 15;
   let lookup = '', lookupRevision;
   const searchHint = t('交易哈希查结果，或按发送方筛选','Check a transaction hash or filter by sender');
@@ -268,6 +289,7 @@ export function pool(root,arg) {
       placeholder="${searchHint}" autocomplete="off"></form>
     <div id="queue-outcome"></div>
     <section class="panel"><div id="filters"></div>
+      <div id="block-vm-info" class="notice warn" role="status" hidden></div>
       <label id="ban-filter" class="field" hidden>${stageLabel}
         ${select('witness_stage',[['',t('全部阶段','All stages')],...Object.entries(stages)],'')}</label>
       <div id="queue-items"></div></section>
@@ -276,6 +298,16 @@ export function pool(root,arg) {
     <button id="drawer-backdrop" type="button" tabindex="-1" aria-hidden="true" data-dismiss hidden></button>
     <aside id="inspection" class="panel" aria-label="${t('交易详情','Transaction details')}" hidden></aside>`;
   const page = root.closest('#page'), panel = $('#inspection',root);
+  const vm = $('#block-vm-info',root);
+  function clearVm() {
+    clearTimeout(vmTimer);
+    vm.hidden = true;
+    vm.replaceChildren();
+  }
+  function expireVm() {
+    vmExpiredThrough = listRequest;
+    clearVm();
+  }
   const narrow = matchMedia('(max-width:1220px)');
   function adjustDrawer() {
     const modal = narrow.matches && !panel.hidden;
@@ -380,8 +412,25 @@ export function pool(root,arg) {
       if (record && !changed) params.set('watch_ban',record.id);
     } else if (item && !changed) params.set('watch',item.hash);
     else if (lookup) params.set('watch',lookup);
-    const result = await api('/mempool?' + params);
+    let result;
+    try { result = await api('/mempool?' + params); }
+    catch (error) {
+      if (id === listRequest) clearVm();
+      throw error;
+    }
     if (!root.isConnected || id !== listRequest) return;
+    // Retain a live observation for at most two polling intervals, including
+    // request time. Redrawing a selection must never revive a previous ID.
+    clearVm();
+    const remaining = started + 10_000 - performance.now();
+    if (id > vmExpiredThrough && remaining > 0) {
+      const notice = blockVmNotice(result?.block_vm_activity);
+      if (notice) {
+        vm.innerHTML = notice;
+        vm.hidden = false;
+        vmTimer = setTimeout(clearVm,remaining);
+      }
+    }
     compareBan(record, result.watched_ban);
     if (offset && offset >= result.filtered) { offset = 0; return list(); }
     data = result;
@@ -658,7 +707,9 @@ export function pool(root,arg) {
   return {
     async refresh() { await list(); if (root.isConnected && selected) await show(selected); },
     tick:list,
+    expire:expireVm,
     dispose() {
+      expireVm();
       pendingReview?.abort();
       clearTimeout(banTimer);
       clearTimeout(typing);

@@ -122,7 +122,7 @@ impl AgentPool {
         };
         tool(
             LIST,
-            "Inspect local mempool counts, review flags, a bounded page and separate process-wide worker loads for witnesses and application simulations. Held entries are outside the pool. Witness isolations expose only an active count.",
+            "Inspect local mempool counts, review flags, a bounded page and separate process-wide witness and simulation worker loads. Holds are outside the pool. Witness isolations expose only an active count. Optional block_vm_activity identifies the longest tracked block VM run at 30s or more. It includes speculation, recomputation and replay, proves neither confirmation nor rejection and must not trigger operator actions.",
             json!({"status":{"type":"string","enum":["all","verified","unverified","held","quarantined","attention"]},
             "q":{"type":"string","maxLength":66},"limit":{"type":"integer","minimum":1,"maximum":100},
             "offset":{"type":"integer","minimum":0}}),

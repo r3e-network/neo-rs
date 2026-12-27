@@ -1093,6 +1093,24 @@ At most 128 manually extended records can be active on this node, with at
 most three per transaction ID. Expiry, release and restart clear isolation
 without resubmitting the transaction.
 
+#### Block VM activity
+
+The **Mempool** page shows a read-only warning when a tracked block
+application VM call has run for at least 30 seconds. It shows the height
+and full transaction ID of the longest call across the node, regardless of
+filters or page. The browser discards the warning on a failed refresh or
+after ten seconds measured from the start of the request.
+
+`GET /api/mempool` can include `block_vm_activity`. The fields `tracked`
+and `oldest_ms` describe live work. Only a slow live call supplies both
+`oldest_block` and `oldest_txid`. Both are null otherwise. `slow_total`
+counts ended slow calls, and `untracked_total` counts calls that ran
+without a monitoring slot. Compare [aggregate metrics](METRICS.md#block-application-vm-activity)
+with local resource usage and peer progress. Speculation, recomputation
+and replay can all appear here. Check the ledger for confirmation.
+Do not isolate a transaction, skip a block, sign again or restart on the
+basis of this observation.
+
 #### Check a local transaction
 
 In **Mempool**, search for a full transaction hash, even if the entry
