@@ -2,6 +2,30 @@
 
 Practical checks and routines for running the `neo-node` daemon in production.
 
+## Management access
+
+- Check `neo-node --help` on the service host. The standard build includes
+  the `admin` feature. A minimal MDBX-only build omits the Web options
+  and still supports the N3 explorer. See [build options](DEPLOYMENT.md#feature-flags).
+- Start the [management console](admin-console.md) with `--web`. It listens
+  on `127.0.0.1:49340` by default. `NEO_ADMIN_PORT` only changes the port.
+  On direct loopback, the temporary token appears once on an interactive
+  terminal. Redirected stderr gives the temporary file path. Use a
+  private `--admin-token-file` for a stable login. Keep the access
+  policy file writable and backed up separately from the public node data.
+  The file contains the enrolled authenticator secret.
+- Review **Access security** for console sessions, IP rules and temporary
+  bans. Web IP rules do not change SSH, P2P or RPC policy. With MFA enrolled,
+  use a fresh code for each sensitive action.
+- On N3 use the separate `--explorer` switch to expose a local, read-only block
+  browser on `127.0.0.1:49341`. It needs no login. See [Devnet](DEVNET.md)
+  for private-network supervision with one, four or seven validators.
+- For [NeoFS storage](admin-console.md#neofs-monitoring), check `/api/neofs`
+  after signing in. Check local shard health, the Netmap epoch and online
+  membership separately. A healthy process can still be absent from the
+  network. Diagnose missing metrics and a missing local plaintext gRPC
+  listener separately. This role has no N3 explorer or transaction pool.
+
 ## Daily/regular checks
 - Verify RPC health: `curl -sf -X POST -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","id":1,"method":"getversion","params":[]}' http://127.0.0.1:20332`
 - When piping RPC output to `jq`, prefer `curl --compressed` so gzipped responses are decoded correctly.
@@ -17,16 +41,55 @@ Practical checks and routines for running the `neo-node` daemon in production.
 ## Data and storage
 - Location: see `--storage` or TOML `storage.path` (`/var/neo/...` recommended; `/data/...` in Docker).
 - Backups: a backup is a consistent MDBX + StaticFiles snapshot per open store plus a `BACKUP_MANIFEST` naming the stores and the block range. Never `tar` or copy the open data directory: such a copy races active write transactions and static-file appends and can yield an inconsistent store. The target directory must not exist and must not lie inside a store; keep it off the data volume.
-  - Node running: `make backup-rocksdb`, or `scripts/backup-rocksdb.sh --target /backups/neo-node-$(date +%F)` (`--archive` packs it afterwards; script filename retained for cron/CI compatibility). The node must run with `--admin-port` and `--admin-token`; the script reads the token from `NEO_ADMIN_TOKEN`. The admin console's Overview tab has a "back up now" button for the same job.
+  - On a running node, use **Overview → Storage & backup → Back up** with
+    `--web`. For a separate volume, add `--admin-backup-root /backups` at
+    startup and choose a new directory under that existing root. The
+    [automation helper](DEPLOYMENT.md#automated-backup) and
+    `make backup-rocksdb BACKUP_DIR=/backups` require `NEO_ADMIN_TOKEN_FILE`
+    or `NEO_ADMIN_TOKEN`, bearer automation enabled and no enrolled MFA.
   - Node stopped: `neo-node --config <profile> --backup-dir /backups/neo-node-$(date +%F)`, or `make db-backup CONFIG=<profile>`; `deployment/mainnet/scripts/backup.sh` stops and restarts the service around it.
-- Store sizes: `neo-node --config <profile> --db-stat` opens the chain store read-only, prints its size on disk and a table of what holds the data (entries, bytes and share per table, largest first), then exits. It starts no node and writes nothing, so it is safe on any store; with a running node the "measure now" button on the admin console's Overview tab measures every open store (`POST /api/storage/measure`, report at `GET /api/storage`). The measurement reads every entry once (minutes on a synced node), so on a running node measure in a quiet moment. A read that fails during the scan fails the measurement instead of printing a partial table.
-- Restore: stop the service first (the script refuses while a `neo-node` process runs), then `scripts/restore-backup.sh /backups/neo-node-2026-11-26` as the `neo` user. The stores go back to the paths recorded in the manifest; directories that are replaced are kept as `<dir>.pre-restore-<timestamp>`. `--dry-run` only prints the plan, `--to <dir>` restores the copies elsewhere first. Then start the service. `.github/workflows/backup-drill.yml` rehearses backup, restore and a node boot on the restored stores on every change to the backup code.
+- For store sizes, `neo-node --config <profile> --db-stat` opens the chain
+  store read-only and prints disk usage, entries, bytes and share per table.
+  On a running node, **Overview → Storage & backup → Measure** scans every
+  open store (`POST /api/storage/measure`, report at `GET /api/storage`).
+  Schedule this scan during a quiet period. Reading all entries may take
+  minutes. A read error fails the measurement.
+- Stop the node before using `scripts/restore-backup.sh`, even with
+  `--dry-run`. Run it as the node account. By default it restores to the
+  paths from the manifest and keeps replaced directories as
+  `<dir>.pre-restore-<timestamp>`. With `--to <dir>`, update all store
+  paths before restarting. See [Restore from backup](DEPLOYMENT.md#restore-from-backup).
+  The manual [backup drill](../.github/workflows/backup-drill.yml)
+  exercises the console gate, extra backup directory, restore and reboot.
 - Disk space: keep at least 20% free where MDBX data and StaticFiles reside; monitor SSD space and inode usage.
 - Network markers: on first boot the node writes `network.meta` (the network magic) into the storage directory; a later boot refuses a directory that is marked for another network, so use a matching directory per network. A directory without a marker is not trusted: before the marker is written, the node opens the store read-only and refuses to start when its block 0 is not the genesis block of the configured network (`Storage genesis mismatch ... holds the chain of another network`). Nothing is written in that case. Fix it by starting with the network the store belongs to, or by moving the store aside; deleting a marker does not turn a store into a first boot. An empty directory is still a first boot.
 - Catch-up batching: while the node lags by more than 5,000 blocks the chain store runs in catch-up mode (batched MDBX commits without per-block sync). Leaving catch-up mode below a lag of 500 blocks returns the store to durable per-block commit semantics.
-- Mempool persistence (opt-in): set `[mempool] persistence_path`, for example `data/mempool.snapshot`. On a clean shutdown the node writes its pooled transactions to that file (temporary file, synced, then renamed; nothing of the previous file is left behind on a failed write). At the next start, after any import or fast sync and before it connects to the network, it reads the file back into the unverified set and verifies every transaction against the current chain; transactions that were mined, expired or now conflict are dropped by that pass. A file above 1 GiB is not read and is reported; the restore stops at the first transaction a full pool refuses. A node that is killed writes no snapshot, and the previous file is reused at the next start. Leave the key unset to keep nothing on disk.
-- Refused transactions are not re-verified: a transaction the node refuses (invalid, expired, insufficient funds, pool full, and the like) is remembered by hash until the next block is persisted, and until then an `inv` for it is not requested and a `transaction` message carrying it is dropped. So a valid transaction that was refused for a reason a block can clear (a balance that arrives, a conflict that is mined) is accepted at the next block once a peer announces it again; a wallet should resubmit through `sendrawtransaction`, which is never filtered. Up to 50,000 hashes are kept, the oldest first to go.
-- Peer bans: an address whose reputation falls below the threshold is banned by IP for one hour; trusted peers are never banned automatically. An operator bans or unbans an address by hand on the admin console's Peers tab (`POST /api/peers/setban`); a ban added there also closes the address's open connections and applies to trusted peers. To keep bans across restarts set `[p2p] ban_list_path`, for example `data/banlist.json`: the list is written on a clean shutdown and after every operator change (synced before the rename), and read back before the node connects. A file above 4 MiB is not read and is reported. A node that is killed loses the bans it issued itself since the last write; operator bans are not lost. To clear every ban, stop the node and delete the file.
+- Persistent stores with a resolved path normally use
+  `<storage>/mempool.snapshot`. The `exchange` role defaults to
+  `<storage>/mempool.bin`. Memory storage has no implicit snapshot path.
+  Override the location with `[mempool] persistence_path` or set it to
+  `""` to disable persistence.
+- A clean shutdown saves pooled transactions. At startup the node renames
+  the snapshot with a `.restoring` suffix, reads up to 1 GiB into the
+  unverified set and schedules verification against the current chain.
+  The snapshot is consumed on restore. If a previous restore was
+  interrupted, the node skips that file and attempts to rename it with
+  a `.quarantined` suffix. Inspect the logs before taking further action.
+  A killed process cannot save the current pool.
+- The P2P layer remembers up to 50,000 recently rejected transaction hashes,
+  dropping the oldest first. It skips repeated announcements and payloads
+  for cached hashes until the next block is persisted. A wallet can retry
+  via `sendrawtransaction` on a node that enables it. Normal admission
+  checks and any active local hold still apply.
+- In **Peers**, review connections before [banning a peer](admin-console.md#peer-bans).
+  A manual ban closes existing connections and also applies to trusted
+  peers. To retain bans, set `ban_list_path` under `[p2p]`, for example
+  `data/banlist.json`. The node attempts to save active bans after an
+  operator change and on clean shutdown. Check `data.persistence` in the
+  `POST /api/peers/setban` response. A value of `failed` calls for checking
+  the node logs and storage. The live change remains in effect. Both
+  writing and loading have a 4 MiB limit. Startup ignores expired entries.
+  To clear all persisted bans, stop the node and remove the ban list file.
 - Version markers: the node writes `version.meta`; a stored version that differs from the running binary is reported as a warning (migration may be required).
 - Fail-fast on persistent storage: the node aborts if MDBX cannot be opened instead of silently falling back to memory; check permissions and available disk if startup fails.
 - ContractManagement integrity guard: startup validates persisted non-native contract state for malformed payloads and duplicate contract IDs. If the check fails, startup aborts with a corruption error instead of continuing with undefined VM behavior.
@@ -40,9 +103,10 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - Before deploying changes, run `neo-node --check-config --config <path>` to catch schema/credential/storage issues without starting the daemon.
 - To verify the MDBX backend is reachable/writable, run `neo-node --check-storage --config <path>`; it will open the configured backend and exit.
 - Shortcut: `neo-node --check-all --config <path>` runs both checks.
-- For bundled configs, `make preflight` runs `--check-all` against MainNet and TestNet samples.
+- `make preflight` runs `--check-all` against both built-in network profiles
+  and opens their stores. Stop any other writer first.
 - A missing or empty MainNet/TestNet storage directory starts fast sync automatically. `--fast-sync` (or `[fast_sync] enabled = true`) requests the same bootstrap on a later start. `NCSP v3` import refuses to wipe a store that already has chain data. See [fast-sync.md](fast-sync.md).
-- Control import durability checkpoints with `NEO_IMPORT_FLUSH_INTERVAL` (default `10000` blocks). Lower values reduce recovery loss window after crashes at the cost of throughput.
+- Control import durability checkpoints with `NEO_IMPORT_FLUSH_INTERVAL` (default `1,000,000` blocks for `.acc` imports). Lower values reduce recovery loss window after crashes at the cost of throughput.
 - With `--storage <path>`, each import checkpoint flush verifies persisted height/hash from on-disk storage; import aborts immediately on mismatch.
 - During import progress logs, `local_view_height` is the in-process view and can be ahead of on-disk state between flush checkpoints.
 - To auto-verify stop-height parity after an import-only run exits: `scripts/wait-import-and-verify-testnet.sh <importer_pid> <storage_path> <target_height> [rpc_url]`.
@@ -56,7 +120,7 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - On the RPC listener, `/livez` and `/readyz` follow RPC authentication and rate limits. Both report 503 for `persistence_poisoned` or `rpc_server_unavailable`. Use the health listener to check the current header lag.
 - For offline verification, you can open storage in read-only mode with `NEO_STORAGE_READONLY=1` and `--check-storage/--check-all`; the node will not start normally in read-only mode.
 - For continuous state-root parity against official Neo RPC seeds, run:
-  `python3 scripts/continuous-stateroot-validation.py --local-config neo_mainnet_node.toml`
+  `python3 scripts/continuous-stateroot-validation.py --local-config /etc/neo/config.toml`
 - Override the local RPC explicitly when needed:
   `python3 scripts/continuous-stateroot-validation.py --local http://127.0.0.1:20332 --local-user "$NEO_RPC_USER" --local-pass "$NEO_RPC_PASS"`
 - Override reference RPCs with repeated or comma-separated `--reference` flags. By default the validator rotates across `seed1` through `seed5`.
@@ -66,10 +130,30 @@ Practical checks and routines for running the `neo-node` daemon in production.
   `scripts/validate-stateroot-continuous.sh 500 5`
 
 ## Configuration changes
-- Edit the TOML and restart the service to apply changes.
+
+- For [role deployments](NODE_ROLES.md), preview with `--show-role`, then
+  replace that option with `--check-config` and include the intended startup
+  options. In particular, include `--web` to check console credentials and
+  policy. Neither command starts a listener or proves election or wallet
+  availability.
+- Edit the TOML or use the [configuration editor](admin-console.md#configuration-editing)
+  on a writable `--config` profile. Restart to activate the changes.
+  Keep the previous profile and its `.bak` copy private.
+- For a candidate, verify the expected public key and next-boot mode.
+  Observation continues without signing after election. Standby needs a
+  matching signer, synchronization and eligibility for the next block.
+  Check the live signing height. Run only one active instance per signing
+  identity. Use a separate [manual transfer signer](admin-console.md#manual-transfer-approval)
+  for approvals with a wallet password and a new authenticator code.
 - For Docker/compose, update env vars (`NEO_NETWORK`, `NEO_CONFIG`, `NEO_STORAGE`, `NEO_BACKEND`, ports) and `docker compose up -d` to re-create the container.
 - After changes, confirm RPC health and peer counts; watch logs for errors on startup. CORS is disabled by default; if exposing RPC beyond localhost, place it behind a reverse proxy with TLS/auth/rate limiting instead of opening it directly.
-- Ensure the configured log directory exists and is writable (defaults to `/data/Logs` in the production TOML; create it on bare metal or mount it in containers).
+- If file logging is enabled, ensure the chosen directory exists and is writable by the service.
+  Reserve the numbered archive names and the `.rotating` suffix for the node.
+  If a rotation stops halfway through, the writer attempts to restore the
+  active log and backs off for one minute. A leftover `.rotating` file
+  blocks further numbered rotations. After stopping the writer, preserve
+  that file under a separate name and check the active log and archives
+  before restarting. Check free space if the log keeps growing.
 
 ## TEE operation modes
 - Strict TEE mode (fail-closed): `neo-node --config <path> --tee --tee-data-path <path>`.
@@ -91,17 +175,19 @@ Practical checks and routines for running the `neo-node` daemon in production.
   pin set while the enclave is simulated (debug build, `tee-sgx-sim` build),
   refuses initialization instead of being ignored. The pin is compared at
   startup and again for every quote delivered by the quote service.
-- The admin console **Key Security** tab reports mode `hardware-sgx`, "Attestation:
-  verified" and security level `hardware` only when the enclave verified its SGX
-  evidence on this boot. A simulated or debug enclave reports `host-sealed` and
-  "unverified" with a note, also in a `tee-sgx` build.
+- In **Keys & signing → Key protection**, check the mode and attestation
+  status. Only verified SGX evidence for this boot supports `hardware-sgx`.
+  A simulated or debug enclave reports `host-sealed` and unverified
+  attestation, including in a `tee-sgx` build.
 - In strict mode, TEE initialization/self-check/attestation failures stop startup.
-- In opportunistic mode, the node logs a warning and continues without TEE when TEE setup fails.
+- With `--tee-auto`, setup failures also stop startup on the default and
+  hardware backends. Continuing after a failure requires an explicitly
+  selected software backend with privacy mode off.
 - SGX runtime validation loop (includes peer checks, sync progress, repeated RPC validation, and TEE key-export denial checks):
-  `scripts/validate-tee-sgx-runtime.sh --iterations 100 --require-block-progress`.
+  `scripts/validate-tee-sgx-runtime.sh --config /etc/neo/config.toml --iterations 100 --require-block-progress`.
 - If strict SGX startup fails with non-terminal DCAP status (for example `0xA008`), use `--allow-non-terminal-qv` only as a temporary operator override while platform remediation is in progress.
 - TestNet strict SGX validation example (real hardware + 100-loop runtime checks):
-  `scripts/validate-tee-sgx-runtime.sh --config neo_testnet_node.toml --rpc-url http://127.0.0.1:20332 --storage /tmp/neo-tee-validate-storage --iterations 100 --require-block-progress --allow-non-terminal-qv`.
+  `scripts/validate-tee-sgx-runtime.sh --config /etc/neo/testnet.toml --rpc-url http://127.0.0.1:20332 --storage /tmp/neo-tee-validate-storage --iterations 100 --require-block-progress --allow-non-terminal-qv`.
 - If another local process already binds default P2P ports (for example `10333`/`20333`), run validation with alternate ports:
   `--listen-port 30333 --rpc-port 30332 --rpc-url http://127.0.0.1:30332`.
 - Fail-closed auto check: run with an invalid evidence path and `--tee-auto` and verify startup aborts (no cleartext fallback) unless `[tee] backend = "software"`.
@@ -143,10 +229,14 @@ With MDBX, the node prefers the network-specific index. If only an older unsuffi
 
 ## AI agent (diagnostics) operations
 
-- `[diagnostics]` enables the capability-limited diagnostics worker;
-  `observe_only = true` evaluates and audits actions without executing them.
+- Build with `cargo build --release --locked -p neo-node --features ai-diagnostics`
+  and set `enabled = true` under `[diagnostics]` to start the diagnostics
+  worker. The default `observe_only = true` evaluates and audits actions
+  without executing them. For operator-requested transaction advice, also
+  configure a [model provider](admin-console.md#optional-ai-review) and
+  approve its use in **Access security**.
 - The durable hash-chained audit trail lives at `diagnostics.audit_path`
-  (JSONL); its bounded tail is visible on the admin console **AI Agent** tab.
+  (JSONL). Its bounded tail is visible under **AI assistant**.
 - The model provider credential is supplied via the environment variable
   named by `diagnostics.model_provider.credential_env` — never in the profile.
 - `POST /api/ai-agent/diagnose` ("run diagnosis now" in the console) is
@@ -161,12 +251,12 @@ With MDBX, the node prefers the network-specific index. If only an older unsuffi
 - The stall action, the sender-burst rule and their audit entries are applied
   before any model call. The advisory model diagnosis runs on its own task, one
   at a time, so a slow or unreachable provider delays none of them.
-- Model budget: `diagnostics.model_provider.limits` caps the provider per
-  process (`request_budget` = 100 requests and `token_budget` = 100,000
-  estimated tokens by default) and the budget is never reset. Once it is used
-  up the model is not called again until restart (audited as `budget_exhausted`);
-  the deterministic rules keep working. A provider response above 1 MiB is
-  rejected.
+- Under `[diagnostics.model_provider.limits]`, the default allowance is
+  100 requests and 100,000 estimated tokens per hour per process. The
+  next reservation after `budget_window_ms` (default `3600000`) starts a
+  new accounting window. Set it to `0` for a process-lifetime budget.
+  Budget exhaustion leaves deterministic rules running. Provider responses
+  above 1 MiB are rejected.
 - The audit trail is hash-chained and a journal that fails verification is
   refused rather than partially trusted. That makes edits evident, not
   impossible: the chain is not anchored outside the node, so an attacker with
@@ -185,12 +275,29 @@ With MDBX, the node prefers the network-specific index. If only an older unsuffi
   transaction). The transactions stay in the pool, are still relayed and are
   still included in blocks proposed by other nodes.
 - Watch `admission_failures_observed`, `sender_bursts_detected` and
-  `quarantine_expiries_audited` on the AI Agent tab. The first two rise with
+  `quarantine_expiries_audited` under **AI assistant**. The first two rise with
   evidence only; `quarantine_expiries_audited` rises only while labels were
   actually applied.
 - An attacker can replay a victim's old signed transactions to make the rule
   label the victim. The label is short and proposal-local; treat
   `sender_bursts_detected` as a signal to inspect, not as a block list.
+
+## Reviewing transactions during a stall
+
+1. In **Overview**, check sample freshness, local block and header heights,
+   peers and validator status. Compare with an independent node before
+   drawing a conclusion about the network.
+2. In **Mempool → Review**, find the hash or sender and inspect the exact
+   fees, expiry height, signer scopes and script summary. A sender burst
+   alone cannot establish that a specific transaction caused the stall.
+3. Record the reason for any [manual decision](admin-console.md#mempool-review).
+   A hold temporarily removes one transaction from this node's pool.
+   Release runs normal checks again. An expired hold discards the local
+   copy. Clearing an automatic proposal label is a separate action.
+4. Refresh the transaction, then check whether heights advance and the
+   pool drains. After a timeout, read the latest state before retrying.
+   [Optional model advice](admin-console.md#optional-ai-review) needs an
+   approved provider and an explicit access setting. It takes no action.
 
 ## Continuous State Root Validation
 Continuous state root validation is handled by the scripts in `scripts/`. The Python validator `scripts/continuous-stateroot-validation.py` continuously compares every local root returned by `getstateroot` to an official Neo RPC snapshot (defaults to `http://seed1.neo.org:10332`) and writes a JSON status file (default `--output /tmp/stateroot-validation.json`) containing `total_compared`, `total_mismatched`, `rate_per_second`, and the last 100 mismatches. Run it with `python3 scripts/continuous-stateroot-validation.py --local http://127.0.0.1:10332 --reference http://seed1.neo.org:10332 --batch 500 --workers 8 --output /tmp/stateroot-validation.json`. The validator will pause when the local node lags, report progress to stdout, and stop automatically if more than 10 mismatches are detected so you can inspect the JSON and log output for the first divergence.
