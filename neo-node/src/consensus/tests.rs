@@ -824,19 +824,23 @@ async fn primary_prepare_request_broadcasts_inv_for_proposed_transactions() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_active_round() {
-    use neo_consensus::{ConsensusContext, ConsensusEvent};
-    use neo_primitives::UnhandledExceptionPolicy;
-    let dir = tempfile::tempdir().expect("flight recorder directory");
-    let settings = ProtocolSettings::default();
+fn idle_consensus_actor(settings: &ProtocolSettings, dir: &tempfile::TempDir) -> ConsensusActor {
     let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    idle_actor_on(system, dir)
+}
+
+pub(super) fn idle_actor_on(
+    system: Arc<neo_system::NeoSystem>,
+    dir: &tempfile::TempDir,
+) -> ConsensusActor {
+    use neo_primitives::UnhandledExceptionPolicy;
+    let settings = system.settings().clone();
     let wallet: Arc<dyn Wallet> = Arc::new(Nep6Wallet::create(
         Some("consensus-event-fence".to_string()),
         None,
         Arc::new(settings.clone()),
     ));
-    let mut actor = ConsensusActor::new(
+    ConsensusActor::new(
         system,
         DbftSettings {
             recovery_logs: dir.path().join("recovery").display().to_string(),
@@ -850,7 +854,61 @@ async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_activ
             remote_signer: None,
         },
         wallet,
-    );
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primary_proposes_between_watchdog_ticks() {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    let dir = tempfile::tempdir().expect("flight recorder directory");
+    let mut actor = idle_consensus_actor(&ProtocolSettings::default(), &dir);
+    let validators = ProtocolSettings::testnet()
+        .standby_validators()
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| ValidatorInfo {
+            index: index as u8,
+            script_hash: NativeHelpers::get_bft_address(std::slice::from_ref(&key)),
+            public_key: key,
+        })
+        .collect();
+    // Observe the real actor's transaction request without signing or relaying.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let mut service =
+        ConsensusService::new(actor.settings.network, validators, Some(1), vec![], tx);
+    let start = ConsensusActor::current_time_ms();
+    service.set_expected_block_time(125);
+    service.start(1, start, UInt256::zero(), 0).expect("start");
+    assert!(service.context().is_primary());
+    assert_eq!(service.context().get_timeout(), 125);
+    actor.service = Some(service);
+    actor.current_block_index = Some(1);
+    let cancel = CancellationToken::new();
+    let run = actor.run(cancel.clone(), false);
+    let check = async {
+        let event = tokio::time::timeout(Duration::from_millis(850), rx.recv()).await;
+        let elapsed = ConsensusActor::current_time_ms().saturating_sub(start);
+        cancel.cancel();
+        eprintln!("primary request after {elapsed} ms");
+        assert!(matches!(
+            event,
+            Ok(Some(neo_consensus::ConsensusEvent::RequestTransactions {
+                block_index: 1,
+                ..
+            }))
+        ));
+        assert!(elapsed > 125, "proposal woke too early");
+    };
+    tokio::join!(run, check);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_active_round() {
+    use neo_consensus::{ConsensusContext, ConsensusEvent};
+    let dir = tempfile::tempdir().expect("flight recorder directory");
+    let settings = ProtocolSettings::default();
+    let mut actor = idle_consensus_actor(&settings, &dir);
 
     let view_changes = || {
         crate::ops::metrics::telemetry()

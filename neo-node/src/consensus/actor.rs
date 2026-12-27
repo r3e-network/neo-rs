@@ -3,6 +3,7 @@ use super::*;
 #[cfg(test)]
 use super::controller::WalletConsensusSigner;
 use super::policy::fetch_block_timestamp;
+use super::proposal::PREPARATION_LEAD;
 use super::recovery::{
     CommitFailure, accept_recovery_context, open_recovery_store, resolve_recovery_path,
 };
@@ -112,6 +113,7 @@ impl ConsensusActor {
     }
 
     pub(super) fn reset_round_state(&mut self) {
+        self.candidate_template = None;
         self.proposal_transactions.clear();
         self.pending_authorization = None;
         self.pending_block = None;
@@ -261,7 +263,6 @@ impl ConsensusActor {
             _ => None,
         };
         self.current_prev_hash = None;
-        self.candidate_template = None;
         self.reset_round_state();
     }
 
@@ -496,12 +497,17 @@ impl ConsensusActor {
             service.set_signer(Some(signer.clone()));
             service.set_expected_block_time(expected_block_time);
             service.set_max_transactions_per_block(max_transactions_per_block);
-            if let Err(err) = service.start(block_index, now, prev_hash, block_version) {
+            if let Err(err) = service.start_from_persisted(
+                block_index,
+                now,
+                prev_hash,
+                prev_timestamp,
+                block_version,
+            ) {
                 warn!(target: "neo", %err, "failed to start consensus round");
                 self.deactivate(DbftRound::Waiting);
                 return;
             }
-            service.set_prev_timestamp(prev_timestamp);
             service.set_next_consensus(next_consensus);
             return;
         }
@@ -517,12 +523,13 @@ impl ConsensusActor {
         service.set_signer(Some(signer));
         service.set_expected_block_time(expected_block_time);
         service.set_max_transactions_per_block(max_transactions_per_block);
-        if let Err(err) = service.start(block_index, now, prev_hash, block_version) {
+        if let Err(err) =
+            service.start_from_persisted(block_index, now, prev_hash, prev_timestamp, block_version)
+        {
             warn!(target: "neo", %err, "failed to start consensus round");
             self.deactivate(DbftRound::Waiting);
             return;
         }
-        service.set_prev_timestamp(prev_timestamp);
         service.set_next_consensus(next_consensus);
         self.install_service(service, event_rx);
     }
@@ -631,7 +638,6 @@ impl ConsensusActor {
             warn!(target: "neo", %err, ?reason, "failed to process consensus timer");
         }
         self.sync_view_from_service();
-        self.prewarm_candidate_template();
         self.export_consensus_snapshot("timer");
     }
 
@@ -1014,6 +1020,13 @@ impl ConsensusActor {
             Duration::from_secs(1),
         );
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Keep the existing one-second watchdog for retries and backups.
+        // Schedule one candidate selection and one proposal per primary round.
+        // Keep the original proposal wake armed while preparing transactions.
+        let mut proposal_timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let mut preparation_timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let mut armed_for = None;
+        let mut prepare_pending = false;
 
         if self.settings.auto_start || manual_start {
             self.start_from_chain();
@@ -1021,6 +1034,27 @@ impl ConsensusActor {
         self.heartbeat();
 
         loop {
+            let deadline = self.service.as_ref().and_then(|service| {
+                let ctx = service.context();
+                Some((
+                    ctx.block_index,
+                    ctx.view_number,
+                    service.primary_deadline_ms()?,
+                ))
+            });
+            if deadline != armed_for {
+                prepare_pending = false;
+                armed_for = deadline.and_then(|key @ (_, _, at)| {
+                    let delay = Duration::from_millis(at.saturating_sub(Self::current_time_ms()));
+                    let wake = tokio::time::Instant::now().checked_add(delay)?;
+                    proposal_timer.as_mut().reset(wake);
+                    if delay >= PREPARATION_LEAD {
+                        preparation_timer.as_mut().reset(wake - PREPARATION_LEAD);
+                        prepare_pending = true;
+                    }
+                    Some(key)
+                });
+            }
             #[cfg(feature = "ai-diagnostics")]
             let recovery_wait = recovery_notify.notified();
             #[cfg(not(feature = "ai-diagnostics"))]
@@ -1069,8 +1103,15 @@ impl ConsensusActor {
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
-                // Keep an always-ready stream of transaction outcomes from
-                // starving the consensus timer and worker heartbeat.
+                // Process persisted blocks before a due proposal. Only the
+                // service can request it after rechecking the clock and round.
+                () = &mut proposal_timer, if armed_for.is_some() => {
+                    armed_for = None;
+                    prepare_pending = false;
+                    self.on_timer_tick();
+                }
+                // Keep authorization retries and the heartbeat on their own
+                // cadence, ahead of optional preparation and relay traffic.
                 _ = timer.tick() => {
                     self.on_timer_tick();
                     if self.pending_authorization.is_some() && !self.system.is_draining() {
@@ -1083,6 +1124,10 @@ impl ConsensusActor {
                     self.heartbeat();
                     if !cancel.is_cancelled(){self.recover_stalled_round();}
                 },
+                () = &mut preparation_timer, if prepare_pending => {
+                    prepare_pending = false;
+                    self.prewarm_candidate_template();
+                }
                 res = relay_rx.recv() => match res {
                     Ok(outcome) => self.on_relay_result(outcome),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {

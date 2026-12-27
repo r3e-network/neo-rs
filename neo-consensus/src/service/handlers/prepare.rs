@@ -197,6 +197,7 @@ impl ConsensusService {
             next_consensus,
         );
         self.context.proposed_block_hash = Some(block_hash);
+        self.accepted_prepare = (!self.is_recovering).then_some((block_hash, now_ms));
 
         // Reconcile and verify pre-proposal commits against the newly installed
         // block hash before deciding whether to emit `PrepareResponse`, matching

@@ -23,6 +23,9 @@ pub struct ConsensusService {
     pub(super) event_tx: mpsc::Sender<ConsensusEvent>,
     /// Whether the service is running
     pub(super) running: bool,
+    /// Locally accepted PrepareRequest (block hash, local receipt time in ms).
+    /// Transient only. The receipt clock is local and not restored on replay.
+    pub(super) accepted_prepare: Option<(neo_primitives::UInt256, u64)>,
     /// True only while replaying a RecoveryMessage payload set.
     pub(super) is_recovering: bool,
     /// Test-only count of secp256r1 verifications executed by
@@ -99,6 +102,7 @@ impl ConsensusService {
             signer: None,
             event_tx,
             running: false,
+            accepted_prepare: None,
             is_recovering: false,
             #[cfg(test)]
             signature_verification_count: std::cell::Cell::new(0),

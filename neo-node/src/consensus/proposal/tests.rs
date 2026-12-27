@@ -62,6 +62,160 @@ fn fixture_with_witness(script: Vec<u8>, admission_network: u32) -> (Arc<NeoSyst
     (system, tx)
 }
 
+fn primary_with_transaction(
+    dir: &tempfile::TempDir,
+    delay_ms: u64,
+) -> (
+    ConsensusActor,
+    Transaction,
+    tokio::sync::mpsc::Receiver<neo_consensus::ConsensusEvent>,
+) {
+    let (system, tx) = fixture();
+    let mut actor = crate::consensus::tests::idle_actor_on(system, dir);
+    let validators = ProtocolSettings::testnet()
+        .standby_validators()
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| ValidatorInfo {
+            index: index as u8,
+            script_hash: NativeHelpers::get_bft_address(std::slice::from_ref(&key)),
+            public_key: key,
+        })
+        .collect();
+    let (out, rx) = tokio::sync::mpsc::channel(8);
+    let mut service = ConsensusService::new(TEST_NETWORK, validators, Some(1), vec![], out);
+    service.set_expected_block_time(delay_ms);
+    service.set_max_transactions_per_block(
+        actor.system.settings().max_transactions_per_block as usize,
+    );
+    service
+        .start(1, ConsensusActor::current_time_ms(), UInt256::zero(), 0)
+        .unwrap();
+    actor.service = Some(service);
+    actor.current_block_index = Some(1);
+    (actor, tx, rx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prewarm_runs_before_a_subsecond_deadline_without_proposing() {
+    // Observe the actual selection loop via removal of a blocked candidate.
+    // No PrepareRequest, signature or relay should be needed to observe it.
+    let dir = tempfile::tempdir().unwrap();
+    let (actor, tx, mut requests) = primary_with_transaction(&dir, 950);
+    let system = actor.system.clone();
+    let (sender, mut removed) = tokio::sync::mpsc::unbounded_channel();
+    system.mempool().lock().transaction_removed = Some(Box::new(move |_, args| {
+        let _ = sender.send(args.reason);
+    }));
+    system.tx_firewall().blacklist(
+        BlacklistDimension::ScriptHash(script_sha256(tx.script())),
+        60_000,
+        "test",
+        "manual",
+        false,
+        ConsensusActor::current_time_ms(),
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let watch = async {
+        let result = tokio::time::timeout(Duration::from_millis(825), removed.recv()).await;
+        cancel.cancel();
+        assert_eq!(
+            result.unwrap(),
+            Some(TransactionRemovalReason::NoLongerValid)
+        );
+        assert!(requests.try_recv().is_err());
+    };
+    tokio::join!(actor.run(cancel.clone(), false), watch);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prewarm_reuses_the_transaction_allocation_only_if_still_valid() {
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, tx, mut events) = primary_with_transaction(&dir, 3_000);
+        actor.prewarm_candidate_template();
+        let template = actor.candidate_template.as_ref().unwrap();
+        let max_count = template.max_count;
+        assert_eq!(template.hashes, [tx.hash()]);
+        let allocation = std::ptr::from_ref(template.transactions.get(&tx.hash()).unwrap());
+        assert!(events.try_recv().is_err());
+        actor.propose_transactions(max_count);
+        assert!(actor.proposal_transactions.is_empty());
+        assert!(actor.candidate_template.is_some());
+        let service = actor.service.as_mut().unwrap();
+        let due = service.primary_deadline_ms().unwrap();
+        assert!(!service.context().proposal_requested());
+        assert!(!service.context().prepare_request_received);
+        if changed {
+            actor.system.tx_firewall().blacklist(
+                BlacklistDimension::ScriptHash(script_sha256(tx.script())),
+                60_000,
+                "test",
+                "manual",
+                false,
+                ConsensusActor::current_time_ms(),
+            );
+        }
+        service.on_timer_tick(due).unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(neo_consensus::ConsensusEvent::RequestTransactions { block_index: 1, .. })
+        ));
+        actor.propose_transactions(max_count);
+        assert!(actor.candidate_template.is_none());
+        if changed {
+            assert!(actor.proposal_transactions.is_empty());
+        } else {
+            assert_eq!(
+                std::ptr::from_ref(actor.proposal_transactions.get(&tx.hash()).unwrap()),
+                allocation
+            );
+        }
+        actor.system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prewarm_disarms_on_reset_or_short_round_and_refreshes_after_pool_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, tx, mut requests) = primary_with_transaction(&dir, 3_000);
+    actor.prewarm_candidate_template();
+    assert!(actor.candidate_template.is_some());
+    actor.reset_round_state();
+    assert!(actor.candidate_template.is_none());
+    actor.prewarm_candidate_template();
+    let limit = actor.candidate_template.as_ref().unwrap().max_count;
+    let pool = actor.system.mempool();
+    assert!(
+        pool.lock()
+            .evict_transaction(&tx.hash(), TransactionRemovalReason::CapacityExceeded)
+    );
+    let empty = actor.take_or_build_template(1, limit, HashSet::new());
+    assert!(empty.hashes.is_empty());
+    actor.candidate_template = Some(empty);
+    let cache = actor.system.store_cache();
+    assert_eq!(
+        pool.lock()
+            .try_add(tx.clone(), cache.data_cache(), actor.system.settings()),
+        VerifyResult::Succeed
+    );
+    let restored = actor.take_or_build_template(1, limit, HashSet::new());
+    assert_eq!(restored.hashes, [tx.hash()]);
+    actor.candidate_template = Some(restored);
+    let rejected = actor.take_or_build_template(1, limit, HashSet::from([tx.hash()]));
+    assert!(rejected.hashes.is_empty());
+    let service = actor.service.as_mut().unwrap();
+    service.set_expected_block_time(100);
+    service
+        .start(1, ConsensusActor::current_time_ms(), UInt256::zero(), 0)
+        .unwrap();
+    actor.prewarm_candidate_template();
+    assert!(actor.candidate_template.is_none());
+    assert!(requests.try_recv().is_err());
+    actor.system.shutdown().await.unwrap();
+}
+
 fn expired_witness(source: &mut MempoolCandidateSource, remaining: Duration) {
     let end = Instant::now();
     let mut clock = [
