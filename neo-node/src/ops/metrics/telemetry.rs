@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Values published together after a single iteration of the metrics pump.
 #[derive(Clone, Copy, Default)]
@@ -38,8 +38,8 @@ pub(crate) struct Telemetry {
     consensus_last_commit_unix_secs: AtomicU64,
     consensus_primary_proposals_total: AtomicU64,
     consensus_view_changes_total: AtomicU64,
-    consensus_height: AtomicU32,
-    consensus_view: AtomicU32,
+    // One event may arrive during a scrape. Its height and view must agree.
+    last_consensus_event: AtomicU64,
     securesign_rpcs_total: AtomicU64,
     securesign_errors_total: AtomicU64,
     securesign_slow_rpcs_total: AtomicU64,
@@ -67,8 +67,7 @@ impl Telemetry {
             consensus_last_commit_unix_secs: AtomicU64::new(0),
             consensus_primary_proposals_total: AtomicU64::new(0),
             consensus_view_changes_total: AtomicU64::new(0),
-            consensus_height: AtomicU32::new(0),
-            consensus_view: AtomicU32::new(0),
+            last_consensus_event: AtomicU64::new(0),
             securesign_rpcs_total: AtomicU64::new(0),
             securesign_errors_total: AtomicU64::new(0),
             securesign_slow_rpcs_total: AtomicU64::new(0),
@@ -84,29 +83,28 @@ impl Telemetry {
             .fetch_add(count, Ordering::Relaxed);
     }
 
+    fn record_consensus_event(&self, height: u32, view: u8) {
+        let event = (u64::from(height) << u8::BITS) | u64::from(view);
+        self.last_consensus_event.store(event, Ordering::Relaxed);
+    }
+
     pub(crate) fn record_consensus_commit(&self, block_index: u32, view: u8, now_unix_secs: u64) {
         self.consensus_commits_total.fetch_add(1, Ordering::Relaxed);
         self.consensus_last_commit_unix_secs
             .store(now_unix_secs, Ordering::Relaxed);
-        self.consensus_height.store(block_index, Ordering::Relaxed);
-        self.consensus_view
-            .store(u32::from(view), Ordering::Relaxed);
+        self.record_consensus_event(block_index, view);
     }
 
     pub(crate) fn record_consensus_primary_proposal(&self, block_index: u32, view: u8) {
         self.consensus_primary_proposals_total
             .fetch_add(1, Ordering::Relaxed);
-        self.consensus_height.store(block_index, Ordering::Relaxed);
-        self.consensus_view
-            .store(u32::from(view), Ordering::Relaxed);
+        self.record_consensus_event(block_index, view);
     }
 
     pub(crate) fn record_consensus_view_change(&self, block_index: u32, new_view: u8) {
         self.consensus_view_changes_total
             .fetch_add(1, Ordering::Relaxed);
-        self.consensus_height.store(block_index, Ordering::Relaxed);
-        self.consensus_view
-            .store(u32::from(new_view), Ordering::Relaxed);
+        self.record_consensus_event(block_index, new_view);
     }
 
     pub(crate) fn record_securesign_rpc(&self, duration_ms: u64, ok: bool, slow: bool) {
@@ -351,8 +349,9 @@ neo_mempool_witness_bans_active {active}\n\
             .consensus_primary_proposals_total
             .load(Ordering::Relaxed);
         let view_changes = self.consensus_view_changes_total.load(Ordering::Relaxed);
-        let height = self.consensus_height.load(Ordering::Relaxed);
-        let view = self.consensus_view.load(Ordering::Relaxed);
+        let event = self.last_consensus_event.load(Ordering::Relaxed);
+        let height = event >> u8::BITS;
+        let view = event & u64::from(u8::MAX);
         let rpcs = self.securesign_rpcs_total.load(Ordering::Relaxed);
         let errs = self.securesign_errors_total.load(Ordering::Relaxed);
         let slow = self.securesign_slow_rpcs_total.load(Ordering::Relaxed);
@@ -360,22 +359,22 @@ neo_mempool_witness_bans_active {active}\n\
         let last_dur = self.securesign_last_duration_ms.load(Ordering::Relaxed);
         let keepalive = u8::from(self.securesign_keepalive_ok.load(Ordering::Relaxed));
         text.push_str(&format!(
-            "\n# HELP neo_consensus_commits_total Total dBFT Commit messages broadcast by this validator\n\
+            "\n# HELP neo_consensus_commits_total Total dBFT Commit messages queued locally by this validator\n\
 # TYPE neo_consensus_commits_total counter\n\
 neo_consensus_commits_total {commits}\n\
-\n# HELP neo_consensus_last_commit_timestamp_seconds Unix timestamp of the latest dBFT Commit broadcast\n\
+\n# HELP neo_consensus_last_commit_timestamp_seconds Unix timestamp of the latest locally queued dBFT Commit\n\
 # TYPE neo_consensus_last_commit_timestamp_seconds gauge\n\
 neo_consensus_last_commit_timestamp_seconds {last_commit}\n\
-\n# HELP neo_consensus_primary_proposals_total Total dBFT PrepareRequest proposals broadcast as primary\n\
+\n# HELP neo_consensus_primary_proposals_total Total dBFT PrepareRequest proposals queued locally as primary\n\
 # TYPE neo_consensus_primary_proposals_total counter\n\
 neo_consensus_primary_proposals_total {proposals}\n\
 \n# HELP neo_consensus_view_changes_total Total dBFT view changes observed by this validator\n\
 # TYPE neo_consensus_view_changes_total counter\n\
 neo_consensus_view_changes_total {view_changes}\n\
-\n# HELP neo_consensus_height Current dBFT consensus round block height\n\
+\n# HELP neo_consensus_height Block height of the last local dBFT event (queued Commit, queued PrepareRequest or view change)\n\
 # TYPE neo_consensus_height gauge\n\
 neo_consensus_height {height}\n\
-\n# HELP neo_consensus_view Current dBFT consensus view number\n\
+\n# HELP neo_consensus_view View number of the last local dBFT event (queued Commit, queued PrepareRequest or view change)\n\
 # TYPE neo_consensus_view gauge\n\
 neo_consensus_view {view}\n\
 \n# HELP neo_securesign_rpcs_total Total SecureSign remote signing RPCs attempted\n\
@@ -590,6 +589,33 @@ mod tests {
         assert!(full.contains("neo_state_validated_root_index 115"));
         assert!(full.contains("neo_state_lag 5"));
         assert!(full.contains("neo_deferred_relay_pending 4"));
+    }
+
+    #[test]
+    fn height_and_view_describe_the_last_local_event_even_between_rounds() {
+        let tel = Telemetry::new("neo-node", "1.0.0");
+        let check =
+            |height: u32, view: u8| {
+                let body = tel.export_prometheus();
+                assert!(body.contains(&format!("\nneo_consensus_height {height}\n")));
+                assert!(body.contains(&format!("\nneo_consensus_view {view}\n")));
+                assert!(body.contains(
+                    "# HELP neo_consensus_height Block height of the last local dBFT event"
+                ));
+                assert!(body.contains(
+                    "# HELP neo_consensus_view View number of the last local dBFT event"
+                ));
+            };
+        check(0, 0);
+        tel.record_consensus_primary_proposal(41, 3);
+        check(41, 3);
+        tel.record_consensus_view_change(41, u8::MAX);
+        check(41, u8::MAX);
+        tel.record_consensus_commit(u32::MAX, 0, 42);
+        check(u32::MAX, 0);
+        // Events can also be replays of an older view.
+        tel.record_consensus_commit(41, 1, 43);
+        check(41, 1);
     }
 
     #[test]

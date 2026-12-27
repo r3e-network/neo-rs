@@ -163,9 +163,11 @@ proposal selection do not increment this counter.
 
 The first admission timeout allows a retry after the original job finishes.
 A second timeout on that signed version within 60 seconds starts a cooldown.
-If the original job is still running at least five seconds after timeout,
-a maintenance tick can start the cooldown without a retry. Both cases count
-as `admission`. Reverification and primary proposal selection can each
+If the original job is still running at least five seconds after the caller
+stopped waiting, a maintenance tick can start the cooldown without a retry.
+This includes work that started late and returned a deferral to its caller.
+Such a deferral adds no admission timeout. A later cooldown still increments
+the `admission` stage counter. Reverification and primary proposal selection can each
 start one on the first full witness timeout. Only new cooldowns increment
 the stage counters. A manual extension retains the existing stage and hit count.
 
@@ -261,12 +263,12 @@ SecureSign enclave/gateway signing latency.
 
 | Metric | Type | Meaning |
 |--------|------|---------|
-| `neo_consensus_commits_total` | counter | Total dBFT `Commit` messages broadcast by this validator |
-| `neo_consensus_last_commit_timestamp_seconds` | gauge | Unix timestamp of the latest dBFT `Commit` broadcast |
-| `neo_consensus_primary_proposals_total` | counter | Total dBFT `PrepareRequest` proposals broadcast as primary |
+| `neo_consensus_commits_total` | counter | Total dBFT `Commit` messages queued locally by this validator |
+| `neo_consensus_last_commit_timestamp_seconds` | gauge | Unix timestamp of the latest locally queued dBFT `Commit` |
+| `neo_consensus_primary_proposals_total` | counter | Total dBFT `PrepareRequest` proposals queued locally as primary |
 | `neo_consensus_view_changes_total` | counter | Total dBFT view changes observed by this validator |
-| `neo_consensus_height` | gauge | Current dBFT consensus round block height |
-| `neo_consensus_view` | gauge | Current dBFT consensus view number |
+| `neo_consensus_height` | gauge | Block height of the last local dBFT event |
+| `neo_consensus_view` | gauge | View number of the last local dBFT event |
 | `neo_consensus_recovery_enabled` | gauge | Whether automatic dBFT recovery actions are enabled. Monitoring continues when disabled. |
 | `neo_consensus_recovery_state` | gauge | One active `state` among `starting`, `healthy`, `disconnected`, `stalled`, `unresponsive`, `backoff`, `exhausted`, `stopped` and `unknown` |
 | `neo_consensus_heartbeat_age_seconds` | gauge | Age of the last local worker heartbeat, omitted until a heartbeat is available |
@@ -279,6 +281,14 @@ SecureSign enclave/gateway signing latency.
 | `neo_securesign_rpc_duration_ms_sum` | counter | Cumulative SecureSign signing RPC latency in milliseconds |
 | `neo_securesign_last_rpc_duration_ms` | gauge | Latency of the most recent SecureSign signing RPC in milliseconds |
 | `neo_securesign_keepalive_up` | gauge | `1` when the latest SecureSign readiness/keepalive probe returned `Single` |
+
+The height and view pair starts at zero. It records the last locally queued
+`Commit`, locally queued `PrepareRequest` or transition to a higher view.
+A backup can be in the next round before it queues a message. Standby and
+stopped nodes retain their last event, and a replay can report an older
+height or view. Local queueing does not establish peer delivery, quorum
+or block persistence. Check fresh role and heartbeat data before deciding
+whether the node is participating. See [consensus operations](NODE_ROLES.md#consensus-recovery).
 
 The six watchdog families apply only to named `consensus` and `candidate` roles
 with a local dBFT watchdog. The `role` label distinguishes them. A worker can
