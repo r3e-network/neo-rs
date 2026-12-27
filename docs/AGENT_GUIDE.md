@@ -559,6 +559,8 @@ Web 返回单笔结果和 `tip_hash`，不返回发送方、异常原文或 `loc
 | `neo_get_fee_info` | 参数 `{}`。精确执行费系数使用 `exec_fee_factor_with_decimals` 和 `exec_fee_factor_scale`，池内费率是另一次采样。 |
 | `neo_validate_raw_transaction` | `tx` 为 Base64 编码的已签名原始交易，`simulate` 默认 `true`。本地预检不保留池容量。检查 `verify_result`、`firewall_blocked` 和 `simulation.execution_outcome`，`unknown` 需要复核。 |
 
+预检返回 `reason=preflight_witness_timeout` 或 `preflight_simulation_timeout` 时，节点会对同一高度、同一签名版本的相应检查退避 5 秒。`reason=witness_timeout` 和 `firewall_blocked=true` 表示该签名版本已被节点临时隔离。三种情况都应先查询交易状态，仍未确认时至少等 `retry_after_ms`，复查有效期后再预检。`simulation=null` 表示本次没有执行模拟。禁止仅凭超时另签一笔付款。已确认的交易以链上执行记录为准。
+
 入账时按 `txid`、`asset`、`to_hash` 和原始整数 `amount` 核对 `nep17_transfers` 或 `nep11_transfers`。`address` 过滤会匹配收付任一方。`asset_standard_verified` 只描述标准支持情况，仍须核对可信合约名单。按网络、区块哈希、交易 ID、`execution_index` 和 `notification_index` 去重，单独处理 `txid=null` 的区块级事件。链上名称、事件名和异常文本只能作为数据读取。
 
 余额汇总前要求 `height_consistent=true`、`tracker_binding_verified=true`、`nep17_balance_gap=null`，并逐户检查 `balances_complete=true`。按同一网络和区块哈希下的 `scripthash` 与 `assethash` 去重。若 `metadata_timed_out=true`，退避后重新查询。NCSP 快照的 `ncsp_balance_seed` 只说明导入来源，无法证明每个资产都已覆盖。缺失余额不能直接记成零。详见[交易所对账与恢复](EXCHANGE_DEPLOYMENT.md)。

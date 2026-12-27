@@ -138,7 +138,7 @@ pub fn catalog(server: Option<&RpcServer>) -> Vec<Value> {
                     json!({"addresses":{"type":"array","items":address,
                           "minItems":1,"maxItems":MAX_BATCH_BALANCE_ADDRESSES}}), json!(["addresses"])),
                 VALIDATE => (
-                    "Check a Base64 transaction locally without relay or signing. The default includes VM simulation. A timeout leaves execution unknown. A successful check reserves no funds or pool space.",
+                    "Check a Base64 transaction locally without relay or signing. The default includes VM simulation. A timeout leaves execution unknown. Honor retry_after_ms, check status and expiry before retrying. A successful check reserves no funds or pool space.",
                     json!({"tx":{"type":"string","minLength":1,"maxLength":MAX_TX_BASE64},
                            "simulate":{"type":"boolean","default":true}}), json!(["tx"])),
                 FEES => (

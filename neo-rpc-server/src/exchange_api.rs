@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub(crate) mod preflight;
 mod receipt;
 pub(crate) use receipt::get_transaction_receipt;
 use receipt::{ConfirmedStatus, read_confirmations, resolve_confirmation};
@@ -1338,6 +1339,26 @@ pub(crate) fn validate_raw_transaction(
     server: &RpcServer,
     params: &[Value],
 ) -> Result<Value, RpcError> {
+    let settings = server.system_ref().settings();
+    validate_with(
+        server,
+        params,
+        |check, snapshot| check.verify(snapshot.data_cache(), settings),
+        |tx, snapshot| {
+            simulate_application(tx, snapshot, settings, server.settings().max_gas_invoke)
+        },
+    )
+}
+
+fn validate_with(
+    server: &RpcServer,
+    params: &[Value],
+    verify: impl FnOnce(
+        neo_system::mempool::memory_pool::TransactionPreflight<'_>,
+        &StoreCache,
+    ) -> VerifyResult,
+    trial: impl FnOnce(&Transaction, &StoreCache) -> Result<(bool, Value), RpcError>,
+) -> Result<Value, RpcError> {
     let text = params
         .first()
         .and_then(Value::as_str)
@@ -1359,8 +1380,6 @@ pub(crate) fn validate_raw_transaction(
         Transaction::from_bytes(&raw).map_err(|_| invalid_params("Invalid Transaction Format"))?;
     let tx_hash = tx.hash();
     let system = server.system();
-    let settings = system.settings();
-
     let now = neo_primitives::time_provider::unix_millis();
     let firewall_match = system.tx_firewall().check_transaction(&tx, now);
     let retry = firewall_match
@@ -1373,41 +1392,77 @@ pub(crate) fn validate_raw_transaction(
     let already_confirmed = ledger
         .contains_transaction(&store_cache, &tx_hash)
         .map_err(internal_error)?;
-    let (already_in_mempool, verify_result) = if already_confirmed || retry.is_some() {
-        // A committed transaction wins over a still-visible local deadline.
-        // Never run witness verification again during this signed cooldown.
-        let in_pool = system.mempool().lock().contains_key(&tx_hash);
-        let result = if already_confirmed {
-            VerifyResult::AlreadyExists
-        } else {
-            VerifyResult::UnableToVerify
-        };
-        (in_pool, result)
+    // Match the transaction the VM will actually see. Like sendrawtransaction,
+    // the legacy decoder can accept bytes beyond the last witness.
+    let key = if !already_confirmed && firewall_match.is_none() {
+        let signed = tx
+            .try_to_bytes()
+            .map_err(|_| invalid_params("Invalid Transaction Format"))?;
+        Some((current_height, neo_cryptography::Crypto::sha256(&signed)))
     } else {
-        // Preserve the independent verification result for manual policy rules.
-        let preflight = system.mempool().lock().prepare_preflight(&tx);
-        let in_pool = matches!(preflight, Err(VerifyResult::AlreadyInPool));
-        let result = match preflight {
-            Ok(check) => check.verify(store_cache.data_cache(), settings),
-            Err(result) => result,
-        };
-        (in_pool, result)
+        None
     };
+    let mut delay = key.and_then(|key| {
+        server
+            .preflight_timeouts
+            .lookup(key, simulate, std::time::Instant::now())
+    });
+    let (already_in_mempool, verify_result) =
+        if already_confirmed || retry.is_some() || delay.is_some() {
+            // A committed transaction wins over a still-visible local deadline.
+            // Never run witness verification again during this signed cooldown.
+            let in_pool = system.mempool().lock().contains_key(&tx_hash);
+            let result = if already_confirmed {
+                VerifyResult::AlreadyExists
+            } else {
+                VerifyResult::UnableToVerify
+            };
+            (in_pool, result)
+        } else {
+            // Preserve the independent verification result for manual policy rules.
+            let preflight = system.mempool().lock().prepare_preflight(&tx);
+            let in_pool = matches!(preflight, Err(VerifyResult::AlreadyInPool));
+            let result = match preflight {
+                Ok(check) => verify(check, &store_cache),
+                Err(result) => result,
+            };
+            (in_pool, result)
+        };
 
-    let simulation = if simulate && firewall_match.is_none() {
-        Some(simulate_application(
-            &tx,
-            &store_cache,
-            settings,
-            server.settings().max_gas_invoke,
-        )?)
+    // A local witness deadline already leaves this preflight unresolved.
+    // Never follow it with a second, more expensive application VM run.
+    let local_failure = verify_result == VerifyResult::LocalFailure;
+    let simulation = if simulate && key.is_some() && delay.is_none() && !local_failure {
+        Some(trial(&tx, &store_cache)?)
     } else {
         None
     };
     drop(store_cache);
+    if let Some(key) = key
+        && delay.is_none()
+    {
+        let timeout = if local_failure {
+            Some(preflight::Phase::Witness)
+        } else if simulation
+            .as_ref()
+            .is_some_and(|(_, result)| result["timed_out"] == true)
+        {
+            Some(preflight::Phase::Simulation)
+        } else {
+            None
+        };
+        delay = timeout.map(|stage| {
+            server
+                .preflight_timeouts
+                .record(key, stage, std::time::Instant::now())
+        });
+    }
 
     let sim_ok = simulation.as_ref().is_none_or(|(halted, _)| *halted);
-    let valid = firewall_match.is_none() && verify_result == VerifyResult::Succeed && sim_ok;
+    let valid = firewall_match.is_none()
+        && delay.is_none()
+        && verify_result == VerifyResult::Succeed
+        && sim_ok;
     let valid_until_block = tx.valid_until_block();
     let blocks_until_expiry = valid_until_block.saturating_sub(current_height);
 
@@ -1436,6 +1491,9 @@ pub(crate) fn validate_raw_transaction(
     if let Some(retry_after_ms) = retry.filter(|_| !already_confirmed) {
         response["reason"] = json!(WITNESS_TIMEOUT_REASON);
         response["retry_after_ms"] = json!(retry_after_ms);
+    } else if let Some(delay) = delay {
+        response["reason"] = json!(delay.reason());
+        response["retry_after_ms"] = json!(delay.retry_after_ms(std::time::Instant::now()));
     }
     Ok(response)
 }
@@ -1955,6 +2013,164 @@ mod tests {
         assert!(confirmed["simulation"].is_null());
         assert_eq!(system.tracked_local_tx_count(), 0);
         assert_eq!(system.mempool().lock().count(), 0);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_witness_timeout_skips_the_trial_and_cannot_ban_a_payment() {
+        use crate::test_support::{build_signed_transaction, mint_gas, test_system};
+        let system = test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = neo_wallets::KeyPair::from_private_key(&[7; 32]).unwrap();
+        let mut store = system.context().store_snapshot_cache();
+        mint_gas(
+            &mut store,
+            system.settings(),
+            key.get_script_hash(),
+            BigInt::from(500_000_000),
+        );
+        store.try_commit().unwrap();
+        drop(store);
+        let tx = build_signed_transaction(system.settings(), &key, 7, 1_000_000);
+        let raw = json!(Base64::encode(tx.to_bytes()));
+        let result = validate_with(
+            &server,
+            std::slice::from_ref(&raw),
+            |_, _| VerifyResult::LocalFailure,
+            |_, _| panic!("a timed-out preflight must stop before application execution"),
+        )
+        .unwrap();
+        assert_eq!(result["verify_result"], "LocalFailure");
+        for sample in [
+            result,
+            validate_with(
+                &server,
+                &[raw, json!(false)],
+                |_, _| panic!("deferred witness validation"),
+                |_, _| panic!("no simulation"),
+            )
+            .unwrap(),
+        ] {
+            assert_eq!(sample["valid"], false);
+            assert!(sample["simulation"].is_null());
+            assert_eq!(sample["firewall_blocked"], false);
+            assert_eq!(sample["reason"], "preflight_witness_timeout");
+            assert!((1..=5_000).contains(&sample["retry_after_ms"].as_u64().unwrap()));
+        }
+        assert_eq!(system.tx_firewall().active_count(), 0);
+        assert_eq!(system.tx_firewall().revision(), 0);
+        assert_eq!(system.mempool().lock().count(), 0);
+        assert_eq!(
+            system.mempool().lock().try_add(
+                tx,
+                system.store_cache().data_cache(),
+                system.settings()
+            ),
+            VerifyResult::Succeed
+        );
+        assert_eq!(system.tracked_local_tx_count(), 0);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_application_timeout_only_defers_the_identical_simulated_preflight() {
+        use crate::test_support::{
+            build_signed_transaction, persist_transaction_record, test_system,
+        };
+        let system = test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = neo_wallets::KeyPair::from_private_key(&[7; 32]).unwrap();
+        let tx = build_signed_transaction(system.settings(), &key, 8, 1_000_000);
+        let params = [json!(Base64::encode(tx.to_bytes()))];
+        let initial = validate_with(
+            &server,
+            &params,
+            |_, _| VerifyResult::Succeed,
+            |tx, store| {
+                simulate_application_with_timeout(
+                    tx,
+                    store,
+                    system.settings(),
+                    tx.system_fee(),
+                    std::time::Duration::ZERO,
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(initial["simulation"]["timed_out"], true);
+        assert_eq!(initial["valid"], false);
+        assert_eq!(initial["reason"], "preflight_simulation_timeout");
+        let repeated = validate_with(
+            &server,
+            &params,
+            |_, _| panic!("skip expensive work"),
+            |_, _| panic!("skip duplicate trial"),
+        )
+        .unwrap();
+        assert_eq!(repeated["verify_result"], "UnableToVerify");
+        assert_eq!(repeated["reason"], initial["reason"]);
+        assert!(
+            repeated["retry_after_ms"].as_u64().unwrap()
+                <= initial["retry_after_ms"].as_u64().unwrap()
+        );
+        assert_eq!(repeated["valid"], false);
+        assert!(repeated["simulation"].is_null());
+        let no_trial = validate_with(
+            &server,
+            &[params[0].clone(), json!(false)],
+            |_, _| VerifyResult::Succeed,
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(no_trial["valid"], true);
+        assert!(no_trial.get("retry_after_ms").is_none());
+        // The legacy decoder accepts trailing bytes. They are not part of
+        // the signed transaction or the cache identity.
+        let mut padded = tx.to_bytes();
+        padded.push(0);
+        let same = validate_raw_transaction(&server, &[json!(Base64::encode(padded))]).unwrap();
+        assert_eq!(same["reason"], initial["reason"]);
+        let mut other = tx.clone();
+        other.set_witnesses(vec![neo_protocol::payloads::Witness::empty()]);
+        assert_eq!(other.hash(), tx.hash());
+        let changed =
+            validate_raw_transaction(&server, &[json!(Base64::encode(other.to_bytes()))]).unwrap();
+        assert_eq!(changed["simulation"]["vmstate"], "HALT");
+        assert!(changed.get("retry_after_ms").is_none());
+        persist_transaction_record(&mut system.context().store_snapshot_cache(), &tx, 1);
+        let confirmed = validate_with(
+            &server,
+            &params,
+            |_, _| panic!("already verified on chain"),
+            |_, _| panic!("use the recorded execution"),
+        )
+        .unwrap();
+        assert!(confirmed["simulation"].is_null());
+        assert_eq!(confirmed["verify_result"], "AlreadyExists");
+        assert!(confirmed.get("retry_after_ms").is_none());
+        assert_eq!(system.tx_firewall().active_count(), 0);
+        assert_eq!(system.mempool().lock().count(), 0);
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preflight_contract_fault_remains_repeatable_without_a_delay() {
+        use crate::test_support::{build_signed_transaction, test_system};
+        let system = test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let key = neo_wallets::KeyPair::from_private_key(&[7; 32]).unwrap();
+        let mut tx = build_signed_transaction(system.settings(), &key, 8, 1_000_000);
+        tx.set_script(vec![neo_vm::OpCode::ABORT as u8]);
+        let params = [json!(Base64::encode(tx.to_bytes()))];
+        for _ in 0..2 {
+            let result = validate_raw_transaction(&server, &params).unwrap();
+            assert_eq!(result["valid"], false);
+            assert_eq!(result["simulation"]["vmstate"], "FAULT");
+            assert_eq!(result["simulation"]["timed_out"], false);
+            assert!(result.get("reason").is_none());
+            assert!(result.get("retry_after_ms").is_none());
+        }
+        assert_eq!(system.tx_firewall().active_count(), 0);
         system.shutdown().await.unwrap();
     }
 

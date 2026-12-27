@@ -239,6 +239,7 @@ where
 /// JSON-RPC and WebSocket server hosting Neo node endpoints.
 pub struct RpcServer {
     system: Arc<NeoSystem>,
+    pub(crate) preflight_timeouts: super::exchange_api::preflight::Timeouts,
     pub(crate) version_lists: OnceLock<super::rpc_server_node::VersionLists>,
     pub(crate) storage_contract_id: RwLock<Option<super::rpc_server_blockchain::CachedContractId>>,
     pub(crate) storage_contract_ids:
@@ -319,6 +320,7 @@ impl RpcServer {
         let rate_limiter = build_rate_limiter(&settings);
         Self {
             system,
+            preflight_timeouts: Default::default(),
             version_lists: OnceLock::new(),
             storage_contract_id: RwLock::new(None),
             storage_contract_ids: RwLock::new(None),
