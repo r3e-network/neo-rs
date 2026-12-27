@@ -381,16 +381,23 @@ fn import_acc_stream_inner(
         });
     }
 
+    // A non-empty archive must include the next required height or start
+    // earlier. Reject a declared gap even when the first record is beyond
+    // the stop height, before either replay path tries to read that record.
+    let next_height = current_height.saturating_add(1);
+    if declared_count != 0 && declared_start > next_height {
+        bail!("import sequence gap: expected block {next_height}, got {declared_start}");
+    }
+
     let mut size_buf = [0u8; 4];
     let mut payload = Vec::<u8>::new();
     let progress_interval = import_progress_interval_from_env();
     let progress_heartbeat_secs = import_progress_heartbeat_secs_from_env();
     let flush_interval = import_flush_interval_from_env();
 
-    // Empty-block batching is opt-in: `NEO_IMPORT_EMPTY_BATCH_SIZE` defaults to
-    // zero, which keeps the historical one-block-per-call path. A configured
-    // size above what the persistence layer accepts is clamped rather than
-    // ignored, so the effective value is always reported.
+    // Local and downloaded ACC packages share a production batch size.
+    // Operators can request single-block writes with 0 or 1. Clamp large
+    // values to the persistence limit and log the effective size.
     let (configured_empty_batch_size, empty_batch_cap_clamped) = clamp_empty_batch_size(
         import_empty_batch_size_from_env_or(default_empty_batch_size),
     );
@@ -415,6 +422,30 @@ fn import_acc_stream_inner(
     // Run state. `imported` counts accepted blocks only, and `run` owns every
     // frontier so a failed unit can never advance the imported count.
     let mut run = ImportRun::new(system, storage_path, started_at, policy, stop_height)?;
+
+    // Validate and seek before opening import sessions or switching write
+    // modes. An invalid index must leave the node ready for a retry.
+    let first_item = if !is_zip
+        && let Some(resume) =
+            indexed_resume_position(path, declared_start, declared_count, current_height)?
+    {
+        reader
+            .seek_start(resume.offset)
+            .context("failed to seek ACC import to the persisted height")?;
+        run.skipped = resume.skipped;
+        info!(
+            target: "neo",
+            resume_height = next_height,
+            first_item = resume.first_item,
+            skipped = run.skipped,
+            offset = resume.offset,
+            seek_elapsed_ms = started_at.elapsed().as_millis(),
+            "acc import offset seek completed"
+        );
+        resume.first_item
+    } else {
+        0
+    };
 
     // ApplicationLogs batching session. Opening it switches the service from one
     // commit per block to one commit per checkpoint: every finished unit only
@@ -525,28 +556,6 @@ fn import_acc_stream_inner(
     let fast_path_start = stats.fast_path_snapshot();
     let parallel_start = stats.parallel_snapshot();
     let profile_start = stats.profile_snapshot();
-
-    let first_item = if !is_zip
-        && let Some(resume) =
-            indexed_resume_position(path, declared_start, declared_count, current_height)?
-    {
-        reader
-            .seek_start(resume.offset)
-            .context("failed to seek ACC import to the persisted height")?;
-        run.skipped = resume.skipped;
-        info!(
-            target: "neo",
-            resume_height = current_height.saturating_add(1),
-            first_item = resume.first_item,
-            skipped = run.skipped,
-            offset = resume.offset,
-            seek_elapsed_ms = started_at.elapsed().as_millis(),
-            "acc import offset seek completed"
-        );
-        resume.first_item
-    } else {
-        0
-    };
 
     // Replays the archive. `skipped` counts archive records that were already
     // persisted before this run; those never reach `counters`, so a resumed
@@ -772,7 +781,7 @@ fn import_acc_stream_inner(
     // Finish or abort dual-lane parallel feature replay BEFORE restoring write
     // modes and running the final checkpoint, so all workers release their MVCC
     // snapshot pins and all handlers/state_reads flags are restored cleanly.
-    let loop_result = match loop_result {
+    let mut loop_result = match loop_result {
         Ok(()) => {
             if let Some(replay) = run.parallel_replay.take() {
                 replay.finish(run.current_height)
@@ -800,12 +809,23 @@ fn import_acc_stream_inner(
     if let Ok(Some(tracker)) =
         system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
     {
-        if !parallel_replay_active && let Err(err) = tracker.end_batch_session() {
-            warn!(
-                target: "neo",
-                error = %err,
-                "failed to commit batched token tracker writes at end of .acc import"
-            );
+        if !parallel_replay_active
+            && let Err(err) =
+                tracker.end_batch_session_at(run.current_height, run.last_accepted_hash)
+        {
+            // The final checkpoint cannot replay an already consumed batch.
+            // Preserve any earlier archive error and always restore write mode.
+            if loop_result.is_err() {
+                warn!(
+                    target: "neo",
+                    error = %err,
+                    "failed to commit token tracker writes after an import error"
+                );
+            } else {
+                loop_result =
+                    Err(anyhow::Error::msg(err)
+                        .context("token-tracker batch commit failed (final)"));
+            }
         }
         tracker.store().disable_fast_sync_mode();
     }
@@ -1050,13 +1070,7 @@ fn import_acc_stream_inner(
         if let Ok(Some(tracker)) =
             system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
         {
-            if !parallel_replay_active && let Err(err) = tracker.end_batch_session() {
-                warn!(
-                    target: "neo",
-                    error = %err,
-                    "failed to flush batched token tracker writes after an import error"
-                );
-            }
+            // The serial session ended above. Flush only committed rows.
             tracker.flush();
         }
         if initial_state_reads_enabled {

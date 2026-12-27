@@ -65,9 +65,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Download progress log interval.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
-/// Empty-block write-back batching used for package imports unless the
-/// operator set `NEO_IMPORT_EMPTY_BATCH_SIZE` themselves.
-const FAST_SYNC_EMPTY_BATCH_SIZE: usize = 2048;
 /// Read chunk for streaming MD5 over large package files.
 const MD5_CHUNK: usize = 4 * 1024 * 1024;
 /// Maximum downloadable package size (64 GiB, covering compressed and raw `.acc`).
@@ -587,13 +584,8 @@ pub(crate) async fn run_ngd_fast_sync(
             handlers.set_state_root_enabled(false);
             let _ = handlers.shutdown_async_pipeline(Duration::from_secs(30));
         }
-        let summary = crate::sync::import_acc::import_acc_file_with_default_empty_batch(
-            system,
-            &package_path,
-            storage_path,
-            FAST_SYNC_EMPTY_BATCH_SIZE,
-        )
-        .context("fast sync: failed to import the data package")?;
+        let summary = crate::sync::import_acc::import_acc_file(system, &package_path, storage_path)
+            .context("fast sync: failed to import the data package")?;
         crate::startup::log_acc_import_summary(&summary);
         info!(
             target: "neo::fast_sync",

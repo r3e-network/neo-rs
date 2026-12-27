@@ -481,6 +481,46 @@ fn worker_loop(
     }
 }
 
+/// Recover missing genesis indexes on an existing height-zero ledger. Execute
+/// the canonical block on an empty overlay, never against the post-genesis
+/// ledger. Just like a normal replay, build all deltas before publishing.
+pub(crate) fn replay_genesis_indexes(
+    system: &Arc<NeoSystem>,
+    logs: Option<&ApplicationLogsService>,
+    tracker: Option<&TokensTrackerService>,
+) -> Result<()> {
+    let block = system.genesis_block();
+    let hash = block.hash();
+    let result = execute_replay_job(
+        system,
+        logs,
+        tracker.map(TokensTrackerService::settings),
+        false,
+        0,
+        0,
+        ReplayJob {
+            range_idx: 0,
+            start_height: 0,
+            end_height: 0,
+            end_hash: hash,
+            base_snapshot: neo_storage::persistence::providers::MemoryStore::new()
+                .try_snapshot()?,
+            blocks: vec![block],
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    if let Some(logs) = logs {
+        logs.commit_external_batch(result.log_records, (0, hash))
+            .map_err(anyhow::Error::msg)?;
+    }
+    if let Some(tracker) = tracker {
+        tracker
+            .commit_external_range(result.tracker_deltas, Some(0), 0, Some(hash))
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
 fn execute_replay_job(
     system: &Arc<NeoSystem>,
     logs_service: Option<&ApplicationLogsService>,
@@ -634,8 +674,12 @@ fn committer_loop(
                 return;
             }
             if let Some(tracker) = tracker_service.as_ref()
-                && let Err(err) =
-                    tracker.commit_external_deltas_at(res.tracker_deltas, res.end_height)
+                && let Err(err) = tracker.commit_external_range(
+                    res.tracker_deltas,
+                    Some(res.start_height),
+                    res.end_height,
+                    Some(res.end_hash),
+                )
             {
                 shared.record_error(format!(
                     "tokens tracker commit failed for range {}..={}: {err}",

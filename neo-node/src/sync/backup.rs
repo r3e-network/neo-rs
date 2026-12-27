@@ -64,11 +64,10 @@ pub(crate) struct BackupReport {
 
 /// Copies every open store of `system` into the new directory `target`.
 ///
-/// `target` must not exist. The node stays online: each store is flushed to
-/// the point RocksDB reports as durable and then checkpointed, one after
-/// another, so a later store can contain writes the primary store does not.
-/// The derived stores are indexes the node rebuilds from the chain, which
-/// makes that skew harmless. On failure `target` is removed, unless the store
+/// `target` must not exist. Each provider flushes and checkpoints one store
+/// at a time. A live index can include writes beyond the primary snapshot.
+/// Verify the restored tips before serving traffic from indexed roles.
+/// On failure `target` is removed, unless the store
 /// copies succeeded and only the manifest could not be written; such a
 /// directory is reported and left for the operator, because a copy that
 /// crossed filesystems can take hours.

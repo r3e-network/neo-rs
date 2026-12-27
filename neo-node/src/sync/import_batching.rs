@@ -28,7 +28,7 @@ pub(crate) const DEFAULT_IMPORT_FLUSH_INTERVAL: u64 = 1_000_000;
 
 /// Numbers that decide when decoded transaction-free blocks are persisted.
 ///
-/// `empty_batch_cap` mirrors `NEO_IMPORT_EMPTY_BATCH_SIZE`: `0` (the default)
+/// `empty_batch_cap` mirrors `NEO_IMPORT_EMPTY_BATCH_SIZE`: `0` or `1`
 /// keeps the historical one-block-per-call path, and only a cap of two or more
 /// enables coalescing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

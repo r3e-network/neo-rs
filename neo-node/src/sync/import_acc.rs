@@ -7,9 +7,8 @@
 //!   - `u32` block byte length
 //!   - serialized `Block` payload bytes
 
-use self::{
-    env::import_stop_height_from_env, session::import_acc_file_until_with_default_empty_batch,
-};
+pub(crate) use self::env::import_stop_height_from_env;
+use self::session::import_acc_file_until_with_default_empty_batch;
 use anyhow::Result;
 use neo_system::NeoSystem;
 use std::{path::Path, sync::Arc};
@@ -40,22 +39,7 @@ pub(crate) fn import_acc_file(
         system,
         path,
         storage_path,
-        import_stop_height_from_env(),
+        import_stop_height_from_env()?,
         DEFAULT_ACC_BATCH_SIZE,
-    )
-}
-
-pub(crate) fn import_acc_file_with_default_empty_batch(
-    system: &Arc<NeoSystem>,
-    path: &Path,
-    storage_path: Option<&str>,
-    default_empty_batch_size: usize,
-) -> Result<ImportSummary> {
-    import_acc_file_until_with_default_empty_batch(
-        system,
-        path,
-        storage_path,
-        import_stop_height_from_env(),
-        default_empty_batch_size,
     )
 }

@@ -117,8 +117,15 @@ pub(super) fn indexed_resume_position(
     }))
 }
 
-pub(super) fn import_stop_height_from_env() -> Option<u32> {
-    crate::env::parse("NEO_IMPORT_STOP_HEIGHT")
+/// An explicit but invalid ceiling must never start an unlimited import.
+pub(crate) fn import_stop_height_from_env() -> Result<Option<u32>> {
+    const NAME: &str = "NEO_IMPORT_STOP_HEIGHT";
+    if !crate::env::is_set(NAME) {
+        return Ok(None);
+    }
+    crate::env::parse::<u32>(NAME)
+        .map(Some)
+        .context("NEO_IMPORT_STOP_HEIGHT must be an unsigned 32-bit decimal height")
 }
 
 /// Reads `name` as a positive integer; an absent, unparsable or zero value
@@ -139,8 +146,8 @@ pub(super) fn import_progress_heartbeat_secs_from_env() -> u64 {
 
 /// Returns how many consecutive transaction-free blocks one write-back carries.
 ///
-/// `0` and `1` both mean "persist every block on its own", which is the
-/// historical behaviour and the default. A value of two or more coalesces runs
+/// `0` and `1` both mean "persist every block on its own".
+/// A value of two or more coalesces runs
 /// of that length; anything above what the persistence layer accepts is clamped
 /// by [`clamp_empty_batch_size`] before it reaches a write-back.
 pub(super) fn import_empty_batch_size_from_env_or(default: usize) -> usize {
