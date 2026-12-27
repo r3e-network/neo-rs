@@ -207,6 +207,218 @@ async fn ncsp_v3_rejects_legacy_v1_and_v2_version_headers() {
     src.shutdown().await.expect("shutdown src");
 }
 
+#[test]
+fn ncsp_v3_anchor_window_includes_tip_without_wrapping() {
+    use super::state_snapshot::bootstrap::anchor_window_start;
+    for tip in [1, 2, 3, u32::MAX - 1, u32::MAX] {
+        assert_eq!(anchor_window_start(tip, 1, None).unwrap(), tip);
+        assert_eq!(
+            anchor_window_start(tip, 2, None).unwrap(),
+            tip.saturating_sub(1).max(1)
+        );
+        assert!(anchor_window_start(tip, 2, Some(1)).is_err());
+    }
+}
+
+#[test]
+fn ncsp_v3_window_vm_states_follow_configured_huyao_at_each_height() {
+    use super::format::{CutoffManifest, EpochRootAnchor};
+    use super::state_snapshot::bootstrap::verify_window;
+    use neo_protocol::Hardfork;
+    use neo_vm::VmState;
+
+    let (mut settings, key, bft) = make_single_validator_settings();
+    settings.hardforks.insert(Hardfork::HfHuyao, 2);
+    let genesis = make_empty_block(UInt256::zero(), 0, 123, bft);
+    for height in 1..=3 {
+        let tip = make_nop_tx_block(
+            genesis.hash(),
+            height,
+            124,
+            bft,
+            bft,
+            settings.network,
+            &key,
+        );
+        let manifest = CutoffManifest {
+            genesis_hash: genesis.hash(),
+            cutoff_height: height,
+            cutoff_header: tip.header.clone(),
+            state_root: EpochRootAnchor {
+                height,
+                root_hash: UInt256::zero(),
+                witness: None,
+            },
+            anchor_window_start: height,
+            window_prev_hash: genesis.hash(),
+        };
+        for byte in [0, 1, 2, 3, 4, 255] {
+            let blocks = [(genesis.clone(), vec![]), (tip.clone(), vec![byte])];
+            let valid = if height == 1 {
+                byte == VmState::NONE.to_byte()
+            } else {
+                matches!(byte, 1 | 2)
+            };
+            assert_eq!(
+                verify_window(&manifest, &blocks, &settings).is_ok(),
+                valid,
+                "height {height} VM state {byte}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ncsp_v3_anchor_headers_follow_the_live_unsigned_rules() {
+    use super::format::{CutoffManifest, EpochRootAnchor};
+    use super::state_snapshot::bootstrap::verify_window;
+    let (settings, _, bft) = make_single_validator_settings();
+    let genesis = make_empty_block(UInt256::zero(), 0, 123, bft);
+    let mut first = make_empty_block(genesis.hash(), 1, 124, bft);
+    first.header.set_version(1);
+    let check = |height, ts, version, primary| {
+        let mut tip = make_empty_block(first.hash(), height, ts, bft);
+        tip.header.set_version(version);
+        tip.header.set_primary_index(primary);
+        let manifest = CutoffManifest {
+            genesis_hash: genesis.hash(),
+            cutoff_height: height,
+            cutoff_header: tip.header.clone(),
+            state_root: EpochRootAnchor {
+                height,
+                root_hash: UInt256::zero(),
+                witness: None,
+            },
+            anchor_window_start: 1,
+            window_prev_hash: genesis.hash(),
+        };
+        let blocks = [
+            (genesis.clone(), vec![]),
+            (first.clone(), vec![]),
+            (tip, vec![]),
+        ];
+        verify_window(&manifest, &blocks, &settings)
+    };
+    check(2, 125, 1, 0).unwrap();
+    assert!(check(2, 125, 0, 0).is_err(), "version rollback");
+    assert!(check(2, 125, 2, 0).is_err(), "unknown version");
+    assert!(check(3, 125, 1, 0).is_err(), "height gap");
+    assert!(check(2, 124, 1, 0).is_err(), "equal timestamp");
+    assert!(
+        check(2, 125, 1, 1).is_err(),
+        "primary outside validator set"
+    );
+}
+
+#[tokio::test]
+async fn ncsp_v3_restores_script_omission_and_resumes_v1_header_verification() {
+    use neo_execution::ledger::{HEADER_VERIFY_GAS, verify_header_witness_v1};
+
+    isolate_ncsp_trust_env();
+    let (mut settings, key, bft) = make_single_validator_settings();
+    settings.max_traceable_blocks = 6;
+    let previous_key = KeyPair::from_private_key(&[0x22; 32]).expect("previous key");
+    let previous_bft =
+        NativeHelpers::get_bft_address(&[previous_key.get_public_key_point().unwrap()]);
+    for rotate in [false, true] {
+        let src = make_test_system(settings.clone());
+        let genesis = src.genesis_block();
+        let mut prev = genesis.hash();
+        let make_next = |height, prev| {
+            let timestamp = genesis.header.timestamp() + u64::from(height) * 15_000;
+            // In the rotation case the outgoing set signs 2..=4. The post-state
+            // at 4 already contains the incoming set, which signs from 5.
+            let next = if rotate && height < 4 {
+                previous_bft
+            } else {
+                bft
+            };
+            let signer = if rotate && (2..=4).contains(&height) {
+                &previous_key
+            } else {
+                &key
+            };
+            let mut block = make_empty_block(prev, height, timestamp, next);
+            if height >= 2 {
+                block.header.set_version(1);
+            }
+            block.header.witness = sign_header_witness(&block.header, settings.network, signer);
+            if height > 2 && !(rotate && height == 5) {
+                block.header.witness.set_verification_script(Vec::new());
+            }
+            block
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("v1.ncsp");
+        let ledger = LedgerContract::new();
+        for h in 1..=9 {
+            let block = make_next(h, prev);
+            prev = block.hash();
+            src.persist_block(block.clone()).expect("persist block");
+            let check = if rotate {
+                matches!(h, 4..=6)
+            } else {
+                matches!(h, 2 | 3 | 6 | 9)
+            };
+            if !check {
+                continue;
+            }
+            export_ncsp_v3(
+                src.store().as_ref(),
+                src.store().as_ref(),
+                None,
+                &settings,
+                ExportNcspV3Options {
+                    cutoff_height: h,
+                    tip_height: h,
+                    traceable_window: None,
+                    zstd_level: 3,
+                    token_holder_hints: Vec::new(),
+                },
+                &path,
+            )
+            .expect("export v1 cutoff");
+            let dst = make_test_system(settings.clone());
+            import_ncsp_file(&dst, &path).expect("import v1 cutoff");
+            let cache = dst.store_cache();
+            let restored = ledger.get_trimmed_block(&cache, &prev).unwrap().unwrap();
+            let scripted = ledger.get_last_header_with_script(&cache).unwrap().unwrap();
+            // At 9 the first three blocks are clipped. The signer of block 4
+            // is unknown, so the verified script can only be placed back to 5.
+            let carrier = if h == 9 || (rotate && h >= 5) { 5 } else { 2 };
+            let signer = if rotate && h == 4 {
+                &previous_key
+            } else {
+                &key
+            };
+            let expected = sign_header_witness(&block.header, settings.network, signer);
+            assert_eq!(
+                scripted.witness.verification_script(),
+                expected.verification_script()
+            );
+            assert_eq!(
+                scripted.index(),
+                carrier,
+                "last scripted height at cutoff {h}"
+            );
+            assert_eq!(restored.header.witness, block.header.witness, "cutoff {h}");
+            let verifies = |header| {
+                verify_header_witness_v1(
+                    header,
+                    &settings,
+                    cache.data_cache(),
+                    None,
+                    HEADER_VERIFY_GAS,
+                )
+            };
+            assert!(verifies(&restored.header), "restored cutoff {h}");
+            assert!(verifies(&make_next(h + 1, prev).header), "after cutoff {h}");
+            dst.shutdown().await.expect("shutdown imported system");
+        }
+        src.shutdown().await.expect("shutdown source");
+    }
+}
+
 #[tokio::test]
 async fn ncsp_v3_single_store_roundtrip_keeps_traceable_ledger_and_rejects_tampering() {
     isolate_ncsp_trust_env();
@@ -337,6 +549,65 @@ async fn ncsp_v3_single_store_roundtrip_keeps_traceable_ledger_and_rejects_tampe
             .expect("block 45")
             .is_some()
     );
+
+    // Hash-only ledger rows must survive a second export and answer height
+    // and status queries even though block 10 and the full payload were pruned.
+    let reexport = tmp.path().join("second-generation.ncsp");
+    let second_report = export_ncsp_v3(
+        dst.store().as_ref(),
+        dst.store().as_ref(),
+        None,
+        &settings,
+        ExportNcspV3Options {
+            cutoff_height: 60,
+            tip_height: 60,
+            traceable_window: None,
+            zstd_level: 3,
+            token_holder_hints: Vec::new(),
+        },
+        &reexport,
+    )
+    .expect("re-export compact ledger");
+    let second = make_test_system(settings.clone());
+    import_ncsp_file(&second, &reexport).expect("import second generation");
+    let retained = ledger
+        .contains_transaction(&second.store_cache(), &tx10)
+        .unwrap();
+    {
+        use neo_rpc_server::{RpcHandler, RpcServer, RpcServerBlockchain};
+        use serde_json::json;
+        let rpc = RpcServer::new(dst.clone(), Default::default());
+        let handlers = RpcServerBlockchain::register_handlers();
+        let query = |method| {
+            RpcHandler::find(&handlers, method).unwrap().callback()(
+                &rpc,
+                &[json!(tx10.to_string())],
+            )
+        };
+        let height = query("gettransactionheight").ok();
+        let status = query("experimental_gettransactionstatus").unwrap();
+        assert_eq!(
+            (retained, height, &status["status"]),
+            (true, Some(json!(10)), &json!("confirmed"))
+        );
+        assert_eq!(status["blockindex"], 10);
+        assert_eq!(status["confirmations"], 51);
+        assert_eq!(status["transaction_available"], false);
+        for field in [
+            "sender",
+            "valid_until_block",
+            "system_fee",
+            "network_fee",
+            "vmstate",
+        ] {
+            assert!(status.get(field).is_some_and(serde_json::Value::is_null));
+        }
+    }
+    assert_eq!(
+        second_report.cutoff_ledger_records,
+        report.cutoff_ledger_records
+    );
+    second.shutdown().await.expect("shutdown second generation");
 
     let ledger_ctx = Arc::new(neo_execution::ledger::LedgerContext::new());
     let header_cache = Arc::new(neo_execution::ledger::HeaderCache::new());
@@ -830,7 +1101,32 @@ async fn ncsp_v3_preserves_and_persists_validated_state_root_witness() {
     assert_eq!(manifest.tip_state_root.root_hash, signed_root.root_hash);
 
     let dst = make_test_system(settings.clone());
+    let (logs, tracker, logs_store, _) = attach_stateful_plugins(&dst, None, None);
     import_ncsp_file(&dst, &pkg).expect("import witnessed v3");
+    assert!(
+        tracker
+            .try_persisted_checkpoint()
+            .unwrap()
+            .unwrap()
+            .verifies(settings.network, 60, prev)
+    );
+    // No blocks were replayed. A restart can recognize this verified boundary
+    // without attributing any execution or a new log cursor to the cutoff.
+    let reopened = neo_rpc_server::application_logs::ApplicationLogsService::try_new(
+        logs.settings().clone(),
+        logs_store,
+    )
+    .unwrap();
+    let anchor = reopened.inspect_tip(60, &prev, &[]).unwrap();
+    assert!(anchor.unexecuted_anchor);
+    assert!(anchor.watermark.is_none());
+    assert!(reopened.get_block_log(&prev).is_none());
+    assert!(reopened.last_indexed_height().is_none());
+    crate::keystore::watermark_reconcile::check_required_indexes(
+        &dst,
+        Some(crate::config::NodeRole::Exchange),
+    )
+    .expect("a zero-tail snapshot can continue at the next executed block");
     let dst_validated =
         neo_system::state_service::commit_handlers::read_validated_state_root_record(
             &dst.store_cache(),
@@ -923,6 +1219,16 @@ fn attach_stateful_plugins(
         .expect("register TokensTrackerService");
 
     (logs_service, tracker_service, logs_store, tracker_store)
+}
+
+fn reconcile_balance(system: &Arc<NeoSystem>, account: UInt160) -> serde_json::Value {
+    use neo_rpc_server::{RpcHandler, RpcServer, RpcServerTokensTracker};
+    let rpc = RpcServer::new(system.clone(), Default::default());
+    let handlers = RpcServerTokensTracker::register_handlers();
+    RpcHandler::find(&handlers, "experimental_getbatchnep17balances")
+        .unwrap()
+        .callback()(&rpc, &[serde_json::json!([account.to_string()])])
+    .unwrap()
 }
 
 fn make_gas_transfer_block(
@@ -1154,7 +1460,7 @@ async fn ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_sta
     // Import into a fresh stateful node with ApplicationLogs (window=15) + TokensTracker (cap=5/acct).
     let dst = make_test_system(settings.clone());
     seed_genesis_state_validator(&dst, &signing_key);
-    let (_dst_logs_svc, _dst_tracker_svc, dst_logs_store, dst_tracker_store) =
+    let (dst_logs_svc, dst_tracker_svc, dst_logs_store, dst_tracker_store) =
         attach_stateful_plugins(&dst, Some(15), Some(5));
 
     let summary = import_ncsp_file(&dst, &pkg).expect("import NCSP v3");
@@ -1163,6 +1469,32 @@ async fn ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_sta
     assert!(summary.tip_witness_verified);
     assert_eq!(summary.traceable_tx_blocks, 7);
     assert_eq!(summary.traceable_empty_blocks_folded, 8);
+    let cutoff_hash = blocks[14].hash();
+    assert_eq!(
+        reconcile_balance(&dst, recipient)["ncsp_balance_seed"],
+        serde_json::json!({
+            "cutoff_height": 15, "cutoff_hash": cutoff_hash.to_string(),
+            "holder_hints": 1, "nep17_verified_rows": 0,
+        })
+    );
+    assert!(
+        dst_tracker_svc
+            .try_persisted_checkpoint()
+            .unwrap()
+            .unwrap()
+            .verifies(settings.network, 30, blocks[29].hash())
+    );
+    assert!(
+        !dst_logs_svc
+            .inspect_tip(15, &cutoff_hash, &[])
+            .unwrap()
+            .unexecuted_anchor
+    );
+    crate::keystore::watermark_reconcile::check_required_indexes(
+        &dst,
+        Some(crate::config::NodeRole::Archive),
+    )
+    .expect("the replayed NCSP tail must include the ledger tip");
 
     // 1. StateRoot(30) & validated witness parity.
     let dst_root = read_state_root_record(&dst.store_cache(), 30)
@@ -1255,6 +1587,54 @@ async fn ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_sta
     );
     assert_eq!(dst_rec_xfers.len(), 5);
     assert_eq!(dst_rec_xfers, tip_rec_xfers);
+
+    // A crash after tail replay but before clearing the sentinel may be retried
+    // with just the original cutoff. No logs or transfers from that tail survive.
+    drop((dst_logs_snap, dst_t_snap));
+    let tx = blocks.last().unwrap().transactions[0].hash();
+    assert!(dst_logs_svc.get_transaction_log(&tx).is_some());
+    assert_eq!(dst_tracker_svc.last_indexed_height(), Some(30));
+    let retry = tmp.path().join("cutoff-only.ncsp");
+    export_ncsp_v3(
+        cutoff_sys.store().as_ref(),
+        cutoff_sys.store().as_ref(),
+        None,
+        &settings,
+        ExportNcspV3Options {
+            cutoff_height: 15,
+            tip_height: 15,
+            traceable_window: None,
+            zstd_level: 3,
+            token_holder_hints: Vec::new(),
+        },
+        &retry,
+    )
+    .expect("export cutoff-only retry");
+    super::state_snapshot::bootstrap::mark_ncsp_import_in_progress(&dst.store()).unwrap();
+    import_ncsp_file(&dst, &retry).expect("retry interrupted import");
+    assert!(!has_incomplete_ncsp_import(&dst.store()));
+    assert_eq!(dst.current_block_index(), 15);
+    assert!(dst_logs_svc.get_transaction_log(&tx).is_none());
+    assert_eq!(dst_logs_svc.last_indexed_height(), None);
+    assert_eq!(dst_tracker_svc.last_indexed_height(), Some(15));
+    assert_eq!(
+        reconcile_balance(&dst, recipient)["ncsp_balance_seed"],
+        serde_json::json!({
+            "cutoff_height": 15, "cutoff_hash": cutoff_hash.to_string(),
+            "holder_hints": 0, "nep17_verified_rows": 0,
+        })
+    );
+    assert!(
+        dst_tracker_store
+            .snapshot()
+            .seek_limited_bytes(
+                Some(&rec_p),
+                None,
+                neo_storage::persistence::SeekDirection::Forward,
+                1,
+            )
+            .is_empty()
+    );
 
     cutoff_sys.shutdown().await.expect("shutdown cutoff");
     tip_sys.shutdown().await.expect("shutdown tip");
@@ -1490,6 +1870,42 @@ async fn ncsp_v3_section6_zero_trust_neovm_verifies_custom_nep17_and_discards_fa
         snap.try_get_bytes(&fake_key).is_none(),
         "fake zero-balance holder hint must be discarded by zero-trust NeoVM verification"
     );
+    drop(snap);
+    let seeded = reconcile_balance(&dst, alice);
+    assert_eq!(seeded["ncsp_balance_seed"]["holder_hints"], 2);
+    assert_eq!(seeded["ncsp_balance_seed"]["nep17_verified_rows"], 1);
+
+    // The same authenticated blocks without hints still leave Alice's 777
+    // tokens outside this index. A complete row scan cannot detect that gap.
+    let no_hints = tmp.path().join("without_hints.v3.ncsp");
+    export_ncsp_v3(
+        cutoff_sys.store().as_ref(),
+        tip_sys.store().as_ref(),
+        None,
+        &settings,
+        ExportNcspV3Options {
+            cutoff_height: 3,
+            tip_height: 6,
+            traceable_window: None,
+            zstd_level: 3,
+            token_holder_hints: Vec::new(),
+        },
+        &no_hints,
+    )
+    .unwrap();
+    let sparse = make_test_system(settings.clone());
+    seed_genesis_state_validator(&sparse, &signing_key);
+    attach_stateful_plugins(&sparse, None, Some(10));
+    import_ncsp_file(&sparse, &no_hints).unwrap();
+    let missing = reconcile_balance(&sparse, alice);
+    assert_eq!(missing["blockhash"], seeded["blockhash"]);
+    assert_eq!(missing["height_consistent"], true);
+    assert_eq!(missing["tracker_binding_verified"], true);
+    assert_eq!(missing["accounts"][0]["balances_complete"], true);
+    assert_eq!(missing["accounts"][0]["balance"], serde_json::json!([]));
+    assert_eq!(missing["ncsp_balance_seed"]["holder_hints"], 0);
+    assert_eq!(missing["ncsp_balance_seed"]["nep17_verified_rows"], 0);
+    sparse.shutdown().await.unwrap();
 
     cutoff_sys.shutdown().await.expect("shutdown cutoff");
     tip_sys.shutdown().await.expect("shutdown tip");
@@ -1558,6 +1974,7 @@ async fn ncsp_v3_rejects_tampered_tip_state_root_and_tampered_tail_block() {
     }
     let dst1 = make_test_system(settings.clone());
     seed_genesis_state_validator(&dst1, &signing_key);
+    let (_, tracker, _, _) = attach_stateful_plugins(&dst1, None, None);
     let err1 =
         import_ncsp_file(&dst1, &bad_root_pkg).expect_err("tampered tip_state_root must fail");
     assert!(
@@ -1574,6 +1991,12 @@ async fn ncsp_v3_rejects_tampered_tip_state_root_and_tampered_tail_block() {
         !has_incomplete_ncsp_import(&dst1.store()),
         "rollback after Phase 4 rejection must clear the in-progress sentinel once wiped"
     );
+    // Rollback clears both markers and then executes genesis through the
+    // normal callbacks. Only the freshly committed genesis can remain.
+    let restored = tracker.try_persisted_checkpoint().unwrap().unwrap();
+    assert!(restored.verifies(settings.network, 0, dst1.genesis_block().hash()));
+    assert_eq!(tracker.last_indexed_height(), Some(0));
+    assert!(reconcile_balance(&dst1, UInt160::zero())["ncsp_balance_seed"].is_null());
 
     // 2. Flip a byte near the end inside a Section 7 tail frame -> SHA-256 tag / hash chain MUST reject!
     let bad_tail_pkg = tmp.path().join("bad_tail.v3.ncsp");

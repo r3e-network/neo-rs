@@ -20,7 +20,6 @@ use neo_protocol::payloads::Header;
 use neo_protocol::payloads::block::Block;
 use neo_protocol::witness::Witness;
 use neo_rpc_server::application_logs::{ApplicationLogsService, PersistenceUnitOutcome};
-use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider};
 use neo_storage::persistence::read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 use neo_storage::persistence::store::OnNewSnapshotDelegate;
 use neo_storage::persistence::write_store::WriteStore;
@@ -36,6 +35,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_after_a_batched_import_skips_every_persisted_height() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -76,6 +76,172 @@ async fn resume_after_a_batched_import_skips_every_persisted_height() {
         first_logs, second_logs,
         "a resumed import must not add application logs"
     );
+}
+
+#[cfg(feature = "mdbx")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exchange_recovery_detects_missing_commits_after_mdbx_reopen() {
+    use crate::config::NodeRole;
+    use crate::keystore::watermark_reconcile::{
+        CursorStatus, check_required_indexes, log_startup_watermarks,
+    };
+
+    for lag in [1, 3] {
+        let root = tempfile::tempdir().unwrap();
+        let node = TestNode::open(root.path());
+        let tip = 1 + lag;
+        let blocks = signed_empty_chain(
+            &node.validator,
+            node.network,
+            node.consensus,
+            tip,
+            node.tip_hash(),
+        );
+        let acc = root.path().join("chain.0.acc");
+        write_archive(&acc, 1, &blocks);
+        node.import(&acc, Some(1), test_policy(2, 10_000)).unwrap();
+        let indexed = node.tip_hash();
+        assert_eq!(node.logs.watermark(), Some((1, indexed)));
+
+        // Model an interruption between the two store commits without killing
+        // a process. The ledger is durable and only the log writes are lost.
+        assert_eq!(
+            node.logs.begin_persistence_unit(),
+            PersistenceUnitOutcome::Started
+        );
+        for block in &blocks[1..] {
+            node.system.persist_block(block.clone()).unwrap();
+        }
+        node.chain_store.try_flush_durable().unwrap();
+        assert!(matches!(
+            node.logs.abort_persistence_unit(),
+            PersistenceUnitOutcome::Aborted { .. }
+        ));
+        let validator = node.validator.clone();
+        node.close().await;
+
+        let reopened = TestNode::open_with_logs_store(root.path(), validator, |s| s);
+        let report = log_startup_watermarks(&reopened.system, Some(&reopened.logs));
+        assert_eq!(report.ledger_tip, tip);
+        let logs = report
+            .entries
+            .iter()
+            .find(|e| e.name == "ApplicationLogs")
+            .unwrap();
+        assert_eq!(logs.status, CursorStatus::Behind { lag });
+        assert_eq!(reopened.logs.watermark(), Some((1, indexed)));
+        for role in [NodeRole::Exchange, NodeRole::Archive] {
+            let error = check_required_indexes(&reopened.system, Some(role)).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("ApplicationLogs"), "{message}");
+            assert!(message.contains("Restore matching stores"), "{message}");
+            assert!(message.contains("skips existing blocks"), "{message}");
+        }
+        assert_eq!(reopened.logs.watermark(), Some((1, indexed)));
+        // Standalone tools and roles with optional indexes keep the historical
+        // resume behavior. It cannot recover a gap in the committed prefix.
+        check_required_indexes(&reopened.system, None).unwrap();
+        check_required_indexes(&reopened.system, Some(NodeRole::Rpc)).unwrap();
+        let resumed = reopened.import(&acc, None, test_policy(2, 10_000)).unwrap();
+        assert_eq!(resumed.imported, 0);
+        assert_eq!(resumed.skipped, u64::from(tip));
+        let next = signed_empty_block(
+            &reopened.validator,
+            reopened.network,
+            reopened.consensus,
+            tip + 1,
+            reopened.tip_hash(),
+        );
+        reopened.system.persist_block(next).unwrap();
+        for block in &blocks[1..] {
+            assert!(reopened.logs.get_block_log(&block.hash()).is_none());
+        }
+        assert_eq!(
+            reopened.logs.watermark(),
+            Some((tip + 1, reopened.tip_hash()))
+        );
+        reopened.close().await;
+    }
+}
+
+#[cfg(feature = "mdbx")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exchange_recovery_rejects_a_conflicting_cursor_even_with_a_readable_block() {
+    use crate::config::NodeRole;
+    use crate::keystore::watermark_reconcile::check_required_indexes;
+
+    let root = tempfile::tempdir().unwrap();
+    let node = TestNode::open(root.path());
+    check_required_indexes(&node.system, Some(NodeRole::Exchange)).unwrap();
+    let block = signed_empty_block(
+        &node.validator,
+        node.network,
+        node.consensus,
+        1,
+        node.tip_hash(),
+    );
+    let tip = block.hash();
+    let records = node.logs.encode_block_logs(&block, &[]).unwrap();
+    node.system.persist_block(block).unwrap();
+    for cursor in [(1, hash_of(0xab)), (2, tip)] {
+        node.logs
+            .commit_external_batch(records.clone(), cursor)
+            .unwrap();
+        node.logs.try_flush_durable().unwrap();
+        assert!(node.logs.get_block_log(&tip).is_some());
+        let err = check_required_indexes(&node.system, Some(NodeRole::Archive)).unwrap_err();
+        assert!(format!("{err:#}").contains("Stored log cursor"), "{err:#}");
+        assert_eq!(node.logs.watermark(), Some(cursor));
+    }
+    node.close().await;
+}
+
+#[cfg(feature = "mdbx")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exchange_recovery_rejects_an_unopenable_logs_store() {
+    use crate::config::{ApplicationLogsSection, NodeConfig, NodeRole};
+    use crate::startup::services::maybe_enable_application_logs;
+
+    let root = tempfile::tempdir().unwrap();
+    let chain = root.path().join("chain");
+    let blocked = root.path().join("application-logs");
+    std::fs::write(&blocked, b"regular file").unwrap();
+    let provider = MdbxStoreProvider::from_storage_config(StorageConfig {
+        path: chain.clone(),
+        ..Default::default()
+    });
+    let settings = neo_protocol::ProtocolSettings::testnet();
+    let system = NeoSystem::new_with_state_service_deferring_genesis(
+        settings.clone(),
+        Some(Arc::new(provider)),
+        Some(chain.to_str().unwrap().to_owned()),
+        None,
+    )
+    .unwrap();
+    let config = NodeConfig {
+        role: Some(NodeRole::Exchange),
+        application_logs: Some(ApplicationLogsSection {
+            enabled: true,
+            path: Some(blocked.to_str().unwrap().to_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let error = maybe_enable_application_logs(&config, &settings, &system).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("failed to open ApplicationLogs store"),
+        "{error:#}"
+    );
+    assert!(
+        system
+            .get_service::<ApplicationLogsService>()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read(blocked).unwrap(), b"regular file");
+    system.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -215,6 +381,7 @@ async fn a_failed_chain_flush_leaves_the_logs_watermark_unmoved() {
 /// The chain store is a real RocksDB, so its own fallible flush succeeds and
 /// the checkpoint really does reach the logs step. That is what makes the
 /// failure evidence about the logs gate rather than about the chain.
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_logs_durable_flush_fails_the_checkpoint() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -285,6 +452,7 @@ async fn a_failed_logs_durable_flush_fails_the_checkpoint() {
 
 /// The checkpoint order is chain flush, logs commit, logs durable flush, then
 /// the watermark, and only then may it be reported successful.
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn checkpoint_promotes_the_logs_watermark_only_after_the_durable_flush() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -348,6 +516,7 @@ async fn checkpoint_promotes_the_logs_watermark_only_after_the_durable_flush() {
 }
 
 /// Ten blocks inside one checkpoint interval cost exactly one logs commit.
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn import_coalesces_application_logs_into_one_commit() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -383,6 +552,7 @@ async fn import_coalesces_application_logs_into_one_commit() {
 
 /// A checkpoint interval inside the archive commits once per interval, never
 /// once per block.
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn periodic_checkpoints_commit_application_logs_once_each() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -404,6 +574,7 @@ async fn periodic_checkpoints_commit_application_logs_once_each() {
     assert_eq!(summary.logs.pending_records, 0);
 }
 
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn acc_importer_rejects_oversized_block_length_before_allocating() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -433,6 +604,7 @@ async fn acc_importer_rejects_oversized_block_length_before_allocating() {
     assert!(!poisoned);
 }
 
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn streaming_acc_zip_batched_import_matches_single_block_acc() {
     let validator = KeyPair::generate().expect("validator keypair");
@@ -474,8 +646,8 @@ async fn streaming_acc_zip_batched_import_matches_single_block_acc() {
     node_zip.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_block() {
+#[cfg(feature = "mdbx")]
+fn write_mixed_archives(node_single: &TestNode, acc_path: &Path, zip_path: &Path) {
     use neo_cryptography::MerkleTree;
     use neo_execution::{GasToken, NativeContract, NeoToken};
     use neo_primitives::WitnessScope;
@@ -558,19 +730,7 @@ async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_blo
         }
     };
 
-    let validator = KeyPair::generate().expect("validator keypair");
-    let root_single = tempfile::tempdir().expect("single tempdir");
-    let root_zip = tempfile::tempdir().expect("zip tempdir");
-    let node_single = TestNode::open_with_logs_store(root_single.path(), validator.clone(), |s| s);
-    let node_zip = TestNode::open_with_logs_store(root_zip.path(), validator.clone(), |s| s);
-
-    node_single
-        .system
-        .set_execution_mode(neo_system::ExecutionMode::Canonical);
-    node_zip
-        .system
-        .set_execution_mode(neo_system::ExecutionMode::Auto);
-
+    let validator = &node_single.validator;
     let alice = UInt160::from_bytes(&[0x11; 20]).expect("alice");
     let bob = UInt160::from_bytes(&[0x22; 20]).expect("bob");
     let gas_hash = GasToken::new().hash();
@@ -584,7 +744,7 @@ async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_blo
             1 | 2 | 5 | 8 => Vec::new(),
             // GasToken.transfer block exercising SimpleTxFastState
             3 | 6 => vec![build_transfer_tx(
-                &validator,
+                validator,
                 node_single.consensus,
                 node_single.network,
                 height * 10,
@@ -595,7 +755,7 @@ async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_blo
             )],
             // NeoToken.transfer block triggering GAS bonus claim + canonical VM handoff
             4 | 7 => vec![build_transfer_tx(
-                &validator,
+                validator,
                 node_single.consensus,
                 node_single.network,
                 height * 10,
@@ -607,7 +767,7 @@ async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_blo
             _ => unreachable!(),
         };
         let block = sign_block(
-            &validator,
+            validator,
             node_single.network,
             node_single.consensus,
             height,
@@ -618,12 +778,10 @@ async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_blo
         blocks.push(block);
     }
 
-    let acc_path = root_single.path().join("mixed.0.acc");
-    let zip_path = root_zip.path().join("mixed.0.acc.zip");
-    write_archive(&acc_path, 1, &blocks);
+    write_archive(acc_path, 1, &blocks);
     {
-        let raw = std::fs::read(&acc_path).expect("read mixed acc");
-        let zip_file = File::create(&zip_path).expect("create mixed zip");
+        let raw = std::fs::read(acc_path).expect("read mixed acc");
+        let zip_file = File::create(zip_path).expect("create mixed zip");
         let mut writer = zip::ZipWriter::new(zip_file);
         writer
             .start_file("mixed.0.acc", zip::write::SimpleFileOptions::default())
@@ -631,6 +789,64 @@ async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_blo
         writer.write_all(&raw).expect("write zip entry");
         writer.finish().expect("finish zip");
     }
+}
+
+#[cfg(feature = "mdbx")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_height_mixed_zip_resumes_after_transaction_and_empty_blocks() {
+    let raw_root = tempfile::tempdir().unwrap();
+    let zip_root = tempfile::tempdir().unwrap();
+    let single = TestNode::open(raw_root.path());
+    single
+        .system
+        .set_execution_mode(neo_system::ExecutionMode::Canonical);
+    let acc = raw_root.path().join("mixed.acc");
+    let zip = zip_root.path().join("mixed.acc.zip");
+    write_mixed_archives(&single, &acc, &zip);
+
+    // H3 transfers GAS, H5 is empty after a NEO transfer. Reopen the ZIP
+    // importer each time and finish the remaining records without a limit.
+    for (previous, limit, height) in [(0, Some(3), 3), (3, Some(5), 5), (5, None, 8)] {
+        let batch =
+            TestNode::open_with_logs_store(zip_root.path(), single.validator.clone(), |s| s);
+        batch
+            .system
+            .set_execution_mode(neo_system::ExecutionMode::Auto);
+        assert_eq!(batch.system.current_block_index(), previous);
+        let raw = single.import(&acc, limit, test_policy(0, 10_000)).unwrap();
+        let resumed = batch.import(&zip, limit, test_policy(4, 10_000)).unwrap();
+        for summary in [raw, resumed] {
+            assert_eq!(summary.final_height, height);
+            assert_eq!(summary.skipped, u64::from(previous));
+            assert_eq!(summary.imported, u64::from(height - previous));
+        }
+        assert_eq!(batch.tip_hash(), single.tip_hash());
+        assert_eq!(batch.chain_dump(), single.chain_dump());
+        assert_eq!(batch.logs_dump(), single.logs_dump());
+        batch.close().await;
+    }
+    single.close().await;
+}
+
+#[cfg(feature = "mdbx")]
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_block() {
+    let validator = KeyPair::generate().expect("validator keypair");
+    let root_single = tempfile::tempdir().expect("single tempdir");
+    let root_zip = tempfile::tempdir().expect("zip tempdir");
+    let node_single = TestNode::open_with_logs_store(root_single.path(), validator.clone(), |s| s);
+    let node_zip = TestNode::open_with_logs_store(root_zip.path(), validator, |s| s);
+
+    node_single
+        .system
+        .set_execution_mode(neo_system::ExecutionMode::Canonical);
+    node_zip
+        .system
+        .set_execution_mode(neo_system::ExecutionMode::Auto);
+
+    let acc_path = root_single.path().join("mixed.0.acc");
+    let zip_path = root_zip.path().join("mixed.0.acc.zip");
+    write_mixed_archives(&node_single, &acc_path, &zip_path);
 
     let summary_single = node_single
         .import(&acc_path, None, test_policy(0, 10_000))
@@ -661,6 +877,7 @@ async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_blo
 /// import against dual-lane parallel feature replay across Chain + MPT
 /// StateRoots + ApplicationLogs + TokensTracker (NEP-17/NEP-11 + history) +
 /// persistent StateReads.
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_lane_parallel_replay_matches_canonical_across_all_five_fura_stores() {
     use neo_cryptography::MerkleTree;
@@ -940,6 +1157,15 @@ async fn dual_lane_parallel_replay_matches_canonical_across_all_five_fura_stores
         serial_tracker_dump, parallel_tracker_dump,
         "tokens tracker balances and history must match byte-for-byte"
     );
+    for node in [&node_serial, &node_parallel] {
+        let tracker = node
+            .system
+            .get_service::<TokensTrackerService>()
+            .unwrap()
+            .unwrap();
+        let cursor = tracker.try_persisted_checkpoint().unwrap().unwrap();
+        assert!(cursor.verifies(node.network, total_blocks, node.tip_hash()));
+    }
 
     // 4. StateReads exact equality at every height 0..=total_blocks + fail-closed beyond tip.
     let sr_serial = node_serial.system.state_reads();
@@ -1005,6 +1231,7 @@ async fn dual_lane_parallel_replay_matches_canonical_across_all_five_fura_stores
     node_parallel.close().await;
 }
 
+#[cfg(feature = "mdbx")]
 #[tokio::test]
 async fn dual_lane_parallel_replay_sliding_window_retention_skips_ancient_logs_and_reads() {
     use neo_cryptography::MerkleTree;

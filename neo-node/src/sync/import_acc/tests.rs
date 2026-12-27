@@ -18,6 +18,7 @@ use neo_protocol::payloads::Header;
 use neo_protocol::payloads::block::Block;
 use neo_protocol::witness::Witness;
 use neo_rpc_server::application_logs::{ApplicationLogsService, PersistenceUnitOutcome};
+#[cfg(feature = "mdbx")]
 use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider};
 use neo_storage::persistence::read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 use neo_storage::persistence::store::OnNewSnapshotDelegate;
@@ -261,6 +262,7 @@ impl Store for ObservedLogsStore {
 /// One generated key is the whole committee of the node, so genesis names its
 /// multisig as the consensus address and archives can carry genuinely signed
 /// headers.
+#[cfg(feature = "mdbx")]
 struct TestNode {
     chain_path: String,
     system: Arc<NeoSystem>,
@@ -275,6 +277,7 @@ struct TestNode {
     logs: Arc<ApplicationLogsService>,
 }
 
+#[cfg(feature = "mdbx")]
 impl TestNode {
     fn open(root: &Path) -> Self {
         Self::open_with_logs_store(
@@ -287,7 +290,7 @@ impl TestNode {
     /// Opens a node whose application-logs store is wrapped by `decorate`.
     ///
     /// The wrapper is how a test observes, or breaks, the logs durability gate
-    /// of a checkpoint: the chain store stays a real RocksDB so its own
+    /// of a checkpoint: the chain store stays a real MDBX store so its own
     /// fallible flush still succeeds. `validator` is the node's committee, so a
     /// reopened store keeps the validators its chain was built with.
     fn open_with_logs_store(
@@ -615,6 +618,7 @@ fn write_archive(path: &Path, first_index: u32, blocks: &[Block]) {
 }
 
 /// Writes a linked run of empty blocks on top of the node tip.
+#[cfg(feature = "mdbx")]
 fn write_empty_archive(path: &Path, node: &TestNode, count: u32) {
     let blocks = signed_empty_chain(
         &node.validator,
