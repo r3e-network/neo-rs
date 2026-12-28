@@ -334,6 +334,12 @@ jobs:
               fi
             fi
           fi
+          # Older tags lack this standalone client. Operators supply their own
+          # SP1 host and proof material separately.
+          if [[ -f zkvm/sp1/verify_ncsp.py ]]; then
+            mkdir -p "${STAGE_DIR}/scripts"
+            cp zkvm/sp1/verify_ncsp.py "${STAGE_DIR}/scripts/verify_ncsp.py"
+          fi
 
           OUT_FILE="dist/${PKG_NAME}.${ARCHIVE}"
           if [ "${ARCHIVE}" = "tar.gz" ]; then

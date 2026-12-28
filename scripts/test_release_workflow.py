@@ -111,6 +111,12 @@ class ReleaseWorkflow(unittest.TestCase):
         self.step(step, TAG_INPUT="latest", PRERELEASE="true", success=False)
 
     def test_native_package_includes_standalone_agent_clients(self):
+        self.check_native_package(with_verifier=True)
+
+    def test_native_package_backfills_tags_without_ncsp_verifier(self):
+        self.check_native_package(with_verifier=False)
+
+    def check_native_package(self, *, with_verifier):
         # Exercise the actual native archive command with disposable binaries.
         # Only copy listed public files from the checkout into the isolated staging area.
         windows = os.name == "nt"
@@ -147,6 +153,16 @@ class ReleaseWorkflow(unittest.TestCase):
         for path, contents in inputs.items():
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_bytes(contents)
+        sp1 = self.root / "zkvm/sp1"
+        (sp1 / "target/release").mkdir(parents=True)
+        (sp1 / "target/release" / ("neo-zk-ncsp-host" + ext)).write_bytes(b"fixture only")
+        for name in ("part-000000.proof", "operator.key", "ignore.py"):
+            (sp1 / name).write_bytes(b"fixture only")
+        verifier = "scripts/verify_ncsp.py"
+        if with_verifier:
+            inputs[verifier] = (src / "zkvm/sp1/verify_ncsp.py").read_bytes()
+            (sp1 / "verify_ncsp.py").write_bytes(inputs[verifier])
+            assets.append(verifier)
         binaries = self.root / "target" / target / "release"
         binaries.mkdir(parents=True)
         for name in ["neo-node", "neo-anvil", "neo-validator"]:
@@ -174,13 +190,20 @@ class ReleaseWorkflow(unittest.TestCase):
                 files = {k.name: t.extractfile(k).read() for k in t if k.isfile()}
         self.assertEqual(set(files), {f"{pkg}/{path}" for path in
                                       [*assets, *[f"{name}{ext}" for name in ("neo-node", "neo-anvil", "neo-validator")]]})
+        if not with_verifier:
+            return
         standalone = self.root / "extracted"
         (standalone / "scripts").mkdir(parents=True)
         for name in assets:
             self.assertIn(f"{pkg}/{name}", list(files))
             self.assertEqual(files[f"{pkg}/{name}"], inputs[name], name)
-            if name in clients or name.endswith(".sh"):
+            if name in clients or name == verifier or name.endswith(".sh"):
                 (standalone / name).write_bytes(files[f"{pkg}/{name}"])
+        proc = subprocess.run([sys.executable, "-I", "-B", verifier, "--help"], cwd=standalone,
+                              capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for flag in (b"--host", b"--proofs", b"--expect-index", b"--write-node-policy", b"--root-authority"):
+            self.assertIn(flag, proc.stdout)
         for script in ("backup-rocksdb.sh", "restore-backup.sh"):
             result = subprocess.run([BASH, "scripts/" + script, "--help"], cwd=standalone,
                                     capture_output=True, timeout=30)
