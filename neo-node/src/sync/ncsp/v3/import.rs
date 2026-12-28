@@ -168,8 +168,10 @@ pub(in crate::sync) fn import_downloaded_ncsp(
 
     // 2. Stream Sections 4 (cutoff state), 5 (cutoff anchors), 6 (token hints), and 7 (tail blocks).
     let cutoff_manifest = manifest.as_cutoff_manifest();
-    let mut cutoff_state_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut prev_key: Option<Vec<u8>> = None;
+    let mut cutoff_state_entries = Vec::with_capacity(
+        usize::try_from(manifest.total_cutoff_state_entries)?
+            .min(crate::sync::ncsp::format::STATE_FRAME_RECORDS),
+    );
     let mut payload = CompactPayload::new();
     let mut seen_hints: BTreeSet<TokenHolderHint> = BTreeSet::new();
     let mut tail_blocks: Vec<Block> = Vec::with_capacity(
@@ -184,16 +186,11 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             bail!("unexpected section after the published MainNet cutoff");
         }
         match frame_tag {
-            TAG_SECTION4_STATE_FRAME => {
-                let decoded = decode_kv_records(&raw, prev_key.as_deref())?;
-                if let Some(last) = decoded.last() {
-                    prev_key = Some(last.0.clone());
-                }
-                cutoff_state_entries.extend(decoded);
-                if cutoff_state_entries.len() as u64 > manifest.total_cutoff_state_entries {
-                    bail!("NCSP v3 cutoff state section exceeds manifest count");
-                }
-            }
+            TAG_SECTION4_STATE_FRAME => decode_kv_records(
+                &raw,
+                &mut cutoff_state_entries,
+                manifest.total_cutoff_state_entries,
+            )?,
             TAG_SECTION5_ANCHOR_FRAME => {
                 payload.ingest(&cutoff_manifest, kind, &raw)?;
             }

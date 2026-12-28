@@ -39,39 +39,36 @@ pub(super) fn encode_kv_records(records: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<u8
     Ok(bw.into_bytes())
 }
 
+/// Append a frame directly to the import's ordered state. The preceding key
+/// belongs to the output, including across frames. On error the caller aborts
+/// the entire import before it has opened a write transaction.
 pub(in crate::sync::ncsp) fn decode_kv_records(
     raw: &[u8],
-    expect_ascending_after: Option<&[u8]>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    declared_count: u64,
+) -> Result<()> {
     let mut r = MemoryReader::new(raw);
-    let mut out = Vec::new();
-    let mut prev = expect_ascending_after.unwrap_or(&[]).to_vec();
-    let mut first = expect_ascending_after.is_none();
     while r.position() < raw.len() {
-        let key_len = r.read_var_uint()? as usize;
-        let prefix = r.read_var_uint()? as usize;
+        if out.len() as u64 >= declared_count {
+            bail!("NCSP v3 cutoff state section exceeds manifest count");
+        }
+        let prev = out.last().map_or(&[][..], |(key, _)| key.as_slice());
+        let key_len = usize::try_from(r.read_var_uint()?)?;
+        let prefix = usize::try_from(r.read_var_uint()?)?;
         if key_len == 0 || key_len > 1024 || prefix > key_len || prefix > prev.len() {
             bail!("NCSP v3 record has an invalid key prefix");
         }
-        let suffix = r.read_bytes(key_len - prefix)?;
-        let mut key = prev[..prefix].to_vec();
-        key.extend_from_slice(&suffix);
-        if key.len() != key_len {
-            bail!("NCSP v3 record key length mismatch");
-        }
-        if !first && key.as_slice() <= prev.as_slice() {
+        let suffix = r.read_bytes_ref(key_len - prefix)?;
+        let mut key = Vec::with_capacity(key_len);
+        key.extend_from_slice(&prev[..prefix]);
+        key.extend_from_slice(suffix);
+        if key.as_slice() <= prev {
             bail!("NCSP v3 keys are not strictly ascending");
         }
-        let value_len = r.read_var_uint()? as usize;
-        if value_len > MAX_FRAME_UNCOMPRESSED_BYTES {
-            bail!("NCSP v3 value exceeds size limit");
-        }
-        let value = r.read_bytes(value_len)?;
-        prev = key.clone();
-        first = false;
+        let value = r.read_var_bytes(MAX_FRAME_UNCOMPRESSED_BYTES)?;
         out.push((key, value));
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(in crate::sync::ncsp) fn write_frame(
@@ -125,4 +122,54 @@ pub(in crate::sync::ncsp) fn write_kv_frames(
         start = end;
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_frames_share_the_order_boundary_and_manifest_budget() {
+        let entries = vec![
+            (vec![0, 1, 2, 3], vec![]),
+            (vec![0, 1, 2, 4], vec![5; 256]),
+            (vec![1; 1024], vec![7]),
+        ];
+        let mut decoded = Vec::new();
+        decode_kv_records(&[], &mut decoded, 0).unwrap();
+        decode_kv_records(&encode_kv_records(&entries[..2]).unwrap(), &mut decoded, 3).unwrap();
+        for range in [0..1, 1..2] {
+            let frame = encode_kv_records(&entries[range]).unwrap();
+            assert!(decode_kv_records(&frame, &mut decoded, 3).is_err());
+            assert_eq!(decoded, entries[..2]);
+        }
+        let frame = encode_kv_records(&entries[2..]).unwrap();
+        decode_kv_records(&frame, &mut decoded, 3).unwrap();
+        assert_eq!(decoded, entries);
+        let err = decode_kv_records(&[1, 0, 9, 0], &mut decoded, 3).unwrap_err();
+        assert!(err.to_string().contains("exceeds manifest count"));
+        assert_eq!(decoded, entries);
+    }
+
+    #[test]
+    fn frame_decoding_checks_lengths_before_appending_the_record() {
+        let mut out = Vec::new();
+        for raw in [
+            &[0, 0][..],                  // empty key
+            &[1, 1, 0],                   // no prefix in first record
+            &[2, 0, 3],                   // truncated key
+            &[1, 0, 1, 2, 3],             // truncated value
+            &[0xfd, 1, 4, 0],             // key of 1025 bytes
+            &[0xff; 9],                   // length does not fit any permitted key
+            &[1, 0, 1, 0xfe, 1, 0, 0, 4], // 64 MiB + 1
+        ] {
+            assert!(decode_kv_records(raw, &mut out, 1).is_err());
+            assert!(out.is_empty());
+        }
+        decode_kv_records(&[2, 0, 8, 9, 0], &mut out, 2).unwrap();
+        assert!(decode_kv_records(&[1, 2, 0], &mut out, 2).is_err());
+        assert!(decode_kv_records(&[3, 3, 0], &mut out, 2).is_err());
+        decode_kv_records(&[3, 2, 4, 0], &mut out, 2).unwrap();
+        assert_eq!(out[1], (vec![8, 9, 4], vec![]));
+    }
 }
