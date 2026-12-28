@@ -121,6 +121,29 @@ pub(crate) fn check_required_indexes(system: &NeoSystem, role: Option<NodeRole>)
             block.header.index() == tip && block.header.hash() == hash,
             "cannot check required indexes against an inconsistent ledger tip"
         );
+        // The source may include StateReads even if this recipient skipped it.
+        // Only a locally restored persistent section establishes a lower bound.
+        let reads = system.state_reads();
+        if reads.is_enabled()
+            && reads.has_persistent_store()
+            && let Some(history) = neo_system::snapshot_history::SnapshotHistory::read_bound(
+                &snapshot,
+                system.settings().network,
+                tip,
+            )
+            .map_err(anyhow::Error::msg)?
+            && history.version == 4
+            && history
+                .state_reads
+                .is_some_and(|section| section.persistent)
+        {
+            reads.verify_restored_progress(history.height, tip).map_err(|err| {
+                anyhow::anyhow!(
+                    "StateReads does not match restored height {} and ledger tip {tip}. {err}. Check the StateReads path and restore matching stores",
+                    history.height
+                )
+            })?;
+        }
         (tip, hash, block.hashes)
     };
     check_required_logs_index(tip, hash, &transactions, logs.as_deref()).map_err(|err| {
@@ -348,39 +371,118 @@ pub(crate) fn log_startup_watermarks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_storage::persistence::providers::MemoryStore;
+
+    fn attach_indexes(
+        system: &NeoSystem,
+    ) -> (Arc<ApplicationLogsService>, Arc<TokensTrackerService>) {
+        let network = system.settings().network;
+        let logs = Arc::new(ApplicationLogsService::new(
+            neo_rpc_server::application_logs::ApplicationLogsSettings {
+                enabled: true,
+                network,
+                ..Default::default()
+            },
+            Arc::new(MemoryStore::new()),
+        ));
+        let tokens = Arc::new(TokensTrackerService::new(
+            neo_rpc_server::tokens_tracker::TokensTrackerSettings {
+                network,
+                ..Default::default()
+            },
+            Arc::new(MemoryStore::new()),
+        ));
+        system
+            .add_service::<ApplicationLogsService, _>(logs.clone())
+            .unwrap();
+        system
+            .add_service::<TokensTrackerService, _>(tokens.clone())
+            .unwrap();
+        (logs, tokens)
+    }
+
+    #[tokio::test]
+    async fn required_indexes_check_only_locally_restored_persistent_state_reads() {
+        use neo_system::snapshot_history::SnapshotHistory;
+        use serde_json::json;
+
+        let system = NeoSystem::new(neo_protocol::ProtocolSettings::testnet(), None, None).unwrap();
+        let (logs, tokens) = attach_indexes(&system);
+        let mut block = neo_protocol::payloads::Block::new();
+        block.header.set_index(1);
+        block.header.set_prev_hash(system.genesis_block().hash());
+        let hash = block.hash();
+        let mut ledger = system.context().store_snapshot_cache();
+        LedgerContract::new()
+            .persist_empty_block_fast(ledger.data_cache(), &block.header, &hash)
+            .unwrap();
+        ledger.try_commit().unwrap();
+        drop(ledger);
+        logs.commit_external_batch(logs.encode_block_logs(&block, &[]).unwrap(), (1, hash))
+            .unwrap();
+        tokens
+            .commit_external_deltas_with_tip(Default::default(), 1, Some(hash))
+            .unwrap();
+
+        let install = |reads| {
+            let history = json!({
+                "version": 4, "network": system.settings().network, "height": 1,
+                "block_hash": hash.to_string(), "state_root": UInt256::zero().to_string(),
+                "ledger_from": 1, "full_state": true, "state_reads": reads,
+                "source": {
+                    "snapshot_id": "01".repeat(32), "package_sha256": "02".repeat(32),
+                    "operator_key_sha256": "03".repeat(32), "contract_state_sha256": "04".repeat(32),
+                    "contract_state_rows": 1,
+                    "indexes": {"state_reads": {"rows": 1, "sha256": "05".repeat(32)}}
+                }
+            });
+            let mut cache = system.context().store_snapshot_cache();
+            cache
+                .try_update(
+                    SnapshotHistory::key(),
+                    neo_storage::StorageItem::from_bytes(serde_json::to_vec(&history).unwrap()),
+                )
+                .unwrap();
+            cache.try_commit().unwrap();
+        };
+        let check = |role| check_required_indexes(&system, Some(role));
+        let reads = system.state_reads();
+        let restored = json!({"persistent":true});
+        install(restored.clone());
+        check(NodeRole::Archive).unwrap(); // Disabled on this restart.
+        reads.set_enabled(true);
+        check(NodeRole::Archive).unwrap(); // Memory-only.
+        reads.set_persistent_store(Arc::new(MemoryStore::new()));
+        install(serde_json::Value::Null);
+        check(NodeRole::Exchange).unwrap(); // Only the source had this index.
+
+        install(restored);
+        for role in [NodeRole::Archive, NodeRole::Exchange] {
+            assert!(check(role).unwrap_err().to_string().contains("StateReads"));
+        }
+        reads.commit_empty_blocks([1]);
+        check(NodeRole::Archive).unwrap();
+        check(NodeRole::Exchange).unwrap();
+        reads.commit_empty_blocks([2]);
+        assert!(
+            check(NodeRole::Exchange)
+                .unwrap_err()
+                .to_string()
+                .contains("StateReads")
+        );
+        check(NodeRole::Consensus).unwrap();
+        system.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn fresh_ledger_refuses_each_reused_plugin_before_genesis_for_any_role() {
-        use neo_storage::persistence::providers::MemoryStore;
-
         for populated in ["ApplicationLogs", "TokensTracker", "StateReads"] {
             let settings = neo_protocol::ProtocolSettings::testnet();
-            let network = settings.network;
             let system =
                 NeoSystem::new_with_state_service_deferring_genesis(settings, None, None, None)
                     .unwrap();
             prepare_required_indexes(&system, None).unwrap();
-            let logs = Arc::new(ApplicationLogsService::new(
-                neo_rpc_server::application_logs::ApplicationLogsSettings {
-                    enabled: true,
-                    network,
-                    ..Default::default()
-                },
-                Arc::new(MemoryStore::new()),
-            ));
-            let tokens = Arc::new(TokensTrackerService::new(
-                neo_rpc_server::tokens_tracker::TokensTrackerSettings {
-                    network,
-                    ..Default::default()
-                },
-                Arc::new(MemoryStore::new()),
-            ));
-            system
-                .add_service::<ApplicationLogsService, _>(logs.clone())
-                .unwrap();
-            system
-                .add_service::<TokensTrackerService, _>(tokens.clone())
-                .unwrap();
+            let (logs, tokens) = attach_indexes(&system);
             let reads = system.state_reads();
             reads.set_enabled(true);
             reads.set_persistent_store(Arc::new(MemoryStore::new()));
@@ -434,9 +536,6 @@ mod tests {
 
     #[test]
     fn only_a_matching_ncsp_anchor_allows_a_missing_tip_log() {
-        use neo_storage::persistence::providers::MemoryStore;
-        use std::sync::Arc;
-
         let logs = ApplicationLogsService::new(
             neo_rpc_server::application_logs::ApplicationLogsSettings {
                 enabled: true,
