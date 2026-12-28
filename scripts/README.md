@@ -52,6 +52,15 @@ Specify an isolated profile with `--config` or `NEO_CONFIG` to override it.
 
 ## Compare chain data
 
+The [native contracts](verify-native-parity.py), [syscalls](verify-syscall-parity.py),
+[opcodes](verify-opcode-parity.py) and [P2P commands](verify-p2p-parity.py)
+checks fetch versioned C# sources on a cache miss. Each retries transient
+server errors or interrupted reads twice, after one and two seconds.
+Add `--offline` to each command to require its exact source files in
+`.cache/csharp-parity/`. A missing source exits with code 2. A completed
+comparison with differences exits with code 1. These checks compare names
+and identifiers. Use execution tests for behavior.
+
 - [neo_verify.py](../tools/neo-verify/neo_verify.py) lists the available runner
   scripts with `list --check`. Use `state-root RUST.json CSHARP.json DIFF.md`
   for [offline root fixtures](../tools/state-root-diff/FULL-VERIFICATION-GUIDE.md).

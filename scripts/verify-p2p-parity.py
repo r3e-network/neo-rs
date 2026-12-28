@@ -41,12 +41,12 @@ import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from csharp_sources import fetch_text
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
 CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.6")
@@ -59,20 +59,6 @@ RUST_TABLE_MACRO = "macro_rules! __p2p_message_command_table"
 CSHARP_COMMAND_RE = re.compile(r"^\s{8}([A-Z][A-Za-z0-9]*)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*,?\s*$", re.M)
 # Rust table entries: `Name = 0xNN => "wire-name",`
 RUST_COMMAND_RE = re.compile(r'^\s*([A-Z][A-Za-z0-9]*)\s*=\s*(0x[0-9A-Fa-f]+)\s*=>', re.M)
-
-
-def fetch_text(url: str) -> str:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_file = CACHE_DIR / (url.replace("://", "_").replace("/", "_"))
-    if cache_file.exists():
-        return cache_file.read_text(encoding="utf-8")
-    try:
-        with urllib.request.urlopen(url, timeout=60) as resp:
-            text = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"failed to fetch {url}: HTTP {exc.code}") from exc
-    cache_file.write_text(text, encoding="utf-8")
-    return text
 
 
 def rust_command_table(src: str) -> str:
@@ -90,12 +76,14 @@ def rust_command_table(src: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", help="write the machine-readable report here")
+    parser.add_argument("--offline", action="store_true", help="use cached C# sources only")
     parser.add_argument("--csharp-ref", default=CSHARP_REF, help="C# git ref to compare against")
     args = parser.parse_args()
 
+    url = f"{CSHARP_BASE}/{args.csharp_ref}/{CSHARP_PATH}"
     csharp = {
         name: int(value, 0)
-        for name, value in CSHARP_COMMAND_RE.findall(fetch_text(f"{CSHARP_BASE}/{args.csharp_ref}/{CSHARP_PATH}"))
+        for name, value in CSHARP_COMMAND_RE.findall(fetch_text(url, offline=args.offline))
     }
     rust = {
         name: int(value, 0)
@@ -154,6 +142,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (FileNotFoundError, RuntimeError) as exc:
+    except (OSError, RuntimeError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)

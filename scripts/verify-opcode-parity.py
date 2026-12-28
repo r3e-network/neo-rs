@@ -39,12 +39,12 @@ import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from csharp_sources import fetch_text
 
 # The VM lives in its own repo (see module docstring).
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo-vm"
@@ -60,20 +60,6 @@ CSHARP_OPCODE_RE = re.compile(r"^\s{4}([A-Z][A-Z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+|\d
 RUST_OPCODE_RE = re.compile(r"^\s*([A-Z][A-Z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*,", re.M)
 
 
-def fetch_text(url: str) -> str:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_file = CACHE_DIR / (url.replace("://", "_").replace("/", "_"))
-    if cache_file.exists():
-        return cache_file.read_text(encoding="utf-8")
-    try:
-        with urllib.request.urlopen(url, timeout=60) as resp:
-            text = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"failed to fetch {url}: HTTP {exc.code}") from exc
-    cache_file.write_text(text, encoding="utf-8")
-    return text
-
-
 def parse(src: str, pattern: re.Pattern[str]) -> dict[str, int]:
     return {name: int(value, 0) for name, value in pattern.findall(src)}
 
@@ -81,10 +67,12 @@ def parse(src: str, pattern: re.Pattern[str]) -> dict[str, int]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", help="write the machine-readable report here")
+    parser.add_argument("--offline", action="store_true", help="use cached C# sources only")
     parser.add_argument("--csharp-ref", default=CSHARP_REF, help="C# neo-vm git ref to compare against")
     args = parser.parse_args()
 
-    csharp = parse(fetch_text(f"{CSHARP_BASE}/{args.csharp_ref}/{CSHARP_PATH}"), CSHARP_OPCODE_RE)
+    url = f"{CSHARP_BASE}/{args.csharp_ref}/{CSHARP_PATH}"
+    csharp = parse(fetch_text(url, offline=args.offline), CSHARP_OPCODE_RE)
     rust = parse(RUST_OPCODE_FILE.read_text(encoding="utf-8"), RUST_OPCODE_RE)
 
     missing = sorted(set(csharp) - set(rust))
@@ -139,6 +127,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (FileNotFoundError, RuntimeError) as exc:
+    except (OSError, RuntimeError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)

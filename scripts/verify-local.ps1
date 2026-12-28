@@ -149,7 +149,7 @@ function Invoke-OfflineVerification {
     if (-not $python) { Skip 'python is not installed' }
     Run $python -B -m unittest discover -s scripts/tests -p 'test_mainnet_*.py'
     Run $python -B -m unittest scripts/tests/test_script_layout.py scripts/tests/test_benchmark_reports.py scripts/tests/test_validate_state_roots.py scripts/tests/test_audit_entrypoints.py scripts/tests/test_operator_entrypoints.py
-    Run $python -B -m unittest scripts/tests/test_download_reference_roots.py scripts/tests/test_compare_offline_runs.py scripts/tests/test_compare_state_roots.py scripts/tests/test_verify_protocol_consistency.py scripts/tests/test_parity_runners.py scripts/tests/test_reconcile_vector_report.py
+    Run $python -B -m unittest scripts/tests/test_download_reference_roots.py scripts/tests/test_csharp_sources.py scripts/tests/test_compare_offline_runs.py scripts/tests/test_compare_state_roots.py scripts/tests/test_verify_protocol_consistency.py scripts/tests/test_parity_runners.py scripts/tests/test_reconcile_vector_report.py
     Run $python -B -m unittest discover -s tools/state-root-diff/tests -p 'test_*.py'
     Run $python -B -m unittest discover -s tools/parity-oracle -p 'test_*.py'
 }

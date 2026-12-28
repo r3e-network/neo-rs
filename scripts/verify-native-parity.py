@@ -53,12 +53,12 @@ import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from csharp_sources import fetch_text
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
 # The node targets Neo N3 v3.11.6, so that tag is the baseline. Do NOT default to
@@ -105,23 +105,6 @@ CSHARP_DECL_RE = re.compile(
     # those methods are silently skipped and reported as spurious diffs.
     r"[\w<>\[\](),.\?\s]+?\b(\w+)\s*(?=\(|\{)",
 )
-
-
-def fetch_text(url: str, offline: bool = False) -> str:
-    """Fetch `url`, caching under .cache/csharp-parity."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_file = CACHE_DIR / (url.replace("://", "_").replace("/", "_"))
-    if cache_file.exists():
-        return cache_file.read_text(encoding="utf-8")
-    if offline:
-        raise FileNotFoundError(f"offline mode and no cache for {url}")
-    try:
-        with urllib.request.urlopen(url, timeout=60) as resp:
-            text = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"failed to fetch {url}: HTTP {exc.code}") from exc
-    cache_file.write_text(text, encoding="utf-8")
-    return text
 
 
 def _attribute_span(src: str, start: int) -> tuple[int, int]:
@@ -251,6 +234,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (FileNotFoundError, RuntimeError) as exc:
+    except (OSError, RuntimeError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)

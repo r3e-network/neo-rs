@@ -42,12 +42,12 @@ import os
 import re
 import struct
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from csharp_sources import fetch_text
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
 CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.6")
@@ -75,30 +75,16 @@ RUST_REGISTER_DIR = REPO_ROOT / "neo-execution" / "src" / "application_engine"
 RUST_HASH_TABLE = REPO_ROOT / "neo-vm" / "src" / "host" / "syscall.rs"
 
 
-def fetch_text(url: str) -> str:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_file = CACHE_DIR / (url.replace("://", "_").replace("/", "_"))
-    if cache_file.exists():
-        return cache_file.read_text(encoding="utf-8")
-    try:
-        with urllib.request.urlopen(url, timeout=60) as resp:
-            text = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"failed to fetch {url}: HTTP {exc.code}") from exc
-    cache_file.write_text(text, encoding="utf-8")
-    return text
-
-
 def csharp_syscall_hash(name: str) -> int:
     """C# InteropDescriptor hash: BitConverter.ToUInt32(SHA256(ASCII(name)), 0)."""
     return struct.unpack("<I", hashlib.sha256(name.encode("ascii")).digest()[:4])[0]
 
 
-def extract_csharp_syscalls(ref: str) -> set[str]:
+def extract_csharp_syscalls(ref: str, offline: bool = False) -> set[str]:
     names: set[str] = set()
     for name in CSHARP_FILES:
         url = f"{CSHARP_BASE}/{ref}/{CSHARP_DIR}/{name}"
-        names |= set(re.findall(r'Register\(\s*"([^"]+)"', fetch_text(url)))
+        names |= set(re.findall(r'Register\(\s*"([^"]+)"', fetch_text(url, offline=offline)))
     return names
 
 
@@ -131,10 +117,11 @@ def verify_hashes() -> tuple[int, int, list[str]]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", help="write the machine-readable report here")
+    parser.add_argument("--offline", action="store_true", help="use cached C# sources only")
     parser.add_argument("--csharp-ref", default=CSHARP_REF, help="C# git ref to compare against")
     args = parser.parse_args()
 
-    csharp = extract_csharp_syscalls(args.csharp_ref)
+    csharp = extract_csharp_syscalls(args.csharp_ref, offline=args.offline)
     rust = extract_rust_syscalls()
     missing = sorted(csharp - rust)
     extra = sorted(rust - csharp)
@@ -186,6 +173,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (FileNotFoundError, RuntimeError) as exc:
+    except (OSError, RuntimeError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)
