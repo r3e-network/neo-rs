@@ -418,6 +418,27 @@ function bootDetails(report) {
     ${summary(thisBoot,report.deployment)}${summary(nextBoot,report.next_boot || report.deployment)}</div></details>`;
 }
 
+function checkpointDetails(h) {
+  const source = h.source;
+  if (!source && !h.block_hash && !h.state_root) return '';
+  const rows = [
+    [t('区块哈希','Block hash'), copy(h.block_hash)],
+    [t('状态根','State root'), copy(h.state_root)],
+  ];
+  if (source) rows.push(
+    [t('快照 ID','Snapshot ID'), copy(source.snapshot_id)],
+    [t('原包 SHA-256','Package SHA-256'), copy(source.package_sha256)],
+    [t('签名公钥 SHA-256','Signing key SHA-256'), copy(source.operator_key_sha256)],
+    [t('合约状态 SHA-256','Contract state SHA-256'), copy(source.contract_state_sha256)],
+    [t('合约状态行数','Contract rows'), fmt(source.contract_state_rows)]
+  );
+  const message = source
+    ? t('用原包 SHA-256 对照离线批准的文件。此记录不代表已验证零知识证明，也不证明历史执行结果。',
+        'Compare the package SHA-256 with the file approved offline. This record does not confirm a ZK proof or historical execution.')
+    : t('没有原包摘要，无法核对文件。','The original package digest is unavailable.');
+  return `<details><summary>${t('链上锚点与原包摘要','Checkpoint and package digests')}</summary>${pairs(rows)}${note(message)}</details>`;
+}
+
 function importedHistory(h) {
   if (!h || !Number.isSafeInteger(h.height) || h.height < 1) return '';
   const logs = h.application_logs, tokens = h.tokens_tracker;
@@ -433,6 +454,17 @@ function importedHistory(h) {
   if (logs?.block_logs != null || logs?.transaction_logs != null) {
     rows.push([t('区块回执 / 交易回执','Block / transaction receipts'),fmt(logs.block_logs) + ' / ' + fmt(logs.transaction_logs)]);
   }
+  if (tokens) {
+    rows.push([t('NEP-17 / NEP-11 余额索引','NEP-17 / NEP-11 balance indexes'),
+      toggleLabel(tokens.nep17) + ' / ' + toggleLabel(tokens.nep11)]);
+    const seed = tokens.seed;
+    if (seed) rows.push(
+      [t('余额核对高度','Balance check height'),fmt(seed.height)],
+      [t('持有人线索数','Holder hints'),fmt(seed.holder_hints)],
+      [t('核实的 NEP-17 / NEP-11 余额条目','NEP-17 / NEP-11 balances checked'),
+        fmt(seed.nep17_verified) + ' / ' + fmt(seed.nep11_verified)]
+    );
+  }
   rows.push([t('转账历史索引','Transfer history index'),tokens ? toggleLabel(tokens.transfers) : absent]);
   if (tokens?.transfers && tokens.retention_blocks != null) {
     rows.push([t('转账保留块数','Transfer retention in blocks'),fmt(tokens.retention_blocks)]);
@@ -440,11 +472,18 @@ function importedHistory(h) {
   if (tokens?.transfers && tokens.max_transfers_per_account != null) {
     rows.push([t('每账户上限','Limit per account'),fmt(tokens.max_transfers_per_account)]);
   }
+  const reads = h.state_reads;
+  rows.push([t('持久化状态读取记录','Persistent read sets'),reads ? toggleLabel(reads.persistent) : absent]);
+  if (reads?.retention_blocks != null) {
+    rows.push([t('读取记录保留块数','Read-set retention in blocks'),fmt(reads.retention_blocks)]);
+  }
   rows.push([t('从起始状态保留历史树','Keep state history from the starting state'),toggleLabel(h.full_state)]);
   const compact = h.compact_through == null ? '' : t('精简区间可能缺少交易原文或见证。','Compact history may omit transaction bodies or witnesses. ');
-  return section(t('NCSP 导入时的历史范围','History at NCSP import'),pairs(rows) + note(compact +
+  const seed = tokens?.seed ? t('余额核对只覆盖已知持有人。','The balance check only covers known holders. ') : '';
+  return section(t('NCSP 导入时的历史范围','History at NCSP import'),pairs(rows) + note(compact + seed +
     t('开启索引或核实余额不保证转账历史完整。当前可查询范围还取决于保留策略和索引进度。',
-      'An index or a verified balance does not guarantee complete transfer history. Retention and indexing progress affect current query coverage.')));
+      'An index or a verified balance does not guarantee complete transfer history. Retention and indexing progress affect current query coverage.')) +
+    checkpointDetails(h));
 }
 
 export function roles(root) {

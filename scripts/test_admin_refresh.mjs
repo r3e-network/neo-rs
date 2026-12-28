@@ -2198,10 +2198,18 @@ for (const lang of ['en','zh']) {
 
     const history = report.snapshot_history = {version:3,height:1250,ledger_from:23,compact_through:1200,
       full_state:false,application_logs:{verified_from:1201,block_logs:null,transaction_logs:null},
-      tokens_tracker:{transfers:true,retention_blocks:60,max_transfers_per_account:500,seed:{height:1200}}};
+      tokens_tracker:{nep17:true,nep11:false,transfers:true,retention_blocks:60,max_transfers_per_account:500,
+        seed:{height:1200,holder_hints:1576,nep17_verified:125,nep11_verified:0}},
+      state_reads:{persistent:true,retention_blocks:96}};
     await page.refresh();
     const html = ui.root.innerHTML;
     assert.match(html,heading);
+    assert.match(html,/NEP-17.*NEP-11.*(?:已启用|Enabled).*(?:已关闭|Off)/);
+    assert.match(html,lang==='zh' ? /余额核对高度.*1,200/ : /Balance check height.*1,200/);
+    assert.match(html,/1,576/);
+    assert.match(html,/125 \/ 0/);
+    assert.match(html,lang==='zh' ? /读取记录保留块数.*96/ : /Read-set retention in blocks.*96/);
+    assert.doesNotMatch(html,/SHA-256|NaN/);
     assert.match(html,lang==='zh' ? /精简历史截止.*1,200/ : /Compact history through.*1,200/);
     assert.match(html,/1,201 – 1,250/);
     assert.match(html,lang==='zh' ? /每账户上限.*500/ : /Limit per account.*500/);
@@ -2211,16 +2219,27 @@ for (const lang of ['en','zh']) {
 
     history.application_logs.verified_from = null;
     history.tokens_tracker = null;
+    history.state_reads = null;
     await page.refresh();
+    assert.doesNotMatch(ui.root.innerHTML,/1,576|125 \/ 0|Read-set retention|读取记录保留块数/);
     assert.match(ui.root.innerHTML,lang==='zh' ? /未核实区间/ : /No verified range/);
     assert.doesNotMatch(ui.root.innerHTML,/1,201 – 1,250|每账户上限|Limit per account/);
     history.version = 4;
     history.compact_through = null;
     history.application_logs = {verified_from:0,block_logs:1251,transaction_logs:0};
+    history.source = {snapshot_id:'11'.repeat(32),package_sha256:'22'.repeat(32),
+      operator_key_sha256:'ab'.repeat(32),contract_state_sha256:'cd'.repeat(32),contract_state_rows:10250,
+      extra:'never-print-this'};
+    history.state_root = '0x' + '34'.repeat(32);
+    history.block_hash = '0x' + '56'.repeat(32);
     await page.refresh();
     assert.match(ui.root.innerHTML,/0 – 1,250/);
     assert.match(ui.root.innerHTML,/1,251 \/ 0/);
     assert.doesNotMatch(ui.root.innerHTML,/精简历史截止|Compact history through/);
+    for (const key of ['11','22','ab','cd','34','56']) assert.ok(ui.root.innerHTML.includes(key.repeat(32)));
+    assert.match(ui.root.innerHTML,/10,250/);
+    assert.doesNotMatch(ui.root.innerHTML,/never-print-this|undefined|NaN/);
+    assert.match(ui.root.innerHTML,lang==='zh' ? /不代表已验证零知识证明/ : /does not confirm a ZK proof/);
     report.snapshot_history = null;
     await page.refresh();
     assert.doesNotMatch(ui.root.innerHTML,heading);
