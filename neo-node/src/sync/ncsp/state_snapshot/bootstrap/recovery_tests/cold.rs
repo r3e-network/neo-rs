@@ -98,7 +98,7 @@ async fn cold_mdbx_import_requires_a_marker_to_skip_a_missing_tip() {
     write_first_batch(initial);
 
     for open in [ordinary_open, import_open] {
-        let err = open(&path).err().expect("a missing tip must stop startup");
+        let err = open(&path).expect_err("a missing tip must stop startup");
         assert!(err.to_string().contains("current-block pointer"), "{err:#}");
     }
     let view = StoreCache::new_from_store(provider(&path).get_store("").unwrap(), true);
@@ -216,9 +216,7 @@ async fn cold_mdbx_import_refuses_unknown_or_truncated_recovery_markers() {
             let store = provider(&path).get_store("").unwrap();
             write_import_marker(&store, marker.clone()).unwrap();
         }
-        let error = import_open(&path)
-            .err()
-            .expect("reject unknown recovery marker");
+        let error = import_open(&path).expect_err("reject unknown recovery marker");
         assert!(
             error
                 .to_string()

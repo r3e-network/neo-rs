@@ -638,7 +638,7 @@ impl NeoSystem {
                 .try_get_checked(&key)
                 .map_err(to_core_error)?
                 .as_ref()
-                .map(|item| item.value())
+                .map(neo_storage::StorageItem::value)
             {
                 None => false,
                 Some([1]) => true,
