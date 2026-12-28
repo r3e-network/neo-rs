@@ -27,6 +27,7 @@ use super::frame_reader::for_each_frame;
 use super::hints::{TokenHolderHint, decode_token_hints, verify_and_seed_token_hints_at_cutoff};
 use super::tail_blocks::decode_tail_blocks;
 use crate::sync::import_acc::parallel_replay::ParallelReplayCoordinator;
+use crate::sync::ncsp::finish_stage;
 use crate::sync::ncsp::format::{
     EpochRootAnchor, ImportLayout, TAG_SECTION4_STATE_FRAME, TAG_SECTION5_ANCHOR_FRAME,
     TAG_SECTION6_TOKEN_HINTS_FRAME, TAG_SECTION7_TAIL_BLOCKS_FRAME, read_manifest,
@@ -88,6 +89,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     layout: ImportLayout,
 ) -> Result<ImportNcspSummary> {
     let started = Instant::now();
+    let mut stage = started;
     let local_height = system.current_block_index();
     if local_height > 0 && !crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
         bail!(
@@ -157,6 +159,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             bail!("trusted state root does not match the NCSP v3 tip state root");
         }
     }
+    finish_stage(&mut stage, "verify_package");
     let external_tip_anchors =
         crate::sync::ncsp::external_roots::fetch_external_tip_anchors(manifest.tip_height)?;
     crate::sync::ncsp::external_roots::require_matching_external_tip(
@@ -165,6 +168,18 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         manifest.tip_state_root.root_hash,
         manifest.tip_header.hash(),
     )?;
+
+    finish_stage(&mut stage, "check_rpc_anchors");
+    info!(
+        target: "neo::ncsp",
+        version = layout.version(),
+        cutoff = manifest.cutoff_height,
+        tip = manifest.tip_height,
+        state_entries = manifest.total_cutoff_state_entries,
+        ledger_records = manifest.total_cutoff_ledger_records,
+        tail_blocks = manifest.tail_block_count,
+        "verified NCSP import plan"
+    );
 
     // 2. Stream Sections 4 (cutoff state), 5 (cutoff anchors), 6 (token hints), and 7 (tail blocks).
     let cutoff_manifest = manifest.as_cutoff_manifest();
@@ -282,9 +297,12 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     // replay, or Phase 4 cryptographic verification wipes the unverified chain
     // state before returning `Err`. The sentinel is cleared only after Phase 4
     // verification and durable flush succeed.
+    finish_stage(&mut stage, "decode_frames");
     let mut anchor_blocks = payload.take_window()?;
     verify_window(&cutoff_manifest, &anchor_blocks, &settings)?;
+    finish_stage(&mut stage, "verify_window");
     payload.sort_history_for_storage();
+    finish_stage(&mut stage, "sort_history");
     let cutoff_external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor] =
         if manifest.cutoff_height == manifest.tip_height {
             &external_tip_anchors
@@ -292,7 +310,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             &[]
         };
 
-    let import_result: Result<ImportNcspSummary> = (|| {
+    let import_result: Result<(u64, u64)> = (|| {
         apply_cutoff_import(
             system,
             &settings,
@@ -303,6 +321,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             cutoff_external_anchors,
         )?;
 
+        stage = Instant::now();
         // Release cutoff data before starting the tail replay workers.
         drop((cutoff_state_entries, anchor_blocks, payload));
 
@@ -310,6 +329,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         let _hints_report =
             verify_and_seed_token_hints_at_cutoff(system, &manifest.cutoff_header, &token_hints)?;
         drop(token_hints);
+        finish_stage(&mut stage, "release_cutoff_and_seed_hints");
 
         if manifest.tail_block_count == 0 {
             if let Some(logs) = system.get_service::<ApplicationLogsService>()?
@@ -323,23 +343,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             if let Ok(Some(tracker)) = system.get_service::<TokensTrackerService>() {
                 tracker.flush();
             }
-            info!(
-                target: "neo::ncsp",
-                tip_height = manifest.tip_height,
-                anchor_window_start = manifest.anchor_window_start,
-                elapsed_secs = started.elapsed().as_secs_f64(),
-                "completed verifiable NCSP v{} state snapshot import", layout.version()
-            );
-            return Ok(ImportNcspSummary {
-                start_height: 0,
-                final_height: manifest.tip_height,
-                traceable_window_start: manifest.anchor_window_start,
-                traceable_empty_blocks_folded: 0,
-                traceable_tx_blocks: 0,
-                epoch_roots_verified: 1,
-                tip_witness_verified: !manifest.tip_header.witness.invocation_script().is_empty(),
-                elapsed_secs: started.elapsed().as_secs_f64(),
-            });
+            return Ok((0, 0));
         }
 
         // 5. Phase 3: Verified parallel tail replay (`cutoff_height + 1 ..= tip_height`).
@@ -435,6 +439,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             coord.finish(manifest.tip_height)?;
         }
 
+        finish_stage(&mut stage, "replay_tail");
         // 6. Phase 4: Final Tip Cryptographic Seal.
         let store = system.store();
         let local_tip_root = if let Some(handlers) = system.state_commit_handlers()
@@ -549,37 +554,39 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             Err(e) => bail!("durable flush after NCSP v3 import: {e}"),
         }
 
-        info!(
-            target: "neo::ncsp",
-            cutoff_height = manifest.cutoff_height,
-            tip_height = manifest.tip_height,
-            tail_empty_blocks,
-            tail_tx_blocks,
-            elapsed_secs = started.elapsed().as_secs_f64(),
-            "completed verifiable stateful NCSP v3 import"
-        );
-        Ok(ImportNcspSummary {
-            start_height: 0,
-            final_height: manifest.tip_height,
-            traceable_window_start: manifest.anchor_window_start,
-            traceable_empty_blocks_folded: tail_empty_blocks,
-            traceable_tx_blocks: tail_tx_blocks,
-            epoch_roots_verified: 2,
-            tip_witness_verified: !manifest.tip_header.witness.invocation_script().is_empty(),
-            elapsed_secs: started.elapsed().as_secs_f64(),
-        })
+        Ok((tail_empty_blocks, tail_tx_blocks))
     })();
 
-    match import_result {
-        Ok(summary) => {
-            clear_ncsp_import_in_progress(&system.store())?;
-            Ok(summary)
-        }
+    let (tail_empty_blocks, tail_tx_blocks) = match import_result {
+        Ok(counts) => counts,
         Err(err) => {
             if has_incomplete_ncsp_import(&system.store()) {
                 rollback_incomplete_ncsp_import(system);
             }
-            Err(err)
+            return Err(err);
         }
-    }
+    };
+    clear_ncsp_import_in_progress(&system.store())?;
+    finish_stage(&mut stage, "finalize_import");
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    info!(
+        target: "neo::ncsp",
+        cutoff_height = manifest.cutoff_height,
+        tip_height = manifest.tip_height,
+        anchor_window_start = manifest.anchor_window_start,
+        tail_empty_blocks,
+        tail_tx_blocks,
+        elapsed_secs,
+        "completed verifiable NCSP v{} state snapshot import", layout.version()
+    );
+    Ok(ImportNcspSummary {
+        start_height: 0,
+        final_height: manifest.tip_height,
+        traceable_window_start: manifest.anchor_window_start,
+        traceable_empty_blocks_folded: tail_empty_blocks,
+        traceable_tx_blocks: tail_tx_blocks,
+        epoch_roots_verified: if manifest.tail_block_count == 0 { 1 } else { 2 },
+        tip_witness_verified: !manifest.tip_header.witness.invocation_script().is_empty(),
+        elapsed_secs,
+    })
 }

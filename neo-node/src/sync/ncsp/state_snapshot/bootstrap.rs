@@ -456,6 +456,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
     payload: &CompactPayload,
     external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor],
 ) -> Result<()> {
+    let mut stage = std::time::Instant::now();
     let verified_witness = preflight_validate_before_wipe(
         system,
         settings,
@@ -466,6 +467,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         external_anchors,
     )?;
     restore_cutoff_witness(anchor_blocks, verified_witness);
+    crate::sync::ncsp::finish_stage(&mut stage, "preflight");
 
     if let Some(handlers) = system.state_commit_handlers()
         && handlers.is_async_pipeline_enabled()
@@ -484,7 +486,9 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         reset_import_indexes(system)?;
     }
     wipe_store_preserving_sentinel(&store)?;
+    crate::sync::ncsp::finish_stage(&mut stage, "prepare_store");
     write_state_entries(&store, state_entries)?;
+    crate::sync::ncsp::finish_stage(&mut stage, "write_state");
 
     let full_state = system
         .state_commit_handlers()
@@ -504,6 +508,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         );
     }
 
+    crate::sync::ncsp::finish_stage(&mut stage, "rebuild_mpt");
     ledger::write::<STATE_BATCH, SECTION_FRAME_SOFT_BYTES>(
         &store,
         manifest,
@@ -511,6 +516,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         anchor_blocks,
         external_anchors,
     )?;
+    crate::sync::ncsp::finish_stage(&mut stage, "write_ledger");
 
     if let Some(handlers) = system.state_commit_handlers() {
         // Jumping the chain tip to `manifest.cutoff_height` invalidates any contiguous
@@ -549,5 +555,6 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
         Err(e) => bail!("durable flush after NCSP v3 cutoff import: {e}"),
     }
+    crate::sync::ncsp::finish_stage(&mut stage, "flush_cutoff");
     Ok(())
 }

@@ -548,13 +548,15 @@ pub(crate) async fn run_ngd_fast_sync(
 
     fs::create_dir_all(&cache_dir)
         .with_context(|| format!("fast sync: failed to create {}", cache_dir.display()))?;
+    let received = std::time::Instant::now();
     download_package_with_options(&download_url, &package_path, expected_md5.as_deref(), opts)
         .await?;
 
     info!(
         target: "neo::fast_sync",
         package = %package_path.display(),
-        "fast sync: streaming package directly into accelerated importer"
+        elapsed_ms = received.elapsed().as_secs_f64() * 1_000.0,
+        "fast sync: package ready for import"
     );
     if layout == ImportLayout::Mainnet15929943 || crate::sync::ncsp::is_ncsp_file(&package_path)? {
         let mut sig_path = package_path.as_os_str().to_os_string();

@@ -38,3 +38,12 @@ pub(in crate::sync) use v3::import_downloaded_ncsp;
 pub(crate) use v3::{ExportNcspV3Options, export_ncsp_v3, import_ncsp_v3 as import_ncsp_file};
 #[cfg(test)]
 pub(crate) use v3::{TokenHintStandard, TokenHolderHint};
+
+/// Emit completed phases before RPC or the admin server starts. These fields
+/// contain no paths, URLs or transaction data and can be compared across runs.
+fn finish_stage(started: &mut std::time::Instant, stage: &'static str) {
+    let now = std::time::Instant::now();
+    let elapsed_ms = now.duration_since(*started).as_secs_f64() * 1_000.0;
+    *started = now;
+    tracing::info!(target: "neo::ncsp", stage, elapsed_ms, "NCSP stage complete");
+}
