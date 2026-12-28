@@ -1,9 +1,10 @@
-//! External tip anchors fetched from state-validator or seed RPC endpoints.
+//! Independent RPC evidence for the tip and, when needed, a distinct cutoff.
 //!
-//! Production `NCSP v2` import compares the package tip against independently
+//! Production NCSP import compares each requested anchor against independently
 //! served `getstateroot` and `getblockhash` results. Signed roots are verified
 //! later against the imported state-validator set.
 
+use super::format::EpochRootAnchor;
 use anyhow::{Context, Result, bail};
 use neo_cryptography::Base64;
 use neo_primitives::UInt256;
@@ -56,15 +57,31 @@ pub(crate) fn configured_rpc_endpoints() -> Result<Vec<String>> {
     Ok(endpoints)
 }
 
-/// Fetches tip state roots and block hashes from every configured endpoint.
-pub(crate) fn fetch_external_tip_anchors(height: u32) -> Result<Vec<ExternalTipAnchor>> {
+/// Require agreement on both commitments before decoding state or writing
+/// anything. Witness validation still runs against the validator set at the
+/// corresponding height, not the current chain or the other anchor.
+pub(super) fn fetch_matching_anchors(
+    expected: &EpochRootAnchor,
+    block_hash: UInt256,
+) -> Result<Vec<ExternalTipAnchor>> {
+    let anchors = fetch_external_tip_anchors(expected.height)?;
+    if cfg!(test) && anchors.is_empty() {
+        // Offline unit fixtures use synthetic chains without reference RPCs.
+        return Ok(anchors);
+    }
+    require_matching_anchors(&anchors, expected.height, expected.root_hash, block_hash)?;
+    Ok(anchors)
+}
+
+/// Fetches state roots and block hashes from every configured endpoint.
+fn fetch_external_tip_anchors(height: u32) -> Result<Vec<ExternalTipAnchor>> {
     let endpoints = configured_rpc_endpoints()?;
     if endpoints.is_empty() {
         if cfg!(test) {
             return Ok(Vec::new());
         }
         bail!(
-            "NCSP v2 import requires {STATE_ROOT_RPC_ENV} or {REFERENCE_ROOTS_RPC_ENV} so the tip state root can be checked against an independent RPC"
+            "NCSP import requires {STATE_ROOT_RPC_ENV} or {REFERENCE_ROOTS_RPC_ENV} to check independent state roots"
         );
     }
     thread::Builder::new()
@@ -213,17 +230,14 @@ fn parse_witness(value: &Value) -> Result<Witness> {
 }
 
 /// Requires every fetched anchor to match the package tip root and hash.
-pub(crate) fn require_matching_external_tip(
+fn require_matching_anchors(
     anchors: &[ExternalTipAnchor],
     height: u32,
     root_hash: UInt256,
     block_hash: UInt256,
 ) -> Result<()> {
     if anchors.is_empty() {
-        if cfg!(test) {
-            return Ok(());
-        }
-        bail!("NCSP v2 import fetched no external tip anchors");
+        bail!("NCSP import fetched no external anchors at height {height}");
     }
     let mut signed = 0usize;
     for anchor in anchors {
@@ -236,7 +250,7 @@ pub(crate) fn require_matching_external_tip(
         }
         if anchor.block_hash != block_hash {
             bail!(
-                "external block hash from {} at height {height} is {}, package tip hash is {block_hash}",
+                "external block hash from {} at height {height} is {}, package hash is {block_hash}",
                 anchor.endpoint,
                 anchor.block_hash
             );
@@ -245,7 +259,7 @@ pub(crate) fn require_matching_external_tip(
             signed += 1;
         }
     }
-    if signed == 0 && !cfg!(test) {
+    if signed == 0 {
         bail!("no configured RPC returned a state-validator witness for getstateroot({height})");
     }
     Ok(())
@@ -254,6 +268,41 @@ pub(crate) fn require_matching_external_tip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_anchor_needs_full_agreement_and_a_witness() {
+        let root = UInt256::from([1; 32]);
+        let block = UInt256::from([2; 32]);
+        let unsigned = ExternalTipAnchor {
+            endpoint: "a".to_string(),
+            root_hash: root,
+            block_hash: block,
+            witness: None,
+        };
+        let signed = ExternalTipAnchor {
+            endpoint: "b".to_string(),
+            witness: Some(Witness::new_with_scripts(vec![1], vec![2])),
+            ..unsigned.clone()
+        };
+        let check =
+            |anchors: &[ExternalTipAnchor]| require_matching_anchors(anchors, 17, root, block);
+        assert!(check(&[]).is_err());
+        assert!(check(std::slice::from_ref(&unsigned)).is_err());
+        check(&[unsigned.clone(), signed.clone()]).unwrap();
+        for other in [
+            ExternalTipAnchor {
+                block_hash: root,
+                ..unsigned.clone()
+            },
+            ExternalTipAnchor {
+                root_hash: block,
+                ..unsigned
+            },
+        ] {
+            let err = check(&[signed.clone(), other]).unwrap_err();
+            assert!(err.to_string().contains("height 17"));
+        }
+    }
 
     #[test]
     fn external_state_root_parser_requires_matching_height_and_optional_witness() {

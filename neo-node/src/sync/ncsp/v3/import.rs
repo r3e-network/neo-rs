@@ -27,6 +27,7 @@ use super::frame_reader::for_each_frame;
 use super::hints::{TokenHolderHint, decode_token_hints, verify_and_seed_token_hints_at_cutoff};
 use super::tail_blocks::decode_tail_blocks;
 use crate::sync::import_acc::parallel_replay::ParallelReplayCoordinator;
+use crate::sync::ncsp::external_roots::fetch_matching_anchors;
 use crate::sync::ncsp::finish_stage;
 use crate::sync::ncsp::format::{
     EpochRootAnchor, ImportLayout, TAG_SECTION4_STATE_FRAME, TAG_SECTION5_ANCHOR_FRAME,
@@ -161,14 +162,25 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     }
     finish_stage(&mut stage, "verify_package");
     let external_tip_anchors =
-        crate::sync::ncsp::external_roots::fetch_external_tip_anchors(manifest.tip_height)?;
-    crate::sync::ncsp::external_roots::require_matching_external_tip(
-        &external_tip_anchors,
-        manifest.tip_height,
-        manifest.tip_state_root.root_hash,
-        manifest.tip_header.hash(),
-    )?;
-
+        fetch_matching_anchors(&manifest.tip_state_root, manifest.tip_header.hash())?;
+    // An offline export may have a computed cutoff root but no stored
+    // committee witness. A distinct tip witness cannot authenticate it.
+    let cutoff_evidence;
+    let cutoff_external_anchors = if manifest.cutoff_height == manifest.tip_height {
+        external_tip_anchors.as_slice()
+    } else if manifest.cutoff_state_root.witness.is_none() {
+        cutoff_evidence =
+            fetch_matching_anchors(&manifest.cutoff_state_root, manifest.cutoff_header.hash())
+                .with_context(|| {
+                    format!(
+                        "obtain NCSP cutoff witness at height {}",
+                        manifest.cutoff_height
+                    )
+                })?;
+        cutoff_evidence.as_slice()
+    } else {
+        &[]
+    };
     finish_stage(&mut stage, "check_rpc_anchors");
     info!(
         target: "neo::ncsp",
@@ -303,13 +315,6 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     finish_stage(&mut stage, "verify_window");
     payload.sort_history_for_storage();
     finish_stage(&mut stage, "sort_history");
-    let cutoff_external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor] =
-        if manifest.cutoff_height == manifest.tip_height {
-            &external_tip_anchors
-        } else {
-            &[]
-        };
-
     let import_result: Result<(u64, u64)> = (|| {
         apply_cutoff_import(
             system,
