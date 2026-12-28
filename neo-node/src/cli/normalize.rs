@@ -168,6 +168,14 @@ impl NodeCli {
     /// Both persistent services and the upgrade watcher require a process
     /// that stays online and can safely start again with the same arguments.
     pub(crate) fn non_daemon_option(&self, allow_neofs: bool) -> Option<&'static str> {
+        self.incompatible_operation(allow_neofs, false)
+    }
+
+    fn incompatible_operation(
+        &self,
+        allow_neofs: bool,
+        allow_import: bool,
+    ) -> Option<&'static str> {
         for (active, option) in [
             (self.devnet_member, "--devnet-member"),
             (self.show_role, "--show-role"),
@@ -188,9 +196,9 @@ impl NodeCli {
             (self.doctor, "--doctor"),
             (self.init_config.is_some(), "--init-config"),
             (self.decode_id.is_some(), "--decode-id"),
-            (self.import_only, "--import-only"),
+            (self.import_only && !allow_import, "--import-only"),
             // A completed NCSP import cannot run again on the next restart.
-            (self.import_ncsp.is_some(), "--import-ncsp"),
+            (self.import_ncsp.is_some() && !allow_import, "--import-ncsp"),
             (self.export_acc.is_some(), "--export-acc"),
             (self.export_ncsp.is_some(), "--export-ncsp"),
             (self.backup_dir.is_some(), "--backup-dir"),
@@ -228,7 +236,7 @@ impl NodeCli {
             "NEO_LIVE_STOP_HEIGHT",
         ]
         .into_iter()
-        .find(|name| crate::env::is_set(name))
+        .find(|name| (!allow_import || *name != "NEO_LIVE_STOP_HEIGHT") && crate::env::is_set(name))
     }
 
     /// Retain which arguments were supplied before normalization fills in
@@ -402,7 +410,26 @@ impl NodeCli {
             ));
         }
         let parent_export = cli.export_ncsp.is_some();
+        let parent_pin = cli.ncsp_package_sha256;
         cli.normalize_subcommand();
+        if parent_pin.is_some() && parent_pin != cli.ncsp_package_sha256 {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "conflicting --ncsp-package-sha256 values before and after the subcommand\n",
+            ));
+        }
+        if cli.ncsp_package_sha256.is_some()
+            && (cli.list_roles
+                || cli.incompatible_operation(false, true).is_some()
+                || matches
+                    .subcommand_name()
+                    .is_some_and(|name| !matches!(name, "run" | "import-ncsp")))
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--ncsp-package-sha256 applies only to indexed NCSP imports and node startup\n",
+            ));
+        }
         // Clap checks conflicts within each command. Check both positions
         // before a subcommand can silently replace the operator's package mode.
         if cli.import_ncsp.is_some() && cli.import_acc.is_some() {
@@ -466,6 +493,8 @@ impl NodeCli {
                 config,
                 storage,
                 backend,
+                trust_ncsp_indexes,
+                ncsp_package_sha256,
                 health_port,
                 health_max_header_lag,
                 health_min_peers,
@@ -481,6 +510,8 @@ impl NodeCli {
                 check_config,
             } => {
                 self.role = role.or(self.role);
+                self.trust_ncsp_indexes |= trust_ncsp_indexes;
+                self.ncsp_package_sha256 = ncsp_package_sha256.or(self.ncsp_package_sha256);
                 if role_public_key.is_some() {
                     self.role_public_key = role_public_key;
                 }
@@ -569,9 +600,11 @@ impl NodeCli {
             NodeCommand::ImportNcsp {
                 input,
                 trust_indexes,
+                ncsp_package_sha256,
             } => {
                 self.import_ncsp = Some(input);
                 self.trust_ncsp_indexes |= trust_indexes;
+                self.ncsp_package_sha256 = ncsp_package_sha256.or(self.ncsp_package_sha256);
             }
             NodeCommand::Ncsp { action } => {
                 self.ncsp_command = Some(action);

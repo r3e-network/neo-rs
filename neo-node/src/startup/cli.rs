@@ -127,7 +127,17 @@ pub(crate) fn apply_deployment_overrides(cli: &mut NodeCli, config: &mut NodeCon
     {
         anyhow::bail!("--rpc-exchange cannot be combined with this role");
     }
+    if let (Some(cli_pin), Some(profile_pin)) =
+        (cli.ncsp_package_sha256, config.fast_sync.package_sha256)
+        && cli_pin != profile_pin
+    {
+        anyhow::bail!("--ncsp-package-sha256 conflicts with fast_sync.package_sha256");
+    }
     apply_cli_overrides(cli, config);
+    config.fast_sync.validate_package_pin()?;
+    if config.fast_sync.package_sha256.is_some() && config.role == Some(NodeRole::NeoFs) {
+        anyhow::bail!("NCSP package pins require an N3 ledger, not a NeoFS storage node");
+    }
     resolve_role_paths(config);
     Ok(())
 }
@@ -161,6 +171,7 @@ pub(super) fn validate_indexed_bootstrap(
     config: &NodeConfig,
     work_dir: &Path,
 ) -> Result<()> {
+    config.fast_sync.validate_package_pin()?;
     if !config.fast_sync.trust_indexes {
         return Ok(());
     }
@@ -170,7 +181,10 @@ pub(super) fn validate_indexed_bootstrap(
         }
         // Preserve a dormant TOML policy when downloads are disabled. A local
         // package still requires its configured indexes with --no-fast-sync.
-        if !config.fast_sync.auto && !explicit_fast_sync(cli, config) {
+        if !config.fast_sync.auto
+            && !explicit_fast_sync(cli, config)
+            && config.fast_sync.package_sha256.is_none()
+        {
             if cli.trust_ncsp_indexes {
                 anyhow::bail!("--trust-ncsp-indexes requires a local NCSP import or fast sync");
             }
@@ -419,6 +433,9 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
         }
     }
     node_config.fast_sync.trust_indexes |= cli.trust_ncsp_indexes;
+    node_config.fast_sync.package_sha256 = cli
+        .ncsp_package_sha256
+        .or(node_config.fast_sync.package_sha256);
     if cli.fast_sync && !cli.no_fast_sync {
         node_config.fast_sync.enabled = true;
     }
@@ -559,6 +576,42 @@ mod tests {
         RpcServerUtilities, RpcServerWallet,
     };
     use std::collections::HashSet;
+
+    #[test]
+    fn package_pin_requires_index_trust_and_never_overrides_a_conflicting_profile() {
+        let digest = "ab".repeat(32);
+        let profile = |pin: &str| -> Result<NodeConfig> {
+            Ok(toml::from_str(&format!(
+                "[fast_sync]\npackage_sha256 = '{pin}'"
+            ))?)
+        };
+        for invalid in ["", "none", &"ab".repeat(33), &format!(" {digest}")] {
+            assert!(profile(invalid).is_err());
+        }
+        let mut config = profile(&digest).unwrap();
+        let mut cli = NodeCli::parse_from(["neo-node", "--no-fast-sync"]);
+        assert!(apply_deployment_overrides(&mut cli, &mut config).is_err());
+        let mut cli = NodeCli::parse_from([
+            "neo-node",
+            "--no-fast-sync",
+            "--trust-ncsp-indexes",
+            "--ncsp-package-sha256",
+            &digest.to_ascii_uppercase(),
+        ]);
+        apply_deployment_overrides(&mut cli, &mut config).unwrap();
+        validate_service_bootstrap(&cli, &config, Path::new("")).unwrap();
+        assert_eq!(config.fast_sync.package_sha256, Some([0xab; 32]));
+        cli.ncsp_package_sha256 = Some([0x24; 32]);
+        let err = apply_deployment_overrides(&mut cli, &mut config).unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err:#}");
+        assert_eq!(config.fast_sync.package_sha256, Some([0xab; 32]));
+
+        let mut trusted: NodeConfig = toml::from_str("[fast_sync]\ntrust_indexes = true").unwrap();
+        let mut cli = NodeCli::parse_from(["neo-node", "--ncsp-package-sha256", &digest]);
+        assert!(apply_deployment_overrides(&mut cli, &mut NodeConfig::default()).is_err());
+        apply_deployment_overrides(&mut cli, &mut trusted).unwrap();
+        assert_eq!(trusted.fast_sync.package_sha256, Some([0xab; 32]));
+    }
 
     #[test]
     fn indexed_ncsp_policy_rejects_acc_without_disabling_magic_detection() {

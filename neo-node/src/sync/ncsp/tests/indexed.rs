@@ -107,7 +107,7 @@ impl Fixture {
     }
 
     fn restore(&self, target: &Arc<NeoSystem>) -> anyhow::Result<ImportNcspSummary> {
-        indexed::import_with_key(target, &self.path, self.key.public_key(), None)
+        indexed::import_with_key(target, &self.path, self.key.public_key(), None, None)
     }
 
     fn target(&self, full: bool) -> Arc<NeoSystem> {
@@ -195,9 +195,9 @@ async fn trust_and_role_mismatches_leave_the_original_store_intact() {
     let untouched = f.target(false);
     let initial = rows(untouched.store().as_ref());
     let other = MlDsa65KeyPair::generate().unwrap();
-    assert!(indexed::import_with_key(&untouched, &f.path, other.public_key(), None).is_err());
+    assert!(indexed::import_with_key(&untouched, &f.path, other.public_key(), None, None).is_err());
     assert!(
-        import_local(&untouched, &f.path, false)
+        import_local(&untouched, &f.path, &Default::default())
             .unwrap_err()
             .to_string()
             .contains("--trust-ncsp-indexes")
@@ -449,7 +449,7 @@ async fn compact_reexport_keeps_exactly_one_predecessor_and_does_not_upgrade_cov
     let operator = MlDsa65KeyPair::generate().unwrap();
     detached_signature::sign_ncsp_file(&out, &out.with_extension("ncsp.sig"), &operator).unwrap();
     let target = make_test_system(settings);
-    indexed::import_with_key(&target, &out, operator.public_key(), None).unwrap();
+    indexed::import_with_key(&target, &out, operator.public_key(), None, None).unwrap();
     let cache = target.store_cache();
     let ck = SnapshotHistory::read(&cache).unwrap().unwrap();
     assert_eq!(ck.ledger_from, TIP - 2);
@@ -522,13 +522,48 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
     assert!(!stream.exists());
     let streamed = inspect(&compressed, Some(id), None, Some(&stream)).unwrap();
     assert_eq!(second, streamed);
-    let rows = std::fs::read(&stream).unwrap();
-    assert_eq!(&rows[..4], b"NCSR");
-    assert_eq!(&rows[4..], &input[4..]);
+    let streamed_rows = std::fs::read(&stream).unwrap();
+    assert_eq!(&streamed_rows[..4], b"NCSR");
+    assert_eq!(&streamed_rows[4..], &input[4..]);
     assert!(inspect(&fixture.path, None, None, Some(&capture)).is_err());
     assert_eq!(std::fs::read(&capture).unwrap(), input);
     let target = fixture.target(false);
-    fixture.restore(&target).unwrap();
+    // Both files have valid signatures, roots and the same logical ID. A pin
+    // still names only the exact file that the operator inspected.
+    let pin =
+        crate::config::parse_ncsp_package_sha256(one["package_sha256"].as_str().unwrap()).unwrap();
+    let (logs, tracker, _, _) = attach_stateful_plugins(&target, None, None);
+    enable_reads(&target);
+    let genesis = target.genesis_block();
+    logs.commit_external_batch(
+        logs.encode_block_logs(&genesis, &[]).unwrap(),
+        (0, genesis.hash()),
+    )
+    .unwrap();
+    tracker
+        .commit_external_deltas_with_tip(Default::default(), 0, Some(genesis.hash()))
+        .unwrap();
+    target
+        .state_reads()
+        .commit_range_batch(0, 0, vec![])
+        .unwrap();
+    let before = || {
+        [
+            rows(target.store().as_ref()),
+            rows(logs.store().as_ref()),
+            rows(tracker.store().as_ref()),
+            rows(target.state_reads().persistent_store().unwrap().as_ref()),
+        ]
+    };
+    let original = before();
+    let restore = |path: &Path| {
+        indexed::import_with_key(&target, path, fixture.key.public_key(), None, Some(pin))
+    };
+    let err = restore(&compressed).unwrap_err();
+    assert!(err.to_string().contains("package SHA-256"), "{err:#}");
+    assert_eq!(before(), original);
+    assert!(!has_incomplete_ncsp_import(&target.store()));
+    restore(&fixture.path).unwrap();
     let source = SnapshotHistory::read(&target.store_cache())
         .unwrap()
         .unwrap()

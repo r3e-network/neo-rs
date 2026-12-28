@@ -47,6 +47,25 @@ pub(super) async fn initialize_chain_and_run_maintenance(
              re-run with --import-ncsp / --fast-sync before booting or performing maintenance"
         );
     }
+    let trust_indexes = config.fast_sync.trust_indexes;
+    config.fast_sync.validate_package_pin()?;
+    let pinned_restore = if let Some(pin) = config.fast_sync.package_sha256 {
+        if explicit_maintenance {
+            bail!(
+                "an NCSP package pin cannot be combined with log rewrites or NEO_EXIT_AFTER_GENESIS"
+            );
+        }
+        let installed = crate::sync::fast_sync::check_installed_package_pin(system, pin)?;
+        // Backup never imports a file, even with an enabled bootstrap profile.
+        if !installed && (!ncsp_requested || cli.backup_dir.is_some()) {
+            bail!(
+                "the requested NCSP package SHA-256 requires an installed indexed source, --import-ncsp or an explicit fast sync source"
+            );
+        }
+        !installed
+    } else {
+        false
+    };
     if let Some(backup_dir) = cli.backup_dir.as_ref() {
         // Offline backup copies an existing ledger. Running the genesis
         // commit handlers on a missing primary volume could overwrite the
@@ -82,13 +101,20 @@ pub(super) async fn initialize_chain_and_run_maintenance(
         return Ok(true);
     }
 
-    let trust_indexes = config.fast_sync.trust_indexes;
-    if ncsp_requested && trust_indexes && !explicit_maintenance {
+    if (ncsp_requested || config.fast_sync.package_sha256.is_some())
+        && trust_indexes
+        && !explicit_maintenance
+    {
         check_indexed_services(config, system)?;
     }
     // Only the NCSP importer may replace a marked ledger and its indexes.
     // Genesis handlers would otherwise overwrite cursors before verification.
-    if !interrupted_ncsp {
+    if !interrupted_ncsp && pinned_restore {
+        // Retain the read-only destination checks without writing genesis or
+        // repairing its indexes before the exact signed file has been verified.
+        crate::keystore::watermark_reconcile::check_required_indexes(system, config.role)?;
+        crate::keystore::watermark_reconcile::prepare_required_indexes(system, None)?;
+    } else if !interrupted_ncsp {
         // Maintenance tools may repair an existing ledger, but a fresh ledger
         // still must not initialize against populated optional stores.
         crate::keystore::watermark_reconcile::prepare_required_indexes(
@@ -159,7 +185,7 @@ pub(super) async fn initialize_chain_and_run_maintenance(
             || interrupted_ncsp
             || crate::sync::ncsp::is_ncsp_file(import_path)?
         {
-            let summary = crate::sync::ncsp::import_local(system, import_path, trust_indexes)
+            let summary = crate::sync::ncsp::import_local(system, import_path, &config.fast_sync)
                 .context("failed to verify and import NCSP package")?;
             info!(
                 target: "neo",

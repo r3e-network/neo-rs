@@ -83,10 +83,11 @@ pub(crate) fn mark_test_import_interrupted(system: &neo_system::NeoSystem) {
 pub(crate) fn import_local(
     system: &std::sync::Arc<neo_system::NeoSystem>,
     path: &std::path::Path,
-    trust_indexes: bool,
+    settings: &crate::config::FastSyncSection,
 ) -> anyhow::Result<ImportNcspSummary> {
-    if trust_indexes {
-        return indexed::import(system, path);
+    settings.validate_package_pin()?;
+    if settings.trust_indexes {
+        return indexed::import(system, path, settings.package_sha256);
     }
     if peek_ncsp_version(path)? == Some(indexed::VERSION) {
         anyhow::bail!(

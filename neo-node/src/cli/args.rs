@@ -611,6 +611,12 @@ pub(crate) struct NodeCli {
     )]
     pub trust_ncsp_indexes: bool,
 
+    /// Require the exact operator-signed v4 file from ncsp inspect (package_sha256).
+    /// Requires explicit index trust. On restart checks the installed source.
+    #[arg(long, value_name = "HEX", value_parser = crate::config::parse_ncsp_package_sha256,
+          help_heading = "Sync & Maintenance")]
+    pub ncsp_package_sha256: Option<[u8; 32]>,
+
     /// Export an NCSP package and exit (v3 by default, v4 with --export-ncsp-indexes).
     #[arg(
         long,

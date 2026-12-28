@@ -43,6 +43,12 @@ pub(crate) enum NodeCommand {
         /// Overrides the storage backend (`memory`, `mdbx`, `hybrid`).
         #[arg(long, value_name = "BACKEND")]
         backend: Option<String>,
+        /// Require indexed NCSP v4 signed by the operator key in NEO_NCSP_ML_DSA_PUBKEY.
+        #[arg(long)]
+        trust_ncsp_indexes: bool,
+        /// Pin the exact v4 package_sha256 from ncsp inspect. Requires explicit index trust.
+        #[arg(long, value_name = "HEX", value_parser = crate::config::parse_ncsp_package_sha256)]
+        ncsp_package_sha256: Option<[u8; 32]>,
         /// Overrides the health/metrics HTTP port.
         #[arg(long, value_name = "PORT")]
         health_port: Option<u16>,
@@ -147,6 +153,9 @@ pub(crate) enum NodeCommand {
         /// Require indexed NCSP v4 signed by the operator key in NEO_NCSP_ML_DSA_PUBKEY.
         #[arg(long, alias = "trust-ncsp-indexes")]
         trust_indexes: bool,
+        /// Pin the exact v4 package_sha256 from ncsp inspect. Requires explicit index trust.
+        #[arg(long, value_name = "HEX", value_parser = crate::config::parse_ncsp_package_sha256)]
+        ncsp_package_sha256: Option<[u8; 32]>,
     },
     /// Stream live contract storage entries to JSONL or CSV.
     DumpStorage {

@@ -117,7 +117,8 @@ async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
     }
     let (source, system, key, path, _temp) = ncsp::download_fixture();
     system.persist_genesis_if_absent().unwrap();
-    ncsp::indexed::import_with_key(&system, &path, key.public_key(), None).unwrap();
+    let pin = Crypto::sha256(&fs::read(&path).unwrap());
+    ncsp::indexed::import_with_key(&system, &path, key.public_key(), None, Some(pin)).unwrap();
     let ledger = neo_execution::LedgerContract::new();
     let tip = source.current_block_index();
     let hash = ledger.current_hash(&system.store_cache()).unwrap();
@@ -148,6 +149,10 @@ async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
         .unwrap()
         .unwrap();
     ncsp::set_trusted_state_root(&format!("{tip}:{}", history.state_root));
+    settings.package_sha256 = Some(pin);
+    assert!(super::check_installed_package_pin(&system, pin).unwrap());
+    assert!(super::check_installed_package_pin(&system, [0; 32]).is_err());
+    assert!(super::check_installed_package_pin(&source, pin).is_err());
     download(&system, &settings, false).await.unwrap();
     assert_eq!(system.current_block_index(), tip + 1);
     assert_eq!(
@@ -162,10 +167,10 @@ async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
             .contains("explicit operator key")
     );
     // A regular P2P ledger and an interrupted import are not completed snapshots.
-    assert!(!super::resume_indexed_catalog(&source, TESTNET_MAGIC, None).unwrap());
-    assert!(super::resume_indexed_catalog(&system, MAINNET_MAGIC, None).is_err());
+    assert!(!super::installed_indexed_snapshot(&source, TESTNET_MAGIC, None, None).unwrap());
+    assert!(super::installed_indexed_snapshot(&system, MAINNET_MAGIC, None, None).is_err());
     super::tests::mark_interrupted_ncsp(&system);
-    assert!(!super::resume_indexed_catalog(&system, TESTNET_MAGIC, None).unwrap());
+    assert!(!super::check_installed_package_pin(&system, pin).unwrap());
     assert_eq!(
         mirror.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -225,11 +230,31 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
     let mut acc = vec![0, 0, 0, 0, 1, 0, 0, 0];
     acc.extend_from_slice(&(genesis.len() as u32).to_le_bytes());
     acc.extend_from_slice(&genesis);
+    // Even a correct pin and trusted signature cannot promote ACC or v3.
+    // Exercise both a regular ACC path and an ACC renamed to .ncsp.
+    fs::write(temp.path().join("chain.acc"), &acc).unwrap();
+    fs::write(temp.path().join("renamed.ncsp"), &acc).unwrap();
+    for name in ["chain.acc", "renamed.ncsp", "legacy.ncsp"] {
+        let input = temp.path().join(name);
+        let sig = temp.path().join(format!("{name}.sig"));
+        detached_signature::sign_ncsp_file(&input, &sig, &key).unwrap();
+        let mut trusted = profile();
+        trusted.package_sha256 = Some(Crypto::sha256(&fs::read(&input).unwrap()));
+        let err = ncsp::import_local(&target, &input, &trusted).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected a signed indexed NCSP v4 package"),
+            "{err:#}"
+        );
+        assert_eq!(target.current_block_index(), 0);
+        assert!(!ncsp::has_incomplete_ncsp_import(&target.store()));
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let package = fs::read(&path).unwrap();
-    let digest = Hex::encode(Crypto::sha256(&package));
+    let pin = Crypto::sha256(&package);
+    let digest = Hex::encode(pin);
     let sig = temp.path().join("operator.sig");
     detached_signature::sign_ncsp_file(&path, &sig, &key).unwrap();
     let mut routes = file(Router::new(), "/tip.ncsp", package.clone());
@@ -278,8 +303,12 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
         }
     });
     let mut settings = profile();
+    settings.package_sha256 = Some(pin);
+    rejects(&target, &settings, "explicit indexed NCSP v4 URL").await;
     settings.url = Some(format!("{base}/tip.ncsp"));
     settings.trust_indexes = false;
+    rejects(&target, &settings, "requires explicit --trust-ncsp-indexes").await;
+    settings.package_sha256 = None;
     rejects(&target, &settings, "requires --trust-ncsp-indexes").await;
     settings.trust_indexes = true;
     for (name, reason) in [
@@ -299,7 +328,12 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
     assert!(reads.get_block(tip).is_none());
     settings.url = Some(format!("{base}/main.json"));
     rejects(&wrong_network, &settings, "wrong network or genesis").await;
-    settings.url = Some(format!("{base}/tip.json"));
+    settings.package_sha256 = Some([0; 32]);
+    for name in ["tip.ncsp", "tip.json"] {
+        settings.url = Some(format!("{base}/{name}"));
+        rejects(&target, &settings, "package SHA-256").await;
+    }
+    settings.package_sha256 = Some(pin);
     download(&target, &settings, false).await.unwrap();
     assert_eq!(target.current_block_index(), tip);
     let history = SnapshotHistory::read_bound(&target.store_cache(), TESTNET_MAGIC, tip)
@@ -315,6 +349,16 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
             .unwrap()
             .to_string()
     );
+    // A matching catalog height must not mask a different file or a chain
+    // that arrived at the same tip without a v4 restore, even in import-only.
+    for import_only in [false, true] {
+        settings.package_sha256 = Some([0; 32]);
+        let err = download(&target, &settings, import_only).await.unwrap_err();
+        assert!(err.to_string().contains("package SHA-256"), "{err:#}");
+        settings.package_sha256 = Some(pin);
+        let err = download(&source, &settings, import_only).await.unwrap_err();
+        assert!(err.to_string().contains("package SHA-256"), "{err:#}");
+    }
     // The same signed catalog at or below the installed tip is a no-op.
     download(&target, &settings, false).await.unwrap();
     download(&target, &settings, true).await.unwrap();
@@ -337,10 +381,15 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
             .contains("refusing to overwrite")
     );
     assert!(
-        super::resume_indexed_catalog(&target, TESTNET_MAGIC, Some(other.public_key()))
-            .unwrap_err()
-            .to_string()
-            .contains("pinned operator key")
+        super::installed_indexed_snapshot(
+            &target,
+            TESTNET_MAGIC,
+            Some(other.public_key()),
+            Some(pin)
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("pinned operator key")
     );
     ncsp::set_trusted_state_root(&format!("{}:{}", tip + 1, history.state_root));
     settings.url = Some(format!("{base}/tip.json"));

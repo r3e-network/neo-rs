@@ -847,6 +847,26 @@ pub(crate) struct MempoolSection {
     pub rebroadcast_interval_secs: Option<u64>,
 }
 
+/// Shared by TOML and clap. Pins name the exact signed bytes, not a logical ID.
+pub(crate) fn parse_ncsp_package_sha256(raw: &str) -> Result<[u8; 32], &'static str> {
+    const INVALID: &str = "NCSP package SHA-256 must be exactly 64 hexadecimal characters";
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(INVALID);
+    }
+    neo_cryptography::Hex::decode(raw)
+        .map_err(|_| INVALID)?
+        .try_into()
+        .map_err(|_| INVALID)
+}
+
+fn deserialize_package_sha256<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<[u8; 32]>, D::Error> {
+    parse_ncsp_package_sha256(&String::deserialize(value)?)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 /// One-shot chain bootstrap from an NGD data package or custom package URL.
 ///
 /// When enabled, the node downloads either:
@@ -887,6 +907,10 @@ pub(crate) struct FastSyncSection {
     /// Require operator-signed NCSP v4 indexes for local imports and fast sync.
     /// The operator's public key must be supplied via NEO_NCSP_ML_DSA_PUBKEY.
     pub trust_indexes: bool,
+    /// Exact operator-signed v4 file reported by ncsp inspect. Also checked
+    /// against the installed source on subsequent starts without a download.
+    #[serde(default, deserialize_with = "deserialize_package_sha256")]
+    pub package_sha256: Option<[u8; 32]>,
     /// Pinned NCSP state root (`HEIGHT:ROOT`).
     pub trusted_state_root: Option<String>,
 }
@@ -905,8 +929,20 @@ impl Default for FastSyncSection {
             cache_dir: "./data/bootstrap".to_string(),
             keep_package: false,
             trust_indexes: false,
+            package_sha256: None,
             trusted_state_root: None,
         }
+    }
+}
+
+impl FastSyncSection {
+    pub(crate) fn validate_package_pin(&self) -> anyhow::Result<()> {
+        if self.package_sha256.is_some() && !self.trust_indexes {
+            anyhow::bail!(
+                "--ncsp-package-sha256 / fast_sync.package_sha256 requires explicit --trust-ncsp-indexes or fast_sync.trust_indexes = true"
+            );
+        }
+        Ok(())
     }
 }
 

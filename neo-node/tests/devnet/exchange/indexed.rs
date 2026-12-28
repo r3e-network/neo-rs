@@ -174,6 +174,33 @@ async fn maintenance(cmd: Command, action: &str) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+async fn reject_pin(mut cmd: Command, expected: &str) -> Result<()> {
+    cmd.args([
+        "--trust-ncsp-indexes",
+        "--ncsp-package-sha256",
+        &"ab".repeat(32),
+    ]);
+    let output = timeout(
+        Duration::from_secs(45),
+        tokio::process::Command::from(cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("timed out waiting for NCSP file pin rejection")??;
+    ensure!(!output.status.success(), "accepted a different NCSP file");
+    ensure!(
+        [&output.stderr, &output.stdout]
+            .iter()
+            .any(|bytes| String::from_utf8_lossy(bytes).contains(expected)),
+        "unexpected failure instead of {expected}"
+    );
+    Ok(())
+}
+
 // The chain continues while the source shuts down. Wait for a witness at
 // the exported height itself, even if later roots are already signed.
 async fn signed_anchor(net: &Network, package: &Path) -> Result<SnapshotHistory> {
@@ -338,6 +365,10 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
     assert_eq!(report["checks"]["state_root_verified"], false);
     assert_eq!(report["history"]["state_root"], history.state_root);
     assert_eq!(report["history"]["block_hash"], history.block_hash);
+    let pin = report["package_sha256"]
+        .as_str()
+        .context("missing NCSP file digest")?;
+    assert_eq!(pin.len(), 64);
     let genesis = net.rpc(1, "getblockhash", json!([0])).await?;
     assert_eq!(report["genesis"], genesis);
     let journal = Hex::try_decode(
@@ -366,12 +397,15 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
         });
         std::fs::write(dir.join("anchor.json"), serde_json::to_vec(&reference)?)?;
     }
+    // Profile settings remain in effect on both offline restarts. The exchange
+    // uses the equivalent one-off CLI pin, checked before import and on reopen.
+    archive.insert_str(0, &format!("trust_indexes=true\npackage_sha256='{pin}'\n"));
     for (role, profile, slot) in [("archive", &archive, 2), ("exchange", &exchange, 0)] {
         let mut import = member::command_at(&net, role, None, profile, slot)?;
         import
             .arg("--import-ncsp")
             .arg(&package)
-            .args(["--trust-ncsp-indexes", "--import-only"])
+            .arg("--import-only")
             .env("NEO_NCSP_ML_DSA_PUBKEY", public.trim())
             .env(
                 "NEO_NCSP_STATE_ROOT_RPC",
@@ -379,6 +413,17 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
             )
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1");
+        if role == "exchange" {
+            // A failed first import must leave the same target usable.
+            let mut mismatch = member::command_at(&net, role, None, profile, slot)?;
+            mismatch
+                .arg("--import-ncsp")
+                .arg(&package)
+                .arg("--import-only")
+                .env("NEO_NCSP_ML_DSA_PUBKEY", public.trim());
+            reject_pin(mismatch, "package SHA-256 does not match").await?;
+            import.args(["--trust-ncsp-indexes", "--ncsp-package-sha256", pin]);
+        }
         maintenance(import, role).await?;
     }
     voter.shutdown()?;
@@ -390,6 +435,11 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
         assert_eq!(txs.proofs(&api).await?, proofs);
         restored.shutdown()?;
     }
+    reject_pin(
+        member::command_at(&net, "exchange", None, &exchange, 0)?,
+        "installed indexed NCSP package SHA-256",
+    )
+    .await?;
     let mut gateway = offline_start(&api, &exchange, "exchange", 0, &history).await?;
     assert_eq!(txs.receipts(&api).await?, receipts);
     // Pruning old MPT nodes must not turn a full archive's ledger into

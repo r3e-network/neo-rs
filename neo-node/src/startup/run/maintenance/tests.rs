@@ -11,6 +11,68 @@ fn has_genesis(system: &NeoSystem) -> bool {
 }
 
 #[tokio::test]
+async fn package_pin_requires_a_verified_source_before_writing_genesis() {
+    let system = NeoSystem::new_with_state_service_deferring_genesis(
+        ProtocolSettings::testnet(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let config: NodeConfig = toml::from_str(&format!(
+        "[fast_sync]\ntrust_indexes = true\npackage_sha256 = '{}'",
+        "ab".repeat(32)
+    ))
+    .unwrap();
+    let mut cli = NodeCli::parse_from(["neo-node", "--no-fast-sync"]);
+    let err = initialize_chain_and_run_maintenance(&cli, &config, false, &system, None, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("package SHA-256"), "{err:#}");
+    assert!(!has_genesis(&system));
+
+    // Hand off to the downloader without creating an unverified H0 ledger.
+    cli.no_fast_sync = false;
+    cli.fast_sync = true;
+    assert!(
+        !initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+            .await
+            .unwrap()
+    );
+    assert!(!has_genesis(&system));
+
+    let tmp = tempfile::tempdir().unwrap();
+    cli.fast_sync = false;
+    cli.import_only = true;
+    cli.import_ncsp = Some(tmp.path().join("missing.ncsp"));
+    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("failed to verify and import NCSP"),
+        "{err:#}"
+    );
+    assert!(!has_genesis(&system));
+    assert!(!crate::sync::ncsp::has_incomplete_ncsp_import(
+        &system.store()
+    ));
+    // An H0 database has no v4 source. Even if the profile enables downloads,
+    // an offline backup must never take that as evidence of a completed restore.
+    system.persist_genesis_if_absent().unwrap();
+    cli.import_ncsp = None;
+    cli.import_only = false;
+    let backup = tmp.path().join("backup");
+    cli.backup_dir = Some(backup.clone());
+    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("package SHA-256"), "{err:#}");
+    assert!(has_genesis(&system));
+    assert!(!backup.exists());
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn interrupted_ncsp_defers_genesis_only_for_recovery() {
     let system = NeoSystem::new_with_state_service_deferring_genesis(
         ProtocolSettings::testnet(),

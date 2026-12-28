@@ -19,13 +19,17 @@ use std::time::Instant;
 #[path = "transaction_tests.rs"]
 mod transaction_tests;
 
-pub(in crate::sync) fn import(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
+pub(in crate::sync) fn import(
+    system: &Arc<NeoSystem>,
+    path: &Path,
+    package_sha256: Option<[u8; 32]>,
+) -> Result<ImportNcspSummary> {
     // Never implicitly authorize the published state-snapshot key to attest
     // to transaction receipts and transfer indexes.
     let key = detached_signature::pinned_pubkey_from_env()?.context(
         "set NEO_NCSP_ML_DSA_PUBKEY to a trusted operator's public key for indexed NCSP",
     )?;
-    import_with_key(system, path, &key, None)
+    import_with_key(system, path, &key, None, package_sha256)
 }
 
 pub(in crate::sync) fn import_with_key(
@@ -33,6 +37,7 @@ pub(in crate::sync) fn import_with_key(
     path: &Path,
     key: &[u8; neo_cryptography::pqc::ML_DSA_65_PUBLIC_KEY_LEN],
     catalog_tip: Option<u32>,
+    package_sha256: Option<[u8; 32]>,
 ) -> Result<ImportNcspSummary> {
     let started = Instant::now();
     ensure!(
@@ -42,6 +47,10 @@ pub(in crate::sync) fn import_with_key(
     let mut sig = path.as_os_str().to_os_string();
     sig.push(".sig");
     let package = Package::open(path, Path::new(&sig), key)?;
+    ensure!(
+        package_sha256.is_none_or(|pin| pin == package.digest),
+        "indexed NCSP package SHA-256 does not match the required file"
+    );
     let manifest = &package.manifest;
     let h = &manifest.history;
     ensure!(

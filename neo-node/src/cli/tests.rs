@@ -12,6 +12,53 @@ fn parse_startup_args(args: &[&str]) -> clap::error::Result<NodeCli> {
 }
 
 #[test]
+fn ncsp_package_pin_is_strict_and_agrees_across_command_positions() {
+    let digest = "aB".repeat(32);
+    let pin = "--ncsp-package-sha256";
+    for args in [
+        &[
+            pin,
+            &digest,
+            "--trust-ncsp-indexes",
+            "--import-ncsp",
+            "a.ncsp",
+        ][..],
+        &["run", "--trust-ncsp-indexes", pin, &digest],
+        &[
+            "import-ncsp",
+            "--input",
+            "a.ncsp",
+            "--trust-indexes",
+            pin,
+            &digest,
+        ],
+    ] {
+        let cli = parse_startup_args(args).unwrap();
+        assert_eq!(cli.ncsp_package_sha256, Some([0xab; 32]));
+        assert!(cli.trust_ncsp_indexes);
+    }
+    for invalid in [
+        String::new(),
+        "1".repeat(63),
+        "1".repeat(65),
+        "g".repeat(64),
+        format!("0x{digest}"),
+        format!(" {digest}"),
+        format!("{digest}\n"),
+    ] {
+        assert!(parse_startup_args(&[pin, &invalid]).is_err());
+    }
+    for args in [
+        &[pin, &digest, "run", pin, &"12".repeat(32)][..],
+        &[pin, &digest, "--export-ncsp", "other.ncsp"],
+        &[pin, &digest, "--db-stat"],
+        &[pin, &digest, "devnet"],
+    ] {
+        assert!(parse_startup_args(args).is_err());
+    }
+}
+
+#[test]
 fn ncsp_inspect_state_outputs_are_mutually_exclusive() {
     let base = ["ncsp", "inspect", "--package", "role.ncsp"];
     let args = [base.as_slice(), &["--state-stream", "rows.ncsr"]].concat();

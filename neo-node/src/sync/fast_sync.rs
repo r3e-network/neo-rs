@@ -460,29 +460,49 @@ fn ensure_ncsp_bootstrap_allowed_for_height(
     Ok(())
 }
 
-/// An indexed catalog bootstraps an empty ledger. Once the local checkpoint is
-/// bound to this chain, resume over P2P even if the catalog has moved ahead.
-/// No remote data or new trust is accepted on this path.
-fn resume_indexed_catalog(
+/// A local package can belong to a private network with no NGD catalog.
+/// A fresh or interrupted import must still verify the file itself.
+pub(crate) fn check_installed_package_pin(system: &NeoSystem, pin: [u8; 32]) -> Result<bool> {
+    if bootstrap_height(system) == 0 {
+        return Ok(false);
+    }
+    let key = crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?;
+    installed_indexed_snapshot(system, system.settings().network, key.as_deref(), Some(pin))
+}
+
+/// Only the recorded source of a completed v4 restore can satisfy a file
+/// pin on restart. A ledger at the same height alone is insufficient.
+fn installed_indexed_snapshot(
     system: &NeoSystem,
     network: u32,
     operator: Option<&[u8; neo_cryptography::pqc::ML_DSA_65_PUBLIC_KEY_LEN]>,
+    package_sha256: Option<[u8; 32]>,
 ) -> Result<bool> {
     let height = bootstrap_height(system);
     if height == 0 {
         return Ok(false);
     }
     let view = system.try_read_snapshot()?;
-    let Some(history) =
-        neo_system::snapshot_history::SnapshotHistory::read_bound(&view, network, height)
-            .map_err(anyhow::Error::msg)?
-    else {
+    let history = neo_system::snapshot_history::SnapshotHistory::read_bound(&view, network, height)
+        .map_err(anyhow::Error::msg)?
+        .filter(|h| h.version == crate::sync::ncsp::indexed::VERSION);
+    if let Some(pin) = package_sha256
+        && !history
+            .as_ref()
+            .and_then(|h| h.source.as_ref())
+            .is_some_and(|source| {
+                source
+                    .package_sha256
+                    .eq_ignore_ascii_case(&Hex::encode(pin))
+            })
+    {
+        bail!(
+            "fast sync: installed indexed NCSP package SHA-256 is missing or does not match the requested pin"
+        );
+    }
+    let Some(history) = history else {
         return Ok(false);
     };
-    if history.version != crate::sync::ncsp::indexed::VERSION {
-        return Ok(false);
-    }
-    ngd_network_key(network)?;
     let ledger = neo_execution::LedgerContract::new();
     if ledger.current_index(&view)? != height
         || ledger.get_block_hash_by_index(&view, height)? != Some(ledger.current_hash(&view)?)
@@ -509,7 +529,7 @@ fn resume_indexed_catalog(
         target: "neo::fast_sync",
         local_height = height,
         imported_height = history.height,
-        "fast sync: indexed NCSP already installed, resuming over P2P"
+        "fast sync: verified installed indexed NCSP source"
     );
     Ok(true)
 }
@@ -526,22 +546,35 @@ pub(crate) async fn run_ngd_fast_sync(
     temp_state_verifier: bool,
     import_only: bool,
 ) -> Result<()> {
+    settings.validate_package_pin()?;
     let target = resolve_download_target(settings, network)?;
-    let operator =
-        if settings.trust_indexes {
-            let key = crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?;
-            if !import_only
-                && matches!(target, DownloadTarget::Catalog { .. })
-                && resume_indexed_catalog(system, network, key.as_deref())?
-            {
-                return Ok(());
-            }
-            Some(key.context(
+    let operator = if settings.trust_indexes {
+        let key = crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?;
+        let can_resume = !import_only && matches!(target, DownloadTarget::Catalog { .. });
+        if (can_resume || settings.package_sha256.is_some())
+            && installed_indexed_snapshot(system, network, key.as_deref(), settings.package_sha256)?
+            && can_resume
+        {
+            ngd_network_key(network)?;
+            return Ok(());
+        }
+        if settings.package_sha256.is_some()
+            && [&settings.url, &settings.source_url]
+                .into_iter()
+                .all(|url| url.as_deref().is_none_or(|s| s.trim().is_empty()))
+        {
+            bail!(
+                "an NCSP package pin requires a local package or an explicit indexed NCSP v4 URL or catalog"
+            );
+        }
+        Some(
+            key.context(
                 "indexed NCSP requires an explicit operator key in NEO_NCSP_ML_DSA_PUBKEY",
-            )?)
-        } else {
-            None
-        };
+            )?,
+        )
+    } else {
+        None
+    };
     let opts = DownloadOptions::from_connections(settings.connections);
     let cache_dir = PathBuf::from(&settings.cache_dir);
 
@@ -706,7 +739,13 @@ pub(crate) async fn run_ngd_fast_sync(
                 .with_context(|| format!("write NCSP package signature {}", sig_path.display()))?;
         }
         let summary = if let Some(key) = operator.as_deref() {
-            crate::sync::ncsp::indexed::import_with_key(system, &package_path, key, catalog_tip)
+            crate::sync::ncsp::indexed::import_with_key(
+                system,
+                &package_path,
+                key,
+                catalog_tip,
+                settings.package_sha256,
+            )
         } else {
             crate::sync::ncsp::import_downloaded_ncsp(system, &package_path, layout)
         }
