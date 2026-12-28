@@ -73,9 +73,11 @@ A generated user unit also needs `systemctl --user`.
   range and paths, then preview `neo-node db restore DIR --dry-run` or
   `scripts/restore-backup.sh DIR --dry-run`. Without `--dry-run` the native
   command writes immediately and the script prompts by default.
-  - Keep destinations separate from the backup and one another. The original
-    primary and its direct `ConsensusState` store can be restored together.
-    With `--to ROOT`, update every ledger, index and recovery path.
+  - Keep destinations separate from the backup and one another. In place,
+    the primary can move together with `ConsensusState` and the matching
+    network's default ApplicationLogs, TokensTracker and StateReads stores.
+    Save plugin settings separately. With `--to ROOT`, update every ledger,
+    index and recovery path.
   - An older ledger must never roll back signing history. Only consensus
     watermarks at the destination root are merged. Check the latest signer
     records separately after relocation. Never transfer a local `.lease` or

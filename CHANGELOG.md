@@ -12,6 +12,7 @@ for coverage and limits.
 - Fixed the online backup helper exiting while the copy was still running. Deployment backups check each store before rotation, including literal spaces and wildcard characters.
 - Include an existing dBFT recovery MDBX in offline backups when recovery logging is enabled. Stop on file-only recovery state or an unreadable signing watermark inventory.
 - Preserve original store paths when labels require aliases. Native and shell restores reject duplicate manifest keys, empty or repeated store names and missing databases or checksums.
+- Restore the default ApplicationLogs, TokensTracker and StateReads databases in place with their ledger and dBFT recovery store. The manual backup drill checks an old block and log after a validator resumes production.
 - Claim backup directories exclusively. A failed checkpoint no longer removes another job's copy.
 - Serialize publication and compare stable versions before promoting GitHub's latest release. Run native smoke tests on both macOS architectures. Temporary artifacts inherit repository retention.
 - Migrated GitHub Actions to Node.js 24 across all seven workflows. The manual benchmark job keeps its report and threshold check and drops an unreachable pull request comment step.

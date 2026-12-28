@@ -1423,12 +1423,22 @@ the recorded SHA-256 sums and require one for each `mdbx.dat`. Neither proves
 the snapshot is current or that it belongs to the intended network.
 
 **Check the layout.** Both tools default to the manifest paths. Use real
-directories, with no overlap between the backup and any target. Targets must
-neither coincide nor contain one another. The only nesting exception is when
-the manifest names the `primary_store` and another store maps directly to
-its `ConsensusState` child. Both are staged and published together, in either
-manifest order. The primary snapshot must have that child slot free.
-Overriding either path removes this exception.
+directories and keep the backup separate from every target. Keep all targets
+distinct. When restoring to the original paths, both tools stage these exact
+children of the manifest's `primary_store` with the primary and move them as
+one tree, in any manifest order.
+
+- `ConsensusState`
+- `Plugins/ApplicationLogs/ApplicationLogs_XXXXXXXX`
+- `Plugins/TokensTracker/TokensBalanceData_XXXXXXXX`
+- `Plugins/StateReads/StateReads_XXXXXXXX`
+
+For plugins, `XXXXXXXX` is the manifest's decimal `network_magic` rendered as
+eight uppercase hexadecimal digits. Each child needs its own snapshot and a
+vacant location in the primary copy. Any other overlap stops the restore.
+A shell `--store` override of the parent or child requires separate paths.
+The whole previous tree moves aside. Save plugin configuration and any
+other files outside the manifest separately and check them before restart.
 
 With `--to ROOT`, both tools create separate `ROOT/<store name>`
 destinations. Use the same options for preview and restore. Point `--storage`,
@@ -1487,8 +1497,10 @@ before proceeding. Once consistent, start only the chosen instance and check
 `/readyz`, advancing height, index coverage and the expected signing role.
 
 Run the backup drill **manually** through GitHub Actions using
-`.github/workflows/backup-drill.yml` from the repository. It exercises online backup, script restore, startup on
-the restored stores and offline backup.
+`.github/workflows/backup-drill.yml` from the repository. It covers online
+backup, script restore, startup on the copies and offline backup. A disposable
+validator then restores its ledger, ApplicationLogs and dBFT recovery store
+in place, checks an old block and its log, and produces a new block.
 
 #### Rolling Back
 
