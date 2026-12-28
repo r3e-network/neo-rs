@@ -145,6 +145,102 @@ impl StateReadsService {
         self.disk_store.get().is_some()
     }
 
+    /// Dedicated logical KV store for offline export or restore. The caller
+    /// must quiesce publication and flush the restored store before resuming.
+    #[must_use]
+    pub fn persistent_store(&self) -> Option<Arc<dyn Store>> {
+        self.disk_store.get().cloned()
+    }
+
+    /// Checks one logical row during offline transfer. The range table is
+    /// authoritative for empty blocks; only non-empty read sets get S rows.
+    pub fn verify_snapshot_record(key: &[u8], value: &[u8], tip: u32) -> Result<(), String> {
+        if key == DISK_RANGES_KEY {
+            return snapshot_ranges(value, tip).map(drop);
+        }
+        let [b'S', a, b, c, d] = key else {
+            return Err("invalid state-reads snapshot key".into());
+        };
+        let height = u32::from_be_bytes([*a, *b, *c, *d]);
+        if height > tip {
+            return Err(format!("state-reads record at {height} exceeds tip {tip}"));
+        }
+
+        let decompressed;
+        let raw = if let Some(body) = value.strip_prefix(&[DISK_VALUE_VERSION_ZSTD]) {
+            decompressed = neo_primitives::codec::compression::decompress(
+                body,
+                neo_primitives::codec::compression::CompressionAlgorithm::Zstd,
+                MAX_STATE_READS_DECOMPRESSED_BYTES,
+            )
+            .map_err(|err| format!("state-reads zstd decode failed: {err}"))?;
+            decompressed.as_slice()
+        } else {
+            value
+        };
+        let reads = decode_entry_bytes_v1(raw)?;
+        // The live decoder accepts historical trailing bytes. Snapshot rows
+        // must contain exactly the declared sorted and unique reads.
+        let len = 5 + reads
+            .iter()
+            .map(|(k, v)| 8 + k.len() + v.len())
+            .sum::<usize>();
+        if raw.len() != len || reads.is_empty() || !reads.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(format!("invalid state-reads snapshot record at {height}"));
+        }
+        Ok(())
+    }
+
+    /// Publishes a restored offline snapshot after per-row validation. Gaps
+    /// and a pruned prefix are allowed, but no S row may claim such a height.
+    pub fn reload_snapshot(&self, tip: u32) -> Result<(), String> {
+        if !self.is_enabled() {
+            return Err("state-reads collection is disabled".into());
+        }
+        let store = self
+            .disk_store
+            .get()
+            .ok_or("state-reads requires a persistent store")?;
+        let _disk_guard = self.disk_write_lock.lock();
+        let snapshot = store
+            .try_snapshot()
+            .map_err(|err| format!("open restored state-reads snapshot: {err}"))?;
+        let raw = snapshot
+            .try_get_bytes(DISK_RANGES_KEY)
+            .ok_or("missing state-reads completed ranges")?;
+        let completed_ranges = snapshot_ranges(&raw, tip)?;
+
+        // Probe only the first S key after each interval, in the same view
+        // as R. Avoid reading every block twice during a full import.
+        let next_key = |after: Option<&[u8]>| {
+            snapshot
+                .seek_limited_bytes(Some(b"S"), after, neo_storage::SeekDirection::Forward, 1)
+                .pop()
+                .map(|(key, _)| key)
+        };
+        let mut previous: Option<Vec<u8>> = None;
+        for (&start, &end) in &completed_ranges {
+            if start > 0 && next_key(previous.as_deref()).is_some_and(|key| key < disk_key(start)) {
+                return Err("state-reads record outside completed ranges".into());
+            }
+            previous = Some(disk_key(end));
+        }
+        if next_key(previous.as_deref()).is_some() {
+            return Err(format!("state-reads record beyond tip {tip}"));
+        }
+
+        let mut inner = self.inner.lock();
+        if inner.waiting_writers != 0 {
+            return Err("cannot reload state-reads while a writer is waiting".into());
+        }
+        *inner = StateReadsInner {
+            completed_ranges,
+            disk_revision: inner.disk_revision.wrapping_add(1),
+            ..StateReadsInner::default()
+        };
+        Ok(())
+    }
+
     /// Returns the configured disk sliding-window size in blocks (`None` = unlimited).
     #[must_use]
     pub fn retention_blocks(&self) -> Option<u32> {
@@ -647,6 +743,27 @@ fn decode_completed_ranges(raw: &[u8]) -> Result<Vec<(u32, u32)>, String> {
     Ok(ranges)
 }
 
+// Restoring a signed snapshot must not silently normalize malformed intervals
+// as the legacy best-effort startup loader does.
+fn snapshot_ranges(raw: &[u8], tip: u32) -> Result<BTreeMap<u32, u32>, String> {
+    let mut ranges = BTreeMap::new();
+    let mut previous_end = None::<u32>;
+    for (start, end) in completed_range_pairs(raw)? {
+        if start > end
+            || end > tip
+            || previous_end.is_some_and(|last| start <= last.saturating_add(1))
+        {
+            return Err("invalid state-reads snapshot intervals".into());
+        }
+        ranges.insert(start, end);
+        previous_end = Some(end);
+    }
+    if previous_end != Some(tip) {
+        return Err(format!("state-reads snapshot does not cover tip {tip}"));
+    }
+    Ok(ranges)
+}
+
 fn completed_range_pairs(
     raw: &[u8],
 ) -> Result<impl ExactSizeIterator<Item = (u32, u32)> + '_, String> {
@@ -957,6 +1074,120 @@ mod tests {
         assert!(completed_range_pairs(&raw[..raw.len() - 1]).is_err());
         raw.push(1);
         assert!(completed_range_pairs(&raw).is_err());
+    }
+
+    #[test]
+    fn snapshot_ranges_require_ordered_coalesced_intervals_ending_at_tip() {
+        let check = |pairs: &[(u32, u32)], tip| {
+            let mut raw = vec![DISK_RANGES_VERSION];
+            raw.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+            for (lo, hi) in pairs {
+                raw.extend_from_slice(&lo.to_le_bytes());
+                raw.extend_from_slice(&hi.to_le_bytes());
+            }
+            StateReadsService::verify_snapshot_record(DISK_RANGES_KEY, &raw, tip)
+        };
+        check(&[(0, 0)], 0).unwrap();
+        check(&[(2, 3), (7, u32::MAX)], u32::MAX).unwrap();
+        for pairs in [
+            &[][..],
+            &[(0, 4)],
+            &[(0, 6)],
+            &[(3, 2), (5, 5)],
+            &[(3, 3), (0, 5)],
+            &[(0, 2), (0, 5)],
+            &[(0, 2), (2, 5)],
+            &[(0, 2), (3, 5)],
+        ] {
+            assert!(check(pairs, 5).is_err(), "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_records_validate_height_encoding_and_read_sets() {
+        let verify = StateReadsService::verify_snapshot_record;
+        let key = disk_key(256);
+        let reads = vec![(vec![1], vec![]), (vec![2], vec![4; 512])];
+        let raw = encode_entry_bytes_v1(&reads);
+        verify(&key, &raw, 256).unwrap();
+        verify(&key, &encode_entry_bytes(&reads), 256).unwrap();
+        assert!(verify(&key, &raw, 255).is_err());
+        assert!(verify(&key[..4], &raw, 256).is_err());
+        assert!(verify(b"other", &raw, 256).is_err());
+        assert!(verify(&key, &raw[..raw.len() - 1], 256).is_err());
+        assert!(verify(&key, &[DISK_VALUE_VERSION_ZSTD], 256).is_err());
+        assert!(verify(&key, &encode_entry_bytes(&[]), 256).is_err());
+        let mut trailing = raw;
+        trailing.push(0);
+        assert!(verify(&key, &trailing, 256).is_err());
+        for first in [2, 3] {
+            let invalid = encode_entry_bytes(&[(vec![first], vec![]), (vec![2], vec![])]);
+            assert!(verify(&key, &invalid, 256).is_err());
+        }
+    }
+
+    #[test]
+    fn reload_snapshot_replaces_cached_ranges_and_rejects_orphaned_records() {
+        let service = StateReadsService::default();
+        service.set_enabled(true);
+        assert!(service.persistent_store().is_none());
+        assert!(service.reload_snapshot(7).is_err());
+        let store = Arc::new(MemoryStore::new());
+        service.set_persistent_store(store.clone());
+        let exported: Arc<dyn Store> = store.clone();
+        assert!(Arc::ptr_eq(&service.persistent_store().unwrap(), &exported));
+        assert!(service.reload_snapshot(7).is_err());
+        service.commit_empty_blocks([0, 1, 7]);
+        service.begin_block(8);
+        store.apply_batch(&BTreeMap::from([(DISK_RANGES_KEY.to_vec(), Some(vec![1]))]));
+        assert!(service.reload_snapshot(7).is_err());
+        assert_eq!(service.contiguous_completed_height(), Some(1));
+        let ranges = encode_completed_ranges(&BTreeMap::from([(2, 3), (6, 7)]));
+        let reads = vec![(vec![1], vec![2])];
+        let record = encode_entry_bytes(&reads);
+        store.apply_batch(&BTreeMap::from([
+            (DISK_RANGES_KEY.to_vec(), Some(ranges)),
+            (disk_key(7), Some(record.clone())),
+        ]));
+        for height in [1, 4, 8] {
+            store.apply_batch(&BTreeMap::from([(disk_key(height), Some(record.clone()))]));
+            assert!(service.reload_snapshot(7).is_err());
+            assert_eq!(service.contiguous_completed_height(), Some(1));
+            store.apply_batch(&BTreeMap::from([(disk_key(height), None)]));
+        }
+        service.set_enabled(false);
+        assert!(service.reload_snapshot(7).is_err());
+        service.set_enabled(true);
+        service.reload_snapshot(7).unwrap();
+        assert_eq!(service.contiguous_completed_height(), None);
+        assert_eq!(service.inner.lock().committed_bytes, 0);
+        assert!(service.get_block(1).is_none());
+        assert!(service.get_block(2).unwrap().reads.is_empty());
+        assert!(service.get_block(4).is_none());
+        assert_eq!(service.get_block(7).unwrap().reads, reads);
+        service.commit_blocks([8]);
+        assert!(service.get_block(8).is_none());
+        service.reset_all().unwrap();
+        assert!(service.get_block(7).is_none());
+    }
+
+    #[test]
+    fn reload_snapshot_prevents_rewarming_from_a_previous_disk_revision() {
+        let store = Arc::new(MemoryStore::new());
+        let service = StateReadsService::default();
+        service.set_persistent_store(store.clone());
+        service.set_enabled(true);
+        service
+            .commit_range_batch(0, 7, vec![(7, vec![(vec![1], vec![2])])])
+            .unwrap();
+        let stale = service.get_block_with(7, |disk| {
+            let before = disk.snapshot();
+            store.apply_batch(&BTreeMap::from([(disk_key(7), None)]));
+            service.reload_snapshot(7).unwrap();
+            Some(before)
+        });
+        assert_eq!(stale.unwrap().reads.len(), 1);
+        assert!(service.get_block(7).unwrap().reads.is_empty());
     }
 
     #[test]
