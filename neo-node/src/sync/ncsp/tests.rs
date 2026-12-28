@@ -2,6 +2,7 @@
 
 #[path = "tests/indexed.rs"]
 pub(super) mod indexed_cases;
+mod pending_oracle;
 
 use super::*;
 use neo_execution::LedgerContract;
