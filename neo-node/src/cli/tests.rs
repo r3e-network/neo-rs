@@ -1472,3 +1472,37 @@ fn parses_fast_sync_custom_url_and_import_only_flags() {
     assert!(cli.fast_sync_keep_package);
     assert!(cli.import_only);
 }
+
+#[test]
+fn ncsp_inspect_selects_known_indexes_with_strict_file_digests() {
+    use neo_system::snapshot_history::SnapshotIndex;
+    let digest = "Ab".repeat(32);
+    let args = [
+        "ncsp",
+        "inspect",
+        "--package",
+        "check.ncsp",
+        "--expect-index",
+    ];
+    let parse = |pin: &str| parse_startup_args(&[args.as_slice(), &[pin]].concat());
+    for pin in [
+        digest.clone(),
+        format!("ledger={digest}"),
+        format!("application_logs:{}", digest),
+        format!("tokens_tracker= {digest}"),
+        format!("state_reads=0x{digest}"),
+        format!("state_reads={}", &digest[..63]),
+        format!("state_reads={}!", &digest[..63]),
+    ] {
+        assert!(parse(&pin).is_err(), "{pin}");
+    }
+    let cmd = parse(&format!("application_logs={digest}")).unwrap();
+    let Some(NcspCommand::Inspect { pins, target, .. }) = cmd.ncsp_command else {
+        panic!("expected inspect")
+    };
+    assert_eq!(
+        pins.expect_index,
+        vec![(SnapshotIndex::ApplicationLogs, digest.to_ascii_lowercase())]
+    );
+    assert_eq!(*target, InspectTarget::default());
+}

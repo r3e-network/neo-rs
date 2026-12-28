@@ -1,6 +1,7 @@
 //! Subcommand enums for `neo-node`.
 
 use clap::Subcommand;
+use neo_system::snapshot_history::SnapshotIndex;
 use std::path::PathBuf;
 
 /// Optional modern subcommand interface (all legacy top-level flags remain supported).
@@ -572,6 +573,19 @@ pub(crate) struct InspectPins {
     /// Require the exact signed file digest before decoding any state rows.
     #[arg(long, value_name = "SHA256", value_parser = crate::config::parse_ncsp_package_sha256)]
     pub expect_sha256: Option<[u8; 32]>,
+    /// Match a nonempty signed section against an independently approved digest.
+    /// Repeat for application_logs, tokens_tracker and/or state_reads.
+    #[arg(long, value_name = "NAME=SHA256", value_parser = parse_index_pin)]
+    pub expect_index: Vec<(SnapshotIndex, String)>,
+}
+
+fn parse_index_pin(raw: &str) -> Result<(SnapshotIndex, String), &'static str> {
+    let (name, hash) = raw.split_once('=').ok_or("expected NAME=SHA256")?;
+    let index = serde_json::from_value(serde_json::Value::String(name.to_owned()))
+        .map_err(|_| "expected application_logs, tokens_tracker or state_reads")?;
+    crate::config::parse_ncsp_package_sha256(hash)
+        .map_err(|_| "expected 64 hexadecimal digits for the index SHA-256")?;
+    Ok((index, hash.to_ascii_lowercase()))
 }
 
 /// Opt-in, offline deployment checks for "ncsp inspect". Do not inherit

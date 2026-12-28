@@ -5,9 +5,10 @@
 use super::format::{Manifest, STORE_COUNT, Section};
 use super::*;
 use neo_cryptography::Hex;
-use neo_system::snapshot_history::SnapshotSource;
+use neo_system::snapshot_history::{SnapshotIndex, SnapshotIndexDigest, SnapshotSource};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{BufWriter, Seek, Write};
 use tempfile::NamedTempFile;
 
@@ -83,6 +84,31 @@ pub(super) struct Contents {
 }
 
 impl Contents {
+    /// Preserve the signed package's index digests even when this node did
+    /// not enable one of the corresponding services. Empty section digests
+    /// cannot serve as evidence of a matching index.
+    pub(super) fn index_digests(&self) -> BTreeMap<SnapshotIndex, SnapshotIndexDigest> {
+        [
+            (SnapshotIndex::ApplicationLogs, Section::Logs),
+            (SnapshotIndex::TokensTracker, Section::Tokens),
+            (SnapshotIndex::StateReads, Section::Reads),
+        ]
+        .into_iter()
+        .filter_map(|(index, section)| {
+            let part = &self.sections[section.index()];
+            (part.rows != 0).then(|| {
+                (
+                    index,
+                    SnapshotIndexDigest {
+                        rows: part.rows,
+                        sha256: part.sha256.clone(),
+                    },
+                )
+            })
+        })
+        .collect()
+    }
+
     pub(super) fn source(
         &self,
         package_sha256: String,
@@ -94,6 +120,7 @@ impl Contents {
             operator_key_sha256,
             contract_state_sha256: self.contract_state.sha256.clone(),
             contract_state_rows: self.contract_state.rows,
+            indexes: Some(self.index_digests()),
         }
     }
 

@@ -111,6 +111,13 @@ pub(in crate::sync::ncsp) fn inspect(
         state_input.is_none() || state_stream.is_none(),
         "--state-input and --state-stream cannot be combined"
     );
+    let mut expected = std::collections::BTreeMap::new();
+    for (index, pin) in &pins.expect_index {
+        ensure!(
+            expected.insert(*index, pin).is_none(),
+            "duplicate --expect-index for {index:?}"
+        );
+    }
     let mut package = Package::open(path, sig, key)?;
     ensure!(
         pins.expect_sha256.is_none_or(|pin| pin == package.digest),
@@ -133,6 +140,28 @@ pub(in crate::sync::ncsp) fn inspect(
             "indexed NCSP snapshot ID mismatch"
         );
     }
+    let mut checks = serde_json::json!({
+        "operator_signature":"ML-DSA-65",
+        "records_checked":true,
+        "ledger_checked":false,
+        "archive_links_checked":false,
+        "state_root_verified":false,
+        "execution_replayed":false,
+        "proof_verified":false
+    });
+    if !expected.is_empty() {
+        let actual = contents.index_digests();
+        for (index, pin) in &expected {
+            let section = actual
+                .get(index)
+                .with_context(|| format!("missing {index:?} section for --expect-index"))?;
+            ensure!(
+                &section.sha256 == *pin,
+                "indexed NCSP {index:?} SHA-256 mismatch"
+            );
+        }
+        checks["indexes_matched"] = serde_json::to_value(expected.keys().collect::<Vec<_>>())?;
+    }
     let report = Inspection {
         schema: "neo-rs.ncsp.inspect.v1",
         package_sha256: Hex::encode(package.digest),
@@ -141,15 +170,7 @@ pub(in crate::sync::ncsp) fn inspect(
         history: &history,
         contents: &contents,
         target: receiver,
-        checks: serde_json::json!({
-            "operator_signature":"ML-DSA-65",
-            "records_checked":true,
-            "ledger_checked":false,
-            "archive_links_checked":false,
-            "state_root_verified":false,
-            "execution_replayed":false,
-            "proof_verified":false
-        }),
+        checks,
     };
     let result = serde_json::to_value(report)?;
     if let Some(path) = state_input.or(state_stream) {

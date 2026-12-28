@@ -581,6 +581,7 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
     let mut pins = crate::cli::InspectPins {
         expect_id: Some(id.to_owned()),
         expect_sha256: Some(pin),
+        ..Default::default()
     };
     let pinned = |path: &Path, pins: &crate::cli::InspectPins, stream: Option<&Path>| {
         indexed::inspect(
@@ -648,4 +649,146 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
     assert_eq!(source.contract_state_rows, one["contract_state"]["rows"]);
     target.shutdown().await.unwrap();
     fixture.source.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_replay_matches_plugin_digests_without_matching_archive_metadata() {
+    use neo_system::snapshot_history::SnapshotIndex::{ApplicationLogs, StateReads, TokensTracker};
+    let f = Fixture::new(true, None);
+    // Execute the same blocks from genesis with a second operator and no
+    // historical trie. No source database or imported index is shared.
+    let (_, validator, _) = make_single_validator_settings();
+    let replay = f.target(false);
+    seed_genesis_state_validator(&replay, &validator);
+    let (_, tracker, _, _) = attach_stateful_plugins(&replay, None, None);
+    tracker
+        .bootstrap_native_balances_from_snapshot(replay.store_cache().data_cache(), 0)
+        .unwrap();
+    enable_reads(&replay);
+    for block in &f.blocks {
+        replay.persist_block(block.clone()).unwrap();
+    }
+    let other = f.path.with_file_name("replayed.ncsp");
+    indexed::export_attached(&replay, &other, 6).unwrap();
+    let authority = MlDsa65KeyPair::generate().unwrap();
+    let sig = other.with_extension("ncsp.sig");
+    detached_signature::sign_ncsp_file(&other, &sig, &authority).unwrap();
+    let reference = indexed::inspect(
+        &other,
+        &sig,
+        authority.public_key(),
+        &Default::default(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let mut pins = crate::cli::InspectPins::default();
+    for (index, slot) in [(StateReads, 3), (ApplicationLogs, 1), (TokensTracker, 2)] {
+        let entry = &reference["sections"][slot];
+        assert!(entry["rows"].as_u64().unwrap() > 0);
+        pins.expect_index
+            .push((index, entry["sha256"].as_str().unwrap().to_owned()));
+    }
+    let check = |pins: &crate::cli::InspectPins, dest: Option<&Path>| {
+        indexed::inspect(
+            &f.path,
+            &f.path.with_extension("ncsp.sig"),
+            f.key.public_key(),
+            pins,
+            None,
+            dest,
+            &Default::default(),
+        )
+    };
+    let got = check(&pins, None).unwrap();
+    assert_ne!(got["snapshot_id"], reference["snapshot_id"]);
+    assert_ne!(got["operator_key_sha256"], reference["operator_key_sha256"]);
+    assert_eq!(
+        got["history"]["block_hash"],
+        reference["history"]["block_hash"]
+    );
+    assert_eq!(
+        got["history"]["state_root"],
+        reference["history"]["state_root"]
+    );
+    assert_eq!(got["contract_state"], reference["contract_state"]);
+    assert_eq!(got["checks"]["execution_replayed"], false);
+    assert_eq!(got["checks"]["proof_verified"], false);
+    assert_eq!(
+        got["checks"]["indexes_matched"],
+        serde_json::json!(["application_logs", "tokens_tracker", "state_reads"])
+    );
+    let path = other.with_extension("ncsr");
+    for i in 0..3 {
+        let mut wrong = pins.clone();
+        wrong.expect_index[i].1 = "f0".repeat(32);
+        let err = check(&wrong, Some(&path)).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err:#}");
+        assert!(!path.exists());
+    }
+    pins.expect_index.push(pins.expect_index[0].clone());
+    assert!(
+        check(&pins, None)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+    );
+    // Source digests remain visible when the receiver disabled every plugin.
+    let bare = f.target(false);
+    f.restore(&bare).unwrap();
+    let installed = SnapshotHistory::read_bound(&bare.store_cache(), bare.settings().network, TIP)
+        .unwrap()
+        .unwrap();
+    assert!(
+        installed.application_logs.is_none()
+            && installed.tokens_tracker.is_none()
+            && installed.state_reads.is_none()
+    );
+    let mut record = serde_json::to_value(&installed).unwrap();
+    let expected = &record["source"]["indexes"];
+    for (i, name) in ["application_logs", "tokens_tracker", "state_reads"]
+        .iter()
+        .enumerate()
+    {
+        for field in ["rows", "sha256"] {
+            assert_eq!(expected[*name][field], reference["sections"][i + 1][field]);
+        }
+    }
+    let pruned = other.with_file_name("bare.ncsp");
+    indexed::export_attached(&bare, &pruned, 1).unwrap();
+    f.sign(&pruned);
+    let inspect_bare = |pins: &crate::cli::InspectPins| {
+        indexed::inspect(
+            &pruned,
+            &pruned.with_extension("ncsp.sig"),
+            f.key.public_key(),
+            pins,
+            None,
+            None,
+            &Default::default(),
+        )
+    };
+    let empty = inspect_bare(&Default::default()).unwrap();
+    let missing = crate::cli::InspectPins {
+        expect_index: vec![(
+            ApplicationLogs,
+            empty["sections"][1]["sha256"].as_str().unwrap().to_owned(),
+        )],
+        ..Default::default()
+    };
+    assert!(
+        inspect_bare(&missing)
+            .unwrap_err()
+            .to_string()
+            .contains("missing ApplicationLogs")
+    );
+
+    // A checkpoint installed by an older node has no source index digests.
+    record["source"].as_object_mut().unwrap().remove("indexes");
+    let previous: SnapshotHistory = serde_json::from_value(record).unwrap();
+    assert!(previous.source.unwrap().indexes.is_none());
+    for node in [bare, replay, f.source] {
+        node.shutdown().await.unwrap();
+    }
 }

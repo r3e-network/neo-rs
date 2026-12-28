@@ -6,6 +6,7 @@
 
 use neo_storage::{StorageKey, persistence::StoreCache};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// NCSP metadata shares the non-contract namespace with the traceable floor.
 const PREFIX_SNAPSHOT_HISTORY: u8 = 0xf8;
@@ -42,6 +43,40 @@ pub struct SnapshotHistory {
     pub source: Option<SnapshotSource>,
 }
 
+/// Individual v4 plugin sections. Ordering follows NCSP tags 9, 10 and 11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotIndex {
+    /// Block and transaction application receipts.
+    ApplicationLogs,
+    /// Token balances, transfers and tracking metadata.
+    TokensTracker,
+    /// Persisted read sets and their completed ranges.
+    StateReads,
+}
+
+/// Reproducible commitment to the source records, including the section tag
+/// and row count. This does not express a verified execution range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotIndexDigest {
+    /// Total stored records, including index metadata.
+    pub rows: u64,
+    /// Lowercase section SHA-256 in the NCSP v4 canonical record order.
+    pub sha256: String,
+}
+
+impl SnapshotIndexDigest {
+    fn is_valid(&self) -> bool {
+        self.rows > 0
+            && self.sha256.len() == 64
+            && self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+}
+
 /// Identifies the signed checkpoint. These values do not attest to execution
 /// of historical transactions. The source's signature and the state root are
 /// checked separately during import.
@@ -58,6 +93,10 @@ pub struct SnapshotSource {
     pub contract_state_sha256: String,
     /// Number of rows covered by the contract-state digest.
     pub contract_state_rows: u64,
+    /// Original nonempty index sections, independent of which services were
+    /// restored locally. Older installed v4 checkpoints lack this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexes: Option<BTreeMap<SnapshotIndex, SnapshotIndexDigest>>,
 }
 
 /// ApplicationLogs receipts at import.
@@ -151,6 +190,11 @@ impl SnapshotHistory {
         {
             return Err("snapshot history is inconsistent with this ledger".into());
         }
+        if let Some(indexes) = history.source.as_ref().and_then(|s| s.indexes.as_ref())
+            && indexes.values().any(|section| !section.is_valid())
+        {
+            return Err("invalid source index digest in snapshot history".into());
+        }
         let checkpoint = neo_execution::LedgerContract::new()
             .get_block_hash_by_index(cache, history.height)
             .map_err(|e| e.to_string())?;
@@ -167,5 +211,28 @@ impl SnapshotHistory {
             .get(&Self::key())
             .map(|item| serde_json::from_slice(item.value()))
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_index_digest_requires_positive_rows_and_canonical_hex() {
+        let valid = |rows, sha256| SnapshotIndexDigest { rows, sha256 }.is_valid();
+        for n in [1, u64::MAX] {
+            assert!(valid(n, "0a".repeat(32)));
+        }
+        assert!(!valid(0, "0a".repeat(32)));
+        for hash in [
+            "0".repeat(63),
+            "0".repeat(65),
+            "Ab".repeat(32),
+            "gg".repeat(32),
+            "á".repeat(32),
+        ] {
+            assert!(!valid(3, hash));
+        }
     }
 }

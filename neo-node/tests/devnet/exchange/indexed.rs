@@ -429,6 +429,15 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
             "--trusted-state-root",
             &format!("{}:{}", history.height, history.state_root),
         ]);
+        for (i, name) in ["state_reads", "tokens_tracker", "application_logs"]
+            .iter()
+            .enumerate()
+        {
+            let sha = report["sections"][3 - i]["sha256"]
+                .as_str()
+                .context("missing section SHA-256")?;
+            preflight.args(["--expect-index", &format!("{name}={sha}")]);
+        }
         preflight.arg("--config").arg(dir.join("node.toml"));
         let raw = maintenance(preflight, "offline recipient check").await?;
         ensure!(!String::from_utf8_lossy(&raw).contains(api.password.as_str()));
@@ -447,6 +456,10 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
         assert_eq!(target["requirements"]["tokens_tracker"]["nep17"], true);
         assert_eq!(inspected["history"], report["history"]);
         assert_eq!(inspected["checks"]["proof_verified"], false);
+        assert_eq!(
+            inspected["checks"]["indexes_matched"],
+            json!(["application_logs", "tokens_tracker", "state_reads"])
+        );
         assert_eq!(inspected["snapshot_id"], report["snapshot_id"]);
         if role == "exchange" {
             // A standalone profile can name a path without selecting a persistent
