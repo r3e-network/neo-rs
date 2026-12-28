@@ -2,7 +2,7 @@
 //!
 //! `vectors/vm/diff-vectors.json` (synthetic opcode-boundary probes) and
 //! `vectors/vm/chain-vectors.json` (real MainNet witness scripts) are produced
-//! for the cross-implementation lane: `neo-rpc-client/examples/vm_diff_runner.rs`
+//! for the cross-implementation lane: `neo-rpc-server/examples/vm_diff_runner.rs`
 //! (Rust) and `tools/csharp-vm-runner` (C#) emit the same envelope and
 //! `scripts/vm-diff.py` compares them field-by-field. That lane needs a .NET
 //! reference build and is run manually / in the compatibility workflow.

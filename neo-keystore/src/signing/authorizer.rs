@@ -15,10 +15,9 @@
 //! Chain state is reached through the [`TransactionChainQuery`] port and
 //! signatures are produced through the [`TransactionSigner`] port, so this
 //! module depends neither on an RPC client, an RPC server, nor on the ledger.
-//! `neo-rpc-client` implements the ports over its RPC connection and
-//! `neo-rpc-server` implements them over its local ledger snapshot; both call
-//! the same authorizer, so witness ordering and completion rules cannot drift
-//! between the two wallet surfaces.
+//! `neo-rpc-server` queries its local ledger snapshot through
+//! `LedgerChainQuery`. The authorizer retains ownership of signer ordering
+//! and completion checks regardless of the caller.
 //!
 //! Signature collection itself stays in [`ContractSignatureContext`], which
 //! already encodes the canonical `CheckSig`/`CheckMultisig` invocation-script
@@ -202,9 +201,7 @@ pub trait TransactionSigner: Send + Sync {
 
 /// Port: chain state consulted while authorizing a transaction.
 ///
-/// `neo-rpc-client` implements it over its RPC connection and
-/// `neo-rpc-server` over its local ledger snapshot, so neither side leaks its
-/// transport into the authorizer.
+/// `neo-rpc-server` implements these reads over a local ledger snapshot.
 #[async_trait::async_trait]
 pub trait TransactionChainQuery: Send + Sync {
     /// Error surfaced by the underlying transport or ledger.

@@ -129,8 +129,8 @@ pub(super) const TRANSACTION_TYPE_NAME: &str = "Neo.Network.P2P.Payloads.Transac
 ///
 /// Every method reads the snapshot in place, so each port future is ready on
 /// its first poll and the synchronous RPC handlers can drive it without a
-/// reactor. This is the server-side counterpart of the client's RPC port: both
-/// feed the same [`TransactionAuthorizer`].
+/// reactor. [`TransactionAuthorizer`] consumes these results through
+/// [`TransactionChainQuery`].
 pub(super) struct LedgerChainQuery {
     snapshot: PersistenceDataCache,
 }
@@ -238,7 +238,7 @@ pub(super) fn authorization_json(
 }
 #[derive(Debug)]
 pub(super) struct PreparedTransaction {
-    /// Authorization state shared with `neo-rpc-client`.
+    /// Authorization state for this signing request.
     pub(super) authorizer: TransactionAuthorizer,
     /// Unsigned serialization the signatures are produced against.
     pub(super) unsigned_data: Vec<u8>,

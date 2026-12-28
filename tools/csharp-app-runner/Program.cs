@@ -1,8 +1,8 @@
 // Cross-implementation syscall differential execution runner (C# side).
 //
-// Mirrors neo-core/examples/vm_syscall_runner.rs: runs syscall scripts on a
-// HOSTED Neo.SmartContract.ApplicationEngine and emits the same result schema
-// as neo-rpc-client/examples/vm_diff_runner.rs, so scripts/vm-diff.py can compare.
+// Runs syscall scripts on a hosted Neo.SmartContract.ApplicationEngine.
+// The result format is shared with neo-rpc-server/examples/vm_diff_runner.rs
+// for scripts/vm-diff.py. The standalone VM runner has no node syscall host.
 //
 // Usage:
 //   dotnet run --project tools/csharp-app-runner -- <in.json> <out.json>
