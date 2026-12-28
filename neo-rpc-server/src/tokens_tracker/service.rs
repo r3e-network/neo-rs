@@ -19,6 +19,8 @@ use super::{
     TrackerCheckpoint,
 };
 
+mod snapshot;
+
 /// Lightweight service wrapper exposing tracker settings, store, and optional runtime batch handle.
 #[derive(Clone)]
 pub struct TokensTrackerService {
