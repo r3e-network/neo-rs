@@ -60,13 +60,9 @@ impl Package {
 
     pub(super) fn scan(
         &mut self,
-        capture_state: bool,
+        mut audit: Audit,
         mut apply: impl FnMut(Section, Rows) -> Result<()>,
     ) -> Result<Audit> {
-        let mut audit = Audit::default();
-        if capture_state {
-            audit.digests.capture_state();
-        }
         let mut frames = FrameState::new(self.counts);
         for_each_frame(&mut self.reader, |tag, kind, raw| {
             let (section, rows) = frames.decode(tag, kind, &raw)?;
@@ -106,7 +102,11 @@ pub(in crate::sync::ncsp) fn inspect(
     state_input: Option<&Path>,
 ) -> Result<serde_json::Value> {
     let mut package = Package::open(path, sig, key)?;
-    let audit = package.scan(state_input.is_some(), |_, _| Ok(()))?;
+    let mut audit = Audit::default();
+    if state_input.is_some() {
+        audit.digests.capture_state();
+    }
+    let audit = package.scan(audit, |_, _| Ok(()))?;
     let mut history = package.manifest.history.clone();
     let contents = audit
         .finish(&mut history, None)?

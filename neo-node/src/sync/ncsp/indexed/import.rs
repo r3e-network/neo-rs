@@ -91,7 +91,8 @@ fn restore(
 ) -> Result<SnapshotHistory> {
     let result = (|| {
         prepare_import(system, true)?;
-        let audit = package.scan(false, |section, mut rows| {
+        let audit = records::Audit::for_chain(system.settings(), package.manifest.history.height);
+        let audit = package.scan(audit, |section, mut rows| {
             // A consensus-only recipient may not have any RPC index stores.
             if let Some(store) = target.store(section) {
                 if section == Section::Chain && !target.full {

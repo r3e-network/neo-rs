@@ -148,7 +148,7 @@ pub(super) fn export_stores(
     );
     let tip = chain::check(&cache, settings, &manifest, source.logs.as_deref())?;
     source.verify_source(&tip, &manifest.history)?;
-    let mut audit = Audit::default();
+    let mut audit = Audit::for_chain(settings, height);
     let mut counts = [0u64; STORE_COUNT];
     let snapshot_id = super::super::publish(output, |writer| {
         manifest.write_header(writer)?;

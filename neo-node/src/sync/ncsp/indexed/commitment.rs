@@ -121,7 +121,8 @@ impl Commitments {
             self.input_size = self.input_size.saturating_add(8 + key.len() + value.len());
             if self.state_rows > MAX_ROWS
                 || self.input_size > MAX_INPUT
-                || value.len() > neo_primitives::constants::MAX_STORAGE_VALUE_SIZE
+                || key.len() > neo_mpt::MAX_KEY_LENGTH / 2
+                || value.len() > neo_mpt::MAX_VALUE_LENGTH
             {
                 self.supported = false;
                 self.capture = None;
@@ -248,6 +249,28 @@ mod tests {
         ] {
             assert_ne!(a.contract_state.journal, b.contract_state.journal);
             assert_ne!(a.snapshot_id, b.snapshot_id);
+        }
+    }
+
+    #[test]
+    fn state_inputs_use_mpt_limits_including_native_storage() {
+        for (key_len, value_len, ok) in [
+            (68, 65_535, true),
+            (73, 65_543, true),
+            (81, 0, true),
+            (81, 131_076, true),
+            (82, 0, false),
+            (68, 131_077, false),
+        ] {
+            let mut d = Commitments::default();
+            d.capture_state();
+            let mut key = vec![1; key_len];
+            key[..4].copy_from_slice(&(-12i32).to_le_bytes());
+            key[4] = if value_len == 65_543 { 1 } else { 2 };
+            d.observe(Section::Chain, &key, &vec![1; value_len], true);
+            let report = d.finish(&manifest(), [1, 0, 0, 0]).unwrap();
+            assert_eq!(report.contract_state.journal.is_some(), ok);
+            assert_eq!(report.input.is_some(), ok);
         }
     }
 
