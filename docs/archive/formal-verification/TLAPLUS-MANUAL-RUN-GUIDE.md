@@ -1,8 +1,8 @@
 # TLA+ Model Checking - Manual Execution Guide
 
-**Date**: September 15, 2026  
-**Purpose**: Run TLC model checker on Neo-N3 PBFT consensus specification  
-**Environment**: Windows with PowerShell  
+**Date**: September 15, 2026<br>
+**Purpose**: Run TLC model checker on Neo-N3 PBFT consensus specification<br>
+**Environment**: Windows with PowerShell<br>
 
 ---
 
@@ -18,9 +18,9 @@ Execute two TLC model checking scenarios:
 
 ### Tools Ready (No Download Needed)
 ```
-✓ tla2tools.jar v1.7.4 location: D:\Git\neo-rs\.tools\tla2tools.jar
-✓ Fixed TLA+ spec: D:\Git\neo-rs\formal\consensus\model\node_fixed.tla
-✓ TLC configs: 
+✓ tla2tools.jar v1.7.4 location: C:\src\neo-rs\.tools\tla2tools.jar
+✓ Fixed TLA+ spec: C:\src\neo-rs\formal\consensus\model\node_fixed.tla
+✓ TLC configs:
    - tlc_healthy.cfg (n=4, f=1)
    - tlc_unhealthy.cfg (n=3, f=1)
 ```
@@ -67,7 +67,7 @@ Run these TWO commands sequentially (they take ~5-15 minutes each):
 ### Command 1: Healthy Configuration (n=4, f=1)
 
 ```powershell
-cd D:\Git\neo-rs\formal\consensus\model
+cd C:\src\neo-rs\formal\consensus\model
 java -jar ..\..\tools\tla2tools.jar consensus/node_fixed.tla -config tlc_healthy.cfg
 ```
 
@@ -89,7 +89,7 @@ Finished at: ... and executed 12345 states.
 ### Command 2: Unhealthy Configuration (n=3, f=1)
 
 ```powershell
-cd D:\Git\neo-rs\formal\consensus\model
+cd C:\src\neo-rs\formal\consensus\model
 java -jar ..\..\tools\tla2tools.jar consensus/node_fixed.tla -config tlc_unhealthy.cfg
 ```
 
@@ -171,12 +171,12 @@ Both scenarios produced expected results, confirming:
 
 | File | Purpose | Path |
 |------|---------|------|
-| tla2tools.jar | TLC model checker executable | `D:\Git\neo-rs\.tools\tla2tools.jar` |
-| node_fixed.tla | Fixed TLA+ consensus spec | `D:\Git\neo-rs\formal\consensus\model\node_fixed.tla` |
-| tlc_healthy.cfg | Config for n=4,f=1 run | `D:\Git\neo-rs\formal\consensus\model\tlc_healthy.cfg` |
-| tlc_unhealthy.cfg | Config for n=3,f=1 run | `D:\Git\neo-rs\formal\consensus\model\tlc_unhealthy.cfg` |
-| tlc_healthy_output.txt | Log from healthy run | `D:\Git\neo-rs\reports\formal\tlc_healthy_output.txt` |
-| tlc_unhealthy_output.txt | Log from unhealthy run | `D:\Git\neo-rs\reports\formal\tlc_unhealthy_output.txt` |
+| tla2tools.jar | TLC model checker executable | `C:\src\neo-rs\.tools\tla2tools.jar` |
+| node_fixed.tla | Fixed TLA+ consensus spec | `C:\src\neo-rs\formal\consensus\model\node_fixed.tla` |
+| tlc_healthy.cfg | Config for n=4,f=1 run | `C:\src\neo-rs\formal\consensus\model\tlc_healthy.cfg` |
+| tlc_unhealthy.cfg | Config for n=3,f=1 run | `C:\src\neo-rs\formal\consensus\model\tlc_unhealthy.cfg` |
+| tlc_healthy_output.txt | Log from healthy run | `C:\src\neo-rs\reports\formal\tlc_healthy_output.txt` |
+| tlc_unhealthy_output.txt | Log from unhealthy run | `C:\src\neo-rs\reports\formal\tlc_unhealthy_output.txt` |
 
 ---
 
