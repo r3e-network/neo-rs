@@ -23,6 +23,7 @@ See the [operator release notes](docs/releases/v1.3.0.md) for installation and u
 
 ### Correctness and compatibility
 
+- Fixed an intermittent journal reopen error when a subprocess starts during shutdown. The final writer releases its file lock explicitly. A second writer still fails immediately while the owner is active.
 - Fixed snapshot isolation, replay and recovery boundaries, hardfork-specific persistence and transaction tracking. See the [review and validation limits](docs/OPTIMIZATION_REVIEW.md).
 - Aligned exchange, Web and Agent results with committed transaction state. A conflicting execution record cannot establish a successful deposit. Reads leave pending transaction tracking intact.
 - The root [container entrypoint](docs/DEPLOYMENT.md) honors network, storage and backend declarations and rejects a selected network that conflicts with an explicit network magic. Verify the old volume path and `network.meta` before upgrading an existing deployment.
