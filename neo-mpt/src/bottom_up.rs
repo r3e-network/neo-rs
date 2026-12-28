@@ -253,6 +253,10 @@ where
         MptEncodedNodes::with_capacity(prepared.len().saturating_mul(2))
     };
     let root_hash = build_hash_node(&arena, &prepared, 0, budget, &mut root_chunk, &mut chunks)?;
+    // The encoded chunks own their bytes. Release expanded keys and leaf
+    // descriptors before allocating the merged archive and its dedup table.
+    let leaf_count = prepared.len();
+    drop((prepared, arena));
     if !root_chunk.is_empty() {
         chunks.push(root_chunk);
     }
@@ -263,8 +267,8 @@ where
         let total_bytes: usize = chunks.iter().map(MptEncodedNodes::total_value_bytes).sum();
         let mut merged = MptEncodedNodes::new();
         merged.reserve(total_entries, total_bytes);
-        for chunk in &chunks {
-            merged.append(chunk);
+        for chunk in chunks {
+            merged.append(&chunk);
         }
         merged
     };
@@ -273,7 +277,7 @@ where
     store.put_full_state_nodes_encoded(NODE_KEY_PREFIX, &encoded)?;
     Ok(BottomUpBuildStats {
         root_hash: Some(root_hash),
-        leaf_count: prepared.len(),
+        leaf_count,
         nodes_written,
     })
 }
@@ -469,17 +473,21 @@ where
         &mut root_chunk,
         &mut chunks,
     )?;
+    // Stage one owned chunk at a time so neither key scratch nor consumed
+    // chunks stay live alongside the growing store write batch.
+    let leaf_count = prepared.len();
+    drop((prepared, arena));
     if !root_chunk.is_empty() {
         chunks.push(root_chunk);
     }
     let mut nodes_written = 0usize;
-    for chunk in &chunks {
+    for chunk in chunks {
         nodes_written += chunk.len();
-        store.put_path_nodes_encoded(chunk)?;
+        store.put_path_nodes_encoded(&chunk)?;
     }
     Ok(BottomUpBuildStats {
         root_hash: Some(root_hash),
-        leaf_count: prepared.len(),
+        leaf_count,
         nodes_written,
     })
 }
@@ -740,6 +748,21 @@ mod tests {
         assert!(build_hash_trie_bottom_up(&store, &dup).is_err());
         let unsorted = vec![(vec![0x02], vec![1]), (vec![0x01], vec![2])];
         assert!(build_path_trie_bottom_up(&path_store, &unsorted).is_err());
+    }
+
+    #[test]
+    fn bottom_up_preserves_cross_chunk_dedup_and_distinct_paths() {
+        // All 16 subtrees are identical. At the parallel threshold each is
+        // encoded separately, but archive deduplication must still be global.
+        let items: Vec<_> = (0..=u8::MAX).map(|k| ([k], [0x42u8])).collect();
+        let archive = build_hash_trie_bottom_up(&MemorySnapshot::new(), &items).unwrap();
+        let pruned = build_path_trie_bottom_up(&MemorySnapshot::new(), &items).unwrap();
+        assert!(archive.root_hash.is_some());
+        assert_eq!(archive.root_hash, pruned.root_hash);
+        assert_eq!(archive.leaf_count, items.len());
+        assert_eq!(pruned.leaf_count, items.len());
+        assert_eq!(archive.nodes_written, 3); // One leaf, one shared branch and the root.
+        assert_eq!(pruned.nodes_written, 256 + 16 + 1);
     }
 
     #[test]
