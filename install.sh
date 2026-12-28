@@ -92,7 +92,14 @@ while [ "$#" -gt 0 ]; do
 done
 
 TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'neo-rs-install')"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+STAGE_DIR=""
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [ -n "$STAGE_DIR" ]; then rm -rf "$STAGE_DIR"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 download_file() {
   local url="$1"
@@ -221,11 +228,9 @@ default_install_dir() {
 }
 
 install_binary_atomic() {
-  local src="$1"
-  local dest_dir="$2"
-  local bin_name="$3"
+  local dest_dir="$1"
+  local bin_name="$2"
   local target="${dest_dir}/${bin_name}"
-  local tmp="${dest_dir}/.${bin_name}.new.$$"
   local prev_tmp="${dest_dir}/.${bin_name}.prev.$$"
 
   if [ -f "$target" ]; then
@@ -234,17 +239,34 @@ install_binary_atomic() {
       mv -f "$prev_tmp" "${target}.prev" 2>/dev/null || rm -f "$prev_tmp"
     fi
   fi
-  if ! cp "$src" "$tmp"; then
-    rm -f "$tmp"
-    err "failed to copy ${bin_name} into ${dest_dir}"
-  fi
-  chmod 0755 "$tmp"
-  # Atomic same-directory rename replaces the inode cleanly even while an older
+  # Atomic same-filesystem rename replaces the inode cleanly even while an older
   # neo-node binary is still running (avoids Linux ETXTBSY "Text file busy").
-  if ! mv -f "$tmp" "$target"; then
-    rm -f "$tmp"
+  if ! mv -f "$STAGE_DIR/$bin_name" "$target"; then
     err "failed to atomically install ${target}"
   fi
+}
+
+install_tools() {
+  local src="$1" dest="$2" tag="$3" bin name
+  # Stage all three before replacing any installed tool. Probe the node on
+  # the destination filesystem because the download directory can be noexec.
+  mkdir -p "$dest"
+  STAGE_DIR="$(mktemp -d "$dest/.neo-rs-install.XXXXXXXX")"
+  for bin in "${BINARIES[@]}"; do
+    name="${bin}${BIN_EXT}"
+    if [ ! -f "$src/$name" ] || [ ! -s "$src/$name" ]; then
+      err "missing or empty binary: $name"
+    fi
+    [ ! -d "$dest/$name" ] || err "binary destination is a directory: $dest/$name"
+    cp "$src/$name" "$STAGE_DIR/$name"
+    chmod 0755 "$STAGE_DIR/$name"
+  done
+  VER_OUTPUT="$("$STAGE_DIR/neo-node$BIN_EXT" --version)" || err "neo-node --version failed for $tag"
+  VER_OUTPUT="${VER_OUTPUT%$'\r'}"
+  [ "$VER_OUTPUT" = "neo-node ${tag#v}" ] || err "neo-node version does not match $tag"
+  for bin in "${BINARIES[@]}"; do
+    install_binary_atomic "$dest" "${bin}${BIN_EXT}"
+  done
 }
 
 install_from_source() {
@@ -276,14 +298,12 @@ EOF
     if [ "${TARGET}" = "x86_64-pc-windows-msvc" ]; then
       node_features="full,ai-first,tee,windows-tpm"
     fi
-    cargo build --release --locked -p neo-node --features "${node_features}"
-    cargo build --release --locked -p neo-anvil -p neo-validator
+    # Keep both builds in this temporary checkout even with CARGO_TARGET_DIR.
+    cargo build --release --locked --target-dir target -p neo-node --features "${node_features}"
+    cargo build --release --locked --target-dir target -p neo-anvil -p neo-validator
   )
 
-  mkdir -p "$dest"
-  for bin in "${BINARIES[@]}"; do
-    install_binary_atomic "${src_dir}/target/release/${bin}${BIN_EXT}" "$dest" "${bin}${BIN_EXT}"
-  done
+  install_tools "${src_dir}/target/release" "$dest" "$tag"
 
   local cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/neo-rs"
   if [ -f "${src_dir}/config/config.example.toml" ] && [ ! -f "${cfg_dir}/config.example.toml" ]; then
@@ -407,11 +427,7 @@ else
     PKG_DIR="${EXTRACT_DIR}/${PKG_NAME}"
     [ -d "$PKG_DIR" ] || err "unexpected archive layout: missing ${PKG_NAME}/"
 
-    mkdir -p "$INSTALL_DIR"
-    for bin in "${BINARIES[@]}"; do
-      [ -f "${PKG_DIR}/${bin}${BIN_EXT}" ] || err "archive missing expected binary: ${bin}${BIN_EXT}"
-      install_binary_atomic "${PKG_DIR}/${bin}${BIN_EXT}" "$INSTALL_DIR" "${bin}${BIN_EXT}"
-    done
+    install_tools "$PKG_DIR" "$INSTALL_DIR" "$TAG"
 
     cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/neo-rs"
     if [ -f "${PKG_DIR}/config/config.example.toml" ] && [ ! -f "${cfg_dir}/config.example.toml" ]; then
@@ -423,7 +439,6 @@ fi
 
 add_to_path_if_needed "$INSTALL_DIR"
 
-VER_OUTPUT="$("${INSTALL_DIR}/neo-node${BIN_EXT}" --version)"
 say "installed ${VER_OUTPUT} in ${INSTALL_DIR}"
 cat <<EOF
 

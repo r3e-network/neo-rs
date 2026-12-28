@@ -62,34 +62,49 @@
         Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $ZipPath -UseBasicParsing
         Invoke-WebRequest -Uri "$BaseUrl/$Asset.sha256" -OutFile $SumPath -UseBasicParsing
 
-        $Expected = ((Get-Content -Path $SumPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-        $Actual = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+        $Expected = ((Get-Content -LiteralPath $SumPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+        $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
         if (-not $Expected -or $Expected -ne $Actual) {
             throw "SHA-256 verification failed for ${Asset}: expected '$Expected', got '$Actual'"
         }
         Write-Host "neo-rs-install: SHA-256 verified ($Actual)"
 
         $ExtractDir = Join-Path $TmpDir "extract"
-        Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
+        Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
         $PkgDir = Join-Path $ExtractDir $PkgName
-        if (-not (Test-Path $PkgDir)) {
+        if (-not (Test-Path -LiteralPath $PkgDir -PathType Container)) {
             throw "Unexpected archive layout: missing $PkgName\"
         }
 
-        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-        foreach ($bin in @("neo-node.exe", "neo-anvil.exe", "neo-validator.exe")) {
+        # Validate the full payload before replacing tools or updating the profile.
+        $Binaries = @("neo-node.exe", "neo-anvil.exe", "neo-validator.exe")
+        foreach ($bin in $Binaries) {
             $src = Join-Path $PkgDir $bin
-            if (-not (Test-Path $src)) {
-                throw "Archive missing expected binary: $bin"
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf) -or (Get-Item -LiteralPath $src).Length -eq 0) {
+                throw "Missing or empty binary: $bin"
             }
-            Copy-Item -Path $src -Destination (Join-Path $InstallDir $bin) -Force
+            if (Test-Path -LiteralPath (Join-Path $InstallDir $bin) -PathType Container) {
+                throw "Binary destination is a directory: $bin"
+            }
+        }
+        $verOut = & (Join-Path $PkgDir "neo-node.exe") --version
+        if ($LASTEXITCODE -ne 0) {
+            throw "neo-node --version failed for $Tag"
+        }
+        if ($verOut -isnot [string] -or $verOut -cne "neo-node $($Tag.Substring(1))") {
+            throw "neo-node version does not match $Tag"
+        }
+
+        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+        foreach ($bin in $Binaries) {
+            Copy-Item -LiteralPath (Join-Path $PkgDir $bin) -Destination (Join-Path $InstallDir $bin) -Force
         }
 
         $exampleCfg = Join-Path $PkgDir "config\config.example.toml"
         $destCfg = Join-Path $ConfigDir "config.example.toml"
-        if ((Test-Path $exampleCfg) -and -not (Test-Path $destCfg)) {
+        if ((Test-Path -LiteralPath $exampleCfg) -and -not (Test-Path -LiteralPath $destCfg)) {
             New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
-            Copy-Item -Path $exampleCfg -Destination $destCfg -Force
+            Copy-Item -LiteralPath $exampleCfg -Destination $destCfg -Force
         }
 
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -104,7 +119,6 @@
             $env:PATH = "$InstallDir;$env:PATH"
         }
 
-        $verOut = & (Join-Path $InstallDir "neo-node.exe") --version
         Write-Host "neo-rs-install: installed $verOut in $InstallDir"
         Write-Host ""
         Write-Host "Installed commands:"
@@ -116,8 +130,8 @@
         Write-Host "  neo-node --network mainnet"
         Write-Host "  neo-node --network testnet"
     } finally {
-        if (Test-Path $TmpDir) {
-            Remove-Item -Recurse -Force $TmpDir
+        if (Test-Path -LiteralPath $TmpDir) {
+            Remove-Item -Recurse -Force -LiteralPath $TmpDir
         }
     }
 }
