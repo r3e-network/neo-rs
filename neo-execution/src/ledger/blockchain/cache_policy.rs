@@ -82,6 +82,15 @@ pub const MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT: usize = 3;
 /// in the unverified cache are charged to the budget as well.
 pub const MAX_UNVERIFIED_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+fn blocks_same_witnesses(a: &Block, b: &Block) -> bool {
+    a.header.witness == b.header.witness
+        && a.transactions.len() == b.transactions.len()
+        && a.transactions
+            .iter()
+            .zip(&b.transactions)
+            .all(|(ta, tb)| ta.witnesses() == tb.witnesses())
+}
+
 /// The persisted block bodies a cache policy may reclaim, as it needs them.
 ///
 /// The bodies cached by the ledger context are a fast path only: the store can
@@ -563,10 +572,9 @@ impl BlockCachePolicy {
         // honest block (whose hash is then suppressed by the peer dedup cache).
         let mut replaced = None;
         if let Some(existing) = self.unverified.get(&index) {
-            if existing
-                .iter()
-                .any(|candidate| candidate.hash == block_hash)
-            {
+            if existing.iter().any(|candidate| {
+                candidate.hash == block_hash && blocks_same_witnesses(&candidate.block, &block)
+            }) {
                 return true;
             }
             if existing.len() >= MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT {

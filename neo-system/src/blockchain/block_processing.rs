@@ -286,7 +286,10 @@ impl Blockchain {
         // holds, so the block is charged once.
         self.cache
             .admit_unverified(block.clone(), hash, Some(retained), self.ledger.as_ref());
-        if !explicit_relay && block_index.saturating_add(99) >= header_height {
+        if !explicit_relay
+            && (current_height.checked_add(1) == Some(block_index) || block.transactions.is_empty())
+            && block_index.saturating_add(99) >= header_height
+        {
             let _ = context.local_node.relay_directly(
                 RelayInventory::Block(block.as_ref().clone()),
                 Some(block_index),

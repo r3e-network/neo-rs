@@ -583,7 +583,7 @@ fn committee_hex_and_point_errors_remain_string_errors() {
             .unwrap_err()
             .starts_with("Invalid ECPoint hex 'not hex': ")
     );
-    let expected = ECPoint::from_bytes(&[1]).unwrap_err().to_string();
+    let expected = ECPoint::decode_secp256r1(&[1]).unwrap_err().to_string();
     assert_eq!(
         stream_settings(r#"{"StandbyCommittee":["01"]}"#).unwrap_err(),
         expected

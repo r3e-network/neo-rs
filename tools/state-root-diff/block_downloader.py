@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from diff_state_roots import hash256
 
@@ -19,6 +19,14 @@ MAX_FIXTURE_BYTES = 256 * 1024 * 1024  # rust_state_processor.rs
 MAINNET_MAGIC = 860833102
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError(f"unexpected HTTP redirect ({code})")
+
+
+_OPENER = build_opener(ProxyHandler({}), _NoRedirect())
+
+
 class BlockDownloader:
     def __init__(self, rpc_url):
         self.rpc_url = validate_rpc_url(rpc_url)
@@ -26,8 +34,11 @@ class BlockDownloader:
     def _rpc_call(self, method, params):
         payload = {"jsonrpc": "2.0", "method": method, "params": params, "id": 1}
         request = Request(self.rpc_url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
-        with urlopen(request, timeout=30) as response:
-            result, error = decode_rpc_reply(response.read())
+        with _OPENER.open(request, timeout=30) as response:
+            raw = response.read(MAX_FIXTURE_BYTES + 1)
+            if len(raw) > MAX_FIXTURE_BYTES:
+                raise ValueError(f"{method}: response exceeds {MAX_FIXTURE_BYTES} bytes")
+            result, error = decode_rpc_reply(raw)
         if error:
             raise ValueError(f"{method}: {error}")
         return result

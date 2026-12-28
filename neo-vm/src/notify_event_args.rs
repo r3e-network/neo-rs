@@ -22,7 +22,10 @@ pub struct NotifyEventArgs {
     /// The arguments of the event
     pub state: Vec<StackItem>,
 
-    /// Lazily initialized read-only `Array` handle mirroring C# `NotifyEventArgs.State`
+    /// Whether the event state was emitted as a `Struct` rather than an `Array`.
+    pub is_struct: bool,
+
+    /// Lazily initialized read-only `Array`/`Struct` handle mirroring C# `NotifyEventArgs.State`
     /// so pre-`HF_Domovoi` `GetNotifications` calls observe identical `State` reference identity.
     state_array: OnceLock<StackItem>,
 }
@@ -38,6 +41,7 @@ impl Clone for NotifyEventArgs {
             script_hash: self.script_hash,
             event_name: self.event_name.clone(),
             state: self.state.clone(),
+            is_struct: self.is_struct,
             state_array,
         }
     }
@@ -56,6 +60,7 @@ impl NotifyEventArgs {
             script_hash,
             event_name: event_name.into(),
             state,
+            is_struct: false,
             state_array: OnceLock::new(),
         }
     }
@@ -72,23 +77,51 @@ impl NotifyEventArgs {
             script_hash,
             event_name: event_name.into(),
             state,
+            is_struct: false,
             state_array: OnceLock::new(),
         }
     }
 
-    /// Returns the lazily initialized read-only `StackItem::Array` representing `State`.
+    /// Initializes a new instance preserving whether `state` was a `Struct`.
+    pub fn new_with_container_kind(
+        container: Option<Arc<dyn Verifiable>>,
+        script_hash: UInt160,
+        event_name: impl Into<Cow<'static, str>>,
+        state: Vec<StackItem>,
+        is_struct: bool,
+    ) -> Self {
+        Self {
+            script_container: container,
+            script_hash,
+            event_name: event_name.into(),
+            state,
+            is_struct,
+            state_array: OnceLock::new(),
+        }
+    }
+
+    /// Returns the lazily initialized read-only `StackItem::Array` or `StackItem::Struct`
+    /// representing `State`.
     ///
-    /// Repeated calls return clones pointing to the same underlying `Array` handle,
+    /// Repeated calls return clones pointing to the same underlying container handle,
     /// matching C# `NotifyEventArgs.State` identity prior to `HF_Domovoi`.
     #[must_use]
     pub fn shared_state_array(&self) -> StackItem {
         self.state_array
             .get_or_init(|| {
-                let state_array = StackItem::from_array(self.state.clone());
-                if let StackItem::Array(arr) = &state_array {
-                    arr.set_read_only(true);
+                if self.is_struct {
+                    let state_struct = StackItem::from_struct(self.state.clone());
+                    if let StackItem::Struct(st) = &state_struct {
+                        st.set_read_only(true);
+                    }
+                    state_struct
+                } else {
+                    let state_array = StackItem::from_array(self.state.clone());
+                    if let StackItem::Array(arr) = &state_array {
+                        arr.set_read_only(true);
+                    }
+                    state_array
                 }
-                state_array
             })
             .clone()
     }

@@ -1095,15 +1095,32 @@ impl PersistenceDataCache {
             raw_write_index,
             state_root_dict_prefix_mask,
         } = &mut *state;
-        bulk_raw_writes.clear();
-        owned_raw_writes.clear();
-        singleton_raw_writes.clear();
-        raw_write_index.get_mut().clear();
-        *state_root_dict_prefix_mask = 0;
         // The backing snapshot stays pinned to the pre-commit database. Keep
         // read-your-writes mirrors without labelling them as reads of that pin.
         let mut mirrors = 0;
         let existing = self.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
+        // Migrate raw write arenas into dictionary mirrors before clearing so
+        // snapshot-backed caches keep read-your-writes consistency post-commit.
+        let mut migrate_raw = |raw_k: &[u8], raw_v: &[u8]| {
+            let sk = StorageKey::from_bytes(raw_k);
+            mirrors |= Self::overlay_mirror_bit(sk.id);
+            dictionary.insert(
+                sk,
+                Trackable::new(StorageItem::from_slice(raw_v), TrackState::None),
+            );
+        };
+        for (raw_k, raw_v) in bulk_raw_writes.iter() {
+            migrate_raw(raw_k, raw_v);
+        }
+        for (raw_k, raw_v) in owned_raw_writes.drain(..) {
+            migrate_raw(&raw_k, &raw_v);
+        }
+        for (raw_k, raw_v) in singleton_raw_writes.drain(..) {
+            migrate_raw(&raw_k, &raw_v);
+        }
+        bulk_raw_writes.clear();
+        raw_write_index.get_mut().clear();
+        *state_root_dict_prefix_mask = 0;
         dictionary.retain(|key, trackable| match trackable.state {
             TrackState::Added | TrackState::Changed => {
                 mirrors |= Self::overlay_mirror_bit(key.id);
@@ -1113,9 +1130,17 @@ impl PersistenceDataCache {
                 trackable.state = TrackState::None;
                 true
             }
-            TrackState::Deleted => false,
-            TrackState::None
-                if key.id == i32::MIN && existing & Self::overlay_mirror_bit(key.id) != 0 =>
+            TrackState::Deleted => {
+                mirrors |= Self::overlay_mirror_bit(key.id);
+                if key.id == i32::MIN {
+                    *state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
+                }
+                trackable.state = TrackState::NotFound;
+                true
+            }
+            TrackState::None | TrackState::NotFound
+                if key.id == i32::MIN
+                    && (existing | mirrors) & Self::overlay_mirror_bit(key.id) != 0 =>
             {
                 *state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
                 true
@@ -1123,13 +1148,15 @@ impl PersistenceDataCache {
             TrackState::None | TrackState::NotFound => true,
         });
         if !live_cells.is_empty() {
-            live_cells.retain(|key, _| dictionary.contains_key(key));
+            live_cells.retain(|key, _| {
+                dictionary
+                    .get(key)
+                    .is_some_and(|entry| entry.state != TrackState::NotFound)
+            });
         }
-        if dictionary.is_empty() {
-            self.shared
-                .dictionary_non_empty
-                .store(false, Ordering::Release);
-        }
+        self.shared
+            .dictionary_non_empty
+            .store(!dictionary.is_empty(), Ordering::Release);
         if mirrors != 0 {
             self.shared
                 .overlay_mirrors_mask

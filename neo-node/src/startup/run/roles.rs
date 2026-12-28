@@ -407,6 +407,7 @@ pub(super) struct ShutdownContext<'a> {
     pub(super) application_logs_service: Option<&'a ApplicationLogsService>,
     pub(super) tokens_tracker_service: Option<&'a TokensTrackerService>,
     pub(super) oracle_service: Option<&'a Arc<OracleService>>,
+    pub(super) systemd_watchdog: Option<super::super::signal::SystemdWatchdog>,
     #[cfg(feature = "tee")]
     pub(super) tee_runtime: Option<&'a Arc<crate::keystore::tee_integration::TeeRuntime>>,
 }
@@ -536,8 +537,58 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
         health.write().await.is_shutting_down = true;
     }
 
+    shutdown_services_and_flush(ShutdownPlan {
+        persist_state: true,
+        devnet_member: ctx.devnet_member,
+        node_config: ctx.node_config,
+        storage_dir: ctx.storage_dir,
+        system: ctx.system,
+        background_tasks: ctx.background_tasks,
+        rpc_server: ctx.rpc_server,
+        application_logs_service: ctx.application_logs_service,
+        tokens_tracker_service: ctx.tokens_tracker_service,
+        oracle_service: ctx.oracle_service,
+        systemd_watchdog: ctx.systemd_watchdog,
+        #[cfg(feature = "tee")]
+        tee_runtime: ctx.tee_runtime,
+    })
+    .await?;
+
+    info!(target: "neo", upgrade_triggered, "shutdown complete");
+    Ok(if upgrade_triggered {
+        super::StartupOutcome::UpgradeSwap
+    } else {
+        super::StartupOutcome::CleanExit
+    })
+}
+
+pub(super) struct ShutdownPlan<'a> {
+    pub(super) persist_state: bool,
+    pub(super) devnet_member: bool,
+    pub(super) node_config: &'a NodeConfig,
+    pub(super) storage_dir: Option<&'a std::path::Path>,
+    pub(super) system: Arc<NeoSystem>,
+    pub(super) background_tasks: BackgroundTasks,
+    pub(super) rpc_server: Option<Arc<ParkingRwLock<RpcServer>>>,
+    pub(super) application_logs_service: Option<&'a ApplicationLogsService>,
+    pub(super) tokens_tracker_service: Option<&'a TokensTrackerService>,
+    pub(super) oracle_service: Option<&'a Arc<OracleService>>,
+    pub(super) systemd_watchdog: Option<super::super::signal::SystemdWatchdog>,
+    #[cfg(feature = "tee")]
+    pub(super) tee_runtime: Option<&'a Arc<crate::keystore::tee_integration::TeeRuntime>>,
+}
+
+/// Tears down partially started runtime services, flushes storage, stops the
+/// watchdog, and clears `RUNNING.lock` without overwriting saved pool/peer files.
+pub(super) async fn cleanup_failed_startup(plan: ShutdownPlan<'_>) {
+    if let Err(err) = shutdown_services_and_flush(plan).await {
+        warn!(target: "neo", error = %err, "cleanup after failed startup reported an error");
+    }
+}
+
+async fn shutdown_services_and_flush(plan: ShutdownPlan<'_>) -> Result<()> {
     // 2. Stop consensus and oracle producers before draining external listeners.
-    if let Ok(Some(controller)) = ctx
+    if let Ok(Some(controller)) = plan
         .system
         .context()
         .get_service::<crate::consensus::DbftConsensusController>()
@@ -546,18 +597,18 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
             .stop_async(std::time::Duration::from_secs(5))
             .await;
     }
-    if let Some(oracle) = ctx.oracle_service {
+    if let Some(oracle) = plan.oracle_service {
         oracle.stop();
     }
-    if let Ok(Some(voter)) = ctx
+    if let Ok(Some(voter)) = plan
         .system
         .get_service::<crate::state_validator::StateVoter>()
     {
         voter.stop().await;
     }
 
-    // 3. Drain RPC & WebSocket server cleanly.
-    if let Some(server) = ctx.rpc_server {
+    // 3. Drain RPC & WebSocket server, then stop node background tasks before state shutdown.
+    if let Some(server) = plan.rpc_server {
         match tokio::task::spawn_blocking(move || {
             if let Some(mut guard) = server.try_write_for(std::time::Duration::from_secs(5)) {
                 let handle = tokio::runtime::Handle::try_current().ok();
@@ -582,16 +633,25 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
             }
         }
     }
+    if !plan
+        .background_tasks
+        .shutdown(DEFAULT_BACKGROUND_TASK_SHUTDOWN)
+        .await
+    {
+        warn!(target: "neo", "background task shutdown timed out");
+    }
 
     // 4. Persist live pool/bans/anchors while NeoSystem still owns state, then tear down TEE.
-    persist_mempool(ctx.node_config, &ctx.system);
-    persist_ban_list(ctx.node_config, &ctx.system);
-    if !ctx.devnet_member {
-        persist_anchors_from_system(ctx.node_config, &ctx.system).await;
+    if plan.persist_state {
+        persist_mempool(plan.node_config, &plan.system);
+        persist_ban_list(plan.node_config, &plan.system);
+        if !plan.devnet_member {
+            persist_anchors_from_system(plan.node_config, &plan.system).await;
+        }
     }
 
     #[cfg(feature = "tee")]
-    if let Some(runtime) = ctx.tee_runtime {
+    if let Some(runtime) = plan.tee_runtime {
         crate::keystore::tee_integration::clear_active_runtime();
         if let Err(err) = runtime.shutdown() {
             error!(target: "neo::tee", error = %err, "failed to shut down TEE runtime");
@@ -599,11 +659,11 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
     }
 
     // 5. Shut down NeoSystem actors and drain async MPT pipeline.
-    let store = ctx.system.store();
-    let state_store = ctx.system.state_store().ok().flatten();
-    let system_for_tip = Arc::clone(&ctx.system);
+    let store = plan.system.store();
+    let state_store = plan.system.state_store().ok().flatten();
+    let system_for_tip = Arc::clone(&plan.system);
     let shutdown_result =
-        tokio::time::timeout(std::time::Duration::from_secs(60), ctx.system.shutdown()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), plan.system.shutdown()).await;
 
     // 6. Shut down Stage-B async MPT pipeline and flush all stores durably.
     info!(target: "neo", "flushing storage after actor shutdown");
@@ -643,21 +703,17 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
             }
         }
     }
-    if let Some(logs) = ctx.application_logs_service {
+    if let Some(logs) = plan.application_logs_service {
         logs.flush();
     }
-    if let Some(tracker) = ctx.tokens_tracker_service {
+    if let Some(tracker) = plan.tokens_tracker_service {
         tracker.flush();
     }
     info!(target: "neo", "storage flush complete");
 
-    // 7. Stop background tasks (including systemd watchdog) only after flushes finish.
-    if !ctx
-        .background_tasks
-        .shutdown(DEFAULT_BACKGROUND_TASK_SHUTDOWN)
-        .await
-    {
-        warn!(target: "neo", "background task shutdown timed out");
+    // 7. Stop the independent systemd watchdog only after flushes finish.
+    if let Some(watchdog) = plan.systemd_watchdog {
+        watchdog.stop().await;
     }
 
     match shutdown_result {
@@ -670,15 +726,10 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<super:
         }
     }
 
-    if let Some(dir) = ctx.storage_dir {
+    if let Some(dir) = plan.storage_dir {
         crate::ops::crash_recovery::clear_running_lock(dir);
     }
-    info!(target: "neo", upgrade_triggered, "shutdown complete");
-    Ok(if upgrade_triggered {
-        super::StartupOutcome::UpgradeSwap
-    } else {
-        super::StartupOutcome::CleanExit
-    })
+    Ok(())
 }
 
 #[cfg(test)]

@@ -64,18 +64,27 @@ pub(super) fn assert_shared_interoperable_adapter(workspace: &Path) {
 }
 
 /// `neo-vm`'s opcode families adapt operands through the shared jump-table
-/// bridge (`value_from_stack_item` / `binary_op`), so the `StackValue` hop is
-/// stated once instead of per family.
+/// bridge (`value_from_stack_item` / `inline_binary_i128`), so the `StackValue`
+/// fallback hop is stated once instead of per family.
 pub(super) fn assert_shared_stack_value_bridge(workspace: &Path) {
     let bridge = read_source(workspace.join("neo-vm/src/jump_table/mod.rs"));
     for required in [
         "pub(crate) fn value_from_stack_item(item: StackItem) -> VmResult<StackValue>",
-        "pub(crate) fn binary_op(",
-        "let left = value_from_stack_item(ctx.pop()?)?;",
+        "pub(crate) fn push_stack_value_to_stack(",
     ] {
         assert!(
             bridge.contains(required),
             "the shared jump-table bridge should own the StackValue adaptation: {required}"
+        );
+    }
+    let numeric = read_source(workspace.join("neo-vm/src/jump_table/numeric.rs"));
+    for required in [
+        "pub(super) fn inline_binary_i128(",
+        "let left = value_from_stack_item(left)?;",
+    ] {
+        assert!(
+            numeric.contains(required),
+            "the shared inline binary adapter should own the StackValue fallback: {required}"
         );
     }
 }

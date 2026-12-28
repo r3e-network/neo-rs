@@ -221,7 +221,6 @@ impl NeoToken {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
-        NativeHelpers::require_committee_witness(engine, "setGasPerBlock")?;
         let gas_per_block =
             Self::committee_amount_arg(engine, args, "setGasPerBlock", "gasPerBlock")?;
         if gas_per_block.is_negative() || gas_per_block > BigInt::from(10_00000000i64) {
@@ -230,15 +229,12 @@ impl NeoToken {
             ));
         }
 
-        let snapshot = engine.snapshot_cache();
-        let ledger = LedgerContract::new();
-        let fallback_index = ledger
-            .current_index(snapshot.as_ref())
-            .unwrap_or(0)
-            .saturating_add(1);
         let index = engine
             .persisting_block()
-            .map_or(fallback_index, |b| b.index().saturating_add(1));
+            .ok_or_else(|| CoreError::native_contract("PersistingBlock is null"))?
+            .index()
+            .checked_add(1)
+            .ok_or_else(|| CoreError::native_contract("Block index overflow"))?;
 
         let context = engine.get_native_storage_context(&self.hash())?;
         // Create key with block index suffix on the stack (zero heap allocation).

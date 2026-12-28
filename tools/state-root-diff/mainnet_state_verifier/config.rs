@@ -132,6 +132,8 @@ impl RpcEndpoint {
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .context("failed to construct RPC client")?;
         Ok(Self {
@@ -195,7 +197,7 @@ impl RpcEndpoint {
             expected.insert(id, (key.clone(), *method));
             request.push(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}));
         }
-        let response = self
+        let mut response = self
             .client
             .post(&self.url)
             .json(&request)
@@ -209,12 +211,16 @@ impl RpcEndpoint {
         {
             bail!("{} response exceeds configured byte limit", self.name);
         }
-        let bytes = response
-            .bytes()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .with_context(|| format!("{} response body read failed", self.name))?;
-        if bytes.len() > self.max_response_bytes {
-            bail!("{} response exceeds configured byte limit", self.name);
+            .with_context(|| format!("{} response body read failed", self.name))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > self.max_response_bytes {
+                bail!("{} response exceeds configured byte limit", self.name);
+            }
+            bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
             bail!("{} returned HTTP {status}", self.name);

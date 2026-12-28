@@ -54,7 +54,11 @@ pub(super) fn notification_to_json(event: &NotifyEventArgs, max_stack_size: usiz
         .collect::<Vec<_>>();
 
     let mut state_obj = Map::new();
-    state_obj.insert("type".to_string(), Value::String("Array".to_string()));
+    let container_type = if event.is_struct { "Struct" } else { "Array" };
+    state_obj.insert(
+        "type".to_string(),
+        Value::String(container_type.to_string()),
+    );
     state_obj.insert("value".to_string(), Value::Array(state_values));
     notification.insert("state".to_string(), Value::Object(state_obj));
 

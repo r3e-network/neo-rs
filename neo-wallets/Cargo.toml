@@ -39,9 +39,9 @@ parking_lot = { workspace = true }
 tracing = { workspace = true }
 
 # NEP-2 crypto (scrypt KDF + AES-256)
-aes = "0.8"
+aes = { version = "0.8", features = ["zeroize"] }
 scrypt = "0.11"
-cbc = { version = "0.1", optional = true }
+cbc = { version = "0.1", optional = true, features = ["zeroize"] }
 rusqlite = { version = "0.44", optional = true, features = ["bundled"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

@@ -102,12 +102,17 @@ impl ConsensusService {
             self.context
                 .change_timer(self.now_ms(), self.context.prepare_request_timeout());
 
+            // Reconcile and verify pre-proposal commits against the newly installed block hash.
+            self.reconcile_current_view_commits();
+            self.promote_pending_commits()?;
+
             // The primary's own `PrepareRequest` is its preparation vote, so a
             // small validator set can already satisfy the quorum right here and
             // nothing else would ever trigger the check: with N=1, M=1 no
             // backup exists to send a `PrepareResponse`. Backups run the same
             // check from `on_prepare_request`.
             self.check_prepare_responses()?;
+            self.check_commits()?;
 
             return Ok(());
         }

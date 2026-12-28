@@ -168,6 +168,18 @@ def suite_v3116(
             {"op": "exec_script", "hardfork": "iara", "script_hex": sb_4097.to_hex()},
         )
 
+        # Invalid argument type (Null message) at HF_Iara must enter native method and FAULT
+        sb_null = sb_cls().call_contract(
+            crypto_le,
+            method,
+            call_all,
+            [lambda s: s.op("PUSHNULL"), lambda s, p=pk: s.push_bytes(p), lambda s, g=sig: s.push_bytes(g)],
+        ).op("RET")
+        check(
+            f"pq_{method}_null_msg_fault_iara",
+            {"op": "exec_script", "hardfork": "iara", "script_hex": sb_null.to_hex()},
+        )
+
     # ==================================================================
     # 2. Neo.VM v3.11.5: MaxInvocationStackSize (128 at Iara vs 1024 at Huyao),
     #    DeepCopy Buffer immutability (#628), pending exception ref-count (#607)

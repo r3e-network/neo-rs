@@ -115,19 +115,26 @@ pub(crate) fn create_backup(
         })?;
     let height_at_end = system.current_block_index();
 
-    // Flush any live FlatHistoryStore before snapshotting sidecar files so
-    // `history_head.meta` and segment/index files are durable and consistent.
+    let primary = primary_store(&stores, storage_path);
+
+    // Checkpoint any live FlatHistoryStore under lock so `history_head.meta`,
+    // `height_index.dat`, and segment files are captured atomically.
     if let Some(handlers) = system.state_commit_handlers()
         && let Some(history) = handlers.flat_history()
-        && let Err(err) = history.sync_durable()
     {
-        let _ = fs::remove_dir_all(target);
-        return Err(format!(
-            "failed to flush flat history before backup sidecar copy: {err}"
-        ));
+        let res = if let Some((_, primary_path)) = primary {
+            history.checkpoint(&primary_path.join("history"))
+        } else {
+            history.sync_durable()
+        };
+        if let Err(err) = res {
+            let _ = fs::remove_dir_all(target);
+            return Err(format!(
+                "failed to checkpoint flat history for backup: {err}"
+            ));
+        }
     }
 
-    let primary = primary_store(&stores, storage_path);
     if let Some((_, primary_path)) = primary
         && let Err(err) = copy_store_side_files(storage_path, primary_path)
     {
@@ -235,10 +242,28 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     resolve(a) == resolve(b)
 }
 
+pub(super) fn copy_file_durable(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut reader =
+        fs::File::open(src).map_err(|err| format!("failed to open {}: {err}", src.display()))?;
+    let mut writer = fs::File::create(dst)
+        .map_err(|err| format!("failed to create {}: {err}", dst.display()))?;
+    std::io::copy(&mut reader, &mut writer).map_err(|err| {
+        format!(
+            "failed to copy {} to {}: {err}",
+            src.display(),
+            dst.display()
+        )
+    })?;
+    writer
+        .sync_all()
+        .map_err(|err| format!("failed to sync {}: {err}", dst.display()))
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
     fs::create_dir_all(dst)
         .map_err(|err| format!("failed to create directory {}: {err}", dst.display()))?;
     let mut copied = 0usize;
+    let mut last_file: Option<PathBuf> = None;
     let entries = fs::read_dir(src)
         .map_err(|err| format!("failed to read directory {}: {err}", src.display()))?;
     for entry in entries {
@@ -252,17 +277,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
         if file_type.is_dir() {
             copied += copy_dir_recursive(&from, &to)?;
         } else if file_type.is_file() {
-            fs::copy(&from, &to).map_err(|err| {
-                format!(
-                    "failed to copy {} to {}: {err}",
-                    from.display(),
-                    to.display()
-                )
-            })?;
+            copy_file_durable(&from, &to)?;
+            last_file = Some(to);
             copied += 1;
         } else {
             return Err(format!("unsupported backup file type: {}", from.display()));
         }
+    }
+    if let Some(ref file_path) = last_file {
+        neo_primitives::durable_fs::sync_parent_directory(file_path)
+            .map_err(|err| format!("failed to sync directory {}: {err}", dst.display()))?;
     }
     Ok(copied)
 }
@@ -365,10 +389,14 @@ fn copy_store_side_files(storage_path: Option<&str>, primary_copy: &Path) -> Res
                     from.display()
                 ));
             }
-            fs::copy(&from, primary_copy.join(&file_name))
-                .map_err(|err| format!("failed to copy {}: {err}", from.display()))?;
+            let dst_file = primary_copy.join(&file_name);
+            copy_file_durable(&from, &dst_file)?;
             copied += 1;
         }
+    }
+    if copied > 0 {
+        neo_primitives::durable_fs::sync_parent_directory(&primary_copy.join("network.meta"))
+            .map_err(|err| format!("failed to sync {}: {err}", primary_copy.display()))?;
     }
     let history_src = source.join("history");
     let history_dst = primary_copy.join("history");
@@ -474,7 +502,8 @@ fn write_manifest(path: &Path, fields: &[(String, String)]) -> Result<(), String
         text.push_str(value);
         text.push('\n');
     }
-    fs::write(path, text).map_err(|err| format!("failed to write {}: {err}", path.display()))
+    neo_primitives::durable_fs::write_file_durable(path, text.as_bytes())
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
 /// Reject ambiguous keys so shell and native restores use the same inventory.
@@ -706,7 +735,7 @@ fn preserve_higher_watermark_file(existing_wm: &Path, restored_wm: &Path) -> Res
     if !out.is_empty() {
         out.push('\n');
     }
-    fs::write(restored_wm, out).map_err(|err| {
+    neo_primitives::durable_fs::write_file_durable(restored_wm, out.as_bytes()).map_err(|err| {
         format!(
             "failed to write merged watermark {}: {err}",
             restored_wm.display()

@@ -750,6 +750,7 @@ impl MemoryPool {
         self.verified.bump_revision_past(prev_verified_revision);
 
         self.verification_context = TransactionVerificationContext::new();
+        self.cached_snapshot_validation = None;
         let next_epoch = self.witness_tickets.current_epoch().saturating_add(1);
         self.witness_tickets.advance_epoch(next_epoch);
     }

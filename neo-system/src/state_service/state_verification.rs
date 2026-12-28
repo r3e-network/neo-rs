@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::state_service::StateRoot;
 use crate::state_service::commit_handlers::{
     PREFIX_STATE_ROOT, STATE_ROOT_STORAGE_ID, deserialize_state_root_record, state_root_record_key,
+    validated_state_root_record_key,
 };
 use crate::state_service::store::PREFIX_LOCAL_ROOT_INDEX;
 
@@ -112,7 +113,8 @@ impl StoreStateRootSource {
 impl StateRootSource for StoreStateRootSource {
     fn state_root_at(&self, index: u32) -> Option<StateRoot> {
         self.store
-            .try_get(&state_root_record_key(index))
+            .try_get(&validated_state_root_record_key(index))
+            .or_else(|| self.store.try_get(&state_root_record_key(index)))
             .and_then(|item| deserialize_state_root_record(index, item.value()))
     }
 

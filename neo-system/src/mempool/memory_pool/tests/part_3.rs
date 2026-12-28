@@ -1086,12 +1086,14 @@ fn test_firewall_checked_once() {
     );
     // When firewall_checked is false, try_add_admitted rejects and increments hits.
     assert_eq!(
-        pool.try_add_admitted(tx.clone(), &snapshot, &settings, false, None, None, false),
+        pool.try_add_admitted(tx.clone(), &snapshot, &settings, false, None, None, false)
+            .0,
         VerifyResult::PolicyFail
     );
     // When firewall_checked is true, try_add_admitted skips the duplicate check.
     assert_eq!(
-        pool.try_add_admitted(tx, &snapshot, &settings, false, None, None, true),
+        pool.try_add_admitted(tx, &snapshot, &settings, false, None, None, true)
+            .0,
         VerifyResult::Succeed
     );
 }

@@ -3,8 +3,8 @@
 use crate::error::{VmError, VmResult};
 use crate::execution_engine::ExecutionEngine;
 use crate::jump_table::{
-    JumpTable, binary_op, push_stack_value_to_stack, register_jump_handlers, require_context,
-    semantics_error, value_from_stack_item,
+    JumpTable, push_stack_value_to_stack, register_jump_handlers, require_context, semantics_error,
+    value_from_stack_item,
 };
 use crate::semantics::{arithmetic, comparison};
 use crate::stack_item::{StackItem, VmInteger};
@@ -72,7 +72,7 @@ pub fn register_handlers(jump_table: &mut JumpTable) {
 }
 
 #[inline]
-fn inline_unary_i128(
+pub(super) fn inline_unary_i128(
     engine: &mut ExecutionEngine,
     inline_op: fn(i128) -> Option<i128>,
     fallback_op: fn(StackValue) -> Result<StackValue, String>,
@@ -91,7 +91,7 @@ fn inline_unary_i128(
 }
 
 #[inline]
-fn inline_binary_i128(
+pub(super) fn inline_binary_i128(
     engine: &mut ExecutionEngine,
     inline_op: fn(i128, i128) -> Option<i128>,
     fallback_op: fn(StackValue, StackValue) -> Result<StackValue, String>,
@@ -257,20 +257,31 @@ fn shift(
 }
 
 fn min(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    binary_op(engine, arithmetic::min_values)
+    inline_binary_i128(engine, |a, b| Some(a.min(b)), arithmetic::min_values)
 }
 
 fn max(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    binary_op(engine, arithmetic::max_values)
+    inline_binary_i128(engine, |a, b| Some(a.max(b)), arithmetic::max_values)
 }
 
 fn within(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     let ctx = require_context(engine)?;
-    let upper = value_from_stack_item(ctx.pop()?)?;
-    let lower = value_from_stack_item(ctx.pop()?)?;
-    let value = value_from_stack_item(ctx.pop()?)?;
+    let mut stack = ctx.evaluation_stack_mut();
+    let upper_item = stack.pop()?;
+    let lower_item = stack.pop()?;
+    let value_item = stack.pop()?;
+    if let (Some(v), Some(lo), Some(hi)) = (
+        value_item.try_to_i128(),
+        lower_item.try_to_i128(),
+        upper_item.try_to_i128(),
+    ) {
+        return stack.push(StackItem::from_bool(lo <= v && v < hi));
+    }
+    let upper = value_from_stack_item(upper_item)?;
+    let lower = value_from_stack_item(lower_item)?;
+    let value = value_from_stack_item(value_item)?;
     let result = arithmetic::within_values(value, lower, upper).map_err(semantics_error)?;
-    ctx.push(StackItem::from_bool(result))
+    stack.push(StackItem::from_bool(result))
 }
 
 #[inline]

@@ -431,7 +431,15 @@ pub(crate) fn reconcile_previous_boot(
 
     if has_crash_bundle {
         let archived = storage_dir.join(CRASH_RECOVERED_FILE);
-        let _ = std::fs::rename(&latest_path, &archived);
+        if let Err(err) = neo_primitives::durable_fs::replace_file_durable(&latest_path, &archived)
+        {
+            tracing::warn!(
+                target: "neo",
+                error = %err,
+                "failed to archive crash-latest.json; removing source to prevent recovery loop"
+            );
+            let _ = std::fs::remove_file(&latest_path);
+        }
     }
 
     RECOVERED_CRASHES_COUNT.fetch_add(1, Ordering::AcqRel);

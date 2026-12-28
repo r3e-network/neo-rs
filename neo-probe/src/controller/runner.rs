@@ -288,9 +288,26 @@ impl ProcessLauncher for CommandProcessLauncher {
                 }
             },
         };
-        let writer_result = writer.await;
-        let stdout_result = stdout.await;
-        let stderr_result = stderr.await;
+        let (mut writer, mut stdout, mut stderr) = (writer, stdout, stderr);
+        let joined = tokio::select! {
+            biased;
+            () = cancellation.controller.cancelled() => Err(LaunchError::Cancelled),
+            () = cancellation.job.cancelled() => Err(LaunchError::Cancelled),
+            () = tokio::time::sleep_until(deadline) => Err(LaunchError::Deadline),
+            joined = async {
+                let w = (&mut writer).await;
+                let o = (&mut stdout).await;
+                let e = (&mut stderr).await;
+                (w, o, e)
+            } => Ok(joined),
+        };
+        let (writer_result, stdout_result, stderr_result) = match joined {
+            Ok(joined) => joined,
+            Err(err) => {
+                abort_io(writer, stdout, stderr).await;
+                return Err(err);
+            }
+        };
         let writer_ok = matches!(writer_result, Ok(Ok(())));
         let stdout = match stdout_result {
             Ok(Ok(stdout)) => stdout,

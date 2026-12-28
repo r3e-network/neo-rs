@@ -131,22 +131,60 @@ async fn main() -> Result<()> {
         %admin_listen,
         "validator and fail-closed gateways started"
     );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let sync_task = synchronizer.run();
-    let cli_task = cli_gateway.serve(cli_listen);
-    let go_task = go_gateway.serve(go_listen);
-    let admin_task = admin.serve(admin_listen);
+    let cli_task = cli_gateway.serve_until(cli_listen, shutdown_rx.clone());
+    let go_task = go_gateway.serve_until(go_listen, shutdown_rx.clone());
+    let admin_task = admin.serve_until(admin_listen, shutdown_rx);
     tokio::pin!(sync_task, cli_task, go_task, admin_task);
 
+    let mut cli_done = false;
+    let mut go_done = false;
+    let mut admin_done = false;
     let failure = tokio::select! {
-        _ = tokio::signal::ctrl_c() => None,
+        _ = shutdown_signal() => None,
         result = &mut sync_task => Some(result.context("synchronizer stopped unexpectedly")),
-        result = &mut cli_task => Some(result.context("neo-cli gateway stopped unexpectedly")),
-        result = &mut go_task => Some(result.context("neo-go gateway stopped unexpectedly")),
-        result = &mut admin_task => Some(result.context("admin API stopped unexpectedly")),
+        result = &mut cli_task => { cli_done = true; Some(result.context("neo-cli gateway stopped unexpectedly")) },
+        result = &mut go_task => { go_done = true; Some(result.context("neo-go gateway stopped unexpectedly")) },
+        result = &mut admin_task => { admin_done = true; Some(result.context("admin API stopped unexpectedly")) },
     };
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(12), async {
+        if !cli_done {
+            let _ = (&mut cli_task).await;
+        }
+        if !go_done {
+            let _ = (&mut go_task).await;
+        }
+        if !admin_done {
+            let _ = (&mut admin_task).await;
+        }
+    })
+    .await;
     executor.shutdown().await?;
     if let Some(result) = failure {
         result?;
     }
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

@@ -301,10 +301,11 @@ fn prune_old_snapshots_in_dir(output_dir: &Path, max_retained_files: usize) {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            if (name.starts_with("flight-snapshot-") || name.starts_with("flight-crash-"))
-                && name.ends_with(".jsonl")
-            {
-                Some((name, entry.path()))
+            let sort_key = name
+                .strip_prefix("flight-snapshot-")
+                .or_else(|| name.strip_prefix("flight-crash-"))?;
+            if name.ends_with(".jsonl") {
+                Some((sort_key.to_owned(), entry.path()))
             } else {
                 None
             }
@@ -415,5 +416,24 @@ mod tests {
         assert!(p2.exists());
         assert!(p3.exists());
         assert_eq!(rec.len(), 4);
+    }
+
+    #[test]
+    fn test_prune_keeps_newer_crash_dump() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old_snap = dir
+            .path()
+            .join("flight-snapshot-0000000001000-000001.jsonl");
+        let mid_snap = dir
+            .path()
+            .join("flight-snapshot-0000000002000-000001.jsonl");
+        let new_crash = dir.path().join("flight-crash-0000000003000-000001.jsonl");
+        for path in [&old_snap, &mid_snap, &new_crash] {
+            std::fs::write(path, b"{}\n").expect("write");
+        }
+        prune_old_snapshots_in_dir(dir.path(), 2);
+        assert!(!old_snap.exists());
+        assert!(mid_snap.exists());
+        assert!(new_crash.exists());
     }
 }

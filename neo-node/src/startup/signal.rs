@@ -70,24 +70,36 @@ pub(crate) fn notify_systemd_to(socket_path: &std::ffi::OsStr, state: &str) {
 #[cfg(not(unix))]
 pub(crate) fn notify_systemd(_state: &str) {}
 
-/// Spawns a cooperative systemd watchdog keepalive task when `WATCHDOG_USEC`
-/// is active for this process.
-pub(crate) fn spawn_systemd_watchdog(background_tasks: &BackgroundTasks) {
+/// Handle for stopping the independent systemd watchdog task after flushes finish.
+pub(crate) struct SystemdWatchdog {
+    cancel: tokio_util::sync::CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl SystemdWatchdog {
+    pub(crate) async fn stop(self) {
+        self.cancel.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.handle).await;
+    }
+}
+
+/// Spawns a cooperative systemd watchdog keepalive task on its own token so
+/// node background tasks can drain before storage flushes while systemd stays fed.
+pub(crate) fn spawn_systemd_watchdog(
+    background_tasks: &BackgroundTasks,
+) -> Option<SystemdWatchdog> {
     let usec = std::env::var("WATCHDOG_USEC").ok();
     let pid = std::env::var("WATCHDOG_PID").ok();
-    let Some(interval) =
-        parse_watchdog_interval(usec.as_deref(), pid.as_deref(), std::process::id())
-    else {
-        return;
-    };
-    let cancel = background_tasks.cancellation_token();
+    let interval = parse_watchdog_interval(usec.as_deref(), pid.as_deref(), std::process::id())?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task_cancel = cancel.clone();
     let registry = background_tasks.health_registry();
-    background_tasks.spawn("systemd-watchdog", async move {
+    let handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
+                _ = task_cancel.cancelled() => break,
                 _ = ticker.tick() => {
                     let has_critical_breaker = registry
                         .snapshot()
@@ -101,6 +113,7 @@ pub(crate) fn spawn_systemd_watchdog(background_tasks: &BackgroundTasks) {
         }
     });
     info!(target: "neo", ?interval, "systemd watchdog keepalive enabled");
+    Some(SystemdWatchdog { cancel, handle })
 }
 
 /// Optional deterministic stopping point for bounded live-sync audits.

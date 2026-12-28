@@ -74,7 +74,7 @@ type TransactionAddedCallback = dyn Fn(&MemoryPool, &Transaction) + Send + Sync;
 type TransactionRemovedCallback = dyn Fn(&MemoryPool, &TransactionRemovedEventArgs) + Send + Sync;
 type TransactionRelayCallback = dyn Fn(&Transaction) + Send + Sync;
 type NewTransactionCallback = dyn Fn(&MemoryPool, &mut NewTransactionEventArgs) + Send + Sync;
-type AdmissionVerdictCallback = dyn Fn(&Transaction, VerifyResult) + Send + Sync;
+type AdmissionVerdictCallback = dyn Fn(&Transaction, VerifyResult, bool) + Send + Sync;
 
 fn resolve_time_per_block(
     snapshot: &PersistenceDataCache,
@@ -439,9 +439,14 @@ impl MemoryPool {
         self.admission_verdict = observer;
     }
 
-    pub(crate) fn observe_admission(&self, transaction: &Transaction, verdict: VerifyResult) {
+    pub(crate) fn observe_admission(
+        &self,
+        transaction: &Transaction,
+        verdict: VerifyResult,
+        sender_witness_verified: bool,
+    ) {
         if let Some(observer) = self.admission_verdict.as_ref() {
-            observer(transaction, verdict);
+            observer(transaction, verdict, sender_witness_verified);
         }
     }
 
@@ -659,6 +664,7 @@ impl MemoryPool {
         settings: &ProtocolSettings,
     ) -> VerifyResult {
         self.try_add_inner(tx, snapshot, settings, false, None, None, false)
+            .0
     }
 
     /// Attempts to add a transaction whose state-independent checks (structure,
@@ -670,6 +676,7 @@ impl MemoryPool {
         settings: &ProtocolSettings,
     ) -> VerifyResult {
         self.try_add_inner(tx, snapshot, settings, true, None, None, false)
+            .0
     }
 
     /// Attempts to add a preverified transaction carrying pre-classified standard
@@ -682,6 +689,7 @@ impl MemoryPool {
         classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
     ) -> VerifyResult {
         self.try_add_inner(tx, snapshot, settings, true, None, classified, false)
+            .0
     }
 
     pub(crate) fn try_add_admitted(
@@ -693,7 +701,7 @@ impl MemoryPool {
         prefetched_presence: Option<neo_execution::TransactionPresence>,
         preclassified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
         firewall_checked: bool,
-    ) -> VerifyResult {
+    ) -> (VerifyResult, bool) {
         self.try_add_inner(
             tx,
             snapshot,
@@ -769,7 +777,17 @@ impl MemoryPool {
         prefetched_presence: Option<neo_execution::TransactionPresence>,
         preclassified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
         firewall_checked: bool,
-    ) -> VerifyResult {
+    ) -> (VerifyResult, bool) {
+        let sender_verified =
+            |list: Option<&[neo_execution::ledger::StandardWitnessVerification]>| {
+                list.and_then(|items| items.first()).is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        neo_execution::ledger::StandardWitnessVerification::Signature
+                            | neo_execution::ledger::StandardWitnessVerification::MultiSignature(_)
+                    )
+                })
+            };
         let hash = match tx.try_hash() {
             Ok(hash) => hash,
             Err(error) => {
@@ -778,7 +796,7 @@ impl MemoryPool {
                     error = %error,
                     "transaction hash computation failed, rejecting mempool insert"
                 );
-                return VerifyResult::Invalid;
+                return (VerifyResult::Invalid, false);
             }
         };
 
@@ -787,7 +805,7 @@ impl MemoryPool {
             && let Some(matched) =
                 fw.check_transaction(&tx, neo_primitives::time_provider::unix_millis())
         {
-            return matched.admission_result();
+            return (matched.admission_result(), sender_verified(preclassified));
         }
 
         if let Some(handler) = &self.new_transaction {
@@ -798,13 +816,13 @@ impl MemoryPool {
             };
             handler(self, &mut args);
             if args.cancel {
-                return VerifyResult::PolicyFail;
+                return (VerifyResult::PolicyFail, sender_verified(preclassified));
             }
         }
 
         let plan = match self.admission_plan(&tx, hash) {
             Ok(plan) => plan,
-            Err(result) => return result,
+            Err(result) => return (result, sender_verified(preclassified)),
         };
 
         let classified = if !preverified {
@@ -812,11 +830,17 @@ impl MemoryPool {
                 &tx, settings,
             ) {
                 Ok(classified) => Some(classified),
-                Err(state_independent_result) => return state_independent_result,
+                Err(state_independent_result) => return (state_independent_result, false),
             }
         } else {
             None
         };
+        let effective_classified = preclassified.or_else(|| {
+            classified
+                .as_ref()
+                .map(neo_execution::ledger::ClassifiedWitnesses::as_slice)
+        });
+        let sender_auth = sender_verified(effective_classified);
 
         // Reuse a view-scoped SnapshotValidationCache whenever `snapshot` is an
         // unmutated pinned snapshot at the same `(store_id, version)` and
@@ -844,11 +868,7 @@ impl MemoryPool {
             settings,
             snapshot,
             &self.verification_context,
-            preclassified.or_else(|| {
-                classified
-                    .as_ref()
-                    .map(neo_execution::ledger::ClassifiedWitnesses::as_slice)
-            }),
+            effective_classified,
             prefetched_presence,
             validation_cache,
         );
@@ -878,7 +898,7 @@ impl MemoryPool {
                     );
                 }
             }
-            return result;
+            return (result, sender_auth);
         }
         if let Some(firewall) = &self.tx_firewall {
             firewall.forget_admission_timeout(&hash, &tx);
@@ -957,7 +977,7 @@ impl MemoryPool {
                 );
             }
             if !self.verified.contains_key(&hash) {
-                return VerifyResult::OutOfMemory;
+                return (VerifyResult::OutOfMemory, true);
             }
         }
 
@@ -967,7 +987,7 @@ impl MemoryPool {
             handler(self, &stored.transaction);
         }
 
-        VerifyResult::Succeed
+        (VerifyResult::Succeed, true)
     }
 }
 

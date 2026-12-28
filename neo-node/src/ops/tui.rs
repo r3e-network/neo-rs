@@ -387,6 +387,7 @@ pub(crate) async fn run_tui(rpc_url: &str, interval_ms: u64, once: bool) -> Resu
     let client = reqwest::Client::builder()
         .timeout(FRAME_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .context("failed to build HTTP client for neo-node tui")?;
     let interval = Duration::from_millis(interval_ms.max(200));
@@ -731,9 +732,33 @@ mod tests {
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let srv = tokio::spawn(async move {
+            async fn read_req(sock: &mut tokio::net::TcpStream) {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while let Ok(n) = sock.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+            }
             let (mut s1, _) = listener.accept().await.expect("accept 1");
-            let mut buf = [0u8; 2048];
-            let _ = s1.read(&mut buf).await;
+            read_req(&mut s1).await;
             let _ = s1
                 .write_all(
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -741,7 +766,7 @@ mod tests {
                 .await;
 
             let (mut s2, _) = listener.accept().await.expect("accept 2");
-            let _ = s2.read(&mut buf).await;
+            read_req(&mut s2).await;
             let body = r#"{"jsonrpc":"2.0","id":1,"result":42}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -753,6 +778,7 @@ mod tests {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .expect("client");
         let url = format!("http://{addr}/");

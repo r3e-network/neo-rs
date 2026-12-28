@@ -56,6 +56,10 @@ pub(crate) async fn spawn_sidecar_server(
                 Ok(pair) => pair,
                 Err(err) => {
                     warn!(target: "neo::state_sync", %err, "sidecar accept failed");
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    }
                     continue;
                 }
             };
@@ -93,6 +97,12 @@ pub(crate) async fn spawn_sidecar_server(
                 }
             });
         }
+        // Drain active blocking snapshot connections before exiting.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            permits.acquire_many(MAX_SIDECAR_CONCURRENT_CONNS as u32),
+        )
+        .await;
     });
 
     info!(

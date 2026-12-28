@@ -165,6 +165,13 @@ impl ForkSandbox {
 
     /// Captures a full in-memory checkpoint of store entries and sandbox overrides.
     pub(crate) fn snapshot(&mut self) -> SnapshotId {
+        const MAX_SANDBOX_SNAPSHOTS: usize = 64;
+        while self.snapshots.len() >= MAX_SANDBOX_SNAPSHOTS {
+            let Some(&oldest) = self.snapshots.keys().next() else {
+                break;
+            };
+            self.snapshots.remove(&oldest);
+        }
         let snap = self.system.store().snapshot();
         let entries: Vec<(Vec<u8>, Vec<u8>)> = snap.find(None, SeekDirection::Forward).collect();
         let id = SnapshotId(self.next_snapshot_id);
@@ -354,13 +361,17 @@ impl ForkSandbox {
                     &hash,
                 ),
             );
-            let item = self.local.try_get(&cm_key)?;
-            let state =
-                neo_execution::native::contract_management::ContractManagement::deserialize_contract_state(
-                    item.value_bytes().as_ref(),
-                )
-                .ok()?;
-            return Some(state.id);
+            if let Some(item) = self.local.try_get(&cm_key)
+                && let Ok(state) =
+                    neo_execution::native::contract_management::ContractManagement::deserialize_contract_state(
+                        item.value_bytes().as_ref(),
+                    )
+            {
+                return Some(state.id);
+            }
+            if let Some(remote) = self.remote.read().as_ref() {
+                return remote.contract_id_for_hash(&hash.to_string());
+            }
         }
         None
     }
@@ -551,7 +562,7 @@ impl ForkSandbox {
                 Ok(serde_json::json!({
                     "network": self.settings.network,
                     "useragent": "/neo-rs:dev-sandbox/",
-                    "fork_upstream": remote.as_ref().map(|r| &r.rpc_url),
+                    "fork_upstream": remote.as_ref().map(|r| r.redacted_url()),
                     "fork_block": remote.as_ref().and_then(|r| r.pinned_block),
                 }))
             }

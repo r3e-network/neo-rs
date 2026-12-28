@@ -107,12 +107,7 @@ mod platform {
 
     pub(super) fn replace(temp_path: &Path, path: &Path) -> std::io::Result<()> {
         fs::rename(temp_path, path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::File::open(parent)?.sync_all()?;
-        }
-        Ok(())
+        super::sync_parent_directory(path)
     }
 }
 

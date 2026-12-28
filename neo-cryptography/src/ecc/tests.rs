@@ -363,6 +363,21 @@ fn test_verify_ed25519_signature() {
     assert!(!verify_ed25519(&verifying_key.to_bytes(), message, &bad_sig).unwrap());
 }
 
+#[cfg(feature = "extra-curves")]
+#[test]
+fn test_ed25519_identity_and_small_order() {
+    let id = ECPoint::infinity(ECCurve::Ed25519);
+    assert!(id.is_infinity());
+    let mut expected = [0u8; 32];
+    expected[0] = 0x01;
+    assert_eq!(id.as_bytes(), &expected);
+    assert!(ECPoint::from_bytes_with_curve(ECCurve::Ed25519, &expected).is_err());
+    assert!(ECPoint::from_bytes_with_curve(ECCurve::Ed25519, &[0u8; 32]).is_err());
+    let mut non_canon = [0xffu8; 32];
+    non_canon[31] = 0x7f;
+    assert!(ECPoint::from_bytes_with_curve(ECCurve::Ed25519, &non_canon).is_err());
+}
+
 #[test]
 fn test_generate_keypair_roundtrip() {
     let (private_key, public_point) = generate_keypair(ECCurve::Secp256r1).unwrap();

@@ -363,6 +363,7 @@ impl TaskManager {
         for &index in heights {
             for &peer_id in &session_ids {
                 self.with_session_mut(peer_id, |entry, this| {
+                    entry.session.note_height_supplied(index);
                     entry.session.remove_received_block(index);
                     if entry.session.complete_index_task(index) {
                         this.decrement_index_task(index);
@@ -370,7 +371,10 @@ impl TaskManager {
                 });
             }
         }
-        self.request_tasks_all();
+        let ordered = self.ordered_sessions();
+        for peer_id in ordered {
+            self.request_tasks_for_peer(peer_id);
+        }
     }
 
     /// Processes a coalesced burst of persisted blocks and runs `request_tasks`

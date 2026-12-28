@@ -817,6 +817,39 @@ fn memory_committed_mirrors_do_not_alias_pinned_views() {
 }
 
 #[test]
+fn test_snapshot_cache_delete_no_resurrect() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+    let store = MemoryStore::new();
+    let key = StorageKey::new(-7, vec![0x42]);
+    let mut seed = StoreCache::new_from_snapshot(store.snapshot());
+    seed.update(key.clone(), item(&[1]));
+    seed.try_commit().unwrap();
+
+    let mut writer = StoreCache::new_from_snapshot(store.snapshot());
+    let cache = writer.data_cache().clone();
+    assert_eq!(cache.get(&key), Some(item(&[1])));
+    cache.delete(&key);
+    writer.try_commit().unwrap();
+
+    // Underlying snapshot still has [1]; cache mirror must keep tombstone.
+    assert_eq!(cache.get(&key), None);
+    assert!(
+        cache
+            .find(Some(&key), SeekDirection::Forward)
+            .next()
+            .is_none()
+    );
+    assert!(
+        cache
+            .seek_limited(Some(&key), None, SeekDirection::Forward, 1)
+            .is_empty()
+    );
+    let child = cache.clone_cache();
+    assert_eq!(child.get(&key), None);
+}
+
+#[test]
 #[cfg(feature = "mdbx")]
 fn mdbx_committed_mirrors_do_not_alias_pinned_views() {
     use crate::persistence::providers::{MdbxConfig, MdbxStoreProvider};

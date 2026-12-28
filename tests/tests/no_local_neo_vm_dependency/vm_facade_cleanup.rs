@@ -18,11 +18,17 @@ fn bitwise_opcodes_reuse_neo_vm_rs_i64_semantics_with_bigint_fallback() {
         );
     }
     assert!(
-        bitwise.contains("let value = value_from_stack_item(ctx.pop()?)?;")
-            && bitwise.contains("binary_op(engine, arithmetic::bitwise_and_values)")
-            && bitwise.contains("binary_op(engine, arithmetic::bitwise_or_values)")
-            && bitwise.contains("binary_op(engine, arithmetic::bitwise_xor_values)"),
-        "bitwise opcode handlers should adapt local operands through the shared StackValue \
+        bitwise.contains("inline_unary_i128(engine, |v| Some(!v), arithmetic::invert_value)")
+            && bitwise.contains(
+                "inline_binary_i128(engine, |a, b| Some(a & b), arithmetic::bitwise_and_values)"
+            )
+            && bitwise.contains(
+                "inline_binary_i128(engine, |a, b| Some(a | b), arithmetic::bitwise_or_values)"
+            )
+            && bitwise.contains(
+                "inline_binary_i128(engine, |a, b| Some(a ^ b), arithmetic::bitwise_xor_values)"
+            ),
+        "bitwise opcode handlers should adapt local operands through the shared inline \
          adapters"
     );
     assert_shared_stack_value_bridge(&workspace);

@@ -1,7 +1,8 @@
 //! ApplicationEngine.Runtime - matches C# Neo.SmartContract.ApplicationEngine.Runtime.cs exactly
 use super::helper::{
-    vm_peek_is_null, vm_pop, vm_pop_array, vm_pop_bytes, vm_pop_integer, vm_push, vm_push_array,
-    vm_push_boolean, vm_push_bytes, vm_push_integer, vm_push_null, vm_push_string,
+    vm_peek_is_null, vm_pop, vm_pop_array, vm_pop_array_with_kind, vm_pop_bytes, vm_pop_integer,
+    vm_push, vm_push_array, vm_push_boolean, vm_push_bytes, vm_push_integer, vm_push_null,
+    vm_push_string,
 };
 use super::*;
 use crate::manifest::ContractParameterDefinition;
@@ -299,7 +300,7 @@ impl ApplicationEngine {
         // OnSysCall pops arguments from stack in declaration order, so event name
         // is popped first, then state.
         let event_name = vm_pop_bytes(engine)?;
-        let state = vm_pop_array(engine)?;
+        let (state, is_struct) = vm_pop_array_with_kind(engine)?;
         if event_name.len() > MAX_EVENT_NAME {
             return Err(format!(
                 "Event name size {} exceeds maximum allowed size of {MAX_EVENT_NAME} bytes",
@@ -307,14 +308,15 @@ impl ApplicationEngine {
             ));
         }
         if !self.is_hardfork_enabled(Hardfork::HfBasilisk) {
-            return self.runtime_notify_legacy(event_name, state);
+            return self.runtime_notify_legacy(event_name, state, is_struct);
         }
-        self.runtime_notify_basilisk(event_name, state)
+        self.runtime_notify_basilisk(event_name, state, is_struct)
     }
     fn runtime_notify_legacy(
         &mut self,
         event_name_bytes: Vec<u8>,
         state: Vec<StackItem>,
+        is_struct: bool,
     ) -> Result<(), String> {
         // Match C# `ApplicationEngine.RuntimeNotifyV1` check order:
         // contract presence -> BinarySerializer.Serialize -> ToStrictUtf8String.
@@ -329,12 +331,14 @@ impl ApplicationEngine {
         let event_name = StdString::from_utf8(event_name_bytes)
             .map_err(|_| "Failed to convert event name to UTF-8 string".to_string())?;
         let script_hash = self.current_script_hash().unwrap_or_else(UInt160::zero);
-        self.send_notification(script_hash, event_name, state)
+        self.send_notification_counted_with_kind(script_hash, event_name, state, is_struct)
+            .map(|_| ())
     }
     fn runtime_notify_basilisk(
         &mut self,
         event_name_bytes: Vec<u8>,
         state: Vec<StackItem>,
+        is_struct: bool,
     ) -> Result<(), String> {
         let event_name = StdString::from_utf8(event_name_bytes)
             .map_err(|_| "Failed to convert event name to UTF-8 string".to_string())?;
@@ -364,7 +368,8 @@ impl ApplicationEngine {
         }
         validate_event_parameters(&state, &parameters)?;
         self.ensure_notification_size(&state)?;
-        let count = self.send_notification_counted(script_hash, event_name, state)?;
+        let count =
+            self.send_notification_counted_with_kind(script_hash, event_name, state, is_struct)?;
         // C# v3.11.2: Huyao prices every item visited while copying the
         // arguments, on top of the syscall's `[InteropPrice]` base.
         if self.is_hardfork_enabled(Hardfork::HfHuyao) {

@@ -290,6 +290,9 @@ fn login(auth: &AdminAuth, headers: &HeaderMap, source: Option<IpAddr>) -> Respo
         (Ok(()), Ok(login)) => {
             cookie_response(auth, login.cookie.as_str(), login.ttl_secs, login.report)
         }
+        (Err(AccessError::Unauthorized), Err(AccessError::Otp)) => {
+            failure(AccessError::Unauthorized)
+        }
         (Err(AccessError::Unauthorized), Err(err)) => failure(err),
         (Err(err), _) => failure(err),
         _ => failure(AccessError::Unauthorized),

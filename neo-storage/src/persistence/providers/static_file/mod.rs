@@ -319,7 +319,12 @@ impl StaticFileStore {
         } else {
             BTreeMap::new()
         };
-        segment_max_heights.retain(|&seg_id, _| seg_id >= pruned_floor);
+        let heights_before = segment_max_heights.len();
+        segment_max_heights
+            .retain(|&seg_id, _| seg_id >= pruned_floor && seg_id < committed_head.segment_id);
+        if segment_max_heights.len() != heights_before && !read_only {
+            write_segment_heights(dir, &segment_max_heights)?;
+        }
         if pruned_floor > committed_head.segment_id {
             return Err(StorageError::backend(format!(
                 "static file pruned floor {pruned_floor} exceeds committed head segment {}",
@@ -729,6 +734,14 @@ impl StaticFileStore {
                 .write()
                 .truncate(prev_head.segment_id as usize + 1);
         }
+        {
+            let mut heights = self.segment_max_heights.write();
+            let before = heights.len();
+            heights.retain(|&seg_id, _| seg_id < prev_head.segment_id);
+            if heights.len() != before {
+                write_segment_heights(&self.dir, &heights)?;
+            }
+        }
 
         recover_segments(
             &self.dir,
@@ -979,12 +992,14 @@ impl StaticFileStore {
         if pruned_floor > 0 {
             let floor_src = self.dir.join(PRUNED_FLOOR_FILE);
             if floor_src.exists() {
-                fs::copy(&floor_src, target_dir.join(PRUNED_FLOOR_FILE)).map_err(|err| {
-                    StorageError::io(format!(
-                        "failed copying static pruned floor marker {}: {err}",
-                        floor_src.display()
-                    ))
-                })?;
+                copy_file_durable(&floor_src, &target_dir.join(PRUNED_FLOOR_FILE)).map_err(
+                    |err| {
+                        StorageError::io(format!(
+                            "failed copying static pruned floor marker {}: {err}",
+                            floor_src.display()
+                        ))
+                    },
+                )?;
             } else {
                 write_pruned_floor(target_dir, pruned_floor)?;
             }
@@ -1014,7 +1029,7 @@ impl StaticFileStore {
                         src_path.display()
                     )));
                 }
-                fs::copy(&src_path, &dst_path).map_err(|err| {
+                copy_file_durable(&src_path, &dst_path).map_err(|err| {
                     StorageError::io(format!(
                         "failed copying sealed static segment {}: {err}",
                         src_path.display()
@@ -1043,7 +1058,7 @@ impl StaticFileStore {
                         ))
                     })?;
                 }
-                dst.sync_data().map_err(|err| {
+                dst.sync_all().map_err(|err| {
                     StorageError::io(format!(
                         "failed syncing checkpoint static segment {}: {err}",
                         dst_path.display()
@@ -1051,6 +1066,16 @@ impl StaticFileStore {
                 })?;
             }
         }
+        neo_primitives::durable_fs::sync_parent_directory(&segment_path(
+            target_dir,
+            committed_head.segment_id,
+        ))
+        .map_err(|err| {
+            StorageError::io(format!(
+                "failed syncing checkpoint static directory {}: {err}",
+                target_dir.display()
+            ))
+        })?;
         Ok(())
     }
 
@@ -1487,7 +1512,14 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::R
     Ok(())
 }
 
-fn copy_prefix_at(src: &File, dst: &mut File, total_bytes: u64) -> std::io::Result<()> {
+pub(super) fn copy_file_durable(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()
+}
+
+pub(super) fn copy_prefix_at(src: &File, dst: &mut File, total_bytes: u64) -> std::io::Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut remaining = total_bytes;
     let mut offset = 0u64;
@@ -1838,5 +1870,24 @@ mod tests {
         let reopened = StaticFileStore::open(dir.path(), head, config, true).expect("reopen");
         assert_eq!(reopened.read(refs[0]).expect("reopen zstd"), compressible);
         assert_eq!(reopened.read(refs[1]).expect("reopen raw"), tiny_raw);
+    }
+
+    #[test]
+    fn test_open_prunes_stale_seg_heights() {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = StaticFileConfig {
+            segment_max_bytes: 128,
+            verify_checksums_on_read: true,
+        };
+        let store = StaticFileStore::open(dir.path(), StaticFileHead::default(), config, false)
+            .expect("open");
+        store.record_segment_max_height(0, 10).expect("h0");
+        store.record_segment_max_height(1, 20).expect("h1");
+        drop(store);
+        // Reopening at head segment 0 must clear stale entries >= 0.
+        let reopened = StaticFileStore::open(dir.path(), StaticFileHead::default(), config, false)
+            .expect("reopen");
+        assert!(reopened.segment_max_height(0).is_none());
+        assert!(reopened.segment_max_height(1).is_none());
     }
 }

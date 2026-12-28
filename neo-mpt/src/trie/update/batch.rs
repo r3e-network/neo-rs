@@ -319,10 +319,30 @@ where
                     let first_val = slice[0].value.take();
                     match first_val {
                         Some(val) => {
-                            *node = Node::new_leaf(val);
-                            if slice.len() == 1 {
-                                return Ok(true);
+                            let same = val.as_slice() == node.value();
+                            if !same {
+                                *node = Node::new_leaf(val);
                             }
+                            if slice.len() == 1 {
+                                return Ok(!same);
+                            }
+                            let puts = compact_puts_in_place(&mut slice[1..]);
+                            if puts.is_empty() {
+                                return Ok(!same);
+                            }
+                            let mut branch = Node::new_branch();
+                            let old_leaf = std::mem::take(node);
+                            branch.set_child(BRANCH_VALUE_INDEX, old_leaf);
+                            populate_branch_with_puts(
+                                &mut branch,
+                                arena,
+                                puts,
+                                depth,
+                                parallel,
+                                budget,
+                            )?;
+                            *node = branch;
+                            return Ok(true);
                         }
                         None => {
                             *node = Node::new();
@@ -343,16 +363,6 @@ where
                             return Ok(true);
                         }
                     }
-                    let puts = compact_puts_in_place(&mut slice[1..]);
-                    if puts.is_empty() {
-                        return Ok(true);
-                    }
-                    let mut branch = Node::new_branch();
-                    let old_leaf = std::mem::take(node);
-                    branch.set_child(BRANCH_VALUE_INDEX, old_leaf);
-                    populate_branch_with_puts(&mut branch, arena, puts, depth, parallel, budget)?;
-                    *node = branch;
-                    return Ok(true);
                 }
 
                 let puts = compact_puts_in_place(slice);

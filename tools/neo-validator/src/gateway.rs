@@ -41,6 +41,9 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 /// Pause after a failed accept, so a persistent error cannot spin the loop.
 const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Maximum wait for active HTTP/1 connections to finish during graceful shutdown.
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Admission limits of one listener, overridable in tests.
 #[derive(Clone, Copy)]
 pub(crate) struct ListenerLimits {
@@ -64,7 +67,8 @@ impl Default for ListenerLimits {
 /// [`MAX_CONCURRENT_CONNECTIONS`] connections are live at a time: a slot is
 /// taken after the accept and released when the connection ends, and one over
 /// the cap is closed without being read. A failed accept pauses before it is
-/// retried. Each connection runs on its own task; the accept loop never ends.
+/// retried.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn serve_http1<F, Fut>(
     listener: tokio::net::TcpListener,
     limits: ListenerLimits,
@@ -74,15 +78,46 @@ where
     F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Response<Reply>> + Send + 'static,
 {
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    serve_http1_with_shutdown(listener, limits, shutdown_rx, handle).await
+}
+
+async fn serve_http1_with_shutdown<F, Fut>(
+    listener: tokio::net::TcpListener,
+    limits: ListenerLimits,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    handle: F,
+) -> Result<()>
+where
+    F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Response<Reply>> + Send + 'static,
+{
     let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let mut conns = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                warn!(%error, "gateway accept failed");
-                tokio::time::sleep(ACCEPT_RETRY).await;
+        while conns.try_join_next().is_some() {}
+        let (stream, peer) = tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
                 continue;
             }
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    warn!(%error, "gateway accept failed");
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        () = tokio::time::sleep(ACCEPT_RETRY) => {}
+                    }
+                    continue;
+                }
+            },
         };
         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
             warn!(
@@ -93,7 +128,8 @@ where
             continue;
         };
         let handle = handle.clone();
-        tokio::spawn(async move {
+        let mut conn_shutdown = shutdown.clone();
+        conns.spawn(async move {
             // The slot lives as long as the connection.
             let _slot = slot;
             let service = service_fn(move |request| {
@@ -105,11 +141,40 @@ where
             // a connection at all when the deadline has none.
             http.timer(hyper_util::rt::TokioTimer::new());
             http.header_read_timeout(limits.header_read_timeout);
-            if let Err(error) = http.serve_connection(TokioIo::new(stream), service).await {
-                warn!(%peer, %error, "gateway connection closed with an error");
+            let conn = http.serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(conn);
+            let mut graceful = false;
+            loop {
+                tokio::select! {
+                    res = &mut conn => {
+                        if let Err(error) = res {
+                            warn!(%peer, %error, "gateway connection closed with an error");
+                        }
+                        break;
+                    }
+                    changed = conn_shutdown.changed(), if !graceful => {
+                        if changed.is_err() || *conn_shutdown.borrow() {
+                            conn.as_mut().graceful_shutdown();
+                            graceful = true;
+                        }
+                    }
+                }
             }
         });
     }
+    if tokio::time::timeout(DRAIN_TIMEOUT, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        warn!(
+            remaining = conns.len(),
+            "gateway shutdown drain timed out; aborting remaining connections"
+        );
+        conns.abort_all();
+    }
+    Ok(())
 }
 
 async fn bind(listen: SocketAddr) -> Result<tokio::net::TcpListener> {
@@ -148,9 +213,20 @@ impl ProxyGateway {
 
     /// Binds `listen` and serves HTTP/1 JSON-RPC proxy requests until failure.
     pub async fn serve(self, listen: SocketAddr) -> Result<()> {
-        serve_http1(
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        self.serve_until(listen, shutdown_rx).await
+    }
+
+    /// Binds `listen` and serves HTTP/1 JSON-RPC proxy requests until `shutdown` fires.
+    pub async fn serve_until(
+        self,
+        listen: SocketAddr,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        serve_http1_with_shutdown(
             bind(listen).await?,
             ListenerLimits::default(),
+            shutdown,
             move |request| {
                 let gateway = self.clone();
                 async move { gateway.handle(request).await }
@@ -425,9 +501,20 @@ impl AdminApi {
 
     /// Binds `listen` and serves HTTP/1 administrative API requests until failure.
     pub async fn serve(self, listen: SocketAddr) -> Result<()> {
-        serve_http1(
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        self.serve_until(listen, shutdown_rx).await
+    }
+
+    /// Binds `listen` and serves HTTP/1 administrative API requests until `shutdown` fires.
+    pub async fn serve_until(
+        self,
+        listen: SocketAddr,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        serve_http1_with_shutdown(
             bind(listen).await?,
             ListenerLimits::default(),
+            shutdown,
             move |request| {
                 let api = self.clone();
                 async move { api.handle(request).await }

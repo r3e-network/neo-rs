@@ -455,6 +455,8 @@ impl Blockchain {
                     "batch pre-verify: dropping invalid cached block"
                 );
                 self.cache.discard_verified_twin(&retained);
+                let _ = context.task_manager.forget_hash(retained.hash);
+                self.unverified_senders.lock().remove(&bad_height);
                 drop(retained);
                 if !self.cache.contains_unverified_height(bad_height) {
                     let _ = context.task_manager.release_block_heights(vec![bad_height]);

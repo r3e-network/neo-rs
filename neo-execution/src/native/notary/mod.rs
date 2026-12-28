@@ -722,9 +722,9 @@ impl Notary {
         let sign_data = neo_protocol::get_sign_data_vec(tx, engine.protocol_settings().network)
             .map_err(|err| Error::native_contract(format!("Failed to compute sign data: {err}")))?;
 
-        let valid = notaries
-            .iter()
-            .any(|notary| Crypto::verify_signature_bytes(&sign_data, signature, notary.as_bytes()));
+        let valid = notaries.iter().any(|notary| {
+            Crypto::verify_signature_secp256r1(&sign_data, signature, notary.as_bytes())
+        });
 
         Ok(valid)
     }

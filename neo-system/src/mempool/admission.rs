@@ -147,8 +147,9 @@ pub fn admit_transaction(
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
 ) -> VerifyResult {
-    let verdict = admit_transaction_inner(pool, transaction, chain, settings, false, None, false);
-    pool.observe_admission(transaction, verdict);
+    let (verdict, sender_verified) =
+        admit_transaction_inner(pool, transaction, chain, settings, false, None, false);
+    pool.observe_admission(transaction, verdict, sender_verified);
     verdict
 }
 
@@ -174,9 +175,9 @@ pub fn admit_preverified_classified(
     settings: &ProtocolSettings,
     classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
 ) -> VerifyResult {
-    let verdict =
+    let (verdict, sender_verified) =
         admit_transaction_inner(pool, transaction, chain, settings, true, classified, false);
-    pool.observe_admission(transaction, verdict);
+    pool.observe_admission(transaction, verdict, sender_verified);
     verdict
 }
 
@@ -189,7 +190,7 @@ pub(crate) fn admit_transaction_checked(
     classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
     firewall_checked: bool,
 ) -> VerifyResult {
-    let verdict = admit_transaction_inner(
+    let (verdict, sender_verified) = admit_transaction_inner(
         pool,
         transaction,
         chain,
@@ -198,7 +199,7 @@ pub(crate) fn admit_transaction_checked(
         classified,
         firewall_checked,
     );
-    pool.observe_admission(transaction, verdict);
+    pool.observe_admission(transaction, verdict, sender_verified);
     verdict
 }
 
@@ -221,7 +222,7 @@ pub fn admit_transaction_unobserved(
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
 ) -> VerifyResult {
-    admit_transaction_inner(pool, transaction, chain, settings, false, None, false)
+    admit_transaction_inner(pool, transaction, chain, settings, false, None, false).0
 }
 
 /// Unobserved counterpart of [`admit_preverified_transaction`].
@@ -232,7 +233,7 @@ pub fn admit_preverified_transaction_unobserved(
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
 ) -> VerifyResult {
-    admit_transaction_inner(pool, transaction, chain, settings, true, None, false)
+    admit_transaction_inner(pool, transaction, chain, settings, true, None, false).0
 }
 
 fn admit_transaction_inner(
@@ -243,7 +244,14 @@ fn admit_transaction_inner(
     preverified: bool,
     classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
     firewall_checked: bool,
-) -> VerifyResult {
+) -> (VerifyResult, bool) {
+    let sender_auth = classified.and_then(|items| items.first()).is_some_and(|k| {
+        matches!(
+            k,
+            neo_execution::ledger::StandardWitnessVerification::Signature
+                | neo_execution::ledger::StandardWitnessVerification::MultiSignature(_)
+        )
+    });
     let hash = match transaction.try_hash() {
         Ok(hash) => hash,
         Err(error) => {
@@ -252,12 +260,12 @@ fn admit_transaction_inner(
                 error = %error,
                 "transaction hash computation failed before mempool admission"
             );
-            return VerifyResult::Invalid;
+            return (VerifyResult::Invalid, false);
         }
     };
 
     if pool.contains_key(&hash) {
-        return VerifyResult::AlreadyInPool;
+        return (VerifyResult::AlreadyInPool, sender_auth);
     }
 
     let tx_signers = transaction.signers();
@@ -286,7 +294,7 @@ fn admit_transaction_inner(
                         height = chain.chain_height(),
                         "refusing to pool a transaction the chain already committed"
                     );
-                    return VerifyResult::AlreadyExists;
+                    return (VerifyResult::AlreadyExists, sender_auth);
                 }
                 Ok(neo_execution::TransactionPresence::Conflicts) => {
                     tracing::debug!(
@@ -295,7 +303,7 @@ fn admit_transaction_inner(
                         height = chain.chain_height(),
                         "refusing to pool a transaction that conflicts with persisted state"
                     );
-                    return VerifyResult::HasConflicts;
+                    return (VerifyResult::HasConflicts, sender_auth);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -304,7 +312,7 @@ fn admit_transaction_inner(
                         %hash,
                         "chain presence query failed; refusing admission (fail-closed)"
                     );
-                    return VerifyResult::Invalid;
+                    return (VerifyResult::Invalid, false);
                 }
             }
         } else {
@@ -316,7 +324,7 @@ fn admit_transaction_inner(
                         height = chain.chain_height(),
                         "refusing to pool a transaction the chain already committed"
                     );
-                    return VerifyResult::AlreadyExists;
+                    return (VerifyResult::AlreadyExists, sender_auth);
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -326,7 +334,7 @@ fn admit_transaction_inner(
                         %hash,
                         "chain transaction-existence query failed; refusing admission (fail-closed)"
                     );
-                    return VerifyResult::Invalid;
+                    return (VerifyResult::Invalid, false);
                 }
             }
 
@@ -341,7 +349,7 @@ fn admit_transaction_inner(
                             max_traceable_blocks,
                             "refusing to pool a transaction that conflicts with persisted state"
                         );
-                        return VerifyResult::HasConflicts;
+                        return (VerifyResult::HasConflicts, sender_auth);
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -351,7 +359,7 @@ fn admit_transaction_inner(
                             %hash,
                             "chain conflict query failed; refusing admission (fail-closed)"
                         );
-                        return VerifyResult::Invalid;
+                        return (VerifyResult::Invalid, false);
                     }
                 }
             }
@@ -808,7 +816,7 @@ mod tests {
         chain.committed.insert(tx.hash());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
-        pool.set_admission_verdict(Some(Box::new(move |transaction, verdict| {
+        pool.set_admission_verdict(Some(Box::new(move |transaction, verdict, _auth| {
             recorder
                 .lock()
                 .expect("observer lock")
@@ -914,6 +922,37 @@ mod tests {
         };
         assert!(!pool.is_quarantined(&other.hash(), now));
         assert_eq!(pool.verified_count(), 2);
+    }
+
+    #[test]
+    fn test_nonstandard_witness_cannot_frame_sender() {
+        let Fixture {
+            settings,
+            mut pool,
+            chain,
+            private_key,
+            ..
+        } = fixture();
+        let mut tx = signed_transaction(&settings, private_key);
+        tx.set_system_fee(10_000_000_000);
+        tx.set_witnesses(vec![Witness::new()]);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&observed);
+        pool.set_admission_verdict(Some(Box::new(move |_, verdict, sender_verified| {
+            rec.lock()
+                .expect("observer lock")
+                .push((verdict, sender_verified));
+        })));
+        let non_std = [neo_execution::ledger::StandardWitnessVerification::NonStandard];
+        let verdict =
+            admit_preverified_classified(&mut pool, &tx, &chain, &settings, Some(&non_std));
+        assert_ne!(verdict, VerifyResult::Succeed);
+        let events = observed.lock().expect("observer lock");
+        assert_eq!(events.len(), 1);
+        assert!(
+            !events[0].1,
+            "non-standard witness must not mark sender verified"
+        );
     }
 
     #[test]

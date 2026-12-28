@@ -115,6 +115,7 @@ impl HttpNode {
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .context("failed to construct upstream HTTP client")?;
         Ok(Arc::new(Self {

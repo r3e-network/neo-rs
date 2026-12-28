@@ -1223,3 +1223,28 @@ async fn test_commit_step2_retry_reuses_sig() {
     assert_eq!(signer.block_calls.load(Ordering::SeqCst), 1);
     assert!(service.context().pending_commit_block_sig.is_none());
 }
+
+#[tokio::test]
+async fn test_forged_primary_prep_resp_no_liveness() {
+    let network = 0x4E454F;
+    let (validators, _keys) = create_validators_with_keys(4);
+    let (tx, _rx) = mpsc::channel(100);
+    let mut service = ConsensusService::new(network, validators, Some(1), Vec::new(), tx);
+    service.start(4, 1_000, UInt256::zero(), 0).unwrap();
+    let primary = service.context.primary_index();
+    assert_ne!(primary, 1);
+    let msg = PrepareResponseMessage::new(4, 0, primary, UInt256::from([0x11; 32]));
+    let payload = ConsensusPayload {
+        network,
+        block_index: 4,
+        validator_index: primary,
+        view_number: 0,
+        message_type: ConsensusMessageType::PrepareResponse,
+        data: msg.serialize(),
+        witness: vec![0xAA; 64],
+        commit_persistence: None,
+    };
+    service.context.last_seen_messages.remove(&primary);
+    assert!(service.process_message(payload).is_err());
+    assert!(!service.context.last_seen_messages.contains_key(&primary));
+}

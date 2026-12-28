@@ -166,8 +166,12 @@ pub(crate) fn check_storage_network(
 
         info!("Storage network validated: network {expected_network}");
     } else if !read_only {
-        // Write network identifier for future validation
-        std::fs::write(&metadata_file, expected_network.to_string()).with_context(|| {
+        // Write network identifier durably for future validation.
+        neo_primitives::durable_fs::write_file_durable(
+            &metadata_file,
+            expected_network.to_string().as_bytes(),
+        )
+        .with_context(|| {
             format!(
                 "Failed to write network metadata to {}",
                 metadata_file.display()
@@ -190,7 +194,10 @@ pub(crate) fn check_storage_network(
         );
     } else if !version_file_exists
         && !read_only
-        && let Err(e) = std::fs::write(&version_file, STORAGE_VERSION.to_string())
+        && let Err(e) = neo_primitives::durable_fs::write_file_durable(
+            &version_file,
+            STORAGE_VERSION.to_string().as_bytes(),
+        )
     {
         warn!("Failed to write version metadata: {e}");
     }

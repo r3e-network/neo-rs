@@ -2,6 +2,44 @@ use super::remote::*;
 use super::*;
 use parking_lot::Mutex;
 
+async fn read_http_req(sock: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut head_end = None;
+    let mut content_len = 0usize;
+    loop {
+        let n = sock.read(&mut buf).await.expect("read");
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        if head_end.is_none()
+            && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let end = pos + 4;
+            head_end = Some(end);
+            let head = String::from_utf8_lossy(&data[..pos]);
+            content_len = head
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+        }
+        if let Some(end) = head_end
+            && data.len() >= end + content_len
+        {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
+}
+
 #[tokio::test]
 async fn fork_sandbox_overrides_balance_mines_and_reverts_cleanly() {
     let mut sandbox = ForkSandbox::new_in_memory(ProtocolSettings::testnet()).expect("sandbox");
@@ -82,7 +120,7 @@ async fn fork_sandbox_overrides_balance_mines_and_reverts_cleanly() {
 
 #[tokio::test]
 async fn fork_sandbox_lazily_fetches_and_caches_remote_storage() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -96,9 +134,7 @@ async fn fork_sandbox_lazily_fetches_and_caches_remote_storage() {
         // Serve `getstateroot([1234])` followed by pinned `getstate([roothash, contract, key])`.
         for _ in 0..2 {
             let (mut sock, _) = listener.accept().await.expect("accept");
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.expect("read");
-            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let req_text = read_http_req(&mut sock).await;
             let json_body = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json req");
             let method = parsed["method"].as_str().unwrap_or("").to_string();
@@ -175,9 +211,7 @@ async fn fork_sandbox_lazily_fetches_and_caches_remote_storage() {
     let lazy_srv = tokio::spawn(async move {
         for _ in 0..2 {
             let (mut sock, _) = lazy_listener.accept().await.expect("accept");
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.expect("read");
-            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let req_text = read_http_req(&mut sock).await;
             let json_body = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json");
             let body = if parsed["method"] == "getstateroot" {
@@ -246,7 +280,7 @@ async fn fork_sandbox_lazily_fetches_and_caches_remote_storage() {
 
 #[tokio::test]
 async fn fork_sandbox_auto_hydrates_remote_contract_and_reads_pinned_slot_in_contract_call() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     // Tiny Neo N3 contract exposing `getVal()`: returns Storage.Get(ctx, [0x01]).
     let mut contract_script = neo_vm::ScriptBuilder::new();
@@ -325,9 +359,7 @@ async fn fork_sandbox_auto_hydrates_remote_contract_and_reads_pinned_slot_in_con
                 _ = &mut stop_rx => break,
             };
             let (mut sock, _) = accepted;
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.expect("read");
-            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let req_text = read_http_req(&mut sock).await;
             let json_body = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json");
             let body = match parsed["method"].as_str().unwrap_or("") {
@@ -403,7 +435,7 @@ async fn fork_sandbox_auto_hydrates_remote_contract_and_reads_pinned_slot_in_con
 
 #[tokio::test]
 async fn fork_sandbox_hydrates_native_contracts_and_merges_paginated_findstates() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let acct = UInt160::from_bytes(&[0x55; 20]).expect("acct");
     let (gas_key, gas_val) = GasToken::encode_account_entry_i128(&acct, 777_000);
@@ -432,9 +464,7 @@ async fn fork_sandbox_hydrates_native_contracts_and_merges_paginated_findstates(
         // Expect: 1x getstateroot, 1x getstate (GAS balance), 2x findstates (paginated).
         for _ in 0..4 {
             let (mut sock, _) = listener.accept().await.expect("accept");
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.expect("read");
-            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let req_text = read_http_req(&mut sock).await;
             let json_body = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json");
             let body = match parsed["method"].as_str().unwrap_or("") {
@@ -772,7 +802,7 @@ async fn fork_sandbox_supports_increase_time_and_storage_overrides_with_revert()
 
 #[tokio::test]
 async fn fork_sandbox_respects_tombstones_getstorage_overrides_and_runtime_time() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let mut sandbox = ForkSandbox::new_in_memory(ProtocolSettings::testnet()).expect("sandbox");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -784,8 +814,7 @@ async fn fork_sandbox_respects_tombstones_getstorage_overrides_and_runtime_time(
     let srv = tokio::spawn(async move {
         // Serve exactly one `getstorage` read before local deletion tombstones the key.
         let (mut sock, _) = listener.accept().await.expect("accept");
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await.expect("read");
+        let _ = read_http_req(&mut sock).await;
         hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let body = r#"{"jsonrpc":"2.0","id":1,"result":"BAUG"}"#;
         let resp = format!(
@@ -923,7 +952,7 @@ async fn fork_sandbox_respects_tombstones_getstorage_overrides_and_runtime_time(
 
 #[tokio::test]
 async fn fork_sandbox_rejects_oversized_storage_inputs_and_bad_upstream_responses() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let mut sandbox = ForkSandbox::new_in_memory(ProtocolSettings::testnet()).expect("sandbox");
     let huge_key = "A".repeat(MAX_SANDBOX_KEY_B64_LEN + 4);
@@ -967,8 +996,7 @@ async fn fork_sandbox_rejects_oversized_storage_inputs_and_bad_upstream_response
     let addr = listener.local_addr().expect("local addr");
     let server_502 = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.expect("accept");
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await.expect("read");
+        let _ = read_http_req(&mut sock).await;
         let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         sock.write_all(resp.as_bytes()).await.expect("write");
     });
@@ -1006,8 +1034,7 @@ async fn fork_sandbox_rejects_oversized_storage_inputs_and_bad_upstream_response
     let addr_big = listener_big.local_addr().expect("local addr");
     let server_big = tokio::spawn(async move {
         let (mut sock, _) = listener_big.accept().await.expect("accept");
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await.expect("read");
+        let _ = read_http_req(&mut sock).await;
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             MAX_FORK_RPC_RESPONSE_BYTES + 64
@@ -1063,15 +1090,14 @@ async fn fork_sandbox_rejects_oversized_storage_inputs_and_bad_upstream_response
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_blocking_uses_block_in_place_on_multithread_tokio() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock upstream");
     let addr = listener.local_addr().expect("local addr");
     let server = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.expect("accept");
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await.expect("read");
+        let _ = read_http_req(&mut sock).await;
         let body = r#"{"jsonrpc":"2.0","id":1,"result":"ok"}"#;
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

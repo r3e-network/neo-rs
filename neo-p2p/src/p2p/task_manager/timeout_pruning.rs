@@ -287,7 +287,15 @@ impl TaskManager {
         let recover_end = frontier.saturating_add(BLOCK_INDEX_REQUEST_BATCH);
         let mut recovered_heights = Vec::new();
         for h in frontier..recover_end {
-            if !self.global_index_tasks.has_capacity_for(&h) {
+            // Only skip when global slots are full AND none of the active sessions
+            // holds an index task we can clear to reclaim capacity.
+            if !self.global_index_tasks.has_capacity_for(&h)
+                && !ordered.iter().any(|peer_id| {
+                    self.sessions
+                        .get(peer_id)
+                        .is_some_and(|e| e.session.index_tasks.contains_key(&h))
+                })
+            {
                 if h == frontier {
                     return;
                 }
@@ -296,6 +304,7 @@ impl TaskManager {
             let mut touched = false;
             for &peer_id in ordered {
                 self.with_session_mut(peer_id, |entry, this| {
+                    entry.session.note_height_supplied(h);
                     if entry.session.remove_received_block(h).is_some() {
                         touched = true;
                         tracing::debug!(

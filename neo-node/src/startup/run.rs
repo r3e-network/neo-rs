@@ -846,269 +846,298 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         crate::ops::crash_recovery::write_running_lock(dir, system.current_block_index());
     }
 
-    // After every bootstrap above: the snapshot is verified against the chain
-    // the node starts with, and before the network can fill the pool.
-    restore_mempool(&node_config, &system);
-    // Before the network can connect: a banned address stays banned and prior
-    // subnet-diverse anchor peers seed outbound dials before public DNS seeds.
-    restore_ban_list(&node_config, &system);
-    if !cli.devnet_member {
-        restore_anchors_into_system(&node_config, &system);
-    }
+    let mut rpc_server = None;
+    let mut systemd_watchdog = None;
+    let startup_result = async {
+        // After every bootstrap above: the snapshot is verified against the chain
+        // the node starts with, and before the network can fill the pool.
+        restore_mempool(&node_config, &system);
+        // Before the network can connect: a banned address stays banned and prior
+        // subnet-diverse anchor peers seed outbound dials before public DNS seeds.
+        restore_ban_list(&node_config, &system);
+        if !cli.devnet_member {
+            restore_anchors_into_system(&node_config, &system);
+        }
 
-    let channels_config = build_channels_config(&node_config);
-    system
-        .start_node(channels_config)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to start P2P subsystem")?;
-    if cli.devnet_member {
-        crate::ops::devnet::maintain_topology(&background_tasks, &system, &node_config)?;
-    }
+        let channels_config = build_channels_config(&node_config);
+        system
+            .start_node(channels_config)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .context("failed to start P2P subsystem")?;
+        if cli.devnet_member {
+            crate::ops::devnet::maintain_topology(&background_tasks, &system, &node_config)?;
+        }
 
-    #[cfg(feature = "admin")]
-    let webhook_configured = services.rpc_events.webhook_configured();
-    let rpc_server = start_rpc_server_if_enabled(
-        &background_tasks,
-        &node_config,
-        system.clone(),
-        protocol_settings.network,
-        rpc_plugin_config_json,
-        configured_state_service_settings.is_some(),
-        services.rpc_events,
-    )
-    .await
-    .context("failed to start RPC server")?;
+        #[cfg(feature = "admin")]
+        let webhook_configured = services.rpc_events.webhook_configured();
+        rpc_server = start_rpc_server_if_enabled(
+            &background_tasks,
+            &node_config,
+            system.clone(),
+            protocol_settings.network,
+            rpc_plugin_config_json,
+            configured_state_service_settings.is_some(),
+            services.rpc_events,
+        )
+        .await
+        .context("failed to start RPC server")?;
 
-    #[cfg(feature = "ai-diagnostics")]
-    if let Some(ref srv) = rpc_server {
-        rpc_shield_binding.bind(srv);
-        #[cfg(feature = "mcp")]
-        {
-            use zeroize::Zeroize as _;
-            let cap_digest = diagnostics_config
-                .agent_capability_token_env
-                .as_ref()
-                .and_then(|env_var| {
-                    let mut raw = std::env::var(env_var.name()).ok()?;
-                    if raw.trim().is_empty() {
+        #[cfg(feature = "ai-diagnostics")]
+        if let Some(ref srv) = rpc_server {
+            rpc_shield_binding.bind(srv);
+            #[cfg(feature = "mcp")]
+            {
+                use zeroize::Zeroize as _;
+                let cap_digest = diagnostics_config
+                    .agent_capability_token_env
+                    .as_ref()
+                    .and_then(|env_var| {
+                        let mut raw = std::env::var(env_var.name()).ok()?;
+                        if raw.trim().is_empty() {
+                            raw.zeroize();
+                            return None;
+                        }
+                        let digest = neo_cryptography::Crypto::sha256(raw.trim().as_bytes());
                         raw.zeroize();
-                        return None;
-                    }
-                    let digest = neo_cryptography::Crypto::sha256(raw.trim().as_bytes());
-                    raw.zeroize();
-                    Some(digest)
-                });
-            srv.read().set_mcp_ai_bridge(
-                Some(Arc::new(crate::ai_agent_host::NodeMcpAiOpsBridge::new(
-                    ai_agent_runtime.clone(),
-                ))),
-                cap_digest,
+                        Some(digest)
+                    });
+                srv.read().set_mcp_ai_bridge(
+                    Some(Arc::new(crate::ai_agent_host::NodeMcpAiOpsBridge::new(
+                        ai_agent_runtime.clone(),
+                    ))),
+                    cap_digest,
+                );
+            }
+        }
+
+        #[cfg_attr(not(feature = "admin"), allow(unused_variables))]
+        let signing = initialize_signing_and_roles(RoleInitContext {
+            tasks: &background_tasks,
+            cli: &cli,
+            node_config: &node_config,
+            protocol_settings: &protocol_settings,
+            rpc_server: &rpc_server,
+            system: &system,
+            oracle_service: &oracle_service,
+            state_service_auto_verify,
+            state_service_settings: &configured_state_service_settings,
+            dbft_settings: &dbft_settings,
+            council_wallet,
+            #[cfg(feature = "tee")]
+            tee_runtime: tee_runtime.as_ref(),
+        })
+        .await?;
+
+        let rebroadcast = super::rebroadcast::LocalRebroadcast::from_config(
+            &node_config,
+            #[cfg(all(feature = "mcp", feature = "admin"))]
+            &background_tasks,
+        );
+        let health_state = Arc::new(RwLock::new(crate::ops::health::HealthState {
+            execution_stats: Arc::downgrade(&system.execution_stats()),
+            #[cfg(all(feature = "mcp", feature = "admin"))]
+            local_rebroadcast: rebroadcast.clone(),
+            role: crate::ops::role::RoleMonitor::install(&system, &node_config)?,
+            devnet_member: cli.devnet_member,
+            ..Default::default()
+        }));
+        if let Some(task) = explorer_task {
+            background_tasks.spawn("block-explorer", task);
+        }
+        let sidecar = if let Some(bind_addr) = cli.state_sync_sidecar_listener()? {
+            Some(
+                crate::sync::state_sync_sidecar::spawn_sidecar_server(
+                    bind_addr,
+                    system.store(),
+                    &background_tasks,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "admin"))]
+        let _ = sidecar;
+        spawn_metrics_pump(
+            &background_tasks,
+            system.clone(),
+            storage_path.clone(),
+            health_state.clone(),
+            Some(Arc::clone(&crash_height_atomic)),
+            Some(Arc::clone(&crash_fatal_flag)),
+        );
+        if let Some(worker) = rebroadcast {
+            worker.start(&background_tasks, system.clone());
+        }
+
+        #[cfg(feature = "admin")]
+        let integrations = crate::ops::integrations::Integrations::new(
+            &cli,
+            &node_config,
+            rpc_server.as_ref().map(|r| r.read()).as_deref(),
+            webhook_configured,
+            &probes,
+            sidecar,
+        );
+        start_health_endpoints(
+            probes,
+            &background_tasks,
+            &cli,
+            &node_config,
+            health_state.clone(),
+        );
+
+        // Construct one pool only if a local management transport was requested.
+        // Web and MCP must compete for the same simulation slot and use the
+        // running RPC budget, even when they have separate credentials.
+        #[cfg(feature = "admin")]
+        let rpc_max_gas_invoke = rpc_server
+            .as_ref()
+            .map(|rpc| rpc.read().settings().max_gas_invoke);
+        #[cfg(feature = "admin")]
+        let operator_pool = std::sync::LazyLock::new(|| {
+            let pool = neo_rpc_server::admin::AdminMempool::new(system.clone(), None);
+            match &rpc_server {
+                Some(rpc) => pool.with_rpc_policy(rpc.read().settings()),
+                None => pool,
+            }
+        });
+
+        #[cfg(all(feature = "mcp", feature = "admin"))]
+        if let Some((listener, access)) = agent_listener {
+            let service = crate::ops::agent::Server::new(
+                access,
+                operator_pool.clone(),
+                health_state.clone(),
+                rpc_server.clone(),
+                &cli,
+                &node_config,
+                dbft_settings.is_some(),
+                integrations.clone(),
+            );
+            background_tasks.spawn(
+                "local-agent",
+                crate::ops::agent::serve(service, listener, background_tasks.cancellation_token()),
             );
         }
-    }
 
-    #[cfg_attr(not(feature = "admin"), allow(unused_variables))]
-    let signing = initialize_signing_and_roles(RoleInitContext {
-        tasks: &background_tasks,
-        cli: &cli,
-        node_config: &node_config,
-        protocol_settings: &protocol_settings,
-        rpc_server: &rpc_server,
-        system: &system,
-        oracle_service: &oracle_service,
-        state_service_auto_verify,
-        state_service_settings: &configured_state_service_settings,
-        dbft_settings: &dbft_settings,
-        council_wallet,
-        #[cfg(feature = "tee")]
-        tee_runtime: tee_runtime.as_ref(),
-    })
-    .await?;
-
-    let rebroadcast = super::rebroadcast::LocalRebroadcast::from_config(
-        &node_config,
-        #[cfg(all(feature = "mcp", feature = "admin"))]
-        &background_tasks,
-    );
-    let health_state = Arc::new(RwLock::new(crate::ops::health::HealthState {
-        execution_stats: Arc::downgrade(&system.execution_stats()),
-        #[cfg(all(feature = "mcp", feature = "admin"))]
-        local_rebroadcast: rebroadcast.clone(),
-        role: crate::ops::role::RoleMonitor::install(&system, &node_config)?,
-        devnet_member: cli.devnet_member,
-        ..Default::default()
-    }));
-    if let Some(task) = explorer_task {
-        background_tasks.spawn("block-explorer", task);
-    }
-    let sidecar = if let Some(bind_addr) = cli.state_sync_sidecar_listener()? {
-        Some(
-            crate::sync::state_sync_sidecar::spawn_sidecar_server(
-                bind_addr,
-                system.store(),
+        // The web admin console starts only with an explicit --web. The facts
+        // struct carries feature-gated startup state the adapter cannot observe.
+        #[cfg(feature = "admin")]
+        if let Some(admin_setup) = admin_setup {
+            #[cfg(feature = "tee")]
+            let tee_runtime_active = tee_runtime.is_some();
+            #[cfg(not(feature = "tee"))]
+            let tee_runtime_active = false;
+            #[cfg(feature = "tee")]
+            let tee_backend_name = tee_runtime
+                .as_ref()
+                .map(|runtime| runtime.backend().as_str());
+            #[cfg(not(feature = "tee"))]
+            let tee_backend_name = None;
+            #[cfg(feature = "tee")]
+            let tee_hardware_attested = tee_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.hardware_attested());
+            #[cfg(not(feature = "tee"))]
+            let tee_hardware_attested = false;
+            let signer_backend_label =
+                signing
+                    .signer_runtime
+                    .as_ref()
+                    .map(|rt| match rt.default_provider_kind() {
+                        crate::config::SignerProviderKind::Nep6 => "nep6",
+                        crate::config::SignerProviderKind::Hsm => "hsm",
+                        crate::config::SignerProviderKind::Tpm2Cng => "tpm2-cng",
+                        crate::config::SignerProviderKind::HostSealedTee => "tee",
+                        crate::config::SignerProviderKind::HardwareTee => "tee",
+                        crate::config::SignerProviderKind::Remote => "remote",
+                        crate::config::SignerProviderKind::RemoteTee => "remote-tee",
+                        crate::config::SignerProviderKind::RemoteTss => "remote-tss",
+                    });
+            let signer_security_level =
+                signing
+                    .signer_runtime
+                    .as_ref()
+                    .map(|rt| match rt.default_security_level() {
+                        neo_keystore::signing::SecurityLevel::Hsm => "hsm",
+                        neo_keystore::signing::SecurityLevel::HardwareTee
+                        | neo_keystore::signing::SecurityLevel::RemoteHardwareTee => "hardware",
+                        neo_keystore::signing::SecurityLevel::HostSealed => "host-sealed",
+                        neo_keystore::signing::SecurityLevel::Software => "software",
+                        neo_keystore::signing::SecurityLevel::Offline => "offline",
+                    });
+            crate::admin::start_admin_console(
                 &background_tasks,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    #[cfg(not(feature = "admin"))]
-    let _ = sidecar;
-    spawn_metrics_pump(
-        &background_tasks,
-        system.clone(),
-        storage_path.clone(),
-        health_state.clone(),
-        Some(Arc::clone(&crash_height_atomic)),
-        Some(Arc::clone(&crash_fatal_flag)),
-    );
-    if let Some(worker) = rebroadcast {
-        worker.start(&background_tasks, system.clone());
-    }
-
-    #[cfg(feature = "admin")]
-    let integrations = crate::ops::integrations::Integrations::new(
-        &cli,
-        &node_config,
-        rpc_server.as_ref().map(|r| r.read()).as_deref(),
-        webhook_configured,
-        &probes,
-        sidecar,
-    );
-    start_health_endpoints(
-        probes,
-        &background_tasks,
-        &cli,
-        &node_config,
-        health_state.clone(),
-    );
-
-    // Construct one pool only if a local management transport was requested.
-    // Web and MCP must compete for the same simulation slot and use the
-    // running RPC budget, even when they have separate credentials.
-    #[cfg(feature = "admin")]
-    let rpc_max_gas_invoke = rpc_server
-        .as_ref()
-        .map(|rpc| rpc.read().settings().max_gas_invoke);
-    #[cfg(feature = "admin")]
-    let operator_pool = std::sync::LazyLock::new(|| {
-        let pool = neo_rpc_server::admin::AdminMempool::new(system.clone(), None);
-        match &rpc_server {
-            Some(rpc) => pool.with_rpc_policy(rpc.read().settings()),
-            None => pool,
-        }
-    });
-
-    #[cfg(all(feature = "mcp", feature = "admin"))]
-    if let Some((listener, access)) = agent_listener {
-        let service = crate::ops::agent::Server::new(
-            access,
-            operator_pool.clone(),
-            health_state.clone(),
-            rpc_server.clone(),
-            &cli,
-            &node_config,
-            dbft_settings.is_some(),
-            integrations.clone(),
-        );
-        background_tasks.spawn(
-            "local-agent",
-            crate::ops::agent::serve(service, listener, background_tasks.cancellation_token()),
-        );
-    }
-
-    // The web admin console starts only with an explicit --web. The facts
-    // struct carries feature-gated startup state the adapter cannot observe.
-    #[cfg(feature = "admin")]
-    if let Some(admin_setup) = admin_setup {
-        #[cfg(feature = "tee")]
-        let tee_runtime_active = tee_runtime.is_some();
-        #[cfg(not(feature = "tee"))]
-        let tee_runtime_active = false;
-        #[cfg(feature = "tee")]
-        let tee_backend_name = tee_runtime
-            .as_ref()
-            .map(|runtime| runtime.backend().as_str());
-        #[cfg(not(feature = "tee"))]
-        let tee_backend_name = None;
-        #[cfg(feature = "tee")]
-        let tee_hardware_attested = tee_runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.hardware_attested());
-        #[cfg(not(feature = "tee"))]
-        let tee_hardware_attested = false;
-        let signer_backend_label =
-            signing
-                .signer_runtime
-                .as_ref()
-                .map(|rt| match rt.default_provider_kind() {
-                    crate::config::SignerProviderKind::Nep6 => "nep6",
-                    crate::config::SignerProviderKind::Hsm => "hsm",
-                    crate::config::SignerProviderKind::Tpm2Cng => "tpm2-cng",
-                    crate::config::SignerProviderKind::HostSealedTee => "tee",
-                    crate::config::SignerProviderKind::HardwareTee => "tee",
-                    crate::config::SignerProviderKind::Remote => "remote",
-                    crate::config::SignerProviderKind::RemoteTee => "remote-tee",
-                    crate::config::SignerProviderKind::RemoteTss => "remote-tss",
-                });
-        let signer_security_level =
-            signing
-                .signer_runtime
-                .as_ref()
-                .map(|rt| match rt.default_security_level() {
-                    neo_keystore::signing::SecurityLevel::Hsm => "hsm",
-                    neo_keystore::signing::SecurityLevel::HardwareTee
-                    | neo_keystore::signing::SecurityLevel::RemoteHardwareTee => "hardware",
-                    neo_keystore::signing::SecurityLevel::HostSealed => "host-sealed",
-                    neo_keystore::signing::SecurityLevel::Software => "software",
-                    neo_keystore::signing::SecurityLevel::Offline => "offline",
-                });
-        crate::admin::start_admin_console(
-            &background_tasks,
-            admin_setup,
-            integrations.web(health_state.clone(), &cli, rpc_server.is_some()),
-            &cli,
-            &node_config,
-            &protocol_settings,
-            operator_pool.clone(),
-            storage_path.clone(),
-            backend_name.clone(),
-            signing.wallet_provider.clone(),
-            signing.signer_runtime.clone(),
-            #[cfg(feature = "ai-diagnostics")]
-            ai_agent_runtime.clone(),
-            crate::admin::AdminNodeFacts {
-                tee_runtime_active,
-                tee_backend_name,
-                tee_hardware_attested,
-                tee_wallet_enabled: signing.tee_wallet_enabled,
-                hsm_wallet_enabled: signing.hsm_wallet_enabled,
-                nep6_wallet_enabled: signing.nep6_wallet_enabled,
-                wallet_pinned: has_cli_wallet,
-                signer_backend_label,
-                signer_security_level,
-                oracle_enabled: oracle_service.is_some(),
-                state_service_enabled: configured_state_service_settings.is_some(),
-                state_signing: state_service_auto_verify,
-                transaction_signing: cli.admin_signing
-                    || (rpc_server.is_some() && !super::cli::rpc_wallet_disabled(&cli)),
-                consensus_enabled: dbft_settings.is_some(),
-                rpc_live: rpc_server.is_some(),
-                rpc_max_gas_invoke,
-                signer_live: signing.signer_runtime.is_some(),
+                admin_setup,
+                integrations.web(health_state.clone(), &cli, rpc_server.is_some()),
+                &cli,
+                &node_config,
+                &protocol_settings,
+                operator_pool.clone(),
+                storage_path.clone(),
+                backend_name.clone(),
+                signing.wallet_provider.clone(),
+                signing.signer_runtime.clone(),
                 #[cfg(feature = "ai-diagnostics")]
-                ai_agent_enabled: diagnostics_config.enabled,
-                #[cfg(not(feature = "ai-diagnostics"))]
-                ai_agent_enabled: false,
-            },
-        )?;
-    }
+                ai_agent_runtime.clone(),
+                crate::admin::AdminNodeFacts {
+                    tee_runtime_active,
+                    tee_backend_name,
+                    tee_hardware_attested,
+                    tee_wallet_enabled: signing.tee_wallet_enabled,
+                    hsm_wallet_enabled: signing.hsm_wallet_enabled,
+                    nep6_wallet_enabled: signing.nep6_wallet_enabled,
+                    wallet_pinned: has_cli_wallet,
+                    signer_backend_label,
+                    signer_security_level,
+                    oracle_enabled: oracle_service.is_some(),
+                    state_service_enabled: configured_state_service_settings.is_some(),
+                    state_signing: state_service_auto_verify,
+                    transaction_signing: cli.admin_signing
+                        || (rpc_server.is_some() && !super::cli::rpc_wallet_disabled(&cli)),
+                    consensus_enabled: dbft_settings.is_some(),
+                    rpc_live: rpc_server.is_some(),
+                    rpc_max_gas_invoke,
+                    signer_live: signing.signer_runtime.is_some(),
+                    #[cfg(feature = "ai-diagnostics")]
+                    ai_agent_enabled: diagnostics_config.enabled,
+                    #[cfg(not(feature = "ai-diagnostics"))]
+                    ai_agent_enabled: false,
+                },
+            )?;
+        }
 
-    #[cfg(feature = "admin")]
-    drop(operator_pool);
-    super::signal::notify_systemd("READY=1");
-    super::signal::spawn_systemd_watchdog(&background_tasks);
+        #[cfg(feature = "admin")]
+        drop(operator_pool);
+        super::signal::notify_systemd("READY=1");
+        systemd_watchdog = super::signal::spawn_systemd_watchdog(&background_tasks);
+        Ok(health_state)
+    }
+    .await;
+
+    let health_state = match startup_result {
+        Ok(health_state) => health_state,
+        Err(err) => {
+            roles::cleanup_failed_startup(roles::ShutdownPlan {
+                persist_state: false,
+                devnet_member: cli.devnet_member,
+                node_config: &node_config,
+                storage_dir: persistent_storage_dir.as_deref(),
+                system,
+                background_tasks,
+                rpc_server,
+                application_logs_service: indexes.logs.as_deref(),
+                tokens_tracker_service: indexes.tokens.as_deref(),
+                oracle_service: oracle_service.as_ref(),
+                systemd_watchdog,
+                #[cfg(feature = "tee")]
+                tee_runtime: tee_runtime.as_ref(),
+            })
+            .await;
+            return Err(err);
+        }
+    };
     info!(target: "neo", "node running, press Ctrl+C to stop");
 
     let upgrade_watch_dir = supervised_child
@@ -1137,6 +1166,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         application_logs_service: indexes.logs.as_deref(),
         tokens_tracker_service: indexes.tokens.as_deref(),
         oracle_service: oracle_service.as_ref(),
+        systemd_watchdog,
         #[cfg(feature = "tee")]
         tee_runtime: tee_runtime.as_ref(),
     })

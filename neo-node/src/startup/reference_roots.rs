@@ -363,6 +363,7 @@ fn build_reference_root_client() -> Result<reqwest::blocking::Client, String> {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|error| format!("failed to construct RPC client: {error}"))
 }

@@ -300,7 +300,7 @@ fn nz_reuses_neo_vm_rs_truthiness_semantics() {
         "NZ should reuse neo-vm-rs numeric nonzero semantics through StackValue"
     );
     assert!(
-        numeric.contains("let value = value_from_stack_item(ctx.pop()?)?;"),
+        numeric.contains("let value = value_from_stack_item(item)?;"),
         "NZ should adapt the local stack item into a neo-vm-rs StackValue before evaluation"
     );
     assert!(
@@ -712,9 +712,12 @@ fn min_max_reuse_neo_vm_rs_i64_semantics_with_bigint_fallback() {
     let numeric = read_source(workspace.join("neo-vm/src/jump_table/numeric.rs"));
 
     assert!(
-        numeric.contains("binary_op(engine, arithmetic::min_values)")
-            && numeric.contains("binary_op(engine, arithmetic::max_values)"),
-        "MIN/MAX should delegate through the shared StackValue binary adapter"
+        numeric
+            .contains("inline_binary_i128(engine, |a, b| Some(a.min(b)), arithmetic::min_values)")
+            && numeric.contains(
+                "inline_binary_i128(engine, |a, b| Some(a.max(b)), arithmetic::max_values)"
+            ),
+        "MIN/MAX should delegate through the shared inline binary adapter"
     );
     assert_shared_stack_value_bridge(&workspace);
     assert!(
@@ -767,7 +770,7 @@ fn within_reuses_neo_vm_rs_i64_semantics_with_bigint_fallback() {
         "WITHIN should reuse neo-vm-rs StackValue range semantics"
     );
     assert!(
-        numeric.contains("let value = value_from_stack_item(ctx.pop()?)?;"),
+        numeric.contains("let value = value_from_stack_item(value_item)?;"),
         "WITHIN should adapt local VM values at the StackValue boundary"
     );
     assert!(

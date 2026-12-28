@@ -38,14 +38,14 @@ impl ConsensusService {
             });
         }
 
-        // Verify the primary's signature
-        // SECURITY: Require non-empty witness and valid signature
-        self.verify_payload_signature(payload, "PrepareRequest")?;
-
-        // Check if we already received a prepare request
+        // Check if we already received a prepare request before expensive ECDSA.
         if self.context.prepare_request_received {
             return Err(ConsensusError::AlreadyReceived(payload.validator_index));
         }
+
+        // Verify the primary's signature
+        // SECURITY: Require non-empty witness and valid signature
+        self.verify_payload_signature(payload, "PrepareRequest")?;
 
         info!(
             block_index = self.context.block_index,
@@ -254,6 +254,11 @@ impl ConsensusService {
             return Err(ConsensusError::AlreadyReceived(payload.validator_index));
         }
 
+        // Verify the payload signature BEFORE ignoring primary PrepareResponse so
+        // forged payloads cannot refresh `last_seen_messages` liveness tracking.
+        // SECURITY: Require non-empty witness and valid signature
+        self.verify_payload_signature(payload, "PrepareResponse")?;
+
         // C# `if (message.ValidatorIndex == context.Block.PrimaryIndex) return;`:
         // the primary's preparation vote is its PrepareRequest, so any explicit
         // PrepareResponse signed by the primary is ignored unconditionally.
@@ -270,10 +275,6 @@ impl ConsensusService {
             validator = payload.validator_index,
             "Received PrepareResponse"
         );
-
-        // Verify the payload signature
-        // SECURITY: Require non-empty witness and valid signature
-        self.verify_payload_signature(payload, "PrepareResponse")?;
 
         let msg = PrepareResponseMessage::deserialize_body(
             &payload.data,
@@ -346,8 +347,8 @@ impl ConsensusService {
             self.create_payload(ConsensusMessageType::PrepareResponse, response.serialize())?;
         let my_witness = response_payload.witness.clone();
         let invocation_script = invocation_script_from_signature(&my_witness);
-        self.context.extend_timer_by_factor(self.now_ms(), 2);
         self.broadcast(response_payload)?;
+        self.context.extend_timer_by_factor(self.now_ms(), 2);
 
         // Add our own response
         self.context

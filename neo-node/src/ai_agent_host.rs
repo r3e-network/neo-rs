@@ -805,30 +805,33 @@ impl MempoolHost for SystemAiAgentHost {
         self.system
             .mempool()
             .lock()
-            .set_admission_verdict(Some(Box::new(move |transaction, verdict| {
-                // Runs under the mempool lock: keep constant-time and non-blocking.
-                if !is_sender_authorized_failure(verdict.as_str()) {
-                    return;
-                }
-                let (Some(sender), Ok(hash)) = (
-                    neo_system::mempool::MemoryPool::effective_sender(transaction),
-                    transaction.try_hash(),
-                ) else {
-                    return;
-                };
-                if let Some(fw) = fw_weak.upgrade() {
-                    fw.try_record_sender_strike_signal(
-                        sender,
-                        neo_primitives::time_provider::unix_millis(),
-                        16,
-                    );
-                }
-                observer(AdmissionVerdict {
-                    sender: sender.to_string(),
-                    transaction_hash: hash.to_string(),
-                    verdict: verdict.as_str(),
-                });
-            })));
+            .set_admission_verdict(Some(Box::new(
+                move |transaction, verdict, sender_witness_verified| {
+                    // Runs under the mempool lock: keep constant-time and non-blocking.
+                    // Never attribute rejections to a sender whose witness was not verified.
+                    if !sender_witness_verified || !is_sender_authorized_failure(verdict.as_str()) {
+                        return;
+                    }
+                    let (Some(sender), Ok(hash)) = (
+                        neo_system::mempool::MemoryPool::effective_sender(transaction),
+                        transaction.try_hash(),
+                    ) else {
+                        return;
+                    };
+                    if let Some(fw) = fw_weak.upgrade() {
+                        fw.try_record_sender_strike_signal(
+                            sender,
+                            neo_primitives::time_provider::unix_millis(),
+                            16,
+                        );
+                    }
+                    observer(AdmissionVerdict {
+                        sender: sender.to_string(),
+                        transaction_hash: hash.to_string(),
+                        verdict: verdict.as_str(),
+                    });
+                },
+            )));
     }
 
     fn quarantine_sender(

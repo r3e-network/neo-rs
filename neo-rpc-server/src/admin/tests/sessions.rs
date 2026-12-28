@@ -184,6 +184,12 @@ async fn exercise_approval(council: bool) {
         auth: Arc::new(auth),
         sources,
     }));
+    // Valid bearer token without OTP must return 401 (indistinguishable from bad token).
+    let no_otp = browser("/api/session/login", "POST")
+        .header("authorization", auth_header())
+        .reply(&app)
+        .await;
+    assert_eq!(no_otp.status(), 401);
     let login = browser("/api/session/login", "POST")
         .header("authorization", auth_header())
         .header("x-neo-otp", code(now))

@@ -283,11 +283,16 @@ impl MdbxStore {
                 "height-gated cold segment pruning requires a database initialized and opened with TieringPolicy::ColdLedgerOnly",
             ));
         }
-        // Flush any unsynced MDBX `META_KEY_STATIC_HEAD` before advancing durable
-        // `seg_floor.meta` and unlinking segments; otherwise a crash before the
-        // next sync could leave `pruned_floor > committed_head.segment_id`.
+        // Hold `write_lock` across both metadata sync and segment pruning so a
+        // concurrent non-durable commit cannot roll `seg_heights.meta` ahead of
+        // on-disk `META_KEY_STATIC_HEAD` between flush and prune.
+        let _guard = self.write_lock.lock();
         if self.dirty_since_sync.load(Ordering::Acquire) {
-            self.try_flush_durable()?;
+            self.static_files.sync()?;
+            self.db
+                .sync(true)
+                .map_err(|err| Self::map_mdbx_err("sync", err))?;
+            self.dirty_since_sync.store(false, Ordering::Release);
         }
         self.static_files
             .prune_sealed_segments_before_height(keep_from_height)

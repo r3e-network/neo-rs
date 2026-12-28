@@ -79,27 +79,6 @@ pub(crate) fn push_stack_value_to_stack(
     stack.push(item)
 }
 
-/// Pushes a value the semantics layer produced back onto the evaluation stack.
-#[inline]
-pub(crate) fn push_stack_value(ctx: &mut ExecutionContext, value: StackValue) -> VmResult<()> {
-    push_stack_value_to_stack(&mut ctx.evaluation_stack_mut(), value)
-}
-
-/// Runs the binary operator `op` over the two top-most operands.
-///
-/// Every binary numeric and bitwise opcode has this shape, so the pop order
-/// (`right` before `left`) is stated once instead of per opcode family.
-pub(crate) fn binary_op(
-    engine: &mut ExecutionEngine,
-    op: fn(StackValue, StackValue) -> Result<StackValue, String>,
-) -> VmResult<()> {
-    let ctx = require_context(engine)?;
-    let right = value_from_stack_item(ctx.pop()?)?;
-    let left = value_from_stack_item(ctx.pop()?)?;
-    let result = op(left, right).map_err(semantics_error)?;
-    push_stack_value(ctx, result)
-}
-
 macro_rules! register_jump_handlers {
     ($jump_table:expr_2021; $($opcode:expr_2021 => $handler:expr_2021),+ $(,)?) => {
         $(

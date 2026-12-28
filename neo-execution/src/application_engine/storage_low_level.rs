@@ -525,28 +525,23 @@ impl ApplicationEngine {
             let (call_flags, script_hash, calling_script_hash, called_by_entry, context_snapshot) = {
                 let mut state = state_arc.lock();
                 configure(&mut state);
-                let owns_overlay = state.call_flags.contains(CallFlags::WRITE_STATES)
-                    || Arc::ptr_eq(&parent_snapshot, &self.original_snapshot_cache);
+                // Mirror C# `ApplicationEngine.LoadScript` unconditionally cloning
+                // `SnapshotCache` so read-only callees never share live iterator cells
+                // or leak read-tracking entries into the caller's overlay.
+                let owns_overlay = true;
                 state.owns_snapshot_overlay = owns_overlay;
-                // Read-only calls cannot mutate storage, so they share the caller's
-                // snapshot directly instead of allocating a transient overlay cache.
-                let snapshot_cache = if owns_overlay {
-                    let mut recycled = None;
-                    while let Some(mut candidate) = self.recycled_overlays.pop() {
-                        if let Some(overlay) = Arc::get_mut(&mut candidate)
-                            && overlay.reset_child_for_reuse(Arc::clone(&parent_snapshot))
-                        {
-                            recycled = Some(candidate);
-                            break;
-                        }
+                let mut recycled = None;
+                while let Some(mut candidate) = self.recycled_overlays.pop() {
+                    if let Some(overlay) = Arc::get_mut(&mut candidate)
+                        && overlay.reset_child_for_reuse(Arc::clone(&parent_snapshot))
+                    {
+                        recycled = Some(candidate);
+                        break;
                     }
-                    let overlay = recycled
-                        .unwrap_or_else(|| Arc::new(parent_snapshot.clone_cache_from_arc()));
-                    self.clear_overlay_read_tracking(Arc::as_ptr(&overlay) as usize);
-                    overlay
-                } else {
-                    parent_snapshot
-                };
+                }
+                let snapshot_cache =
+                    recycled.unwrap_or_else(|| Arc::new(parent_snapshot.clone_cache_from_arc()));
+                self.clear_overlay_read_tracking(Arc::as_ptr(&snapshot_cache) as usize);
                 state.snapshot_cache = Some(Arc::clone(&snapshot_cache));
                 let hash = if let Some(existing) = state.script_hash {
                     existing

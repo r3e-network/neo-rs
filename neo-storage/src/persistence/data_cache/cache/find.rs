@@ -513,6 +513,7 @@ impl PersistenceDataCache {
             // Only `self` exposes live mutable cells; ancestors take shared read locks
             // (preventing root-cache write contention under Block-STM) and return owned clones.
             let is_self = std::ptr::eq(layer, self);
+            let layer_mirrors = layer.shared.overlay_mirrors_mask.load(Ordering::Acquire);
             if is_self {
                 let mut state = layer.shared.inner.write();
                 let InnerState {
@@ -547,7 +548,12 @@ impl PersistenceDataCache {
                                 collected.push((key.clone(), seq, None));
                                 seq += 1;
                             }
-                            TrackState::NotFound => {}
+                            TrackState::NotFound => {
+                                if layer_mirrors & Self::overlay_mirror_bit(key.id) != 0 {
+                                    collected.push((key.clone(), seq, None));
+                                    seq += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -606,7 +612,12 @@ impl PersistenceDataCache {
                                 collected.push((key.clone(), seq, None));
                                 seq += 1;
                             }
-                            TrackState::NotFound => {}
+                            TrackState::NotFound => {
+                                if layer_mirrors & Self::overlay_mirror_bit(key.id) != 0 {
+                                    collected.push((key.clone(), seq, None));
+                                    seq += 1;
+                                }
+                            }
                         }
                     }
                 }

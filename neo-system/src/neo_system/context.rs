@@ -641,6 +641,12 @@ mod tests {
             VerifyResult::UnableToVerify,
             VerifyResult::LocalFailure,
             VerifyResult::Unknown,
+            VerifyResult::InvalidSignature,
+            VerifyResult::Invalid,
+            VerifyResult::OverSize,
+            VerifyResult::InsufficientFunds,
+            VerifyResult::HasConflicts,
+            VerifyResult::OutOfMemory,
         ] {
             assert!(!is_judgement(result), "{result:?}");
         }
@@ -649,6 +655,37 @@ mod tests {
             .filter_map(VerifyResult::from_byte)
             .filter(|result| is_judgement(*result))
             .count();
-        assert_eq!(judgements, 11);
+        assert_eq!(judgements, 5);
+    }
+
+    #[tokio::test]
+    async fn test_witness_malleable_reject_not_cached() {
+        let settings = neo_protocol::ProtocolSettings::testnet();
+        let system = crate::NeoSystem::new(settings, None, None).expect("system");
+        let ctx = system.context();
+        let mut tx = neo_protocol::payloads::Transaction::new();
+        tx.set_script(vec![0x40]);
+        tx.add_signer(neo_protocol::payloads::Signer::new(
+            neo_primitives::UInt160::from([1u8; 20]),
+            neo_primitives::WitnessScope::CALLED_BY_ENTRY,
+        ));
+        let h = tx.hash();
+        for res in [
+            VerifyResult::InvalidSignature,
+            VerifyResult::Invalid,
+            VerifyResult::OverSize,
+            VerifyResult::InsufficientFunds,
+            VerifyResult::HasConflicts,
+            VerifyResult::OutOfMemory,
+        ] {
+            ctx.remember_rejection_for_tx(&tx, h, res);
+            assert!(!ctx.is_recently_rejected(&h), "{res:?} must not be cached");
+        }
+        // Unsigned structural defect (empty signers) is still cached.
+        let mut empty_signers = tx;
+        empty_signers.set_signers(Vec::new());
+        let h2 = empty_signers.hash();
+        ctx.remember_rejection_for_tx(&empty_signers, h2, VerifyResult::Invalid);
+        assert!(ctx.is_recently_rejected(&h2));
     }
 }

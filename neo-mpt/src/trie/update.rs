@@ -349,7 +349,7 @@ where
         let mut path_buf = [0u8; MAX_KEY_LENGTH];
         let path = Self::encode_lookup_key_into(key, &mut path_buf)?;
         Self::ensure_value_length(value)?;
-        Self::put_slice_inner(
+        let _ = Self::put_slice_inner(
             &mut self.cache,
             self.full_state,
             self.profile.as_deref(),
@@ -357,7 +357,8 @@ where
             path,
             value,
             0,
-        )
+        )?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -369,18 +370,21 @@ where
         path: &[u8],
         value: &[u8],
         depth: usize,
-    ) -> MptResult<()> {
+    ) -> MptResult<bool> {
         if depth > MAX_MPT_DEPTH {
             return Err(MptError::invalid("MPT put depth limit exceeded"));
         }
         match node.node_type {
             NodeType::LeafNode if path.is_empty() => {
+                if node.value() == value {
+                    return Ok(false);
+                }
                 if !node.is_dirty() && !full_state {
                     let old_hash = node.try_hash_profiled(profile)?;
                     cache.delete_node(old_hash)?;
                 }
                 node.overwrite_leaf_value_in_place(value);
-                Ok(())
+                Ok(true)
             }
             NodeType::ExtensionNode if path.starts_with(node.key()) => {
                 let consumed = node.key().len();
@@ -392,7 +396,7 @@ where
                 let next = node
                     .get_next_mut()
                     .ok_or_else(|| MptError::invalid("extension node missing child"))?;
-                Self::put_slice_inner(
+                let mutated = Self::put_slice_inner(
                     cache,
                     full_state,
                     profile,
@@ -401,11 +405,13 @@ where
                     value,
                     depth + 1,
                 )?;
-                if let Some(old_hash) = old_hash {
-                    cache.delete_node(old_hash)?;
+                if mutated {
+                    if let Some(old_hash) = old_hash {
+                        cache.delete_node(old_hash)?;
+                    }
+                    node.set_dirty();
                 }
-                node.set_dirty();
-                Ok(())
+                Ok(mutated)
             }
             NodeType::BranchNode => {
                 let (index, sub_path) = if path.is_empty() {
@@ -432,7 +438,7 @@ where
                     if let Some(old_hash) = old_hash {
                         cache.delete_node(old_hash)?;
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 let old_hash = if !node.is_dirty() && !full_state {
                     Some(node.try_hash_profiled(profile)?)
@@ -442,7 +448,7 @@ where
                 let child = node
                     .get_child_mut(index)
                     .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
-                Self::put_slice_inner(
+                let mutated = Self::put_slice_inner(
                     cache,
                     full_state,
                     profile,
@@ -451,11 +457,13 @@ where
                     value,
                     depth + 1,
                 )?;
-                node.set_dirty();
-                if let Some(old_hash) = old_hash {
-                    cache.delete_node(old_hash)?;
+                if mutated {
+                    node.set_dirty();
+                    if let Some(old_hash) = old_hash {
+                        cache.delete_node(old_hash)?;
+                    }
                 }
-                Ok(())
+                Ok(mutated)
             }
             NodeType::HashNode => {
                 let resolved = cache
@@ -477,7 +485,8 @@ where
                 path,
                 Node::new_leaf(value.to_vec()),
                 depth,
-            ),
+            )
+            .map(|()| true),
         }
     }
 

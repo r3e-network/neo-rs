@@ -60,6 +60,10 @@ pub struct SnapshotValidationCache {
     payer_balances: FxHashMap<(UInt160, Option<UInt160>), BigInt>,
 }
 
+/// Hard entry cap for per-snapshot validation caches so spam with random
+/// signers cannot grow heap usage unboundedly between block commits.
+pub(crate) const MAX_SNAPSHOT_VALIDATION_CACHE_ENTRIES: usize = 8_192;
+
 impl SnapshotValidationCache {
     /// Creates a validation cache bound to `snapshot` at the snapshot's current ledger index.
     ///
@@ -720,13 +724,17 @@ where
     }
     for signer in signers {
         let blocked = if let Some(cache) = batch_cache.as_deref_mut() {
-            match cache.blocked_accounts.entry(signer.account) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    match policy.is_blocked_snapshot(snapshot, &signer.account) {
-                        Ok(value) => *entry.insert(value),
-                        Err(_) => return VerifyResult::Invalid,
+            if let Some(&cached) = cache.blocked_accounts.get(&signer.account) {
+                cached
+            } else {
+                match policy.is_blocked_snapshot(snapshot, &signer.account) {
+                    Ok(value) => {
+                        if cache.blocked_accounts.len() < MAX_SNAPSHOT_VALIDATION_CACHE_ENTRIES {
+                            cache.blocked_accounts.insert(signer.account, value);
+                        }
+                        value
                     }
+                    Err(_) => return VerifyResult::Invalid,
                 }
             }
         } else {

@@ -466,6 +466,10 @@ impl FlatHistoryStore {
             return Ok(());
         }
         let mut writer = self.writer.lock();
+        self.sync_durable_locked(&mut writer)
+    }
+
+    fn sync_durable_locked(&self, writer: &mut HistoryWriterState) -> StorageResult<()> {
         self.segments.sync()?;
         if let Some(ref index_file) = writer.index_file {
             index_file
@@ -481,6 +485,74 @@ impl FlatHistoryStore {
         Ok(())
     }
 
+    /// Creates a consistent point-in-time checkpoint of `history/` at `target_dir`.
+    ///
+    /// Captures `(next_height, static_head)` and pins `static_head` under the
+    /// writer lock before copying `height_index.dat` strictly up to
+    /// `next_height * 16`, checkpointing segments, and durably writing
+    /// `history_head.meta`.
+    pub fn checkpoint(&self, target_dir: &Path) -> StorageResult<()> {
+        if target_dir.exists() {
+            return Err(StorageError::invalid_operation(format!(
+                "flat history checkpoint path {} already exists",
+                target_dir.display()
+            )));
+        }
+        let (next_height, static_head, pin) = {
+            let mut writer = self.writer.lock();
+            if !self.read_only && writer.meta_dirty {
+                self.sync_durable_locked(&mut writer)?;
+            }
+            let head = self.segments.current_head();
+            let pin = self.segments.pin_committed_head(head);
+            (writer.next_height, head, pin)
+        };
+        fs::create_dir_all(target_dir).map_err(|e| {
+            StorageError::io(format!(
+                "create flat history checkpoint {}: {e}",
+                target_dir.display()
+            ))
+        })?;
+        let index_bytes = u64::from(next_height).saturating_mul(INDEX_ENTRY_BYTES);
+        let dst_index_path = target_dir.join(HEIGHT_INDEX_FILE);
+        let mut dst_index = File::create(&dst_index_path).map_err(|e| {
+            StorageError::io(format!(
+                "create checkpoint flat history index {}: {e}",
+                dst_index_path.display()
+            ))
+        })?;
+        if index_bytes > 0 {
+            let src_index = File::open(&self.index_path).map_err(|e| {
+                StorageError::io(format!(
+                    "open flat history index {} for checkpoint: {e}",
+                    self.index_path.display()
+                ))
+            })?;
+            super::copy_prefix_at(&src_index, &mut dst_index, index_bytes)
+                .map_err(|e| StorageError::io(format!("copy flat history index prefix: {e}")))?;
+        }
+        dst_index
+            .sync_all()
+            .map_err(|e| StorageError::io(format!("sync checkpoint flat history index: {e}")))?;
+        drop(dst_index);
+
+        self.segments.checkpoint(target_dir, static_head)?;
+        drop(pin);
+
+        let dst_meta_path = target_dir.join(HEAD_META_FILE);
+        write_head_meta_atomic(
+            &dst_meta_path,
+            HistoryHeadMeta {
+                next_height,
+                static_head,
+            },
+            true,
+        )?;
+        neo_primitives::durable_fs::sync_parent_directory(&dst_meta_path)
+            .map_err(|e| StorageError::io(format!("sync flat history checkpoint dir: {e}")))?;
+        Ok(())
+    }
+
     /// Returns the lowest retained cold segment ID after sliding-window pruning.
     #[must_use]
     pub fn pruned_floor(&self) -> u32 {
@@ -490,10 +562,12 @@ impl FlatHistoryStore {
     /// Prunes sealed flat-history segments whose indexed maximum block height is
     /// strictly below `keep_from_height`, returning `(segments_removed, bytes_reclaimed)`.
     pub fn prune_before_height(&self, keep_from_height: u32) -> StorageResult<(usize, u64)> {
-        // Ensure `history_head.meta` on disk reflects the latest committed head
-        // before durably advancing `seg_floor.meta` and unlinking segments.
-        if self.writer.lock().meta_dirty {
-            self.sync_durable()?;
+        // Hold `writer` across both metadata sync and pruning so a concurrent
+        // non-durable commit cannot roll `seg_heights.meta` ahead of on-disk
+        // `history_head.meta` between flush and prune.
+        let mut writer = self.writer.lock();
+        if !self.read_only && writer.meta_dirty {
+            self.sync_durable_locked(&mut writer)?;
         }
         self.segments
             .prune_sealed_segments_before_height(keep_from_height)
@@ -696,7 +770,7 @@ fn write_head_meta_atomic(path: &Path, meta: HistoryHeadMeta, durable: bool) -> 
     file.write_all(&meta.encode())
         .map_err(|e| StorageError::io(format!("write temp flat history meta: {e}")))?;
     if durable {
-        file.sync_data()
+        file.sync_all()
             .map_err(|e| StorageError::io(format!("sync temp flat history meta: {e}")))?;
     }
     drop(file);
@@ -881,5 +955,30 @@ mod tests {
         let reopened = FlatHistoryStore::open(dir.path(), cfg, false).expect("reopen");
         assert_eq!(reopened.next_height(), 5);
         assert!(reopened.read_block(4).expect("read h4").is_some());
+    }
+
+    #[test]
+    fn test_flat_history_checkpoint_consistent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ckpt = tempfile::tempdir().expect("ckpt");
+        let ckpt_dir = ckpt.path().join("history");
+        let cfg = StaticFileConfig {
+            segment_max_bytes: 256,
+            verify_checksums_on_read: true,
+        };
+        let store = FlatHistoryStore::open(dir.path(), cfg, false).expect("open");
+        let recs: Vec<FlatHistoryRecord> = (0..3u32)
+            .map(|h| FlatHistoryRecord {
+                height: h,
+                prev_root: root(h as u8),
+                new_root: root((h + 1) as u8),
+                reverse_changes: vec![(vec![0x30, h as u8], Some(vec![h as u8; 16]))],
+            })
+            .collect();
+        store.append_blocks_batch(&recs, false).expect("append");
+        store.checkpoint(&ckpt_dir).expect("checkpoint");
+        let reopened = FlatHistoryStore::open(&ckpt_dir, cfg, false).expect("reopen ckpt");
+        assert_eq!(reopened.next_height(), 3);
+        assert!(reopened.read_block(2).expect("read h2").is_some());
     }
 }

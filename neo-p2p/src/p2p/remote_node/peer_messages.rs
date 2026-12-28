@@ -93,6 +93,7 @@ impl RemoteNode {
             return;
         }
         if payload.headers.is_empty() || payload.headers.len() > MAX_HEADERS_COUNT {
+            let _ = self.system.task_manager().headers(self_ref.clone());
             return;
         }
         let header_height = self
@@ -103,6 +104,7 @@ impl RemoteNode {
             .max(self.current_local_block_index());
         let first_index = payload.headers[0].index();
         if first_index > header_height.saturating_add(1) {
+            let _ = self.system.task_manager().headers(self_ref.clone());
             return;
         }
         // Advance the peer-height hint only from the contiguous prefix extending

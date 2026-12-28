@@ -209,11 +209,19 @@ impl TransactionVerificationContext {
         };
         let sufficient = match balance_cache {
             Some(cache) => {
-                let balance = cache.entry(payer).or_insert_with(|| match payer.1 {
-                    Some(secondary) => Notary::new().balance_of(snapshot, &secondary),
-                    None => self.balance(snapshot, &payer.0),
-                });
-                compare_balance(balance)
+                if let Some(balance) = cache.get(&payer) {
+                    compare_balance(balance)
+                } else {
+                    let balance = match payer.1 {
+                        Some(secondary) => Notary::new().balance_of(snapshot, &secondary),
+                        None => self.balance(snapshot, &payer.0),
+                    };
+                    let ok = compare_balance(&balance);
+                    if cache.len() < super::transaction::MAX_SNAPSHOT_VALIDATION_CACHE_ENTRIES {
+                        cache.insert(payer, balance);
+                    }
+                    ok
+                }
             }
             None => {
                 let balance = match payer.1 {

@@ -2,10 +2,8 @@
 
 use crate::error::{VmError, VmResult};
 use crate::execution_engine::ExecutionEngine;
-use crate::jump_table::{
-    JumpTable, binary_op, push_stack_value, register_jump_handlers, require_context,
-    semantics_error, value_from_stack_item,
-};
+use crate::jump_table::numeric::{inline_binary_i128, inline_unary_i128};
+use crate::jump_table::{JumpTable, register_jump_handlers, require_context};
 use crate::semantics::arithmetic;
 use crate::stack_item::StackItem;
 use crate::{Instruction, OpCode};
@@ -24,22 +22,19 @@ pub fn register_handlers(jump_table: &mut JumpTable) {
 }
 
 fn invert(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    let ctx = require_context(engine)?;
-    let value = value_from_stack_item(ctx.pop()?)?;
-    let result = arithmetic::invert_value(value).map_err(semantics_error)?;
-    push_stack_value(ctx, result)
+    inline_unary_i128(engine, |v| Some(!v), arithmetic::invert_value)
 }
 
 fn and(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    binary_op(engine, arithmetic::bitwise_and_values)
+    inline_binary_i128(engine, |a, b| Some(a & b), arithmetic::bitwise_and_values)
 }
 
 fn or(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    binary_op(engine, arithmetic::bitwise_or_values)
+    inline_binary_i128(engine, |a, b| Some(a | b), arithmetic::bitwise_or_values)
 }
 
 fn xor(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    binary_op(engine, arithmetic::bitwise_xor_values)
+    inline_binary_i128(engine, |a, b| Some(a ^ b), arithmetic::bitwise_xor_values)
 }
 
 #[inline]

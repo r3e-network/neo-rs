@@ -145,8 +145,11 @@ impl Wallet for Nep6Wallet {
     }
 
     fn import_nep2(&self, nep2_key: &str, password: &str) -> WalletResult<Arc<dyn WalletAccount>> {
-        // Neo v3.11.6 (`NEP6Wallet.Import`, PR #4872): wallet must have an active password;
-        // always re-encrypt imported keys under the wallet's own password and scrypt params.
+        // Neo v3.11.6 (`NEP6Wallet.Import`, PR #4872): wallet must be unlocked with an active
+        // password; always re-encrypt imported keys under the wallet's own password and scrypt.
+        if !self.unlock_state.is_unlocked() {
+            return Err(WalletError::WalletLocked);
+        }
         let wallet_password = self.stored_password().ok_or(WalletError::WalletLocked)?;
         let version = self.protocol_settings.address_version;
         let default_scrypt = crate::ScryptParameters::default();
@@ -242,9 +245,10 @@ impl Wallet for Nep6Wallet {
             }
         }
         drop(accounts);
-        // Later writes must use the new password for accounts that only hold
-        // transient key material.
-        self.remember_password(new_password);
+        // Only cache the new password in memory while the wallet is unlocked.
+        if self.unlock_state.is_unlocked() {
+            self.remember_password(new_password);
+        }
         Ok(true)
     }
 

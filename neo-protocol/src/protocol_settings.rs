@@ -337,7 +337,7 @@ fn parse_committee(entries: Vec<String>) -> Result<Vec<ECPoint>, String> {
         }
         let bytes = Hex::try_decode(trimmed)
             .map_err(|err| format!("Invalid ECPoint hex '{entry}': {err}"))?;
-        let point = ECPoint::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        let point = ECPoint::decode_secp256r1(&bytes).map_err(|e| e.to_string())?;
         committee.push(point);
     }
     Ok(committee)

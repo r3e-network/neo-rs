@@ -442,11 +442,7 @@ impl ECPoint {
                 let bytes: [u8; 32] = data
                     .try_into()
                     .map_err(|_| CryptoError::invalid_point("Invalid Ed25519 point length"))?;
-
-                // VerifyingKey::from_bytes validates that the point is on the curve
-                VerifyingKey::from_bytes(&bytes).map_err(|e| {
-                    CryptoError::invalid_point(format!("Invalid Ed25519 point: {e}"))
-                })?;
+                Self::validate_ed25519_bytes(&bytes)?;
                 Ok(Self::from_inline(curve, &bytes))
             }
             #[cfg(not(feature = "extra-curves"))]
@@ -655,17 +651,17 @@ impl ECPoint {
     /// as a regular public key.
     #[must_use]
     pub const fn infinity(curve: ECCurve) -> Self {
+        let mut bytes = [0u8; EC_POINT_MAX_INLINE_LEN];
         let len = match curve {
             // SEC1 encoding for point at infinity is a single 0x00 byte
             ECCurve::Secp256r1 | ECCurve::Secp256k1 => 1,
-            // Ed25519 identity point (all zeros)
-            ECCurve::Ed25519 => 32,
+            // RFC 8032 Ed25519 identity point (0, 1) encodes as [0x01, 0x00, ..., 0x00].
+            ECCurve::Ed25519 => {
+                bytes[0] = 0x01;
+                32
+            }
         };
-        Self {
-            curve,
-            bytes: [0u8; EC_POINT_MAX_INLINE_LEN],
-            len,
-        }
+        Self { curve, bytes, len }
     }
 
     /// Checks if this point is the infinity point (identity element).
@@ -682,8 +678,7 @@ impl ECPoint {
                     && ((data.len() == 1 && data[0] == 0x00) || data.iter().all(|&b| b == 0))
             }
             ECCurve::Ed25519 => {
-                // Ed25519 identity is all zeros
-                !data.is_empty() && data.iter().all(|&b| b == 0)
+                data.len() == 32 && data[0] == 0x01 && data[1..].iter().all(|&b| b == 0)
             }
         }
     }
@@ -728,17 +723,56 @@ impl ECPoint {
                 let bytes: [u8; 32] = data.try_into().map_err(|_| {
                     CryptoError::invalid_point("Invalid Ed25519 point length".to_string())
                 })?;
-
-                VerifyingKey::from_bytes(&bytes).map_err(|e| {
-                    CryptoError::invalid_point(format!("Invalid Ed25519 point: {e}"))
-                })?;
-                Ok(())
+                Self::validate_ed25519_bytes(&bytes)
             }
             #[cfg(not(feature = "extra-curves"))]
             ECCurve::Ed25519 => Err(CryptoError::invalid_point(
                 "Ed25519 support requires extra-curves feature",
             )),
         }
+    }
+
+    #[cfg(feature = "extra-curves")]
+    fn validate_ed25519_bytes(bytes: &[u8; 32]) -> CryptoResult<()> {
+        // Reject non-canonical y >= 2^255 - 19 and small-order points (matching Ed25519Crypto::verify).
+        let mut y = *bytes;
+        y[31] &= 0x7f;
+        let mut ge_p = true;
+        const P: [u8; 32] = [
+            0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ];
+        for i in (0..32).rev() {
+            if y[i] > P[i] {
+                break;
+            }
+            if y[i] < P[i] {
+                ge_p = false;
+                break;
+            }
+        }
+        if ge_p {
+            return Err(CryptoError::invalid_point(
+                "Invalid Ed25519 point: non-canonical encoding",
+            ));
+        }
+        let point = curve25519_dalek::edwards::CompressedEdwardsY(*bytes)
+            .decompress()
+            .ok_or_else(|| CryptoError::invalid_point("Invalid Ed25519 point"))?;
+        if point.compress().as_bytes() != bytes {
+            return Err(CryptoError::invalid_point(
+                "Invalid Ed25519 point: non-canonical encoding",
+            ));
+        }
+        if point.is_small_order() {
+            return Err(CryptoError::invalid_point(
+                "Invalid Ed25519 point: small-order point",
+            ));
+        }
+        VerifyingKey::from_bytes(bytes)
+            .map_err(|e| CryptoError::invalid_point(format!("Invalid Ed25519 point: {e}")))?;
+        Ok(())
     }
 
     /// Validates and resolves a 33-byte compressed or 65-byte uncompressed secp256r1

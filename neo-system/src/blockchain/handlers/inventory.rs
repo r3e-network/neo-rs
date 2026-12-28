@@ -140,7 +140,7 @@ impl Blockchain {
             }
         };
 
-        context.remember_rejection(tx_hash, result);
+        context.remember_rejection_for_tx(&task.transaction, tx_hash, result);
 
         self.publish_inventory_relay_result(
             context,

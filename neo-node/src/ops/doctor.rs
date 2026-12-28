@@ -392,12 +392,24 @@ pub(crate) fn run_local_diagnostics(
 
     // 5) Heterogeneous C#/Rust Shadow Canary circuit-breaker status.
     match std::env::var(crate::ops::shadow_canary::SHADOW_CANARY_ENV) {
-        Ok(url) if !url.trim().is_empty() => checks.push(DoctorCheck {
-            name: "shadow_canary",
-            severity: CheckSeverity::Ok,
-            detail: format!("armed ({})", url.trim()),
-            hint: None,
-        }),
+        Ok(url) if !url.trim().is_empty() => {
+            let label = reqwest::Url::parse(url.trim()).map_or_else(
+                |_| "configured".to_string(),
+                |u| {
+                    let host = u.host_str().unwrap_or("unknown");
+                    match u.port() {
+                        Some(port) => format!("{}://{host}:{port}{}", u.scheme(), u.path()),
+                        None => format!("{}://{host}{}", u.scheme(), u.path()),
+                    }
+                },
+            );
+            checks.push(DoctorCheck {
+                name: "shadow_canary",
+                severity: CheckSeverity::Ok,
+                detail: format!("armed ({label})"),
+                hint: None,
+            });
+        }
         _ => checks.push(DoctorCheck {
             name: "shadow_canary",
             severity: CheckSeverity::Warn,

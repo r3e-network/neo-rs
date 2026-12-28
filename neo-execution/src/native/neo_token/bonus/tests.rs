@@ -992,3 +992,33 @@ fn no_gas_records_returns_zero_reward() {
     // With no gas records, sum stays at zero, so reward is zero
     assert_eq!(reward, BigInt::from(0i64), "no gas records = zero reward");
 }
+
+#[test]
+fn test_set_gas_per_block_requires_block() {
+    let settings = Arc::new(ProtocolSettings::testnet());
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let committee_addr = crate::native::helpers::NativeHelpers::committee_address(
+        &settings,
+        Some(snapshot.as_ref()),
+    );
+    let mut tx = neo_protocol::payloads::Transaction::new();
+    tx.set_signers(vec![neo_protocol::payloads::Signer::new(
+        committee_addr,
+        neo_primitives::WitnessScope::GLOBAL,
+    )]);
+    let mut app_engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(Arc::new(tx) as Arc<dyn neo_primitives::Verifiable>),
+        snapshot,
+        None,
+        (*settings).clone(),
+        i64::MAX,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("app engine");
+    let err = NeoToken::new()
+        .set_gas_per_block(&mut app_engine, &[encode_bigint(&BigInt::from(100i64))])
+        .expect_err("null PersistingBlock must fault");
+    assert!(err.to_string().contains("PersistingBlock"));
+}

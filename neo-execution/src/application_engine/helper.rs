@@ -181,13 +181,18 @@ pub(super) fn vm_pop_bytes(engine: &mut ExecutionEngine) -> Result<Vec<u8>, Stri
     }
     item.as_bytes().map_err(|e| e.to_string())
 }
-pub(super) fn vm_pop_array(engine: &mut ExecutionEngine) -> Result<Vec<StackItem>, String> {
+pub(super) fn vm_pop_array_with_kind(
+    engine: &mut ExecutionEngine,
+) -> Result<(Vec<StackItem>, bool), String> {
     let item = vm_pop(engine)?;
     match item {
-        StackItem::Array(array) => Ok(array.items()),
-        StackItem::Struct(struct_item) => Ok(struct_item.items()),
+        StackItem::Array(array) => Ok((array.items(), false)),
+        StackItem::Struct(struct_item) => Ok((struct_item.items(), true)),
         _ => Err("Expected array".to_string()),
     }
+}
+pub(super) fn vm_pop_array(engine: &mut ExecutionEngine) -> Result<Vec<StackItem>, String> {
+    vm_pop_array_with_kind(engine).map(|(items, _)| items)
 }
 pub(super) fn vm_peek_is_null(engine: &ExecutionEngine, index: usize) -> Result<bool, String> {
     let item = engine.peek(index).map_err(|err| err.to_string())?;
@@ -260,6 +265,16 @@ impl ApplicationEngine {
         event_name: impl Into<std::borrow::Cow<'static, str>>,
         state: Vec<StackItem>,
     ) -> Result<i64, String> {
+        self.send_notification_counted_with_kind(script_hash, event_name, state, false)
+    }
+    /// Sends a notification preserving whether `state` was a `Struct`.
+    pub fn send_notification_counted_with_kind(
+        &mut self,
+        script_hash: UInt160,
+        event_name: impl Into<std::borrow::Cow<'static, str>>,
+        state: Vec<StackItem>,
+        is_struct: bool,
+    ) -> Result<i64, String> {
         if self.is_hardfork_enabled(Hardfork::HfEchidna)
             && self.trigger_type() == TriggerType::Application
             && self.notifications().len() >= MAX_NOTIFICATION_COUNT
@@ -271,11 +286,12 @@ impl ApplicationEngine {
         // Get optional container (can be None for OnPersist/PostPersist triggers)
         let container = self.script_container().cloned();
         let (copied, count) = into_notification_state_counted(state)?;
-        let notification = NotifyEventArgs::new_with_optional_container(
+        let notification = NotifyEventArgs::new_with_container_kind(
             container,
             script_hash,
             event_name,
             copied,
+            is_struct,
         );
         self.emit_notify_event(notification);
         if let Some(state_arc) = self.active_context_state.as_ref() {
@@ -338,15 +354,24 @@ fn notification_to_stack_item_for_engine(
     } else {
         clone_notification_state_counted(&notification.state)?.0
     };
-    let state_array = StackItem::from_array(copied);
-    if let StackItem::Array(arr) = &state_array {
-        arr.set_read_only(true);
-    }
+    let state_item = if notification.is_struct {
+        let item = StackItem::from_struct(copied);
+        if let StackItem::Struct(st) = &item {
+            st.set_read_only(true);
+        }
+        item
+    } else {
+        let item = StackItem::from_array(copied);
+        if let StackItem::Array(arr) = &item {
+            arr.set_read_only(true);
+        }
+        item
+    };
 
     Ok(StackItem::from_array(vec![
         StackItem::from_byte_string(notification.script_hash.as_byte_slice().as_slice()),
         StackItem::from_byte_string(notification.event_name.as_bytes()),
-        state_array,
+        state_item,
     ]))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -759,5 +784,26 @@ mod tests {
             post_inner_b.id(),
             "GetNotifications must deep-copy nested compounds"
         );
+    }
+
+    #[test]
+    fn test_notify_preserves_struct_type() {
+        let notif = NotifyEventArgs::new_with_container_kind(
+            None,
+            UInt160::zero(),
+            "StructEvt".to_string(),
+            vec![StackItem::from_int(9)],
+            true,
+        );
+        assert!(matches!(notif.shared_state_array(), StackItem::Struct(_)));
+        let item = notification_to_stack_item_for_engine(&notif).expect("stack item");
+        let StackItem::Array(outer) = item else {
+            panic!("expected outer notification array");
+        };
+        let StackItem::Struct(state) = outer.get(2).expect("state") else {
+            panic!("expected Struct state container");
+        };
+        assert!(state.is_read_only());
+        assert_eq!(state.len(), 1);
     }
 }

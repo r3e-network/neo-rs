@@ -258,8 +258,12 @@ impl ConsensusService {
         };
 
         let commit_sent = self.context.has_sent_commit();
+        let can_replay_prepare = message_view == self.context.view_number
+            && (!commit_sent
+                || (!self.context.prepare_request_received
+                    && self.context.has_sent_commit_for_view(message_view)));
         let mut skipped_prepare_for_view_change = false;
-        if message_view == self.context.view_number && !commit_sent {
+        if can_replay_prepare {
             if !self.context.not_accepting_payloads_due_to_view_changing() {
                 replay_prepares(self, &recovery);
             } else {
@@ -300,7 +304,9 @@ impl ConsensusService {
         // node can assemble and commit the block without waiting for a retry.
         if skipped_prepare_for_view_change
             && message_view == self.context.view_number
-            && !self.context.has_sent_commit()
+            && (!self.context.has_sent_commit()
+                || (!self.context.prepare_request_received
+                    && self.context.has_sent_commit_for_view(message_view)))
             && !self.context.not_accepting_payloads_due_to_view_changing()
         {
             replay_prepares(self, &recovery);
@@ -350,6 +356,18 @@ impl ConsensusService {
     }
 
     pub(in crate::service) fn reprocess_recovery_payload(&mut self, payload: ConsensusPayload) {
+        let now_ms = self.now_ms();
+        let mut fp_buf = Vec::with_capacity(8 + payload.data.len() + payload.witness.len());
+        fp_buf.extend_from_slice(&payload.block_index.to_le_bytes());
+        fp_buf.push(payload.validator_index);
+        fp_buf.push(payload.view_number);
+        fp_buf.push(payload.message_type as u8);
+        fp_buf.extend_from_slice(&payload.data);
+        fp_buf.extend_from_slice(&payload.witness);
+        let fp = neo_primitives::UInt256::from(neo_cryptography::Crypto::sha256(&fp_buf));
+        if self.context.has_recently_rejected_message(&fp, now_ms) {
+            return;
+        }
         let result = match payload.message_type {
             ConsensusMessageType::ChangeView => self.on_change_view(&payload),
             ConsensusMessageType::PrepareRequest => self.on_prepare_request(&payload),
@@ -358,6 +376,15 @@ impl ConsensusService {
             _ => Ok(()),
         };
         if let Err(err) = result {
+            if matches!(
+                err,
+                ConsensusError::SignatureVerificationFailed { .. }
+                    | ConsensusError::InvalidSignatureLength { .. }
+                    | ConsensusError::InvalidPrimary { .. }
+                    | ConsensusError::InvalidValidatorIndex(_)
+            ) {
+                self.context.mark_message_rejected(&fp, now_ms);
+            }
             debug!(error = %err, msg_type = ?payload.message_type, "Ignored recovery payload");
         }
     }

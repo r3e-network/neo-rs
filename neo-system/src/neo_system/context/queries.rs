@@ -185,10 +185,20 @@ impl NeoSystemContext {
         self.recent_rejects.lock().contains(hash)
     }
 
-    /// Remembers a transaction refused with `result` until the next block is
-    /// persisted. A refusal that does not judge the transaction is not kept.
-    pub(crate) fn remember_rejection(&self, hash: UInt256, result: VerifyResult) {
-        if is_judgement(result) {
+    /// Remembers a transaction refusal under its unsigned hash only when the
+    /// refusal cannot be caused by malleable witnesses or transient pool state.
+    pub(crate) fn remember_rejection_for_tx(
+        &self,
+        tx: &neo_protocol::payloads::Transaction,
+        hash: UInt256,
+        result: VerifyResult,
+    ) {
+        let unsigned_invalid = result == VerifyResult::Invalid
+            && (tx.signers().is_empty()
+                || tx.script().is_empty()
+                || tx.system_fee() < 0
+                || tx.network_fee() < 0);
+        if is_judgement(result) || unsigned_invalid {
             self.recent_rejects.lock().try_add(hash);
         }
     }
@@ -503,21 +513,20 @@ impl NeoSystemContext {
     }
 }
 
-/// Whether `result` judges the transaction it refused.
+/// Whether `result` is a witness-independent, block-scoped refusal safe to
+/// cache under the unsigned transaction hash (`tx.hash()` excludes witnesses).
 ///
-/// `Succeed` and `AlreadyInPool` are not refusals: the pool answers for the
-/// transaction. `UnableToVerify`, `LocalFailure` and `Unknown` report this
-/// node's condition. A policy refusal can also depend on a local firewall
-/// lease, a per-sender cap or an admission callback that changes at the same tip.
+/// Witness-dependent or transient outcomes (`InvalidSignature`, `Invalid`,
+/// `OverSize`, `InsufficientFunds`, `HasConflicts`, `OutOfMemory`, `PolicyFail`)
+/// are excluded so malleable witness bytes cannot censor an honest copy.
 pub(super) fn is_judgement(result: VerifyResult) -> bool {
-    !matches!(
+    matches!(
         result,
-        VerifyResult::Succeed
-            | VerifyResult::AlreadyInPool
-            | VerifyResult::PolicyFail
-            | VerifyResult::UnableToVerify
-            | VerifyResult::LocalFailure
-            | VerifyResult::Unknown
+        VerifyResult::Expired
+            | VerifyResult::NotYetValid
+            | VerifyResult::InvalidScript
+            | VerifyResult::InvalidAttribute
+            | VerifyResult::AlreadyExists
     )
 }
 

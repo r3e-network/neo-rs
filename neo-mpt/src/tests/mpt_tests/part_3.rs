@@ -309,3 +309,14 @@ fn apply_sorted_owned_batch_matches_sequential_puts_and_deletes_bit_for_bit() {
         assert_eq!(batch_inc.root_hash().unwrap(), expected_root2);
     }
 }
+
+#[test]
+fn test_idempotent_leaf_no_dirty() {
+    let store = Arc::new(crate::MemorySnapshot::new());
+    let mut trie = Trie::new(store, None, true);
+    trie.put(&[0x01, 0x02], &[0xAA]).unwrap();
+    trie.commit().unwrap();
+    assert!(!trie.root().is_dirty());
+    trie.put(&[0x01, 0x02], &[0xAA]).unwrap();
+    assert!(!trie.root().is_dirty());
+}

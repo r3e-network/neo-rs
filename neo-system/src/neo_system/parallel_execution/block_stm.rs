@@ -185,7 +185,7 @@ impl WindowValidationIndex {
 use super::{
     ExecutionStats, MAX_SPECULATION_WINDOW, SPECULATION_GENERATION, SpeculatedTransaction,
     fault_category, flush_pending_window_writes, invalidate_native_caches_if_needed,
-    replay_serially, stage_fault,
+    replay_serially, run_tx_serially, stage_fault,
 };
 
 /// Default minimum block size above which dynamic DAG Block-STM engages.
@@ -638,68 +638,61 @@ impl TransactionLoopStrategy for BlockStmTransactionLoop {
         let mut dropped_faults = 0u64;
         let mut replay_overlay: Option<Arc<PersistenceDataCache>> = None;
         let mut replay_port: Option<Box<dyn ApplicationEnginePort>> = None;
+        let mut serial_port: Option<Box<dyn ApplicationEnginePort>> = None;
         let mut recorded_block = false;
-        let mut serial_fallback_from: Option<usize> = None;
+        let fault_limit = context
+            .fault_capacity
+            .min(MAX_PENDING_FAULT_OBSERVATIONS_PER_BLOCK);
+        let block = context.block;
+        let block_hash = block.hash();
+        let block_height = block.index();
 
         for window_start in (0..tx_count).step_by(MAX_SPECULATION_WINDOW) {
             let window_end = (window_start + MAX_SPECULATION_WINDOW).min(tx_count);
-            if window_end - window_start < self.min_transactions {
-                serial_fallback_from = Some(window_start);
-                break;
-            }
-            let executed = self.run_window(
-                engines,
-                context,
-                window_start,
-                window_end,
-                &mut states,
-                &mut outcome,
-                &mut dropped_faults,
-                &mut replay_overlay,
-                &mut replay_port,
-                &mut recorded_block,
-            )?;
+            let executed = if window_end - window_start < self.min_transactions {
+                false
+            } else {
+                self.run_window(
+                    engines,
+                    context,
+                    window_start,
+                    window_end,
+                    &mut states,
+                    &mut outcome,
+                    &mut dropped_faults,
+                    &mut replay_overlay,
+                    &mut replay_port,
+                    &mut recorded_block,
+                )?
+            };
             if !executed {
-                if window_start == 0 {
+                if window_start == 0 && window_end == tx_count {
                     self.stats.record_parallel_elapsed(started.elapsed());
                     return self.run_serially(engines, context, states);
                 }
-                serial_fallback_from = Some(window_start);
-                break;
+                let serial_started = Instant::now();
+                let overlay = replay_overlay
+                    .get_or_insert_with(|| Arc::new(context.base_snapshot.clone_cache_from_arc()));
+                for index in window_start..window_end {
+                    run_tx_serially(
+                        engines,
+                        context,
+                        overlay,
+                        &mut serial_port,
+                        index,
+                        &block.transactions[index],
+                        &context.transaction_hashes[index],
+                        &mut states,
+                        &mut outcome,
+                        fault_limit,
+                        &mut dropped_faults,
+                        block_hash,
+                        block_height,
+                    )?;
+                }
+                self.stats.record_serial_elapsed(serial_started.elapsed());
+                self.stats.record_serial_fallback();
             }
-        }
-
-        if let Some(fallback_start) = serial_fallback_from {
-            let serial_started = Instant::now();
-            let block = context.block;
-            let block_hash = block.hash();
-            let block_height = block.index();
-            let fault_limit = context
-                .fault_capacity
-                .min(MAX_PENDING_FAULT_OBSERVATIONS_PER_BLOCK);
-            let overlay = replay_overlay
-                .get_or_insert_with(|| Arc::new(context.base_snapshot.clone_cache_from_arc()));
-            let mut tail_rw = RwSetTracker::new_conflict_only(0);
-            for index in fallback_start..tx_count {
-                replay_serially(
-                    engines,
-                    context,
-                    overlay,
-                    &mut replay_port,
-                    index,
-                    &block.transactions[index],
-                    &context.transaction_hashes[index],
-                    &mut states,
-                    &mut tail_rw,
-                    &mut outcome,
-                    fault_limit,
-                    &mut dropped_faults,
-                    block_hash,
-                    block_height,
-                )?;
-            }
-            self.stats.record_serial_elapsed(serial_started.elapsed());
-            self.stats.record_serial_fallback();
         }
 
         outcome.transaction_states = states;

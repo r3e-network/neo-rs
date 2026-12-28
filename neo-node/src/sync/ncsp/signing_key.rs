@@ -262,11 +262,8 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
             .with_context(|| format!("sync {}", tmp.display()))?;
     }
     set_secret_permissions(&tmp)?;
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(path).with_context(|| format!("replace {}", path.display()))?;
-    }
-    fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+    neo_primitives::durable_fs::replace_file_durable(&tmp, path)
+        .with_context(|| format!("replace {}", path.display()))?;
     set_secret_permissions(path)?;
     Ok(())
 }

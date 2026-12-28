@@ -90,6 +90,19 @@ impl std::fmt::Debug for RemoteForkSource {
     }
 }
 
+pub(super) fn redact_url(raw: &str) -> String {
+    reqwest::Url::parse(raw).map_or_else(
+        |_| "<redacted>".to_string(),
+        |u| {
+            let host = u.host_str().unwrap_or("unknown");
+            match u.port() {
+                Some(port) => format!("{}://{host}:{port}{}", u.scheme(), u.path()),
+                None => format!("{}://{host}{}", u.scheme(), u.path()),
+            }
+        },
+    )
+}
+
 impl Drop for RemoteForkSource {
     fn drop(&mut self) {
         self.tx.lock().take();
@@ -101,9 +114,18 @@ impl Drop for RemoteForkSource {
 
 impl RemoteForkSource {
     pub(super) fn new(rpc_url: String, pinned_block: Option<u32>) -> Result<Self> {
+        let parsed =
+            reqwest::Url::parse(&rpc_url).with_context(|| "invalid fork RPC upstream URL")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            anyhow::bail!(
+                "unsupported fork RPC scheme '{}' (expected http or https)",
+                parsed.scheme()
+            );
+        }
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .context("failed to build HTTP client for fork RPC upstream")?;
         let url_bg = rpc_url.clone();
@@ -165,6 +187,19 @@ impl RemoteForkSource {
                 find_cache_order: VecDeque::new(),
             }),
         })
+    }
+
+    pub(super) fn redacted_url(&self) -> String {
+        redact_url(&self.rpc_url)
+    }
+
+    pub(super) fn contract_id_for_hash(&self, contract_hash: &str) -> Option<i32> {
+        self.state
+            .lock()
+            .contract_ids
+            .iter()
+            .find(|(_, hash)| hash.eq_ignore_ascii_case(contract_hash))
+            .map(|(id, _)| *id)
     }
 
     pub(super) fn call_blocking(

@@ -185,11 +185,15 @@ impl JsonlJournal {
                 }
             }
         }
+        let existed = path.exists();
         let mut journal = Self {
             path: path.to_path_buf(),
             file: Some(open_append(path).map_err(io)?),
             repaired,
         };
+        if !existed {
+            super::sync_parent_directory(path).map_err(io)?;
+        }
         if repaired == TailRepair::Terminated {
             // Without the terminator the next append would share a line with
             // this record and both would be unreadable on the next open.
@@ -219,9 +223,14 @@ impl JsonlJournal {
             truncate_tail(path, valid_length as u64, data.len() as u64)?;
             repaired = TailRepair::Truncated;
         }
+        let existed = path.exists();
+        let file = open_append(path)?;
+        if !existed {
+            super::sync_parent_directory(path)?;
+        }
         Ok(Self {
             path: path.to_path_buf(),
-            file: Some(open_append(path)?),
+            file: Some(file),
             repaired,
         })
     }

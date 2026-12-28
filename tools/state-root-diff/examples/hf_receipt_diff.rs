@@ -124,6 +124,8 @@ impl RpcClient {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(8)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()?;
         Ok(Self {
             client,
@@ -169,14 +171,24 @@ impl RpcClient {
             expected.insert(id, (key.clone(), *method));
             request.push(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         }
-        let response = self.client.post(url).json(&request).send().await?;
+        let mut response = self.client.post(url).json(&request).send().await?;
         let status = response.status();
-        let bytes = response.bytes().await?;
+        const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_BODY_BYTES as u64)
+        {
+            bail!("{url} response exceeds 256 MiB");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                bail!("{url} response exceeds 256 MiB");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if !status.is_success() {
             bail!("{url} HTTP {status}: {} bytes", bytes.len());
-        }
-        if bytes.len() > 256 * 1024 * 1024 {
-            bail!("{url} response exceeds 256 MiB");
         }
         let payload: Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("non-JSON RPC response from {url}"))?;

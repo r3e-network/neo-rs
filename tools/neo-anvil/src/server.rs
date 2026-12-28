@@ -32,9 +32,10 @@ pub async fn run_dev_server(
     let mut inner_sandbox = ForkSandbox::new_in_memory(settings)?;
     if let Some(url) = fork_rpc {
         inner_sandbox.attach_remote_fork(url.to_string(), fork_block)?;
+        let safe_url = crate::remote::redact_url(url);
         tracing::info!(
             target: "neo::dev",
-            upstream = url,
+            upstream = %safe_url,
             pinned_block = ?fork_block,
             "attached lazy remote RPC fork source"
         );

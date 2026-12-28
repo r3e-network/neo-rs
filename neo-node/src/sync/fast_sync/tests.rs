@@ -442,7 +442,7 @@ async fn download_attempt_downloads_and_verifies() {
     let digest = md5_hex(&body);
     let server = TestHttpServer::serve(Arc::new(body.clone()), 1);
     let dest = dir.path().join("package.zip");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     let progress = recording_download();
     download_attempt_single(&client, &server.url, &dest, Some(&digest), &progress)
@@ -460,7 +460,7 @@ async fn download_attempt_resumes_partial_files() {
     let body: Vec<u8> = (0..64u8).cycle().take(4096).collect();
     let digest = md5_hex(&body);
     let dest = dir.path().join("package.zip");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     for send_length in [true, false] {
         let server = TestHttpServer::serve_with(Arc::new(body.clone()), 1, send_length, |_| None);
@@ -510,7 +510,7 @@ async fn download_attempt_deletes_corrupt_downloads() {
     let dir = TempDir::new().expect("temp dir");
     let server = TestHttpServer::serve(Arc::new(b"corrupt payload".to_vec()), 1);
     let dest = dir.path().join("package.zip");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     let error = download_attempt_single(
         &client,
@@ -534,7 +534,7 @@ async fn download_attempt_discards_file_on_unsatisfiable_range() {
     let dest = dir.path().join("package.zip");
     // A stale partial file longer than the server's body: 416 territory.
     std::fs::write(&dest, vec![0u8; 1024]).expect("write stale partial");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     let error = download_attempt_single(
         &client,

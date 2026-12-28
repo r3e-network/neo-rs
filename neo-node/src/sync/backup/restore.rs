@@ -286,6 +286,8 @@ impl Staged {
         }
         fs::rename(&staged, &*dst)
             .map_err(|err| format!("failed to publish restored store '{name}': {err}"))?;
+        neo_primitives::durable_fs::sync_parent_directory(dst)
+            .map_err(|err| format!("failed to sync published store '{name}': {err}"))?;
         self.published = Some(directory(dst)?);
         Ok(())
     }

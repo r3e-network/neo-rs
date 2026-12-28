@@ -294,6 +294,10 @@ impl FirewallState {
         while stamps.front().is_some_and(|t| *t <= cutoff) {
             stamps.pop_front();
         }
+        const MAX_STRIKES_PER_KEY: usize = 64;
+        while stamps.len() >= MAX_STRIKES_PER_KEY {
+            stamps.pop_front();
+        }
         stamps.push_back(now_ms);
         stamps.len()
     }
@@ -660,18 +664,21 @@ impl TxAnomalyFirewall {
         now_ms: u64,
         threshold: usize,
     ) -> Option<BlacklistEntry> {
+        if !self.auto_strike_enabled.load(Ordering::Acquire) {
+            return None;
+        }
         let needed = threshold.max(1);
         let mut guard = self.state.write();
         guard.prune_expired(now_ms);
-        let count = FirewallState::record_strike(&mut guard.script_strikes, script_hash, now_ms);
-        if !self.auto_strike_enabled.load(Ordering::Acquire) || count < needed {
-            return None;
-        }
         if guard
             .script_hashes
             .get(&script_hash)
             .is_some_and(|e| e.expires_at_ms > now_ms)
         {
+            return None;
+        }
+        let count = FirewallState::record_strike(&mut guard.script_strikes, script_hash, now_ms);
+        if count < needed {
             return None;
         }
         guard.script_strikes.remove(&script_hash);
@@ -706,18 +713,21 @@ impl TxAnomalyFirewall {
         now_ms: u64,
         threshold: usize,
     ) -> Option<BlacklistEntry> {
+        if !self.auto_strike_enabled.load(Ordering::Acquire) {
+            return None;
+        }
         let needed = threshold.max(1);
         let mut guard = self.state.write();
         guard.prune_expired(now_ms);
-        let count = FirewallState::record_strike(&mut guard.sender_strikes, sender, now_ms);
-        if !self.auto_strike_enabled.load(Ordering::Acquire) || count < needed {
-            return None;
-        }
         if guard
             .senders
             .get(&sender)
             .is_some_and(|e| e.expires_at_ms > now_ms)
         {
+            return None;
+        }
+        let count = FirewallState::record_strike(&mut guard.sender_strikes, sender, now_ms);
+        if count < needed {
             return None;
         }
         guard.sender_strikes.remove(&sender);

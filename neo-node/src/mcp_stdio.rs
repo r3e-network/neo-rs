@@ -316,6 +316,7 @@ pub(crate) async fn run_mcp_stdio(rpc_url: &str) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(RPC_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .context("failed to build HTTP client for neo-node mcp")?;
     let rpc_url = rpc_url.to_string();

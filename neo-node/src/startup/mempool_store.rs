@@ -69,7 +69,16 @@ pub(crate) fn restore_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
             quarantined = %quarantined.display(),
             "detected leftover mempool.snapshot.restoring from prior crash; quarantining to prevent crash loop"
         );
-        let _ = std::fs::rename(&in_flight, &quarantined);
+        if let Err(err) = neo_primitives::durable_fs::replace_file_durable(&in_flight, &quarantined)
+        {
+            warn!(
+                target: "neo",
+                error = %err,
+                path = %in_flight.display(),
+                "failed to quarantine leftover mempool.snapshot.restoring; removing source"
+            );
+            let _ = std::fs::remove_file(&in_flight);
+        }
         return;
     }
     if !path.exists() {

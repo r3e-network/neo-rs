@@ -53,6 +53,7 @@ impl Drop for ExclusiveFileLock {
 /// inode while this one is in use.
 #[derive(Debug)]
 pub struct JournalLease {
+    path: PathBuf,
     lock: ExclusiveFileLock,
     initialized: bool,
 }
@@ -94,12 +95,16 @@ impl JournalLease {
                 Err(e) => return Err(e),
             }
         }
+        let existed = path.exists();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)?;
+            .open(&path)?;
+        if !existed {
+            super::sync_parent_directory(&path)?;
+        }
         let mut lock = ExclusiveFileLock::try_acquire(file)?;
         let file = &mut lock.file;
         let len = file.metadata()?.len();
@@ -120,7 +125,11 @@ impl JournalLease {
                 ));
             }
         }
-        Ok(Self { lock, initialized })
+        Ok(Self {
+            path,
+            lock,
+            initialized,
+        })
     }
 
     /// Whether this sidecar records an earlier successful journal open.
@@ -134,6 +143,7 @@ impl JournalLease {
         if !self.initialized {
             self.lock.file.write_all(INITIALIZED)?;
             self.lock.file.sync_all()?;
+            super::sync_parent_directory(&self.path)?;
             self.initialized = true;
         }
         Ok(())

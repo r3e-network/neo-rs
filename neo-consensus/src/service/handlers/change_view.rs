@@ -151,10 +151,6 @@ impl ConsensusService {
 
         let new_view = crate::context::next_view_number(self.context.view_number)?;
 
-        // C# ChangeTimer uses the local clock; the ChangeView timestamp is
-        // remote protocol data and must not affect the local deadline.
-        self.context.change_timer_for_view(self.now_ms(), new_view);
-
         // Check if we should request recovery instead of change view
         // This matches C# DBFTPlugin's RequestChangeView logic
         if self.context.more_than_f_nodes_committed_or_lost() {
@@ -166,7 +162,12 @@ impl ConsensusService {
                 f = self.context.f(),
                 "More than F nodes committed or lost, requesting recovery instead of change view"
             );
-            return self.request_recovery();
+            let res = self.request_recovery();
+            if res.is_ok() {
+                // C# ChangeTimer uses the local clock; remote timestamps must not shift deadlines.
+                self.context.change_timer_for_view(self.now_ms(), new_view);
+            }
+            return res;
         }
 
         warn!(
@@ -179,8 +180,9 @@ impl ConsensusService {
             "Requesting view change"
         );
 
-        // Add our own change view and broadcast it.
+        // Add our own change view and broadcast it before advancing the round deadline.
         self.make_and_broadcast_change_view(new_view, reason, timestamp)?;
+        self.context.change_timer_for_view(self.now_ms(), new_view);
 
         // Check if we already have enough for any view up to `new_view`
         if new_view > self.context.view_number

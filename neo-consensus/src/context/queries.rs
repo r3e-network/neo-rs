@@ -315,6 +315,16 @@ impl ConsensusContext {
         })
     }
 
+    /// Returns true if our own commit (confirmed or pending) is recorded for `view`.
+    #[must_use]
+    pub fn has_sent_commit_for_view(&self, view: u8) -> bool {
+        self.my_index.is_some_and(|index| {
+            self.commit_view_numbers.get(&index).copied() == Some(view)
+                && (self.commits.contains_key(&index)
+                    || self.pending_commit_validators.contains(&index))
+        })
+    }
+
     /// Returns the number of validators that have failed or are lost
     ///
     /// A validator is considered failed if:

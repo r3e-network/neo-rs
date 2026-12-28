@@ -17,7 +17,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{error, trace, warn};
 
 /// Default grace period for node-local background tasks to exit.
-pub(crate) const DEFAULT_BACKGROUND_TASK_SHUTDOWN: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_BACKGROUND_TASK_SHUTDOWN: Duration = Duration::from_secs(12);
 
 /// Maximum panic/error message length retained in supervisor status.
 const MAX_TASK_ERROR_LEN: usize = 256;

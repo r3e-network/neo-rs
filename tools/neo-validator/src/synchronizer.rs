@@ -419,8 +419,15 @@ fn compare_remote(
 }
 
 fn is_transport_error(error: &anyhow::Error) -> bool {
+    if error
+        .chain()
+        .any(<dyn std::error::Error + 'static>::is::<tokio::time::error::Elapsed>)
+    {
+        return true;
+    }
     let text = format!("{error:#}");
     text.contains("HTTP request failed")
         || text.contains("reading upstream response")
         || text.contains("upstream returned HTTP")
+        || text.contains("timed out")
 }

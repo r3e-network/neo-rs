@@ -343,9 +343,20 @@ impl StandardWalletAccount {
         };
         let version = self.protocol_settings.address_version;
         match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
-            Ok(key_pair) => Ok(Some(key_pair)),
-            Err(_) => Ok(None),
+            Ok(key_pair) if self.key_matches_account(&key_pair) => Ok(Some(key_pair)),
+            Ok(_) | Err(_) => Ok(None),
         }
+    }
+
+    /// Returns whether `key_pair` owns this account (or appears in its multisig script).
+    fn key_matches_account(&self, key_pair: &KeyPair) -> bool {
+        if key_pair.get_script_hash() == self.script_hash {
+            return true;
+        }
+        let compressed = key_pair.compressed_public_key();
+        self.contract.as_ref().is_some_and(|c| {
+            compressed.len() == 33 && c.script.windows(33).any(|w| w == compressed.as_slice())
+        })
     }
 
     /// Installs an already-decrypted key pair onto this account.
@@ -424,6 +435,7 @@ impl WalletAccount for StandardWalletAccount {
     }
 
     fn unlock(&mut self, password: &str) -> WalletResult<bool> {
+        self.ensure_unlocked()?;
         let nep2 = {
             let secret = self.secrets.read();
             if !secret.is_locked {
@@ -439,13 +451,13 @@ impl WalletAccount for StandardWalletAccount {
         let version = self.protocol_settings.address_version;
         let params = self.scrypt_parameters();
         match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
-            Ok(key_pair) => {
+            Ok(key_pair) if self.key_matches_account(&key_pair) => {
                 let mut secret = self.secrets.write();
                 secret.key_pair = Some(key_pair);
                 secret.is_locked = false;
                 Ok(true)
             }
-            Err(_) => Ok(false),
+            Ok(_) | Err(_) => Ok(false),
         }
     }
 
@@ -649,5 +661,27 @@ mod tests {
         let account = StandardWalletAccount::new_with_key(key, Some(contract), settings(), None);
         let result = account.create_witness(b"sign-me");
         assert!(matches!(result, Err(WalletError::SigningFailed(_))));
+    }
+
+    #[test]
+    fn test_nep2_wrong_key_binding_rejected() {
+        let key = KeyPair::generate().unwrap();
+        let other = KeyPair::generate().unwrap();
+        let params = ScryptParameters { n: 2, r: 1, p: 1 };
+        let cfg = settings();
+        let nep2 = key
+            .to_nep2_with_params("pw", cfg.address_version, &params)
+            .unwrap();
+        let contract = Contract::create_signature_contract(other.get_public_key_point().unwrap());
+        let mut account = StandardWalletAccount::new_from_encrypted(
+            other.get_script_hash(),
+            nep2,
+            Some(contract),
+            cfg,
+        );
+        account.set_scrypt_parameters(params);
+        assert!(account.decrypt_nep2("pw").unwrap().is_none());
+        assert!(!account.unlock("pw").unwrap());
+        assert!(account.is_locked());
     }
 }

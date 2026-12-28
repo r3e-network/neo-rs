@@ -213,11 +213,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()
             .with_context(|| format!("sync {}", tmp.display()))?;
     }
-    #[cfg(windows)]
-    if path.exists() {
-        std::fs::remove_file(path).with_context(|| format!("replace {}", path.display()))?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+    neo_primitives::durable_fs::replace_file_durable(&tmp, path)
+        .with_context(|| format!("replace {}", path.display()))?;
     Ok(())
 }
 
