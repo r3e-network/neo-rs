@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -34,6 +35,13 @@ def load(path):
 
 def rpc_hash(value):
     return "0x" + value[::-1].hex()
+
+
+def program_key(value):
+    # Match verify_ncsp.py before inspection or CPU proving starts.
+    if not re.fullmatch(r"0x[0-9a-fA-F]{64}", value):
+        raise argparse.ArgumentTypeError("expected 0x followed by 64 hex digits")
+    return value.lower()
 
 
 def check_shards(args, work, command, report, frame, anchor):
@@ -190,11 +198,11 @@ def main():
     parser.add_argument("--host", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--proof", type=Path, required=True)
-    parser.add_argument("--expected-vkey", required=True)
+    parser.add_argument("--expected-vkey", required=True, type=program_key)
     parser.add_argument("--prove", action="store_true", help="create a new CPU proof before verification")
     parser.add_argument("--negative", action="store_true", help="also exercise the rejection paths")
     parser.add_argument("--shard-proofs", type=Path, help="also check a forced split of the same state")
-    parser.add_argument("--shard-vkey", help="separately approved NCSF program key")
+    parser.add_argument("--shard-vkey", type=program_key, help="separately approved NCSF program key")
     args = parser.parse_args()
     if bool(args.shard_vkey) != bool(args.shard_proofs):
         parser.error("--shard-proofs and --shard-vkey must be set together")
