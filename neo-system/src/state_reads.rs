@@ -58,7 +58,7 @@ impl StateReadsSnapshotAudit {
             if !self.completed.is_empty() {
                 return Err("duplicate state-reads completed ranges".into());
             }
-            self.completed = snapshot_ranges(value, tip)?;
+            self.completed = snapshot_ranges(value, tip, tip)?;
         } else {
             self.tail_start(tip)?;
             let height = StateReadsService::verify_snapshot_entry(key, value, tip)?;
@@ -236,7 +236,7 @@ impl StateReadsService {
     /// authoritative for empty blocks; only non-empty read sets get S rows.
     pub fn verify_snapshot_record(key: &[u8], value: &[u8], tip: u32) -> Result<(), String> {
         if key == DISK_RANGES_KEY {
-            return snapshot_ranges(value, tip).map(drop);
+            return snapshot_ranges(value, tip, tip).map(drop);
         }
         Self::verify_snapshot_entry(key, value, tip).map(|_| ())
     }
@@ -275,9 +275,14 @@ impl StateReadsService {
         Ok(height)
     }
 
-    /// Publishes a restored offline snapshot after per-row validation. Gaps
-    /// and a pruned prefix are allowed, but no S row may claim such a height.
-    pub fn reload_snapshot(&self, tip: u32) -> Result<(), String> {
+    /// Check the persisted index on restart without republishing it. Blocks
+    /// after a completed restore can lag the ledger or have missing read sets.
+    pub fn verify_restored_progress(&self, checkpoint: u32, ledger_tip: u32) -> Result<(), String> {
+        let _disk_guard = self.disk_write_lock.lock();
+        self.stored_ranges(checkpoint, ledger_tip).map(drop)
+    }
+
+    fn stored_ranges(&self, checkpoint: u32, tip: u32) -> Result<BTreeMap<u32, u32>, String> {
         if !self.is_enabled() {
             return Err("state-reads collection is disabled".into());
         }
@@ -285,14 +290,13 @@ impl StateReadsService {
             .disk_store
             .get()
             .ok_or("state-reads requires a persistent store")?;
-        let _disk_guard = self.disk_write_lock.lock();
         let snapshot = store
             .try_snapshot()
             .map_err(|err| format!("open restored state-reads snapshot: {err}"))?;
         let raw = snapshot
             .try_get_bytes(DISK_RANGES_KEY)
             .ok_or("missing state-reads completed ranges")?;
-        let completed_ranges = snapshot_ranges(&raw, tip)?;
+        let completed_ranges = snapshot_ranges(&raw, checkpoint, tip)?;
 
         // Probe only the first S key after each interval, in the same view
         // as R. Avoid reading every block twice during a full import.
@@ -310,9 +314,16 @@ impl StateReadsService {
             previous = Some(disk_key(end));
         }
         if next_key(previous.as_deref()).is_some() {
-            return Err(format!("state-reads record beyond tip {tip}"));
+            return Err("state-reads record after the last completed range".into());
         }
+        Ok(completed_ranges)
+    }
 
+    /// Publishes a restored offline snapshot after per-row validation. Gaps
+    /// and a pruned prefix are allowed, but no S row may claim such a height.
+    pub fn reload_snapshot(&self, tip: u32) -> Result<(), String> {
+        let _disk_guard = self.disk_write_lock.lock();
+        let completed_ranges = self.stored_ranges(tip, tip)?;
         let mut inner = self.inner.lock();
         if inner.waiting_writers != 0 {
             return Err("cannot reload state-reads while a writer is waiting".into());
@@ -829,7 +840,7 @@ fn decode_completed_ranges(raw: &[u8]) -> Result<Vec<(u32, u32)>, String> {
 
 // Restoring a signed snapshot must not silently normalize malformed intervals
 // as the legacy best-effort startup loader does.
-fn snapshot_ranges(raw: &[u8], tip: u32) -> Result<BTreeMap<u32, u32>, String> {
+fn snapshot_ranges(raw: &[u8], checkpoint: u32, tip: u32) -> Result<BTreeMap<u32, u32>, String> {
     let mut ranges = BTreeMap::new();
     let mut previous_end = None::<u32>;
     for (start, end) in completed_range_pairs(raw)? {
@@ -842,8 +853,10 @@ fn snapshot_ranges(raw: &[u8], tip: u32) -> Result<BTreeMap<u32, u32>, String> {
         ranges.insert(start, end);
         previous_end = Some(end);
     }
-    if previous_end != Some(tip) {
-        return Err(format!("state-reads snapshot does not cover tip {tip}"));
+    if previous_end.is_none_or(|last| last < checkpoint) {
+        return Err(format!(
+            "state-reads snapshot does not cover tip {checkpoint}"
+        ));
     }
     Ok(ranges)
 }
@@ -1298,6 +1311,43 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn restored_state_reads_bound_the_last_run_without_changing_the_cache() {
+        let service = StateReadsService::default();
+        let store = Arc::new(MemoryStore::new());
+        service.set_enabled(true);
+        service.set_persistent_store(store.clone());
+        assert!(service.verify_restored_progress(7, 7).is_err());
+        service.commit_empty_blocks([0, 1, 7]);
+        let revision = service.inner.lock().disk_revision;
+        service.verify_restored_progress(7, 7).unwrap();
+        // Later blocks may be missing from this best-effort index. The
+        // original import itself still needs to have completed.
+        service.verify_restored_progress(7, 9).unwrap();
+        assert!(service.verify_restored_progress(8, 9).is_err());
+        assert!(service.verify_restored_progress(6, 6).is_err());
+        assert!(service.reload_snapshot(9).is_err());
+        assert_eq!(service.inner.lock().disk_revision, revision);
+        assert!(service.try_get_block(2).is_none());
+        assert!(service.try_get_block(7).unwrap().reads.is_empty());
+
+        let record = encode_entry_bytes(&[(vec![1], vec![2])]);
+        store.apply_batch(&BTreeMap::from([(disk_key(9), Some(record))]));
+        assert!(service.verify_restored_progress(7, 8).is_err());
+        store.apply_batch(&BTreeMap::from([(disk_key(9), None)]));
+        service.commit_empty_blocks([9]);
+        service.verify_restored_progress(7, 9).unwrap();
+        assert!(service.try_get_block(8).is_none());
+
+        service.set_config(StateReadsConfig {
+            retention_blocks: Some(2),
+            ..Default::default()
+        });
+        service.commit_empty_blocks([10]);
+        service.verify_restored_progress(7, 10).unwrap();
+        assert!(service.try_get_block(7).is_none());
     }
 
     #[test]
