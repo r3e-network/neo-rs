@@ -10,7 +10,8 @@ getblockcount on the RPC port. Nothing is estimated or simulated. Press Ctrl+C
 to stop the node; a report is written to reports\ when the node stops.
 
 .PARAMETER Config
-Node profile, relative to the repository root (default config/testnet-production.toml).
+Node profile relative to the repository root. Defaults to config/testnet-production.toml
+when present and to the built-in TestNet profile otherwise.
 
 .PARAMETER Node
 neo-node executable (default target\release\neo-node.exe, then neo-node on PATH).
@@ -19,10 +20,11 @@ neo-node executable (default target\release\neo-node.exe, then neo-node on PATH)
 Seconds between progress lines (default 5).
 
 .EXAMPLE
-tools\sync-monitor\sync.ps1 -Config config\testnet-production.toml -Interval 10
+tools\sync-monitor\sync.ps1 -Interval 10
 #>
 [CmdletBinding()]
 param(
+    [ValidateNotNullOrEmpty()]
     [string]$Config = "config/testnet-production.toml",
     [string]$Node = "",
     [ValidateRange(1, 3600)]
@@ -59,22 +61,22 @@ function Format-Uptime {
 # rather than the status.
 function Get-SyncState {
     if ($script:MetricsUrl) {
-        $body = & curl.exe -s -m 3 "$($script:MetricsUrl)/healthz" 2>$null
+        $body = & curl.exe -q --noproxy '*' -s -m 3 "$($script:MetricsUrl)/healthz" 2>$null
         if ("$body" -match '"current_height":\s*(\d+)') {
             $height = [int]$Matches[1]
-            $header = if ("$body" -match '"header_height":\s*(\d+)') { [int]$Matches[1] } else { $height }
+            $header = if ("$body" -match '"header_height":\s*(\d+)') { [int]$Matches[1] } else { "unknown" }
             return @{ Height = $height; Header = $header }
         }
     }
     if ($script:RpcUrl) {
         # The request body goes through a file: Windows PowerShell 5.1 hands
         # embedded double quotes of an argument to curl unescaped.
-        $body = & curl.exe -s -m 3 -X POST -H "Content-Type: application/json" `
+        $body = & curl.exe -q --noproxy '*' -s -m 3 -X POST -H "Content-Type: application/json" `
             --data "@$script:RequestFile" $script:RpcUrl 2>$null
         # getblockcount is the number of blocks, i.e. height + 1.
-        if ("$body" -match '"result":\s*(\d+)') {
+        if ("$body" -match '"result":\s*(\d+)' -and [long]$Matches[1] -gt 0) {
             $height = [int]$Matches[1] - 1
-            return @{ Height = $height; Header = $height }
+            return @{ Height = $height; Header = "unknown" }
         }
     }
     return $null
@@ -115,11 +117,17 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $RepoRoot
 $process = $null
 try {
-    if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) {
+    $builtin = -not $PSBoundParameters.ContainsKey("Config") -and -not (Test-Path -LiteralPath $Config)
+    if ($builtin) {
+        $ConfigPath = "built-in TestNet"
+        $nodeArgs = "--network testnet"
+    } elseif (Test-Path -LiteralPath $Config -PathType Leaf) {
+        $ConfigPath = (Resolve-Path -LiteralPath $Config).Path
+        $nodeArgs = '--config "{0}"' -f $ConfigPath
+    } else {
         Write-Err "config not found: $Config"
         exit 1
     }
-    $ConfigPath = (Resolve-Path -LiteralPath $Config).Path
 
     if ($Node -eq "") {
         if (Test-Path -LiteralPath "target\release\neo-node.exe" -PathType Leaf) {
@@ -140,11 +148,17 @@ try {
 
     $script:MetricsUrl = ""
     $script:RpcUrl = ""
-    if ((Get-ConfigValue $ConfigPath "telemetry.metrics" "enabled") -eq "true") {
-        $script:MetricsUrl = "http://127.0.0.1:" + (Get-ConfigValue $ConfigPath "telemetry.metrics" "port")
+    if ($builtin) {
+        $script:RpcUrl = "http://127.0.0.1:20332"
+    } else {
+        if ((Get-ConfigValue $ConfigPath "telemetry.metrics" "enabled") -eq "true") {
+            $script:MetricsUrl = "http://127.0.0.1:" + (Get-ConfigValue $ConfigPath "telemetry.metrics" "port")
+        }
+        if ((Get-ConfigValue $ConfigPath "rpc" "enabled") -eq "true") {
+            $script:RpcUrl = "http://127.0.0.1:" + (Get-ConfigValue $ConfigPath "rpc" "port")
+        }
     }
-    if ((Get-ConfigValue $ConfigPath "rpc" "enabled") -eq "true") {
-        $script:RpcUrl = "http://127.0.0.1:" + (Get-ConfigValue $ConfigPath "rpc" "port")
+    if ($script:RpcUrl) {
         $script:RequestFile = [IO.Path]::GetTempFileName()
         Set-Content -LiteralPath $script:RequestFile -NoNewline -Encoding Ascii `
             -Value '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}'
@@ -163,7 +177,8 @@ try {
     Write-Info "node:       $NodePath"
     Write-Info "profile:    $ConfigPath"
     Write-Info "log:        $logFile"
-    Write-Info "progress:   $script:MetricsUrl/healthz $script:RpcUrl"
+    $healthUrl = if ($script:MetricsUrl) { "$script:MetricsUrl/healthz" }
+    Write-Info "progress:   $healthUrl $script:RpcUrl"
     Write-Info "press Ctrl+C to stop the node"
 
     $started = Get-Date -Format "o"
@@ -175,7 +190,8 @@ try {
     # keeps its handle, so the exit code stays readable after the node ends.
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $env:ComSpec
-    $startInfo.Arguments = '/s /c ""{0}" --config "{1}" > "{2}" 2>&1"' -f $NodePath, $ConfigPath, $logFile
+    $startInfo.WorkingDirectory = $RepoRoot
+    $startInfo.Arguments = '/d /s /c ""{0}" {1} > "{2}" 2>&1"' -f $NodePath, $nodeArgs, $logFile
     $startInfo.UseShellExecute = $false
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $startInfo
@@ -189,6 +205,7 @@ try {
 
     while (-not $process.HasExited) {
         Start-Sleep -Seconds $Interval
+        if ($process.HasExited) { break }
         $state = Get-SyncState
         $now = [int](Get-Date -UFormat %s)
         if (-not $state) {
@@ -224,7 +241,7 @@ try {
         Write-Err "node exited with code $exitCode; see $logFile"
     }
     Write-Report $logFile $height $started (Get-Date -Format "o") `
-        $firstHeight $firstSeconds ([int](Get-Date -UFormat %s)) $exitCode
+        $firstHeight $firstSeconds $lastSeconds $exitCode
     exit $exitCode
 }
 finally {

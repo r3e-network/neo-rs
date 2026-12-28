@@ -1,57 +1,91 @@
 # Node synchronisation runner
 
-Runs `neo-node` with a profile and prints its synchronisation progress until
-the node stops. Every figure comes from the running node; the scripts estimate
-and validate nothing.
+Run these **source checkout** tools to start a node, sample its height
+and save a session report. To watch an already running node, use
+[`neo-node sync-status`](../../docs/fast-sync.md#observe-sync-progress)
+with that node's storage path. It also shows download and restore phases
+before an HTTP listener is ready.
 
-| File | Platform |
-|------|----------|
-| `sync.sh` | Linux, macOS, Git Bash |
-| `sync.ps1` | Windows PowerShell 5.1 and later |
-| `sync.bat` | Thin wrapper that runs `sync.ps1` |
-| `../sync-launcher.sh`, `../sync-launcher.cmd` | Forward their arguments to the scripts above |
+## Start a node
 
-## Usage
-
-Run from any directory; paths are resolved from the repository root.
+From the repository root, build the [node](../../neo-node/README.md) and
+choose the command for your platform. The runners require `curl` on PATH.
 
 ```bash
-cargo build --release -p neo-node
-tools/sync-launcher.sh                                   # config/testnet-production.toml
-tools/sync-launcher.sh --config config/mainnet.toml --interval 10
+cargo build --release --locked -p neo-node
+bash tools/sync-launcher.sh --interval 10
 ```
 
 ```bat
-cargo build --release -p neo-node
-tools\sync-launcher.cmd
-tools\sync-launcher.cmd --config config\testnet-production.toml
+cargo build --release --locked -p neo-node
+tools\sync-launcher.cmd --interval 10
 ```
 
-| Option | Meaning |
-|--------|---------|
-| `--config <toml>` | Node profile |
-| `--node <binary>` | `neo-node` executable; default `target/release/neo-node`, then `neo-node` on `PATH` |
-| `--interval <seconds>` | Seconds between progress lines (default 5) |
+If you already have `config/testnet-production.toml`, the runners keep
+using it. On a clean checkout they start `neo-node --network testnet`,
+store data in `./data/testnet` and query the loopback RPC on port 20332.
+This connects to the public TestNet. Check your local profile before
+launching. A custom file can select a different network and data directory.
 
-The node resumes from whatever the configured storage already holds; there is
-no "resume from height" switch. Press Ctrl+C to stop the node.
+| Launcher option | Behaviour |
+| --- | --- |
+| `--config <toml>` | Require this profile. A missing file fails the launch. |
+| `--node <binary>` | Select a binary. Defaults to the release build, then `neo-node` on PATH. |
+| `--interval <seconds>` | Poll every 1–3600 seconds. Defaults to 5. |
 
-## Output
+Paths for the binary and profile are relative to the repository root.
+The Bash launcher calls [sync.sh](sync.sh). The Windows launcher invokes
+[sync.bat](sync.bat) and [sync.ps1](sync.ps1) with Windows PowerShell 5.1.
+For a direct PowerShell call, use `-Config`, `-Node` and `-Interval`.
 
-- Console: one line per interval with the block height, header height, the
-  average speed since the previous line and the uptime.
-- `logs/neo-sync-<timestamp>.log`: the node's console output (the node's own
-  file log is configured by `[logging]`).
-- `reports/final-sync-report-<timestamp>.md`: first and last observed height,
-  average speed, start and stop time, node exit code.
+## Select a profile
 
-## Where the height comes from
+For an explicit TestNet profile with a local metrics listener, save this
+as a new `testnet-monitor.toml` at the repository root. Choose a free port
+and keep separate data directories for concurrent nodes.
 
-- If the profile enables `[telemetry.metrics]`, the scripts read
-  `GET /healthz` on that listener. The node answers 503 with the same body
-  while the header lag exceeds the configured maximum, so the body is read
-  rather than the status.
-- Otherwise `getblockcount` is called on the `[rpc]` port and 1 is subtracted
-  (the RPC returns the number of blocks).
+```toml
+role = "full"
 
-A profile with neither listener is rejected. `curl` must be installed.
+[network]
+network_type = "testnet"
+
+[storage]
+backend = "mdbx"
+path = "./data/testnet-monitor"
+
+[rpc]
+enabled = false
+
+[telemetry.metrics]
+enabled = true
+bind_address = "127.0.0.1"
+port = 9090
+```
+
+```bash
+./target/release/neo-node --config testnet-monitor.toml --check-config
+bash tools/sync-launcher.sh --config testnet-monitor.toml
+```
+
+On Windows run `.\target\release\neo-node.exe --config testnet-monitor.toml --check-config`
+and `.\tools\sync-launcher.cmd --config testnet-monitor.toml`.
+
+The runners look for explicit `enabled = true` and `port` entries under
+`[telemetry.metrics]` or `[rpc]` and query HTTP on `127.0.0.1`. The metrics
+route `/healthz` reports both heights even when it returns 503. A height
+sample alone does not prove readiness. The RPC fallback calls
+`getblockcount`, subtracts one and leaves the header height unknown.
+For nodes requiring authenticated RPC, use the metrics listener or
+`sync-status` instead.
+
+## Results
+
+Press Ctrl+C to stop the node. The console shows heights, speed between
+samples and uptime. Node output goes to `logs/neo-sync-<timestamp>.log`.
+On node exit the runner writes
+`reports/final-sync-report-<timestamp>.md` with first and last observed
+heights, average speed when at least two samples are available, start and
+stop times and the exit code. These are observations from the local node.
+See [protocol consistency](../../docs/PROTOCOL_CONSISTENCY.md) for
+independent checks.

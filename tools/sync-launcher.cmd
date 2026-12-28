@@ -26,7 +26,8 @@ exit /b %ERRORLEVEL%
 echo Usage: sync-launcher.cmd [options]
 echo.
 echo Options:
-echo   --config ^<toml^>       Node profile (default: config\testnet-production.toml)
+echo   --config ^<toml^>       Node profile (default: config\testnet-production.toml
+echo                         if present, otherwise built-in TestNet)
 echo   --node ^<exe^>          neo-node executable (default: target\release\neo-node.exe)
 echo   --interval ^<seconds^>  Seconds between progress lines (default: 5)
 echo   help                 Show this help

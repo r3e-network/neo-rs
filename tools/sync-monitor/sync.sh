@@ -6,11 +6,11 @@
 # estimated or simulated.
 #
 # Usage:
-#   tools/sync-monitor/sync.sh [--config <toml>] [--node <binary>] [--interval <seconds>]
+#   bash tools/sync-monitor/sync.sh [--config <toml>] [--node <binary>] [--interval <seconds>]
 
 set -euo pipefail
 
-CONFIG_FILE="config/testnet-production.toml"
+CONFIG_FILE=""
 NODE_BIN=""
 INTERVAL=5
 
@@ -18,10 +18,11 @@ usage() {
     cat <<'EOF'
 Neo N3 node synchronisation runner
 
-Usage: tools/sync-monitor/sync.sh [options]
+Usage: bash tools/sync-monitor/sync.sh [options]
 
 Options:
-  --config <toml>       Node profile (default: config/testnet-production.toml)
+  --config <toml>       Node profile (default: config/testnet-production.toml
+                        if present, otherwise built-in TestNet)
   --node <binary>       neo-node executable (default: target/release/neo-node,
                         then neo-node on PATH)
   --interval <seconds>  Seconds between progress lines (default: 5)
@@ -34,6 +35,10 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --config|--node|--interval)
+            if [[ -z "${2:-}" ]]; then echo "$1 requires a value" >&2; exit 2; fi ;;
+    esac
+    case "$1" in
         --config) CONFIG_FILE="$2"; shift 2 ;;
         --node) NODE_BIN="$2"; shift 2 ;;
         --interval) INTERVAL="$2"; shift 2 ;;
@@ -41,6 +46,10 @@ while [[ $# -gt 0 ]]; do
         *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+if [[ ! "$INTERVAL" =~ ^[1-9][0-9]{0,3}$ ]] || (( INTERVAL > 3600 )); then
+    echo "--interval must be between 1 and 3600 seconds" >&2
+    exit 2
+fi
 
 # The paths above are relative to the repository root, not to the caller's
 # working directory.
@@ -70,7 +79,10 @@ config_value() {
     ' "$1"
 }
 
-if [[ ! -f "$CONFIG_FILE" ]]; then
+if [[ -z "$CONFIG_FILE" && -e config/testnet-production.toml ]]; then
+    CONFIG_FILE="config/testnet-production.toml"
+fi
+if [[ -n "$CONFIG_FILE" && ! -f "$CONFIG_FILE" ]]; then
     log_error "config not found: $CONFIG_FILE"
     exit 1
 fi
@@ -93,11 +105,19 @@ fi
 
 METRICS_URL=""
 RPC_URL=""
-if [[ "$(config_value "$CONFIG_FILE" telemetry.metrics enabled)" == "true" ]]; then
-    METRICS_URL="http://127.0.0.1:$(config_value "$CONFIG_FILE" telemetry.metrics port)"
-fi
-if [[ "$(config_value "$CONFIG_FILE" rpc enabled)" == "true" ]]; then
-    RPC_URL="http://127.0.0.1:$(config_value "$CONFIG_FILE" rpc port)"
+if [[ -z "$CONFIG_FILE" ]]; then
+    NODE_ARGS=(--network testnet)
+    PROFILE="built-in TestNet"
+    RPC_URL="http://127.0.0.1:20332"
+else
+    NODE_ARGS=(--config "$CONFIG_FILE")
+    PROFILE="$CONFIG_FILE"
+    if [[ "$(config_value "$CONFIG_FILE" telemetry.metrics enabled)" == "true" ]]; then
+        METRICS_URL="http://127.0.0.1:$(config_value "$CONFIG_FILE" telemetry.metrics port)"
+    fi
+    if [[ "$(config_value "$CONFIG_FILE" rpc enabled)" == "true" ]]; then
+        RPC_URL="http://127.0.0.1:$(config_value "$CONFIG_FILE" rpc port)"
+    fi
 fi
 if [[ -z "$METRICS_URL" && -z "$RPC_URL" ]]; then
     log_error "the profile enables neither [telemetry.metrics] nor [rpc]; progress cannot be read"
@@ -110,23 +130,23 @@ fi
 query_height() {
     local body
     if [[ -n "$METRICS_URL" ]]; then
-        body="$(curl -s -m 3 "$METRICS_URL/healthz" 2>/dev/null || true)"
+        body="$(curl -q --noproxy '*' -s -m 3 "$METRICS_URL/healthz" 2>/dev/null || true)"
         local height header
         height="$(sed -n 's/.*"current_height":[[:space:]]*\([0-9]*\).*/\1/p' <<<"$body")"
         header="$(sed -n 's/.*"header_height":[[:space:]]*\([0-9]*\).*/\1/p' <<<"$body")"
         if [[ "$height" =~ ^[0-9]+$ ]]; then
-            echo "$height ${header:-$height}"
+            echo "$height ${header:-unknown}"
             return
         fi
     fi
     if [[ -n "$RPC_URL" ]]; then
-        body="$(curl -s -m 3 -X POST -H "Content-Type: application/json" \
+        body="$(curl -q --noproxy '*' -s -m 3 -X POST -H "Content-Type: application/json" \
             -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' \
             "$RPC_URL" 2>/dev/null || true)"
         # getblockcount is the number of blocks, i.e. height + 1.
-        if [[ "$body" =~ \"result\":([0-9]+) ]]; then
+        if [[ "$body" =~ \"result\":[[:space:]]*([0-9]+) ]] && (( BASH_REMATCH[1] > 0 )); then
             local height=$(( BASH_REMATCH[1] - 1 ))
-            echo "$height $height"
+            echo "$height unknown"
         fi
     fi
 }
@@ -138,18 +158,18 @@ format_uptime() {
 
 generate_report() {
     local log_file="$1" final_height="$2" started="$3" finished="$4" \
-        first_height="$5" first_time="$6" exit_code="$7"
+        first_height="$5" first_time="$6" last_time="$7" exit_code="$8"
     local report_file="$REPORT_DIR/final-sync-report-$(date +%Y%m%d-%H%M%S).md"
     local average="--"
-    if [[ "$first_height" =~ ^[0-9]+$ && $(( finished - first_time )) -gt 0 ]]; then
-        average="$(awk -v d=$(( final_height - first_height )) -v t=$(( finished - first_time )) \
+    if [[ "$first_height" =~ ^[0-9]+$ && $last_time -gt $first_time ]]; then
+        average="$(awk -v d=$(( final_height - first_height )) -v t=$(( last_time - first_time )) \
             'BEGIN { printf "%.1f", d / t }')"
     fi
 
     cat >"$report_file" <<EOF
 # Neo N3 Node Sync Report
 
-- Profile: \`$CONFIG_FILE\`
+- Profile: \`$PROFILE\`
 - Started: $started
 - Stopped: $finished (node exit code $exit_code)
 - First observed height: ${first_height:-unknown}
@@ -166,16 +186,16 @@ EOF
 
 mkdir -p "$LOG_DIR" "$REPORT_DIR"
 LOG_FILE="$LOG_DIR/neo-sync-$(date +%Y%m%d-%H%M%S).log"
-STARTED="$(date -Iseconds)"
+STARTED="$(date '+%Y-%m-%dT%H:%M:%S%z')"
 START_TIME="$(date +%s)"
 
 log_info "node:       $NODE_BIN"
-log_info "profile:    $CONFIG_FILE"
+log_info "profile:    $PROFILE"
 log_info "log:        $LOG_FILE"
 log_info "progress:   ${METRICS_URL:+$METRICS_URL/healthz }${RPC_URL:+$RPC_URL }"
 log_info "press Ctrl+C to stop the node"
 
-"$NODE_BIN" --config "$CONFIG_FILE" >"$LOG_FILE" 2>&1 &
+"$NODE_BIN" "${NODE_ARGS[@]}" >"$LOG_FILE" 2>&1 &
 NODE_PID=$!
 
 INTERRUPTED=0
@@ -194,6 +214,7 @@ while kill -0 "$NODE_PID" 2>/dev/null; do
     SLEEP_PID=$!
     wait "$SLEEP_PID" || true
     [[ "$INTERRUPTED" -eq 1 ]] && break
+    kill -0 "$NODE_PID" 2>/dev/null || break
 
     read -r height header _ <<<"$(query_height)" || true
     now="$(date +%s)"
@@ -226,7 +247,7 @@ if [[ "$INTERRUPTED" -eq 1 ]]; then
 fi
 EXIT_CODE=0
 wait "$NODE_PID" || EXIT_CODE=$?
-FINISHED="$(date -Iseconds)"
+FINISHED="$(date '+%Y-%m-%dT%H:%M:%S%z')"
 
 echo
 if [[ "$EXIT_CODE" -eq 0 ]]; then
@@ -235,5 +256,5 @@ else
     log_error "node exited with code $EXIT_CODE; see $LOG_FILE"
 fi
 generate_report "$LOG_FILE" "${HEIGHT:-}" "$STARTED" "$FINISHED" \
-    "${FIRST_HEIGHT:-}" "${FIRST_TIME:-$START_TIME}" "$EXIT_CODE"
+    "${FIRST_HEIGHT:-}" "${FIRST_TIME:-$START_TIME}" "$LAST_TIME" "$EXIT_CODE"
 exit "$EXIT_CODE"

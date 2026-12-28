@@ -5,8 +5,8 @@
 # The implementation is tools/sync-monitor/sync.sh; this launcher only
 # forwards the arguments.
 #
-#   tools/sync-launcher.sh [--config <toml>] [--node <binary>] [--interval <seconds>]
-#   tools/sync-launcher.sh help
+#   bash tools/sync-launcher.sh [--config <toml>] [--node <binary>] [--interval <seconds>]
+#   bash tools/sync-launcher.sh help
 
 set -euo pipefail
 
@@ -15,10 +15,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case "${1:-}" in
     help|--help|-h)
         cat <<'EOF'
-Usage: tools/sync-launcher.sh [options]
+Usage: bash tools/sync-launcher.sh [options]
 
 Options:
-  --config <toml>       Node profile (default: config/testnet-production.toml)
+  --config <toml>       Node profile (default: config/testnet-production.toml
+                        if present, otherwise built-in TestNet)
   --node <binary>       neo-node executable (default: target/release/neo-node)
   --interval <seconds>  Seconds between progress lines (default: 5)
   help                  Show this help
@@ -31,4 +32,4 @@ EOF
         ;;
 esac
 
-exec "$SCRIPT_DIR/sync-monitor/sync.sh" "$@"
+exec bash "$SCRIPT_DIR/sync-monitor/sync.sh" "$@"
