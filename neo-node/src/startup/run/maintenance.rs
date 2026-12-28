@@ -2,10 +2,36 @@
 
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
+/// The indexed importer restores only attached services. Do not silently
+/// drop a requested index if startup skipped it (e.g. a legacy token store).
+fn check_indexed_services(config: &NodeConfig, system: &NeoSystem) -> Result<()> {
+    use neo_rpc_server::tokens_tracker::TokensTrackerService;
+
+    if config.application_logs.as_ref().is_some_and(|s| s.enabled) {
+        system
+            .get_service::<ApplicationLogsService>()?
+            .context("ApplicationLogs is enabled but unavailable for indexed NCSP")?;
+    }
+    if config.tokens_tracker.as_ref().is_some_and(|s| s.enabled) {
+        system.get_service::<TokensTrackerService>()?
+            .context("TokensTracker is enabled but unavailable for indexed NCSP. Check the network and legacy index path")?;
+    }
+    if config.state_reads.as_ref().is_some_and(|s| s.enabled) {
+        let reads = system.state_reads();
+        if !reads.is_enabled() || !reads.has_persistent_store() {
+            bail!("StateReads is enabled but persistent storage is unavailable for indexed NCSP");
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn initialize_chain_and_run_maintenance(
     cli: &NodeCli,
-    trust_indexes: bool,
-    role_for_index_check: Option<NodeRole>,
+    config: &NodeConfig,
+    ncsp_requested: bool,
     system: &Arc<NeoSystem>,
     storage_path: Option<&str>,
     application_logs_service: Option<&ApplicationLogsService>,
@@ -14,6 +40,13 @@ pub(super) async fn initialize_chain_and_run_maintenance(
     let rewrite_gas_exception = crate::env::is_set("NEO_REWRITE_GAS_EXCEPTION");
     let exit_after_genesis = crate::env::is_set("NEO_EXIT_AFTER_GENESIS");
     let explicit_maintenance = rewrite_vmstate || rewrite_gas_exception || exit_after_genesis;
+    let interrupted_ncsp = crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
+    if interrupted_ncsp && (!ncsp_requested || explicit_maintenance || cli.backup_dir.is_some()) {
+        bail!(
+            "storage contains an incomplete or cryptographically rejected NCSP import; \
+             re-run with --import-ncsp / --fast-sync before booting or performing maintenance"
+        );
+    }
     if let Some(backup_dir) = cli.backup_dir.as_ref() {
         // Offline backup copies an existing ledger. Running the genesis
         // commit handlers on a missing primary volume could overwrite the
@@ -49,22 +82,26 @@ pub(super) async fn initialize_chain_and_run_maintenance(
         return Ok(true);
     }
 
-    // Genesis uses the same committing handlers as a live block, and .acc
-    // resume skips blocks already in the ledger. Inspect both indexes before
-    // either operation can obscure an interrupted commit. Keep tools available.
-    if !explicit_maintenance {
+    let trust_indexes = config.fast_sync.trust_indexes;
+    if ncsp_requested && trust_indexes && !explicit_maintenance {
+        check_indexed_services(config, system)?;
+    }
+    // Only the NCSP importer may replace a marked ledger and its indexes.
+    // Genesis handlers would otherwise overwrite cursors before verification.
+    if !interrupted_ncsp {
+        // Maintenance tools may repair an existing ledger, but a fresh ledger
+        // still must not initialize against populated optional stores.
         crate::keystore::watermark_reconcile::prepare_required_indexes(
             system,
-            role_for_index_check,
+            config.role.filter(|_| !explicit_maintenance),
         )?;
-    }
-
-    system
-        .persist_genesis_if_absent()
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to persist genesis block")?;
-    if let Some(logs) = application_logs_service {
-        logs.flush();
+        system
+            .persist_genesis_if_absent()
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .context("failed to persist genesis block")?;
+        if let Some(logs) = application_logs_service {
+            logs.flush();
+        }
     }
     let _ = crate::keystore::watermark_reconcile::log_startup_watermarks(
         system,
@@ -115,10 +152,11 @@ pub(super) async fn initialize_chain_and_run_maintenance(
     }
 
     if let Some(import_path) = cli.import_ncsp.as_ref().or(cli.import_acc.as_ref()) {
-        // Even if an auto-detected file changed after preflight, a trusted
-        // import must go through NCSP verification and never the ACC importer.
+        // Recovery and trusted imports cannot downgrade to the ACC importer
+        // even if an auto-detected file changed after preflight.
         if cli.import_ncsp.is_some()
             || trust_indexes
+            || interrupted_ncsp
             || crate::sync::ncsp::is_ncsp_file(import_path)?
         {
             let summary = crate::sync::ncsp::import_local(system, import_path, trust_indexes)
@@ -158,12 +196,13 @@ pub(super) async fn initialize_chain_and_run_maintenance(
 pub(super) async fn run_pre_p2p_bootstrap_syncs(
     system: &Arc<NeoSystem>,
     node_config: &NodeConfig,
-    network: u32,
+    import_only: bool,
     storage_path: Option<&str>,
     fast_sync_requested: bool,
     neofs_sync_requested: bool,
     temp_state_verifier: bool,
 ) -> Result<()> {
+    let network = system.settings().network;
     if fast_sync_requested {
         crate::sync::fast_sync::run_ngd_fast_sync(
             system,
@@ -171,6 +210,7 @@ pub(super) async fn run_pre_p2p_bootstrap_syncs(
             network,
             storage_path,
             temp_state_verifier,
+            import_only,
         )
         .await
         .context("NGD data-package fast sync failed")?;

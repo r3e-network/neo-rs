@@ -1093,31 +1093,53 @@ fn persist_first_block(system: &neo_system::NeoSystem) {
     assert_eq!(system.current_block_index(), 1);
 }
 
-fn mark_interrupted_ncsp(system: &neo_system::NeoSystem) {
-    use neo_storage::{StorageItem, StorageKey, persistence::StoreCache};
-
-    // Reproduce the durable in-progress marker from ncsp/state_snapshot/bootstrap.rs.
-    let mut cache = StoreCache::new_from_store(system.store(), false);
-    cache.update(
-        StorageKey::create(i32::MIN, 0xfd),
-        StorageItem::from_bytes(vec![1]),
-    );
-    cache.try_commit().unwrap();
-    drop(cache);
-    assert!(crate::sync::ncsp::has_incomplete_ncsp_import(
-        &system.store()
-    ));
-}
+pub(super) use crate::sync::ncsp::mark_test_import_interrupted as mark_interrupted_ncsp;
 
 async fn expect_bootstrap_error(
     system: &Arc<neo_system::NeoSystem>,
     settings: &FastSyncSection,
     expected: &str,
 ) {
-    let error = super::run_ngd_fast_sync(system, settings, TESTNET_MAGIC, None, false)
+    let error = super::run_ngd_fast_sync(system, settings, TESTNET_MAGIC, None, false, false)
         .await
         .unwrap_err();
     assert!(error.to_string().contains(expected), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_ncsp_rejects_downloaded_acc_before_import() {
+    use neo_primitives::codec::SerializableExtensions;
+
+    let system =
+        neo_system::NeoSystem::new(neo_protocol::ProtocolSettings::testnet(), None, None).unwrap();
+    system.persist_genesis_if_absent().unwrap();
+    let genesis = system.genesis_block().to_array().unwrap();
+    let mut acc = vec![0, 0, 0, 0, 1, 0, 0, 0];
+    acc.extend_from_slice(&(genesis.len() as u32).to_le_bytes());
+    acc.extend_from_slice(&genesis);
+    let digest = md5_hex(&acc);
+    let server = TestHttpServer::serve(Arc::new(acc), 1);
+    let dir = TempDir::new().unwrap();
+    let settings = FastSyncSection {
+        url: Some(server.url.replace("package.zip", "genesis.acc")),
+        md5: Some(digest),
+        connections: 1,
+        cache_dir: dir.path().to_str().unwrap().into(),
+        ..Default::default()
+    };
+    mark_interrupted_ncsp(&system);
+    expect_bootstrap_error(
+        &system,
+        &settings,
+        "cannot resume an incomplete NCSP import",
+    )
+    .await;
+    assert_eq!(server.request_count.load(Ordering::Relaxed), 1);
+    assert_eq!(system.current_block_index(), 0);
+    assert!(crate::sync::ncsp::has_incomplete_ncsp_import(
+        &system.store()
+    ));
+    system.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -10,3 +10,4 @@ pub(in crate::sync::ncsp) mod window_payload;
 
 pub(crate) use bootstrap::has_incomplete_ncsp_import;
 pub(crate) use trusted_root::set_trusted_state_root;
+pub(in crate::sync) use trusted_root::trusted_state_root_from_env;

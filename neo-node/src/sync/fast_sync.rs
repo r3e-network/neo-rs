@@ -460,29 +460,88 @@ fn ensure_ncsp_bootstrap_allowed_for_height(
     Ok(())
 }
 
+/// An indexed catalog bootstraps an empty ledger. Once the local checkpoint is
+/// bound to this chain, resume over P2P even if the catalog has moved ahead.
+/// No remote data or new trust is accepted on this path.
+fn resume_indexed_catalog(
+    system: &NeoSystem,
+    network: u32,
+    operator: Option<&[u8; neo_cryptography::pqc::ML_DSA_65_PUBLIC_KEY_LEN]>,
+) -> Result<bool> {
+    let height = bootstrap_height(system);
+    if height == 0 {
+        return Ok(false);
+    }
+    let view = system.try_read_snapshot()?;
+    let Some(history) =
+        neo_system::snapshot_history::SnapshotHistory::read_bound(&view, network, height)
+            .map_err(anyhow::Error::msg)?
+    else {
+        return Ok(false);
+    };
+    if history.version != crate::sync::ncsp::indexed::VERSION {
+        return Ok(false);
+    }
+    ngd_network_key(network)?;
+    let ledger = neo_execution::LedgerContract::new();
+    if ledger.current_index(&view)? != height
+        || ledger.get_block_hash_by_index(&view, height)? != Some(ledger.current_hash(&view)?)
+    {
+        bail!("fast sync: local ledger tip is inconsistent with the indexed NCSP chain");
+    }
+    // An operator may explicitly carry the original pins across restarts.
+    // Compare them at the imported height, even after additional live blocks.
+    if let Some((pinned_height, root)) = crate::sync::ncsp::trusted_state_root_from_env()?
+        && (pinned_height != history.height || root.to_string() != history.state_root)
+    {
+        bail!("fast sync: installed indexed NCSP does not match the trusted state root");
+    }
+    let Some(source) = history.source else {
+        // Older records do not identify the signer. Keep the original path.
+        return Ok(false);
+    };
+    if let Some(key) = operator
+        && source.operator_key_sha256 != Hex::encode(Crypto::sha256(key))
+    {
+        bail!("fast sync: installed indexed NCSP does not match the pinned operator key");
+    }
+    info!(
+        target: "neo::fast_sync",
+        local_height = height,
+        imported_height = history.height,
+        "fast sync: indexed NCSP already installed, resuming over P2P"
+    );
+    Ok(true)
+}
+
 /// Runs the automatic NGD or custom-URL package bootstrap on the live system.
 ///
-/// In catalog mode (default), this is a no-op when the local chain already
-/// reached the catalog tip. In direct-URL mode, the user-supplied package is
-/// downloaded (with multi-connection HTTP `Range` requests), verified, and
-/// streamed directly into the `.acc` importer.
+/// Ordinary indexed restarts can reuse a completed local import. Explicit
+/// import-only runs still resolve the catalog and enforce its height checks.
 pub(crate) async fn run_ngd_fast_sync(
     system: &Arc<NeoSystem>,
     settings: &FastSyncSection,
     network: u32,
     storage_path: Option<&str>,
     temp_state_verifier: bool,
+    import_only: bool,
 ) -> Result<()> {
     let target = resolve_download_target(settings, network)?;
-    let operator = if settings.trust_indexes {
-        Some(
-            crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?.context(
+    let operator =
+        if settings.trust_indexes {
+            let key = crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?;
+            if !import_only
+                && matches!(target, DownloadTarget::Catalog { .. })
+                && resume_indexed_catalog(system, network, key.as_deref())?
+            {
+                return Ok(());
+            }
+            Some(key.context(
                 "indexed NCSP requires an explicit operator key in NEO_NCSP_ML_DSA_PUBKEY",
-            )?,
-        )
-    } else {
-        None
-    };
+            )?)
+        } else {
+            None
+        };
     let opts = DownloadOptions::from_connections(settings.connections);
     let cache_dir = PathBuf::from(&settings.cache_dir);
 
@@ -668,6 +727,11 @@ pub(crate) async fn run_ngd_fast_sync(
     } else {
         if settings.trust_indexes {
             bail!("--trust-ncsp-indexes cannot fall back to a block archive");
+        }
+        if crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
+            bail!(
+                "fast sync: a block archive cannot resume an incomplete NCSP import. Retry with a verified NCSP package"
+            );
         }
         if temp_state_verifier && let Some(handlers) = system.state_commit_handlers() {
             // Downloaded package is a legacy `.acc` archive, not `.ncsp`: silence

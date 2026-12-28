@@ -632,19 +632,10 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         }
     }
 
-    let interrupted_ncsp = crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
-    if interrupted_ncsp && !importing_ncsp && !fast_sync_requested {
-        anyhow::bail!(
-            "storage contains an incomplete or cryptographically rejected NCSP import; \
-             wipe --storage or re-run with --import-ncsp / --fast-sync before booting"
-        );
-    }
-
     if initialize_chain_and_run_maintenance(
         &cli,
-        node_config.fast_sync.trust_indexes,
-        // An interrupted NCSP recovery must replace its indexes first.
-        node_config.role.filter(|_| !interrupted_ncsp),
+        &node_config,
+        importing_ncsp || fast_sync_requested,
         &system,
         storage_path.as_deref(),
         application_logs_service.as_deref(),
@@ -659,7 +650,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     run_pre_p2p_bootstrap_syncs(
         &system,
         &node_config,
-        protocol_settings.network,
+        cli.import_only,
         storage_path.as_deref(),
         fast_sync_requested,
         neofs_sync_requested,

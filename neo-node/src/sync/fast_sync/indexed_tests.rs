@@ -55,17 +55,28 @@ fn profile() -> FastSyncSection {
     .fast_sync
 }
 
-async fn download(system: &Arc<NeoSystem>, settings: &FastSyncSection) -> anyhow::Result<()> {
+async fn download(
+    system: &Arc<NeoSystem>,
+    settings: &FastSyncSection,
+    import_only: bool,
+) -> anyhow::Result<()> {
     tokio::time::timeout(
         Duration::from_secs(15),
-        run_ngd_fast_sync(system, settings, system.settings().network, None, false),
+        run_ngd_fast_sync(
+            system,
+            settings,
+            system.settings().network,
+            None,
+            false,
+            import_only,
+        ),
     )
     .await
     .expect("local download timed out")
 }
 
 async fn rejects(system: &Arc<NeoSystem>, settings: &FastSyncSection, expected: &str) {
-    let err = download(system, settings).await.unwrap_err();
+    let err = download(system, settings, false).await.unwrap_err();
     assert!(
         format!("{err:#}").contains(expected),
         "expected {expected}, got {err:#}"
@@ -93,6 +104,74 @@ async fn indexed_mainnet_download_requires_explicit_operator() {
     ));
     rejects(&system, &settings, "requires an explicit operator key").await;
     assert!(!Path::new(&settings.cache_dir).exists());
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
+    if !in_child(
+        "indexed_catalog_restart_keeps_advanced_tip_without_a_download_key",
+        None,
+    ) {
+        return;
+    }
+    let (source, system, key, path, _temp) = ncsp::download_fixture();
+    system.persist_genesis_if_absent().unwrap();
+    ncsp::indexed::import_with_key(&system, &path, key.public_key(), None).unwrap();
+    let ledger = neo_execution::LedgerContract::new();
+    let tip = source.current_block_index();
+    let hash = ledger.current_hash(&system.store_cache()).unwrap();
+    let header = ledger
+        .get_trimmed_block(&system.store_cache(), &hash)
+        .unwrap()
+        .unwrap()
+        .header;
+    let mut next = neo_protocol::payloads::Block::new();
+    next.header.set_index(tip + 1);
+    next.header.set_prev_hash(hash);
+    next.header.set_timestamp(header.timestamp() + 15_000);
+    next.header.set_next_consensus(*header.next_consensus());
+    next.rebuild_merkle_root();
+    let next_hash = next.hash();
+    system.persist_block(next).unwrap();
+
+    // A service may lack the interactive import shell's key and mirror access.
+    let mirror = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    mirror.set_nonblocking(true).unwrap();
+    let mut settings = profile();
+    settings.source_url = Some(format!(
+        "http://{}/catalog.json",
+        mirror.local_addr().unwrap()
+    ));
+    download(&system, &settings, false).await.unwrap();
+    let history = SnapshotHistory::read(&system.store_cache())
+        .unwrap()
+        .unwrap();
+    ncsp::set_trusted_state_root(&format!("{tip}:{}", history.state_root));
+    download(&system, &settings, false).await.unwrap();
+    assert_eq!(system.current_block_index(), tip + 1);
+    assert_eq!(
+        ledger.current_hash(&system.store_cache()).unwrap(),
+        next_hash
+    );
+    assert!(
+        download(&system, &settings, true)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("explicit operator key")
+    );
+    // A regular P2P ledger and an interrupted import are not completed snapshots.
+    assert!(!super::resume_indexed_catalog(&source, TESTNET_MAGIC, None).unwrap());
+    assert!(super::resume_indexed_catalog(&system, MAINNET_MAGIC, None).is_err());
+    super::tests::mark_interrupted_ncsp(&system);
+    assert!(!super::resume_indexed_catalog(&system, TESTNET_MAGIC, None).unwrap());
+    assert_eq!(
+        mirror.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!Path::new(&settings.cache_dir).exists());
+    source.shutdown().await.unwrap();
     system.shutdown().await.unwrap();
 }
 
@@ -221,7 +300,7 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
     settings.url = Some(format!("{base}/main.json"));
     rejects(&wrong_network, &settings, "wrong network or genesis").await;
     settings.url = Some(format!("{base}/tip.json"));
-    download(&target, &settings).await.unwrap();
+    download(&target, &settings, false).await.unwrap();
     assert_eq!(target.current_block_index(), tip);
     let history = SnapshotHistory::read_bound(&target.store_cache(), TESTNET_MAGIC, tip)
         .unwrap()
@@ -237,7 +316,41 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
             .to_string()
     );
     // The same signed catalog at or below the installed tip is a no-op.
-    download(&target, &settings).await.unwrap();
+    download(&target, &settings, false).await.unwrap();
+    download(&target, &settings, true).await.unwrap();
+    // A mirror which rotates while a node is down must not block P2P catchup.
+    settings.url = Some(format!("{base}/ahead.json"));
+    download(&target, &settings, false).await.unwrap();
+    assert!(
+        download(&target, &settings, true)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("refusing to overwrite")
+    );
+    settings.url = Some(format!("{base}/tip.ncsp"));
+    assert!(
+        download(&target, &settings, false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("refusing to overwrite")
+    );
+    assert!(
+        super::resume_indexed_catalog(&target, TESTNET_MAGIC, Some(other.public_key()))
+            .unwrap_err()
+            .to_string()
+            .contains("pinned operator key")
+    );
+    ncsp::set_trusted_state_root(&format!("{}:{}", tip + 1, history.state_root));
+    settings.url = Some(format!("{base}/tip.json"));
+    assert!(
+        download(&target, &settings, false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("trusted state root")
+    );
     assert_eq!(target.current_block_index(), tip);
     server.abort();
     wrong_network.shutdown().await.unwrap();
