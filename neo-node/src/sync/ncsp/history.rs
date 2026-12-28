@@ -11,6 +11,18 @@ use neo_system::snapshot_history::{
     LogHistory, ReadHistory, SnapshotHistory, TokenHistory, TokenSeed,
 };
 
+/// The same contract and hardfork gates as ordinary startup apply to the
+/// imported tip, including when the previous partial ledger was unreadable.
+pub(super) fn publish(system: &std::sync::Arc<NeoSystem>, history: &SnapshotHistory) -> Result<()> {
+    ensure!(
+        system.current_block_index() == history.height
+            && system.settings().network == history.network,
+        "NCSP runtime tip differs from the verified checkpoint"
+    );
+    crate::startup::validate_chain_state(system)?;
+    super::state_snapshot::bootstrap::finish_import(&system.store(), Some(history))
+}
+
 pub(super) fn token_history(
     config: &TokensTrackerSettings,
     seed: Option<TokenSeed>,

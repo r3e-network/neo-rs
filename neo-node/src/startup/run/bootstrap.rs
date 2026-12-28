@@ -169,6 +169,7 @@ pub(super) fn temporary_state_service(path: Option<&str>, network: u32) -> State
 
 pub(super) fn open_neo_system(
     node_config: &NodeConfig,
+    ncsp_import: bool,
     protocol_settings: &ProtocolSettings,
     store_provider: Option<Arc<dyn StoreProvider>>,
     storage_path: Option<String>,
@@ -200,7 +201,15 @@ pub(super) fn open_neo_system(
     } else {
         "trailing_window"
     };
-    let system = if use_full_chain {
+    let system = if ncsp_import {
+        NeoSystem::new_with_state_service_for_ncsp_import(
+            protocol_settings.clone(),
+            store_provider,
+            storage_path,
+            state_service_settings,
+            use_full_chain,
+        )
+    } else if use_full_chain {
         NeoSystem::new_with_state_service_deferring_genesis(
             protocol_settings.clone(),
             store_provider,
@@ -217,6 +226,10 @@ pub(super) fn open_neo_system(
     }
     .map_err(|e| anyhow::anyhow!(e.to_string()))
     .context("failed to initialise NeoSystem")?;
+    if ncsp_import && crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
+        info!(target:"neo", "deferring ledger hydration until interrupted NCSP recovery completes");
+        return Ok(system);
+    }
     if unclean_marker && !use_full_chain {
         warn!(
             target: "neo",
@@ -237,6 +250,7 @@ pub(super) fn open_neo_system(
 
 pub(super) fn initialize_neo_system(
     node_config: &NodeConfig,
+    ncsp_import: bool,
     protocol_settings: &ProtocolSettings,
     store_provider: Option<Arc<dyn StoreProvider>>,
     storage_path: Option<String>,
@@ -244,6 +258,7 @@ pub(super) fn initialize_neo_system(
 ) -> Result<Arc<NeoSystem>> {
     let system = open_neo_system(
         node_config,
+        ncsp_import,
         protocol_settings,
         store_provider,
         storage_path,
@@ -271,12 +286,20 @@ pub(super) fn initialize_neo_system(
     configure_live_reference_roots(&system)
         .context("failed to configure live state-root validation")?;
 
-    validate_contract_management_integrity(&system)
-        .context("contract management storage integrity check failed")?;
-    check_onchain_hardfork_sentinel(&system)?;
+    // A partial frame stream has no coherent contract table. The importer
+    // runs these same checks on the restored state before publication.
+    if !ncsp_import || !crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
+        validate_chain_state(&system)?;
+    }
 
     apply_mempool_policy(node_config, &system);
     Ok(system)
+}
+
+pub(crate) fn validate_chain_state(system: &Arc<NeoSystem>) -> Result<()> {
+    validate_contract_management_integrity(system)
+        .context("contract management storage integrity check failed")?;
+    check_onchain_hardfork_sentinel(system)
 }
 
 fn should_force_full_chain_hydration(force_full_verify: bool, _unclean_marker: bool) -> bool {

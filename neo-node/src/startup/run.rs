@@ -398,15 +398,22 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         .as_deref()
         .filter(|_| store_provider.is_some())
         .map(std::path::PathBuf::from);
+    // Mere presence of an unfinished import never opts a normal boot in to
+    // recovery. An explicitly selected package or fast-sync source is required.
+    let ncsp_import = importing_ncsp
+        || (fast_sync_requested && super::cli::explicit_fast_sync(&cli, &node_config));
     let system = initialize_neo_system(
         &node_config,
+        ncsp_import,
         &protocol_settings,
         store_provider,
         storage_path.clone(),
         state_service_settings.clone(),
     )?;
 
-    if !importing_ncsp
+    let recovering = ncsp_import && crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
+    if !recovering
+        && !importing_ncsp
         && !state_verifier_is_temporary
         && let Some(handlers) = system.state_commit_handlers()
         && !handlers.is_full_state()
@@ -459,7 +466,8 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         }
     }
 
-    if (cli.state_root_async || bootstrap_requested)
+    if !recovering
+        && (cli.state_root_async || bootstrap_requested)
         && !cli.state_root_sync
         && let Some(settings) = state_service_settings.as_ref()
     {
@@ -1083,6 +1091,7 @@ mod offline_commands;
 mod runtime_flags;
 mod stage;
 pub(crate) use crate::sync::ncsp::signing_command::run_ncsp_signing_command;
+pub(crate) use bootstrap::validate_chain_state;
 use bootstrap::{
     initialize_neo_system, log_startup_banner, prepare_storage_provider,
     resolve_bootstrap_sync_modes,

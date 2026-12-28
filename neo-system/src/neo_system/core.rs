@@ -57,6 +57,7 @@ enum LedgerHydration {
     Complete,
     TrailingWindow,
     CheckpointTip,
+    NcspImport { full_chain: bool },
 }
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -528,6 +529,30 @@ impl NeoSystem {
         )
     }
 
+    /// Opens a destination for an explicit NCSP restore, without persisting
+    /// genesis. A marked database may contain only a prefix of a frame stream.
+    /// Do not hydrate the ledger or publish root progress from that prefix.
+    /// Unmarked databases always undergo their normal startup checks.
+    ///
+    /// The caller must verify destination ownership before resetting it, then
+    /// complete the restore and reanchor the caches before starting services.
+    pub fn new_with_state_service_for_ncsp_import(
+        settings: ProtocolSettings,
+        storage_provider: Option<Arc<dyn StoreProvider>>,
+        storage_path: Option<String>,
+        state_service_settings: Option<crate::state_service::StateServiceSettings>,
+        full_chain: bool,
+    ) -> CoreResult<Arc<Self>> {
+        Self::open_with_genesis_policy_and_hydration(
+            settings,
+            storage_provider,
+            storage_path,
+            state_service_settings,
+            false,
+            LedgerHydration::NcspImport { full_chain },
+        )
+    }
+
     /// Opens a checkpoint-gated offline replay without re-reading every historical block.
     ///
     /// Online nodes must use the ordinary constructors, which fully hydrate and
@@ -605,34 +630,61 @@ impl NeoSystem {
         local_node_state.set_seed_list(settings.seed_list.clone());
         let ledger = Arc::new(LedgerContext::default());
         let header_cache = Arc::new(HeaderCache::new());
-        match hydration {
-            LedgerHydration::Complete => {
-                neo_execution::ledger::hydrate_ledger(
-                    &store_cache_for_hydration,
-                    &ledger,
-                    &header_cache,
-                )
-                .map_err(hydration_error)?;
+        // Only the import constructor may defer hydration. A storage error
+        // or an unknown marker format must never count as permission.
+        let pending_import = if matches!(hydration, LedgerHydration::NcspImport { .. }) {
+            let key = crate::snapshot_history::ncsp_import_sentinel_key();
+            match store
+                .try_get_checked(&key)
+                .map_err(to_core_error)?
+                .as_ref()
+                .map(|item| item.value())
+            {
+                None => false,
+                Some([1]) => true,
+                Some([2, binding @ ..]) if binding.len() == 32 => true,
+                Some(_) => {
+                    return Err(CoreError::invalid_operation(
+                        "unrecognized NCSP import marker",
+                    ));
+                }
             }
-            LedgerHydration::TrailingWindow => {
-                neo_execution::ledger::hydrate_ledger_trailing_window(
-                    &store_cache_for_hydration,
-                    &ledger,
-                    &header_cache,
-                )
-                .map_err(hydration_error)?;
-            }
-            LedgerHydration::CheckpointTip => {
-                neo_execution::ledger::hydrate_ledger_tip_for_checkpoint_replay(
-                    &store_cache_for_hydration,
-                    &ledger,
-                    &header_cache,
-                )
-                .map_err(hydration_error)?;
+        } else {
+            false
+        };
+        if !pending_import {
+            match hydration {
+                LedgerHydration::Complete | LedgerHydration::NcspImport { full_chain: true } => {
+                    neo_execution::ledger::hydrate_ledger(
+                        &store_cache_for_hydration,
+                        &ledger,
+                        &header_cache,
+                    )
+                    .map_err(hydration_error)?;
+                }
+                LedgerHydration::TrailingWindow
+                | LedgerHydration::NcspImport { full_chain: false } => {
+                    neo_execution::ledger::hydrate_ledger_trailing_window(
+                        &store_cache_for_hydration,
+                        &ledger,
+                        &header_cache,
+                    )
+                    .map_err(hydration_error)?;
+                }
+                LedgerHydration::CheckpointTip => {
+                    neo_execution::ledger::hydrate_ledger_tip_for_checkpoint_replay(
+                        &store_cache_for_hydration,
+                        &ledger,
+                        &header_cache,
+                    )
+                    .map_err(hydration_error)?;
+                }
             }
         }
         let native_services = neo_execution::native::composition::default_native_services();
-        let time_per_block = {
+        let time_per_block = if pending_import {
+            settings.time_per_block()
+        } else {
             let current_index = LedgerContract::new()
                 .current_index(&store_cache_for_hydration)
                 .unwrap_or(0);
@@ -652,14 +704,21 @@ impl NeoSystem {
         )));
         let relay_cache = Arc::new(RelayExtensibleCache::new(RELAY_CACHE_CAPACITY));
         let state_store = if state_service_enabled {
-            let state_store = Arc::new(
-                crate::state_service::StateRootStore::new(
+            use crate::state_service::StateRootStore;
+            let state_store = Arc::new(if pending_import {
+                StateRootStore::pending_import(
                     store.clone(),
                     store_cache_for_hydration.clone(),
                     settings_arc.clone(),
                 )
-                .map_err(|error| CoreError::invalid_operation(&error.message))?,
-            );
+            } else {
+                StateRootStore::new(
+                    store.clone(),
+                    store_cache_for_hydration.clone(),
+                    settings_arc.clone(),
+                )
+                .map_err(|error| CoreError::invalid_operation(&error.message))?
+            });
             let validated_bus = event_bus.clone();
             state_store.set_validated_root_sink(Arc::new(move |event| {
                 validated_bus.publish_validated_root_persisted(event);
@@ -784,7 +843,7 @@ impl NeoSystem {
             *weak_guard = Arc::downgrade(&system);
         }
 
-        if let Some(handlers) = &system.state_commit_handlers {
+        if !pending_import && let Some(handlers) = &system.state_commit_handlers {
             handlers
                 .recover_from_storage()
                 .map_err(|e| CoreError::invalid_operation(&e.message))?;

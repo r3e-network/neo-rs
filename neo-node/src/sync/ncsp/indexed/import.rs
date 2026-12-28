@@ -6,7 +6,7 @@ use crate::sync::ncsp::{
     format::EpochRootAnchor,
     history::flush_indexes,
     state_snapshot::{
-        bootstrap::{finish_import, prepare_import, rollback_incomplete_ncsp_import},
+        bootstrap::{prepare_import, rollback_incomplete_ncsp_import},
         live_state::{collect_state_entries, compute_state_root},
         trusted_root::trusted_state_root_from_env,
     },
@@ -340,7 +340,7 @@ fn restore(
             .map_err(anyhow::Error::msg)?;
         flush_indexes(system)?;
         target.reload(&tip, &mut history)?;
-        finish_import(primary, Some(&history))?;
+        crate::sync::ncsp::history::publish(system, &history)?;
         Ok((history, tip_witness_verified))
     })();
     if result.is_err() && has_incomplete_ncsp_import(&target.primary) {

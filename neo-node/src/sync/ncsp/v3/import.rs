@@ -34,8 +34,8 @@ use crate::sync::ncsp::format::{
     TAG_SECTION6_TOKEN_HINTS_FRAME, TAG_SECTION7_TAIL_BLOCKS_FRAME, read_manifest,
 };
 use crate::sync::ncsp::state_snapshot::bootstrap::{
-    apply_cutoff_import, finish_import, has_incomplete_ncsp_import,
-    rollback_incomplete_ncsp_import, verify_next_block, verify_window,
+    apply_cutoff_import, has_incomplete_ncsp_import, rollback_incomplete_ncsp_import,
+    verify_next_block, verify_window,
 };
 use crate::sync::ncsp::state_snapshot::constants::PIPELINE_SHUTDOWN;
 use crate::sync::ncsp::state_snapshot::live_state::{collect_state_entries, compute_state_root};
@@ -559,7 +559,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             layout.version(),
             &hints_report,
         )?;
-        finish_import(&system.store(), Some(&history))?;
+        crate::sync::ncsp::history::publish(system, &history)?;
         Ok(counts)
     });
     let (tail_empty_blocks, tail_tx_blocks, tip_witness_verified) = match import_result {

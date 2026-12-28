@@ -23,7 +23,7 @@ use neo_storage::persistence::{
     PersistenceDataCache, StoreCache, store::Store, store_snapshot::clear_store_for_recovery,
 };
 use neo_storage::{StorageItem, StorageKey};
-use neo_system::NeoSystem;
+use neo_system::{NeoSystem, snapshot_history::ncsp_import_sentinel_key};
 use neo_vm::VmState;
 use std::io::Read;
 use std::sync::Arc;
@@ -195,10 +195,6 @@ pub(in crate::sync::ncsp) fn verify_window(
         bail!("NCSP v3 cutoff block does not match manifest cutoff_header");
     }
     Ok(())
-}
-
-fn ncsp_import_sentinel_key() -> StorageKey {
-    StorageKey::create(STATE_SERVICE_ID, PREFIX_NCSP_IMPORT_IN_PROGRESS)
 }
 
 pub(crate) fn has_incomplete_ncsp_import(store: &Arc<dyn Store>) -> bool {

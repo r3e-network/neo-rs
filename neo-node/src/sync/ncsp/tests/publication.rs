@@ -232,3 +232,56 @@ async fn final_flush_error_does_not_announce_completion() {
     dst.shutdown().await.unwrap();
     src.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn ncsp_publication_applies_unknown_hardfork_at_the_restored_height() {
+    use neo_execution::PolicyContract;
+    use neo_storage::persistence::StoreCache;
+    use neo_system::snapshot_history::{SnapshotHistory, ncsp_import_sentinel_key};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gate.ncsp");
+    let (source, settings) = package(&path);
+    let target = make_test_system(settings);
+    assert_eq!(import_ncsp_file(&target, &path).unwrap().final_height, 60);
+    let receipt = SnapshotHistory::read(&target.try_read_snapshot().unwrap())
+        .unwrap()
+        .unwrap();
+    let schedule = StorageKey::new(
+        PolicyContract::ID,
+        [
+            vec![PolicyContract::PREFIX_HARDFORK],
+            b"HF_Future_Test".to_vec(),
+        ]
+        .concat(),
+    );
+    // Exercise the publication barrier with synthetic policy heights. No
+    // mutated row is presented to the package verifier as authenticated.
+    for (activation, allowed) in [(61u8, true), (60, false), (59, false)] {
+        let mut writer = StoreCache::new_from_store(target.store(), false);
+        writer.delete(SnapshotHistory::key());
+        writer.update(ncsp_import_sentinel_key(), StorageItem::from_bytes(vec![1]));
+        writer.update(schedule.clone(), StorageItem::from_bytes(vec![activation]));
+        writer.try_commit().unwrap();
+        drop(writer);
+        let result = crate::sync::ncsp::history::publish(&target, &receipt);
+        if allowed {
+            result.unwrap();
+        } else {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported on-chain hardfork"),
+                "{err:#}"
+            );
+        }
+        assert_eq!(has_incomplete_ncsp_import(&target.store()), !allowed);
+        assert_eq!(
+            SnapshotHistory::read(&target.try_read_snapshot().unwrap())
+                .unwrap()
+                .is_some(),
+            allowed
+        );
+    }
+    target.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}

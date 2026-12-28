@@ -206,7 +206,33 @@ impl StateRootStore {
         let local_index = recover_progress(&store_cache, PREFIX_LOCAL_ROOT_INDEX, false)?;
         let validated_index = recover_progress(&store_cache, PREFIX_VALIDATED_ROOT_INDEX, true)?;
 
-        Ok(Self {
+        Ok(Self::with_progress(
+            store,
+            store_cache,
+            settings,
+            local_index,
+            validated_index,
+        ))
+    }
+
+    /// A rejected or interrupted restore has no publishable heights. Its
+    /// importer explicitly reloads both cursors after verification or rollback.
+    pub(crate) fn pending_import(
+        store: Arc<dyn Store>,
+        store_cache: Arc<StoreCache>,
+        settings: Arc<ProtocolSettings>,
+    ) -> Self {
+        Self::with_progress(store, store_cache, settings, None, None)
+    }
+
+    fn with_progress(
+        store: Arc<dyn Store>,
+        store_cache: Arc<StoreCache>,
+        settings: Arc<ProtocolSettings>,
+        local_index: Option<u32>,
+        validated_index: Option<u32>,
+    ) -> Self {
+        Self {
             store,
             store_cache,
             settings,
@@ -215,7 +241,7 @@ impl StateRootStore {
             reference_root_fetcher: Mutex::new(None),
             validated_root_sink: Mutex::new(None),
             write_lock: Mutex::new(StagedLocalRoots::default()),
-        })
+        }
     }
 
     fn accept_local_root(&self, state_root: &StateRoot) -> bool {

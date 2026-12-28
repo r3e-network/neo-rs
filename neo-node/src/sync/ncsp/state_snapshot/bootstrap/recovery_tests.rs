@@ -2,6 +2,9 @@ use super::*;
 use neo_rpc_server::application_logs::{ApplicationLogsService, ApplicationLogsSettings};
 use neo_storage::persistence::providers::MemoryStore;
 
+#[cfg(feature = "mdbx")]
+mod cold;
+
 fn logs(system: &NeoSystem, store: Arc<dyn Store>, height: u32) -> Arc<ApplicationLogsService> {
     let logs = Arc::new(ApplicationLogsService::new(
         ApplicationLogsSettings {

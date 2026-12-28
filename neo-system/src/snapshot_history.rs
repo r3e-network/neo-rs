@@ -11,6 +11,19 @@ use std::collections::BTreeMap;
 /// NCSP metadata shares the non-contract namespace with the traceable floor.
 const PREFIX_SNAPSHOT_HISTORY: u8 = 0xf8;
 
+/// A non-contract record held until both the checkpoint and all attached
+/// indexes have been verified and flushed. It is never part of a package.
+pub const PREFIX_NCSP_IMPORT_IN_PROGRESS: u8 = 0xfd;
+
+/// Read this key before attempting to hydrate a potentially partial ledger.
+#[must_use]
+pub fn ncsp_import_sentinel_key() -> StorageKey {
+    StorageKey::create(
+        neo_execution::stateless::STATE_ROOT_STORAGE_ID,
+        PREFIX_NCSP_IMPORT_IN_PROGRESS,
+    )
+}
+
 /// Index capabilities at the point where the snapshot was accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

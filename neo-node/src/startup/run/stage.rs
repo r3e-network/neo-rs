@@ -72,8 +72,14 @@ pub(crate) async fn run(args: &StageArgs) -> Result<()> {
         false,
         true,
     )?;
-    let system =
-        bootstrap::open_neo_system(&node, &settings, provider, node.storage_path(), Some(state))?;
+    let system = bootstrap::open_neo_system(
+        &node,
+        true,
+        &settings,
+        provider,
+        node.storage_path(),
+        Some(state),
+    )?;
     let result = restore(&node, &system, checked);
     let closed = shut_down(system, "after ncsp stage").await;
     let report = result?;
