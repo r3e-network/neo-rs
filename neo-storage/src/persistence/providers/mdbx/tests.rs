@@ -131,6 +131,92 @@ fn mdbx_equal_bulk_keys_keep_the_last_value_on_both_raw_paths() {
 }
 
 #[test]
+fn mdbx_tracked_key_boundaries_match_serialized_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MdbxStore::open(&test_config(dir.path())).unwrap();
+    // Short raw keys, bare contract IDs and both sides of the stack buffer limit.
+    let keys: Vec<_> = [1, 2, 3, 4, 5, 127, 128, 129]
+        .into_iter()
+        .map(|len| {
+            let bytes = vec![len as u8; len];
+            let key = StorageKey::from_bytes(&bytes);
+            key.with_serialized_bytes(|raw| {
+                assert_eq!(key.length(), raw.len());
+                assert_eq!(raw, bytes.as_slice());
+            });
+            (key, bytes)
+        })
+        .collect();
+    let mut tracked: Vec<_> = keys
+        .iter()
+        .rev()
+        .map(|(key, bytes)| (key, Some(bytes.as_slice())))
+        .collect();
+    store
+        .commit_tracked_entries(&mut tracked, None)
+        .unwrap()
+        .unwrap();
+    let view = store.snapshot();
+    for (_, bytes) in &keys {
+        assert_eq!(view.try_get(bytes).as_ref(), Some(bytes));
+    }
+}
+
+#[test]
+fn mdbx_mixed_bulk_commit_preserves_write_precedence_and_deletes() {
+    use super::store::BULK_WRITE_ROWS;
+    use crate::persistence::data_cache::RawWriteArena;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = MdbxStore::open(&test_config(dir.path())).unwrap();
+    let key = |i: u32| StorageKey::from_prefix_and_suffix(i32::MIN, 0xf1, &i.to_be_bytes());
+    let [removed, restored, raw, owned, singleton] = [u32::MAX, u32::MAX - 1, 0, 1, 2].map(key);
+    let mut seed = [(&removed, Some(b"old".as_slice()))];
+    store
+        .commit_tracked_entries(&mut seed, None)
+        .unwrap()
+        .unwrap();
+    let before = store.snapshot();
+
+    let mut tracked = [
+        (&removed, Some(b"first".as_slice())),
+        (&restored, None),
+        (&removed, None),
+        (&restored, Some(b"".as_slice())),
+        (&raw, None),
+        (&owned, Some(b"tracked".as_slice())),
+        (&singleton, Some(b"tracked".as_slice())),
+    ];
+    let mut arena = RawWriteArena::new();
+    for i in (0..BULK_WRITE_ROWS as u32).rev() {
+        arena.push(&key(i).to_array(), b"arena");
+    }
+    arena.push(&raw.to_array(), &[]);
+    let owned_puts = [
+        (owned.to_array(), vec![1]),
+        (singleton.to_array(), vec![1]),
+        (owned.to_array(), vec![2]),
+    ];
+    let singletons = [
+        (singleton.to_array(), vec![3]),
+        (singleton.to_array(), vec![4]),
+    ];
+    store
+        .commit_tracked_and_raw_arena(&mut tracked, &arena, &owned_puts, &singletons, None)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(before.try_get(&removed.to_array()), Some(b"old".to_vec()));
+    let view = store.snapshot();
+    assert_eq!(view.try_get(&removed.to_array()), None);
+    assert_eq!(view.try_get(&restored.to_array()), Some(vec![]));
+    assert_eq!(view.try_get(&raw.to_array()), Some(vec![]));
+    assert_eq!(view.try_get(&owned.to_array()), Some(vec![2]));
+    assert_eq!(view.try_get(&singleton.to_array()), Some(vec![4]));
+    assert_eq!(view.try_get(&key(3).to_array()), Some(b"arena".to_vec()));
+}
+
+#[test]
 fn hybrid_keeps_tiny_ledger_values_inline_and_reopens_old_references() {
     use crate::persistence::providers::static_file::StaticFileRef;
 

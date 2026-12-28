@@ -68,26 +68,24 @@ pub(crate) struct CommitScratch {
     key_arena: Vec<u8>,
     val_buf: Vec<u8>,
     cold_indices: Vec<usize>,
-    spans: Vec<TrackedSpan>,
 }
 
-#[derive(Clone, Copy)]
-enum SpanKeySource {
-    KeyArena { offset: usize, len: usize },
-    DirectSlice { ptr: *const u8, len: usize },
-}
+type CommitMutations<'a> = smallvec::SmallVec<[(&'a [u8], Option<&'a [u8]>); 64]>;
 
-#[derive(Clone, Copy)]
-struct TrackedSpan {
-    key: SpanKeySource,
-    value_len: usize,
-    value_ptr: Option<*const u8>,
+/// Preserve insertion order for equal logical keys, keeping the last operation
+/// (including a delete or an empty value) before assigning cold-file indices.
+fn sort_and_coalesce(mutations: &mut CommitMutations<'_>) {
+    // Logical byte order also sorts LedgerHashIdx's big-endian heights in
+    // the integer order required by its physical MDBX table.
+    mutations.sort_by(|a, b| a.0.cmp(b.0));
+    mutations.dedup_by(|later, earlier| {
+        if later.0 != earlier.0 {
+            return false;
+        }
+        earlier.1 = later.1;
+        true
+    });
 }
-
-// SAFETY: Pointers inside `TrackedSpan` borrow `&[u8]` slices valid only during the
-// synchronous call frame of `commit_tracked_and_raw_sources_impl`, cleared immediately
-// after building `mutations` before any I/O or return.
-unsafe impl Send for TrackedSpan {}
 
 /// Hybrid tiered [`Store`] combining an `MDBX` B+Tree index/hot-state tier with
 /// an append-only [`StaticFileStore`] cold payload tier.
@@ -610,96 +608,34 @@ impl MdbxStore {
             key_arena,
             val_buf,
             cold_indices,
-            spans,
         } = &mut *scratch;
+
+        // Finish growing the arena before borrowing any of its keys. Raw rows
+        // already have serialized keys and can be borrowed directly in place.
         key_arena.clear();
-        spans.clear();
-        spans.reserve(total_len);
-
-        // Push in canonical last-write-wins order:
-        // tracked entries -> bulk raw arena -> owned raw puts -> singleton puts.
-        // Rust's `slice::sort_by` is stable so duplicate keys preserve this order.
-        for (key, value) in entries.iter() {
-            let offset = key_arena.len();
-            key.with_serialized_bytes(|raw| key_arena.extend_from_slice(raw));
-            let len = key_arena.len() - offset;
-            spans.push(TrackedSpan {
-                key: SpanKeySource::KeyArena { offset, len },
-                value_len: value.map_or(0, <[u8]>::len),
-                value_ptr: value.map(<[u8]>::as_ptr),
+        for (key, _) in entries.iter() {
+            key.with_serialized_bytes(|raw| {
+                debug_assert_eq!(raw.len(), key.length());
+                key_arena.extend_from_slice(raw);
             });
         }
 
+        // Precedence: tracked -> bulk arena -> owned -> singleton.
+        let mut mutations = CommitMutations::with_capacity(total_len);
+        let mut remaining = key_arena.as_slice();
+        for &(key, value) in entries.iter() {
+            let (raw, rest) = remaining.split_at(key.length());
+            mutations.push((raw, value));
+            remaining = rest;
+        }
+        debug_assert!(remaining.is_empty());
         if let Some(arena) = raw_arena {
-            for (k, v) in arena.iter() {
-                spans.push(TrackedSpan {
-                    key: SpanKeySource::DirectSlice {
-                        ptr: k.as_ptr(),
-                        len: k.len(),
-                    },
-                    value_len: v.len(),
-                    value_ptr: Some(v.as_ptr()),
-                });
-            }
+            mutations.extend(arena.iter().map(|(k, v)| (k, Some(v))));
         }
-
-        for (k, v) in owned_puts.iter().chain(singletons.iter()) {
-            spans.push(TrackedSpan {
-                key: SpanKeySource::DirectSlice {
-                    ptr: k.as_ptr(),
-                    len: k.len(),
-                },
-                value_len: v.len(),
-                value_ptr: Some(v.as_ptr()),
-            });
+        for (k, v) in owned_puts.iter().chain(singletons) {
+            mutations.push((k.as_slice(), Some(v.as_slice())));
         }
-
-        let span_key = |span: &TrackedSpan| -> &[u8] {
-            match span.key {
-                SpanKeySource::KeyArena { offset, len } => &key_arena[offset..offset + len],
-                SpanKeySource::DirectSlice { ptr, len } => {
-                    if len == 0 {
-                        &[]
-                    } else {
-                        // SAFETY: `raw_arena`, `owned_puts`, and `singletons` remain
-                        // immutably borrowed for the entire duration of this function.
-                        unsafe { std::slice::from_raw_parts(ptr, len) }
-                    }
-                }
-            }
-        };
-
-        // Logical keys already sort in exact physical MDBX order within every table:
-        // `State`, `Ledger`, `Mpt`, and `Other` store logical bytes directly, and
-        // `LedgerHashIdx` encodes its 4-byte height big-endian at bytes `5..9`,
-        // so plain lexicographic order sorts `LedgerHashIdx` heights strictly ascending.
-        spans.sort_by(|lhs, rhs| span_key(lhs).cmp(span_key(rhs)));
-
-        let mut mutations: smallvec::SmallVec<[(&[u8], Option<&[u8]>); 64]> =
-            smallvec::SmallVec::with_capacity(spans.len());
-        for span in spans.iter() {
-            let key_slice = span_key(span);
-            let val_opt = span.value_ptr.map(|ptr| {
-                if span.value_len == 0 {
-                    &[][..]
-                } else {
-                    // SAFETY: Every pointer originates from `&[u8]` inside `entries`,
-                    // `raw_arena`, `owned_puts`, or `singletons` alive for this frame.
-                    unsafe { std::slice::from_raw_parts(ptr, span.value_len) }
-                }
-            });
-            if let Some((last_key, last_val)) = mutations.last_mut()
-                && *last_key == key_slice
-            {
-                *last_val = val_opt;
-            } else {
-                mutations.push((key_slice, val_opt));
-            }
-        }
-        // Clear raw pointers immediately before any fallible I/O so `scratch.spans`
-        // can never retain stale pointers across calls.
-        spans.clear();
-
+        sort_and_coalesce(&mut mutations);
         self.commit_sorted_mutations_locked(cold_indices, val_buf, &mutations, false, profiler)
     }
 
@@ -721,73 +657,14 @@ impl MdbxStore {
         let CommitScratch {
             val_buf,
             cold_indices,
-            spans,
             ..
         } = &mut *scratch;
-        spans.clear();
-        spans.reserve(total_len);
 
-        // Push deletes first, then puts: stable sort preserves last-write-wins so a
-        // put overrides a delete for the same key (e.g., PathTrie recreated path).
-        for key in deletes {
-            spans.push(TrackedSpan {
-                key: SpanKeySource::DirectSlice {
-                    ptr: key.as_ptr(),
-                    len: key.len(),
-                },
-                value_len: 0,
-                value_ptr: None,
-            });
-        }
-        for (k, v) in puts.iter() {
-            spans.push(TrackedSpan {
-                key: SpanKeySource::DirectSlice {
-                    ptr: k.as_ptr(),
-                    len: k.len(),
-                },
-                value_len: v.len(),
-                value_ptr: Some(v.as_ptr()),
-            });
-        }
-
-        let span_key = |span: &TrackedSpan| -> &[u8] {
-            match span.key {
-                SpanKeySource::DirectSlice { ptr, len } => {
-                    if len == 0 {
-                        &[]
-                    } else {
-                        // SAFETY: `puts` and `deletes` remain immutably borrowed for this frame.
-                        unsafe { std::slice::from_raw_parts(ptr, len) }
-                    }
-                }
-                SpanKeySource::KeyArena { .. } => unreachable!("only DirectSlice spans pushed"),
-            }
-        };
-
-        spans.sort_by(|lhs, rhs| span_key(lhs).cmp(span_key(rhs)));
-
-        let mut mutations: smallvec::SmallVec<[(&[u8], Option<&[u8]>); 64]> =
-            smallvec::SmallVec::with_capacity(spans.len());
-        for span in spans.iter() {
-            let key_slice = span_key(span);
-            let val_opt = span.value_ptr.map(|ptr| {
-                if span.value_len == 0 {
-                    &[][..]
-                } else {
-                    // SAFETY: Every pointer originates from `&[u8]` inside `puts` alive for this frame.
-                    unsafe { std::slice::from_raw_parts(ptr, span.value_len) }
-                }
-            });
-            if let Some((last_key, last_val)) = mutations.last_mut()
-                && *last_key == key_slice
-            {
-                *last_val = val_opt;
-            } else {
-                mutations.push((key_slice, val_opt));
-            }
-        }
-        spans.clear();
-
+        // Recreating a deleted path in the same batch must keep the new value.
+        let mut mutations = CommitMutations::with_capacity(total_len);
+        mutations.extend(deletes.iter().map(|k| (k.as_slice(), None)));
+        mutations.extend(puts.iter().map(|(k, v)| (k, Some(v))));
+        sort_and_coalesce(&mut mutations);
         self.commit_sorted_mutations_locked(cold_indices, val_buf, &mutations, false, profiler)
     }
 }
