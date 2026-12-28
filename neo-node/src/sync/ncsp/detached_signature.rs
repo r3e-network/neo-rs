@@ -117,6 +117,10 @@ fn verify_domain_digest(
 
 fn sha256_file(path: &Path) -> Result<[u8; 32]> {
     let file = File::open(path).with_context(|| format!("open {} for SHA-256", path.display()))?;
+    sha256_reader(file)
+}
+
+fn sha256_reader(file: impl Read) -> Result<[u8; 32]> {
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut hasher = Sha256Hasher::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -136,10 +140,22 @@ pub(crate) fn verify_ncsp_file_pqc_signature(
     sig_path: &Path,
     pinned_pubkey: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
 ) -> Result<()> {
+    let file = File::open(ncsp_path).with_context(|| format!("open {}", ncsp_path.display()))?;
+    verify_open_package(&file, sig_path, pinned_pubkey).map(|_| ())
+}
+
+/// Return the authenticated digest and leave the caller in control of the
+/// same open file, so importing it never requires a second path lookup.
+pub(super) fn verify_open_package(
+    file: &File,
+    sig_path: &Path,
+    pinned_pubkey: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
+) -> Result<[u8; 32]> {
     let raw_sig = std::fs::read(sig_path)
         .with_context(|| format!("read NCSP ML-DSA-65 signature {}", sig_path.display()))?;
-    let digest = sha256_file(ncsp_path)?;
-    verify_domain_digest(FILE_DOMAIN, &digest, &raw_sig, pinned_pubkey)
+    let digest = sha256_reader(file)?;
+    verify_domain_digest(FILE_DOMAIN, &digest, &raw_sig, pinned_pubkey)?;
+    Ok(digest)
 }
 
 /// Signs `ncsp_path` and writes the detached `NMS1` envelope to `sig_path`.

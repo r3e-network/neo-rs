@@ -24,5 +24,6 @@ pub(crate) use export::export_ncsp_v3;
 pub(crate) use hints::{TokenHintStandard, TokenHolderHint};
 #[cfg(test)]
 pub(crate) use import::ImportNcspSummary;
+pub(in crate::sync) use import::import_downloaded_ncsp;
 pub(crate) use import::import_ncsp_v3;
 pub(crate) use options::ExportNcspV3Options;

@@ -28,14 +28,18 @@ impl NcspFileHeader {
         buf
     }
 
-    pub(crate) fn decode(buf: &[u8; NCSP_HEADER_SIZE]) -> Result<Self> {
+    pub(super) fn decode(
+        buf: &[u8; NCSP_HEADER_SIZE],
+        layout: super::ImportLayout,
+    ) -> Result<Self> {
         if buf[0..4] != NCSP_MAGIC {
             bail!("invalid NCSP magic bytes (expected 'NCSP')");
         }
         let version = buf[4];
-        if version != NCSP_VERSION_V3 {
+        if version != layout.version() {
             bail!(
-                "unsupported NCSP version {version} (expected NCSP v{NCSP_VERSION_V3}; legacy v1/v2 packages are no longer supported)"
+                "unsupported NCSP version {version} (expected NCSP v{} for this source)",
+                layout.version()
             );
         }
         let flags = buf[5];

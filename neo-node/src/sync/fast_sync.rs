@@ -47,6 +47,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tracing::{info, warn};
 
 use crate::config::FastSyncSection;
+use crate::sync::ncsp::ImportLayout;
 
 mod catalog_source;
 pub(crate) use catalog_source::{effective_fast_sync_url, url_selects_ngd_package};
@@ -396,6 +397,36 @@ fn fast_sync_requires_ncsp_pqc_sig(version: u8, env_pqc_pin: bool, is_test: bool
     env_pqc_pin || (!is_test && version == 3)
 }
 
+/// The signed catalog still publishes one single-height checkpoint from before
+/// v3. Keep every explicit source and every future object on the v3-only path.
+/// The importer independently verifies the original bytes, signer and anchors.
+fn catalog_layout(
+    settings: &FastSyncSection,
+    network: u32,
+    catalog_url: &str,
+    package: &NgdPackage,
+) -> ImportLayout {
+    if network == MAINNET_MAGIC
+        && settings.url.as_deref().is_none_or(|s| s.trim().is_empty())
+        && settings
+            .source_url
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && catalog_url == catalog_source::NCSP_MAINNET_CATALOG_URL
+        && package.start == 0
+        && package.end == ImportLayout::CUTOFF_HEIGHT
+        && package.path
+            == "https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev/mainnet/mainnet-15929943.ncsp"
+        && package
+            .sha256
+            .eq_ignore_ascii_case(ImportLayout::CUTOFF_SHA256)
+    {
+        ImportLayout::Mainnet15929943
+    } else {
+        ImportLayout::V3
+    }
+}
+
 /// Rejects fast-sync bootstrap of a full-chain `.ncsp` package (`start == 0`)
 /// when the local store already has blocks above genesis, preventing accidental
 /// store wipes of a lagging chain.
@@ -435,7 +466,7 @@ pub(crate) async fn run_ngd_fast_sync(
     fs::create_dir_all(&cache_dir)
         .with_context(|| format!("fast sync: failed to create {}", cache_dir.display()))?;
 
-    let (download_url, package_path, expected_md5) = match target {
+    let (download_url, package_path, expected_md5, layout) = match target {
         DownloadTarget::Catalog { catalog_url } => {
             let network_key = ngd_network_key(network)?;
             let catalog = fetch_catalog(&catalog_url)
@@ -485,6 +516,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 package.path.clone(),
                 dest,
                 Some(package.preferred_checksum()),
+                catalog_layout(settings, network, &catalog_url, package),
             )
         }
         DownloadTarget::DirectPackage {
@@ -500,7 +532,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 "fast sync: using custom package download URL"
             );
             let dest = cache_dir.join(file_name);
-            (url, dest, expected_md5)
+            (url, dest, expected_md5, ImportLayout::V3)
         }
     };
 
@@ -512,7 +544,7 @@ pub(crate) async fn run_ngd_fast_sync(
         package = %package_path.display(),
         "fast sync: streaming package directly into accelerated importer"
     );
-    if crate::sync::ncsp::is_ncsp_file(&package_path)? {
+    if layout == ImportLayout::Mainnet15929943 || crate::sync::ncsp::is_ncsp_file(&package_path)? {
         let mut sig_path = package_path.as_os_str().to_os_string();
         sig_path.push(".sig");
         let sig_path = PathBuf::from(sig_path);
@@ -522,10 +554,11 @@ pub(crate) async fn run_ngd_fast_sync(
             .ok()
             .flatten()
             .unwrap_or(0);
-        if version != 3 {
+        if version != layout.version() {
             bail!(
-                "fast sync: unsupported NCSP version {version} in '{}' (only NCSP v3 is supported)",
-                package_path.display()
+                "fast sync: unsupported NCSP version {version} in '{}' (expected v{} for this source)",
+                package_path.display(),
+                layout.version()
             );
         }
         let incomplete_ncsp = crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
@@ -536,7 +569,8 @@ pub(crate) async fn run_ngd_fast_sync(
                 system.current_block_index()
             );
         }
-        let require_pqc_sig = fast_sync_requires_ncsp_pqc_sig(version, env_pqc_pin, cfg!(test));
+        let require_pqc_sig = layout == ImportLayout::Mainnet15929943
+            || fast_sync_requires_ncsp_pqc_sig(version, env_pqc_pin, cfg!(test));
         if !require_pqc_sig && expected_md5.is_some() {
             warn!(
                 target: "neo::fast_sync",
@@ -562,7 +596,7 @@ pub(crate) async fn run_ngd_fast_sync(
             fs::write(&sig_path, &sig_bytes)
                 .with_context(|| format!("write NCSP package signature {}", sig_path.display()))?;
         }
-        let summary = crate::sync::ncsp::import_ncsp_file(system, &package_path)
+        let summary = crate::sync::ncsp::import_downloaded_ncsp(system, &package_path, layout)
             .context("fast sync: failed to verify and import the NCSP package")?;
         if !settings.keep_package {
             let _ = fs::remove_file(&sig_path);
@@ -575,7 +609,7 @@ pub(crate) async fn run_ngd_fast_sync(
             epoch_roots_verified = summary.epoch_roots_verified,
             tip_witness_verified = summary.tip_witness_verified,
             elapsed_secs = summary.elapsed_secs,
-            "fast sync: NCSP v3 import complete"
+            "fast sync: NCSP v{version} import complete"
         );
     } else {
         if temp_state_verifier && let Some(handlers) = system.state_commit_handlers() {

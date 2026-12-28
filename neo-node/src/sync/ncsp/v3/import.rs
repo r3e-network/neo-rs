@@ -28,8 +28,8 @@ use super::hints::{TokenHolderHint, decode_token_hints, verify_and_seed_token_hi
 use super::tail_blocks::decode_tail_blocks;
 use crate::sync::import_acc::parallel_replay::ParallelReplayCoordinator;
 use crate::sync::ncsp::format::{
-    EpochRootAnchor, TAG_SECTION4_STATE_FRAME, TAG_SECTION5_ANCHOR_FRAME,
-    TAG_SECTION6_TOKEN_HINTS_FRAME, TAG_SECTION7_TAIL_BLOCKS_FRAME, read_v3_manifest,
+    EpochRootAnchor, ImportLayout, TAG_SECTION4_STATE_FRAME, TAG_SECTION5_ANCHOR_FRAME,
+    TAG_SECTION6_TOKEN_HINTS_FRAME, TAG_SECTION7_TAIL_BLOCKS_FRAME, read_manifest,
 };
 use crate::sync::ncsp::state_snapshot::bootstrap::{
     apply_cutoff_import, clear_ncsp_import_in_progress, has_incomplete_ncsp_import,
@@ -54,7 +54,7 @@ use neo_system::state_service::commit_handlers::{
 };
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Seek};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -79,6 +79,14 @@ pub(crate) struct ImportNcspSummary {
 
 /// Imports a verifiable stateful `NCSP v3` package into `system`.
 pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
+    import_downloaded_ncsp(system, path, ImportLayout::V3)
+}
+
+pub(in crate::sync) fn import_downloaded_ncsp(
+    system: &Arc<NeoSystem>,
+    path: &Path,
+    layout: ImportLayout,
+) -> Result<ImportNcspSummary> {
     let started = Instant::now();
     let local_height = system.current_block_index();
     if local_height > 0 && !crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
@@ -89,29 +97,42 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
     }
 
     // 1. Package-level ML-DSA-65 detached signature check.
-    let mut pqc_sig_verified = false;
-    let pinned_pk = if cfg!(test) {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let pinned_pk = if cfg!(test) && layout == ImportLayout::V3 {
         crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?
     } else {
         Some(crate::sync::ncsp::published_trust::import_verifying_pubkey()?)
     };
     if let Some(pinned_pk) = pinned_pk {
+        if layout == ImportLayout::Mainnet15929943
+            && (file.metadata()?.len() != ImportLayout::CUTOFF_BYTES
+                || pinned_pk != crate::sync::ncsp::published_trust::published_ml_dsa_pubkey()?)
+        {
+            bail!("published MainNet cutoff requires the original length and publisher key");
+        }
         let mut sig_path = path.as_os_str().to_os_string();
         sig_path.push(".sig");
-        crate::sync::ncsp::detached_signature::verify_ncsp_file_pqc_signature(
-            path,
+        let digest = crate::sync::ncsp::detached_signature::verify_open_package(
+            &file,
             Path::new(&sig_path),
             &pinned_pk,
         )?;
-        pqc_sig_verified = true;
-    }
-    if !cfg!(test) && !pqc_sig_verified {
-        bail!("NCSP v3 import requires a verified ML-DSA-65 package signature");
+        if layout == ImportLayout::Mainnet15929943
+            && neo_cryptography::Hex::encode(digest) != ImportLayout::CUTOFF_SHA256
+        {
+            bail!("published MainNet cutoff does not match the pinned SHA-256");
+        }
+        file.rewind().context("rewind verified NCSP package")?;
+        if layout == ImportLayout::Mainnet15929943 {
+            info!(
+                height = ImportLayout::CUTOFF_HEIGHT,
+                "verified pinned MainNet NCSP v2 checkpoint; importing without hints or tail"
+            );
+        }
     }
 
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut reader = BufReader::with_capacity(8 * 1024 * 1024, file);
-    let (_hdr, manifest) = read_v3_manifest(&mut reader)?;
+    let (_hdr, manifest) = read_manifest(&mut reader, layout)?;
     let settings = system.settings().clone();
     if manifest.network_magic != settings.network {
         bail!(
@@ -159,6 +180,9 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
     // Each section is consumed in order. The next frame may be decompressed
     // while its predecessor is being checked, before any store mutation.
     for_each_frame(reader, |frame_tag, kind, raw| {
+        if layout == ImportLayout::Mainnet15929943 && frame_tag > TAG_SECTION5_ANCHOR_FRAME {
+            bail!("unexpected section after the published MainNet cutoff");
+        }
         match frame_tag {
             TAG_SECTION4_STATE_FRAME => {
                 let decoded = decode_kv_records(&raw, prev_key.as_deref())?;
@@ -303,7 +327,7 @@ pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
                 tip_height = manifest.tip_height,
                 anchor_window_start = manifest.anchor_window_start,
                 elapsed_secs = started.elapsed().as_secs_f64(),
-                "completed verifiable NCSP v3 state snapshot import"
+                "completed verifiable NCSP v{} state snapshot import", layout.version()
             );
             return Ok(ImportNcspSummary {
                 start_height: 0,

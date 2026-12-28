@@ -21,6 +21,70 @@ use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
+#[test]
+fn only_the_default_mainnet_catalog_can_select_the_published_cutoff() {
+    use super::{ImportLayout, NgdPackage, catalog_layout, catalog_source};
+    let url = catalog_source::NCSP_MAINNET_CATALOG_URL;
+    let package = NgdPackage {
+        path: "https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev/mainnet/mainnet-15929943.ncsp"
+            .into(),
+        sha256: "a6d0262e7c3fd3a2915788015589b8cb00d9506c8b3e818033c2b9ffa674facf".into(),
+        end: 15_929_943,
+        ..Default::default()
+    };
+    let settings = FastSyncSection::default();
+    let layout = |p: &NgdPackage| catalog_layout(&settings, MAINNET_MAGIC, url, p);
+    assert_eq!(layout(&package), ImportLayout::Mainnet15929943);
+    for source in [
+        FastSyncSection {
+            url: Some(url.into()),
+            ..Default::default()
+        },
+        FastSyncSection {
+            source_url: Some(url.into()),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            catalog_layout(&source, MAINNET_MAGIC, url, &package),
+            ImportLayout::V3
+        );
+    }
+    assert_eq!(
+        catalog_layout(&settings, TESTNET_MAGIC, url, &package),
+        ImportLayout::V3
+    );
+    assert_eq!(
+        catalog_layout(
+            &settings,
+            MAINNET_MAGIC,
+            "https://other.example/config.json",
+            &package
+        ),
+        ImportLayout::V3
+    );
+    for other in [
+        NgdPackage {
+            start: 1,
+            ..package.clone()
+        },
+        NgdPackage {
+            end: package.end + 1,
+            ..package.clone()
+        },
+        NgdPackage {
+            sha256: "0".repeat(64),
+            ..package.clone()
+        },
+        NgdPackage {
+            path: format!("{}?other", package.path),
+            ..package.clone()
+        },
+    ] {
+        assert_eq!(layout(&other), ImportLayout::V3);
+    }
+}
+
 /// A minimal HTTP server speaking just enough of the protocol for the download
 /// tests: GET, open (`bytes=N-`) and closed (`bytes=N-M`) `Range`, then
 /// 200/206/416 with `Content-Length` and `Content-Range`.

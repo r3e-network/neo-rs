@@ -27,12 +27,14 @@ mod window_codec;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::sync) use format::ImportLayout;
 pub(crate) use format::{
     DEFAULT_ZSTD_LEVEL, is_ncsp_file, peek_ncsp_version, verify_ncsp_file_header,
 };
 pub(crate) use state_snapshot::{has_incomplete_ncsp_import, set_trusted_state_root};
 #[cfg(test)]
 pub(crate) use v3::ImportNcspSummary;
+pub(in crate::sync) use v3::import_downloaded_ncsp;
 pub(crate) use v3::{ExportNcspV3Options, export_ncsp_v3, import_ncsp_v3 as import_ncsp_file};
 #[cfg(test)]
 pub(crate) use v3::{TokenHintStandard, TokenHolderHint};

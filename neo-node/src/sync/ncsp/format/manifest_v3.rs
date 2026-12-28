@@ -1,5 +1,6 @@
 //! `NCSP v3` Section 1 manifest codec (verifiable stateful fast sync).
 
+use super::ImportLayout;
 use super::codec::read_uint256;
 use super::header::EpochRootAnchor;
 use anyhow::{Result, bail};
@@ -119,7 +120,7 @@ impl NcspV3Manifest {
         Ok(bw.into_bytes())
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(super) fn decode(bytes: &[u8], layout: ImportLayout) -> Result<Self> {
         let mut r = MemoryReader::new(bytes);
         let network_magic = r.read_u32()?;
         let genesis_hash = read_uint256(&mut r)?;
@@ -127,16 +128,36 @@ impl NcspV3Manifest {
         let cutoff_header = <Header as Serializable>::deserialize(&mut r)
             .map_err(|e| anyhow::anyhow!("deserialize cutoff_header: {e}"))?;
         let cutoff_state_root = Self::read_anchor(&mut r, "cutoff state-root")?;
-        let tip_height = r.read_u32()?;
-        let tip_header = <Header as Serializable>::deserialize(&mut r)
-            .map_err(|e| anyhow::anyhow!("deserialize tip_header: {e}"))?;
-        let tip_state_root = Self::read_anchor(&mut r, "tip state-root")?;
+        let (tip_height, tip_header, tip_state_root) = match layout {
+            ImportLayout::V3 => (
+                r.read_u32()?,
+                <Header as Serializable>::deserialize(&mut r)
+                    .map_err(|e| anyhow::anyhow!("deserialize tip_header: {e}"))?,
+                Self::read_anchor(&mut r, "tip state-root")?,
+            ),
+            // The pinned checkpoint has exactly one height, header and root.
+            // Project them into both roles without changing any signed bytes.
+            ImportLayout::Mainnet15929943 => {
+                if network_magic != neo_primitives::constants::MAINNET_MAGIC
+                    || cutoff_height != ImportLayout::CUTOFF_HEIGHT
+                {
+                    bail!("published NCSP cutoff network or height mismatch");
+                }
+                (
+                    cutoff_height,
+                    cutoff_header.clone(),
+                    cutoff_state_root.clone(),
+                )
+            }
+        };
         let anchor_window_start = r.read_u32()?;
         let window_prev_hash = read_uint256(&mut r)?;
         let total_cutoff_state_entries = r.read_u64()?;
         let total_cutoff_ledger_records = r.read_u64()?;
-        let total_token_holder_hints = r.read_u64()?;
-        let tail_block_count = r.read_u64()?;
+        let (total_token_holder_hints, tail_block_count) = match layout {
+            ImportLayout::V3 => (r.read_u64()?, r.read_u64()?),
+            ImportLayout::Mainnet15929943 => (0, 0),
+        };
         if r.position() != bytes.len() {
             bail!("trailing bytes in NCSP v3 manifest");
         }
@@ -228,5 +249,62 @@ impl NcspV3Manifest {
             total_token_holder_hints,
             tail_block_count,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
+
+    fn single_anchor(network: u32, height: u32, root_height: u32, count: u64) -> Vec<u8> {
+        let mut header = neo_protocol::payloads::Block::new().header;
+        header.set_index(height);
+        let mut w = BinaryWriter::new();
+        w.write_u32(network).unwrap();
+        w.write_bytes(&[5; 32]).unwrap();
+        w.write_u32(height).unwrap();
+        header.serialize(&mut w).unwrap();
+        let anchor = EpochRootAnchor {
+            height: root_height,
+            root_hash: UInt256::from([7; 32]),
+            witness: Some(Witness::new_with_scripts(vec![3], vec![4])),
+        };
+        NcspV3Manifest::write_anchor(&mut w, &anchor).unwrap();
+        w.write_u32(1).unwrap();
+        w.write_bytes(&[0; 32]).unwrap();
+        w.write_u64(count).unwrap();
+        w.write_u64(4).unwrap();
+        w.into_bytes()
+    }
+
+    #[test]
+    fn pinned_manifest_preserves_witness_and_reuses_v3_bounds() {
+        let h = ImportLayout::CUTOFF_HEIGHT;
+        let layout = ImportLayout::Mainnet15929943;
+        let mut raw = single_anchor(MAINNET_MAGIC, h, h, 3);
+        assert!(NcspV3Manifest::decode(&raw, ImportLayout::V3).is_err());
+        let m = NcspV3Manifest::decode(&raw, layout).unwrap();
+        assert_eq!(m.cutoff_height, h);
+        assert_eq!(m.tip_height, h);
+        assert_eq!(m.tip_header, m.cutoff_header);
+        assert_eq!(m.tip_state_root, m.cutoff_state_root);
+        assert!(m.tip_state_root.witness.is_some());
+        assert_eq!(
+            (m.total_cutoff_state_entries, m.total_cutoff_ledger_records),
+            (3, 4)
+        );
+        assert_eq!((m.total_token_holder_hints, m.tail_block_count), (0, 0));
+
+        raw.push(0);
+        for bad in [
+            raw,
+            single_anchor(TESTNET_MAGIC, h, h, 3),
+            single_anchor(MAINNET_MAGIC, h + 1, h + 1, 3),
+            single_anchor(MAINNET_MAGIC, h, h - 1, 3),
+            single_anchor(MAINNET_MAGIC, h, h, u64::MAX),
+        ] {
+            assert!(NcspV3Manifest::decode(&bad, layout).is_err());
+        }
     }
 }

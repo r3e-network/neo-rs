@@ -59,10 +59,17 @@ pub(crate) fn write_v3_manifest(
 
 /// Reads an `NCSP v3` header and manifest.
 pub(crate) fn read_v3_manifest(r: &mut impl Read) -> Result<(NcspFileHeader, NcspV3Manifest)> {
+    read_manifest(r, super::ImportLayout::V3)
+}
+
+pub(in crate::sync::ncsp) fn read_manifest(
+    r: &mut impl Read,
+    layout: super::ImportLayout,
+) -> Result<(NcspFileHeader, NcspV3Manifest)> {
     let mut hdr_buf = [0u8; NCSP_HEADER_SIZE];
     r.read_exact(&mut hdr_buf)
         .context("read NCSP v3 file header")?;
-    let header = NcspFileHeader::decode(&hdr_buf)?;
+    let header = NcspFileHeader::decode(&hdr_buf, layout)?;
     let mut compressed = vec![0u8; header.manifest_compressed_len as usize];
     r.read_exact(&mut compressed)
         .context("read NCSP v3 compressed manifest")?;
@@ -70,7 +77,7 @@ pub(crate) fn read_v3_manifest(r: &mut impl Read) -> Result<(NcspFileHeader, Ncs
         bail!("NCSP v3 manifest SHA-256 tag mismatch");
     }
     let raw = decompress_payload(&compressed, header.manifest_uncompressed_len as usize)?;
-    let manifest = NcspV3Manifest::decode(&raw)?;
+    let manifest = NcspV3Manifest::decode(&raw, layout)?;
     Ok((header, manifest))
 }
 
