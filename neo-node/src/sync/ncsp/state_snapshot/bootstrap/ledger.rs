@@ -6,15 +6,49 @@ use super::{
     StoreCache, conflict_stub_bytes,
 };
 use anyhow::Context;
-use neo_primitives::codec::Serializable;
+use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_protocol::payloads::TransactionAttribute;
-use neo_storage::persistence::data_cache::DataCacheConfig;
+use neo_storage::persistence::data_cache::{DataCacheConfig, RawWriteArena};
+
+fn new_batch(store: &dyn Store) -> Result<StoreCache> {
+    // Only snapshot-backed caches can retain a packed arena until commit.
+    // The read pin and tracked rows live for at most one batch.
+    Ok(StoreCache::new_from_snapshot_with_config(
+        store.try_snapshot()?,
+        DataCacheConfig {
+            enable_hot_key_cache: false,
+            ..Default::default()
+        },
+    ))
+}
+
+fn commit_batch(mut cache: StoreCache, packed: RawWriteArena) -> Result<()> {
+    cache.data_cache().stage_commit_only_raw_arena(packed)?;
+    cache.try_commit()?;
+    Ok(())
+}
+
+fn commit_records(store: &dyn Store, packed: &mut RawWriteArena) -> Result<()> {
+    // Pure record batches need no MVCC reader. Reuse their allocation when
+    // the backend accepts borrowed arenas. Never retry a failed commit.
+    if let Some(result) = store.commit_raw_arena_and_deletes(packed, &[], None) {
+        result?;
+        packed.clear();
+        Ok(())
+    } else {
+        commit_batch(new_batch(store)?, std::mem::take(packed))
+    }
+}
+
+fn updates_script_cursor(block: &Block) -> bool {
+    block.header.version() == 1 && !block.header.witness.verification_script().is_empty()
+}
 
 // Count writes, not just transactions. A conflict writes a hash stub plus one
 // row per signer. Scanning the cache for its size per block would be quadratic.
 fn anchor_rows(block: &Block) -> usize {
     let mut rows = 2 + block.transactions.len();
-    if block.header.version() == 1 && !block.header.witness.verification_script().is_empty() {
+    if updates_script_cursor(block) {
         rows += 1;
     }
     for tx in &block.transactions {
@@ -38,47 +72,36 @@ pub(super) fn write<const ROWS: usize, const WIRE_BYTES: usize>(
     external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor],
 ) -> Result<()> {
     let ledger = LedgerContract::new();
-    // Give each commit its own write set. The hot read cache has no reuse
-    // across these batches and would retain copies of freshly written rows.
-    let new_batch = || {
-        StoreCache::new_from_store_with_config(
-            Arc::clone(store),
-            false,
-            DataCacheConfig {
-                enable_hot_key_cache: false,
-                ..Default::default()
-            },
-        )
-    };
+    let store = store.as_ref();
+    let mut packed = RawWriteArena::new();
     for batch in payload.historical.chunks(ROWS) {
-        let mut cache = new_batch();
+        // Contract ID, transaction key suffix and the five-byte hash-only record.
+        packed.reserve(batch.len(), batch.len() * (4 + HASH_KEY_SUFFIX + 5));
         for record in batch {
             let (key, item) =
                 ledger.encode_transaction_hash_only_entry(&record.hash, record.height)?;
-            cache.try_update(key, item)?;
+            key.with_serialized_bytes(|bytes| packed.push(bytes, item.value()));
         }
-        cache
-            .try_commit()
-            .context("commit historical transaction hashes")?;
+        commit_records(store, &mut packed).context("commit historical transaction hashes")?;
     }
     for batch in payload.stubs.chunks(ROWS) {
-        let mut cache = new_batch();
+        packed.reserve(batch.len(), batch.len() * (4 + STUB_KEY_SUFFIX + 9));
         for stub in batch {
-            let mut suffix = [0; STUB_KEY_SUFFIX];
+            let mut key = [0; 4 + STUB_KEY_SUFFIX];
+            key[..4].copy_from_slice(&LEDGER_ID.to_le_bytes());
+            let suffix = &mut key[4..];
             suffix[0] = PREFIX_TRANSACTION;
             suffix[1..HASH_KEY_SUFFIX].copy_from_slice(stub.hash.as_ref());
             suffix[HASH_KEY_SUFFIX..].copy_from_slice(stub.signer.as_ref());
-            cache.try_update(
-                StorageKey::from_slice(LEDGER_ID, &suffix),
-                StorageItem::from_bytes(conflict_stub_bytes(stub.height)),
-            )?;
+            packed.push(&key, &conflict_stub_bytes(stub.height));
         }
-        cache.try_commit().context("commit conflict stubs")?;
+        commit_records(store, &mut packed).context("commit conflict stubs")?;
     }
 
     // Keep a block indivisible even if it exceeds one of the soft budgets.
     // Flush before the next block so the cutoff is always in the final batch.
-    let mut cache = new_batch();
+    let mut cache = new_batch(store)?;
+    let mut writer = BinaryWriter::with_capacity(256);
     let (mut rows, mut bytes) = (0usize, 0usize);
     for (block, vm_states) in anchor_blocks {
         let block_rows = anchor_rows(block);
@@ -87,13 +110,25 @@ pub(super) fn write<const ROWS: usize, const WIRE_BYTES: usize>(
             && (rows.saturating_add(block_rows) > ROWS
                 || bytes.saturating_add(block_bytes) > WIRE_BYTES)
         {
-            cache.try_commit().context("commit anchor batch")?;
-            cache = new_batch();
+            commit_batch(cache, std::mem::take(&mut packed)).context("commit anchor batch")?;
+            cache = new_batch(store)?;
             (rows, bytes) = (0, 0);
         }
-        ledger
-            .stage_anchor_block_with_vm_states(cache.data_cache(), block, vm_states)
-            .map_err(|e| anyhow::anyhow!("stage anchor block {}: {e}", block.index()))?;
+        // Preflight gives each anchor a unique height and hash. Only these two
+        // rows are disjoint from tracked writes. Keep all cursor updates, VM
+        // state checks and conflict overwrites in the ordinary ledger path.
+        if block.transactions.is_empty() && vm_states.is_empty() && !updates_script_cursor(block) {
+            let hash = block.hash();
+            let (index_key, body_key) = ledger
+                .encode_empty_block_raw_into(&block.header, &hash, &mut writer)
+                .map_err(|e| anyhow::anyhow!("stage anchor block {}: {e}", block.index()))?;
+            packed.push(&index_key, hash.as_ref());
+            packed.push(&body_key, writer.as_bytes());
+        } else {
+            ledger
+                .stage_anchor_block_with_vm_states(cache.data_cache(), block, vm_states)
+                .map_err(|e| anyhow::anyhow!("stage anchor block {}: {e}", block.index()))?;
+        }
         rows += block_rows;
         bytes += block_bytes;
     }
@@ -135,9 +170,7 @@ pub(super) fn write<const ROWS: usize, const WIRE_BYTES: usize>(
         floor_key,
         StorageItem::from_bytes(manifest.anchor_window_start.to_be_bytes().to_vec()),
     )?;
-    cache
-        .try_commit()
-        .map_err(|e| anyhow::anyhow!("commit anchor ledger: {e}"))?;
+    commit_batch(cache, packed).map_err(|e| anyhow::anyhow!("commit anchor ledger: {e}"))?;
     Ok(())
 }
 
@@ -237,6 +270,130 @@ mod tests {
             read_validated_state_root_record(&cache, 3)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn cutoff_packed_rows_match_typed_ledger_including_script_cursor() {
+        let (payload, mut blocks, mut manifest) = fixture();
+        for height in 4..=20 {
+            let mut block = Block::new();
+            block.header.set_index(height);
+            block.header.set_prev_hash(blocks.last().unwrap().0.hash());
+            if height >= 5 {
+                block.header.set_version(1);
+                let verification = if matches!(height, 5 | 15) {
+                    vec![0x51]
+                } else {
+                    Vec::new()
+                };
+                block.header.witness = Witness::new_with_scripts(vec![0x40], verification);
+            }
+            blocks.push((block, Vec::new()));
+        }
+        manifest.cutoff_header = blocks.last().unwrap().0.header.clone();
+        manifest.cutoff_height = manifest.cutoff_header.index();
+        manifest.state_root.height = manifest.cutoff_height;
+
+        // Independent reference using the ordinary typed writes for every row.
+        let ledger = LedgerContract::new();
+        let reference: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let mut typed = StoreCache::new(Arc::clone(&reference));
+        for record in &payload.historical {
+            let (key, item) = ledger
+                .encode_transaction_hash_only_entry(&record.hash, record.height)
+                .unwrap();
+            typed.try_update(key, item).unwrap();
+        }
+        for stub in &payload.stubs {
+            let key = StorageKey::create_with_uint256_uint160(
+                LEDGER_ID,
+                PREFIX_TRANSACTION,
+                &stub.hash,
+                &stub.signer,
+            );
+            typed
+                .try_update(
+                    key,
+                    StorageItem::from_bytes(conflict_stub_bytes(stub.height)),
+                )
+                .unwrap();
+        }
+        for (block, states) in &blocks {
+            ledger
+                .stage_anchor_block_with_vm_states(typed.data_cache(), block, states)
+                .unwrap();
+        }
+        ledger.stage_block_hash_index(typed.data_cache(), 1, &manifest.window_prev_hash);
+        ledger
+            .set_current_block_state(
+                typed.data_cache(),
+                &manifest.cutoff_header.hash(),
+                manifest.cutoff_height,
+            )
+            .unwrap();
+        typed.try_commit().unwrap();
+        let ledger_rows = |store: &Arc<dyn Store>| {
+            StoreCache::new_from_store(Arc::clone(store), true)
+                .find(
+                    Some(&StorageKey::new(LEDGER_ID, Vec::new())),
+                    SeekDirection::Forward,
+                )
+                .map(|(key, item)| (key.to_array(), item.to_value()))
+                .collect::<Vec<_>>()
+        };
+        let expected = ledger_rows(&reference);
+        assert!(!expected.is_empty());
+        for split in [false, true] {
+            let actual: Arc<dyn Store> = Arc::new(MemoryStore::new());
+            if split {
+                write::<7, SECTION_FRAME_SOFT_BYTES>(&actual, &manifest, &payload, &blocks, &[])
+                    .unwrap();
+            } else {
+                write::<STATE_BATCH, SECTION_FRAME_SOFT_BYTES>(
+                    &actual,
+                    &manifest,
+                    &payload,
+                    &blocks,
+                    &[],
+                )
+                .unwrap();
+            }
+            assert_eq!(ledger_rows(&actual), expected);
+            let cache = StoreCache::new_from_store(actual, true);
+            assert_eq!(
+                ledger
+                    .get_last_header_with_script(&cache)
+                    .unwrap()
+                    .unwrap()
+                    .index(),
+                15
+            );
+        }
+    }
+
+    #[test]
+    fn cutoff_empty_anchor_with_stray_vm_state_is_rejected_before_commit() {
+        let (payload, mut blocks, manifest) = fixture();
+        blocks[0].1.push(1);
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        mark_ncsp_import_in_progress(&store).unwrap();
+        let err = write::<STATE_BATCH, SECTION_FRAME_SOFT_BYTES>(
+            &store,
+            &manifest,
+            &payload,
+            &blocks,
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("stage anchor block 0"), "{err}");
+        assert!(has_incomplete_ncsp_import(&store));
+        let cache = StoreCache::new_from_store(store, true);
+        assert_eq!(
+            LedgerContract::new()
+                .get_block_hash_by_index(&cache, 0)
+                .unwrap(),
+            None
         );
     }
 
