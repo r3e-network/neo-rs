@@ -210,6 +210,12 @@ async fn indexed_rotated_direct_package_replaces_stale_cache_before_import() {
     ) {
         return;
     }
+    for check_md5 in [false, true] {
+        rotate_pinned_package(&key, check_md5).await;
+    }
+}
+
+async fn rotate_pinned_package(key: &MlDsa65KeyPair, check_md5: bool) {
     let (source, target, _, path, temp) = ncsp::download_fixture();
     target.persist_genesis_if_absent().unwrap();
     let reads = target.state_reads();
@@ -221,7 +227,7 @@ async fn indexed_rotated_direct_package_replaces_stale_cache_before_import() {
     let mut package = fs::read(&path).unwrap();
     let pin = Crypto::sha256(&package);
     let sig = temp.path().join("latest.sig");
-    detached_signature::sign_ncsp_file(&path, &sig, &key).unwrap();
+    detached_signature::sign_ncsp_file(&path, &sig, key).unwrap();
     let routes = file(Router::new(), "/latest.ncsp", package.clone());
     let server = serve(
         listener,
@@ -234,6 +240,7 @@ async fn indexed_rotated_direct_package_replaces_stale_cache_before_import() {
     let mut settings = profile();
     settings.keep_package = true;
     settings.url = Some(url.clone());
+    settings.cache_dir = temp.path().join("cache").to_string_lossy().into_owned();
     settings.package_sha256 = Some(Crypto::sha256(&package));
     let cached = |s: &FastSyncSection| {
         let super::DownloadTarget::DirectPackage { file_name, .. } =
@@ -250,15 +257,19 @@ async fn indexed_rotated_direct_package_replaces_stale_cache_before_import() {
     assert!(super::check_verified_marker(&old, &url));
 
     settings.package_sha256 = Some(pin);
-    // A pin isolates the cache, but does not silently disable the optional
-    // source MD5. Both digests must match before any store is populated.
-    settings.md5 = Some("00".repeat(16));
-    rejects(&target, &settings, "MD5 mismatch").await;
-    settings.md5 = Some(super::file_md5_hex(&path).unwrap());
-    download(&target, &settings, false).await.unwrap();
-    assert_eq!(target.current_block_index(), source.current_block_index());
+    // Changing just the approved digest must select a fresh file. Adding
+    // a source MD5 must not be what causes the cache miss.
+    assert!(settings.md5.is_none());
     let current = cached(&settings);
     assert_ne!(old, current);
+    if check_md5 {
+        settings.md5 = Some("00".repeat(16));
+        rejects(&target, &settings, "MD5 mismatch").await;
+        settings.md5 = Some(super::file_md5_hex(&path).unwrap());
+        assert_eq!(current, cached(&settings));
+    }
+    download(&target, &settings, false).await.unwrap();
+    assert_eq!(target.current_block_index(), source.current_block_index());
     assert_eq!(Crypto::sha256(&fs::read(current).unwrap()), pin);
     assert_eq!(fs::read(old).unwrap(), package);
 
