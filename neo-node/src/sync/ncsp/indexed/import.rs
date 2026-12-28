@@ -13,6 +13,7 @@ use crate::sync::ncsp::{
     },
     verify::verify_tip_state_root_witness_with_snapshot,
 };
+use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
 use neo_cryptography::pqc::ML_DSA_65_PUBLIC_KEY_LEN;
 use neo_storage::persistence::store_snapshot::with_exclusive_snapshot;
 use neo_system::snapshot_history::{SnapshotProof, SnapshotRootAuthority};
@@ -57,6 +58,8 @@ pub(in crate::sync) fn import_with_key(
     settings: &FastSyncSection,
 ) -> Result<ImportNcspSummary> {
     let started = Instant::now();
+    let progress = SyncProgress::of(system);
+    progress.begin(SyncKind::NcspV4, Phase::VerifyingPolicy);
     require_empty_ledger(system)?;
     let target = Stores::attached(system)?;
     if let Some(needed) = settings.require_history {
@@ -70,9 +73,12 @@ pub(in crate::sync) fn import_with_key(
         system.settings(),
         path,
         key,
-        catalog_tip,
+        Anchors {
+            catalog_tip,
+            trusted_root,
+        },
         settings,
-        trusted_root,
+        &progress,
         |h| target.check_destination(h, system.genesis_block().hash()),
     )?;
     let (history, tip_witness_verified) = checked.apply(system, &target)?;
@@ -101,11 +107,17 @@ pub(crate) struct CheckedImport {
     require_history: Option<RequiredHistory>,
 }
 
+struct Anchors {
+    catalog_tip: Option<u32>,
+    trusted_root: Option<(u32, UInt256)>,
+}
+
 impl CheckedImport {
     pub(crate) fn for_stage(
         config: &NodeConfig,
         settings: &ProtocolSettings,
         path: &Path,
+        progress: &SyncProgress,
     ) -> Result<Self> {
         let required = Requirements::from_config(config, settings)?;
         ensure!(
@@ -116,11 +128,17 @@ impl CheckedImport {
             settings,
             path,
             operator_key()?.as_ref(),
-            None,
+            Anchors {
+                catalog_tip: None,
+                // Stage accepts explicit arguments and the receiver TOML only.
+                // A live node on this host may have an unrelated environment pin.
+                trusted_root: resolve_trusted_state_root(
+                    None,
+                    config.fast_sync.trusted_state_root.as_deref(),
+                )?,
+            },
             &config.fast_sync,
-            // Only explicit stage arguments and the receiver TOML select a
-            // target. The running node may have an unrelated environment pin.
-            resolve_trusted_state_root(None, config.fast_sync.trusted_state_root.as_deref())?,
+            progress,
             |h| required.check(h),
         )
     }
@@ -151,15 +169,16 @@ impl CheckedImport {
         protocol: &ProtocolSettings,
         path: &Path,
         key: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
-        catalog_tip: Option<u32>,
+        anchors: Anchors,
         settings: &FastSyncSection,
-        trusted_root: Option<(u32, UInt256)>,
+        progress: &SyncProgress,
         check_target: impl FnOnce(&SnapshotHistory) -> Result<()>,
     ) -> Result<Self> {
         settings.validate_package_pin()?;
         let policy = Policy::load(settings, Path::new(""))?;
         let mut sig = path.as_os_str().to_os_string();
         sig.push(".sig");
+        progress.phase(Phase::VerifyingSignature);
         let mut package = Package::open(path, Path::new(&sig), key)?;
         ensure!(
             settings
@@ -169,8 +188,10 @@ impl CheckedImport {
         );
         let manifest = &package.manifest;
         let h = &manifest.history;
+        progress.target_height(h.height);
+        progress.phase(Phase::VerifyingPolicy);
         ensure!(
-            catalog_tip.is_none_or(|end| end == h.height),
+            anchors.catalog_tip.is_none_or(|end| end == h.height),
             "indexed NCSP height does not match catalog"
         );
         package.check_chain(
@@ -179,7 +200,7 @@ impl CheckedImport {
         )?;
         let hash = h.block_hash.parse()?;
         let root_hash = h.state_root.parse()?;
-        if let Some(anchor) = trusted_root {
+        if let Some(anchor) = anchors.trusted_root {
             ensure!(
                 anchor == (h.height, root_hash),
                 "indexed NCSP tip does not match the trusted state root"
@@ -196,6 +217,9 @@ impl CheckedImport {
         };
         let height = h.height;
         let mut stage = Instant::now();
+        if policy.as_ref().is_some_and(Policy::proof_required) {
+            progress.phase(Phase::VerifyingProof);
+        }
         let proof = Policy::verify(
             policy.as_ref(),
             &mut package,
@@ -205,6 +229,7 @@ impl CheckedImport {
         if policy.is_some() || settings.require_history.is_some() {
             crate::sync::ncsp::finish_stage(&mut stage, "indexed_policy");
         }
+        progress.phase(Phase::CheckingReferences);
         let (anchors, evidence) = if let Some(policy) = policy {
             let (anchors, rpc_origins) =
                 fetch_policy_anchors(&expected, hash, policy.root_authority, protocol.network)?;
@@ -244,15 +269,45 @@ fn restore(
     evidence: Option<Evidence>,
     require_history: Option<RequiredHistory>,
 ) -> Result<(SnapshotHistory, bool)> {
+    let progress = SyncProgress::of(system);
     let result = (|| {
+        progress.phase(Phase::RestoringLedger);
         prepare_import(system, true)?;
         let audit = records::Audit::for_chain(system.settings(), package.manifest.history.height);
         // A sender's validated cursor is not evidence that this receiver
         // verified a StateValidator signature. Advance it only below.
         let cursor = validated_root_cursor_key().to_array();
+        let totals = package.counts;
+        let mut counts = [0_u64; format::STORE_COUNT];
+        // Unselected sections share one check, even when several consecutive
+        // index stores are absent. Avoid a new 0..100 cycle per discarded type.
+        let checked_only_total = Section::ALL
+            .into_iter()
+            .filter(|&s| target.store(s).is_none())
+            .try_fold(0_u64, |sum, s| sum.checked_add(totals[s.index()]));
+        let mut checked_only = 0_u64;
         let audit = package.scan(audit, |section, mut rows| {
+            let store = target.store(section);
+            let phase = match section {
+                Section::Chain => Phase::RestoringLedger,
+                _ if store.is_none() => Phase::CheckingIndexes,
+                Section::Logs => Phase::RestoringLogs,
+                Section::Tokens => Phase::RestoringTokens,
+                Section::Reads => Phase::RestoringReads,
+            };
+            // Measure source rows processed, including verified rows that a
+            // pruned or consensus-only receiver deliberately does not retain.
+            let (done, total) = if store.is_some() {
+                (&mut counts[section.index()], Some(totals[section.index()]))
+            } else {
+                (&mut checked_only, checked_only_total)
+            };
+            if *done == 0 {
+                progress.update(phase, Unit::Rows, 0, total);
+            }
+            let processed = rows.len() as u64;
             // A consensus-only recipient may not have any RPC index stores.
-            if let Some(store) = target.store(section) {
+            if let Some(store) = store {
                 if section == Section::Chain {
                     rows.retain(|(key, _)| {
                         key != &cursor && (target.full || !records::trie_key(key))
@@ -260,8 +315,11 @@ fn restore(
                 }
                 write_rows(&store, rows)?;
             }
+            *done = done.saturating_add(processed);
+            progress.update(phase, Unit::Rows, *done, total);
             Ok(())
         })?;
+        progress.phase(Phase::CheckingLedger);
         let manifest = package.manifest;
         let mut history = manifest.history.clone();
         let primary = &target.primary;
@@ -276,8 +334,15 @@ fn restore(
             package.key_sha256,
         );
         let cache = StoreCache::new_from_snapshot(view);
-        let tip = chain::check(&cache, system.settings(), &manifest, target.logs.as_deref())?;
+        let tip = chain::check(
+            &cache,
+            system.settings(),
+            &manifest,
+            target.logs.as_deref(),
+            &progress,
+        )?;
         tip.check_body_count(retained_bodies)?;
+        progress.phase(Phase::VerifyingState);
         let root_hash = history.state_root.parse()?;
         let mut witness = tip.witness.clone();
         for anchor in anchors {
@@ -325,6 +390,7 @@ fn restore(
         }
         source.validate().map_err(anyhow::Error::msg)?;
         history.source = Some(source);
+        progress.phase(Phase::BuildingTrie);
         let entries = collect_state_entries(&cache);
         drop(cache);
         let actual = if target.full {
@@ -342,6 +408,7 @@ fn restore(
             .root_hash
         };
         drop(entries);
+        progress.phase(Phase::VerifyingState);
         ensure!(
             actual == root_hash,
             "indexed NCSP plain state does not match the verified StateRoot"
@@ -371,6 +438,7 @@ fn restore(
         system
             .reanchor_runtime_caches_to_store_tip()
             .map_err(anyhow::Error::msg)?;
+        progress.phase(Phase::Flushing);
         flush_indexes(system)?;
         target.reload(&tip, &mut history)?;
         if let Some(needed) = require_history {

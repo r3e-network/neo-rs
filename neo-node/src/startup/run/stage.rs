@@ -8,6 +8,7 @@ use crate::config::{NodeConfig, StorageBackend};
 use crate::keystore::watermark_reconcile;
 use crate::startup::{cli, config};
 use crate::sync::ncsp::{has_incomplete_ncsp_import, indexed};
+use crate::sync::progress::{Phase, SyncKind, SyncProgress};
 use anyhow::{Context, Result, ensure};
 use neo_system::{NeoSystem, snapshot_history::SnapshotHistory};
 use std::sync::Arc;
@@ -59,7 +60,12 @@ pub(crate) async fn run(args: &StageArgs) -> Result<()> {
 
     // Fail an incompatible package, bad signature, missing proof or RPC
     // disagreement before creating storage or touching the network marker.
-    let checked = indexed::CheckedImport::for_stage(&node, &settings, &args.package)?;
+    let progress = SyncProgress::staging(settings.network);
+    let _heartbeat = progress.heartbeat();
+    let attempt = progress.attempt();
+    progress.begin(SyncKind::NcspV4, Phase::VerifyingPolicy);
+    let checked = indexed::CheckedImport::for_stage(&node, &settings, &args.package, &progress)?;
+    progress.phase(Phase::RestoringLedger);
     let storage = bootstrap::prepare_storage_provider(
         node.storage_backend(),
         path,
@@ -76,11 +82,13 @@ pub(crate) async fn run(args: &StageArgs) -> Result<()> {
         node.storage_path(),
         Some(state),
     )?;
-    let result = restore(&node, &system, checked);
-    let closed = shut_down(system, "after ncsp stage").await;
+    let result = restore(&node, &system, checked, &progress);
+    let closed = shut_down(Arc::clone(&system), "after ncsp stage").await;
     let report = result?;
     closed?;
-    println!("{}", serde_json::to_string(&report)?);
+    let output = serde_json::to_string(&report)?;
+    attempt.complete();
+    println!("{output}");
     Ok(())
 }
 
@@ -88,12 +96,15 @@ fn restore(
     node: &NodeConfig,
     system: &Arc<NeoSystem>,
     checked: indexed::CheckedImport,
+    progress: &SyncProgress,
 ) -> Result<serde_json::Value> {
     let _indexes = maintenance::attach_index_services(node, system)?;
     maintenance::check_indexed_services(node, system)?;
     if !has_incomplete_ncsp_import(&system.store()) {
         maintenance::check_pinned_destination(system, node.role)?;
     }
+    system.add_service::<SyncProgress, _>(progress.clone())?;
+    progress.attach_directory(node.storage.path.as_deref().map(std::path::Path::new));
     let history = checked.stage(system)?;
     watermark_reconcile::check_required_indexes(system, node.role)?;
     let network = system.settings().network;

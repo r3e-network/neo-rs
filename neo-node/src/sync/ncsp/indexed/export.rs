@@ -140,7 +140,13 @@ pub(super) fn export_stores(
         compute_state_root(&collect_state_entries(&cache), height)? == state_root,
         "source contract state disagrees with the indexed NCSP tip"
     );
-    let tip = chain::check(&cache, settings, &manifest, source.logs.as_deref())?;
+    let tip = chain::check(
+        &cache,
+        settings,
+        &manifest,
+        source.logs.as_deref(),
+        &Default::default(),
+    )?;
     source.verify_source(&tip, &manifest.history)?;
     let mut audit = Audit::for_chain(settings, height);
     let mut counts = [0u64; STORE_COUNT];

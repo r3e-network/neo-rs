@@ -105,7 +105,9 @@ pub(super) fn check(
     settings: &ProtocolSettings,
     manifest: &Manifest,
     logs: Option<&ApplicationLogsService>,
+    progress: &crate::sync::progress::SyncProgress,
 ) -> Result<Tip> {
+    use crate::sync::progress::{Phase, Unit};
     let h = &manifest.history;
     let ledger = LedgerContract::new();
     let (tip, hash, root_hash) = source_anchor(cache)?;
@@ -138,7 +140,14 @@ pub(super) fn check(
     let mut transactions = Vec::new();
     let mut referenced_transactions = 0u64;
     let mut seen_in_block = std::collections::HashSet::new();
-    for height in std::iter::once(0).chain(h.ledger_from..=tip) {
+    // The retained window can start well above genesis. Count actual
+    // checked blocks, never credit the omitted prefix as verified.
+    let total = u64::from(
+        tip.checked_sub(h.ledger_from)
+            .context("invalid ledger window")?,
+    ) + 2;
+    progress.update(Phase::CheckingLedger, Unit::Blocks, 0, Some(total));
+    for (checked, height) in (1_u64..).zip(std::iter::once(0).chain(h.ledger_from..=tip)) {
         let block_hash = ledger
             .get_block_hash_by_index(cache, height)?
             .with_context(|| format!("missing NCSP block hash at {height}"))?;
@@ -220,6 +229,9 @@ pub(super) fn check(
             transactions = block.hashes;
         }
         previous = Some(header);
+        if checked.is_multiple_of(4096) || height == tip {
+            progress.update(Phase::CheckingLedger, Unit::Blocks, checked, Some(total));
+        }
     }
 
     let header = previous.context("missing NCSP tip header")?;

@@ -106,6 +106,14 @@ async fn unsigned_checkpoint_rederives_progress_from_the_latest_verified_older_r
             rpc_origins: 2,
             proof: None,
         };
+        use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
+        let progress = SyncProgress::recording();
+        progress.begin(SyncKind::NcspV4, Phase::VerifyingSignature);
+        progress.target_height(tip);
+        target
+            .add_service::<SyncProgress, _>(progress.clone())
+            .unwrap();
+        let input_rows = package.counts[format::Section::Chain.index()];
         let result = restore(
             &target,
             &chain_only(&target),
@@ -113,6 +121,24 @@ async fn unsigned_checkpoint_rederives_progress_from_the_latest_verified_older_r
             &[],
             Some(evidence),
             None,
+        );
+        let events = progress.events();
+        assert!(events.iter().any(|e| {
+            e.phase == Phase::RestoringLedger
+                && e.unit == Some(Unit::Rows)
+                && e.done == input_rows
+                && e.total == Some(input_rows)
+        }));
+        assert!(events.iter().any(|e| {
+            e.phase == Phase::CheckingLedger
+                && e.unit == Some(Unit::Blocks)
+                && e.done == u64::from(tip) + 1
+                && e.total == Some(e.done)
+                && e.target_height == Some(tip)
+        }));
+        assert_eq!(
+            events.iter().any(|e| e.phase == Phase::Flushing),
+            case == "valid"
         );
         if case != "valid" {
             let error = result.expect_err(case);
@@ -321,6 +347,13 @@ async fn clipped_window_excludes_older_bodies_historical_hashes_and_conflict_stu
     source.set_traceable_ledger_floor(4, predecessor).unwrap();
     let out = dir.path().join("clipped.ncsp");
     export::export_stores(&chain_only(&source), &settings, &out, 1).unwrap();
+    let progress = crate::sync::progress::SyncProgress::recording();
+    let mut file = std::fs::File::open(&out).unwrap();
+    let (manifest, _) = format::Manifest::read_header(&mut file).unwrap();
+    chain::check(&source.store_cache(), &settings, &manifest, None, &progress).unwrap();
+    let event = progress.snapshot().unwrap();
+    // Check genesis and H4..=6. The omitted H1..=3 were never verified.
+    assert_eq!((event.done, event.total), (4, Some(4)));
     for system in [source, target] {
         system.shutdown().await.unwrap();
     }
