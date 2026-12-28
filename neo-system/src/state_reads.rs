@@ -498,12 +498,10 @@ impl StateReadsService {
                             inner.committed_bytes.saturating_sub(old.size_bytes);
                     }
                     inner.committed_bytes = inner.committed_bytes.saturating_add(entry.size_bytes);
-                    if !entry.reads.is_empty() {
-                        disk_non_empty.push((height, entry));
-                    }
                     all_heights.push(height);
                 }
             }
+            let read_count = all_heights.len();
             for height in empty_heights {
                 inner.pending.remove(&height);
                 let entry = Arc::clone(&self.empty_entry);
@@ -513,11 +511,19 @@ impl StateReadsService {
                 inner.committed_bytes = inner.committed_bytes.saturating_add(entry.size_bytes);
                 all_heights.push(height);
             }
-            Self::evict_locked(&mut inner, &config);
             let store = self.disk_store.get().filter(|_| !all_heights.is_empty());
             if store.is_some() {
+                // Collect the final value before eviction. Explicit empties
+                // take precedence even if a collector had the same height.
+                for &height in &all_heights[..read_count] {
+                    let entry = &inner.committed[&height];
+                    if !entry.reads.is_empty() {
+                        disk_non_empty.push((height, entry.clone()));
+                    }
+                }
                 inner.waiting_writers += 1;
             }
+            Self::evict_locked(&mut inner, &config);
             store
         };
 
@@ -528,7 +534,11 @@ impl StateReadsService {
                 inner.waiting_writers -= 1;
                 inner.completed_ranges.clone()
             };
+            let previous_tip = next_ranges.values().next_back().copied();
             merge_heights(&mut next_ranges, &mut all_heights);
+            // merge_heights sorts the batch. Appending new blocks needs no
+            // point lookups or per-block tombstones for empty reads.
+            let replaced = previous_tip.map_or(0, |tip| all_heights.partition_point(|&h| h <= tip));
             let prune_cutoff = config
                 .retention_blocks
                 .filter(|&w| w > 0)
@@ -542,7 +552,13 @@ impl StateReadsService {
             if let Some(cutoff) = prune_cutoff {
                 trim_ranges_through(&mut next_ranges, cutoff);
             }
-            match persist_entries_and_ranges(store, &disk_non_empty, &next_ranges, prune_cutoff) {
+            match persist_entries_and_ranges(
+                store,
+                &disk_non_empty,
+                &all_heights[..replaced],
+                &next_ranges,
+                prune_cutoff,
+            ) {
                 Ok(()) => {
                     let mut inner = self.inner.lock();
                     inner.disk_revision = inner.disk_revision.wrapping_add(1);
@@ -575,16 +591,30 @@ impl StateReadsService {
         &self,
         start_height: u32,
         end_height: u32,
-        non_empty: Vec<(u32, Vec<(Vec<u8>, Vec<u8>)>)>,
+        mut non_empty: Vec<(u32, Vec<(Vec<u8>, Vec<u8>)>)>,
     ) -> Result<(), String> {
+        if non_empty
+            .iter()
+            .any(|(h, _)| !(start_height..=end_height).contains(h))
+        {
+            return Err("state-reads record outside replay range".into());
+        }
         if start_height > end_height {
             return Ok(());
+        }
+        non_empty.sort_unstable_by_key(|(height, _)| *height);
+        if non_empty.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err("duplicate state-reads replay height".into());
         }
 
         if let Some(store) = self.disk_store.get() {
             let _disk_guard = self.disk_write_lock.lock();
             let retention = self.config.read().retention_blocks.filter(|&w| w > 0);
             let mut next_ranges = self.inner.lock().completed_ranges.clone();
+            let overlaps = next_ranges
+                .range(..=end_height)
+                .next_back()
+                .is_some_and(|(_, &last)| last >= start_height);
             merge_range(&mut next_ranges, start_height, end_height);
             let prune_cutoff = retention.and_then(|window| {
                 next_ranges
@@ -599,6 +629,11 @@ impl StateReadsService {
 
             let mut snapshot: Arc<dyn StoreSnapshot> = store.snapshot();
             with_exclusive_snapshot(&mut snapshot, "state-reads range batch write", |snapshot| {
+                // In a replay, missing S rows explicitly mean empty. Remove
+                // the old sparse rows before adding this range's replacements.
+                if overlaps {
+                    delete_replayed_range(snapshot, start_height, end_height)?;
+                }
                 for (height, reads) in &non_empty {
                     if prune_cutoff.is_some_and(|c| *height <= c) {
                         continue;
@@ -911,6 +946,41 @@ fn evict_memory_through(inner: &mut StateReadsInner, cutoff: u32) {
     }
 }
 
+// Scan only existing S records in the interval, never all block heights.
+// A bounded page also limits the amount of old read data held at once.
+fn delete_replayed_range(
+    snapshot: &mut dyn StoreSnapshot,
+    start: u32,
+    end: u32,
+) -> Result<(), String> {
+    const PAGE: usize = 32;
+    let mut cursor = start.checked_sub(1).map(disk_key);
+    let last = disk_key(end);
+    loop {
+        let records = snapshot.seek_limited_bytes(
+            Some(b"S"),
+            cursor.as_deref(),
+            neo_storage::SeekDirection::Forward,
+            PAGE,
+        );
+        let more = records.len() == PAGE;
+        for (key, _) in records {
+            if key > last {
+                return Ok(());
+            }
+            if key.len() != 5 || cursor.as_ref().is_some_and(|prev| prev >= &key) {
+                return Err("invalid state-reads key order during replay".into());
+            }
+            cursor = Some(key.clone());
+            WriteStore::delete(snapshot, key)
+                .map_err(|err| format!("state-reads replacement failed: {err}"))?;
+        }
+        if !more || cursor.as_ref() == Some(&last) {
+            return Ok(());
+        }
+    }
+}
+
 fn delete_disk_entries_through(
     snapshot: &mut dyn StoreSnapshot,
     cutoff: u32,
@@ -1025,11 +1095,19 @@ fn decode_entry_bytes_v1(raw: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> 
 fn persist_entries_and_ranges(
     store: &Arc<dyn Store>,
     entries: &[(u32, Arc<BlockStateReadsEntry>)],
+    replaced: &[u32],
     ranges: &BTreeMap<u32, u32>,
     prune_cutoff: Option<u32>,
 ) -> Result<(), String> {
     let mut snapshot: Arc<dyn StoreSnapshot> = store.snapshot();
     with_exclusive_snapshot(&mut snapshot, "state-reads batch write", |snapshot| {
+        for &height in replaced {
+            let key = disk_key(height);
+            if snapshot.has_record_bytes(&key) {
+                WriteStore::delete(snapshot, key)
+                    .map_err(|err| format!("state-reads replacement failed: {err}"))?;
+            }
+        }
         for (height, entry) in entries {
             if prune_cutoff.is_some_and(|c| *height <= c) {
                 continue;
@@ -1445,6 +1523,163 @@ mod tests {
                 service.get_block(7).unwrap().reads,
                 vec![(vec![1], vec![3])]
             );
+        }
+    }
+
+    fn disk_service(store: &Arc<dyn Store>) -> StateReadsService {
+        let service = StateReadsService::default();
+        service.set_enabled(true);
+        service.set_persistent_store(store.clone());
+        service
+    }
+
+    #[test]
+    fn range_replay_replaces_cached_and_sparse_disk_records_including_empty_ends() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let service = disk_service(&store);
+        let old = vec![(vec![1], vec![2])];
+        let new = vec![(vec![1], vec![3])];
+        let max = u32::MAX;
+        service
+            .commit_range_batch(
+                0,
+                max,
+                [0, 2, 8, max - 1, max]
+                    .map(|height| (height, old.clone()))
+                    .into(),
+            )
+            .unwrap();
+        // Warm both endpoints. The entire 32-bit range has only five S rows.
+        for h in [2, max - 1] {
+            assert_eq!(service.try_get_block(h).unwrap().reads, old);
+        }
+        service
+            .commit_range_batch(2, max - 1, vec![(8, new.clone())])
+            .unwrap();
+        for view in [&service, &disk_service(&store)] {
+            for h in [2, 3, max - 1] {
+                assert!(
+                    view.try_get_block(h).unwrap().reads.is_empty(),
+                    "stale S row at {h}"
+                );
+            }
+            assert_eq!(view.try_get_block(8).unwrap().reads, new);
+            for h in [0, max] {
+                assert_eq!(view.try_get_block(h).unwrap().reads, old);
+            }
+            view.verify_restored_progress(max, max).unwrap();
+        }
+        service.commit_range_batch(0, 0, vec![]).unwrap();
+        service
+            .commit_range_batch(max, max, vec![(max, vec![])])
+            .unwrap();
+        for h in [0, max] {
+            assert!(
+                disk_service(&store)
+                    .try_get_block(h)
+                    .unwrap()
+                    .reads
+                    .is_empty()
+            );
+        }
+    }
+
+    #[cfg(feature = "mdbx")]
+    #[test]
+    fn mdbx_replay_replaces_multiple_pages_without_changing_adjacent_rows() {
+        use neo_storage::persistence::{
+            StoreProvider,
+            providers::{MdbxConfig, MdbxStoreProvider},
+            storage::StorageConfig,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let provider = MdbxStoreProvider::new(MdbxConfig::from_storage_config(StorageConfig {
+                path: dir.path().into(),
+                ..Default::default()
+            }));
+            provider.get_store("").unwrap()
+        };
+        let old = vec![(vec![1], vec![2])];
+        let replacement = vec![(vec![3], vec![4])];
+        {
+            let index = disk_service(&open());
+            index
+                .commit_range_batch(0, 132, (0..=132).map(|h| (h, old.clone())).collect())
+                .unwrap();
+            index
+                .commit_range_batch(
+                    2,
+                    130,
+                    vec![(32, replacement.clone()), (127, replacement.clone())],
+                )
+                .unwrap();
+            index.commit_empty_blocks([1]);
+            index.try_flush_durable().unwrap();
+        }
+        let index = disk_service(&open());
+        index.reload_snapshot(132).unwrap();
+        for h in 0..=132 {
+            let entry = index.try_get_block(h).unwrap();
+            match h {
+                0 | 131 | 132 => assert_eq!(entry.reads, old),
+                32 | 127 => assert_eq!(entry.reads, replacement),
+                _ => assert!(entry.reads.is_empty(), "stale MDBX key at {h}"),
+            }
+        }
+    }
+
+    #[test]
+    fn live_empty_updates_replace_earlier_nonempty_reads_on_reopen() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let service = disk_service(&store);
+        let old = vec![(vec![1], vec![2])];
+        service
+            .commit_range_batch(0, 4, (1..=3).map(|h| (h, old.clone())).collect())
+            .unwrap();
+        service.commit_empty_blocks([1]);
+        service.begin_block(3);
+        service.commit_blocks([3]);
+        for view in [&service, &disk_service(&store)] {
+            for h in [1, 3] {
+                assert!(
+                    view.try_get_block(h).unwrap().reads.is_empty(),
+                    "stale read set {h}"
+                );
+            }
+            assert_eq!(view.try_get_block(2).unwrap().reads, old);
+        }
+    }
+
+    #[test]
+    fn out_of_range_replay_rows_cannot_change_other_blocks_or_publish_ranges() {
+        for disk in [false, true] {
+            let service = StateReadsService::default();
+            service.set_enabled(true);
+            if disk {
+                service.set_persistent_store(Arc::new(MemoryStore::new()));
+            }
+            let old = vec![(vec![1], vec![2])];
+            service
+                .commit_range_batch(9, 9, vec![(9, old.clone())])
+                .unwrap();
+            for heights in [vec![9], vec![13], vec![10, 10], vec![11, 12, 11]] {
+                let rows = heights
+                    .into_iter()
+                    .map(|h| (h, vec![(vec![2], vec![3])]))
+                    .collect();
+                assert!(service.commit_range_batch(10, 12, rows).is_err());
+                assert_eq!(service.try_get_block(9).unwrap().reads, old);
+                for h in 10..=13 {
+                    assert!(service.try_get_block(h).is_none());
+                }
+            }
+            // Parallel producers may supply nonempty blocks out of order.
+            service
+                .commit_range_batch(10, 12, vec![(12, old.clone()), (10, old.clone())])
+                .unwrap();
+            assert_eq!(service.try_get_block(10).unwrap().reads, old);
+            assert!(service.try_get_block(11).unwrap().reads.is_empty());
         }
     }
 
