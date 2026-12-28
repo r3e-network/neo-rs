@@ -47,7 +47,7 @@ struct Transfers {
 }
 
 async fn rpc(api: &Gateway<'_>, method: &str, params: Value) -> Result<Value> {
-    // Three independent stores reuse one port across clean process restarts.
+    // Independent stores reuse one port across clean process restarts.
     api.call(api.rpc(method, params).header("Connection", "close"))
         .await
         .with_context(|| method.to_owned())
@@ -244,12 +244,11 @@ async fn signed_anchor(net: &Network, package: &Path) -> Result<SnapshotHistory>
 
 async fn offline_start(
     api: &Gateway<'_>,
-    profile: &str,
     role: &str,
-    slot: u16,
+    mut command: Command,
     tip: &SnapshotHistory,
 ) -> Result<ChildNode> {
-    let mut node = member::launch_at(api.net, role, None, profile, slot)?;
+    let mut node = ChildNode(Some(command.spawn()?));
     // member::state_at intentionally requires peers. The network is stopped
     // here to rule out filling any missing rows by replaying from a peer.
     timeout(Duration::from_secs(60), async {
@@ -291,6 +290,53 @@ async fn offline_start(
         "restored tip lost its signed root"
     );
     Ok(node)
+}
+
+#[cfg(all(feature = "admin", feature = "mcp"))]
+async fn check_policy_receipt(
+    agent: &crate::agent::Agent,
+    history: &SnapshotHistory,
+    report: &Value,
+) -> Result<()> {
+    // RPC can become available before the Agent starts accepting requests.
+    let status = timeout(Duration::from_secs(30), async {
+        loop {
+            match agent.call("neo_get_node_status", json!({})).await {
+                Err(err)
+                    if err
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_connect() || e.is_timeout()) =>
+                {
+                    sleep(Duration::from_millis(200)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .context("waiting for the restored archive Agent")??;
+    assert_eq!(status["network_magic"], history.network);
+    assert_eq!(status["current_height"], history.height);
+    assert_eq!(status["tip_hash"], history.block_hash);
+    let installed = &status["snapshot_history"];
+    assert_eq!(installed["height"], history.height);
+    assert_eq!(installed["block_hash"], history.block_hash);
+    assert_eq!(installed["state_root"], history.state_root);
+    let source = &installed["source"];
+    for key in ["package_sha256", "operator_key_sha256", "snapshot_id"] {
+        assert_eq!(source[key], report[key]);
+    }
+    assert_eq!(
+        source["assurance"],
+        json!({
+            "root_authority": "state_validator",
+            "state_validator_witness": true,
+            "rpc_origins": 1,
+            "matched_indexes": ["application_logs", "state_reads"],
+            "proof": null,
+        })
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -397,10 +443,7 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
         });
         std::fs::write(dir.join("anchor.json"), serde_json::to_vec(&reference)?)?;
     }
-    // Profile settings remain in effect on both offline restarts. The exchange
-    // uses the equivalent one-off CLI pin, checked before import and on reopen.
-    archive.insert_str(0, &format!("trust_indexes=true\npackage_sha256='{pin}'\n"));
-    for (role, profile, slot) in [("archive", &archive, 2), ("exchange", &exchange, 0)] {
+    let receiver = |role: &str, profile: &str, slot: u16| -> Result<Command> {
         let mut import = member::command_at(&net, role, None, profile, slot)?;
         import
             .arg("--import-ncsp")
@@ -413,6 +456,92 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
             )
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1");
+        Ok(import)
+    };
+    // The separate archive uses CLI pins only. The independent node above
+    // supplied the genesis, block hash and signed checkpoint. Match two of
+    // our own export's indexes so the receipt distinguishes restored from pinned.
+    let policy_path = net.root.path().join("state-validator-policy.json");
+    let policy = json!({
+        "schema": "neo-rs.ncsp.policy.v1",
+        "root_authority": "state_validator",
+        "network": net.magic,
+        "genesis": genesis,
+        "height": history.height,
+        "block_hash": history.block_hash,
+        "state_root": history.state_root,
+        "package_sha256": pin,
+        "operator_key_sha256": report["operator_key_sha256"],
+        "expected_indexes": {
+            "application_logs": report["sections"][1]["sha256"],
+            "state_reads": report["sections"][3]["sha256"],
+        },
+    });
+    std::fs::write(&policy_path, serde_json::to_vec(&policy)?)?;
+    let mut policy_import = receiver("archive", &archive, 3)?;
+    let mut policy_reopen = member::command_at(&net, "archive", None, &archive, 3)?;
+    for cmd in [&mut policy_import, &mut policy_reopen] {
+        cmd.arg("--ncsp-policy").arg(&policy_path).args([
+            "--trusted-state-root",
+            &format!("{}:{}", history.height, history.state_root),
+            "--ncsp-package-sha256",
+            pin,
+            "--trust-ncsp-indexes",
+        ]);
+    }
+    // A receiver may split its pins between a profile and CLI. The same
+    // pair must be accepted by inspection and a real --check-config.
+    let path = policy_import.get_current_dir().context("policy receiver")?;
+    let mut cfg: toml::Value = toml::from_str(&std::fs::read_to_string(path.join("node.toml"))?)?;
+    let sync = cfg["fast_sync"].as_table_mut().context("sync profile")?;
+    sync.insert("trust_indexes".into(), true.into());
+    sync.insert(
+        "ncsp_policy".into(),
+        policy_path.to_str().context("policy path")?.into(),
+    );
+    let check_path = path.join("policy-profile.toml");
+    std::fs::write(&check_path, toml::to_string(&cfg)?)?;
+    let root = format!("{}:{}", history.height, history.state_root);
+    let mut check = signing(&[
+        "inspect",
+        "--package",
+        "archive.ncsp",
+        "--pubkey",
+        public.trim(),
+        "--role",
+        "archive",
+        "--trusted-state-root",
+        &root,
+        "--expect-sha256",
+        pin,
+    ]);
+    check.arg("--config").arg(&check_path);
+    let report_cfg: Value = serde_json::from_slice(&maintenance(check, "policy check").await?)?;
+    let receiver_policy = &report_cfg["target"];
+    assert_eq!(receiver_policy["root_authority"], "state_validator");
+    assert_eq!(receiver_policy["proof_required"], false);
+    assert_eq!(receiver_policy["state_root_pin_checked"], true);
+    assert_eq!(receiver_policy["package_pin_checked"], true);
+    let mut check = isolated_command();
+    check
+        .current_dir(path)
+        .arg("--config")
+        .arg(&check_path)
+        .args([
+            "--role",
+            "archive",
+            "--trusted-state-root",
+            &root,
+            "--ncsp-package-sha256",
+            pin,
+            "--check-config",
+        ]);
+    maintenance(check, "policy profile plus CLI").await?;
+    // Profile settings remain in effect on both offline restarts. The exchange
+    // uses the equivalent one-off CLI pin, checked before import and on reopen.
+    archive.insert_str(0, &format!("trust_indexes=true\npackage_sha256='{pin}'\n"));
+    for (role, profile, slot) in [("archive", &archive, 2), ("exchange", &exchange, 0)] {
+        let mut import = receiver(role, profile, slot)?;
         // Ask the package reader about the very profile the receiver will
         // use, before opening a second database or asking the external RPC.
         let dir = import.get_current_dir().context("receiver directory")?;
@@ -513,21 +642,35 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
         }
         maintenance(import, role).await?;
     }
+    maintenance(policy_import, "archive with StateValidator policy").await?;
     voter.shutdown()?;
     producer.shutdown()?;
 
     for _ in 0..2 {
-        let mut restored = offline_start(&api, &archive, "archive", 2, &history).await?;
+        let cmd = member::command_at(&net, "archive", None, &archive, 2)?;
+        let mut restored = offline_start(&api, "archive", cmd, &history).await?;
         assert_eq!(txs.receipts(&api).await?, receipts);
         assert_eq!(txs.proofs(&api).await?, proofs);
         restored.shutdown()?;
     }
+    // Reopen with no operator key, signing node or reference RPC available.
+    #[cfg(all(feature = "admin", feature = "mcp"))]
+    let agent = crate::agent::Agent::new(&net)?;
+    #[cfg(all(feature = "admin", feature = "mcp"))]
+    agent.configure(&mut policy_reopen);
+    let mut checked = offline_start(&api, "archive", policy_reopen, &history).await?;
+    #[cfg(all(feature = "admin", feature = "mcp"))]
+    check_policy_receipt(&agent, &history, &report).await?;
+    assert_eq!(txs.receipts(&api).await?, receipts);
+    assert_eq!(txs.proofs(&api).await?, proofs);
+    checked.shutdown()?;
     reject_pin(
         member::command_at(&net, "exchange", None, &exchange, 0)?,
         "installed indexed NCSP package SHA-256",
     )
     .await?;
-    let mut gateway = offline_start(&api, &exchange, "exchange", 0, &history).await?;
+    let cmd = member::command_at(&net, "exchange", None, &exchange, 0)?;
+    let mut gateway = offline_start(&api, "exchange", cmd, &history).await?;
     assert_eq!(txs.receipts(&api).await?, receipts);
     // Pruning old MPT nodes must not turn a full archive's ledger into
     // compact history. Check the actual signed bytes independently.
