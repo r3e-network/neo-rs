@@ -515,8 +515,23 @@ pub(in crate::sync::ncsp) fn prepare_import(
     let store = system.store();
     let previous = recovery::marker(&store)?;
     let marker = recovery::binding(system, previous.as_ref().map(StorageItem::value))?;
-    if system.current_block_index() > 0 && previous.is_none() {
-        bail!("NCSP refuses to overwrite a non-empty chain");
+    if previous.is_none() {
+        // Pinned imports defer genesis persistence. Height zero alone cannot
+        // distinguish an empty ledger from a different chain with this magic.
+        let view = system.try_read_snapshot()?;
+        let ledger = LedgerContract::new();
+        if system.current_block_index() > 0 || ledger.current_index(&view)? > 0 {
+            bail!("NCSP refuses to overwrite a non-empty chain");
+        }
+        if let Some(first) = ledger.get_block_hash_by_index(&view, 0)?
+            && first != system.genesis_block().hash()
+        {
+            bail!("NCSP refuses to overwrite a ledger with a different genesis block");
+        }
+        drop(view);
+        // Both formats claim the attached stores for error cleanup. Recheck
+        // here even after v4 preflight, with an authoritative marker read.
+        crate::sync::ncsp::indexed::check_fresh_indexes(system)?;
     }
     if let Some(handlers) = system.state_commit_handlers()
         && handlers.is_async_pipeline_enabled()

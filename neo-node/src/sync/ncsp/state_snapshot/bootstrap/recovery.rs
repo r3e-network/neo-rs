@@ -8,7 +8,18 @@ use neo_rpc_server::{
 };
 use sha2::{Digest, Sha256};
 
-fn identify(digest: &mut Sha256, store: &Arc<dyn Store>) -> Result<()> {
+// Identity within this attempt, separate from the path-sensitive durable
+// recovery binding. An index must never be cleared through another handle.
+#[derive(PartialEq, Eq)]
+enum Database {
+    #[cfg(unix)]
+    File(u64, u64),
+    #[cfg(not(unix))]
+    File(std::path::PathBuf),
+    Memory(usize),
+}
+
+fn identify(digest: &mut Sha256, store: &Arc<dyn Store>) -> Result<Database> {
     if let Some(path) = store.database_file() {
         let path = path
             .canonicalize()
@@ -26,21 +37,25 @@ fn identify(digest: &mut Sha256, store: &Arc<dyn Store>) -> Result<()> {
             use std::os::unix::fs::MetadataExt;
             digest.update(info.dev().to_le_bytes());
             digest.update(info.ino().to_le_bytes());
+            Ok(Database::File(info.dev(), info.ino()))
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
             digest.update(info.creation_time().to_le_bytes());
         }
+        #[cfg(not(unix))]
+        Ok(Database::File(path))
     } else {
         // Memory stores have no persistent identity. Never treat a pointer from
         // a previous process as evidence of ownership after a restart.
         static SESSION: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
         digest.update([2]);
         digest.update(SESSION.get_or_init(rand::random));
-        digest.update(Arc::as_ptr(store).cast::<()>().addr().to_le_bytes());
+        let address = Arc::as_ptr(store).cast::<()>().addr();
+        digest.update(address.to_le_bytes());
+        Ok(Database::Memory(address))
     }
-    Ok(())
 }
 
 pub(super) fn binding(system: &NeoSystem, previous: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -48,7 +63,7 @@ pub(super) fn binding(system: &NeoSystem, previous: Option<&[u8]>) -> Result<Vec
         .chain_update(b"neo-rs:NCSP:recovery:v2\0")
         .chain_update(system.settings().network.to_le_bytes())
         .chain_update(system.genesis_block().hash().to_array());
-    identify(&mut digest, &system.store())?;
+    let mut seen = vec![identify(&mut digest, &system.store())?];
     let indexes = [
         system
             .get_service::<ApplicationLogsService>()?
@@ -76,7 +91,12 @@ pub(super) fn binding(system: &NeoSystem, previous: Option<&[u8]>) -> Result<Vec
                     "old NCSP marker cannot identify existing indexes; use empty plugin stores"
                 );
             }
-            identify(&mut digest, &store)?;
+            let database = identify(&mut digest, &store)?;
+            ensure!(
+                !seen.contains(&database),
+                "NCSP requires distinct databases for the ledger and each index"
+            );
+            seen.push(database);
         } else {
             digest.update([0]);
         }
@@ -102,4 +122,50 @@ pub(super) fn marker(store: &Arc<dyn Store>) -> Result<Option<StorageItem>> {
     store
         .try_get_checked(&ncsp_import_sentinel_key())
         .context("read NCSP import marker")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_rpc_server::application_logs::ApplicationLogsSettings;
+    use neo_storage::persistence::providers::MemoryStore;
+
+    #[tokio::test]
+    async fn recovery_binding_requires_distinct_primary_and_plugin_stores() {
+        let system = NeoSystem::new(ProtocolSettings::testnet(), None, None).unwrap();
+        let data: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let attach = |logs| {
+            system
+                .add_service::<ApplicationLogsService, _>(Arc::new(ApplicationLogsService::new(
+                    ApplicationLogsSettings {
+                        enabled: true,
+                        network: system.settings().network,
+                        ..Default::default()
+                    },
+                    logs,
+                )))
+                .unwrap();
+        };
+        attach(system.store());
+        assert!(
+            binding(&system, None)
+                .unwrap_err()
+                .to_string()
+                .contains("distinct")
+        );
+        attach(data.clone());
+        system.state_reads().set_persistent_store(data);
+        assert!(
+            binding(&system, None)
+                .unwrap_err()
+                .to_string()
+                .contains("distinct")
+        );
+        // StateReads is assigned once. Move the log service to its own store.
+        attach(Arc::new(MemoryStore::new()));
+        let record = binding(&system, None).unwrap();
+        assert_eq!(record, binding(&system, Some(&record)).unwrap());
+        assert!(!has_incomplete_ncsp_import(&system.store()));
+        system.shutdown().await.unwrap();
+    }
 }

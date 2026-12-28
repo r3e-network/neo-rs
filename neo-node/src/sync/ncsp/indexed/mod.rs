@@ -122,7 +122,6 @@ impl Stores {
 
     fn check_destination(&self, h: &SnapshotHistory, genesis: UInt256) -> Result<()> {
         Requirements::from_stores(self).check(h)?;
-        let interrupted = has_incomplete_ncsp_import(&self.primary);
         if let Some(logs) = &self.logs {
             ensure!(
                 logs.settings().enabled
@@ -130,39 +129,54 @@ impl Stores {
                     && logs.settings().network == h.network,
                 "ApplicationLogs configuration differs from the signed source"
             );
-            if !interrupted && !empty(&logs.store())? {
-                let observed = logs.inspect_tip(0, &genesis, &[])?;
-                ensure!(
-                    observed.watermark == Some((0, genesis)) && observed.block_available,
-                    "NCSP refuses to overwrite a populated ApplicationLogs store"
-                );
-            }
         }
         if let Some(tracker) = &self.tracker {
             ensure!(
                 !tracker.is_disabled() && tracker.settings().network == h.network,
                 "TokensTracker is disabled or configured for a different network"
             );
-            if !interrupted && !empty(&tracker.store())? {
-                let checkpoint = tracker
-                    .try_persisted_checkpoint()
-                    .map_err(anyhow::Error::msg)?;
-                ensure!(
-                    checkpoint.is_some_and(|c| c.verifies(h.network, 0, genesis)),
-                    "NCSP refuses to overwrite a populated TokensTracker store"
-                );
-            }
         }
         if let Some(reads) = &self.reads {
-            let store = reads
-                .persistent_store()
-                .context("enable persistent StateReads before importing an indexed NCSP")?;
-            if !interrupted && !empty(&store)? {
-                reads
-                    .reload_snapshot(0)
-                    .map_err(anyhow::Error::msg)
-                    .context("NCSP refuses to overwrite a populated StateReads store")?;
-            }
+            ensure!(
+                reads.has_persistent_store(),
+                "enable persistent StateReads before importing an indexed NCSP"
+            );
+        }
+        if !has_incomplete_ncsp_import(&self.primary) {
+            self.check_genesis_indexes(h.network, genesis)?;
+        }
+        Ok(())
+    }
+
+    // A fresh restore may claim empty indexes or a matching genesis. Checking
+    // the log tip also rejects a later NCSP anchor left beside the H0 cursor.
+    fn check_genesis_indexes(&self, network: u32, genesis: UInt256) -> Result<()> {
+        if let Some(logs) = &self.logs
+            && !empty(&logs.store())?
+        {
+            logs.verify_snapshot_tip(0, &genesis, &[])
+                .map_err(anyhow::Error::msg)
+                .context("NCSP refuses to overwrite a populated ApplicationLogs store")?;
+        }
+        if let Some(tracker) = &self.tracker
+            && !empty(&tracker.store())?
+        {
+            let checkpoint = tracker
+                .try_persisted_checkpoint()
+                .map_err(anyhow::Error::msg)?;
+            ensure!(
+                checkpoint.is_some_and(|c| c.verifies(network, 0, genesis)),
+                "NCSP refuses to overwrite a populated TokensTracker store"
+            );
+        }
+        if let Some(reads) = &self.reads
+            && let Some(store) = reads.persistent_store()
+            && !empty(&store)?
+        {
+            reads
+                .reload_snapshot(0)
+                .map_err(anyhow::Error::msg)
+                .context("NCSP refuses to overwrite a populated StateReads store")?;
         }
         Ok(())
     }
@@ -196,6 +210,11 @@ impl Stores {
         }
         Ok(())
     }
+}
+
+pub(super) fn check_fresh_indexes(system: &NeoSystem) -> Result<()> {
+    Stores::attached(system)?
+        .check_genesis_indexes(system.settings().network, system.genesis_block().hash())
 }
 
 fn empty(store: &Arc<dyn Store>) -> Result<bool> {
