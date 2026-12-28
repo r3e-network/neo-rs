@@ -1488,7 +1488,7 @@ fn ncsp_inspect_selects_known_indexes_with_strict_file_digests() {
     for pin in [
         digest.clone(),
         format!("ledger={digest}"),
-        format!("application_logs:{}", digest),
+        format!("application_logs:{digest}"),
         format!("tokens_tracker= {digest}"),
         format!("state_reads=0x{digest}"),
         format!("state_reads={}", &digest[..63]),
