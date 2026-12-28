@@ -24,7 +24,7 @@ set -euo pipefail
 #
 # Stop the node and signer first. Keep signer journals outside restored stores.
 # A local consensus lease requires Linux flock or the native db restore command.
-# Use separate targets except for the original primary/ConsensusState layout.
+# Original ConsensusState and default network plugin paths move with the primary.
 
 usage() {
   sed -n '4,27p' "$0" | sed 's/^# \{0,1\}//'
@@ -137,7 +137,41 @@ vacant() { [[ ! -e "$1" && ! -L "$1" ]]; }
 
 SOURCE_ABS="$(absolute "$SOURCE")"
 PRIMARY="$(manifest_value primary_store || true)"
-RECOVERY_INDEX=""
+NETWORK_ID=""
+magic="$(manifest_value network_magic || true)"
+if [[ "$magic" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( magic <= 4294967295 )); then
+  printf -v NETWORK_ID '%08X' "$magic"
+fi
+
+# An empty slot may share its parents with other files in the primary copy.
+check_nested_slot() {
+  local root="$1" rel="$2"
+  vacant "$root/$rel" || die "primary snapshot already contains $rel"
+  while [[ "$rel" == */* ]]; do
+    rel="${rel%/*}"
+    vacant "$root/$rel" || [[ -d "$root/$rel" && ! -L "$root/$rel" ]] ||
+      die "primary snapshot already contains an incompatible $rel"
+  done
+}
+
+# Keep all targets in the plan so any other overlap, including a second
+# store at the same slot, is still rejected regardless of manifest order.
+NESTED_PATHS=()
+nest_store() {
+  local parent="$1" child="$2" index="$3" rel
+  [[ "$child" == "$parent/"* ]] || return 1
+  rel="${child#"$parent/"}"
+  case "$rel" in
+    ConsensusState) ;;
+    "Plugins/ApplicationLogs/ApplicationLogs_$NETWORK_ID"|\
+    "Plugins/TokensTracker/TokensBalanceData_$NETWORK_ID"|\
+    "Plugins/StateReads/StateReads_$NETWORK_ID")
+      [[ -n "$NETWORK_ID" ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  check_nested_slot "$SOURCE/$PRIMARY" "$rel"
+  NESTED_PATHS[$index]="$rel"
+}
 
 DEST_NAMES=()
 DEST_PATHS=()
@@ -170,15 +204,12 @@ plan() {
     for i in "${!DEST_PATHS[@]}"; do
       [[ "${DEST_NAMES[$i]}" != "$name" ]] || die "duplicate store in backup manifest: $name"
       overlap "${DEST_PATHS[$i]}" "$dest_abs" || continue
-      # The default dBFT recovery store is part of the live primary tree.
-      # Only fold this layout when both paths came from the manifest.
+      # Only fold original paths. --to and explicit overrides stay independent.
       if [[ -n "$PRIMARY" && "$original" == 1 && "${originals[$i]}" == 1 ]]; then
-        if [[ "$name" == "$PRIMARY" && "${DEST_PATHS[$i]}" == "$dest_abs/ConsensusState" ]]; then
-          RECOVERY_INDEX="$i"
-          continue
-        elif [[ "${DEST_NAMES[$i]}" == "$PRIMARY" && "$dest_abs" == "${DEST_PATHS[$i]}/ConsensusState" ]]; then
-          RECOVERY_INDEX="${#DEST_PATHS[@]}"
-          continue
+        if [[ "$name" == "$PRIMARY" ]]; then
+          nest_store "$dest_abs" "${DEST_PATHS[$i]}" "$i" && continue
+        elif [[ "${DEST_NAMES[$i]}" == "$PRIMARY" ]]; then
+          nest_store "${DEST_PATHS[$i]}" "$dest_abs" "${#DEST_PATHS[@]}" && continue
         fi
       fi
       die "store targets overlap: ${DEST_PATHS[$i]} and $dest. Use --to for separate directories"
@@ -188,9 +219,6 @@ plan() {
     DEST_PATHS+=("$dest_abs")
     originals+=("$original")
   done
-  if [[ -n "$RECOVERY_INDEX" ]]; then
-    vacant "$SOURCE/$PRIMARY/ConsensusState" || die "primary snapshot already contains ConsensusState"
-  fi
 }
 plan
 
@@ -253,10 +281,14 @@ check_signing_records() {
   die "cannot inspect signing state under $root"
 }
 for index in "${!DEST_NAMES[@]}"; do
-  kind=snapshot
-  if [[ "$index" == "$RECOVERY_INDEX" ]]; then kind=nested; fi
-  check_signing_records "$SOURCE/${DEST_NAMES[$index]}" "$kind"
-  check_signing_records "${DEST_PATHS[$index]}" destination
+  if [[ -n "${NESTED_PATHS[$index]-}" ]]; then
+    # The live child is checked recursively from the primary, never as a
+    # separate root where a consensus watermark could be merged.
+    check_signing_records "$SOURCE/${DEST_NAMES[$index]}" nested
+  else
+    check_signing_records "$SOURCE/${DEST_NAMES[$index]}" snapshot
+    check_signing_records "${DEST_PATHS[$index]}" destination
+  fi
 done
 
 # Match the native restore contract. Every MDBX copy needs a checksum.
@@ -381,7 +413,7 @@ trap 'exit 143' TERM
 
 # Prepare every store before moving the first live directory.
 for index in "${!DEST_NAMES[@]}"; do
-  [[ "$index" != "$RECOVERY_INDEX" ]] || continue
+  [[ -z "${NESTED_PATHS[$index]-}" ]] || continue
   name="${DEST_NAMES[$index]}"
   dest="${DEST_PATHS[$index]}"
   previous="$dest.pre-restore-$TIMESTAMP"
@@ -403,10 +435,15 @@ for index in "${!DEST_NAMES[@]}"; do
   echo "  copying $name to $staged ..."
   cp -a "$SOURCE/$name" "$staged" || die "failed to stage store '$name'"
   STAGED_IDS[$index]="$(directory_id "$staged")" || die "cannot identify staged store '$name'"
-  if [[ "$name" == "$PRIMARY" && -n "$RECOVERY_INDEX" ]]; then
-    vacant "$staged/ConsensusState" || die "primary snapshot already contains ConsensusState"
-    cp -a "$SOURCE/${DEST_NAMES[$RECOVERY_INDEX]}" "$staged/ConsensusState" ||
-      die "failed to stage ConsensusState for '$name'"
+  if [[ "$name" == "$PRIMARY" ]]; then
+    for child in "${!NESTED_PATHS[@]}"; do
+      rel="${NESTED_PATHS[$child]}"
+      check_nested_slot "$staged" "$rel"
+      nested="$staged/$rel"
+      mkdir -p "${nested%/*}"
+      cp -a "$SOURCE/${DEST_NAMES[$child]}" "$nested" ||
+        die "failed to stage $rel for '$name'"
+    done
   fi
   if [[ -e "$dest" ]]; then
     for wm in "$dest"/consensus-watermark-*.jsonl; do

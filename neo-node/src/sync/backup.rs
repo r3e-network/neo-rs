@@ -601,7 +601,7 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
 enum StoreKind {
     Local,
     Snapshot,
-    RecoverySnapshot,
+    NestedSnapshot,
 }
 
 /// Only top-level consensus watermarks have a merge rule. A renamed directory
@@ -646,7 +646,7 @@ fn check_signing_records(
             if journal.ends_with(".watermark.jsonl")
                 || journal == "double-sign-watermark.jsonl"
                 || (watermark
-                    && (dir != root || store == StoreKind::RecoverySnapshot || !kind.is_file()))
+                    && (dir != root || store == StoreKind::NestedSnapshot || !kind.is_file()))
                 || (name.ends_with(".lease") && (!watermark || snapshot || !kind.is_file()))
             {
                 return Err(format!(

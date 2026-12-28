@@ -290,6 +290,200 @@ fn restore_preserves_default_consensus_store_in_either_manifest_order() {
     }
 }
 
+mod nested_plugins {
+    use super::*;
+
+    const MAGIC: u32 = 0x4e45_4f50;
+
+    // Backup labels can be aliases. Only the original paths identify the slots.
+    fn stores(magic: u32) -> [(&'static str, String); 5] {
+        [
+            ("data", String::new()),
+            ("dbft", "ConsensusState".into()),
+            (
+                "logs",
+                format!("Plugins/ApplicationLogs/ApplicationLogs_{magic:08X}"),
+            ),
+            (
+                "tokens",
+                format!("Plugins/TokensTracker/TokensBalanceData_{magic:08X}"),
+            ),
+            (
+                "reads",
+                format!("Plugins/StateReads/StateReads_{magic:08X}"),
+            ),
+        ]
+    }
+
+    fn fixture(magic: u32, reverse: bool) -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("snapshot");
+        let target = root.path().join("restore");
+        let mut entries = stores(magic);
+        if reverse {
+            entries.reverse();
+        }
+        let names = entries.each_ref().map(|(name, _)| *name).join(",");
+        let mut manifest = format!(
+            "format=neo-rs-backup/1\nnetwork_magic={magic}\nprimary_store=data\nstores={names}\n"
+        );
+        for (name, slot) in entries {
+            let dest = target.join("data").join(slot);
+            fs::create_dir_all(&dest).unwrap();
+            fs::write(dest.join("mdbx.dat"), format!("old {name}")).unwrap();
+            let copy = backup.join(name);
+            fs::create_dir_all(&copy).unwrap();
+            let file = copy.join("mdbx.dat");
+            fs::write(&file, format!("new {name}")).unwrap();
+            let digest = sha256_file_hex(&file).unwrap();
+            manifest.push_str(&format!(
+                "store.{name}={}\nsha256.{name}/mdbx.dat={digest}\n",
+                dest.display()
+            ));
+        }
+        fs::write(backup.join(BACKUP_MANIFEST), manifest).unwrap();
+        Fixture {
+            _root: root,
+            backup,
+            target,
+        }
+    }
+
+    fn check_tree(data: &Path, magic: u32, version: &str) {
+        for (name, slot) in stores(magic) {
+            assert_eq!(
+                fs::read_to_string(data.join(slot).join("mdbx.dat")).unwrap(),
+                format!("{version} {name}")
+            );
+        }
+    }
+
+    fn check_original(f: &Fixture) {
+        check_tree(&f.target.join("data"), MAGIC, "old");
+        assert_eq!(fs::read_dir(&f.target).unwrap().count(), 1);
+    }
+
+    fn refused(f: &Fixture) {
+        for dry_run in [true, false] {
+            restore_backup(&f.backup, None, dry_run).unwrap_err();
+            check_original(f);
+        }
+    }
+
+    #[test]
+    fn restore_in_place_or_split_in_either_order() {
+        for (magic, reverse) in [(MAGIC, false), (MAGIC, true), (0, false), (u32::MAX, true)] {
+            let f = fixture(magic, reverse);
+            let split = f._root.path().join("split");
+            restore_backup(&f.backup, Some(&split), false).unwrap();
+            assert!(!split.join("data/Plugins").exists());
+            assert!(!split.join("data/ConsensusState").exists());
+            for (name, _) in stores(magic) {
+                assert_eq!(
+                    fs::read_to_string(split.join(name).join("mdbx.dat")).unwrap(),
+                    format!("new {name}")
+                );
+            }
+            restore_backup(&f.backup, None, true).unwrap();
+            check_tree(&f.target.join("data"), magic, "old");
+            restore_backup(&f.backup, None, false).unwrap();
+            check_tree(&f.target.join("data"), magic, "new");
+            let saved = fs::read_dir(&f.target)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("data.pre-restore-")
+                })
+                .unwrap();
+            check_tree(&saved, magic, "old");
+            assert_eq!(fs::read_dir(&f.target).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn wrong_magic_and_ambiguous_targets_do_not_publish() {
+        let f = fixture(MAGIC, true);
+        let path = f.backup.join(BACKUP_MANIFEST);
+        let original = fs::read_to_string(&path).unwrap();
+        let network = format!("network_magic={MAGIC}\n");
+        for replacement in [
+            String::new(),
+            format!("network_magic={}\n", MAGIC + 1),
+            format!("network_magic=0{MAGIC}\n"),
+            format!("network_magic=+{MAGIC}\n"),
+            "network_magic=4294967296\n".to_owned(),
+        ] {
+            fs::write(&path, original.replace(&network, &replacement)).unwrap();
+            refused(&f);
+        }
+        fs::write(&path, original.replace("primary_store=data\n", "")).unwrap();
+        refused(&f);
+
+        // Two labels cannot own one slot, and a plugin path is not a wildcard.
+        let logs = format!("Plugins/ApplicationLogs/ApplicationLogs_{MAGIC:08X}");
+        let primary = f.target.join("data");
+        let dbft = format!("store.dbft={}", primary.join("ConsensusState").display());
+        for slot in [
+            logs.clone(),
+            format!("{logs}/nested"),
+            "Plugins/ApplicationLogs".into(),
+        ] {
+            let dest = primary.join(slot);
+            let text = original.replace(&dbft, &format!("store.dbft={}", dest.display()));
+            assert_ne!(text, original);
+            fs::write(&path, text).unwrap();
+            refused(&f);
+        }
+    }
+
+    #[test]
+    fn occupied_or_signing_slots_do_not_publish() {
+        let f = fixture(MAGIC, false);
+        let slot = format!("Plugins/ApplicationLogs/ApplicationLogs_{MAGIC:08X}");
+        let occupied = f.backup.join("data").join(&slot);
+        fs::create_dir_all(&occupied).unwrap();
+        fs::write(occupied.join("keep"), b"original").unwrap();
+        refused(&f);
+        assert_eq!(fs::read(occupied.join("keep")).unwrap(), b"original");
+
+        for ancestor in ["Plugins", "Plugins/ApplicationLogs"] {
+            let f = fixture(MAGIC, true);
+            let file = f.backup.join("data").join(ancestor);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"keep").unwrap();
+            refused(&f);
+            assert_eq!(fs::read(&file).unwrap(), b"keep");
+        }
+
+        for local in [false, true] {
+            let f = fixture(MAGIC, false);
+            let dir = if local {
+                f.target.join("data").join(&slot)
+            } else {
+                f.backup.join("logs")
+            };
+            let path = dir.join(WATERMARK);
+            fs::write(&path, b"signing state").unwrap();
+            refused(&f);
+            assert_eq!(fs::read(path).unwrap(), b"signing state");
+        }
+    }
+
+    #[test]
+    fn failed_merge_keeps_the_whole_original_tree() {
+        let f = fixture(MAGIC, true);
+        let journal = f.target.join("data").join(WATERMARK);
+        fs::write(&journal, [0xff]).unwrap();
+        let err = restore_backup(&f.backup, None, false).unwrap_err();
+        assert!(err.contains("watermark"), "{err}");
+        check_original(&f);
+        assert_eq!(fs::read(journal).unwrap(), [0xff]);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn restore_rejects_aliases_under_a_snapshot_and_missing_files_before_moving() {

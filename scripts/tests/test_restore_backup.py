@@ -354,6 +354,133 @@ class RestoreBackupTests(unittest.TestCase):
         self.assertIn("SHA-256 mismatch", result.stderr)
         self.assert_original_stores()
 
+    def add_node_layout(self, order="logs,recovery,reads,tokens,primary,extra"):
+        primary = self.add_recovery().parent
+        magic = 0x00ABCDEF
+        children = {"recovery": Path("ConsensusState")}
+        plugins = {
+            "logs": "ApplicationLogs/ApplicationLogs",
+            "tokens": "TokensTracker/TokensBalanceData",
+            "reads": "StateReads/StateReads",
+        }
+        manifest = self.backup / "BACKUP_MANIFEST"
+        text = manifest.read_text().replace("primary,recovery,extra", order)
+        text += f"network_magic={magic}\n"
+        for name, plugin in plugins.items():
+            if name not in order.split(","):
+                continue
+            children[name] = Path(f"Plugins/{plugin}_{magic:08X}")
+            child = primary / children[name]
+            child.mkdir(parents=True)
+            (child / "mdbx.dat").write_bytes(f"current {name}".encode())
+            source = self.backup / name
+            source.mkdir()
+            data = f"saved {name}".encode()
+            (source / "mdbx.dat").write_bytes(data)
+            text += f"store.{name}={child}\nsha256.{name}/mdbx.dat={sha256(data).hexdigest()}\n"
+        manifest.write_text(text)
+        return children
+
+    def assert_children(self, parent, children, version="current"):
+        for name, rel in children.items():
+            self.assertEqual((parent / rel / "mdbx.dat").read_bytes(), f"{version} {name}".encode())
+
+    def test_devnet_plugins_and_consensus_state_move_with_primary(self):
+        children = self.add_node_layout("primary,logs,recovery,extra")
+        self.restore("--dry-run")
+        self.assert_original_stores()
+        self.restore()
+        self.assert_children(self.target / "primary", children, "saved")
+        self.assert_children(next(self.target.glob("primary.pre-restore-*")), children)
+
+    def test_all_plugin_snapshots_before_primary_and_unrelated_override(self):
+        children = self.add_node_layout()
+        self.restore("--store", f"extra={self.root / 'other'}")
+        self.assert_children(self.target / "primary", children, "saved")
+        self.assert_children(next(self.target.glob("primary.pre-restore-*")), children)
+        self.assertEqual((self.root / "other/mdbx.dat").read_bytes(), b"snapshot")
+        self.assertEqual((self.target / "extra/mdbx.dat").read_bytes(), b"current")
+
+    def assert_layout_refused(self, reason, *args):
+        for mode in (("--dry-run",), ()):
+            with self.subTest(mode=mode):
+                result = self.run_restore(*mode, *args)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(reason, result.stderr)
+                self.assert_original_stores()
+
+    def test_nested_plugins_require_exact_network_and_original_paths(self):
+        children = self.add_node_layout()
+        primary = self.target / "primary"
+        logs = primary / children["logs"]
+        manifest = self.backup / "BACKUP_MANIFEST"
+        text = manifest.read_text()
+        for dest in (logs / "nested", primary / "Plugins/other", primary / "Plugins",
+                     primary / children["tokens"], str(logs).replace("ABCDEF", "abcdef")):
+            with self.subTest(dest=dest):
+                manifest.write_text(text.replace(f"store.logs={logs}", f"store.logs={dest}"))
+                self.assert_layout_refused("overlap")
+        for dest in (logs, primary / "other"):
+            manifest.write_text(text.replace(f"store.extra={self.target / 'extra'}", f"store.extra={dest}"))
+            self.assert_layout_refused("overlap")
+        manifest.write_text(text)
+        for override in (f"primary={primary}", f"logs={logs}"):
+            self.assert_layout_refused("overlap", "--store", override)
+        magic = 0x00ABCDEF
+        for value in (0, 4294967295):
+            manifest.write_text(text.replace(f"network_magic={magic}", f"network_magic={value}")
+                                .replace("_00ABCDEF", f"_{value:08X}"))
+            self.restore("--dry-run")
+        for value in (str(magic + 1), f"0{magic}", f"+{magic}", str(2**32 + magic), None):
+            with self.subTest(magic=value):
+                line = f"network_magic={value}\n" if value is not None else ""
+                manifest.write_text(text.replace(f"network_magic={magic}\n", line))
+                self.assert_layout_refused("overlap")
+        separate = self.root / "standalone"
+        self.restore("--to", separate)
+        self.assertFalse((separate / "primary/Plugins").exists())
+        self.assert_children(separate, {name: name for name in children}, "saved")
+        self.assert_children(primary, children)
+
+    def test_plugin_slots_must_be_free_and_exclude_signing_records(self):
+        children = self.add_node_layout()
+        slot = self.backup / "primary" / children["logs"]
+        slot.parent.mkdir(parents=True)
+        slot.mkdir()
+        self.assert_layout_refused("already contains")
+        slot.rmdir()
+        slot.parent.rmdir()
+        slot.parent.write_bytes(b"occupied")
+        self.assert_layout_refused("already contains")
+        slot.parent.unlink()
+        for path in (self.backup / "tokens", self.target / "primary" / children["reads"]):
+            (path / WATERMARK).write_bytes(b"record")
+            self.assert_layout_refused("signing")
+            (path / WATERMARK).unlink()
+        (self.backup / "logs/mdbx.dat").write_bytes(b"changed")
+        self.assert_layout_refused("SHA-256 mismatch")
+
+    def test_plugin_copy_failure_prevents_any_move(self):
+        # An unrelated first store must stay staged while copying the last child.
+        children = self.add_node_layout("extra,logs,recovery,primary,reads,tokens")
+        self.intercept("cp", 'case "$2" in */tokens) exit 3 ;; esac')
+        self.intercept("mv", 'echo "unexpected move" >&2')
+        result = self.run_restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed to stage", result.stderr)
+        self.assertNotIn("unexpected move", result.stderr)
+        self.assert_original_stores()
+        self.assert_children(self.target / "primary", children)
+
+    def test_publish_failure_restores_all_nested_databases(self):
+        children = self.add_node_layout()
+        self.intercept("mv", 'case "$1:$2" in */store:*/extra) exit 3 ;; esac')
+        result = self.run_restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed to publish", result.stderr)
+        self.assert_original_stores()
+        self.assert_children(self.target / "primary", children)
+
     def test_later_merge_failure_never_moves_the_first_store(self):
         self.wm.write_bytes(b"recent\n")
         (self.backup / "extra" / WATERMARK).write_bytes(b"old\n")

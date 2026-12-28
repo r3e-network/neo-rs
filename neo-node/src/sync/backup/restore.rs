@@ -2,16 +2,16 @@
 //! later handoff fails, reverse all earlier handoffs in the opposite order.
 //! The operator must stop writers throughout, including during rollback.
 use super::*;
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use tempfile::TempDir;
-
-const RECOVERY: &str = "ConsensusState";
 
 struct Target {
     name: String,
     src: PathBuf,
     dst: PathBuf,
-    recovery: Option<PathBuf>,
+    /// Relative path in the restored tree -> independent snapshot directory.
+    nested: BTreeMap<PathBuf, PathBuf>,
     leases: Vec<(OsString, JournalLease)>,
 }
 
@@ -72,6 +72,46 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+// v1 manifests name the original paths. Match only the node's default slots,
+// independent of store labels and of the restoring host's plugin settings.
+fn nested_slots(network: Option<&str>) -> Vec<PathBuf> {
+    let mut slots = vec![PathBuf::from("ConsensusState")];
+    if let Some(raw) = network
+        && let Ok(magic) = raw.parse::<u32>()
+        && magic.to_string() == raw
+    {
+        for (plugin, prefix) in [
+            ("ApplicationLogs", "ApplicationLogs"),
+            ("TokensTracker", "TokensBalanceData"),
+            ("StateReads", "StateReads"),
+        ] {
+            slots.push(
+                Path::new("Plugins")
+                    .join(plugin)
+                    .join(format!("{prefix}_{magic:08X}")),
+            );
+        }
+    }
+    slots
+}
+
+fn check_slot(root: &Path, slot: &Path) -> Result<(), String> {
+    let dest = root.join(slot);
+    let mut path = root.to_path_buf();
+    for component in slot {
+        path.push(component);
+        if occupied(&path)?
+            && (path == dest || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()))
+        {
+            return Err(format!(
+                "primary snapshot already contains {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn targets(source: &Path, to: Option<&Path>) -> Result<Vec<Target>, String> {
     let fields = read_manifest(&source.join(BACKUP_MANIFEST))?;
     let stores = fields
@@ -98,14 +138,13 @@ fn targets(source: &Path, to: Option<&Path>) -> Result<Vec<Target>, String> {
             name: name.to_owned(),
             src: source.join(name),
             dst,
-            recovery: None,
+            nested: BTreeMap::new(),
             leases: Vec::new(),
         });
     }
 
-    // The named validator roles use one nested recovery DB. Publish both
-    // snapshots as a single tree, irrespective of the manifest's store order.
-    // Explicit --to always produces independent store directories.
+    // Stage nested stores with the primary so they move and roll back as one
+    // tree. Explicit --to always produces independent store directories.
     if to.is_none()
         && let Some(primary) = fields.get("primary_store").filter(|p| !p.is_empty())
     {
@@ -113,19 +152,19 @@ fn targets(source: &Path, to: Option<&Path>) -> Result<Vec<Target>, String> {
             .iter()
             .find(|s| s.name == *primary)
             .ok_or_else(|| format!("unknown primary store '{primary}'"))?;
-        let recovery = parent.dst.join(RECOVERY);
-        if let Some(index) = plan.iter().position(|s| s.dst == recovery) {
-            if occupied(&parent.src.join(RECOVERY))? {
-                return Err(format!("primary snapshot already contains {RECOVERY}"));
+        let root = parent.dst.clone();
+        let mut nested = BTreeMap::new();
+        for slot in nested_slots(fields.get("network_magic").map(String::as_str)) {
+            let dst = root.join(&slot);
+            if let Some(index) = plan.iter().position(|s| s.dst == dst) {
+                // A duplicate stays in the plan and fails the overlap check.
+                nested.insert(slot, plan.remove(index).src);
             }
-            let child = plan.remove(index);
-            let parent = plan
-                .iter_mut()
-                .find(|s| s.name == *primary)
-                .expect("primary still present");
-            check_signing_records(&child.src, StoreKind::RecoverySnapshot, &mut parent.leases)?;
-            parent.recovery = Some(child.src);
         }
+        plan.iter_mut()
+            .find(|s| s.name == *primary)
+            .expect("primary still present")
+            .nested = nested;
     }
     for (i, target) in plan.iter().enumerate() {
         for other in &plan[..i] {
@@ -140,6 +179,10 @@ fn targets(source: &Path, to: Option<&Path>) -> Result<Vec<Target>, String> {
     }
     for target in &mut plan {
         check_signing_records(&target.src, StoreKind::Snapshot, &mut target.leases)?;
+        for (slot, src) in &target.nested {
+            check_slot(&target.src, slot)?;
+            check_signing_records(src, StoreKind::NestedSnapshot, &mut target.leases)?;
+        }
         check_signing_records(&target.dst, StoreKind::Local, &mut target.leases)?;
     }
     Ok(plan)
@@ -173,7 +216,7 @@ impl Staged {
             name,
             src,
             dst,
-            recovery,
+            nested,
             ..
         } = &target;
         let mut old_name = dst.file_name().expect("checked destination").to_owned();
@@ -193,9 +236,10 @@ impl Staged {
         let staged = scratch.path().join("store");
         copy_dir_recursive(src, &staged)
             .map_err(|err| format!("failed to stage store '{name}': {err}"))?;
-        if let Some(recovery) = recovery {
-            copy_dir_recursive(recovery, &staged.join(RECOVERY))
-                .map_err(|err| format!("failed to stage {RECOVERY}: {err}"))?;
+        for (slot, snapshot) in nested {
+            check_slot(&staged, slot)?;
+            copy_dir_recursive(snapshot, &staged.join(slot))
+                .map_err(|err| format!("failed to stage {}: {err}", slot.display()))?;
         }
         Ok(Self {
             target,
@@ -300,7 +344,7 @@ pub(crate) fn restore_backup(
     if dry_run {
         for target in &plan {
             info!(target: "neo", store=%target.name, from=%target.src.display(),to=%target.dst.display(),
-                recovery=?target.recovery,"restore dry-run plan");
+                nested=?target.nested,"restore dry-run plan");
         }
         return Ok(verified);
     }
@@ -355,7 +399,7 @@ mod tests {
             name: "main".into(),
             src,
             dst: dst.clone(),
-            recovery: None,
+            nested: BTreeMap::new(),
             leases: Vec::new(),
         };
         let mut stage = Staged::new(target, 7).unwrap();
