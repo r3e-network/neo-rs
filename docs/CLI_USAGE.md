@@ -196,7 +196,9 @@ Subcommands:
 | `doctor` | Run local health diagnostics (clock, storage, mmap, `--repair` for torn JSONL tails) |
 | `db` | Database inspection, backup, restore, pruning, and MPT rebuild (`backup`, `verify-backup`, `restore`, `prune-history`, `rebuild-mpt`, `dump-storage`) |
 | `snapshot` | Snapshot export/import and NeoFS snap-sync |
-| `ncsp` | Post-quantum `ML-DSA-65` NCSP signing (`keygen`, `pubkey`, `sign`, `verify`, `sign-catalog`, `verify-catalog`) |
+| `export-ncsp` / `db export-ncsp` | Write a compact v3 package with `--output PATH`. Add `--indexes` to export indexed v4 at the current tip. |
+| `import-ncsp` | Read a signed package with `--input PATH`. Add `--trust-indexes` to require v4 and optionally `--ncsp-package-sha256 HEX` to pin the file. Place top-level options such as `--import-only` before the subcommand. |
+| `ncsp` | `ML-DSA-65` operator signing (`keygen`, `pubkey`, `sign`, `verify`, `sign-catalog`, `verify-catalog`) and [offline v4 inspection](NCSP_INDEX_PROOFS.md#inspect-a-package-locally) (`inspect`) |
 | `wallet` | Offline wallet creation/inspection utilities |
 | `tui` / `attach` | Live terminal dashboard attached to a running node's RPC |
 | `service` | Plan, install, query, start, stop, restart or uninstall an OS-managed instance |
@@ -225,7 +227,7 @@ Key options:
 | RPC | `--rpc-bind`, `--rpc-port`, `--rpc-disable-cors`, `--rpc-user`, `--rpc-pass`, `--rpc-pass-file`, `--rpc-tls-cert`, `--rpc-tls-cert-password`, `--rpc-allow-origins`, `--rpc-allowed-ips`, `--rpc-disabled-methods`, `--rpc-hardened`, `--rpc-exchange` |
 | Logging | `--logging-path`, `--logging-level`, `--logging-format`, `--daemon` |
 | Health & SRE | `--health-port`, `--health-bind` (default `127.0.0.1`), `--health-max-header-lag`, `--health-min-peers`, `--health-max-block-age-secs`, `--shutdown-drain-secs`, `--upgrade-dir`, `--supervise`, `--autoupgrade`, `--autopilot`, `--stop-on-eof` |
-| Import / Export | `--import-acc`, `--import-ncsp`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-cutoff-storage`, `--export-ncsp-tokens-storage`, `--trusted-state-root` |
+| Import / Export | `--import-acc`, `--import-ncsp`, `--trust-ncsp-indexes`, `--ncsp-package-sha256`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-indexes`, `--export-ncsp-cutoff-storage`, `--export-ncsp-tokens-storage`, `--trusted-state-root` |
 | Validation checks | `--check-config`, `--check-storage`, `--check-all` |
 | State root | `--state-root`, `--state-root-path`, `--state-root-full-state` |
 | Wallet & signing | `--wallet`, `--wallet-password`, `--wallet-password-file`, `--hsm*` |
@@ -242,7 +244,64 @@ configuration check does not verify the package contents.
 Environment settings
 - Most options can also be set via env vars (`NEO_CONFIG`, `NEO_STORAGE`, `NEO_RPC_PORT`, `NEO_LOG_LEVEL`, etc.).
 - Run `neo-node --help` to see the exact env var attached to each flag.
-- `--fast-sync` (or `[fast_sync] enabled = true`) defaults `NEO_IMPORT_EMPTY_BATCH_SIZE=2048`. A fresh MainNet node downloads the signed `NCSP v3` catalog unless `--fast-sync-url` or `[fast_sync] source_url` names the NGD catalog or an `.acc` package. See [fast-sync.md](fast-sync.md).
+- `NEO_IMPORT_EMPTY_BATCH_SIZE` defaults to `2048` for ACC imports. An eligible fresh MainNet node uses the signed NCSP catalog. TestNet defaults to NGD. Only the default MainNet catalog can select the [pinned v2 checkpoint](fast-sync.md#single-mainnet-v2-exception).
+
+### Choose an NCSP package
+
+`--export-ncsp PATH` defaults to [compact v3](ncsp-v3.md). Add
+`--export-ncsp-indexes` on a stopped source to include its retained history
+and enabled indexes in v4. Omit v3 range, cutoff, window and token-store
+options. [Sign the finished file](ncsp-signing.md) separately.
+
+Before restoring v4, [check the receiving profile offline](NCSP_INDEX_PROOFS.md#check-a-receiving-role).
+Run in the receiver's working directory with `neo-node` on `PATH`,
+`exchange.toml`, `exchange.ncsp`, `exchange.ncsp.sig` and an independently
+approved public key in `operator.pub`.
+
+```bash
+export NEO_NCSP_ML_DSA_PUBKEY="$(cat ./operator.pub)"
+neo-node ncsp inspect --package ./exchange.ncsp \
+  --network mainnet --role exchange --config ./exchange.toml
+```
+
+Use the intended network. For a private committee, supply its TOML and
+omit `--network`. Without explicit target options the report omits `target`.
+On success, check `target.requirements` and `target.package_compatible`.
+The latter covers the configured indexes, network, genesis and applicable
+record formats. `target.state_root_pin_checked` indicates whether the
+checkpoint matched a supplied `--trusted-state-root` or profile pin.
+Check `target.in_memory` before a one-shot restore.
+Inspection opens no node database and checks neither RPC access nor signer
+readiness. Use `--check-config` separately for the startup configuration.
+
+When present, `history.state_reads.coverage` describes completed read sets
+in the package. `continuous_from` starts the last uninterrupted run through
+`history.height`. `covered_blocks` counts heights across all runs, including
+recorded empty sets. `ranges` counts the runs. See [imported coverage](admin-console.md#ncsp-import-history)
+for the corresponding Web fields.
+
+For v4, use `--import-ncsp PATH --trust-ncsp-indexes --import-only` on
+fresh stores. `[fast_sync] trust_indexes = true` is the persistent equivalent
+of the trust flag. It requires v4 for local package imports and fast sync,
+with no fallback to v3 or ACC. Explicitly pin the operator's public key in
+`NEO_NCSP_ML_DSA_PUBKEY`. Use `NEO_NCSP_STATE_ROOT_RPC` for independent
+reference RPCs on the same network. `--trusted-state-root` adds a tip check
+and leaves the RPC checks in force.
+
+To [pin the reviewed v4 file](fast-sync.md#pin-the-approved-v4-file), pass
+`--ncsp-package-sha256 HEX` at import or startup, or set `package_sha256`
+under `[fast_sync]`. Use the 64 hex digits in `package_sha256` from the
+approved report. CLI and profile pins must agree. Import requires explicit
+index trust. During `ncsp inspect`, `target.package_pin_checked` refers to
+the receiver's configured file pin. To require an exact file independently
+of a profile, pass `--expect-sha256 HEX` to `ncsp inspect`. Any supplied
+profile pin must also match. The optional `--expect-id` checks the logical
+`snapshot_id`, which can stay the same after recompression.
+
+Run a fixed package import separately before installing a service or using
+`--supervise` or `--autoupgrade`. On success, remove the import arguments
+and any fixed package URL. Keep the same working directory, profile and
+stores. See [role-specific bootstrap](fast-sync.md#restore-role-indexes-with-ncsp-v4).
 
 ### Stop a MainNet replay at a chosen height
 

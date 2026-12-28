@@ -282,6 +282,15 @@ print(status["network_magic"], status["current_height"], status["reason"])
 
 先核对 `network_magic` 与预期部署，再比较连续样本的 `current_height`、`tip_hash`、`header_lag` 和 `sample_status`。若 `sample_status` 为 `unavailable`、`stale` 或 `height_changed`，等下一轮采样。`null` 不能当作零票、空交易池或角色落选。`fast_sync=true` 或区块头尚未追平时先排查同步。`reason` 可用于分类，`next_check` 供管理员阅读。
 
+普通 N3 节点的 `neo_get_node_status` 和 `neo_get_sync_status` 可返回 `snapshot_history`。可直接从 MCP 结果或 `agent_monitor.py` 输出的 `node.snapshot_history` 核对最近一次完成的 [NCSP 导入](fast-sync.md#restore-role-indexes-with-ncsp-v4)。实时采样过期时监控脚本仍保留这份历史记录。节点会检查记录的网络和导入高度对应的区块哈希。对象缺失或为 `null` 时来源未知。
+
+- `height` 是导入完成时的高度。`ledger_from` 是保留的首个非创世区块头高度，`compact_through` 是精简历史的最后一个高度。v4 也可能继承早期的精简区间。
+- v4 可带 `source`。用 `source.snapshot_id` 对照原包的逻辑内容，包括本机未启用的索引。仅改变压缩级别或分帧不会改变这个值。核对实际文件和签名方时，将 `source.package_sha256` 与[经审核的原包摘要](fast-sync.md#pin-the-approved-v4-file)比较，将 `source.operator_key_sha256` 与原始公钥字节的摘要比较。`source.contract_state_sha256` 和 `source.contract_state_rows` 只覆盖合约状态行，不能证明历史交易已逐笔执行。
+- `application_logs.verified_from` 是导入时核对的回执区间起点，`null` 表示未确立区间。`tokens_tracker.transfers` 只说明是否启用了转账索引。恢复扫描前还要检查当前索引进度、保留限制和业务检查点对应的实际回执。
+- v4 的 `snapshot_history.state_reads.coverage` 来自实际恢复的 StateReads 索引。[离线预检](CLI_USAGE.md#choose-an-ncsp-package)中的 `history.state_reads.coverage` 描述包内记录，接收方可能未启用该索引。缺少 `coverage` 时覆盖范围未知。
+
+例如导入高度为 8，`continuous_from=6`、`covered_blocks=5`、`ranges=2` 表示最后一段从 6 连续到 8，两段共记录了 5 个高度。已记录的空读取集也计入，包含创世块时从 0 计数。摘要没有列出较早区间的具体位置，不能把缺口当成空读取集，也不能据此判断交易回执或转账记录是否完整。
+
 `neo_get_node_status` 和 `neo_get_consensus_status` 的新鲜样本可包含 `consensus_recovery`。监控脚本会在 `node` 和启用的 `consensus` 下分别保留该对象。`enabled` 指看门狗的自动处置开关。结合 `heartbeat_age_ms`、`height_age_ms`、`last_action` 和 `retry_in_ms` 区分同伴断开、停高、任务无响应和退避。`peer_retries`、`recovery_requests`、`restarts` 只统计本进程的补连、成功排队的恢复请求和共识任务重启。出现 `exhausted` 时请转人工核实。缺少该对象时不能推断运行正常。参见[共识值守](NODE_ROLES.md#consensus-recovery)。
 
 `neo_get_mempool` 的 `counts.witness_bans` 给出本机当前隔离的见证版本数。超时本身不能证明无效或恶意。Agent 的读写令牌都不能列举、延长或解除这些隔离。遇到重复超时，先核对链上结果和节点负载，再请管理员从[见证超时列表](admin-console.md#witness-timeouts)复核。
@@ -541,6 +550,8 @@ Web 返回单笔结果和 `tip_hash`，不返回发送方、异常原文或 `loc
 
 普通 N3 节点会核对保留下来的区块头、交易列表的 Merkle 根、交易是否在列表中以及交易内容与查询哈希是否相符。发现矛盾时整批查询失败。历史快照可能只保留交易索引和部分区块哈希，此时 `blocktime=null`。请从有完整区块和日志的节点补查后再处理收款。
 
+单笔和批量查询的已确认交易可带两个来源标记，`agent_monitor.py --tx` 也会保留它们。`compact_history=true` 表示交易高度落在已知的精简区间，`false` 表示已知不在该区间，缺失或 `null` 表示未知。精简区间内即使 `transaction_available=true`，交易体也可能用占位见证重建，此时 `witnesses_may_be_incomplete=true`。其余情况该项为 `null` 或缺失，不能据此确认原始签名。核对签名版本时请另取原始签名字节，交易哈希不包含见证。
+
 普通 N3 节点和私网管理进程都用 `execution_evidence` 描述已确认交易的执行依据。早期版本可能缺少此字段，不能据此假定账本与日志相符。
 
 | `execution_evidence` | 观察与处理 |
@@ -732,8 +743,8 @@ stdio 只保留与请求 `id` 匹配的三种 HTTP 协议错误。HTTP 400 的 `
 
 从仓库根目录运行 `python3 -B scripts/test_agent.py --binary ./target/release/neo-node`。Windows 使用 `python -B scripts/test_agent.py --binary .\target\release\neo-node.exe`。
 
-[验收脚本](../scripts/test_agent.py)使用带 `mdbx,admin,mcp` 的构建，在临时目录创建内存节点、私网身份和独立凭据，检查开关、令牌校验、HTTP、stdio、权限目录、空池与未知交易、Web 在线撤销和恢复，以及标准输入关闭后的退出。它不向真实交易池发出控制操作，也不验证真实入账、跨节点出块或外部模型行为。运行 `python3 -B scripts/verify_roles.py --group operations` 可以在一次性私链上验证网关重启后分别核对 HALT 转账与 FAULT 交易、拒绝错误检查点并续扫，以及人工暂扣和 Agent 控制的边界。
+该验收脚本使用带 `mdbx,admin,mcp` 的构建，在临时目录创建内存节点、私网身份和独立凭据，检查开关、令牌校验、HTTP、stdio、权限目录、空池与未知交易、Web 在线撤销和恢复，以及标准输入关闭后的退出。它不向真实交易池发出控制操作，也不验证真实入账、跨节点出块或外部模型行为。运行 `python3 -B scripts/verify_roles.py --group operations` 可以在一次性私链上验证网关重启后分别核对 HALT 转账与 FAULT 交易、拒绝错误检查点并续扫，以及人工暂扣和 Agent 控制的边界。
 
-可选的[官方 SDK 互操作验收](../scripts/check_agent_sdk.py)分别用两个独立 Python 环境运行。一个安装 `mcp==1.30.0`，另一个安装 `mcp==2.4.1`。在各自环境下执行 `python -B scripts/check_agent_sdk.py --binary ./target/release/neo-node`，检查 stdio 和 HTTP 的协议协商、权限目录、状态、共识和交易查询。前面的监控、席位比对和回执脚本只用标准库，无需安装 SDK。
+可选的官方 SDK 互操作验收分别用两个独立 Python 环境运行。一个安装 `mcp==1.30.0`，另一个安装 `mcp==2.4.1`。在各自环境下执行 `python -B scripts/check_agent_sdk.py --binary ./target/release/neo-node`，检查 stdio 和 HTTP 的协议协商、权限目录、状态、共识和交易查询。前面的监控、席位比对和回执脚本只用标准库，无需安装 SDK。
 
 协议细节可查 [MCP 2026-07-28 发现](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)、[目录缓存](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching)、[2025-11-25 传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 和 [Python SDK 客户端](https://py.sdk.modelcontextprotocol.io/client/)。

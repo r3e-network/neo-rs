@@ -1,154 +1,320 @@
 # NCSP and data-package fast sync
 
-`neo-node` can bootstrap a fresh MainNet/TestNet chain from a sync package
-instead of requesting every block from peers. Export writes an `.ncsp` file.
-Import reads that file, or downloads one and imports it.
+`neo-node` can bootstrap from a local package or download one before P2P starts.
+Choose the history you need **before the first boot**. The examples use a build
+with MDBX support and `neo-node` on `PATH`.
 
-## Overview
+## Choose a source
 
-When the persistent storage directory is missing or empty, MainNet and TestNet start
-fast sync automatically. The node selects a catalog, downloads the package
-for the local height, verifies it, imports it, and then joins P2P for the
-remaining tail.
+| Need | Bootstrap | What remains available |
+| --- | --- | --- |
+| Current N3 state for a full node, RPC endpoint or validator | Signed compact [NCSP v3](ncsp-v3.md), or the eligible MainNet default below | State at the cutoff, a traceable ledger window and older transaction hashes with heights. Original witnesses and bodies can be missing. |
+| Recent receipts and transfers from local execution | v3 with a cutoff below the tip and the required plugins enabled during import | Full blocks after the cutoff are executed locally. Retention settings can shorten the result. |
+| Existing receipt, token or persistent StateReads indexes | [Indexed NCSP v4](#restore-role-indexes-with-ncsp-v4) from a trusted operator | Only the source's retained data for the target's enabled services. No reconstruction of missing history. |
+| Historical state proofs or independently executed history from genesis | Run `archive` from genesis, or restore a compatible full-state v4 archive when operator-attested history is acceptable | A pruned source cannot supply discarded trie nodes. Enabling `full_state` later does not recover them. |
 
-Catalog selection:
-
-| Condition | Catalog / package |
-| --- | --- |
-| MainNet, and the operator did not name a catalog or package URL | Signed `NCSP v3` catalog `https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev/config.json` |
-| TestNet, and the operator did not name a catalog or package URL | NGD catalog `https://sync.ngd.network/config.json` |
-| `--fast-sync-url`, `[fast_sync] url`, or `[fast_sync] source_url` names the NGD catalog, an NGD host, or an `.acc` / `.acc.zip` package | That NGD package path |
-| The operator names any other catalog or package URL | That URL |
-
-An explicit NGD choice always downloads and imports the NGD `.acc` package.
-The node does not replace that choice with the signed `NCSP v3` catalog.
+For a genesis replay, start with empty chain **and** index stores, disable fast
+sync and omit all package and NeoFS import options. Enable the required plugins
+before replay. The `archive` and `dev` roles default to `auto = false`. A fresh
+`exchange` node normally qualifies for automatic bootstrap. Its readiness
+checks can pass even when receipts from before the cutoff are absent.
 
 ## Fresh storage
 
-Automatic bootstrap stays off when any of these is true:
-
-- `--no-fast-sync` or `[fast_sync] auto = false`
-- the storage directory already contains chain data
-- the node uses the ephemeral `memory` backend
-- the operator selected NeoFS archive sync
-- the network is not MainNet or TestNet
-- `--import-acc` or `--import-ncsp` already names a local package
-
-Explicit fast sync and NeoFS archive sync require a persistent backend and a storage path.
-
-A default MainNet boot with empty storage needs no `--fast-sync` flag and no
-trust environment variables. The node fetches `config.json` and
-`config.json.sig`, checks the catalog `ML-DSA-65` signature with the
-published verifying key, downloads `mainnet/mainnet-<height>.ncsp` and its
-`.sig`, checks the package signature, checksum, external `getstateroot(H)` /
-`getblockhash(H)` from the built-in MainNet RPC list, committee witness, and
-rebuilt MPT, then imports.
-
-`NEO_NCSP_ML_DSA_PUBKEY`, `--trusted-state-root`, and
-`NEO_NCSP_STATE_ROOT_RPC` override the published defaults. When the operator
-does not pin `HEIGHT:ROOT`, production import uses the matching external RPC
-tip as the independent height and root.
-
-The published object set is:
-
-- `config.json` and `config.json.sig`
-- `mainnet/mainnet-<height>.ncsp` and `mainnet/mainnet-<height>.ncsp.sig`
-
-The catalog `sha256` and `md5` must match the uploaded compact package. After
-upload, a fresh storage directory must be able to download that catalog,
-verify the signatures, import the package, and match the public tip state
-root.
-
-The current MainNet compact package is height `15929943`, `320348807` bytes,
-SHA-256 `a6d0262e7c3fd3a2915788015589b8cb00d9506c8b3e818033c2b9ffa674facf`.
-
-## Manual export and import
-
 ```bash
-# Single-store NCSP v3 state snapshot (cutoff == tip, zero tail blocks)
-neo-node --storage ./data/mainnet --export-ncsp ./chain.ncsp
-
-# Two-store NCSP v3 verifiable stateful package (cutoff state + Section 6 token hints + full tail blocks)
-neo-node --storage ./data/mainnet-tip \
-  --export-ncsp ./chain-v3.ncsp \
-  --export-ncsp-cutoff-storage ./data/mainnet-cutoff \
-  --export-ncsp-tokens-storage ./data/mainnet-cutoff/TokensBalanceData_334F454E
-
-# Verify and import NCSP v3
-neo-node --storage ./data/fresh --import-ncsp ./chain.ncsp --import-only
+neo-node --network mainnet --role full --storage ./data/mainnet
 ```
 
-`--export-ncsp`, `--import-ncsp`, and `--fast-sync` use `NCSP v3` exclusively (legacy `v1`/`v2` headers are rejected).
-See [ncsp-v3.md](ncsp-v3.md).
+With `[fast_sync] auto = true`, fast sync runs on MainNet or TestNet when
+the persistent storage directory is missing or empty. A local `--import-acc`
+or `--import-ncsp` takes precedence. Selecting NeoFS archive sync, using
+the memory backend, or passing
+`--no-fast-sync` disables the automatic download. A local NCSP still needs
+independent RPC evidence.
 
-## Enabling it
+| Effective source | Selection |
+| --- | --- |
+| MainNet default | Signed NCSP catalog `https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev/config.json` |
+| TestNet default | NGD block archive catalog `https://sync.ngd.network/config.json` |
+| `--fast-sync-url` or `[fast_sync] url` | Requests a JSON catalog or direct package on each launch. [Installed v4 snapshots can resume locally](#what-happens-on-boot). |
+| `[fast_sync] source_url` | Selects the source when `url` is unset. By itself it does not request a download on every launch. |
 
-Per run (env var `NEO_FAST_SYNC=1` works too):
-
-```bash
-neo-node --config neo_testnet_node.toml --fast-sync
-```
-
-Use the NGD package on MainNet:
+An explicit NGD choice stays on the block archive path. For example, to use
+NGD on MainNet or explicitly fetch the TestNet default, run one of the following
+in its own working directory.
 
 ```bash
 neo-node --network mainnet --storage ./data/mainnet --fast-sync-url https://sync.ngd.network/config.json
+neo-node --network testnet --storage ./data/testnet --fast-sync
 ```
 
-Or permanently in the profile:
+`--fast-sync`, `NEO_FAST_SYNC=true` and `[fast_sync] enabled = true` request an
+explicit download even when `auto = false`. To keep the automatic policy, use
+the following defaults and leave `url` unset.
 
 ```toml
 [fast_sync]
-enabled = true
+enabled = false
 auto = true
-# Leave source_url unset for the defaults above.
 # source_url = "https://sync.ngd.network/config.json"
 # cache_dir = "./data/bootstrap"
 # keep_package = false
 ```
 
-Requirements (fail fast, before networking starts):
+### Single MainNet v2 exception
 
-- the `mdbx` storage backend with a storage path (`--storage` or
-  `[storage.path]`); fast sync cannot run in the in-memory backend;
-- a MainNet or TestNet network magic (or a configured NCSP catalog mirror).
+The default signed MainNet catalog can select exactly one legacy v2 package.
+Leave both `url` and `source_url` unset, use the built-in publisher key and
+leave index trust off. The node checks `config.json.sig`, the exact package
+entry `mainnet/mainnet-15929943.ncsp` on that same published host, the
+package's `.sig` and the pinned values below.
 
-An explicit `--import-acc PATH` takes precedence: the operator already
-supplied a package, so no automatic selection runs.
+| Property | Required value |
+| --- | --- |
+| Start and end | `0` and `15929943` |
+| Package length | `320348807` bytes |
+| SHA-256 | `a6d0262e7c3fd3a2915788015589b8cb00d9506c8b3e818033c2b9ffa674facf` |
+
+This checkpoint has no holder hints or replay tail. It still requires the
+independent state-root and block-hash checks. Supplying even the same catalog
+URL explicitly, using a mirror, or importing the file locally cannot select
+this exception. Other v2 files and all v1 containers are rejected.
+
+## Signature and RPC checks
+
+For NCSP, keep `chain.ncsp.sig` beside `chain.ncsp`. The package operator
+attests to the file bytes. Obtain the operator's public key independently
+using the [signing guide](ncsp-signing.md). MainNet's default compact download
+uses its published key and built-in reference RPC list without extra settings.
+
+Production imports query `getstateroot(H)` and `getblockhash(H)` at the
+package tip. Every configured endpoint must agree on the root and block hash,
+and at least one must return a state-validator witness. A v3 cutoff below
+the tip without a stored witness needs the same checks at **its own height**.
+A distinct tip witness cannot substitute for it. An optional
+`--trusted-state-root HEIGHT:ROOT` adds a tip pin and leaves RPC verification
+in force. When `[fast_sync] trusted_state_root` and the effective CLI pin
+(including `NEO_TRUSTED_STATE_ROOT`) are both set, they must name the same
+height and root. Update or remove a stale profile pin before changing the
+approved checkpoint.
+
+Use `NEO_NCSP_STATE_ROOT_RPC` for a comma-separated list of independent
+RPCs on the package network. The fallback is `NEO_REFERENCE_ROOTS_RPC` and
+then the built-in MainNet list. Configure the correct network explicitly
+for other chains. The reference node must already serve the requested
+heights and witnesses. Even `--import-only` performs these requests.
+
+## Restore role indexes with NCSP v4
+
+This example moves one MainNet exchange node to a fresh instance. Run the
+source and destination steps in **different working directories**. Each has
+its own `exchange.toml` and a private, single-line `./secrets/rpc.pass`.
+The commands assume the same RPC user on both systems. Match each instance's
+actual credentials and paths. The exchange profile is validated even during
+offline maintenance.
+
+### Source
+
+1. Stop the source cleanly after the ledger and enabled indexes reach the
+   same committed tip above genesis. Reuse its normal network, profile,
+   working directory, plugin root and any `--storage` override. Relative
+   plugin stores live under `NEO_PLUGINS_DIR` (default `data/Plugins`) in
+   per-plugin subdirectories. Changing `--storage` alone leaves them there.
+2. Export with StateService enabled and a persisted root at the tip.
+   Use the **actual** index settings that produced those stores. Omit v3
+   range, window, cutoff and tracker-store export options.
+3. Sign the finished file with a separate operator key. The example assumes
+   the [encrypted key and password file](ncsp-signing.md) already exist
+   on the signing host.
+
+```bash
+neo-node --network mainnet --config ./exchange.toml \
+  --rpc-user exchange-custody --rpc-pass-file ./secrets/rpc.pass \
+  --export-ncsp ./exchange.ncsp --export-ncsp-indexes
+neo-node ncsp sign --package ./exchange.ncsp \
+  --key ./keys/ncsp-signer.json --password-file ./keys/ncsp-signer.pass
+```
+
+Transfer only `exchange.ncsp` and `exchange.ncsp.sig`. On the recipient,
+obtain the trusted operator key as `operator.pub` through an independent
+channel. Keep the signing key and password on the signing host.
+
+Before import, [inspect the signed v4 package offline](NCSP_INDEX_PROOFS.md)
+to compare its logical ID and section digests. Separate SP1 tools can check
+contract state in one frame or [by subtree](NCSP_INDEX_PROOFS.md#verify-larger-checkpoints-by-subtree).
+Neither check establishes receipt history.
+
+### Destination
+
+Generate a profile only if this instance has none. Check paths, network,
+retention and tracker options against the source before importing.
+`--show-role` previews effective settings. It cannot verify history coverage.
+
+```bash
+neo-node init --role exchange --output ./exchange.toml
+neo-node --network mainnet --config ./exchange.toml --show-role
+neo-node --network mainnet --config ./exchange.toml \
+  --rpc-user exchange-custody --rpc-pass-file ./secrets/rpc.pass --check-config
+```
+
+Use a fresh destination, including all configured index paths. The example
+assumes an independent MainNet reference node is reachable on loopback port
+`30332`. Substitute your own reference endpoint. Set the variables in the
+import process's shell and check each command succeeds before proceeding.
+
+```bash
+export NEO_NCSP_ML_DSA_PUBKEY="$(cat ./operator.pub)"
+export NEO_NCSP_STATE_ROOT_RPC="http://127.0.0.1:30332"
+neo-node ncsp inspect --package ./exchange.ncsp \
+  --network mainnet --config ./exchange.toml --role exchange
+```
+
+The [recipient check](NCSP_INDEX_PROOFS.md#check-a-receiving-role)
+compares index and retention settings before writing to storage. Review
+`target.package_compatible` and `target.in_memory`. Without explicit
+target options the same command produces a source-only report.
+Check the reported network, height, block hash, state root and retained
+history against the intended checkpoint. To import exactly the reviewed
+file, enter its approved `package_sha256` below. Use the same Bash shell.
+
+```bash
+read -r -p 'Approved package_sha256 (64 hex digits) ' package_sha256
+neo-node --network mainnet --config ./exchange.toml \
+  --rpc-user exchange-custody --rpc-pass-file ./secrets/rpc.pass \
+  --import-ncsp ./exchange.ncsp --trust-ncsp-indexes --import-only \
+  --ncsp-package-sha256 "$package_sha256"
+```
+
+A v4 import requires both the explicit public key and index authorization.
+It verifies the signed file, network, genesis, external tip, witnesses, local
+state root and configured index checks. The operator attests to historical
+receipts and transfers. There is no zero-knowledge proof of execution or
+completeness. The node does not replay the entire history to verify them.
+An indexed import cannot fall back to v3, v2, ACC or a NeoFS block archive.
+
+After a successful one-shot import, start the node with its ordinary settings.
+Remove the fixed package path or URL before using a service, `--supervise` or
+`--autoupgrade`. Use the same working directory and stores on every restart.
+
+```bash
+neo-node --network mainnet --config ./exchange.toml \
+  --rpc-user exchange-custody --rpc-pass-file ./secrets/rpc.pass
+```
+
+### Pin the approved v4 file
+
+The optional `--ncsp-package-sha256 HEX` applies to a local import or an
+explicit v4 download. To keep checking the recorded source on restart,
+set `trust_indexes = true` and `package_sha256 = "…"` in `[fast_sync]`.
+Replace the ellipsis with exactly 64 hex digits, without `0x` or spaces.
+A CLI value must match the profile. The pin does not enable downloads,
+authorize indexes or run a proof.
+
+On a fresh store, supply `--import-ncsp PATH`, `--fast-sync-url URL` or
+`--fast-sync` with a configured `source_url` for your v4 package or catalog.
+The built-in catalogs cannot bootstrap a pinned file. After import, even
+`--no-fast-sync` checks the pin against `snapshot_history.source.package_sha256`
+on the local chain. This works after further P2P blocks and for a private
+network restored from a local file. The original file need not stay on disk.
+
+| Failure | What to check |
+| --- | --- |
+| CLI pin conflicts with the profile | Check the service arguments and profile together. Neither value takes precedence. |
+| Package SHA-256 does not match the required file | Compare the reviewed `package_sha256` with the actual package. Recompression can change it while preserving the logical `snapshot_id`. |
+| Installed SHA-256 is missing or mismatched | Check the network, working directory, data path and original inspection report. Use fresh stores to install a different checkpoint. |
+
+### Match role and history
+
+| Destination | Source and destination checks |
+| --- | --- |
+| `exchange` | Require ApplicationLogs and at least NEP-17. Default profiles also request NEP-11 and transfer history. Match log retention, tracker retention and the per-account cap. Each requested standard and transfer history must exist on the source. |
+| `archive` | Use matching archive profiles with both token standards and transfer history. A full-state v4 destination requires a full-state source with no compact cutoff, roots from genesis through the tip and the referenced trie nodes. |
+| `full`, `rpc` or a signing node | Restore the chain and only the enabled plugins. Extra sections are checked but skipped for disabled services. A pruned target rebuilds its current trie. Keep local signing identities and role prerequisites separate from the package. |
+| Any profile with StateReads | Enable persistent StateReads on both sides with matching retention. A historical trace can be absent even if a store is present. |
+
+For example, an archive using the standard MainNet archive profile and
+default plugin paths can follow the same signing and trust procedure.
+Run the export on the stopped source and the import in the destination's
+fresh working directory after transferring the signed package. Set the
+two environment variables in the destination example above.
+
+```bash
+# Source
+neo-node --network mainnet --role archive --storage ./data/archive \
+  --export-ncsp ./archive.ncsp --export-ncsp-indexes
+# Destination, after signing, transfer and key verification
+neo-node --network mainnet --role archive --storage ./data/archive \
+  --import-ncsp ./archive.ncsp --trust-ncsp-indexes --import-only
+```
+
+An export with ApplicationLogs requires real receipts through the tip in
+the retained execution range. A zero-tail compact import has only an
+unexecuted log anchor at its cutoff. Wait for later blocks with real receipts
+before attempting that indexed export. Any earlier compact cutoff, missing
+holder hints, retention limits and transfer caps still apply after re-export.
+After normal startup, authenticated `GET /api/roles` with `--web` or
+`neo_get_node_status` with `--agent` can show `snapshot_history`.
+`compact_through` marks an inclusive compact cutoff. The record describes
+the import. Current coverage can change with retention. An absent record
+means unknown.
+Check known transactions and account history before routing clients to the
+new node. See [exchange deployment](EXCHANGE_DEPLOYMENT.md).
+
+NCSP excludes wallet files, private keys, local consensus signing watermarks,
+dBFT recovery files and NeoFS storage-node objects. For `consensus` or a
+signing `candidate`, preserve the node's own signer and recovery state.
+Restoring chain history alone does not authorize signing.
+`--role neofs` manages a separate storage runtime. See
+[node roles](NODE_ROLES.md) for role-specific prerequisites.
 
 ## What happens on boot
 
-1. **Catalog fetch** — the node reads the selected catalog and maps its
-   network to the `n3mainnet` / `n3testnet` entry. The legacy N2 `mainnet`
-   entry is ignored. The signed `NCSP v3` catalog also requires a matching
-   `config.json.sig`.
-2. **Local height check** — if the local chain is already at or above the
-   catalog tip, the bootstrap is a no-op and the node starts normally. An
-   `NCSP v3` package refuses to wipe a store whose height is already greater
-   than `0`. A lagging node must catch up over P2P, or the operator must
-   start from an empty `--storage` directory.
-3. **Package selection** — the smallest package the local chain can resume
-   from: a tail increment whose `start <= local height < end` (largest `start`
-   wins), or the full archive otherwise. The importer skips records at or
-   below the local height, so resuming mid-chain is exact.
-4. **Download** — resumable HTTP with range requests, up to 10 attempts with
-   backoff, progress logs every 30 s, and SHA-256 or MD5 verification against
-   the catalog. A complete-but-corrupt file is deleted and re-downloaded; a
-   partial file is resumed. An already-verified file in `cache_dir` is reused
-   without network access.
-5. **Extraction & import** — an `.acc` payload is extracted (archive entry
-   names are flattened to their file name, so an archive cannot write outside
-   `cache_dir`) and imported through the regular accelerated importer. An
-   `.ncsp` package is verified and imported from the file header version.
-6. **Cleanup** — the archive, extracted payload, and offset index are removed
-   unless `keep_package = true`. The node then joins the network and syncs the
-   remaining tail blocks over P2P normally.
+On MainNet or TestNet, an ordinary start with a JSON catalog and
+`trust_indexes = true` can skip the catalog entirely. The node must find
+a completed v4 import with `snapshot_history.source` bound to its local
+chain and a consistent ledger tip. P2P handles newer blocks. No operator
+key is needed for that local check. If supplied, the key and trusted root
+must match the original checkpoint, even after the chain advances.
+
+First bootstrap, `--import-only` and older records without `source` still
+require the explicit operator key to consult the indexed catalog. A
+[file pin](#pin-the-approved-v4-file) rejects a missing source on a
+nonempty ledger. Without that pin, a catalog ahead of a completed ledger
+cannot replace it. Remove the download request and catch up over P2P.
+
+For an interrupted restore, rerun the NCSP import explicitly with
+`--import-ncsp PATH` or `--fast-sync` and the original source and trust
+settings. Keep the same network, data directory, plugin configuration
+and databases. Current markers bind the original primary and index
+databases. Copying files back to the same paths can change their identities.
+Legacy one-byte markers lack that binding and require empty plugin stores.
+An ACC import cannot complete a marked restore. A fresh primary
+also refuses populated indexes before writing genesis, even when they are
+optional for the role. Preserve the original databases for investigation
+if an identity or watermark check fails.
+
+1. Catalog mode reads `n3mainnet` or `n3testnet`. The legacy N2 `mainnet`
+   entry is ignored. A direct package URL skips the catalog.
+2. If the local height has reached the catalog tip, the download is skipped.
+   Otherwise the node selects a usable increment with the largest
+   `start <= local height < end` or the full package. ACC skips already
+   committed blocks. With index trust, both the full entry and the selected
+   package must start at zero. The same explicit operator key must verify
+   the catalog and the v4 file. NCSP requires a fresh ledger or a marked
+   interrupted import. Continue a lagging chain over P2P with `--no-fast-sync`.
+3. The downloader supports resumable HTTP ranges, up to five attempts per
+   segment and up to ten single-stream attempts. Downloads are capped at
+   64 GiB. For larger packages, stage the file and signature locally.
+   Catalog checks prefer SHA-256 and fall back to MD5. An archive checksum
+   detects corruption. NCSP additionally verifies the operator signature.
+4. The importer reads one package. Unless `keep_package = true`, the node
+   removes the cached package after successful import. Without `--import-only`,
+   normal P2P synchronization follows.
 
 ## Acceleration measures (automatic)
 
-When fast sync is active the node applies the import-tuned defaults before
-the storage backend is constructed. Explicit operator settings are never
-overridden:
+The ACC importer uses the following settings. Explicit operator settings
+take precedence.
 
 | Setting | Fast-sync default | Override |
 |---------|-------------------|----------|
@@ -159,73 +325,34 @@ overridden:
 Use `--import-only` for a bounded `.acc` replay. Later P2P synchronization
 does not use the import limit. Neither NCSP nor NeoFS is an `.acc` stream.
 
-When importing signed `.ncsp` packages, `neo-node` verifies the detached
-`ML-DSA-65` `.ncsp.sig` envelope before touching disk. An `NCSP v3` package
-combines a verified cutoff state snapshot (live contract state, columnar window
-headers, unsigned window transactions, and historical transaction hashes) with
-optional untrusted non-native token holder hints (re-verified locally via NeoVM)
-and optional full replayable tail blocks for authentic `ApplicationLogs`,
-`TokensTracker`, and `StateRoot` progression; see [ncsp-v3.md](ncsp-v3.md).
-Legacy `v1` and `v2` `.ncsp` containers are rejected fail-closed.
+## Cache and source selection
 
-The importer's fast-sync execution mode (no mempool, no relay, batched state
-commits) is engaged automatically for package imports — the same path used by
-`--import-acc`.
-
-## Files
-
-| Path | Purpose |
-|------|---------|
-| `cache_dir` (default `./data/bootstrap`) | package download + extraction |
-| `cache_dir/<md5>.zip` | the verified package archive (reused across restarts) |
-| `cache_dir/<name>.acc` | extracted payload (removed after import unless `keep_package`) |
-
-## Limitations
-
-- Package availability is up to the selected catalog; if no package covers the
-  local height, boot fails with a clear error rather than silently syncing
-  from scratch.
-- Fast sync imports one package per boot. The tail between the package end
-  and the network tip is synced over P2P like a normal catch-up.
-- NGD publishes MD5 as its integrity check; it protects against corruption
-  and mirrors, not against a compromised origin. The signed `NCSP v3` path
-  adds the catalog and package `ML-DSA-65` signatures plus the external
-  state-root check.
+`[fast_sync] cache_dir` defaults to `./data/bootstrap`. Catalog downloads use
+the preferred digest as the filename stem. Partial transfers may leave
+`.part` and `.part.meta` files for resumption. Use `--fast-sync-keep-package`
+or `keep_package = true` to retain a successful download. A cached NCSP still
+requires the signature and independent RPC checks. If the catalog has no
+usable package for the local height, that request fails.
 
 ## API reference
 
 | Surface | Role |
 | --- | --- |
-| `[fast_sync] auto` | Fresh-storage automatic bootstrap. Default `true`. |
-| `[fast_sync] source_url` | Catalog used when `url` is unset. Unset selects the MainNet `NCSP v3` catalog or the TestNet NGD catalog. |
-| `[fast_sync] url` / `--fast-sync-url` | Explicit package or catalog URL. An NGD URL selects the NGD package. |
-| `[fast_sync] trusted_state_root` / `--trusted-state-root` | Optional `HEIGHT:ROOT` pin for `NCSP v3`. |
-| `NEO_NCSP_ML_DSA_PUBKEY` | Optional verifying-key override. The published MainNet catalog uses the built-in key when this is unset. |
-| `NEO_NCSP_STATE_ROOT_RPC` | Optional comma-separated RPC override for the external tip check. |
-
-## Usage examples
-
-Default MainNet fresh node:
-
-```bash
-neo-node --network mainnet --storage ./data/mainnet
-```
-
-MainNet node that must use the NGD package:
-
-```bash
-neo-node --network mainnet --storage ./data/mainnet --fast-sync-url https://sync.ngd.network/config.json
-```
-
-```toml
-[fast_sync]
-source_url = "https://sync.ngd.network/config.json"
-```
+| `[fast_sync] auto` | Fresh-storage automatic bootstrap, normally `true`. |
+| `[fast_sync] source_url` | Source for eligible bootstraps when `url` is unset. |
+| `[fast_sync] url` / `--fast-sync-url` | Explicit package or catalog URL. |
+| `--export-ncsp PATH` | Write v3 by default. See [single-store and two-store commands](ncsp-v3.md#operator-commands). |
+| `--export-ncsp-indexes` | With `--export-ncsp PATH`, export the source tip and enabled indexes as v4. |
+| `[fast_sync] trust_indexes` / `--trust-ncsp-indexes` | Require operator-signed v4 during local import or fast sync. Default `false`. |
+| `[fast_sync] package_sha256` / `--ncsp-package-sha256` | Optional [exact v4 file pin](#pin-the-approved-v4-file). Requires explicit index trust. |
+| `[fast_sync] trusted_state_root` / `--trusted-state-root` | Additional tip pin in `HEIGHT:ROOT` form. |
+| `NEO_NCSP_ML_DSA_PUBKEY` | Public key in hex. Optional override for v3, mandatory explicit pin for v4. The v2 exception requires the published key. |
+| `NEO_NCSP_STATE_ROOT_RPC` | Independent RPC endpoints for the tip and any required cutoff evidence. |
 
 ## Tests
 
-`resolve_download_target_defaults_to_ncsp_on_mainnet_and_honors_explicit_ngd`
-checks that an unset MainNet catalog selects the signed `NCSP v3` URL, that
-an unset TestNet catalog selects NGD, and that an explicit NGD `source_url`
-or `--fast-sync-url` keeps the NGD catalog. `url_selects_ngd_package_for_acc_and_ngd_hosts`
-checks `.acc` URLs and `sync.ngd.network` hosts.
+The source tests `resolve_download_target_defaults_to_ncsp_on_mainnet_and_honors_explicit_ngd`
+and `url_selects_ngd_package_for_acc_and_ngd_hosts` check catalog selection.
+`only_the_default_mainnet_catalog_can_select_the_published_cutoff` covers
+the legacy exception. `each_anchor_needs_full_agreement_and_a_witness`
+checks the agreement and witness requirements.

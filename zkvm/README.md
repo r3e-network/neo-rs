@@ -12,6 +12,7 @@ Standalone `#![no_std]` stateless Neo N3 MPT witness + pure-computation NeoVM ve
 - `sp1/` — SP1 `v6.10.0` workspace patching `sha2 = "0.10.9"` to `patch-sha2-0.10.9-sp1-6.10.0`:
   - `guest/`: invokes `neo_zk_guest::prove_any_transition` and commits the 112B/160B `NZKJ` journal; invalid inputs halt nonzero without committing public values.
   - `host/`: CLI supporting `--vkey`, `--execute`, `--prove`, `--mode core|compressed`, `--verify-proof`, `--expected-vkey`, `--input`, `--chain`, `--expected-post-root`, `--save-proof`, and `--check-tamper`.
+  - `ncsp-guest/` covers complete small states (`NCSJ`). `ncsp-shard-guest/` proves canonical subtrees (`NCSW`) with a different key. `ncsp-host/` verifies both formats. [Verify a signed NCSP v4 package offline](../docs/NCSP_INDEX_PROOFS.md#verify-an-approved-package-in-one-command) with `sp1/verify_ncsp.py`. The block measurements below apply to `guest/` and `host/`.
 
 ## Current Proof Boundary
 

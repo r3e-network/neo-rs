@@ -121,7 +121,8 @@ class ReleaseWorkflow(unittest.TestCase):
         docs = ["AGENT_GUIDE", "NODE_ROLES", "EXCHANGE_DEPLOYMENT", "UPGRADE_GUIDE",
                 "CLI_USAGE", "DEVNET", "admin-console", "SYSTEM_INTEGRATION",
                 "EXCHANGE_INTEGRATION", "DEPLOYMENT", "COUNCIL", "RPC_HARDENING",
-                "fast-sync", "ncsp-v3", "ncsp-modules", "ncsp-signing", "OPERATIONS", "MONITORING"]
+                "fast-sync", "ncsp-v3", "ncsp-modules", "ncsp-signing", "NCSP_INDEX_PROOFS",
+                "OPERATIONS", "MONITORING"]
         clients = [f"scripts/agent_{name}.py" for name in ("monitor", "consensus", "receipt", "scan", "outbox", "council")]
         assets = ["config/config.example.toml", "config/mainnet-full-validation.toml",
                   "LICENSE", "README.md", *clients,

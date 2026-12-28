@@ -519,7 +519,17 @@ When block bodies are pruned, `blockhash` or `blocktime` can be null. Where a ba
 
 The [read-only Agent](AGENT_GUIDE.md) exposes `local_rebroadcast` in `neo_get_node_status`. Compare `tracked` with `capacity` and check `interval_secs`, `worker.state`, `worker.last_heartbeat_ms` and `last_cycle`. A zero interval disables the worker while registrations can still exist. A `no_peers` or `peers_unavailable` cycle preserves the next batch. `queued` counts announcements handed to the local P2P task. Confirm actual inclusion and execution separately.
 
-After NCSP sync, a transaction below the traceable window may have only its hash and inclusion height. Both `gettransactionheight` and the status endpoint return that height. The status response sets `transaction_available` to `false` and returns `null` for `sender`, `valid_until_block`, `network_fee` and `system_fee`. The block hash and timestamp may also be unavailable. With a retained transaction body, `transaction_available` is `true`. Compact anchors omit the original transaction witnesses.
+After compact NCSP sync, a transaction below the traceable window may have only its hash and inclusion height. Both `gettransactionheight` and the status endpoint return that height. The status response sets `transaction_available` to `false` and returns `null` for `sender`, `valid_until_block`, `network_fee` and `system_fee`. The block hash and timestamp may also be unavailable.
+
+For a confirmed transaction, both `/status` and `/receipt` distinguish inclusion, available content and provenance.
+
+| Field | Interpretation |
+| --- | --- |
+| `transaction_available` | `true` means a body can be read. A reconstructed body can contain placeholder witnesses. |
+| `compact_history` | `true` through the recorded compact cutoff, `false` outside it or for a known import without a compact range, `null` if provenance is unknown. |
+| `witnesses_may_be_incomplete` | `true` when the body is available in the compact range, otherwise `null`. A hash-only record has no body to inspect. |
+
+The transaction ID excludes witnesses. Keep the original signed bytes in the withdrawal system for comparison. Neither `compact_history=false` nor an absent warning establishes byte-for-byte identity. Use `execution_evidence` and the actual transfer events separately for settlement.
 
 | `status` | Meaning | Recommended Withdrawal Worker Action |
 |---|---|---|
@@ -531,13 +541,25 @@ After NCSP sync, a transaction below the traceable window may have only its hash
 
 ---
 
-## 6. Fast Bootstrap & Disk Sizing (`NCSP v3` + Sliding Windows)
+## 6. Fast Bootstrap & Disk Sizing
 
-### Zero-Trust Stateful Fast Sync (`NCSP v3`)
+### Choose the history your scanner needs
 
-On fresh persistent storage, automatic bootstrap defaults to the MainNet NCSP catalog or the TestNet NGD catalog. For full history, start with empty ledger and index directories, enable the required trackers and `track_history`, and leave retention limits unset. Use `neo-node --no-fast-sync --config ...` with no other bootstrap source for P2P replay, or supply a complete `.acc` starting at genesis. To disable automatic package selection in TOML, add `auto = false` under `[fast_sync]`. Disabling it later does not backfill an existing index.
+On fresh persistent storage, `exchange` defaults to the MainNet NCSP catalog or the TestNet NGD catalog. Only the default MainNet catalog can select the [pinned v2 checkpoint](fast-sync.md#single-mainnet-v2-exception). For independent history from genesis, start with empty ledger and index directories, enable the required trackers and `track_history`, and leave retention and per-account limits unset. For P2P replay, add `--no-fast-sync` to your normal authenticated startup command or set `auto = false` under `[fast_sync]` and omit all other bootstrap sources. You can also supply a complete `.acc` starting at genesis. Disabling automatic bootstrap later does not backfill an existing index.
 
-[NCSP v3](./ncsp-v3.md) imports the verified state at height `H` and replays the tail starting at `H+1`. A balance seed at `H` does not create earlier transfers or receipts. Plan a scan starting after the cutoff and within the retained range, or restore history from another source. A snapshot with no tail records the verified cutoff height and hash privately in ApplicationLogs. It produces no receipt at that height. Above genesis the role waits for the next executed block to report a current log index.
+[Compact NCSP v3](ncsp-v3.md) imports verified state at cutoff `H` and replays any tail starting at `H+1`. A balance seed at `H` does not create earlier transfers or receipts. A zero-tail snapshot records an unexecuted anchor in ApplicationLogs. Above genesis the role waits for the next executed block to report a current log index.
+
+To migrate retained receipts and transfer indexes, use the [v4 exchange procedure](fast-sync.md#restore-role-indexes-with-ncsp-v4). Stop the source, export with `--export-ncsp PATH --export-ncsp-indexes` and sign the package separately. A compact source keeps its original cutoff. An archive requiring historical proofs needs a complete full-state source.
+
+[Check the receiving profile offline](CLI_USAGE.md#choose-an-ncsp-package) before importing. Use `ncsp inspect` with `--role exchange`, the gateway's `--config` and its network. Compare `target.requirements` with `history`. The package must supply the requested token standards and transfer history. Log retention, tracker retention and the per-account cap must match. A gateway requiring logs cannot restore an unexecuted compact tip. `target.package_compatible=true` does not establish receipt continuity.
+
+Import once on fresh stores with `--import-ncsp PATH --trust-ncsp-indexes --import-only`, an independently pinned operator key and independent reference RPCs. Supply the exchange RPC credentials for export and import. The offline check needs no RPC credentials. To [pin the approved v4 file](fast-sync.md#pin-the-approved-v4-file), add `--ncsp-package-sha256 HEX` to the import using the report's `package_sha256`. To check the recorded source on later starts, keep `trust_indexes = true` and `package_sha256` under `[fast_sync]` and remove the one-shot import arguments.
+
+After normal startup, read `snapshot_history` from authenticated `GET /api/roles` or the Agent's `neo_get_sync_status`. If the v4 `source` object is present, match `source.package_sha256` to the transferred file and `source.operator_key_sha256` to the pinned operator's raw public key digest.
+
+Compare the saved scanner cursor with `compact_through` (inclusive) and `application_logs.verified_from` (first checked height at import). A missing record or range gives no coverage guarantee. `tokens_tracker.transfers=true` indicates that transfer indexing was enabled. Verify receipts and transfers at the actual cursor before resuming. Neither a matching tip nor the imported counts prove that the range is still readable.
+
+If the gateway also restored StateReads, [`snapshot_history.state_reads.coverage`](admin-console.md#ncsp-import-history) describes recorded storage reads. Its `continuous_from` is independent of the first verified receipt and must not advance a deposit cursor.
 
 ### Recover after interrupted indexing
 
@@ -555,7 +577,7 @@ On restart, `exchange` and `archive` reject known gaps in the indexes the profil
 
 The history check applies to the configured `retention_blocks` window. At height 8 a window of 3 covers blocks 6 through 8. Enlarging it can expose an older gap. A zero or unset window includes every recorded gap. A skipped balance update remains relevant regardless of retention.
 
-At the NCSP cutoff only disabled balance standards are recorded. History tracking starts with the executed tail. Older stores may lack these records, so successful startup cannot establish historical coverage.
+At a compact NCSP cutoff only disabled balance standards are recorded as gaps. History tracking starts with the executed tail. Older stores may lack these records, so successful startup cannot establish historical coverage.
 
 If a balance or transfer write fails, the affected tracker discards its pending batch and the shared checkpoint stays at the last complete block. Other token standards can already have written rows. A serial `.acc` import reports a failed final index commit even if the ledger advanced. Check the stored tips before restarting or using any balances.
 
@@ -564,7 +586,7 @@ If the very first batch leaves rows in a previously empty index without a checkp
 If the ledger commits a block whose logs failed to save, later receipts can remain readable while the log cursor stays behind. ApplicationLogs records the missed height with the next successful write or shutdown flush. The exchange and archive startup checks reject that gap. Keep the replica out of rotation until the affected range has been restored and verified.
 
 1. Drain the affected replica. Preserve the scanner cursor and the original stores. Check the network, absolute plugin paths and file permissions.
-2. [Restore matching stores](./DEPLOYMENT.md#restore-from-backup) or replay into fresh storage with both indexes enabled. Resuming an `.acc` on the existing ledger skips committed blocks. If using `--import-ncsp`, choose a tail covering the required range.
+2. [Restore matching stores](./DEPLOYMENT.md#restore-from-backup) or replay into fresh storage with both indexes enabled. Resuming an `.acc` on the existing ledger skips committed blocks. For NCSP, choose a v3 replay tail or retained v4 indexes covering the required range.
 3. Verify the restored heights, block hashes and receipts from the saved cursor through the tip before resuming deposits.
 
 For an offline backup, stop the node and use the same working directory, network, role, profile, `--storage` override (if any) and `NEO_PLUGINS_DIR` as the service. The exchange role still validates RPC credentials. If systemd provided the password, use a protected source file that remains readable after the service stops. Adjust the password path below and choose a new backup directory.

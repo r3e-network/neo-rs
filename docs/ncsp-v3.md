@@ -1,34 +1,65 @@
 # NCSP v3 verifiable stateful fast sync
 
-`NCSP v3` (`version = 3`) is the sole NCSP package format in `neo-rs`. It supports both pure single-store state snapshots (`cutoff_height == tip_height`, zero tail blocks) and two-store stateful fast sync (`cutoff_height < tip_height`) so nodes running `ApplicationLogs`, `TokensTracker`, and `StateService` can bootstrap rapidly without trusting off-chain index payloads.
-
-Instead of shipping untrusted execution logs or token balances, an `NCSP v3` package combines:
-
-- a cryptographically verified cutoff state snapshot at `cutoff_height`,
-- optional untrusted Section 6 non-native NEP-17/NEP-11 holder hints (addresses and contract hashes only — zero amounts), and
-- optional full replayable tail blocks `cutoff_height + 1 ..= tip_height` (Section 7) executed locally through `NeoSystem` to produce authentic `ApplicationLogs`, `TokensTracker` balances and recent transfer history, and the final tip `StateRoot`.
-
-`--import-ncsp` and `--fast-sync` verify `version = 3` from the file header (rejecting legacy `v1`/`v2` files). Source layout is listed in [ncsp-modules.md](ncsp-modules.md).
+`--export-ncsp PATH` writes v3 by default. A single-store export uses the
+current tip as its cutoff. A two-store export adds full blocks between the
+cutoff and a later tip so the recipient can rebuild recent execution history.
+Use [indexed v4](fast-sync.md#restore-role-indexes-with-ncsp-v4) to carry
+existing, operator-attested indexes instead. The
+[single MainNet v2 exception](fast-sync.md#single-mainnet-v2-exception)
+applies only to the default signed catalog. A normal local v3 import rejects
+v1 and v2 headers. See [module layout](ncsp-modules.md) for dispatch paths.
 
 ## Package layout
 
 | Section | Contents |
 | --- | --- |
 | Header | `NCSP` magic, version `3`, manifest lengths, SHA-256 prefix of the compressed manifest |
-| Section 1 (`NcspV3Manifest`) | Network magic, genesis hash, `cutoff_height`, `cutoff_header`, `cutoff_state_root` anchor + witness, `tip_height`, `tip_header`, `tip_state_root` anchor + witness, `anchor_window_start`, `window_prev_hash`, and entry/hint/tail counts |
+| Section 1 (`NcspV3Manifest`) | Network magic, genesis hash, cutoff and tip heights, headers and state roots with optional root witnesses, `anchor_window_start`, `window_prev_hash` and record counts |
 | Section 4 | Active plain contract key/value pairs at `cutoff_height` (excluding `LedgerContract` `-4` and `StateService` `i32::MIN`), strictly ascending, prefix-delta + Zstd frames |
-| Section 5 | Columnar genesis and traceable-window headers (`anchor_window_start..=cutoff_height`), unsigned window transactions, historical transaction hashes below the window, and conflict stubs |
-| Section 6 | Optional untrusted non-native NEP-17/NEP-11 holder hints (`(standard, asset_hash, account_hash)` tuples with zero amounts) |
+| Section 5 | Columnar genesis and traceable-window headers (`anchor_window_start..=cutoff_height`), unsigned window transactions and ledger VM states, historical transaction hashes below the window and conflict stubs |
+| Section 6 | Optional non-native NEP-17/NEP-11 holder hints with standard, asset, account and, for NEP-11, token ID. No amounts. |
 | Section 7 | Full replayable blocks for `cutoff_height + 1 ..= tip_height` in Zstd-compressed frames |
 
-## Four-phase zero-trust import
+## Import checks
 
-1. **Phase 1 — Cryptographic cutoff state bootstrap**: Verifies the detached `ML-DSA-65` `.ncsp.sig` package signature, pinned `--trusted-state-root` (`HEIGHT:ROOT`) when set, cutoff committee `StateRoot` witness, and `cutoff_header` BFT witness. Writes Section 4 plain state, rebuilds the MPT in parallel, asserts `rebuilt_root == manifest.cutoff_state_root`, stages Section 5 ledger anchors, and bootstraps native NEO/GAS balances directly from verified cutoff state.
-2. **Phase 2 — Zero-trust non-native token balance proof**: When `TokensTrackerService` is enabled, evaluates every Section 6 holder hint in parallel using NeoVM (`balanceOf` / `ownerOf`) against the verified cutoff state root and cross-checks `totalSupply()`. Forged, zero, or negative hints are discarded; no balance is ever trusted from the package.
-3. **Phase 3 — Dual-lane parallel tail replay (`cutoff_height + 1 ..= tip_height`)**: Validates contiguous block indices, parent hash chain, and Merkle roots for every Section 7 block, then executes the tail through `NeoSystem` and the shared `ParallelReplayCoordinator`. This locally produces unforgeable `ApplicationLogs` (respecting `[application_logs] retention_blocks`), live `TokensTracker` balances and bounded transfer history (respecting `[tokens_tracker] retention_blocks` and `max_transfers_per_account`), and online `StateRoot` progression.
-4. **Phase 4 — Final tip cryptographic seal**: Asserts that locally executed `StateRoot(tip_height)` equals `manifest.tip_state_root.root_hash` byte-for-byte, verifies the tip committee `StateRoot` witness and `tip_header` BFT witness against the live validator set, persists the validated `StateRoot` witness (`PREFIX_VALIDATED_STATE_ROOT`), and durably flushes all stores.
+1. **Check the signed package and independent evidence.** Verify the
+   detached `ML-DSA-65` signature, network, genesis and optional tip pin.
+   Production imports request `getstateroot` and `getblockhash` at the tip
+   from independent RPCs. Every endpoint must agree and at least one must
+   supply a state-validator witness. When the cutoff equals the tip, reuse
+   that evidence. For a distinct cutoff, verify its stored witness if present.
+   If missing, fetch the same evidence at the cutoff. A tip signature at a
+   different height cannot fill this gap.
+2. **Rebuild the cutoff.** Check the ledger window and the cutoff header's
+   dBFT witness. Separately check the state-root witness against the
+   designated state validators at that height. Rebuild the MPT from the
+   plain state and require the computed root to match. TokensTracker can seed
+   native NEO and GAS balances from this state.
+3. **Check holders and replay the tail.** For enabled token standards,
+   run the Section 6 calls below. Verify the full tail's continuity, parent
+   hashes and Merkle roots. Execute Section 7 through `NeoSystem` to produce
+   local receipts, balances, transfers and state roots, subject to the
+   configured services and retention.
+4. **Check the tip and finish the import.** With a replay tail, compare the
+   locally computed root with the manifest, validate the state-root and
+   header witnesses at the tip and persist the validated root. With no tail,
+   the cutoff already supplies the tip. An enabled ApplicationLogs service
+   records an unexecuted anchor at that height. This anchor supplies no receipt.
+   The node checks enabled indexes and flushes before marking the import
+   complete.
 
-Any signature failure, witness mismatch, truncated/trailing byte after `TAG_EOF`, broken tail hash chain, or tip state-root mismatch fails closed.
+### Contract checks at the cutoff
+
+For NEP-17 the node calls `balanceOf(account)` in NeoVM. Only positive
+integer balances are seeded. An optional `totalSupply()` comparison helps
+spot discrepancies but cannot enumerate missing holders. For NEP-11 it
+checks `ownerOf(tokenId)` for indivisible tokens or
+`balanceOf(account, tokenId)` for divisible tokens. Failed calls and
+unverified balances do not produce positive balance entries.
+
+Missing hints can leave non-native coverage incomplete. The state root
+does not prove that a hint list includes every holder. Neither v3 nor v4
+contains a zero-knowledge proof of execution history.
 
 ### Retained history and interrupted imports
 
@@ -38,51 +69,74 @@ Before writing state, the importer checks adjacent headers in sections 5 and 7 u
 
 The columnar headers omit witnesses. For a version-1 cutoff, the importer keeps the invocation on the cutoff header and restores the verified script at the version transition or first header signed by the new committee. If that transition predates the retained window, the first header with a known signer supplies the script for subsequent verification. With only the cutoff available, the cutoff itself supplies the script. This compact history cannot reproduce all original witnesses.
 
-When retrying an interrupted import, the node clears the unfinished ledger, application logs, token indexes and state reads under the import marker before rebuilding them. A completed, nonempty chain remains ineligible for replacement.
+Retry an interrupted import explicitly with the same NCSP source, network
+and original databases. The node checks the [recovery marker](fast-sync.md#what-happens-on-boot)
+before clearing unfinished data and rebuilding it. Older one-byte markers
+require empty plugin stores. A completed, nonempty chain remains ineligible
+for replacement.
 
 ## Operator commands
 
-Export a single-store `NCSP v3` state snapshot (`cutoff_height == tip_height`, zero tail blocks):
+Use a build with MDBX support, a stopped source and a new destination.
+The examples assume MainNet and `neo-node` on `PATH`. Choose **one** export.
+Without a second store, the local height must be above genesis and becomes
+both cutoff and tip.
 
 ```bash
-neo-node --storage ./data/mainnet --export-ncsp ./chain.ncsp
+neo-node --network mainnet --storage ./data/mainnet --export-ncsp ./chain-v3.ncsp
 ```
 
-Export a two-store stateful `NCSP v3` package from a cutoff store (at `cutoff_height`), a tip store (at `>= tip_height`), and an optional cutoff `TokensTracker` store (for Section 6 holder hints; amounts are stripped during export):
+For a replay tail, use a cutoff store stopped at height `C > 0` and a store
+on the same chain containing all full blocks `C+1` through `H`. The example
+assumes two source working directories named `cutoff` and `tip`. Omit
+`--export-ncsp-tokens-storage` if no cutoff TokensTracker store is available.
+When supplied, this must be the resolved tracker store at `C`. The MainNet
+example uses the default plugin root under the cutoff working directory.
 
 ```bash
-neo-node \
-  --storage ./data/mainnet-tip \
+neo-node --network mainnet --storage ./tip/data/mainnet \
   --export-ncsp ./chain-v3.ncsp \
-  --export-ncsp-cutoff-storage ./data/mainnet-cutoff \
-  --export-ncsp-tokens-storage ./data/mainnet-cutoff/TokensBalanceData_334F454E
+  --export-ncsp-cutoff-storage ./cutoff/data/mainnet \
+  --export-ncsp-tokens-storage ./cutoff/data/Plugins/TokensTracker/TokensBalanceData_334F454E
 ```
 
-Sign the finished package with `ML-DSA-65` (see [ncsp-signing.md](ncsp-signing.md)):
+The default `H` is the tip store's current height. For an earlier `H`, use
+`--export-ncsp-range "0..=$H"` with a separate cutoff store and a persisted
+state root at `H` in the tip store. `--export-ncsp-traceable-window` cannot
+reduce the network's `MaxTraceableBlocks` requirement. A pending Oracle
+callback can require an earlier start.
+
+[Sign the finished package](ncsp-signing.md) on the signing host, then
+transfer `chain-v3.ncsp` and `chain-v3.ncsp.sig`. In the destination's
+working directory, first create [`indexes.toml`](#pairing-with-bounded-stateful-indexing)
+as shown below. Use an independently obtained operator key in `operator.pub`
+and a reference RPC that can serve the required heights. Replace the example
+loopback endpoint with the actual reference address.
 
 ```bash
-neo-node ncsp sign \
-  --key ./keys/ncsp-signer.json \
-  --password-file ./keys/ncsp-signer.pass \
-  --package ./chain-v3.ncsp
+export NEO_NCSP_ML_DSA_PUBKEY="$(cat ./operator.pub)"
+export NEO_NCSP_STATE_ROOT_RPC="http://127.0.0.1:30332"
+neo-node --network mainnet --role full --config ./indexes.toml \
+  --storage ./data/fresh --import-ncsp ./chain-v3.ncsp --import-only
 ```
 
-Import into a fresh stateful node (for example with `[application_logs]`, `[tokens_tracker]`, and `[state_service]` enabled):
-
-```bash
-neo-node \
-  --config ./config.toml \
-  --storage ./data/fresh \
-  --import-ncsp ./chain-v3.ncsp \
-  --trusted-state-root <tip_height>:<64-hex-root> \
-  --import-only
-```
+For an additional tip pin, append `--trusted-state-root "${H}:${ROOT}"`
+using the package tip height and its independently known 64-digit hex root.
+The pin leaves the RPC checks in force. On success, start with the same
+network, profile and stores, omitting `--import-ncsp` and `--import-only`.
 
 ## Pairing with bounded stateful indexing
 
-Operators running RPC or explorer backends that only need recent execution history can pair `NCSP v3` (setting `tip_height - cutoff_height` to cover the desired window, such as the latest 500,000 or 1,000,000 blocks) with:
+For the destination example above, save the following as `indexes.toml`
+**before import**. Make sure the working directory and `NEO_PLUGINS_DIR`
+do not point to existing indexes. To retain one million locally executed
+blocks at import, the package must contain at least that many tail blocks.
+The per-account cap below can shorten transfer history further.
 
 ```toml
+[state_service]
+enabled = true
+
 [application_logs]
 enabled = true
 retention_blocks = 1000000
@@ -90,16 +144,20 @@ retention_blocks = 1000000
 [tokens_tracker]
 enabled = true
 enabled_trackers = ["NEP-11", "NEP-17"]
+track_history = true
 retention_blocks = 1000000
-# Optional per-account cap on retained recent transfers per direction (0 = unlimited).
-# Current NEP-17/NEP-11 balances are never pruned.
+# Per account and direction. Zero removes this cap on retained transfers.
 max_transfers_per_account = 10
 ```
 
+Changing retention later cannot create pre-cutoff receipts, old transfers,
+missing witnesses or historical trie nodes. Never infer a transaction's
+execution outcome from its inclusion height alone.
+
 ## Verification tests
 
-`neo-node` includes end-to-end `NCSP v3` round-trip and adversarial tests in `neo-node/src/sync/ncsp/tests.rs`:
+The fixtures in `neo-node/src/sync/ncsp/tests.rs` exercise local chains.
 
-- `ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_state_root`: verifies bit-exact parity across `ApplicationLogs`, `TokensTracker` (including `max_transfers_per_account`), and `StateRoot` against full replay from genesis.
-- `ncsp_v3_section6_zero_trust_neovm_verifies_custom_nep17_and_discards_fake_hints`: deploys a custom NEP-17 contract and proves valid hints are verified via NeoVM while forged hints are discarded.
-- Tampering checks verifying fail-closed rejection on mutated tail blocks, corrupted hints, bad witnesses, and trailing bytes.
+- `ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_state_root` compares a replayed tail with execution from genesis for the fixture's ApplicationLogs, TokensTracker and StateRoot.
+- `ncsp_v3_section6_zero_trust_neovm_verifies_custom_nep17_and_discards_fake_hints` deploys a custom NEP-17 contract and checks valid and incorrect holder hints.
+- Separate cases exercise altered tail blocks, bad witnesses, trailing bytes, nonempty destinations and script omission on version-1 headers. These synthetic tests do not establish the availability of a published catalog or reference RPC.

@@ -292,7 +292,7 @@ jobs:
               # guides from the unpacked tree. Older release tags lack some
               # of these files, so backfill only the named public assets.
               for asset in config/mainnet-full-validation.toml \
-                docs/{fast-sync,ncsp-v3,ncsp-modules,ncsp-signing,OPERATIONS,MONITORING}.md \
+                docs/{fast-sync,ncsp-v3,ncsp-modules,ncsp-signing,NCSP_INDEX_PROOFS,OPERATIONS,MONITORING}.md \
                 scripts/{backup-rocksdb,restore-backup}.sh; do
                 if [[ -f "$asset" ]]; then
                   cp "$asset" "${STAGE_DIR}/$asset"

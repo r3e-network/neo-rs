@@ -60,6 +60,14 @@ python3 -B scripts/agent_monitor.py --token-file "$work/agent/read.token" --inte
 
 `service plan` 检查参数、工作目录和部署配置。普通 N3 节点在套用角色默认值和命令行覆盖后核对监听冲突。例如 `--role exchange` 不能与 `--rpc-hardened` 同用，健康探针也不能与启用的 RPC 在同一地址复用端口。`install` 注册前还会以安装者身份在工作目录执行 `--check-config`。预检会清除子进程环境中的 `NEO_*`、`SECURE_SIGN_*` 和 `CREDENTIALS_DIRECTORY`。请在配置或 `--` 后的启动参数中指定角色、凭据文件等，并单独确认服务账号的权限。服务参数中不能放明文口令、`--init-only`、`--check-config` 或 `--stop-on-eof`。
 
+**首次导入 NCSP** 时，先在服务工作目录核对目标实例的网络、角色和配置。以主网交易所为例，准备好 v4 包 `exchange.ncsp` 和签名 `exchange.ncsp.sig`，将独立核准的运营方公钥设为当前终端的 `NEO_NCSP_ML_DSA_PUBKEY`。执行 `neo-node ncsp inspect --package ./exchange.ncsp --network mainnet --role exchange --config ./exchange.toml` 做[离线预检](CLI_USAGE.md#choose-an-ncsp-package)。私链使用实际委员会配置，省略 `--network`。核对 `target.package_compatible` 与 `target.requirements`。若 `target.in_memory=true`，程序退出后不会保留账本。
+
+在空的账本和插件目录上单独执行 `--import-ncsp PATH --import-only`，确保服务账号可写。导入 v4 还需 `--trust-ncsp-indexes`、显式公钥和可用的独立参考 RPC，可加 `--ncsp-package-sha256 HEX` 指定预检批准的 `package_sha256`。不要假定服务会继承交互终端中的环境变量。
+
+按[角色快照迁移步骤](fast-sync.md#restore-role-indexes-with-ncsp-v4)完成后，保留原存储路径，移除一次性导入参数和固定包 URL，再执行 `service plan` 或使用 `--supervise`、`--autoupgrade`。若要每次启动核对导入记录，可在 `[fast_sync]` 保留 `trust_indexes = true` 和[经审核的 `package_sha256`](fast-sync.md#pin-the-approved-v4-file)。无需保留原包。即使使用 `--no-fast-sync`，已同步账本缺少该来源记录或摘要不符时也会拒绝启动。
+
+主网和测试网可保留 JSON 目录地址。启用 `trust_indexes` 后，只有已完成 v4 导入、带 `snapshot_history.source` 且本地链核对通过的实例才能在普通重启时跳过目录请求，后续通过 P2P 追块。旧记录缺少 `source` 时，若未设置文件摘要，仍需显式提供目录签名公钥。目录领先且已有非空账本时，应移除下载请求，避免尝试覆盖原库。
+
 仅在指定 `--web` 时启用管理入口。普通 N3、私网与 NeoFS 的计划都检查代理配置。直接绑定回环地址时可省略代理。非回环监听或显式配置代理时，需同时指定 `--admin-trusted-proxy`、`--admin-public-origin`（完整 HTTPS 来源，不含路径）和 `--admin-token-file`。计划不读取令牌文件。请用运行账号确认实际路径和权限。
 
 `--admin-signing` 仅供启用 Web 的普通全节点、开发节点或委员会节点使用。服务计划要求固定令牌文件，并检查角色和最终的 RPC 模式。`--rpc-hardened` 和 `--rpc-exchange` 都不允许手动签名。计划通过后仍需按[管理台指南](admin-console.md)检查钱包、签名配置和二次验证。
@@ -136,6 +144,10 @@ Unix 目录和文件权限分别为 `0700` 和 `0600`。Windows 目录仅授予�
 同启 Web 时二者共享访问策略。绑定 TOTP 后原有 Agent 访问暂停。要保留监控，首次必须同启 `--web --agent`，在 **访问安全 → 二次验证** 选择 **授权只读监控** 并重新验证。审批后仅专用只读令牌有效，控制令牌不能查询。以后单独启动 Agent 仍须使用同一策略文件。详见[权限、撤销与失败处理](AGENT_GUIDE.md#agent-policy)。
 
 ## 4. 按业务确认是否可用
+
+从快照启动后，先在 **角色与服务** 或 `neo_get_node_status` 核对 `snapshot_history`。`compact_through` 是精简历史的最后一个高度。导入记录缺失时来源未知。当前就绪和导入时的索引设置都不能证明旧交易的原始见证、回执或转账记录仍齐全。
+
+若依赖 StateReads，对照预检的 `history.state_reads.coverage` 与实际恢复的 [`snapshot_history.state_reads.coverage`](admin-console.md#ncsp-import-history)。接收方未启用该索引时会跳过它。`continuous_from` 是截至导入高度的最后一段连续记录的起点，不能用它代替收款扫描起点。
 
 - **交易所**。用 [`--role exchange`](EXCHANGE_DEPLOYMENT.md) 和独立认证 RPC，保持节点无钱包。先核对网络、已提交高度及日志和代币索引覆盖。用 `neo_get_transaction_statuses` 查询交易，再按区块核实实际转账、资产、收款人、原始金额与确认数。`confirmed` 只表示收录，`HALT` 仍须匹配转账事件。`FAULT` 不入账，证据冲突或缺项时保留检查点复核。`not_found` 仅表示本机未见，不能据此再次提现。
 - **收款流水**。用 [agent_scan.py 与 agent_receipt.py](AGENT_GUIDE.md) 只读核对。要把候选交给业务系统，可用 [agent_outbox.py](EXCHANGE_INTEGRATION.md) 在同一笔 SQLite 事务中保存整页候选和检查点。业务方按事件去重，持久化后再确认收件。只有显式 `deliver` 会向业务接收端发起投递。确认收件不代表已入账。

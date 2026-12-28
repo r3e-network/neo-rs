@@ -80,7 +80,7 @@ neo-node --config lab/node.toml --web
    按交易哈希或发送方定位，核对费用、有效高度、签名范围和脚本摘要。符合条件时可用 **本地试运行** 检查 VM 结果和消耗。
    如果本机试运行超时，结果未定。请核对节点负载、剩余有效高度和费用限制，避免仅凭超时暂扣或放行。
    普通 N3 节点可在 **交易池** 搜索完整交易哈希，点 **查本机交易结果**。若正在查看 **见证超时**，先记下交易哈希，切回普通列表再输入。见证摘要不能查询交易结果。交易已离池也能查，无需启动浏览器服务或 RPC。
-   只输入哈希不会查询账本。查到已入块后，还要核对执行状态与实际转账或治理结果。见[本机交易查询](#check-a-local-transaction)。
+   只输入哈希不会查询账本。查到已入块后，还要核对执行状态与实际转账或治理结果。若显示 **NCSP 精简历史**，原始见证可能缺失。交易哈希不能证明某一签名已被收录。见[本机交易查询](#check-a-local-transaction)。
    发送方上限显示采样时实际生效的限制。诊断摘要分别列出共识判定与同步情况，同步已追平仍需检查席位和轮次。
    填写原因并选择 **暂扣时长**，可设为 **至交易到期**。点击 **暂扣交易** 核对并确认。已有提案隔离的交易也可以直接暂扣。
    要放行，选 **解除暂扣并复验**，再核对入池结果。未到期的自动隔离仍有效。
@@ -129,6 +129,11 @@ neo-node devnet --nodes 7 --web
 
 `neo-node roles` 列出角色。`--show-role` 用于预览身份和服务设置，请与 `--check-config` 分开执行。
 切换部署角色需在主机操作。交易所与只读 RPC 还需单独的 RPC 凭据。
+
+完成 [NCSP 快照导入](fast-sync.md#restore-role-indexes-with-ncsp-v4) 后，可在 **角色与服务 → NCSP 导入时的历史范围** 核对精简历史截止高度、回执范围与转账保留限制。没有该面板时来源未知。当前可查范围仍需结合索引进度和实际查询判断。页面还会列出 NEP-17 与 NEP-11 开关、已核对的持有人余额条目和状态读取记录的持久化设置。展开 **链上锚点与原包摘要**，复制 v4 [原包 SHA-256](fast-sync.md#pin-the-approved-v4-file) 与离线批准的文件比对。对应 API 字段是 `GET /api/roles` 中可选的 `snapshot_history.source.package_sha256`。该记录不包含零知识证明的验证结论。
+
+若 v4 同时恢复了 StateReads，**连续读取记录区间** 显示截至导入高度的最后一段连续记录，首尾都计入。**已记录块数 / 区间数** 统计全部区间，包括已记录为空的读取集。多段表示早期有缺口。未显示区间时，不能凭持久化开关推断覆盖范围。导入前可在主机上用[目标配置预检](CLI_USAGE.md#choose-an-ncsp-package)核对要求。
+
 以下候选人示例在启动时连接主网。使用公共测试网时，预览、预检和启动都加上 `--network testnet`，
 并使用测试网专用的目录和身份。
 
@@ -510,6 +515,35 @@ An edit to a masked, unrelated or overridden field can change the file
 without changing the listed settings. Removing the only source of the
 running role invalidates further profile edits until the host restores the
 role or starts the intended deployment.
+
+<a id="ncsp-import-history"></a>
+
+**History at NCSP import** shows `snapshot_history` from `GET /api/roles`
+when a completed import matches the local network and checkpoint hash.
+`ledger_from` is the height of the first retained non-genesis header.
+A non-null `compact_through` marks the inclusive end of the compact range,
+which can survive a later indexed v4 export.
+Check NEP-17 and NEP-11 settings, any observed balances checked at the
+cutoff, and read-set persistence separately. Expand **Checkpoint and package
+digests** for the chain anchors and any v4 package and signing key fingerprints.
+Compare **Package SHA-256** (`snapshot_history.source.package_sha256`)
+to the [approved file digest](fast-sync.md#pin-the-approved-v4-file).
+These fields do not establish that a ZK proof was verified.
+The logical `snapshot_id` can survive recompression.
+
+For an imported v4 StateReads index, **Continuous read sets** runs from
+`snapshot_history.state_reads.coverage.continuous_from` through
+`snapshot_history.height`, inclusive. **Recorded blocks / ranges** shows
+`covered_blocks` across all completed intervals and their count, `ranges`.
+Recorded empty sets count, including genesis when present. Multiple ranges
+mean earlier gaps. Missing coverage leaves the range unknown. The
+[offline report](CLI_USAGE.md#choose-an-ncsp-package) uses `history.state_reads.coverage`
+for the package, including sections the receiver may skip.
+
+Check receipt coverage and transfer limits against your own scan cursor.
+Current retention or indexing can narrow the available range. A missing
+panel means unknown provenance. Use the [host CLI](fast-sync.md#restore-role-indexes-with-ncsp-v4)
+to export or restore a snapshot.
 
 Polling refreshes the runtime status. Refresh the page to load file changes
 made elsewhere before editing. `POST /api/roles/configure` accepts selected fields
@@ -1146,6 +1180,10 @@ change separately.
   unresolved. `FAULT` means execution failed. After `HALT`, verify the
   transfer event or the effective governance value. The transaction ID
   excludes witnesses, so inclusion cannot identify an individual signature.
+- **Compact NCSP history** means `compact_history=true`. If a reconstructed
+  body is available, `witnesses_may_be_incomplete=true` warns that it may
+  contain placeholder witnesses. **Unverified** gives no assurance about
+  the original signatures. Use the original signed bytes for comparison.
 
 This route and the [Agent status tools](AGENT_GUIDE.md#transaction-status)
 neither create nor retire rebroadcast registrations. For example, a
@@ -1442,7 +1480,7 @@ managed. See [Devnet](DEVNET.md) for layout, ports and recovery.
 | GET | `/api/logs` | Structured tail of the current log file, at most 256 KiB and 400 entries |
 | GET | `/api/metrics` | Prometheus text when available |
 | GET | `/api/monitoring` | Metrics configuration and Better Stack forwarding state |
-| GET | `/api/roles` | Deployment, service status and next-boot settings |
+| GET | `/api/roles` | Deployment, service status, optional NCSP import history and next-boot settings |
 | GET | `/api/integrations` | This run's service and manager information, local readiness and upgrade history |
 | GET | `/api/keys` | Wallet and public account report, up to 50 accounts |
 | GET | `/api/signers` | Providers, purposes and principals |
