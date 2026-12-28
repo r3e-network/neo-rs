@@ -12,7 +12,7 @@ use std::{
 use super::{
     DownloadOptions, DownloadTarget, NgdCatalog, NgdNetworkPackages, download_attempt_single,
     download_package_with_options, extract_acc, file_md5_hex, ngd_network_key,
-    parse_content_range_total, remove_package_files, resolve_download_target, storage_dir_is_fresh,
+    remove_package_files, resolve_download_target, storage_dir_is_fresh,
 };
 use crate::config::FastSyncSection;
 use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
@@ -25,6 +25,8 @@ use tempfile::TempDir;
 #[cfg(feature = "admin")]
 #[path = "progress_console.rs"]
 mod progress_console;
+#[path = "resume.rs"]
+mod resume;
 
 #[test]
 fn only_the_default_mainnet_catalog_can_select_the_published_cutoff() {
@@ -626,13 +628,32 @@ fn copy_bounded_accepts_exact_limit_and_rejects_oversized_stream() {
 
 #[test]
 fn parse_content_range_total_parses_valid_and_rejects_unknown() {
+    use super::ByteRange;
     assert_eq!(
-        parse_content_range_total("bytes 0-0/7121838240"),
+        ByteRange::parse("bytes 0-0/7121838240").unwrap().total,
         Some(7_121_838_240)
     );
-    assert_eq!(parse_content_range_total("bytes 0-10/11"), Some(11));
-    assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
-    assert_eq!(parse_content_range_total("items 0-0/10"), None);
+    let range = ByteRange::parse("Bytes 0-10/11").unwrap();
+    assert_eq!(range.total, Some(11));
+    range.check_segment(10, 11).unwrap();
+    assert!(range.check_segment(9, 11).is_err());
+    assert!(range.check_segment(10, 12).is_err());
+    assert_eq!(ByteRange::parse("bytes 0-0/*").unwrap().total, None);
+    for invalid in [
+        "items 0-0/10",
+        "bytes +1-2/3",
+        "bytes 0-0/+1",
+        "bytes 0-0/0",
+        "bytes 0-18446744073709551615/*",
+        "bytes 0-1/18446744073709551616",
+        "bytes 1-0/10",
+        "bytes 1-2/2",
+        "bytes */10",
+        "bytes 0-4/",
+        "bytes 0-0/10, bytes 1-2/10",
+    ] {
+        assert!(ByteRange::parse(invalid).is_none(), "{invalid}");
+    }
 }
 
 #[test]
@@ -756,16 +777,25 @@ async fn download_parallel_ranges_reassembles_segments_and_verifies_md5() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn download_parallel_ranges_resumes_only_missing_segments() {
+    resume_missing_segments(2).await;
+}
+
+#[tokio::test]
+async fn download_resume_single_worker_reuses_parallel_checkpoint() {
+    resume_missing_segments(1).await;
+}
+
+async fn resume_missing_segments(connections: usize) {
     let dir = TempDir::new().expect("temp dir");
     let body: Vec<u8> = (0..4096usize)
         .map(|i| ((i * 17 + 3) & 0xff) as u8)
         .collect();
     let digest = md5_hex(&body);
     // 1 probe + 2 missing segments (indices 1 and 3)
-    let server = TestHttpServer::serve(Arc::new(body.clone()), 5);
+    let server = TestHttpServer::serve(Arc::new(body.clone()), 3);
     let dest = dir.path().join("resumed.zip");
     let opts = DownloadOptions {
-        connections: 2,
+        connections,
         segment_bytes: 1024,
         min_parallel_bytes: 2048,
     };
@@ -783,12 +813,19 @@ async fn download_parallel_ranges_resumes_only_missing_segments() {
     super::save_part_meta(&super::part_meta_path(&dest), &meta).expect("write partial meta");
 
     let progress = recording_download();
-    download_package_with_options(&server.url, &dest, Some(&digest), opts, &progress)
-        .await
-        .expect("resumed parallel download succeeds");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        download_package_with_options(&server.url, &dest, Some(&digest), opts, &progress),
+    )
+    .await
+    .expect("resume timed out")
+    .expect("resumed range download succeeds");
     assert_eq!(download_bytes(&progress, Some(4096)), [2048, 3072, 4096]);
     assert_eq!(std::fs::read(&dest).expect("read downloaded"), body);
     assert_eq!(server.request_count.load(Ordering::Relaxed), 3);
+    assert_eq!(server.served_bytes.load(Ordering::Relaxed), 1 + 2 * 1024);
+    assert!(!super::part_data_path(&dest).exists());
+    assert!(!super::part_meta_path(&dest).exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

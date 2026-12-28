@@ -51,7 +51,9 @@ use crate::sync::ncsp::ImportLayout;
 use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
 
 mod catalog_source;
+mod response;
 pub(crate) use catalog_source::{effective_fast_sync_url, url_selects_ngd_package};
+use response::{ByteRange, download_attempt_single};
 
 /// Download attempts for outer single-stream fallback (each attempt resumes where possible).
 const DOWNLOAD_ATTEMPTS: u32 = 10;
@@ -952,18 +954,6 @@ async fn fetch_catalog(
     Ok(catalog)
 }
 
-/// Parses `Content-Range: bytes 0-0/<total>` (ignoring `*`).
-fn parse_content_range_total(header_value: &str) -> Option<u64> {
-    let trimmed = header_value.trim();
-    let rest = trimmed.strip_prefix("bytes ")?;
-    let (_, total_str) = rest.split_once('/')?;
-    let total_str = total_str.trim();
-    if total_str == "*" {
-        return None;
-    }
-    total_str.parse::<u64>().ok()
-}
-
 /// Probes whether `url` supports ranged byte reads and returns the total size.
 async fn probe_range_total(client: &reqwest::Client, url: &str) -> Result<Option<u64>> {
     let resp = tokio::time::timeout(
@@ -979,15 +969,11 @@ async fn probe_range_total(client: &reqwest::Client, url: &str) -> Result<Option
     if resp.status().as_u16() != 206 {
         return Ok(None);
     }
-    let total = resp
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range_total);
-    if total.is_some_and(|n| n > MAX_DOWNLOAD_BYTES) {
-        bail!("fast sync package size exceeds {MAX_DOWNLOAD_BYTES} byte cap");
+    let probe = ByteRange::read(&resp, 0)?;
+    if probe.end != 1 {
+        bail!("fast sync server returned the wrong range for a one-byte probe");
     }
-    Ok(total)
+    Ok(probe.total)
 }
 
 fn check_verified_marker(dest: &Path, url: &str) -> bool {
@@ -1066,21 +1052,31 @@ fn verify_package_archive_header(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_digest(expected: &str, actual: &str) -> Result<()> {
+    if !actual.eq_ignore_ascii_case(expected) {
+        let label = if is_valid_sha256_hex(expected) {
+            "SHA-256"
+        } else {
+            "MD5"
+        };
+        bail!("fast sync package {label} mismatch: expected {expected}, got {actual}");
+    }
+    Ok(())
+}
+
 async fn verify_downloaded_file(path: &Path, expected_checksum: Option<&str>) -> Result<()> {
     if let Some(expected) = expected_checksum {
         let owned = path.to_path_buf();
-        if is_valid_sha256_hex(expected) {
-            let actual = tokio::task::spawn_blocking(move || file_sha256_hex(&owned)).await??;
-            if !actual.eq_ignore_ascii_case(expected) {
-                bail!("SHA-256 mismatch: expected {expected}, got {actual}");
+        let sha = is_valid_sha256_hex(expected);
+        let actual = tokio::task::spawn_blocking(move || {
+            if sha {
+                file_sha256_hex(&owned)
+            } else {
+                file_md5_hex(&owned)
             }
-            return Ok(());
-        }
-        let actual = tokio::task::spawn_blocking(move || file_md5_hex(&owned)).await??;
-        if !actual.eq_ignore_ascii_case(expected) {
-            bail!("MD5 mismatch: expected {expected}, got {actual}");
-        }
-        return Ok(());
+        })
+        .await??;
+        return check_digest(expected, &actual);
     }
     let owned = path.to_path_buf();
     tokio::task::spawn_blocking(move || verify_package_archive_header(&owned)).await??;
@@ -1142,6 +1138,7 @@ async fn fetch_segment_with_retry(
     seg_idx: usize,
     start: u64,
     end: u64,
+    total_len: u64,
 ) -> Result<Option<Vec<u8>>> {
     let expected_len = (end - start + 1) as usize;
     let range_header = format!("bytes={start}-{end}");
@@ -1162,6 +1159,7 @@ async fn fetch_segment_with_retry(
             if status.as_u16() != 206 {
                 bail!("expected HTTP 206 for {range_header}, got {status}");
             }
+            ByteRange::read(&response, start)?.check_segment(end, total_len)?;
             let mut buf = Vec::with_capacity(expected_len);
             let mut stream = response.bytes_stream();
             while let Some(chunk) = tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, stream.next())
@@ -1310,7 +1308,8 @@ async fn download_parallel_ranges(
             let url = fetch_url.clone();
             let (start, end) = segment_bounds(seg_idx, opts.segment_bytes, total_len);
             async move {
-                let data = fetch_segment_with_retry(&client, &url, seg_idx, start, end).await?;
+                let data =
+                    fetch_segment_with_retry(&client, &url, seg_idx, start, end, total_len).await?;
                 Ok::<_, anyhow::Error>((seg_idx, start, data))
             }
         }))
@@ -1419,12 +1418,13 @@ async fn download_package_with_options(
         .pool_max_idle_per_host(opts.connections)
         .build()?;
 
-    let mut attempted_ranges = false;
-    if opts.connections > 1 {
+    // A prior run may have left non-contiguous segments. Honor that
+    // checkpoint even if the operator now requests a single connection.
+    let has_parts = part_meta_path(dest).is_file() && part_data_path(dest).is_file();
+    if opts.connections > 1 || has_parts {
         progress.phase(Phase::Downloading);
         match probe_range_total(&client, url).await {
             Ok(Some(total_len)) if total_len >= opts.min_parallel_bytes => {
-                attempted_ranges = true;
                 // A single-stream resume sees only `dest`. Give the saved, possibly
                 // non-contiguous segments one serial recovery pass first.
                 for connections in [opts.connections, 1] {
@@ -1489,7 +1489,7 @@ async fn download_package_with_options(
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
         match download_attempt_single(&client, url, dest, expected_md5, progress).await {
             Ok(()) => {
-                if attempted_ranges {
+                if opts.connections > 1 || has_parts {
                     let _ = fs::remove_file(part_meta_path(dest));
                     let _ = fs::remove_file(part_data_path(dest));
                 }
@@ -1510,143 +1510,6 @@ async fn download_package_with_options(
         }
     }
     bail!("fast sync: download failed after {DOWNLOAD_ATTEMPTS} attempts: {url}")
-}
-
-async fn download_attempt_single(
-    client: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    expected_md5: Option<&str>,
-    progress: &SyncProgress,
-) -> Result<()> {
-    progress.phase(Phase::Downloading);
-    let resume_from = if dest.is_file() {
-        dest.metadata()?.len()
-    } else {
-        0
-    };
-    let mut request = client.get(url);
-    if resume_from > 0 {
-        request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
-    }
-    let response = request.send().await?;
-    let status = response.status();
-    if status.as_u16() == 416 {
-        let _ = tokio::fs::remove_file(dest).await;
-        bail!("range not satisfiable; partial file discarded");
-    }
-    if !status.is_success() {
-        bail!("HTTP {status}");
-    }
-    let content_range = response
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok());
-    let resuming = if status.as_u16() == 206 && resume_from > 0 {
-        let expected_prefix = format!("bytes {resume_from}-");
-        if !content_range.is_some_and(|cr| cr.starts_with(&expected_prefix)) {
-            bail!(
-                "HTTP 206 Content-Range mismatch for resume offset {resume_from} (expected prefix '{expected_prefix}')"
-            );
-        }
-        true
-    } else {
-        false
-    };
-    let mut file = if resuming {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(dest)
-            .await?
-    } else {
-        tokio::fs::File::create(dest).await?
-    };
-
-    let total = match response.content_length() {
-        Some(len) if resuming => Some(
-            resume_from
-                .checked_add(len)
-                .ok_or_else(|| anyhow::anyhow!("fast sync content length overflow"))?,
-        ),
-        other => other,
-    };
-    if total.is_some_and(|bytes| bytes > MAX_DOWNLOAD_BYTES) {
-        bail!("fast sync package download exceeds maximum byte cap");
-    }
-    let mut downloaded = if resuming { resume_from } else { 0 };
-    if downloaded > MAX_DOWNLOAD_BYTES {
-        bail!("fast sync resume offset exceeds maximum byte cap");
-    }
-    // A streamed 206 can omit Content-Length but still name the full size.
-    // Use this hint only for reporting, never for allocation or verification.
-    let total = if resuming && total.is_none() {
-        content_range
-            .and_then(parse_content_range_total)
-            .filter(|&size| size > downloaded && size <= MAX_DOWNLOAD_BYTES)
-    } else {
-        total
-    };
-    // Only an accepted 206 response can reuse the existing prefix. A 200
-    // starts from zero even after a parallel attempt wrote other segments.
-    progress.update(Phase::Downloading, Unit::Bytes, downloaded, total);
-    let use_inline_sha256 = !resuming && expected_md5.is_some_and(is_valid_sha256_hex);
-    let mut inline_md5 = (!resuming && expected_md5.is_some() && !use_inline_sha256).then(Md5::new);
-    let mut inline_sha256 = use_inline_sha256.then(neo_cryptography::Sha256Hasher::new);
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, stream.next())
-        .await
-        .map_err(|_| anyhow::anyhow!("fast sync download stalled while reading chunk"))?
-    {
-        let chunk = chunk?;
-        let len = chunk.len() as u64;
-        downloaded = downloaded
-            .checked_add(len)
-            .ok_or_else(|| anyhow::anyhow!("fast sync download size overflow"))?;
-        if downloaded > MAX_DOWNLOAD_BYTES {
-            bail!("fast sync package exceeded maximum download cap");
-        }
-        if let Some(hasher) = inline_md5.as_mut() {
-            hasher.update(&chunk);
-        }
-        if let Some(hasher) = inline_sha256.as_mut() {
-            hasher.update(&chunk);
-        }
-        file.write_all(&chunk).await?;
-        progress.update(Phase::Downloading, Unit::Bytes, downloaded, total);
-    }
-    file.flush().await?;
-    drop(file);
-
-    progress.phase(Phase::VerifyingDownload);
-    if let Some(expected) = expected_md5 {
-        let is_sha256 = is_valid_sha256_hex(expected);
-        let actual = if let Some(hasher) = inline_sha256 {
-            Hex::encode(hasher.finalize().as_slice())
-        } else if let Some(hasher) = inline_md5 {
-            Hex::encode(hasher.finalize().as_slice())
-        } else {
-            let path = dest.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                if is_sha256 {
-                    file_sha256_hex(&path)
-                } else {
-                    file_md5_hex(&path)
-                }
-            })
-            .await??
-        };
-        let label = if is_sha256 { "SHA-256" } else { "MD5" };
-        if !actual.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(dest);
-            bail!("{label} mismatch: expected {expected}, got {actual}");
-        }
-    } else if let Err(err) = verify_downloaded_file(dest, None).await {
-        let _ = fs::remove_file(dest);
-        return Err(err);
-    } else {
-        let _ = write_verified_marker(dest, url, downloaded);
-    }
-    Ok(())
 }
 
 /// Extracts the `.acc` payload from the package archive.
