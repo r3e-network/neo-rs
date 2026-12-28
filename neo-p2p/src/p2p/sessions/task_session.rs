@@ -33,6 +33,7 @@ const ASSUMED_RATE: f64 = 25.0;
 /// The `GetBlockByIndex` request a peer has not started to answer yet.
 #[derive(Debug, Clone, Copy)]
 struct UnansweredRequest {
+    id: u64,
     start_height: u32,
     count: u32,
     sent_at: Instant,
@@ -85,6 +86,8 @@ pub struct TaskSession {
     /// behind the answer that precedes it. The task manager keeps this queue
     /// short; nothing is dropped on the peer's side.
     unanswered_requests: VecDeque<UnansweredRequest>,
+    /// Monotonic wire request ID so split ranges stay grouped as one request.
+    next_request_id: u64,
     /// Times in a row the peer fell silent while it had requests.
     unanswered_strikes: u32,
     /// Until when no block request is sent: the peer fell silent with
@@ -167,6 +170,7 @@ impl TaskSession {
             blocks_received: 0,
             last_block_received: None,
             unanswered_requests: VecDeque::new(),
+            next_request_id: 0,
             unanswered_strikes: 0,
             unresponsive_until: None,
             stream_rate: 0.0,
@@ -213,14 +217,28 @@ impl TaskSession {
             .map(|request| (request.start_height, request.count))
     }
 
-    /// Number of block requests the peer has not started to answer.
+    /// Number of distinct wire block requests the peer has not started to answer.
     pub fn queued_request_count(&self) -> usize {
-        self.unanswered_requests.len()
+        let mut distinct = 0usize;
+        for (idx, req) in self.unanswered_requests.iter().enumerate() {
+            if !self
+                .unanswered_requests
+                .iter()
+                .take(idx)
+                .any(|prev| prev.id == req.id)
+            {
+                distinct += 1;
+            }
+        }
+        distinct
     }
 
     /// Records the block request just sent to the peer.
     pub fn note_index_request(&mut self, start_height: u32, count: u32) {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
         self.unanswered_requests.push_back(UnansweredRequest {
+            id,
             start_height,
             count,
             sent_at: Instant::now(),
@@ -235,16 +253,18 @@ impl TaskSession {
     /// streaming. The peer serves in order, so it has not reached that request
     /// yet and the request's answer time starts again with every such block.
     pub fn note_block_arrived(&mut self, height: u32) {
-        let answered = self.unanswered_requests.iter().position(|request| {
-            (request.start_height..request.start_height + request.count).contains(&height)
+        let matched = self.unanswered_requests.iter().position(|request| {
+            height >= request.start_height
+                && height < request.start_height.saturating_add(request.count)
         });
-        if answered == Some(0) {
-            self.unanswered_requests.pop_front();
-        } else if let Some(position) = answered {
-            self.unanswered_requests.remove(position);
+        let answered_front = matched == Some(0);
+        if let Some(position) = matched {
+            let matched_id = self.unanswered_requests[position].id;
+            self.unanswered_requests
+                .retain(|request| request.id != matched_id);
         }
         if let Some(front) = self.unanswered_requests.front_mut()
-            && (answered == Some(0) || height < front.start_height)
+            && (answered_front || height < front.start_height)
         {
             front.sent_at = Instant::now();
         }
@@ -407,7 +427,7 @@ impl TaskSession {
         let mut position = 0;
         while position < self.unanswered_requests.len() {
             let request = self.unanswered_requests[position];
-            let end = request.start_height + request.count;
+            let end = request.start_height.saturating_add(request.count);
             if height < request.start_height || height >= end {
                 position += 1;
                 continue;
@@ -432,6 +452,7 @@ impl TaskSession {
                     self.unanswered_requests.insert(
                         position + 1,
                         UnansweredRequest {
+                            id: request.id,
                             start_height: height + 1,
                             count: after,
                             sent_at: request.sent_at,

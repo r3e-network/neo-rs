@@ -261,6 +261,8 @@ pub struct PreverifyCompleted {
     pub transaction: neo_protocol::payloads::Transaction,
     /// Whether the transaction should be relayed after verification.
     pub relay: bool,
+    /// Pre-classified standard witness outcomes when state-independent verification succeeded.
+    pub classified_witnesses: Option<crate::ledger::ClassifiedWitnesses>,
 }
 
 /// Typed handle for sending [`BlockchainCommand`] values to the blockchain loop.

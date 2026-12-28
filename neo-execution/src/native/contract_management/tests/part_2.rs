@@ -767,3 +767,60 @@ fn destroy_does_not_corrupt_byte_swapped_contract_id_entry() {
         .expect("id=65536 must remain intact after destroying id=256");
     assert_eq!(survived.hash, hash_65536);
 }
+
+#[test]
+fn test_get_large_contract_buf() {
+    use neo_vm::{StackItem, stack_item::Buffer};
+    let cm = ContractManagement::new();
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let hash = UInt160::from([0x33; 20]);
+    let manifest = crate::manifest::ContractManifest {
+        name: "Big".to_string(),
+        extra: Some(serde_json::json!({ "pad": "x".repeat(12_000) })),
+        ..Default::default()
+    };
+    let mut nef = NefFile {
+        compiler: "test".to_string(),
+        source: String::new(),
+        tokens: Vec::new(),
+        script: vec![0x40; 125_000],
+        checksum: 0,
+    };
+    nef.update_checksum();
+    let contract = ContractState {
+        id: 7,
+        update_counter: 0,
+        hash,
+        nef,
+        manifest,
+    };
+    assert!(
+        contract
+            .serialize_binary_stack_value(&neo_vm::ExecutionEngineLimits::default())
+            .is_err()
+    );
+    add_contract_to_snapshot(&snapshot, &contract);
+
+    let mut engine = make_engine(snapshot, None, 10_000_000_000);
+    let by_buf = cm
+        .try_invoke_stack_items(
+            &mut engine,
+            "getContract",
+            &[StackItem::Buffer(Buffer::new(hash.to_bytes().clone()))],
+            true,
+        )
+        .expect("fast path handles Buffer")
+        .expect("getContract ok");
+    assert!(matches!(by_buf, StackItem::Array(_)));
+
+    let by_bs = cm
+        .try_invoke_stack_items(
+            &mut engine,
+            "getContractById",
+            &[StackItem::from_byte_string(7i32.to_le_bytes().to_vec())],
+            true,
+        )
+        .expect("fast path handles ByteString")
+        .expect("getContractById ok");
+    assert!(matches!(by_bs, StackItem::Array(_)));
+}

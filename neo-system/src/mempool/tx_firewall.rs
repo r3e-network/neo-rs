@@ -528,14 +528,17 @@ impl TxAnomalyFirewall {
                 .is_some_and(|e| e.expires_at_ms > now_ms)
         {
             Some(BlacklistDimension::Sender(sender))
-        } else if !guard.script_hashes.is_empty() && {
-            let sh = script_sha256(tx.script());
-            guard
-                .script_hashes
-                .get(&sh)
-                .is_some_and(|e| e.expires_at_ms > now_ms)
-        } {
-            Some(BlacklistDimension::ScriptHash(script_sha256(tx.script())))
+        } else if !guard.script_hashes.is_empty()
+            && let Some(sh) = {
+                let sh = script_sha256(tx.script());
+                guard
+                    .script_hashes
+                    .get(&sh)
+                    .is_some_and(|e| e.expires_at_ms > now_ms)
+                    .then_some(sh)
+            }
+        {
+            Some(BlacklistDimension::ScriptHash(sh))
         } else if !guard.target_contracts.is_empty() {
             extract_called_contracts(tx.script())
                 .into_iter()
@@ -893,22 +896,45 @@ pub fn script_sha256(script: &[u8]) -> [u8; 32] {
     Crypto::sha256(script)
 }
 
-/// Statically scans NeoVM bytecode for 20-byte `PUSHDATA1 0x14 <hash>` contract
-/// hashes without executing the VM.
+/// Statically scans NeoVM bytecode for 20-byte contract hashes pushed via
+/// `PUSHDATA1`, `PUSHDATA2`, or `PUSHDATA4` without executing the VM.
 #[must_use]
 pub fn extract_called_contracts(script: &[u8]) -> Vec<UInt160> {
     let pushdata1 = OpCode::PUSHDATA1 as u8;
+    let pushdata2 = OpCode::PUSHDATA2 as u8;
+    let pushdata4 = OpCode::PUSHDATA4 as u8;
+    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i + 22 <= script.len() {
-        if script[i] == pushdata1 && script[i + 1] == 0x14 {
+    while i < script.len() {
+        let header_len =
+            if script[i] == pushdata1 && i + 22 <= script.len() && script[i + 1] == 0x14 {
+                Some(2usize)
+            } else if script[i] == pushdata2
+                && i + 23 <= script.len()
+                && script[i + 1] == 0x14
+                && script[i + 2] == 0x00
+            {
+                Some(3usize)
+            } else if script[i] == pushdata4
+                && i + 25 <= script.len()
+                && script[i + 1] == 0x14
+                && script[i + 2] == 0x00
+                && script[i + 3] == 0x00
+                && script[i + 4] == 0x00
+            {
+                Some(5usize)
+            } else {
+                None
+            };
+        if let Some(hlen) = header_len {
             let mut arr = [0u8; 20];
-            arr.copy_from_slice(&script[i + 2..i + 22]);
+            arr.copy_from_slice(&script[i + hlen..i + hlen + 20]);
             let hash = UInt160::from(arr);
-            if !out.contains(&hash) {
+            if seen.insert(hash) {
                 out.push(hash);
             }
-            i += 22;
+            i += hlen + 20;
         } else {
             i += 1;
         }
@@ -1257,5 +1283,27 @@ mod tests {
             let parsed = BlacklistDimension::parse_spec(&dim.display_spec()).unwrap();
             assert_eq!(parsed, dim);
         }
+    }
+
+    #[test]
+    fn test_extract_contracts_pushdata2_and_4() {
+        let c1 = [0x11u8; 20];
+        let c2 = [0x22u8; 20];
+        let c3 = [0x33u8; 20];
+        let mut script = Vec::new();
+        script.extend_from_slice(&[OpCode::PUSHDATA1 as u8, 0x14]);
+        script.extend_from_slice(&c1);
+        script.extend_from_slice(&[OpCode::PUSHDATA2 as u8, 0x14, 0x00]);
+        script.extend_from_slice(&c2);
+        // Duplicate c2 via PUSHDATA4 should dedup; c3 should be included.
+        script.extend_from_slice(&[OpCode::PUSHDATA4 as u8, 0x14, 0x00, 0x00, 0x00]);
+        script.extend_from_slice(&c2);
+        script.extend_from_slice(&[OpCode::PUSHDATA4 as u8, 0x14, 0x00, 0x00, 0x00]);
+        script.extend_from_slice(&c3);
+        let found = extract_called_contracts(&script);
+        assert_eq!(
+            found,
+            vec![UInt160::from(c1), UInt160::from(c2), UInt160::from(c3)]
+        );
     }
 }

@@ -1364,7 +1364,7 @@ where
                     );
                     cur_path.pop();
                     let (mut suffix, start) = res?;
-                    if start.is_none() && suffix.is_empty() {
+                    if start.is_none() {
                         return Ok((Vec::new(), None));
                     }
                     let mut result = Vec::with_capacity(1 + suffix.len());
@@ -1382,7 +1382,6 @@ where
                 }
                 if rem.starts_with(node.key()) {
                     let consumed = node.key().len();
-                    let prefix = node.key().to_vec();
                     let prev_len = cur_path.len();
                     cur_path.extend_from_slice(node.key());
                     let next = node
@@ -1399,7 +1398,12 @@ where
                     );
                     cur_path.truncate(prev_len);
                     let (mut suffix, start) = res?;
-                    let mut result = prefix;
+                    if start.is_none() {
+                        return Ok((Vec::new(), None));
+                    }
+                    let key = node.key();
+                    let mut result = Vec::with_capacity(key.len() + suffix.len());
+                    result.extend_from_slice(key);
                     result.append(&mut suffix);
                     Ok((result, start))
                 } else if node.key().starts_with(rem) {

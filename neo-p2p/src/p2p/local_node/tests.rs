@@ -186,6 +186,29 @@ mod tests {
     }
 
     #[test]
+    fn test_accept_per_ip_cap() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let config = ChannelsConfig {
+            max_connections: 10,
+            max_connections_per_address: 1,
+            max_connections_per_subnet: 2,
+            ..Default::default()
+        };
+        node.apply_channels_config(&config);
+        let a1: SocketAddr = "198.51.100.1:20333".parse().unwrap();
+        let a2: SocketAddr = "198.51.100.1:20334".parse().unwrap();
+        let b1: SocketAddr = "198.51.100.2:20333".parse().unwrap();
+        let c1: SocketAddr = "198.51.100.3:20333".parse().unwrap();
+        assert!(node.should_enqueue_inbound(&a1));
+        assert_eq!(node.try_reserve_inbound_slot("k1", a1), Ok(()));
+        assert!(!node.should_enqueue_inbound(&a2));
+        assert!(node.should_enqueue_inbound(&b1));
+        assert_eq!(node.try_reserve_inbound_slot("k2", b1), Ok(()));
+        assert!(!node.should_enqueue_inbound(&c1));
+    }
+
+    #[test]
     fn ban_peer_rejects_inbound_until_unbanned() {
         let settings = Arc::new(ProtocolSettings::default());
         let node = LocalNode::new(settings, 10333, "/agent".to_string());
@@ -455,11 +478,14 @@ mod tests {
         assert_eq!(peers[0].last_block_index, 42);
         let registered = node.remote_entries();
         assert_eq!(registered.len(), 1);
-        assert_eq!(registered[0].snapshot.last_block_index, 42);
+        assert_eq!(registered[0].last_block_index(), 42);
+        assert_eq!(node.max_peer_block_height(), 42);
+        assert_eq!(node.remote_snapshots()[0].last_block_index, 42);
 
         // Stale lower heights must not regress snapshot.last_block_index.
         node.update_peer_height(&remote, 15);
         assert_eq!(node.remote_nodes()[0].last_block_index, 42);
-        assert_eq!(node.remote_entries()[0].snapshot.last_block_index, 42);
+        assert_eq!(node.remote_entries()[0].last_block_index(), 42);
+        assert_eq!(node.max_peer_block_height(), 42);
     }
 }

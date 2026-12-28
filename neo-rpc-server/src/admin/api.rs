@@ -679,9 +679,9 @@ async fn admin_request_id_middleware(req: Request, next: Next) -> Response {
             },
             str::to_owned,
         );
+    use tracing::Instrument as _;
     let span = tracing::debug_span!(target: "neo::admin", "admin_http", request_id = %req_id, method = %req.method(), path = %req.uri().path());
-    let _enter = span.enter();
-    let mut resp = next.run(req).await;
+    let mut resp = next.run(req).instrument(span).await;
     if let Ok(value) = HeaderValue::from_str(&req_id) {
         resp.headers_mut().insert("x-request-id", value);
     }

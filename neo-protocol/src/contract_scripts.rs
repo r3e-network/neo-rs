@@ -17,7 +17,8 @@ use neo_primitives::consensus::required_signatures;
 use neo_primitives::constants::GENESIS_TIMESTAMP_MS;
 use neo_primitives::{ContractParameterType, UInt160, UInt256};
 use num_bigint::BigInt;
-use std::sync::OnceLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 
 /// NeoVM `PUSHINT8` opcode byte.
 pub const OP_PUSHINT8: u8 = 0x00;
@@ -415,51 +416,52 @@ fn empty_uncompressed_keys() -> std::sync::Arc<[[u8; 65]]> {
     std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::from([])))
 }
 
-struct CachedMultiSigScript {
-    script: Box<[u8]>,
+struct CachedMultiSigEntry {
     script_hash: UInt160,
     parameters: MultiSigContractParameters,
-    uncompressed_keys: std::sync::Arc<[[u8; 65]]>,
+    uncompressed_keys: Arc<[[u8; 65]]>,
+}
+
+struct MultiSigCacheInner {
+    entries: HashMap<Arc<[u8]>, CachedMultiSigEntry>,
+    order: VecDeque<Arc<[u8]>>,
 }
 
 struct MultiSigScriptCache {
-    entries: parking_lot::RwLock<Vec<CachedMultiSigScript>>,
+    inner: parking_lot::RwLock<MultiSigCacheInner>,
 }
 
 impl MultiSigScriptCache {
     fn global() -> &'static Self {
         static CACHE: OnceLock<MultiSigScriptCache> = OnceLock::new();
-        CACHE.get_or_init(|| Self {
-            entries: parking_lot::RwLock::new(Vec::with_capacity(MULTISIG_SCRIPT_CACHE_CAPACITY)),
+        CACHE.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        Self {
+            inner: parking_lot::RwLock::new(MultiSigCacheInner {
+                entries: HashMap::with_capacity(MULTISIG_SCRIPT_CACHE_CAPACITY),
+                order: VecDeque::with_capacity(MULTISIG_SCRIPT_CACHE_CAPACITY),
+            }),
+        }
+    }
+
+    fn get(&self, script: &[u8]) -> Option<(MultiSigContractParameters, UInt160, Arc<[[u8; 65]]>)> {
+        let inner = self.inner.read();
+        inner.entries.get(script).map(|entry| {
+            (
+                entry.parameters,
+                entry.script_hash,
+                Arc::clone(&entry.uncompressed_keys),
+            )
         })
     }
 
-    fn get(
-        &self,
-        script: &[u8],
-    ) -> Option<(
-        MultiSigContractParameters,
-        UInt160,
-        std::sync::Arc<[[u8; 65]]>,
-    )> {
-        let entries = self.entries.read();
-        entries
-            .iter()
-            .find(|entry| entry.script.as_ref() == script)
-            .map(|entry| {
-                (
-                    entry.parameters,
-                    entry.script_hash,
-                    std::sync::Arc::clone(&entry.uncompressed_keys),
-                )
-            })
-    }
-
     fn get_params(&self, script: &[u8]) -> Option<(MultiSigContractParameters, UInt160)> {
-        let entries = self.entries.read();
-        entries
-            .iter()
-            .find(|entry| entry.script.as_ref() == script)
+        let inner = self.inner.read();
+        inner
+            .entries
+            .get(script)
             .map(|entry| (entry.parameters, entry.script_hash))
     }
 
@@ -468,21 +470,27 @@ impl MultiSigScriptCache {
         script: &[u8],
         script_hash: UInt160,
         parameters: MultiSigContractParameters,
-        uncompressed_keys: &std::sync::Arc<[[u8; 65]]>,
+        uncompressed_keys: &Arc<[[u8; 65]]>,
     ) {
-        let mut entries = self.entries.write();
-        if entries.iter().any(|entry| entry.script.as_ref() == script) {
+        let mut inner = self.inner.write();
+        if inner.entries.contains_key(script) {
             return;
         }
-        if entries.len() >= MULTISIG_SCRIPT_CACHE_CAPACITY {
-            entries.remove(0);
+        if inner.order.len() >= MULTISIG_SCRIPT_CACHE_CAPACITY
+            && let Some(evicted) = inner.order.pop_front()
+        {
+            inner.entries.remove(evicted.as_ref());
         }
-        entries.push(CachedMultiSigScript {
-            script: Box::from(script),
-            script_hash,
-            parameters,
-            uncompressed_keys: std::sync::Arc::clone(uncompressed_keys),
-        });
+        let key: Arc<[u8]> = Arc::from(script);
+        inner.order.push_back(Arc::clone(&key));
+        inner.entries.insert(
+            key,
+            CachedMultiSigEntry {
+                script_hash,
+                parameters,
+                uncompressed_keys: Arc::clone(uncompressed_keys),
+            },
+        );
     }
 }
 
@@ -706,9 +714,11 @@ pub fn try_create_multi_sig_redeem_script(
     Ok(script)
 }
 
-/// Computes the `HASH160` script hash of a canonical multi-sig redeem script
-/// directly via streaming SHA-256 without materializing the script buffer.
-pub fn try_multi_sig_script_hash(m: usize, public_keys: &[Vec<u8>]) -> Result<UInt160, String> {
+fn stream_multi_sig_script_hash(
+    m: usize,
+    public_keys: &[Vec<u8>],
+    sort_keys: bool,
+) -> Result<UInt160, String> {
     let n = public_keys.len();
     if n == 0 {
         return Err("No public keys provided for multi-sig contract".to_string());
@@ -725,43 +735,57 @@ pub fn try_multi_sig_script_hash(m: usize, public_keys: &[Vec<u8>]) -> Result<UI
     let mut hasher = Sha256Hasher::new();
     feed_push_int(m as i64, |b| hasher.update(b));
 
-    const MAX_STACK_KEYS: usize = 21;
-    if n <= MAX_STACK_KEYS {
-        let mut sorted: [Option<(ECPoint, &[u8])>; MAX_STACK_KEYS] =
-            [const { None }; MAX_STACK_KEYS];
-        for (slot, key) in sorted.iter_mut().zip(public_keys.iter()) {
-            if key.len() != 33 {
-                return Err(
-                    "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
-                );
+    if sort_keys {
+        const MAX_STACK_KEYS: usize = 21;
+        if n <= MAX_STACK_KEYS {
+            let mut sorted: [Option<(ECPoint, &[u8])>; MAX_STACK_KEYS] =
+                [const { None }; MAX_STACK_KEYS];
+            for (slot, key) in sorted.iter_mut().zip(public_keys.iter()) {
+                if key.len() != 33 {
+                    return Err(
+                        "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
+                    );
+                }
+                let point = ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, key)
+                    .map_err(|e| format!("Invalid public key: {e}"))?;
+                *slot = Some((point, key.as_slice()));
             }
-            let point = ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, key)
-                .map_err(|e| format!("Invalid public key: {e}"))?;
-            *slot = Some((point, key.as_slice()));
-        }
-        let slice = &mut sorted[..n];
-        slice.sort_by(|a, b| a.as_ref().unwrap().0.cmp(&b.as_ref().unwrap().0));
-        for entry in slice {
-            let (_, key_bytes) = entry.as_ref().unwrap();
-            hasher.update([OP_PUSHDATA1, 33]);
-            hasher.update(key_bytes);
+            let slice = &mut sorted[..n];
+            slice.sort_by(|a, b| a.as_ref().unwrap().0.cmp(&b.as_ref().unwrap().0));
+            for entry in slice {
+                let (_, key_bytes) = entry.as_ref().unwrap();
+                hasher.update([OP_PUSHDATA1, 33]);
+                hasher.update(key_bytes);
+            }
+        } else {
+            let mut sorted = Vec::with_capacity(n);
+            for key in public_keys {
+                if key.len() != 33 {
+                    return Err(
+                        "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
+                    );
+                }
+                let point = ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, key)
+                    .map_err(|e| format!("Invalid public key: {e}"))?;
+                sorted.push((point, key.as_slice()));
+            }
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, key_bytes) in sorted {
+                hasher.update([OP_PUSHDATA1, 33]);
+                hasher.update(key_bytes);
+            }
         }
     } else {
-        let mut sorted = Vec::with_capacity(n);
         for key in public_keys {
             if key.len() != 33 {
                 return Err(
                     "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
                 );
             }
-            let point = ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, key)
+            let _ = ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, key)
                 .map_err(|e| format!("Invalid public key: {e}"))?;
-            sorted.push((point, key.as_slice()));
-        }
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, key_bytes) in sorted {
             hasher.update([OP_PUSHDATA1, 33]);
-            hasher.update(key_bytes);
+            hasher.update(key.as_slice());
         }
     }
 
@@ -777,6 +801,21 @@ pub fn try_multi_sig_script_hash(m: usize, public_keys: &[Vec<u8>]) -> Result<UI
     let sha = hasher.finalize();
     let hash160 = Crypto::ripemd160(&sha);
     Ok(UInt160::from_bytes(&hash160).unwrap_or_default())
+}
+
+/// Computes the `HASH160` script hash of a canonical multi-sig redeem script
+/// directly via streaming SHA-256 without materializing the script buffer.
+pub fn try_multi_sig_script_hash(m: usize, public_keys: &[Vec<u8>]) -> Result<UInt160, String> {
+    stream_multi_sig_script_hash(m, public_keys, true)
+}
+
+/// Computes the `HASH160` script hash of a multi-sig redeem script preserving
+/// the caller-supplied `public_keys` order.
+fn try_multi_sig_script_hash_exact_order(
+    m: usize,
+    public_keys: &[Vec<u8>],
+) -> Result<UInt160, String> {
+    stream_multi_sig_script_hash(m, public_keys, false)
 }
 
 /// Verifies a single-signature witness against `hash_data` and `account`.
@@ -813,8 +852,10 @@ pub fn verify_witness_signature(
     Ok(valid)
 }
 
-/// Verifies a multi-signature witness against `message` and `account`.
-pub fn verify_witness_multi_signature(
+/// Verifies `signatures` monotonically against `public_keys` in their exact
+/// script order without re-deriving `account`. Callers must separately verify
+/// that the verification script hashes to `account`.
+pub fn verify_multi_sig_signatures(
     message: &[u8],
     account: &UInt160,
     required_signatures: usize,
@@ -823,16 +864,19 @@ pub fn verify_witness_multi_signature(
 ) -> Result<bool, String> {
     if required_signatures == 0
         || public_keys.is_empty()
+        || public_keys.len() > MAX_PUBLIC_KEYS_PER_MULTISIG
         || required_signatures > public_keys.len()
         || signatures.len() != required_signatures
     {
         return Ok(false);
     }
-    let Ok(expected_account) = try_multi_sig_script_hash(required_signatures, public_keys) else {
-        return Ok(false);
-    };
-    if expected_account != *account {
-        return Ok(false);
+    for key in public_keys {
+        if key.len() != 33 {
+            return Ok(false);
+        }
+        if ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, key).is_err() {
+            return Ok(false);
+        }
     }
     let cache_key = multi_sig_cache_key(
         message,
@@ -875,6 +919,39 @@ pub fn verify_witness_multi_signature(
         cache.insert(cache_key);
     }
     Ok(valid)
+}
+
+/// Verifies a multi-signature witness against `message` and `account` in the
+/// exact order of `public_keys`.
+pub fn verify_witness_multi_signature(
+    message: &[u8],
+    account: &UInt160,
+    required_signatures: usize,
+    public_keys: &[Vec<u8>],
+    signatures: &[Vec<u8>],
+) -> Result<bool, String> {
+    if required_signatures == 0
+        || public_keys.is_empty()
+        || required_signatures > public_keys.len()
+        || signatures.len() != required_signatures
+    {
+        return Ok(false);
+    }
+    let Ok(expected_account) =
+        try_multi_sig_script_hash_exact_order(required_signatures, public_keys)
+    else {
+        return Ok(false);
+    };
+    if expected_account != *account {
+        return Ok(false);
+    }
+    verify_multi_sig_signatures(
+        message,
+        account,
+        required_signatures,
+        public_keys,
+        signatures,
+    )
 }
 
 /// Computes a domain-separated cache key for a standard single- or multi-sig
@@ -1093,19 +1170,105 @@ pub fn decode_account_balance(bytes: &[u8]) -> Result<BigInt, String> {
                     }
                 }
                 NEOVM_ITEM_BYTESTRING => {
-                    if let Ok(raw) = reader.read_var_bytes(1024) {
-                        return if raw.len() <= MAX_INTEGER_SIZE {
-                            Ok(BigInt::from_signed_bytes_le(&raw))
-                        } else {
-                            Err("account state struct carries no balance".to_string())
-                        };
+                    if let Ok(raw) = reader.read_var_bytes(1024)
+                        && raw.len() <= MAX_INTEGER_SIZE
+                    {
+                        return Ok(BigInt::from_signed_bytes_le(&raw));
                     }
                 }
-                _ => {
-                    return Err("account state struct carries no balance".to_string());
-                }
+                _ => {}
             }
         }
+        return Err("malformed account state struct".to_string());
+    }
+    if bytes.len() > MAX_INTEGER_SIZE {
+        return Err("legacy account balance exceeds maximum integer size".to_string());
     }
     Ok(BigInt::from_signed_bytes_le(bytes))
+}
+
+#[cfg(test)]
+mod decode_balance_tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_account_balance_fail_closed() {
+        assert!(decode_account_balance(&[NEOVM_ITEM_STRUCT, 0x00]).is_err());
+        assert!(decode_account_balance(&[NEOVM_ITEM_STRUCT, 0x01]).is_err());
+        assert!(decode_account_balance(&[0x01; MAX_INTEGER_SIZE + 1]).is_err());
+        assert_eq!(decode_account_balance(&[42]).unwrap(), BigInt::from(42));
+    }
+
+    #[test]
+    fn test_multisig_cache_eviction() {
+        let cache = MultiSigScriptCache::new();
+        let params = MultiSigContractParameters {
+            m: 1,
+            n: 1,
+            m_opcode: OP_PUSH1,
+            n_opcode: OP_PUSH1,
+        };
+        let keys = empty_uncompressed_keys();
+        for i in 0..=MULTISIG_SCRIPT_CACHE_CAPACITY {
+            let script = [i as u8; 4];
+            let hash = UInt160::from([i as u8; 20]);
+            cache.insert(&script, hash, params, &keys);
+            assert_eq!(cache.get_params(&script).unwrap().1, hash);
+            assert_eq!(cache.get(&script).unwrap().1, hash);
+        }
+        // Oldest entry evicted; newest retained.
+        assert!(cache.get(&[0u8; 4]).is_none());
+        let last = [MULTISIG_SCRIPT_CACHE_CAPACITY as u8; 4];
+        assert!(cache.get(&last).is_some());
+    }
+}
+
+#[cfg(test)]
+mod multi_sig_order_tests {
+    use super::*;
+
+    #[test]
+    fn test_multisig_key_order() {
+        let sk1 = [0x01u8; 32];
+        let sk2 = [0x02u8; 32];
+        let pk1 = Secp256r1Crypto::derive_public_key(&sk1).unwrap();
+        let pk2 = Secp256r1Crypto::derive_public_key(&sk2).unwrap();
+        let (low_pk, low_sk, high_pk, high_sk) = if pk1 < pk2 {
+            (pk1, sk1, pk2, sk2)
+        } else {
+            (pk2, sk2, pk1, sk1)
+        };
+        let msg = b"multisig-order";
+        let sig_low = Secp256r1Crypto::sign(msg, &low_sk).unwrap();
+        let sig_high = Secp256r1Crypto::sign(msg, &high_sk).unwrap();
+
+        let sorted_keys = vec![low_pk.clone(), high_pk.clone()];
+        let unsorted_keys = vec![high_pk, low_pk];
+        let sorted_account = try_multi_sig_script_hash(2, &sorted_keys).unwrap();
+        let unsorted_account = try_multi_sig_script_hash_exact_order(2, &unsorted_keys).unwrap();
+        assert_ne!(sorted_account, unsorted_account);
+
+        // Matching unsorted order passes.
+        assert!(
+            verify_witness_multi_signature(
+                msg,
+                &unsorted_account,
+                2,
+                &unsorted_keys,
+                &[sig_high.to_vec(), sig_low.to_vec()],
+            )
+            .unwrap()
+        );
+        // Permuted keys + out-of-order sigs against canonical sorted account must fail.
+        assert!(
+            !verify_witness_multi_signature(
+                msg,
+                &sorted_account,
+                2,
+                &unsorted_keys,
+                &[sig_high.to_vec(), sig_low.to_vec()],
+            )
+            .unwrap()
+        );
+    }
 }

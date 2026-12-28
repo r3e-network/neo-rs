@@ -2,12 +2,13 @@
 
 use super::grpc::{
     build_neofs_grpc_address, build_neofs_meta_header, build_neofs_request_verification_header,
-    neofs_grpc_client, validate_neofs_response, verify_neofs_signature_bytes,
+    neofs_grpc_client, validate_neofs_response,
 };
 use super::json::build_neofs_grpc_header_json;
 use super::{NeoFsAuth, NeoFsCommand, NeoFsRange, NeoFsRequest, OracleNeoFsProtocol, neofs_v2};
 use crate::security::SsrfHostPolicy;
 use neo_cryptography::Crypto;
+use neo_neofs::{ContainerId, ObjectAddress, ObjectId};
 use neo_primitives::{OracleResponseCode, UInt256};
 use neo_protocol::payloads::oracle_response::MAX_RESULT_SIZE;
 use neo_wallets::KeyPair;
@@ -77,24 +78,18 @@ fn verify_neofs_object_header(
         .as_ref()
         .filter(|cid| !cid.value.is_empty())
         .ok_or_else(|| "missing container id".to_string())?;
-    let header_cid = header
-        .container_id
-        .as_ref()
-        .ok_or_else(|| "missing header container id".to_string())?;
-    if header_cid.value != expected_cid.value {
-        return Err("header container id mismatch".to_string());
-    }
-    if object_id.value.len() != 32 {
-        return Err("invalid object id length".to_string());
-    }
-    let expected_hash = Crypto::sha256(&header.encode_to_vec());
-    if expected_hash.as_slice() != object_id.value.as_slice() {
-        return Err("header object id hash mismatch".to_string());
-    }
-    if !verify_neofs_signature_bytes(signature, &object_id.encode_to_vec()) {
-        return Err("invalid object signature".to_string());
-    }
-    Ok(())
+    let container = ContainerId::from_raw(&expected_cid.value)
+        .map_err(|err| format!("invalid container id: {err}"))?;
+    let object =
+        ObjectId::from_raw(&object_id.value).map_err(|err| format!("invalid object id: {err}"))?;
+    let obj_address = ObjectAddress { container, object };
+    neo_neofs::grpc::verify_object_identity_and_signature(
+        &obj_address,
+        Some(object_id),
+        header,
+        Some(signature),
+    )
+    .map_err(|err| err.to_string())
 }
 
 #[derive(Default)]
@@ -509,6 +504,7 @@ mod tests {
     ) {
         let priv_key = Secp256r1Crypto::generate_private_key();
         let key = KeyPair::from_private_key(&priv_key).expect("test key");
+        let owner_id = neo_neofs::signer::UserId::from_public_key(&key.compressed_public_key());
         let cid = neofs_v2::refs::ContainerId {
             value: vec![0xAA; 32],
         };
@@ -516,7 +512,7 @@ mod tests {
             version: Some(neofs_v2::refs::Version { major: 2, minor: 0 }),
             container_id: Some(cid.clone()),
             owner_id: Some(neofs_v2::refs::OwnerId {
-                value: vec![0xBB; 25],
+                value: owner_id.as_bytes().to_vec(),
             }),
             creation_epoch: 1,
             payload_length: payload_bytes.len() as u64,
@@ -669,5 +665,30 @@ mod tests {
         let (code, body) = finalize_range_payload(exact.clone(), exact.len(), exact.len());
         assert_eq!(code, OracleResponseCode::Success);
         assert_eq!(body, "neofs-ok");
+    }
+
+    #[test]
+    fn test_neofs_forged_signer() {
+        let (address, mut init) = signed_object_fixture(b"owner-bound");
+        let other_priv = Secp256r1Crypto::generate_private_key();
+        let other_key = KeyPair::from_private_key(&other_priv).expect("other key");
+        let oid = init.object_id.clone().unwrap();
+        let digest = Crypto::sha256(&oid.encode_to_vec());
+        let forged_sig = Secp256r1Crypto::sign_prehash_raw(&digest, &other_priv).expect("sign");
+        init.signature = Some(neofs_v2::refs::Signature {
+            key: other_key.compressed_public_key(),
+            sign: forged_sig.to_vec(),
+            scheme: neofs_v2::refs::SignatureScheme::EcdsaRfc6979Sha256 as i32,
+        });
+        assert_eq!(
+            handle_payload_part(
+                neofs_v2::object::get_response::Body {
+                    object_part: Some(neofs_v2::object::get_response::body::ObjectPart::Init(init)),
+                },
+                &address,
+                &mut PayloadAssemblyState::default(),
+            ),
+            Err(OracleResponseCode::Error)
+        );
     }
 }

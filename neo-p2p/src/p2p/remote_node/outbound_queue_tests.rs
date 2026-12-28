@@ -564,10 +564,16 @@ fn ledger_reservation_covers_the_serialized_wire_size() {
 
 #[test]
 fn inventory_message_estimate_scales_with_hash_count() {
-    let single = estimate_message_size(&inv(1));
-    let full = estimate_message_size(&inv_with_hashes(500, 1));
+    let one = inv(1);
+    let many = inv_with_hashes(500, 1);
+    let single = estimate_message_size(&one);
+    let full = estimate_message_size(&many);
 
-    assert_eq!(full - single, 499 * 32);
+    // `wire_payload_size()` reflects the exact varint length prefix (+2 bytes for 500 vs 1).
+    assert_eq!(
+        full - single,
+        many.payload.wire_payload_size() - one.payload.wire_payload_size()
+    );
     assert!(full > single);
 }
 
@@ -601,4 +607,16 @@ fn command_bit_set_tracks_multiple_in_flight_get_headers() {
     assert!(sent.take(MessageCommand::GetHeaders));
     assert!(!sent.contains(MessageCommand::GetHeaders));
     assert!(!sent.take(MessageCommand::GetHeaders));
+}
+
+#[test]
+fn test_outbound_exact_size() {
+    use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
+
+    let mut ext = ExtensiblePayload::new();
+    ext.data = vec![0xAA; 1024];
+    let msg = NetworkMessage::new(ProtocolMessage::Extensible(ext));
+    let est = estimate_message_size(&msg);
+    assert!(est >= 64 + msg.payload.wire_payload_size());
+    assert!(est >= msg.wire_size());
 }

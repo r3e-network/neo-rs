@@ -54,19 +54,20 @@ pub(crate) fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
             || "secret".to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        let tmp_path = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+        static NEXT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
         let result = (|| -> io::Result<()> {
             {
                 let mut file = fs::OpenOptions::new()
                     .write(true)
-                    .create(true)
-                    .truncate(true)
+                    .create_new(true)
                     .open(&tmp_path)?;
                 file.write_all(data)?;
                 let _ = file.sync_all();
             }
             restrict_owner_only(&tmp_path)?;
-            fs::rename(&tmp_path, path)?;
+            neo_primitives::durable_fs::replace_file_durable(&tmp_path, path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -74,6 +75,16 @@ pub(crate) fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
         }
         result
     }
+}
+
+#[cfg(windows)]
+fn system32_exe(name: &str) -> std::path::PathBuf {
+    if let Ok(root) = std::env::var("SystemRoot")
+        && !root.trim().is_empty()
+    {
+        return std::path::PathBuf::from(root).join("System32").join(name);
+    }
+    std::path::PathBuf::from(name)
 }
 
 #[cfg(windows)]
@@ -86,8 +97,8 @@ fn current_windows_user() -> io::Result<String> {
             _ => user,
         });
     }
-    // Service accounts may omit USERNAME; fall back to `whoami`.
-    let output = Command::new("whoami").output()?;
+    // Service accounts may omit USERNAME; fall back to `whoami.exe`.
+    let output = Command::new(system32_exe("whoami.exe")).output()?;
     if output.status.success() {
         let user = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !user.is_empty() {
@@ -102,7 +113,9 @@ fn current_windows_user() -> io::Result<String> {
 
 #[cfg(windows)]
 fn run_icacls(args: &[&str]) -> io::Result<()> {
-    let output = Command::new("icacls").args(args).output()?;
+    let output = Command::new(system32_exe("icacls.exe"))
+        .args(args)
+        .output()?;
     if output.status.success() {
         Ok(())
     } else {

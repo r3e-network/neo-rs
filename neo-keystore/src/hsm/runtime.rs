@@ -20,13 +20,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::info;
 
 const MAX_CONCURRENT_HSM_THREADS: usize = 16;
-static ACTIVE_HSM_THREADS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_HSM_OP_THREADS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+static ACTIVE_HSM_WORKER_THREADS: AtomicUsize = AtomicUsize::new(0);
 
-struct HsmThreadPermit;
+struct HsmOpPermit;
 
-impl HsmThreadPermit {
+impl HsmOpPermit {
     fn try_acquire() -> Option<Self> {
-        ACTIVE_HSM_THREADS
+        ACTIVE_HSM_OP_THREADS
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_CONCURRENT_HSM_THREADS).then_some(current + 1)
             })
@@ -35,9 +37,31 @@ impl HsmThreadPermit {
     }
 }
 
-impl Drop for HsmThreadPermit {
+impl Drop for HsmOpPermit {
     fn drop(&mut self) {
-        ACTIVE_HSM_THREADS.fetch_sub(1, Ordering::AcqRel);
+        ACTIVE_HSM_OP_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+struct HsmWorkerPermit;
+
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+impl HsmWorkerPermit {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_HSM_WORKER_THREADS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_CONCURRENT_HSM_THREADS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+impl Drop for HsmWorkerPermit {
+    fn drop(&mut self) {
+        ACTIVE_HSM_WORKER_THREADS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -47,7 +71,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> crate::hsm::HsmResult<T> + Send + 'static,
 {
-    let permit = HsmThreadPermit::try_acquire().ok_or_else(|| {
+    let permit = HsmWorkerPermit::try_acquire().ok_or_else(|| {
         HsmError::DeviceError("Too many concurrent HSM hardware operations".to_string())
     })?;
     let (tx, rx) = futures::channel::oneshot::channel();
@@ -62,6 +86,63 @@ where
     rx.await.map_err(|_| {
         HsmError::DeviceError("HSM hardware worker terminated without a response".to_string())
     })?
+}
+
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+pub(crate) async fn spawn_hardware_blocking_with_timeout<T, F>(
+    timeout: std::time::Duration,
+    op: F,
+) -> crate::hsm::HsmResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> crate::hsm::HsmResult<T> + Send + 'static,
+{
+    let permit = HsmWorkerPermit::try_acquire().ok_or_else(|| {
+        HsmError::DeviceError("Too many concurrent HSM hardware operations".to_string())
+    })?;
+    let timeout_msg = || {
+        HsmError::DeviceError(format!(
+            "HSM hardware operation timed out after {} ms",
+            timeout.as_millis()
+        ))
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::Builder::new()
+            .name("neo-hsm-hw".to_string())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = tx.send(op());
+            })
+            .map_err(|e| {
+                HsmError::DeviceError(format!("Failed to spawn HSM worker thread: {e}"))
+            })?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(HsmError::DeviceError(
+                "HSM hardware worker terminated without a response".to_string(),
+            )),
+            Err(_) => Err(timeout_msg()),
+        }
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("neo-hsm-hw".to_string())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = tx.send(op());
+            })
+            .map_err(|e| {
+                HsmError::DeviceError(format!("Failed to spawn HSM worker thread: {e}"))
+            })?;
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timeout_msg()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(HsmError::DeviceError(
+                "HSM hardware worker terminated without a response".to_string(),
+            )),
+        }
+    }
 }
 
 /// Initialized HSM state shared with the wallet adapter.
@@ -156,8 +237,12 @@ pub async fn initialize_with_config(
                     anyhow!("PKCS#11 library path is required (--hsm-pkcs11-lib)")
                 })?;
                 Arc::new(
-                    crate::hsm::Pkcs11Signer::new(library_path, config.slot)
-                        .context("failed to initialize PKCS#11 device")?,
+                    crate::hsm::Pkcs11Signer::new_with_timeout(
+                        library_path,
+                        config.slot,
+                        config.timeout_ms,
+                    )
+                    .context("failed to initialize PKCS#11 device")?,
                 )
             }
             #[cfg(not(feature = "hsm-pkcs11"))]
@@ -263,7 +348,7 @@ where
     F: Future + Send,
     F::Output: Send,
 {
-    let permit = HsmThreadPermit::try_acquire()
+    let permit = HsmOpPermit::try_acquire()
         .ok_or_else(|| anyhow!("Too many concurrent HSM hardware operations"))?;
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
@@ -292,6 +377,13 @@ pub fn print_hsm_status(runtime: &HsmRuntime) {
         "  Address: {}",
         runtime.active_key.neo_address(runtime.address_version)
     );
+}
+
+#[cfg(test)]
+pub(crate) fn hsm_permit_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -326,6 +418,7 @@ mod tests {
 
     #[test]
     fn hardware_operation_runs_inside_current_thread_tokio_runtime() {
+        let _guard = hsm_permit_test_lock();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
@@ -333,5 +426,75 @@ mod tests {
             let value = run_hardware_operation(async { 42 }).expect("hardware operation");
             assert_eq!(value, 42);
         });
+    }
+
+    #[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+    #[test]
+    fn test_hsm_timeout_non_tokio() {
+        let _guard = hsm_permit_test_lock();
+        let release =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let worker_release = std::sync::Arc::clone(&release);
+        let res: crate::hsm::HsmResult<()> = run_hardware_operation(async move {
+            spawn_hardware_blocking_with_timeout(std::time::Duration::from_millis(25), move || {
+                let (lock, cv) = &*worker_release;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                Ok(())
+            })
+            .await
+        })
+        .expect("outer op");
+        assert!(res.unwrap_err().to_string().contains("timed out"));
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        // Wait for the worker thread to drop its permit before releasing LOCK.
+        while ACTIVE_HSM_WORKER_THREADS.load(Ordering::Acquire) > 0 {
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+    #[test]
+    fn test_hsm_no_double_permit_deadlock() {
+        let _guard = hsm_permit_test_lock();
+        let wait_start = std::time::Instant::now();
+        while (ACTIVE_HSM_OP_THREADS.load(Ordering::Acquire) > 0
+            || ACTIVE_HSM_WORKER_THREADS.load(Ordering::Acquire) > 0)
+            && wait_start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        let state = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+        let mut handles = Vec::with_capacity(MAX_CONCURRENT_HSM_THREADS);
+        for _ in 0..MAX_CONCURRENT_HSM_THREADS {
+            let st = std::sync::Arc::clone(&state);
+            handles.push(std::thread::spawn(move || {
+                run_hardware_operation(async move {
+                    spawn_hardware_blocking(move || {
+                        let (lock, cv) = &*st;
+                        let mut count = lock.lock().unwrap();
+                        *count += 1;
+                        cv.notify_all();
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while *count < MAX_CONCURRENT_HSM_THREADS {
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            assert!(!rem.is_zero(), "HSM workers did not all enter concurrently");
+                            count = cv.wait_timeout(count, rem).unwrap().0;
+                        }
+                        Ok::<usize, HsmError>(1)
+                    })
+                    .await
+                })
+                .expect("outer op")
+                .expect("inner worker")
+            }));
+        }
+        let sum: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(sum, MAX_CONCURRENT_HSM_THREADS);
     }
 }

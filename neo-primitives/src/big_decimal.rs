@@ -60,8 +60,24 @@ pub struct BigDecimal {
 
 impl Hash for BigDecimal {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.value.hash(state);
-        self.decimals.hash(state);
+        if self.value.is_zero() {
+            0i8.hash(state);
+            0u8.hash(state);
+            return;
+        }
+        let ten = BigInt::from(10u8);
+        let mut value = self.value.clone();
+        let mut decimals = self.decimals;
+        while decimals > 0 {
+            let (q, r) = value.div_rem(&ten);
+            if !r.is_zero() {
+                break;
+            }
+            value = q;
+            decimals -= 1;
+        }
+        value.hash(state);
+        decimals.hash(state);
     }
 }
 
@@ -478,5 +494,25 @@ mod tests {
         assert!(a.checked_mul(&b).is_err());
         let prod = a * b;
         assert_eq!(prod.decimals(), u8::MAX);
+    }
+
+    #[test]
+    fn test_big_decimal_hash_eq_invariant() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher as _;
+        let hash_of = |bd: &BigDecimal| {
+            let mut h = DefaultHasher::new();
+            bd.hash(&mut h);
+            h.finish()
+        };
+        let a = BigDecimal::new(BigInt::from(100), 2);
+        let b = BigDecimal::new(BigInt::from(1), 0);
+        assert_eq!(a, b);
+        assert_eq!(hash_of(&a), hash_of(&b));
+
+        let z1 = BigDecimal::new(BigInt::from(0), 2);
+        let z2 = BigDecimal::new(BigInt::from(0), 0);
+        assert_eq!(z1, z2);
+        assert_eq!(hash_of(&z1), hash_of(&z2));
     }
 }

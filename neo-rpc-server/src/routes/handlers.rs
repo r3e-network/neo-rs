@@ -1057,102 +1057,59 @@ pub(super) async fn handle_get_request(
                 );
             }
         };
-        let (response, unauthorized) = if !query_is_heavy {
-            match parsed_query {
-                Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
-                    rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
-                }
-                Some(Value::Object(obj)) => {
-                    let requires_auth = match (
-                        obj.get("method").and_then(Value::as_str),
-                        filters.server.upgrade(),
-                    ) {
-                        (Some(method), Some(server)) => {
-                            match lookup_rpc_handler(&server, &rpc_method_key(method)) {
-                                Ok(handler) => {
-                                    handler.is_some_and(|h| h.descriptor().requires_auth)
-                                }
-                                Err(error) => {
-                                    return busy_response(
-                                        Some(Value::Object(obj)),
-                                        &filters,
-                                        auth_header.as_deref(),
-                                        client_ip,
-                                        origin.as_ref(),
-                                        error,
-                                    );
-                                }
+        let (response, unauthorized) = match parsed_query {
+            Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
+                rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
+            }
+            Some(Value::Object(obj)) => {
+                let requires_auth = match (
+                    obj.get("method").and_then(Value::as_str),
+                    filters.server.upgrade(),
+                ) {
+                    (Some(method), Some(server)) => {
+                        match lookup_rpc_handler(&server, &rpc_method_key(method)) {
+                            Ok(handler) => handler.is_some_and(|h| h.descriptor().requires_auth),
+                            Err(error) => {
+                                return busy_response(
+                                    Some(Value::Object(obj)),
+                                    &filters,
+                                    auth_header.as_deref(),
+                                    client_ip,
+                                    origin.as_ref(),
+                                    error,
+                                );
                             }
                         }
-                        _ => false,
-                    };
-                    if requires_auth {
-                        (
-                            Some(RpcResponseBody::Value(error_response(
-                                obj.get("id").cloned(),
-                                RpcError::invalid_request().with_data(
-                                    "Authenticated and wallet RPC methods require HTTP POST",
-                                ),
-                            ))),
-                            false,
-                        )
-                    } else if raw_query.len() <= INLINE_POST_MAX_BYTES
-                        && can_execute_object_inline(&obj, &filters)
-                    {
-                        let outcome =
-                            process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
-                        (outcome.response, outcome.unauthorized)
-                    } else {
-                        let blocking_filters = filters.clone();
-                        let blocking_auth = auth_header.clone();
-                        let client_key = crate::client_identity::current_client_key();
-                        run_blocking_job(cancel_queued, move || {
-                            let _client_key_guard =
-                                crate::client_identity::enter_blocking_client_key(client_key);
-                            let outcome = process_object(
-                                obj,
-                                &blocking_filters,
-                                blocking_auth.as_deref(),
-                                Some(client_ip),
-                            );
-                            (outcome.response, outcome.unauthorized)
-                        })
-                        .await
-                        .unwrap_or_else(|err| {
-                            error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
-                            (
-                                Some(RpcResponseBody::Value(error_response(
-                                    None,
-                                    RpcError::internal_server_error(),
-                                ))),
-                                false,
-                            )
-                        })
                     }
-                }
-                Some(_) | None => {
-                    rejected_request_raw(&filters, Some(client_ip), RpcError::invalid_request())
-                }
-            }
-        } else {
-            let blocking_filters = filters.clone();
-            let blocking_auth = auth_header.clone();
-            let client_key = crate::client_identity::current_client_key();
-            run_blocking_job(cancel_queued, move || {
-                let _client_key_guard =
-                    crate::client_identity::enter_blocking_client_key(client_key);
-                let _heavy_scope = heavy_permit
-                    .as_ref()
-                    .map(|_| crate::rpc_transport::enter_heavy_permit_held());
-                match parsed_query {
-                    Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
-                        rejected_request_raw(
-                            &blocking_filters,
-                            Some(client_ip),
-                            RpcError::bad_request(),
-                        )
-                    }
-                    Some(Value::Object(obj)) => {
+                    _ => false,
+                };
+                if requires_auth {
+                    (
+                        Some(RpcResponseBody::Value(error_response(
+                            obj.get("id").cloned(),
+                            RpcError::invalid_request().with_data(
+                                "Authenticated and wallet RPC methods require HTTP POST",
+                            ),
+                        ))),
+                        false,
+                    )
+                } else if !query_is_heavy
+                    && raw_query.len() <= INLINE_POST_MAX_BYTES
+                    && can_execute_object_inline(&obj, &filters)
+                {
+                    let outcome =
+                        process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
+                    (outcome.response, outcome.unauthorized)
+                } else {
+                    let blocking_filters = filters.clone();
+                    let blocking_auth = auth_header.clone();
+                    let client_key = crate::client_identity::current_client_key();
+                    run_blocking_job(cancel_queued, move || {
+                        let _client_key_guard =
+                            crate::client_identity::enter_blocking_client_key(client_key);
+                        let _heavy_scope = heavy_permit
+                            .as_ref()
+                            .map(|_| crate::rpc_transport::enter_heavy_permit_held());
                         let outcome = process_object(
                             obj,
                             &blocking_filters,
@@ -1160,25 +1117,23 @@ pub(super) async fn handle_get_request(
                             Some(client_ip),
                         );
                         (outcome.response, outcome.unauthorized)
-                    }
-                    Some(_) | None => rejected_request_raw(
-                        &blocking_filters,
-                        Some(client_ip),
-                        RpcError::invalid_request(),
-                    ),
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
+                        error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
+                        (
+                            Some(RpcResponseBody::Value(error_response(
+                                None,
+                                RpcError::internal_server_error(),
+                            ))),
+                            false,
+                        )
+                    })
                 }
-            })
-            .await
-            .unwrap_or_else(|err| {
-                error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
-                (
-                    Some(RpcResponseBody::Value(error_response(
-                        None,
-                        RpcError::internal_server_error(),
-                    ))),
-                    false,
-                )
-            })
+            }
+            Some(_) | None => {
+                rejected_request_raw(&filters, Some(client_ip), RpcError::invalid_request())
+            }
         };
         (response, unauthorized)
     };

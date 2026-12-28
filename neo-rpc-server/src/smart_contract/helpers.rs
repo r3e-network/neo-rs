@@ -186,32 +186,24 @@ pub(super) fn invoke_stack_to_json(
     remaining_budget: &mut usize,
 ) -> Vec<Value> {
     let mut entries: Vec<Value> = Vec::with_capacity(items.len());
-    let mut oversized: Option<(&StackItem, usize)> = None;
+    let mut oversized: std::collections::HashMap<(u8, usize), usize> =
+        std::collections::HashMap::new();
+    let compound_key = |item: &StackItem| match item {
+        StackItem::Array(a) => Some((0u8, a.id())),
+        StackItem::Struct(s) => Some((1u8, s.id())),
+        StackItem::Map(m) => Some((2u8, m.id())),
+        _ => None,
+    };
     for item in items {
-        // This stack belongs to an idle, unpublished session. Pure scalars
-        // can only reduce the budget. Forget the failure before any other
-        // compound, mutable buffer or iterator can affect the result.
-        if let Some((previous, index)) = oversized
-            && !matches!(
-                item,
-                StackItem::Null
-                    | StackItem::Integer(_)
-                    | StackItem::Boolean(_)
-                    | StackItem::ByteString(_)
-                    | StackItem::Pointer(_)
-            )
+        // Pure scalars can only reduce the budget. Clear cached oversized errors
+        // if a mutable buffer or interop interface appears.
+        if matches!(item, StackItem::Buffer(_) | StackItem::InteropInterface(_)) {
+            oversized.clear();
+        } else if let Some(key) = compound_key(item)
+            && let Some(&index) = oversized.get(&key)
         {
-            let repeated = match (previous, item) {
-                (StackItem::Array(a), StackItem::Array(b)) => a.id() == b.id(),
-                (StackItem::Struct(a), StackItem::Struct(b)) => a.id() == b.id(),
-                (StackItem::Map(a), StackItem::Map(b)) => a.id() == b.id(),
-                _ => false,
-            };
-            if repeated {
-                entries.push(entries[index].clone());
-                continue;
-            }
-            oversized = None;
+            entries.push(entries[index].clone());
+            continue;
         }
         match invoke_stack_item_to_json(
             item,
@@ -223,12 +215,9 @@ pub(super) fn invoke_stack_to_json(
             Err(error) => {
                 if *remaining_budget != 0
                     && error.message() == "Max size reached."
-                    && matches!(
-                        item,
-                        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
-                    )
+                    && let Some(key) = compound_key(item)
                 {
-                    oversized = Some((item, entries.len()));
+                    oversized.insert(key, entries.len());
                 }
                 entries.push(Value::String(format!("error: {}", error.error_message())));
             }
@@ -623,5 +612,19 @@ mod tests {
                 contract_parameter_to_stack_value(&param).expect("maps to StackValue::Null");
             assert_eq!(stack, StackValue::Null);
         }
+    }
+
+    #[test]
+    fn test_alternating_oversized_cache() {
+        let a = StackItem::from_array(vec![StackItem::from_byte_string(vec![1u8; 64])]);
+        let b = StackItem::from_array(vec![StackItem::from_byte_string(vec![2u8; 64])]);
+        let items = [a.clone(), b.clone(), a, b];
+        let mut budget = 1024;
+        let out = invoke_stack_to_json(&items, None, 32, &mut budget);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], out[2]);
+        assert_eq!(out[1], out[3]);
+        assert!(out[0].as_str().unwrap().contains("Max size reached."));
+        assert_eq!(budget, 1024);
     }
 }

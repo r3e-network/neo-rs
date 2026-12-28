@@ -71,6 +71,7 @@ struct Pkcs11Inner {
     /// compound sequences such as "find the key object, then sign with it"
     /// cannot interleave with another caller's PKCS#11 calls.
     session: Mutex<Option<ThreadSafeSession>>,
+    timeout: std::time::Duration,
     state: DeviceState,
 }
 
@@ -84,12 +85,27 @@ impl std::fmt::Debug for Pkcs11Signer {
 }
 
 impl Pkcs11Signer {
-    /// Create a new PKCS#11 signer
+    /// Create a new PKCS#11 signer with the default 30-second operation timeout.
     ///
     /// # Arguments
     /// * `library_path` - Path to the PKCS#11 library (.so/.dll)
     /// * `slot` - Slot index to use
     pub fn new(library_path: &Path, slot: u64) -> HsmResult<Self> {
+        Self::new_with_timeout(
+            library_path,
+            slot,
+            crate::hsm::HsmConfig::default().timeout_ms,
+        )
+    }
+
+    /// Create a new PKCS#11 signer with an explicit per-operation timeout in milliseconds.
+    pub fn new_with_timeout(library_path: &Path, slot: u64, timeout_ms: u64) -> HsmResult<Self> {
+        if timeout_ms == 0 {
+            return Err(HsmError::InitFailed(
+                "PKCS#11 timeout must be greater than zero".to_string(),
+            ));
+        }
+        let timeout = std::time::Duration::from_millis(timeout_ms);
         let ctx = Pkcs11::new(library_path)
             .map_err(|e| HsmError::Pkcs11Error(format!("Failed to load library: {e}")))?;
 
@@ -131,6 +147,7 @@ impl Pkcs11Signer {
                 ctx: ThreadSafePkcs11(ctx),
                 slot_index: slot,
                 session: Mutex::new(None),
+                timeout,
                 state: DeviceState::new(),
             }),
         })
@@ -378,8 +395,9 @@ impl HsmSigner for Pkcs11Signer {
 
     async fn unlock(&self, pin: &str) -> HsmResult<()> {
         let inner = Arc::clone(&self.inner);
+        let timeout = inner.timeout;
         let pin = Zeroizing::new(pin.to_string());
-        crate::hsm::runtime::spawn_hardware_blocking(move || {
+        crate::hsm::runtime::spawn_hardware_blocking_with_timeout(timeout, move || {
             let mut guard = inner.session.lock();
             if let Some(prev) = guard.take() {
                 let _ = prev.0.logout();
@@ -403,8 +421,9 @@ impl HsmSigner for Pkcs11Signer {
 
     async fn verify_pin(&self, pin: &str) -> HsmResult<()> {
         let inner = Arc::clone(&self.inner);
+        let timeout = inner.timeout;
         let pin = Zeroizing::new(pin.to_string());
-        crate::hsm::runtime::spawn_hardware_blocking(move || {
+        crate::hsm::runtime::spawn_hardware_blocking_with_timeout(timeout, move || {
             let _guard = inner.session.lock();
             if !inner.state.is_locked() {
                 return Err(HsmError::DeviceError(
@@ -435,7 +454,8 @@ impl HsmSigner for Pkcs11Signer {
 
     async fn list_keys(&self) -> HsmResult<Vec<HsmKeyInfo>> {
         let inner = Arc::clone(&self.inner);
-        crate::hsm::runtime::spawn_hardware_blocking(move || {
+        let timeout = inner.timeout;
+        crate::hsm::runtime::spawn_hardware_blocking_with_timeout(timeout, move || {
             // Exclusive access: object enumeration walks the session's object list.
             inner.with_session(|session| {
                 // Find all EC public keys (easier to enumerate than private keys)
@@ -460,8 +480,9 @@ impl HsmSigner for Pkcs11Signer {
 
     async fn get_key(&self, key_id: &str) -> HsmResult<HsmKeyInfo> {
         let inner = Arc::clone(&self.inner);
+        let timeout = inner.timeout;
         let key_id = key_id.to_string();
-        crate::hsm::runtime::spawn_hardware_blocking(move || {
+        crate::hsm::runtime::spawn_hardware_blocking_with_timeout(timeout, move || {
             // Exclusive access: object lookup and attribute reads share the session.
             inner.with_session(|session| {
                 let handle = inner.find_key(session, ObjectClass::PUBLIC_KEY, &key_id)?;
@@ -477,9 +498,10 @@ impl HsmSigner for Pkcs11Signer {
         }
 
         let inner = Arc::clone(&self.inner);
+        let timeout = inner.timeout;
         let key_id = key_id.to_string();
         let data = data.to_vec();
-        crate::hsm::runtime::spawn_hardware_blocking(move || {
+        crate::hsm::runtime::spawn_hardware_blocking_with_timeout(timeout, move || {
             // The guard is held across both the private-key lookup and the signing
             // call: two callers must never operate on the same session handle at the
             // same time.

@@ -765,3 +765,53 @@ fn verified_future_root_replaces_unverified_squatter_in_cache() {
         .expect("genuine verified root promoted");
     assert_eq!(validated.root_hash, genuine_hash);
 }
+
+#[test]
+fn test_future_root_no_squat() {
+    let fixture = fixture();
+    let state_store = StateRootStore::new(
+        fixture.store.clone(),
+        fixture.cache.clone(),
+        fixture.settings.clone(),
+    )
+    .unwrap();
+    let future_height = HEIGHT + 5;
+    let fake_root = signed_root(&fixture, future_height, UInt256::from([0xAA; 32]));
+    let real_hash = UInt256::from([0xCC; 32]);
+    let real_root = signed_root(&fixture, future_height, real_hash);
+
+    assert_eq!(
+        state_store.on_new_state_root_status(fake_root),
+        (true, false)
+    );
+    assert_eq!(
+        state_store.on_new_state_root_status(real_root),
+        (true, false),
+        "second unverified root at same height must not be blocked by first squatter"
+    );
+
+    let mut writer = StoreCache::new(fixture.store.clone());
+    writer
+        .data_cache()
+        .try_update(
+            StorageKey::new(
+                neo_execution::LedgerContract::new().id(),
+                vec![neo_execution::ledger_contract::PREFIX_CURRENT_BLOCK],
+            ),
+            StorageItem::from_bytes({
+                let mut buf = vec![0u8; 36];
+                buf[32..36].copy_from_slice(&future_height.to_le_bytes());
+                buf
+            }),
+        )
+        .unwrap();
+    writer.try_commit().unwrap();
+
+    let local = StateRoot::new_current(future_height, real_hash);
+    persist_root(&fixture.store, &local);
+    assert!(state_store.on_new_state_root(local));
+    let validated = read_validated_state_root_record(&fixture.cache, future_height)
+        .unwrap()
+        .expect("real future root promoted");
+    assert_eq!(validated.root_hash, real_hash);
+}

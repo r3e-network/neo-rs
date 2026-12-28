@@ -386,6 +386,9 @@ impl MemoryPool {
                     continue;
                 }
                 item.state_independent_verified = true;
+                if let Some(stored) = self.unverified.get_mut(&hash) {
+                    stored.state_independent_verified = true;
+                }
             }
 
             let Ok((conflicts, _)) = self.check_conflicts(&item.transaction) else {

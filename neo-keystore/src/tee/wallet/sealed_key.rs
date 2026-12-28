@@ -144,6 +144,13 @@ impl SealedKey {
 
     /// Load sealed key from file
     pub fn load_from_file(path: &Path) -> TeeResult<Self> {
+        const MAX_SEALED_KEY_BYTES: u64 = 1024 * 1024;
+        let len = std::fs::metadata(path)?.len();
+        if len > MAX_SEALED_KEY_BYTES {
+            return Err(TeeError::Other(format!(
+                "Sealed key file size ({len} bytes) exceeds maximum {MAX_SEALED_KEY_BYTES}"
+            )));
+        }
         let json = std::fs::read_to_string(path)?;
         let sealed: Self = serde_json::from_str(&json)?;
         Ok(sealed)

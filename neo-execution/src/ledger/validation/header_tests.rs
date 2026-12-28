@@ -733,3 +733,28 @@ fn verify_header_after_with_cache_validates_v1_headers_after_next_consensus_chan
     );
     assert_eq!(bad_results, vec![true, true, false, false]);
 }
+
+#[test]
+fn test_forged_headers_short_circuit() {
+    let settings = ProtocolSettings::default_settings();
+    let store_cache = StoreCache::new(Arc::new(MemoryStore::new()));
+    let (fee_height, exec_fee_factor) =
+        super::header_witness_fee_params(store_cache.data_cache(), &settings).unwrap();
+    let genesis = neo_protocol::payloads::Header::default();
+    let mut forged = neo_protocol::payloads::Header::default();
+    forged.set_index(1);
+    forged.set_timestamp(1);
+    let mut next = neo_protocol::payloads::Header::default();
+    next.set_index(2);
+    next.set_timestamp(2);
+    let results = super::verify_header_batch_parallel(
+        Some(&genesis),
+        &[forged, next],
+        &settings,
+        &store_cache,
+        None,
+        fee_height,
+        exec_fee_factor,
+    );
+    assert_eq!(results, vec![false, false]);
+}

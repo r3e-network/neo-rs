@@ -368,6 +368,10 @@ fn rejected_tx_and_extensible_relay_outcomes_release_known_hash() {
             rejected
         ));
     }
+    assert!(!should_forget_rejected_relay_hash(
+        InventoryType::Block,
+        VerifyResult::UnableToVerify
+    ));
 }
 
 #[test]

@@ -246,6 +246,8 @@ impl RpcServerTokensTracker {
                 .as_map()
                 .map_err(internal_error)?
         };
+        const MAX_NEP11_PROPERTIES_BYTES: usize = 2 * 1024 * 1024;
+        let mut total_bytes = 0usize;
         let mut result = Map::new();
         for (key, value) in map.iter() {
             if matches!(
@@ -258,15 +260,23 @@ impl RpcServerTokensTracker {
                 property_bytes(key).map_err(|_| internal_error("unexpected null key"))?;
             let key_text = String::from_utf8(key_bytes.into_owned()).map_err(internal_error)?;
             let field = if matches!(value, StackItem::Null) {
+                total_bytes = total_bytes.saturating_add(key_text.len() + 4);
                 Value::Null
             } else {
                 let bytes = property_bytes(value).map_err(internal_error)?;
-                if NEP11_PROPERTIES.contains(&key_text.as_str()) {
-                    Value::String(String::from_utf8(bytes.into_owned()).map_err(internal_error)?)
+                let encoded = if NEP11_PROPERTIES.contains(&key_text.as_str()) {
+                    String::from_utf8(bytes.into_owned()).map_err(internal_error)?
                 } else {
-                    Value::String(Base64::encode(bytes.as_ref()))
-                }
+                    Base64::encode(bytes.as_ref())
+                };
+                total_bytes = total_bytes.saturating_add(key_text.len() + encoded.len());
+                Value::String(encoded)
             };
+            if total_bytes > MAX_NEP11_PROPERTIES_BYTES {
+                return Err(internal_error(
+                    "NEP-11 properties response exceeds size limit",
+                ));
+            }
             result.insert(key_text, field);
         }
         Ok(Value::Object(result))

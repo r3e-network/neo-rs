@@ -1058,3 +1058,40 @@ fn invalidate_verified_small_into_large_preserves_counts_and_conflicts() {
         Some(3)
     );
 }
+
+#[test]
+fn test_firewall_checked_once() {
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 100,
+        ..Default::default()
+    };
+    let snapshot = PersistenceDataCache::new(false);
+    let mut pool = test_balance_pool(&settings);
+    let fw = Arc::new(crate::mempool::TxAnomalyFirewall::new());
+    pool.set_tx_firewall(Some(Arc::clone(&fw)));
+    assert!(pool.shares_tx_firewall(&fw));
+    let other_fw = Arc::new(crate::mempool::TxAnomalyFirewall::new());
+    assert!(!pool.shares_tx_firewall(&other_fw));
+
+    let tx =
+        build_signed_transaction_with_valid_until(&settings, [0x77u8; 32], 500_000, 0, vec![], 50);
+    let now = neo_primitives::time_provider::unix_millis();
+    fw.blacklist(
+        crate::mempool::BlacklistDimension::TxHash(tx.hash()),
+        60_000,
+        "test",
+        "manual",
+        false,
+        now,
+    );
+    // When firewall_checked is false, try_add_admitted rejects and increments hits.
+    assert_eq!(
+        pool.try_add_admitted(tx.clone(), &snapshot, &settings, false, None, None, false),
+        VerifyResult::PolicyFail
+    );
+    // When firewall_checked is true, try_add_admitted skips the duplicate check.
+    assert_eq!(
+        pool.try_add_admitted(tx, &snapshot, &settings, false, None, None, true),
+        VerifyResult::Succeed
+    );
+}

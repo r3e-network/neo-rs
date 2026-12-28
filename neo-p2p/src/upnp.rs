@@ -61,9 +61,12 @@ fn read_body(body: impl std::io::Read) -> Result<String, String> {
 #[derive(Debug)]
 pub struct UPnP;
 
+const DEFAULT_WAN_SERVICE_TYPE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
+
 #[derive(Clone)]
 struct ServiceState {
     service_url: Option<String>,
+    service_type: String,
     timeout: Duration,
 }
 
@@ -71,6 +74,7 @@ impl ServiceState {
     fn new() -> Self {
         Self {
             service_url: None,
+            service_type: DEFAULT_WAN_SERVICE_TYPE.to_string(),
             timeout: Duration::from_secs(3),
         }
     }
@@ -146,7 +150,7 @@ impl UPnP {
                         continue;
                     }
                     if let Ok(resp) = std::str::from_utf8(&buffer[..length]) {
-                        let resp_lower = resp.to_lowercase();
+                        let resp_lower = resp.to_ascii_lowercase();
                         if resp_lower.contains("upnp:rootdevice")
                             && let Some(location_pos) = resp_lower.find("location:")
                         {
@@ -161,10 +165,13 @@ impl UPnP {
                                 ) {
                                     continue;
                                 }
-                                if let Some(service_url) = Self::get_service_url(location_url)
+                                if let Some((service_url, service_type)) =
+                                    Self::get_service_endpoint(location_url)
                                     && !service_url.is_empty()
                                 {
-                                    service_state().lock().service_url = Some(service_url);
+                                    let mut state = service_state().lock();
+                                    state.service_url = Some(service_url);
+                                    state.service_type = service_type;
                                     return true;
                                 }
                             }
@@ -191,7 +198,7 @@ impl UPnP {
         false
     }
 
-    fn get_service_url(location_url: &str) -> Option<String> {
+    fn get_service_endpoint(location_url: &str) -> Option<(String, String)> {
         // A19/SSRF: only follow LOCATION URLs that resolve to private/loopback hosts.
         if !Self::is_safe_upnp_location(location_url) {
             return None;
@@ -208,28 +215,35 @@ impl UPnP {
             return None;
         }
         let description = read_body(resp).ok()?;
-        let control = Self::control_url_from_description(&description)?;
+        let (control, service_type) = Self::control_endpoint_from_description(&description)?;
         let combined = Self::combine_urls(location_url, &control);
         // Absolute control URLs in the device XML must pass the same host gate.
         if !Self::is_safe_upnp_location(&combined) {
             return None;
         }
-        Some(combined)
+        Some((combined, service_type))
     }
 
-    /// Pulls the `controlURL` of the first WAN connection service out of a UPnP
-    /// device description.
+    #[cfg(test)]
+    fn control_url_from_description(description: &str) -> Option<String> {
+        Self::control_endpoint_from_description(description).map(|(url, _)| url)
+    }
+
+    /// Pulls the `controlURL` and `serviceType` of the first WAN connection service
+    /// out of a UPnP device description.
     ///
     /// Returns `None` unless the document names an internet gateway device and a
     /// `WANIPConnection` / `WANPPPConnection` service with a control URL, and when
     /// the XML is malformed at any point before both were seen.
-    fn control_url_from_description(description: &str) -> Option<String> {
+    fn control_endpoint_from_description(description: &str) -> Option<(String, String)> {
         let mut reader = Reader::from_str(description);
         reader.config_mut().trim_text(true);
 
         let mut buf = Vec::new();
         let mut device_type_ok = false;
         let mut control_url: Option<String> = None;
+        let mut service_type: Option<String> = None;
+        let mut active_service_type: Option<String> = None;
         let mut in_service = false;
         let mut in_service_type = false;
         let mut in_control_url = false;
@@ -241,11 +255,17 @@ impl UPnP {
                     // The reader hands out text with entity references resolved.
                     let text = t.to_string();
                     if in_service_type {
-                        in_service =
-                            text.contains("WANIPConnection") || text.contains("WANPPPConnection");
+                        if text.contains("WANIPConnection") || text.contains("WANPPPConnection") {
+                            in_service = true;
+                            active_service_type = Some(text);
+                        } else {
+                            in_service = false;
+                            active_service_type = None;
+                        }
                         in_service_type = false;
                     } else if in_control_url && in_service {
                         control_url = Some(text);
+                        service_type = active_service_type.clone();
                         in_control_url = false;
                     } else if text.contains("InternetGatewayDevice") {
                         device_type_ok = true;
@@ -259,6 +279,7 @@ impl UPnP {
                         // next Text may contain device type
                     } else if name.ends_with("service") {
                         in_service = false;
+                        active_service_type = None;
                     } else if name.ends_with("servicetype") {
                         in_service_type = true;
                     } else if name.ends_with("controlurl") {
@@ -269,6 +290,7 @@ impl UPnP {
                     let name = e.name();
                     if name.as_ref().to_ascii_lowercase().ends_with("service") {
                         in_service = false;
+                        active_service_type = None;
                     }
                 }
                 _ => {}
@@ -276,7 +298,11 @@ impl UPnP {
             buf.clear();
         }
 
-        device_type_ok.then_some(control_url).flatten()
+        if device_type_ok {
+            control_url.zip(service_type)
+        } else {
+            None
+        }
     }
 
     /// Joins a control URL onto the description location. The location's scheme, host and
@@ -298,16 +324,22 @@ impl UPnP {
         }
     }
 
-    fn run_command(service_url: &str, command: &str, args: &str) -> Result<String, String> {
+    fn run_command(
+        service_url: &str,
+        service_type: &str,
+        command: &str,
+        args: &str,
+    ) -> Result<String, String> {
         if !Self::is_safe_upnp_location(service_url) {
             return Err("UPnP service URL failed SSRF host gate".to_string());
         }
+        let service_type = xml_escape(service_type);
 
         let envelope = format!(
             "<?xml version=\"1.0\"?>\
             <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
             <s:Body>\
-            <u:{command} xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">{args}</u:{command}>\
+            <u:{command} xmlns:u=\"{service_type}\">{args}</u:{command}>\
             </s:Body>\
             </s:Envelope>"
         );
@@ -315,10 +347,8 @@ impl UPnP {
         let mut headers = HeaderMap::new();
         headers.insert(
             "SOAPACTION",
-            HeaderValue::from_str(&format!(
-                "\"urn:schemas-upnp-org:service:WANIPConnection:1#{command}\""
-            ))
-            .map_err(|e| e.to_string())?,
+            HeaderValue::from_str(&format!("\"{service_type}#{command}\""))
+                .map_err(|e| e.to_string())?,
         );
         headers.insert(
             CONTENT_TYPE,
@@ -358,7 +388,10 @@ impl UPnP {
     /// must **not** be called directly from an async context on the Tokio
     /// runtime. Wrap it with `tokio::task::spawn_blocking` at the call site.
     pub fn forward_port(port: i32, protocol: &str, description: &str) -> bool {
-        let Some(service_url) = service_state().lock().service_url.clone() else {
+        let (Some(service_url), service_type) = ({
+            let st = service_state().lock();
+            (st.service_url.clone(), st.service_type.clone())
+        }) else {
             return false;
         };
 
@@ -379,7 +412,7 @@ impl UPnP {
             <NewLeaseDuration>0</NewLeaseDuration>"
         );
 
-        Self::run_command(&service_url, "AddPortMapping", &args).is_ok()
+        Self::run_command(&service_url, &service_type, "AddPortMapping", &args).is_ok()
     }
 
     /// Deletes a forwarded port on the UPnP device.
@@ -392,7 +425,10 @@ impl UPnP {
     /// must **not** be called directly from an async context on the Tokio
     /// runtime. Wrap it with `tokio::task::spawn_blocking` at the call site.
     pub fn delete_forwarding_rule(port: i32, protocol: &str) -> bool {
-        let Some(service_url) = service_state().lock().service_url.clone() else {
+        let (Some(service_url), service_type) = ({
+            let st = service_state().lock();
+            (st.service_url.clone(), st.service_type.clone())
+        }) else {
             return false;
         };
 
@@ -403,7 +439,7 @@ impl UPnP {
             <NewProtocol>{protocol}</NewProtocol>"
         );
 
-        Self::run_command(&service_url, "DeletePortMapping", &args).is_ok()
+        Self::run_command(&service_url, &service_type, "DeletePortMapping", &args).is_ok()
     }
 
     /// Gets the external IP address from the UPnP device.
@@ -414,9 +450,12 @@ impl UPnP {
     /// must **not** be called directly from an async context on the Tokio
     /// runtime. Wrap it with `tokio::task::spawn_blocking` at the call site.
     pub fn get_external_ip() -> Option<String> {
-        let service_url = service_state().lock().service_url.clone()?;
+        let (service_url, service_type) = {
+            let st = service_state().lock();
+            (st.service_url.clone()?, st.service_type.clone())
+        };
 
-        match Self::run_command(&service_url, "GetExternalIPAddress", "") {
+        match Self::run_command(&service_url, &service_type, "GetExternalIPAddress", "") {
             Ok(response) => {
                 let mut reader = Reader::from_str(&response);
                 reader.config_mut().trim_text(true);

@@ -1042,3 +1042,184 @@ async fn same_view_pre_proposal_self_commit_reconciles_and_emits_prepare_respons
         assert!(service.pending_commits.is_empty());
     }
 }
+
+#[tokio::test]
+async fn test_proposal_fail_keeps_clean_ctx() {
+    let network = 0x4E454F;
+    let (validators, keys) = create_validators_with_keys(4);
+    let (tx, rx) = mpsc::channel(10);
+    // Block 1 view 0 primary is index 1.
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(1, 1_000, UInt256::zero(), 0).unwrap();
+    service.context.mark_proposal_requested();
+    drop(rx);
+
+    assert!(service.on_transactions_received(vec![]).is_err());
+    assert!(!service.context().prepare_request_received);
+    assert!(service.context().proposed_block_hash.is_none());
+    assert!(service.context().preparation_hash.is_none());
+}
+
+#[tokio::test]
+async fn test_recovery_req_rate_limit() {
+    let network = 0x4E454F;
+    let (validators, keys) = create_validators_with_keys(4);
+    let (tx, mut rx) = mpsc::channel(100);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(1, 1_000, UInt256::zero(), 0).unwrap();
+    while rx.try_recv().is_ok() {}
+
+    // Rotate validator 3 (0 is chosen for requester 3 because (3 + 1) % 4 == 0).
+    for nonce in 0..6u64 {
+        let mut req = ConsensusPayload::new(
+            network,
+            1,
+            3,
+            0,
+            ConsensusMessageType::RecoveryRequest,
+            RecoveryRequestMessage::new(1, 0, 3, 1_000 + nonce).serialize(),
+        );
+        sign_payload(&service, &mut req, &keys[3]);
+        service.process_message(req).unwrap();
+    }
+    let replies = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|ev| {
+            matches!(
+                ev,
+                ConsensusEvent::BroadcastMessage(p)
+                    if p.message_type == ConsensusMessageType::RecoveryMessage
+            )
+        })
+        .count();
+    assert_eq!(replies, 4);
+}
+
+#[tokio::test]
+async fn test_recovery_cv_skips_known_and_caches_bad() {
+    let network = 0x4E454F;
+    let (validators, keys) = create_validators_with_keys(4);
+    let (tx, _rx) = mpsc::channel(100);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(1, 1_000, UInt256::zero(), 0).unwrap();
+    service
+        .context
+        .add_change_view(1, 2, ChangeViewReason::Timeout, 1_000)
+        .unwrap();
+
+    let known_cv = ChangeViewPayloadCompact {
+        validator_index: 1,
+        original_view_number: 1,
+        timestamp: 1_000,
+        invocation_script: vec![0x0c, 64]
+            .into_iter()
+            .chain(std::iter::repeat_n(0x11, 64))
+            .collect(),
+    };
+    let mut bad_cv = known_cv.clone();
+    bad_cv.validator_index = 2;
+
+    let mut rec = RecoveryMessage::new(1, 2, 3);
+    rec.change_view_messages = vec![known_cv, bad_cv];
+    let mut payload = ConsensusPayload::new(
+        network,
+        1,
+        3,
+        2,
+        ConsensusMessageType::RecoveryMessage,
+        rec.serialize(),
+    );
+    sign_payload(&service, &mut payload, &keys[3]);
+
+    service.signature_verification_count.set(0);
+    service.process_message(payload.clone()).unwrap();
+    // 1 outer RecoveryMessage sig + 6 candidate reasons for bad_cv (0 for known_cv).
+    assert_eq!(service.signature_verification_count.get(), 7);
+
+    // Re-send under a new payload hash so the compact CV rejection cache is hit.
+    rec.change_view_messages.remove(0);
+    let mut payload2 = ConsensusPayload::new(
+        network,
+        1,
+        2,
+        2,
+        ConsensusMessageType::RecoveryMessage,
+        rec.serialize(),
+    );
+    sign_payload(&service, &mut payload2, &keys[2]);
+    service.signature_verification_count.set(0);
+    service.process_message(payload2).unwrap();
+    assert_eq!(service.signature_verification_count.get(), 1);
+}
+
+#[tokio::test]
+async fn test_commit_step2_retry_reuses_sig() {
+    use crate::signer::{ConsensusSignContext, ConsensusSigner};
+    use crate::{ConsensusError, ConsensusResult};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct FlakySigner {
+        key: [u8; 32],
+        block_calls: AtomicUsize,
+        fail_env_once: std::sync::atomic::AtomicBool,
+    }
+    impl ConsensusSigner for FlakySigner {
+        fn can_sign(&self, _hash: &neo_primitives::UInt160) -> bool {
+            true
+        }
+        fn sign(
+            &self,
+            data: &[u8],
+            _hash: &neo_primitives::UInt160,
+            ctx: &ConsensusSignContext,
+        ) -> ConsensusResult<Vec<u8>> {
+            if ctx.commit_block_hash {
+                self.block_calls.fetch_add(1, Ordering::SeqCst);
+            } else if ctx.message_type == ConsensusMessageType::Commit
+                && self.fail_env_once.swap(false, Ordering::SeqCst)
+            {
+                return Err(ConsensusError::state_error("transient step2 error"));
+            }
+            let sig = neo_cryptography::Secp256r1Crypto::sign_prehash(
+                &neo_cryptography::Crypto::sha256(data),
+                &self.key,
+            )
+            .unwrap();
+            Ok(sig.to_vec())
+        }
+    }
+
+    let network = 0x4E454F;
+    let (validators, keys) = create_validators_with_keys(4);
+    let (tx, _rx) = mpsc::channel(100);
+    let signer = Arc::new(FlakySigner {
+        key: keys[0],
+        block_calls: AtomicUsize::new(0),
+        fail_env_once: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut service = ConsensusService::new(network, validators, Some(0), Vec::new(), tx);
+    service.set_signer(Some(signer.clone()));
+    service.start(1, 1_000, UInt256::zero(), 0).unwrap();
+    let hash = UInt256::from([0x55; 32]);
+    let prep = UInt256::from([0x66; 32]);
+    service.context.proposed_block_hash = Some(hash);
+    service.context.preparation_hash = Some(prep);
+    service.context.prepare_request_received = true;
+    service.context.mark_transactions_available();
+    for idx in 1..3u8 {
+        service
+            .context
+            .add_prepare_response(idx, vec![0x0c, 64], Some(prep))
+            .unwrap();
+    }
+
+    assert!(service.try_broadcast_own_commit().is_err());
+    assert_eq!(signer.block_calls.load(Ordering::SeqCst), 1);
+    assert!(service.context().pending_commit_block_sig.is_some());
+
+    assert!(service.try_broadcast_own_commit().is_ok());
+    assert_eq!(signer.block_calls.load(Ordering::SeqCst), 1);
+    assert!(service.context().pending_commit_block_sig.is_none());
+}

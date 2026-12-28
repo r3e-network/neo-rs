@@ -76,6 +76,9 @@ where
                 bsign.len()
             )));
         }
+        if self.is_request_finished(request_id) {
+            return Ok(());
+        }
         let now = SystemTime::now();
         let needs_lookup = {
             let mut queue = self.pending_queue.lock();
@@ -203,13 +206,6 @@ where
             )
         };
 
-        if let Some(rec) = pending_journal_record
-            && let Some(journal) = self.pending_journal.read().as_ref()
-            && let Err(err) = journal.record(rec)
-        {
-            tracing::warn!(target: "neo::oracle", request_id, error = %err, "failed to journal pending oracle request");
-        }
-
         let (tx, signs, backup_tx, backup_signs) = relay_candidates;
         if self.check_tx_sign(snapshot, &tx, &signs)
             || self.check_tx_sign(snapshot, &backup_tx, &backup_signs)
@@ -219,11 +215,17 @@ where
                 .lock()
                 .insert_at(request_id, SystemTime::now());
             self.pending_queue.lock().remove(&request_id);
-            if let Some(journal) = self.pending_journal.read().as_ref()
+            if pending_journal_record.is_none()
+                && let Some(journal) = self.pending_journal.read().as_ref()
                 && let Err(err) = journal.remove(request_id)
             {
                 tracing::warn!(target: "neo::oracle", request_id, error = %err, "failed to remove completed oracle request from journal");
             }
+        } else if let Some(rec) = pending_journal_record
+            && let Some(journal) = self.pending_journal.read().as_ref()
+            && let Err(err) = journal.record(rec)
+        {
+            tracing::warn!(target: "neo::oracle", request_id, error = %err, "failed to journal pending oracle request");
         }
 
         Ok(())

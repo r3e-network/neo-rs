@@ -69,9 +69,21 @@ export class NeoWeb {
     const { exports } = this;
     const bytes = new TextEncoder().encode(JSON.stringify(request));
     const requestPointer = exports.neo_web_alloc(bytes.length);
-    new Uint8Array(exports.memory.buffer, requestPointer, bytes.length).set(bytes);
-    const pointer = exports.neo_web_call(requestPointer, bytes.length);
-    exports.neo_web_free(requestPointer, bytes.length);
+    if (requestPointer === 0 && bytes.length > 0) {
+      throw new NeoWebError("ALLOC_FAILED", "request exceeds WASM allocation limit");
+    }
+    let pointer = 0;
+    try {
+      new Uint8Array(exports.memory.buffer, requestPointer, bytes.length).set(bytes);
+      pointer = exports.neo_web_call(requestPointer, bytes.length);
+    } finally {
+      if (requestPointer !== 0) {
+        exports.neo_web_free(requestPointer, bytes.length);
+      }
+    }
+    if (pointer === 0) {
+      throw new NeoWebError("CALL_FAILED", "WASM call returned null response pointer");
+    }
 
     // The response is a `u32` length followed by UTF-8 JSON. The module may have
     // grown its memory while running, so its buffer is read only now.

@@ -32,6 +32,7 @@ impl ShadowCanaryGuard {
     /// Creates a new canary guard querying `shadow_rpc_url`.
     pub(crate) fn new(shadow_rpc_url: String) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -149,6 +150,13 @@ impl ShadowCanaryGuard {
     ) -> anyhow::Result<()> {
         self.ensure_not_tripped()?;
         let result = self.post_rpc("getstateroot", json!([index])).await?;
+        if let Some(remote_index) = result.get("index").and_then(Value::as_u64)
+            && remote_index != u64::from(index)
+        {
+            return Err(self.trip(format!(
+                "StateRoot height mismatch: requested={index} shadow={remote_index}"
+            )));
+        }
         let Some(root_hex) = result.get("roothash").and_then(Value::as_str) else {
             anyhow::bail!("shadow canary getstateroot({index}) missing result.roothash");
         };

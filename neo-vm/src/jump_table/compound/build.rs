@@ -140,7 +140,7 @@ pub(super) fn pack_map(engine: &mut ExecutionEngine, _instruction: &Instruction)
     let r = engine.reference_count();
     let count = pop_pack_count(engine, "map", 2)?;
 
-    let map_item = Map::new(crate::VmOrderedDictionary::new());
+    let map_item = Map::new(crate::VmOrderedDictionary::with_capacity(count));
 
     for _ in 0..count {
         // C# v3.11.2 pops both operands without releasing their references.

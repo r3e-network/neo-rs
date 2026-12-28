@@ -876,7 +876,7 @@ fn decode_native_result(
                 .map_err(|_| "Invalid UTF-8 string returned by native contract".to_string())?;
             Ok(Some(StackItem::from_byte_string(result)))
         }
-        ContractParameterType::Array | ContractParameterType::Map => {
+        ContractParameterType::Array | ContractParameterType::Map | ContractParameterType::Any => {
             if result.is_empty() {
                 // Neo native methods use an empty payload to encode `null` results
                 // for stack types such as Array/Map/Any (e.g., getContract miss).
@@ -884,16 +884,16 @@ fn decode_native_result(
             }
             match BinarySerializer::deserialize(&result, limits, None) {
                 Ok(item) => Ok(Some(item)),
-                Err(_) => Ok(Some(StackItem::from_byte_string(result))),
-            }
-        }
-        ContractParameterType::Any => {
-            if result.is_empty() {
-                return Ok(Some(StackItem::null()));
-            }
-            match BinarySerializer::deserialize(&result, limits, None) {
-                Ok(item) => Ok(Some(item)),
-                Err(_) => Ok(Some(StackItem::from_byte_string(result))),
+                Err(_) => {
+                    if result.len() > limits.max_item_size as usize {
+                        return Err(format!(
+                            "Native contract result exceeds MaxItemSize: {}/{}",
+                            result.len(),
+                            limits.max_item_size
+                        ));
+                    }
+                    Ok(Some(StackItem::from_byte_string(result)))
+                }
             }
         }
         ContractParameterType::InteropInterface => {

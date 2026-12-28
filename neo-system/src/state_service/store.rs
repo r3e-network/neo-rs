@@ -44,6 +44,9 @@ pub(crate) const PREFIX_VALIDATED_ROOT_INDEX: u8 = 0xf3;
 /// matching C# `StateStore.MaxCacheCount = 100`.
 const MAX_FUTURE_ROOT_CACHE: usize = 100;
 
+/// Maximum number of buffered candidate state roots retained per future height.
+const MAX_FUTURE_CANDIDATES_PER_HEIGHT: usize = 4;
+
 struct BufferedFutureRoot {
     root: StateRoot,
     verified: bool,
@@ -63,7 +66,7 @@ enum DeferredBatchLocalRoot {
 struct StagedLocalRoots {
     latest: Option<(u32, UInt256)>,
     overflow: HashMap<u32, UInt256>,
-    future_roots: BTreeMap<u32, BufferedFutureRoot>,
+    future_roots: BTreeMap<u32, Vec<BufferedFutureRoot>>,
     physical_batch_depth: usize,
     deferred_batch_local_roots: Vec<DeferredBatchLocalRoot>,
 }
@@ -96,15 +99,41 @@ impl StagedLocalRoots {
     }
 
     fn cache_future_root(&mut self, state_root: StateRoot, verified: bool) -> bool {
-        if let Some(existing) = self.future_roots.get_mut(&state_root.index) {
-            if !existing.verified && verified {
-                *existing = BufferedFutureRoot {
+        if let Some(candidates) = self.future_roots.get_mut(&state_root.index) {
+            if let Some(existing) = candidates
+                .iter_mut()
+                .find(|entry| entry.root.root_hash == state_root.root_hash)
+            {
+                if !existing.verified && verified {
+                    *existing = BufferedFutureRoot {
+                        root: state_root,
+                        verified: true,
+                    };
+                    return true;
+                }
+                return false;
+            }
+            if verified {
+                candidates.retain(|entry| entry.verified);
+                if candidates.len() >= MAX_FUTURE_CANDIDATES_PER_HEIGHT {
+                    return false;
+                }
+                candidates.push(BufferedFutureRoot {
                     root: state_root,
                     verified: true,
-                };
+                });
                 return true;
             }
-            return false;
+            if candidates.iter().any(|entry| entry.verified)
+                || candidates.len() >= MAX_FUTURE_CANDIDATES_PER_HEIGHT
+            {
+                return false;
+            }
+            candidates.push(BufferedFutureRoot {
+                root: state_root,
+                verified: false,
+            });
+            return true;
         }
         if self.future_roots.len() >= MAX_FUTURE_ROOT_CACHE {
             if verified
@@ -112,7 +141,7 @@ impl StagedLocalRoots {
                     .future_roots
                     .iter()
                     .rev()
-                    .find(|(_, entry)| !entry.verified)
+                    .find(|(_, entries)| entries.iter().all(|entry| !entry.verified))
                     .map(|(&key, _)| key)
             {
                 self.future_roots.remove(&evict_key);
@@ -122,10 +151,10 @@ impl StagedLocalRoots {
         }
         self.future_roots.insert(
             state_root.index,
-            BufferedFutureRoot {
+            vec![BufferedFutureRoot {
                 root: state_root,
                 verified,
-            },
+            }],
         );
         true
     }
@@ -139,8 +168,9 @@ impl StagedLocalRoots {
             if first_key > up_to_index {
                 break;
             }
-            if let Some(entry) = self.future_roots.remove(&first_key) {
-                ready.push(entry.root);
+            if let Some(mut entries) = self.future_roots.remove(&first_key) {
+                entries.sort_by_key(|entry| !entry.verified);
+                ready.extend(entries.into_iter().map(|entry| entry.root));
             }
         }
         ready

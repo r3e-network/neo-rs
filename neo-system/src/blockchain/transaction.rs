@@ -89,18 +89,29 @@ impl Blockchain {
     /// handle and the chain-state view and returns the verdict.
     #[tracing::instrument(name = "blockchain_new_tx", skip(self, transaction), fields(tx_hash = tracing::field::Empty))]
     pub(super) fn on_new_transaction(&self, transaction: &Transaction) -> VerifyResult {
-        self.admit_transaction_inner(transaction, false)
+        self.admit_transaction_inner(transaction, false, None)
     }
 
+    #[cfg(test)]
     #[tracing::instrument(name = "blockchain_preverified_tx", skip(self, transaction), fields(tx_hash = tracing::field::Empty))]
     pub(super) fn on_preverified_transaction(&self, transaction: &Transaction) -> VerifyResult {
-        self.admit_transaction_inner(transaction, true)
+        self.admit_transaction_inner(transaction, true, None)
+    }
+
+    #[tracing::instrument(name = "blockchain_preverified_tx", skip(self, transaction, classified), fields(tx_hash = tracing::field::Empty))]
+    pub(super) fn on_preverified_transaction_classified(
+        &self,
+        transaction: &Transaction,
+        classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
+    ) -> VerifyResult {
+        self.admit_transaction_inner(transaction, true, classified)
     }
 
     fn admit_transaction_inner(
         &self,
         transaction: &Transaction,
         preverified: bool,
+        classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
     ) -> VerifyResult {
         let span = tracing::Span::current();
         if let Ok(hash) = transaction.try_hash() {
@@ -133,11 +144,16 @@ impl Blockchain {
         let chain = PersistedChain::new(&store_cache, &settings);
         let memory_pool = context.memory_pool_handle();
         let mut pool = memory_pool.lock();
-        let result = if preverified {
-            crate::mempool::admit_preverified_transaction(&mut pool, transaction, &chain, &settings)
-        } else {
-            crate::mempool::admit_transaction(&mut pool, transaction, &chain, &settings)
-        };
+        let firewall_checked = pool.shares_tx_firewall(context.tx_firewall());
+        let result = crate::mempool::admission::admit_transaction_checked(
+            &mut pool,
+            transaction,
+            &chain,
+            &settings,
+            preverified,
+            classified,
+            firewall_checked,
+        );
         if result != VerifyResult::Succeed {
             context
                 .admission_failures_total

@@ -541,6 +541,23 @@ impl MdbxStore {
             self.static_files.commit_sealed_segments();
         }
 
+        // Advance generation, counters, and dirty flag BEFORE post-commit sync so
+        // an I/O error from `db.sync(true)` never leaves mirrors serving pre-commit
+        // state or lets subsequent flushes skip syncing already-committed pages.
+        self.dirty_since_sync.store(true, Ordering::Release);
+        {
+            let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::CacheInvalidation);
+            self.state_generation.fetch_add(1, Ordering::AcqRel);
+            if !cold_indices.is_empty() {
+                self.cold_entries_written
+                    .fetch_add(cold_indices.len() as u64, Ordering::Relaxed);
+            }
+            if inline_count > 0 {
+                self.inline_entries_written
+                    .fetch_add(inline_count, Ordering::Relaxed);
+            }
+        }
+
         // Only run post-commit sync AFTER the rollback guard so a failed sync never truncates
         // cold data whose StaticFileRef pointers were already committed in MDBX.
         if durable_commit && active_profile != MdbxSyncProfile::Durable {
@@ -550,19 +567,6 @@ impl MdbxStore {
         }
         if durable_commit {
             self.dirty_since_sync.store(false, Ordering::Release);
-        } else {
-            self.dirty_since_sync.store(true, Ordering::Release);
-        }
-
-        let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::CacheInvalidation);
-        self.state_generation.fetch_add(1, Ordering::AcqRel);
-        if !cold_indices.is_empty() {
-            self.cold_entries_written
-                .fetch_add(cold_indices.len() as u64, Ordering::Relaxed);
-        }
-        if inline_count > 0 {
-            self.inline_entries_written
-                .fetch_add(inline_count, Ordering::Relaxed);
         }
 
         Ok(())
@@ -573,13 +577,29 @@ impl MdbxStore {
     /// stay identical. Other inputs keep the stable last-writer-wins path.
     fn try_commit_ordered_puts<'a>(
         &self,
-        puts: impl ExactSizeIterator<Item = (&'a [u8], &'a [u8])> + Clone,
+        mut puts: impl ExactSizeIterator<Item = (&'a [u8], &'a [u8])>,
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> Option<StorageResult<()>> {
-        if puts.len() < BULK_WRITE_ROWS || !puts.clone().is_sorted_by(|a, b| a.0 < b.0) {
+        let len = puts.len();
+        if len < BULK_WRITE_ROWS {
             return None;
         }
-        let mutations: Vec<_> = puts.map(|(key, value)| (key, Some(value))).collect();
+        let first = puts.next()?;
+        let second = puts.next()?;
+        if first.0 >= second.0 {
+            return None;
+        }
+        let mut mutations = Vec::with_capacity(len);
+        mutations.push((first.0, Some(first.1)));
+        mutations.push((second.0, Some(second.1)));
+        let mut prev = second.0;
+        for (key, value) in puts {
+            if prev >= key {
+                return None;
+            }
+            prev = key;
+            mutations.push((key, Some(value)));
+        }
         Some(self.apply_sorted_mutations(&mutations, false, profiler))
     }
 

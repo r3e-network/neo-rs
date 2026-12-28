@@ -8,16 +8,33 @@ use crate::p2p::{
     PeerContribution, PeerFault, PeerReputationTracker,
 };
 use neo_primitives::time_provider::unix_secs;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
 mod connections;
-#[derive(Debug, Clone)]
+pub use connections::InboundSlotGuard;
+#[derive(Debug)]
 pub(super) struct RemoteActorEntry {
     pub(super) peer: PeerRef,
     pub(super) snapshot: RemoteNodeSnapshot,
+    pub(super) last_block_index: AtomicU32,
+    pub(super) last_activity_secs: AtomicU64,
     pub(super) version: VersionPayload,
     pub(super) inbound: bool,
+}
+
+impl RemoteActorEntry {
+    #[inline]
+    pub(super) fn last_block_index(&self) -> u32 {
+        self.last_block_index.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn live_snapshot(&self) -> RemoteNodeSnapshot {
+        let mut snap = self.snapshot.clone();
+        snap.last_block_index = self.last_block_index.load(Ordering::Relaxed);
+        snap.timestamp = self.last_activity_secs.load(Ordering::Relaxed);
+        snap
+    }
 }
 
 /// Represents the local node in the P2P network (mirrors C# Neo.Network.P2P.LocalNode).
@@ -42,6 +59,8 @@ pub struct LocalNode {
     peers_by_ip: Arc<RwLock<HashMap<IpAddr, HashSet<SocketAddr>>>>,
     /// Remote node sessions keyed by their unique [`PeerId`].
     remote_nodes: Arc<RwLock<HashMap<PeerId, Arc<RemoteActorEntry>>>>,
+    /// Secondary endpoint-to-[`PeerId`] index for O(1) height updates.
+    remote_peer_ids: Arc<RwLock<HashMap<SocketAddr, PeerId>>>,
     /// History of broadcast operations for diagnostics/testing.
     broadcasts: Arc<RwLock<std::collections::VecDeque<BroadcastEvent>>>,
     /// Seed addresses configured via protocol settings.
@@ -95,6 +114,7 @@ impl LocalNode {
             peers: Arc::new(RwLock::new(HashMap::new())),
             peers_by_ip: Arc::new(RwLock::new(HashMap::new())),
             remote_nodes: Arc::new(RwLock::new(HashMap::new())),
+            remote_peer_ids: Arc::new(RwLock::new(HashMap::new())),
             broadcasts: Arc::new(RwLock::new(std::collections::VecDeque::new())),
             seed_list: Arc::new(RwLock::new(Vec::new())),
             pending_connections: Arc::new(RwLock::new(HashSet::new())),
@@ -191,13 +211,14 @@ impl LocalNode {
         if let Some(snapshot) = self.write_peers().get_mut(remote_address) {
             snapshot.touch(last_block_index, timestamp);
         }
-        let mut nodes = self.write_remote_nodes();
-        for entry in nodes.values_mut() {
-            if entry.snapshot.remote_address == *remote_address {
-                Arc::make_mut(entry)
-                    .snapshot
-                    .touch(last_block_index, timestamp);
-            }
+        let Some(peer_id) = self.remote_peer_ids.read().get(remote_address).copied() else {
+            return;
+        };
+        if let Some(entry) = self.read_remote_nodes().get(&peer_id) {
+            entry
+                .last_block_index
+                .fetch_max(last_block_index, Ordering::Relaxed);
+            entry.last_activity_secs.store(timestamp, Ordering::Relaxed);
         }
     }
 
@@ -240,7 +261,7 @@ impl LocalNode {
         self.remote_nodes
             .read()
             .values()
-            .map(|entry| entry.snapshot.clone())
+            .map(|entry| entry.live_snapshot())
             .collect()
     }
 
@@ -249,7 +270,7 @@ impl LocalNode {
         self.remote_nodes
             .read()
             .values()
-            .map(|entry| entry.snapshot.last_block_index)
+            .map(|entry| entry.last_block_index())
             .max()
             .unwrap_or(0)
     }
@@ -584,16 +605,32 @@ impl LocalNode {
 
         self.clear_pending(&snapshot.remote_address);
 
+        let remote_addr = snapshot.remote_address;
+        let last_block_index = AtomicU32::new(snapshot.last_block_index);
+        let last_activity_secs = AtomicU64::new(snapshot.timestamp);
+
         let mut nodes = self.write_remote_nodes();
-        nodes.insert(
+        let prev = nodes.insert(
             peer_id,
             Arc::new(RemoteActorEntry {
                 peer,
                 snapshot,
+                last_block_index,
+                last_activity_secs,
                 version,
                 inbound,
             }),
         );
+        drop(nodes);
+
+        let mut peer_ids = self.remote_peer_ids.write();
+        if let Some(old) = prev
+            && old.snapshot.remote_address != remote_addr
+            && peer_ids.get(&old.snapshot.remote_address) == Some(&peer_id)
+        {
+            peer_ids.remove(&old.snapshot.remote_address);
+        }
+        peer_ids.insert(remote_addr, peer_id);
     }
 
     /// Removes the remote node entry and associated peer snapshot.
@@ -604,9 +641,15 @@ impl LocalNode {
         };
 
         if let Some(entry) = entry {
+            {
+                let mut peer_ids = self.remote_peer_ids.write();
+                if peer_ids.get(&entry.snapshot.remote_address) == Some(&peer_id) {
+                    peer_ids.remove(&entry.snapshot.remote_address);
+                }
+            }
             self.remove_peer(&entry.snapshot.remote_address);
             self.clear_pending(&entry.snapshot.remote_address);
-            Some(entry.snapshot.clone())
+            Some(entry.live_snapshot())
         } else {
             None
         }

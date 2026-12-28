@@ -38,6 +38,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
 
 type Aes256CbcEnc = cbc::Encryptor<Aes256>;
@@ -46,6 +47,8 @@ type Aes256CbcDec = cbc::Decryptor<Aes256>;
 const IV_LEN: usize = 16;
 const SALT_LEN: usize = 20;
 const MASTER_KEY_LEN: usize = 32;
+const MAX_SQLITE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SQLITE_ACCOUNTS: usize = 1_000_000;
 const KEY_NAME_IV: &str = "IV";
 const KEY_NAME_SALT: &str = "Salt";
 const KEY_NAME_PASSWORD_HASH: &str = "PasswordHash";
@@ -254,11 +257,14 @@ pub struct SqliteWalletAccount {
     is_default: bool,
     contract: Option<Contract>,
     nep2_key: Option<String>,
-    master_key: Arc<Zeroizing<[u8; MASTER_KEY_LEN]>>,
+    master_key: Arc<RwLock<Option<Zeroizing<[u8; MASTER_KEY_LEN]>>>>,
+    encrypted_master_key: Arc<RwLock<Vec<u8>>>,
+    iv: [u8; IV_LEN],
     scrypt: ScryptParameters,
     protocol_settings: Arc<ProtocolSettings>,
     cached_key: Arc<RwLock<Option<KeyPair>>>,
     unlock_state: Arc<UnlockState>,
+    account_locked: Arc<AtomicBool>,
     salt: [u8; SALT_LEN],
     password_hash: Arc<RwLock<[u8; 32]>>,
 }
@@ -280,7 +286,9 @@ impl SqliteWalletAccount {
         contract: Option<Contract>,
         nep2_key: Option<String>,
         initial_key: Option<KeyPair>,
-        master_key: Arc<Zeroizing<[u8; MASTER_KEY_LEN]>>,
+        master_key: Arc<RwLock<Option<Zeroizing<[u8; MASTER_KEY_LEN]>>>>,
+        encrypted_master_key: Arc<RwLock<Vec<u8>>>,
+        iv: [u8; IV_LEN],
         scrypt: ScryptParameters,
         protocol_settings: Arc<ProtocolSettings>,
         unlock_state: Arc<UnlockState>,
@@ -296,10 +304,13 @@ impl SqliteWalletAccount {
             contract,
             nep2_key,
             master_key,
+            encrypted_master_key,
+            iv,
             scrypt,
             protocol_settings,
             cached_key: Arc::new(RwLock::new(initial_key)),
             unlock_state,
+            account_locked: Arc::new(AtomicBool::new(false)),
             salt,
             password_hash,
         }
@@ -314,20 +325,23 @@ impl SqliteWalletAccount {
             contract: self.contract.clone(),
             nep2_key: self.nep2_key.clone(),
             master_key: Arc::clone(&self.master_key),
+            encrypted_master_key: Arc::clone(&self.encrypted_master_key),
+            iv: self.iv,
             scrypt: self.scrypt,
             protocol_settings: Arc::clone(&self.protocol_settings),
             cached_key: Arc::clone(&self.cached_key),
             unlock_state: Arc::clone(&self.unlock_state),
+            account_locked: Arc::clone(&self.account_locked),
             salt: self.salt,
             password_hash: Arc::clone(&self.password_hash),
         }
     }
 
     fn ensure_unlocked(&self) -> WalletResult<()> {
-        if self.unlock_state.is_unlocked() {
-            Ok(())
-        } else {
+        if self.is_locked() {
             Err(WalletError::AccountLocked)
+        } else {
+            Ok(())
         }
     }
 
@@ -337,9 +351,11 @@ impl SqliteWalletAccount {
             return Ok(key.clone());
         }
         let nep2 = self.nep2_key.as_deref().ok_or(WalletError::AccountLocked)?;
+        let master_guard = self.master_key.read();
+        let master = master_guard.as_ref().ok_or(WalletError::AccountLocked)?;
         let raw = Zeroizing::new(nep2::decrypt_from_string_with_key_bytes(
             nep2,
-            self.master_key.as_slice(),
+            master.as_slice(),
             self.protocol_settings.address_version,
             &self.scrypt,
         )?);
@@ -380,7 +396,8 @@ impl WalletAccount for SqliteWalletAccount {
     }
 
     fn is_locked(&self) -> bool {
-        !self.unlock_state.is_unlocked()
+        self.account_locked.load(Ordering::Acquire)
+            || (!self.unlock_state.is_unlocked() && self.cached_key.read().is_none())
     }
 
     fn has_key(&self) -> bool {
@@ -407,19 +424,27 @@ impl WalletAccount for SqliteWalletAccount {
         if !self.verify_password(password)? {
             return Ok(false);
         }
-        let was_unlocked = self.unlock_state.is_unlocked();
-        self.unlock_state.set_unlocked(true);
-        if self.resolve_key().is_ok() {
-            Ok(true)
-        } else {
-            self.unlock_state.set_unlocked(was_unlocked);
-            Ok(false)
-        }
+        let Some(nep2) = self.nep2_key.as_deref() else {
+            return Ok(false);
+        };
+        let password_key = to_aes_key(password);
+        let enc_master = self.encrypted_master_key.read();
+        let master = decrypt_master_key(&enc_master, &password_key, &self.iv)?;
+        let raw = Zeroizing::new(nep2::decrypt_from_string_with_key_bytes(
+            nep2,
+            master.as_slice(),
+            self.protocol_settings.address_version,
+            &self.scrypt,
+        )?);
+        let key = KeyPair::from_private_key(raw.as_slice())?;
+        *self.cached_key.write() = Some(key);
+        self.account_locked.store(false, Ordering::Release);
+        Ok(true)
     }
 
     fn lock(&mut self) {
         self.clear_cached_key();
-        self.unlock_state.set_unlocked(false);
+        self.account_locked.store(true, Ordering::Release);
     }
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
@@ -477,7 +502,8 @@ pub struct SqliteWallet {
     iv: [u8; IV_LEN],
     salt: [u8; SALT_LEN],
     password_hash: Arc<RwLock<[u8; 32]>>,
-    master_key: Arc<Zeroizing<[u8; MASTER_KEY_LEN]>>,
+    master_key: Arc<RwLock<Option<Zeroizing<[u8; MASTER_KEY_LEN]>>>>,
+    encrypted_master_key: Arc<RwLock<Vec<u8>>>,
     scrypt: ScryptParameters,
     conn: Mutex<Connection>,
     accounts: RwLock<HashMap<UInt160, SqliteWalletAccount>>,
@@ -559,7 +585,8 @@ impl SqliteWallet {
             iv,
             salt,
             password_hash: Arc::new(RwLock::new(password_hash)),
-            master_key: Arc::new(raw_master),
+            master_key: Arc::new(RwLock::new(Some(raw_master))),
+            encrypted_master_key: Arc::new(RwLock::new(encrypted_master)),
             scrypt,
             conn: Mutex::new(conn),
             accounts: RwLock::new(HashMap::new()),
@@ -572,6 +599,12 @@ impl SqliteWallet {
     pub fn open(path: &str, password: &str, settings: Arc<ProtocolSettings>) -> WalletResult<Self> {
         if !Path::new(path).exists() {
             return Err(WalletError::WalletFileNotFound(path.to_string()));
+        }
+        let file_len = std::fs::metadata(path)?.len();
+        if file_len > MAX_SQLITE_FILE_BYTES {
+            return Err(WalletError::Other(format!(
+                "SQLite wallet size ({file_len} bytes) exceeds maximum {MAX_SQLITE_FILE_BYTES} bytes"
+            )));
         }
         let conn = Connection::open_with_flags(
             path,
@@ -603,7 +636,12 @@ impl SqliteWallet {
             .map_err(|_| WalletError::InvalidWalletFormat)?;
         let enc_master =
             load_key_value(&conn, KEY_NAME_MASTER_KEY)?.ok_or(WalletError::InvalidWalletFormat)?;
-        let master_key = Arc::new(decrypt_master_key(&enc_master, &password_key, &iv)?);
+        let master_key = Arc::new(RwLock::new(Some(decrypt_master_key(
+            &enc_master,
+            &password_key,
+            &iv,
+        )?)));
+        let encrypted_master_key = Arc::new(RwLock::new(enc_master));
 
         let scrypt = ScryptParameters {
             n: u32::try_from(read_i32_le_key(&conn, KEY_NAME_SCRYPT_N)?)
@@ -637,6 +675,11 @@ impl SqliteWallet {
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))
                 .map_err(sqlite_err)?;
             for row in rows {
+                if accounts.len() >= MAX_SQLITE_ACCOUNTS {
+                    return Err(WalletError::Other(format!(
+                        "SQLite wallet account count exceeds maximum {MAX_SQLITE_ACCOUNTS}"
+                    )));
+                }
                 let raw_hash = row.map_err(sqlite_err)?;
                 let script_hash =
                     UInt160::from_bytes(&raw_hash).map_err(|_| WalletError::InvalidWalletFormat)?;
@@ -648,6 +691,8 @@ impl SqliteWallet {
                         None,
                         None,
                         Arc::clone(&master_key),
+                        Arc::clone(&encrypted_master_key),
+                        iv,
                         scrypt,
                         Arc::clone(&settings),
                         Arc::clone(&unlock_state),
@@ -683,6 +728,12 @@ impl SqliteWallet {
                 if contract.script_hash() != script_hash {
                     return Err(WalletError::InvalidWalletFormat);
                 }
+                let is_new = !accounts.contains_key(&script_hash);
+                if is_new && accounts.len() >= MAX_SQLITE_ACCOUNTS {
+                    return Err(WalletError::Other(format!(
+                        "SQLite wallet account count exceeds maximum {MAX_SQLITE_ACCOUNTS}"
+                    )));
+                }
                 let entry = accounts.entry(script_hash).or_insert_with(|| {
                     SqliteWalletAccount::new(
                         script_hash,
@@ -690,6 +741,8 @@ impl SqliteWallet {
                         None,
                         None,
                         Arc::clone(&master_key),
+                        Arc::clone(&encrypted_master_key),
+                        iv,
                         scrypt,
                         Arc::clone(&settings),
                         Arc::clone(&unlock_state),
@@ -711,6 +764,7 @@ impl SqliteWallet {
             salt,
             password_hash: password_hash_arc,
             master_key,
+            encrypted_master_key,
             scrypt,
             conn: Mutex::new(conn),
             accounts: RwLock::new(accounts),
@@ -738,9 +792,11 @@ impl SqliteWallet {
         let nep2_key = if let Some(existing) = existing_nep2 {
             Some(existing)
         } else if let Some(key) = key_pair {
+            let master_guard = self.master_key.read();
+            let master = master_guard.as_ref().ok_or(WalletError::AccountLocked)?;
             Some(nep2::encrypt_to_string_with_key_bytes(
                 key.private_key(),
-                self.master_key.as_slice(),
+                master.as_slice(),
                 self.protocol_settings.address_version,
                 &self.scrypt,
             )?)
@@ -801,6 +857,8 @@ impl SqliteWallet {
             nep2_key,
             key_pair.cloned(),
             Arc::clone(&self.master_key),
+            Arc::clone(&self.encrypted_master_key),
+            self.iv,
             self.scrypt,
             Arc::clone(&self.protocol_settings),
             Arc::clone(&self.unlock_state),
@@ -1007,9 +1065,20 @@ impl Wallet for SqliteWallet {
         if !self.verify_password(old_password)? {
             return Ok(false);
         }
+        let old_key = to_aes_key(old_password);
         let new_key = to_aes_key(new_password);
         let new_hash = compute_password_hash(&new_key, &self.salt);
-        let new_master = encrypt_master_key(self.master_key.as_slice(), &new_key, &self.iv)?;
+        let new_master = {
+            let enc = self.encrypted_master_key.read();
+            let master_guard = self.master_key.read();
+            match master_guard.as_ref() {
+                Some(master) => encrypt_master_key(master.as_slice(), &new_key, &self.iv)?,
+                None => {
+                    let decrypted = decrypt_master_key(&enc, &old_key, &self.iv)?;
+                    encrypt_master_key(decrypted.as_slice(), &new_key, &self.iv)?
+                }
+            }
+        };
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;
         tx.execute(
@@ -1024,6 +1093,7 @@ impl Wallet for SqliteWallet {
         .map_err(sqlite_err)?;
         tx.commit().map_err(sqlite_err)?;
         *self.password_hash.write() = new_hash;
+        *self.encrypted_master_key.write() = new_master;
         Ok(true)
     }
 
@@ -1039,12 +1109,20 @@ impl Wallet for SqliteWallet {
         if !self.verify_password(password)? {
             return Ok(false);
         }
+        let password_key = to_aes_key(password);
+        let enc_master = self.encrypted_master_key.read();
+        let decrypted = decrypt_master_key(&enc_master, &password_key, &self.iv)?;
+        *self.master_key.write() = Some(decrypted);
         self.unlock_state.set_unlocked(true);
+        for acc in self.accounts.read().values() {
+            acc.account_locked.store(false, Ordering::Release);
+        }
         Ok(true)
     }
 
     fn lock(&self) {
         self.unlock_state.set_unlocked(false);
+        *self.master_key.write() = None;
         for acc in self.accounts.read().values() {
             acc.clear_cached_key();
         }
@@ -1340,5 +1418,74 @@ mod tests {
         let watch_acc = dst.get_account(&watch_hash).unwrap();
         assert!(!watch_acc.has_key());
         assert!(watch_acc.contract().is_none());
+    }
+
+    #[test]
+    fn test_lock_zeroizes_master_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("lock.db3");
+        let db_str = db_path.to_str().expect("utf8");
+        let settings = Arc::new(ProtocolSettings::testnet());
+
+        let wallet =
+            SqliteWallet::create(db_str, "Pass1!", Arc::clone(&settings), fast_scrypt()).unwrap();
+        let acc = wallet.create_account(&[0x33u8; 32]).unwrap();
+        let sh = acc.script_hash();
+
+        wallet.lock();
+        assert!(wallet.master_key.read().is_none());
+        assert!(wallet.sign(b"msg", &sh).is_err());
+        assert!(wallet.create_account(&[0x34u8; 32]).is_err());
+        assert!(wallet.change_password("Pass1!", "Pass2!").unwrap());
+        assert!(!wallet.unlock("Pass1!").unwrap());
+        assert!(wallet.unlock("Pass2!").unwrap());
+        assert!(wallet.master_key.read().is_some());
+        assert!(wallet.sign(b"msg", &sh).is_ok());
+    }
+
+    #[test]
+    fn test_account_lock_isolated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("iso.db3");
+        let db_str = db_path.to_str().expect("utf8");
+        let settings = Arc::new(ProtocolSettings::testnet());
+
+        let wallet =
+            SqliteWallet::create(db_str, "Pass1!", Arc::clone(&settings), fast_scrypt()).unwrap();
+        let a = wallet.create_account(&[0x41u8; 32]).unwrap();
+        let b = wallet.create_account(&[0x42u8; 32]).unwrap();
+        let sh_a = a.script_hash();
+        let sh_b = b.script_hash();
+
+        wallet.accounts.write().get_mut(&sh_a).unwrap().lock();
+        assert!(wallet.get_account(&sh_a).unwrap().is_locked());
+        assert!(!wallet.get_account(&sh_b).unwrap().is_locked());
+        assert!(wallet.unlock_state.is_unlocked());
+        assert!(wallet.sign(b"ok", &sh_b).is_ok());
+        assert!(wallet.sign(b"no", &sh_a).is_err());
+
+        assert!(
+            wallet
+                .accounts
+                .write()
+                .get_mut(&sh_a)
+                .unwrap()
+                .unlock("Pass1!")
+                .unwrap()
+        );
+        assert!(wallet.sign(b"ok", &sh_a).is_ok());
+        wallet.lock();
+        assert!(
+            wallet
+                .accounts
+                .write()
+                .get_mut(&sh_a)
+                .unwrap()
+                .unlock("Pass1!")
+                .unwrap()
+        );
+        assert!(!wallet.unlock_state.is_unlocked());
+        assert!(!wallet.get_account(&sh_a).unwrap().is_locked());
+        assert!(wallet.get_account(&sh_b).unwrap().is_locked());
     }
 }

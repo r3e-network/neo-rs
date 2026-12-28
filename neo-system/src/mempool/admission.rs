@@ -147,7 +147,7 @@ pub fn admit_transaction(
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
 ) -> VerifyResult {
-    let verdict = admit_transaction_inner(pool, transaction, chain, settings, false);
+    let verdict = admit_transaction_inner(pool, transaction, chain, settings, false, None, false);
     pool.observe_admission(transaction, verdict);
     verdict
 }
@@ -161,7 +161,43 @@ pub fn admit_preverified_transaction(
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
 ) -> VerifyResult {
-    let verdict = admit_transaction_inner(pool, transaction, chain, settings, true);
+    admit_preverified_classified(pool, transaction, chain, settings, None)
+}
+
+/// Admits a preverified transaction carrying pre-classified standard witnesses
+/// from [`crate::mempool::TransactionRouter`], avoiding duplicate witness parsing.
+#[must_use]
+pub fn admit_preverified_classified(
+    pool: &mut MemoryPool,
+    transaction: &Transaction,
+    chain: &dyn AdmissionChainPort,
+    settings: &ProtocolSettings,
+    classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
+) -> VerifyResult {
+    let verdict =
+        admit_transaction_inner(pool, transaction, chain, settings, true, classified, false);
+    pool.observe_admission(transaction, verdict);
+    verdict
+}
+
+pub(crate) fn admit_transaction_checked(
+    pool: &mut MemoryPool,
+    transaction: &Transaction,
+    chain: &dyn AdmissionChainPort,
+    settings: &ProtocolSettings,
+    preverified: bool,
+    classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
+    firewall_checked: bool,
+) -> VerifyResult {
+    let verdict = admit_transaction_inner(
+        pool,
+        transaction,
+        chain,
+        settings,
+        preverified,
+        classified,
+        firewall_checked,
+    );
     pool.observe_admission(transaction, verdict);
     verdict
 }
@@ -185,7 +221,7 @@ pub fn admit_transaction_unobserved(
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
 ) -> VerifyResult {
-    admit_transaction_inner(pool, transaction, chain, settings, false)
+    admit_transaction_inner(pool, transaction, chain, settings, false, None, false)
 }
 
 /// Unobserved counterpart of [`admit_preverified_transaction`].
@@ -196,7 +232,7 @@ pub fn admit_preverified_transaction_unobserved(
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
 ) -> VerifyResult {
-    admit_transaction_inner(pool, transaction, chain, settings, true)
+    admit_transaction_inner(pool, transaction, chain, settings, true, None, false)
 }
 
 fn admit_transaction_inner(
@@ -205,6 +241,8 @@ fn admit_transaction_inner(
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
     preverified: bool,
+    classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
+    firewall_checked: bool,
 ) -> VerifyResult {
     let hash = match transaction.try_hash() {
         Ok(hash) => hash,
@@ -326,6 +364,8 @@ fn admit_transaction_inner(
         settings,
         preverified,
         prefetched_presence,
+        classified,
+        firewall_checked,
     )
 }
 

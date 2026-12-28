@@ -58,8 +58,9 @@ impl TeeWallet {
             return Err(TeeError::EnclaveNotInitialized);
         }
 
-        // Create wallet directory
+        // Create wallet directory with owner-only ACLs
         std::fs::create_dir_all(path)?;
+        crate::tee::fs_acl::restrict_owner_only(path)?;
 
         let wallet = Self {
             enclave,
@@ -83,18 +84,43 @@ impl TeeWallet {
             return Err(TeeError::EnclaveNotInitialized);
         }
 
+        const MAX_WALLET_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_WALLET_KEYS: usize = 10_000;
+
         let metadata_path = path.join("wallet.json");
         if !metadata_path.exists() {
             return Err(TeeError::Other("Wallet not found".to_string()));
         }
+        let meta_len = std::fs::metadata(&metadata_path)?.len();
+        if meta_len > MAX_WALLET_METADATA_BYTES {
+            return Err(TeeError::Other(format!(
+                "Wallet metadata size ({meta_len} bytes) exceeds maximum {MAX_WALLET_METADATA_BYTES}"
+            )));
+        }
 
         let metadata_json = std::fs::read_to_string(&metadata_path)?;
         let metadata: WalletMetadata = serde_json::from_str(&metadata_json)?;
+        if metadata.keys.len() > MAX_WALLET_KEYS {
+            return Err(TeeError::Other(format!(
+                "Wallet key count ({}) exceeds maximum {MAX_WALLET_KEYS}",
+                metadata.keys.len()
+            )));
+        }
 
         let mut keys = HashMap::new();
 
-        // Load all sealed keys
+        // Load all sealed keys (strictly confined to single normal filenames in `path`).
         for key_filename in &metadata.keys {
+            let mut comps = Path::new(key_filename).components();
+            if !matches!(
+                (comps.next(), comps.next()),
+                (Some(std::path::Component::Normal(_)), None)
+            ) || key_filename.contains(['/', '\\'])
+            {
+                return Err(TeeError::Other(format!(
+                    "Invalid sealed key filename: {key_filename}"
+                )));
+            }
             let key_path = path.join(key_filename);
             if key_path.exists() {
                 match SealedKey::load_from_file(&key_path) {
@@ -435,5 +461,23 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
         assert_eq!(saved["created_at"], serde_json::json!(1_000));
+    }
+
+    #[test]
+    fn test_tee_wallet_rejects_path_traversal() {
+        let (temp, enclave) = setup_enclave();
+        let wallet_path = temp.path().join("wallet");
+        let metadata_path = wallet_path.join("wallet.json");
+        TeeWallet::create(Arc::clone(&enclave), "test-wallet", &wallet_path).unwrap();
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        for bad in ["../escape.json", "sub/key.json", "a\\b.json"] {
+            metadata["keys"] = serde_json::json!([bad]);
+            std::fs::write(&metadata_path, metadata.to_string()).unwrap();
+            assert!(
+                TeeWallet::open(Arc::clone(&enclave), &wallet_path).is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 }

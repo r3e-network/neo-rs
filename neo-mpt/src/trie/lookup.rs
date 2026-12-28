@@ -189,7 +189,7 @@ where
                         .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
                     let (mut suffix, start) =
                         Self::seek_node_inner(cache, child, &path[1..], depth + 1)?;
-                    if start.is_none() && suffix.is_empty() {
+                    if start.is_none() {
                         return Ok((Vec::new(), None));
                     }
                     let mut result = Vec::with_capacity(1 + suffix.len());
@@ -205,13 +205,17 @@ where
                 }
                 if path.starts_with(node.key()) {
                     let consumed = node.key().len();
-                    let prefix = node.key().to_vec();
                     let next = node
                         .get_next_mut()
                         .ok_or_else(|| MptError::invalid("extension node missing child"))?;
                     let (mut suffix, start) =
                         Self::seek_node_inner(cache, next, &path[consumed..], depth + 1)?;
-                    let mut result = prefix;
+                    if start.is_none() {
+                        return Ok((Vec::new(), None));
+                    }
+                    let key = node.key();
+                    let mut result = Vec::with_capacity(key.len() + suffix.len());
+                    result.extend_from_slice(key);
                     result.append(&mut suffix);
                     Ok((result, start))
                 } else if node.key().starts_with(path) {
@@ -391,5 +395,24 @@ where
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod seek_tests {
+    use super::*;
+    use crate::MemorySnapshot;
+
+    #[test]
+    fn test_ext_seek_miss_empty_path() {
+        let store = MemorySnapshot::new();
+        let mut trie = Trie::new(std::sync::Arc::new(store), None, true);
+        trie.put(b"abcd", b"1").unwrap();
+        trie.put(b"abce", b"2").unwrap();
+        trie.commit().unwrap();
+        let path = [0x06, 0x01, 0x06, 0x02, 0x06, 0x03, 0x06, 0x0f];
+        let (resolved, start) = Trie::seek_node(&mut trie.cache, &mut trie.root, &path).unwrap();
+        assert!(start.is_none());
+        assert!(resolved.is_empty());
     }
 }

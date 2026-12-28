@@ -1241,18 +1241,27 @@ pub(crate) fn build_discovery_and_mcp_routes(
                                     .map(|_| super::rpc_transport::enter_heavy_permit_held());
                                 // Copy handles under the server lock. Only the requested tool
                                 // reads node state, after the guard has been dropped.
-                                let (system, ai_bridge, defender_authorized) = blocking_handle
-                                    .upgrade()
-                                    .and_then(|srv| {
-                                        srv.try_read().map(|g| {
-                                            (
+                                let (system, ai_bridge, defender_authorized) =
+                                    match blocking_handle.upgrade() {
+                                        Some(srv) => match srv.try_read() {
+                                            Some(g) => (
                                                 Some(g.system()),
                                                 g.mcp_ai_bridge(),
-                                                g.verify_mcp_capability_token(agent_capability.as_deref()),
-                                            )
-                                        })
-                                    })
-                                    .unwrap_or_default();
+                                                g.verify_mcp_capability_token(
+                                                    agent_capability.as_deref(),
+                                                ),
+                                            ),
+                                            None => {
+                                                return serde_json::to_vec(&error_response(
+                                                    None,
+                                                    RpcError::internal_server_error()
+                                                        .with_data("RPC server busy; retry"),
+                                                ))
+                                                .unwrap_or_else(|_| b"{}".to_vec());
+                                            }
+                                        },
+                                        None => (None, None, false),
+                                    };
                                 let reader = LiveMcpReader {
                                     system,
                                     node_version,
@@ -1351,27 +1360,37 @@ pub(crate) fn build_ws_route(
                 }
 
                 // Block Cross-Site WebSocket Hijacking (CSWSH): if a browser sends
-                // an Origin header, its host:port must match the Host header.
-                if let Some(origin_val) = parts.headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
-                    let origin_authority = url::Url::parse(origin_val).ok().and_then(|u| {
-                        u.host_str().map(|h| match u.port() {
-                            Some(p) => format!("{h}:{p}"),
-                            None => h.to_string(),
+                // an Origin header, its scheme must be http(s) and its host and
+                // effective port must exactly match the Host header.
+                if let Some(origin_hdr) = parts.headers.get(ORIGIN) {
+                    let same_origin = origin_hdr
+                        .to_str()
+                        .ok()
+                        .and_then(|val| url::Url::parse(val).ok())
+                        .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        .and_then(|origin_url| {
+                            let orig_host = origin_url.host_str()?;
+                            let orig_port = origin_url.port_or_known_default()?;
+                            let host_hdr = parts
+                                .headers
+                                .get(axum::http::header::HOST)
+                                .and_then(|v| v.to_str().ok())?;
+                            let host_url =
+                                url::Url::parse(&format!("{}://{host_hdr}", origin_url.scheme()))
+                                    .ok()?;
+                            if !host_url.username().is_empty()
+                                || host_url.password().is_some()
+                                || host_url.path() != "/"
+                                || host_url.query().is_some()
+                                || host_url.fragment().is_some()
+                            {
+                                return None;
+                            }
+                            let req_host = host_url.host_str()?;
+                            let req_port = host_url.port_or_known_default()?;
+                            Some(orig_host.eq_ignore_ascii_case(req_host) && orig_port == req_port)
                         })
-                    });
-                    let host_hdr = parts
-                        .headers
-                        .get(axum::http::header::HOST)
-                        .and_then(|v| v.to_str().ok());
-                    let same_origin = match (origin_authority.as_deref(), host_hdr) {
-                        (Some(orig), Some(host)) => {
-                            orig.eq_ignore_ascii_case(host)
-                                || host
-                                    .split_once(':')
-                                    .is_some_and(|(h, _)| orig.eq_ignore_ascii_case(h))
-                        }
-                        _ => false,
-                    };
+                        .unwrap_or(false);
                     if !same_origin {
                         let mut response = HttpResponse::new(Vec::new().into());
                         *response.status_mut() = StatusCode::FORBIDDEN;

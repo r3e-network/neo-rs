@@ -217,10 +217,9 @@ fn decompress_zstd(compressed_data: &[u8], max_output_bytes: usize) -> CodecResu
     // while permitting standard streaming presets (`windowLog <= 23`, 8 MiB) and capping
     // high-window frames (`windowLog = 27`, 128 MiB) unless the caller's budget allows it.
     let window_log = max_output_bytes
-        .max(1 << 23)
+        .clamp(1 << 23, 1 << 27)
         .next_power_of_two()
-        .trailing_zeros()
-        .clamp(23, 27);
+        .trailing_zeros();
 
     TLS_ZSTD_DECODER.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -655,6 +654,18 @@ mod tests {
         let crafted = [0x28u8, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x01, 0x00, 0x00];
         let err = decompress(&crafted, CompressionAlgorithm::Zstd, 512)
             .expect_err("small output budget must reject 128 MiB Zstd window header");
+        assert!(err.to_string().contains("ZSTD"));
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zstd_max_budget_no_panic() {
+        let err = decompress(
+            &[0x28, 0xB5, 0x2F, 0xFD],
+            CompressionAlgorithm::Zstd,
+            usize::MAX,
+        )
+        .expect_err("truncated frame must error without panicking");
         assert!(err.to_string().contains("ZSTD"));
     }
 }

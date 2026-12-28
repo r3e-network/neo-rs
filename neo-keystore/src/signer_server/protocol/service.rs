@@ -768,8 +768,16 @@ impl SignerService {
         if let Some(slot) = slot {
             let wm_slot = if slot.phase == "state-root" {
                 crate::signing::WatermarkSlot::state_root(slot.network_id, slot.block_height)
-            } else if matches!(slot.phase.as_str(), "vote" | "state-vote") {
+            } else if matches!(
+                slot.phase.as_str(),
+                "vote" | "state-vote" | "state-vote-envelope"
+            ) {
                 crate::signing::WatermarkSlot::state_root_vote(slot.network_id, slot.block_height)
+            } else if slot.phase == "state-root-envelope" {
+                crate::signing::WatermarkSlot::state_root_announcement(
+                    slot.network_id,
+                    slot.block_height,
+                )
             } else {
                 crate::signing::WatermarkSlot::consensus(
                     slot.network_id,

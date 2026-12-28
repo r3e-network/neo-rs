@@ -62,6 +62,12 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
     /// Returns true when the node runs in fast-sync mode.
     fn is_fast_sync_mode(&self) -> bool;
 
+    /// Returns true when the header tip leads persisted height deeply enough
+    /// that relayed transactions would expire before catch-up finishes.
+    fn is_deep_catchup(&self) -> bool {
+        false
+    }
+
     /// Returns the current persisted block index (height).
     fn current_block_index(&self) -> u32;
 

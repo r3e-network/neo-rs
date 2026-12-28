@@ -143,6 +143,79 @@ impl SnapshotValidationCache {
         })
     }
 
+    /// Runs cheap state-dependent checks that require neither witness execution
+    /// nor a verification context (size, witness count, HF_Iara SystemFee cap,
+    /// validity window, blocked signers, attributes, and fee-per-byte coverage).
+    pub fn verify_state_dependent_precheck(
+        &mut self,
+        transaction: &Transaction,
+        settings: &ProtocolSettings,
+        snapshot: &PersistenceDataCache,
+    ) -> VerifyResult {
+        if transaction.size() > MAX_TRANSACTION_SIZE {
+            return VerifyResult::OverSize;
+        }
+        let signers = transaction.signers();
+        if signers.len() != transaction.witnesses().len() {
+            return VerifyResult::Invalid;
+        }
+        if transaction.system_fee() > crate::application_engine::MAX_GAS && self.iara_enabled {
+            return VerifyResult::Invalid;
+        }
+        if transaction.valid_until_block() <= self.height {
+            return VerifyResult::Expired;
+        }
+        if transaction.valid_until_block()
+            > self
+                .height
+                .saturating_add(self.max_valid_until_block_increment)
+        {
+            return VerifyResult::NotYetValid;
+        }
+        let policy = PolicyContract::new();
+        for signer in signers {
+            let blocked = match self.blocked_accounts.entry(signer.account) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    match policy.is_blocked_snapshot(snapshot, &signer.account) {
+                        Ok(value) => *entry.insert(value),
+                        Err(_) => return VerifyResult::Invalid,
+                    }
+                }
+            };
+            if blocked {
+                return VerifyResult::PolicyFail;
+            }
+        }
+        let mut attributes_fee = 0i64;
+        for attribute in transaction.attributes() {
+            if attribute.type_id() == TransactionAttributeType::NotaryAssisted
+                && !self.echidna_enabled
+            {
+                return VerifyResult::InvalidAttribute;
+            }
+            if !verify_attribute_at_height(attribute, settings, snapshot, transaction, self.height)
+            {
+                return VerifyResult::InvalidAttribute;
+            }
+            attributes_fee = attributes_fee.saturating_add(attribute_network_fee(
+                attribute,
+                snapshot,
+                transaction,
+            ));
+        }
+        let size_fee = (transaction.size() as i64).saturating_mul(self.fee_per_byte);
+        if transaction
+            .network_fee()
+            .saturating_sub(size_fee)
+            .saturating_sub(attributes_fee)
+            < 0
+        {
+            return VerifyResult::InsufficientFunds;
+        }
+        VerifyResult::Succeed
+    }
+
     /// Runs state-dependent verification using cached snapshot parameters for a
     /// transaction whose standard witnesses were already checked.
     pub fn verify_state_dependent_preverified_refs(

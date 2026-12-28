@@ -117,12 +117,10 @@ pub unsafe extern "C" fn neo_web_alloc(len: usize) -> *mut u8 {
     if len > MAX_WEB_ALLOC_BYTES {
         return core::ptr::null_mut();
     }
-    // Use `Box<[u8]>` so the exact allocation layout matches `neo_web_free`
-    // (avoiding `Vec` over-capacity UB in `Vec::from_raw_parts(ptr, len, len)`).
-    let mut boxed: Box<[u8]> = vec![0u8; len].into_boxed_slice();
-    let pointer = boxed.as_mut_ptr();
-    core::mem::forget(boxed);
-    pointer
+    // Use `Box::into_raw` on `Box<[u8]>` so the exact allocation layout matches
+    // `neo_web_free` without invalidating the raw pointer via `mem::forget`.
+    let boxed: Box<[u8]> = vec![0u8; len].into_boxed_slice();
+    Box::into_raw(boxed).cast::<u8>()
 }
 
 /// Runs the request at `ptr` and returns a `[u32 length][JSON]` buffer.
@@ -152,10 +150,7 @@ pub unsafe extern "C" fn neo_web_call(ptr: *const u8, len: usize) -> *mut u8 {
     let mut buffer = Vec::with_capacity(total);
     buffer.extend_from_slice(&length.to_le_bytes());
     buffer.extend_from_slice(&response[..written]);
-    let mut boxed = buffer.into_boxed_slice();
-    let pointer = boxed.as_mut_ptr();
-    core::mem::forget(boxed);
-    pointer
+    Box::into_raw(buffer.into_boxed_slice()).cast::<u8>()
 }
 
 /// Releases a buffer of `len` bytes obtained from this module.
@@ -168,7 +163,7 @@ pub unsafe extern "C" fn neo_web_call(ptr: *const u8, len: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neo_web_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
-        // SAFETY: `neo_web_alloc` and `neo_web_call` both forget a `Box<[u8]>` of length `len`.
+        // SAFETY: `neo_web_alloc` and `neo_web_call` both return `Box::into_raw` of a `Box<[u8]>` of length `len`.
         drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) });
     }
 }

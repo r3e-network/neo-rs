@@ -68,7 +68,6 @@ impl From<Abort> for TssError {
 }
 
 /// Output of a completed `t-of-n` distributed key generation ceremony.
-#[derive(Debug)]
 pub struct TssKeygenOutput {
     /// Individual secret key shares (one per participant, `1..=n`).
     pub parties: Vec<Party>,
@@ -78,6 +77,16 @@ pub struct TssKeygenOutput {
     pub compressed_pubkey: [u8; 33],
     /// Neo N3 MainNet (`0x35`) Base58Check single-sig address for the group key.
     pub neo3_address: String,
+}
+
+impl std::fmt::Debug for TssKeygenOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TssKeygenOutput")
+            .field("party_count", &self.parties.len())
+            .field("compressed_pubkey", &self.compressed_pubkey)
+            .field("neo3_address", &self.neo3_address)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Runs a complete in-process `t-of-n` DKLs23 P-256 distributed key generation

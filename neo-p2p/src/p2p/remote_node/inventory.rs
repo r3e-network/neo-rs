@@ -83,6 +83,16 @@ impl RemoteNode {
             return;
         }
 
+        if payload.inventory_type == InventoryType::Transaction && self.system.is_deep_catchup() {
+            trace!(
+                target: "neo",
+                endpoint = %self.endpoint,
+                count = payload.hashes.len(),
+                "ignoring tx inv announcement during deep catch-up"
+            );
+            return;
+        }
+
         let now = std::time::Instant::now();
         let mut hashes = Vec::with_capacity(payload.hashes.len());
         let mut seen = HashSet::with_capacity(payload.hashes.len());
@@ -360,6 +370,28 @@ impl RemoteNode {
             return Ok(());
         }
 
+        let header_height = self
+            .system
+            .header_tip_index()
+            .unwrap_or(0)
+            .max(self.system.highest_header_index())
+            .max(current_height);
+        let solicited = self.was_block_solicited(block_idx, &hash);
+        if block_idx > header_height.saturating_add(1) && !solicited {
+            trace!(
+                target: "neo",
+                endpoint = %self.endpoint,
+                block_idx,
+                header_height,
+                %hash,
+                "dropping unsolicited future block beyond header_height + 1"
+            );
+            return Ok(());
+        }
+        if solicited {
+            self.requested_block_hashes.remove(&hash);
+        }
+
         // Limit how far ahead we forward to the blockchain actor.
         // Must match TaskManager's global window so blocks requested by
         // multiple sessions are never silently filtered here.
@@ -471,7 +503,9 @@ impl RemoteNode {
     }
 
     pub(super) async fn on_get_data(&mut self, payload: &InvPayload) -> ChannelResult<()> {
-        if payload.is_empty() || !self.allow_peer_query() {
+        if payload.is_empty()
+            || !self.allow_peer_query_weighted(1.0 + (payload.hashes.len() as f64 / 32.0))
+        {
             return Ok(());
         }
 
@@ -584,19 +618,20 @@ impl RemoteNode {
         &mut self,
         payload: GetBlockByIndexPayload,
     ) -> ChannelResult<()> {
-        if !self.allow_peer_query() {
-            return Ok(());
-        }
         let count = Self::normalize_request(payload.count, MAX_HASHES_COUNT);
-        if count == 0 {
+        if count == 0 || !self.allow_peer_query_weighted(1.0 + (count as f64 / 32.0)) {
             return Ok(());
         }
 
         // Matches C# `RemoteNode.OnGetBlockByIndexMessageReceived`: serve up to
         // `MAX_HASHES_COUNT` (500) blocks per request without suppressing retries
-        // via `sent_hashes` or burning per-block query tokens; outbound channel
-        // backpressure in `send_block` bounds memory and send queue depth.
+        // via `sent_hashes`; outbound channel backpressure, weighted query tokens,
+        // and a per-command wall-time budget keep the actor responsive.
+        let started = std::time::Instant::now();
         for offset in 0..count {
+            if self.stop_requested || started.elapsed() >= std::time::Duration::from_secs(5) {
+                break;
+            }
             let index = payload.index_start.saturating_add(offset as u32);
 
             let Some(hash) = self.system.block_hash_at(index) else {
@@ -608,9 +643,47 @@ impl RemoteNode {
             if !self.send_block(block, hash).await? {
                 return Ok(());
             }
+            if offset > 0 && offset % 16 == 0 {
+                tokio::task::yield_now().await;
+            }
         }
 
         Ok(())
+    }
+
+    pub(super) fn record_outbound_block_request(&mut self, payload: &ProtocolMessage) {
+        const MAX_TRACKED_RANGES: usize = 64;
+        match payload {
+            ProtocolMessage::GetBlockByIndex(req) => {
+                let count = Self::normalize_request(req.count, MAX_HASHES_COUNT) as u32;
+                if count == 0 {
+                    return;
+                }
+                let current_height = self.system.current_block_index();
+                self.requested_block_ranges
+                    .retain(|&(start, len)| start.saturating_add(len) > current_height);
+                if self.requested_block_ranges.len() >= MAX_TRACKED_RANGES {
+                    self.requested_block_ranges.pop_front();
+                }
+                self.requested_block_ranges
+                    .push_back((req.index_start, count));
+            }
+            ProtocolMessage::GetData(inv) if inv.inventory_type == InventoryType::Block => {
+                for &hash in &inv.hashes {
+                    self.requested_block_hashes.try_add(hash);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn was_block_solicited(&self, block_idx: u32, hash: &UInt256) -> bool {
+        self.pending_known_hashes.contains(hash)
+            || self.requested_block_hashes.contains(hash)
+            || self
+                .requested_block_ranges
+                .iter()
+                .any(|&(start, len)| block_idx >= start && block_idx < start.saturating_add(len))
     }
 
     pub(super) fn on_not_found(&mut self, payload: InvPayload, self_ref: &PeerRef) {

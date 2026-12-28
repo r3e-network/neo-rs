@@ -1312,7 +1312,7 @@ fn write_segment_heights(dir: &Path, heights: &BTreeMap<u32, u32>) -> StorageRes
         ))
     })?;
     drop(file);
-    fs::rename(&tmp, &dst).map_err(|err| {
+    neo_primitives::durable_fs::replace_file_durable(&tmp, &dst).map_err(|err| {
         StorageError::io(format!(
             "failed replacing static segment height index {}: {err}",
             dst.display()
@@ -1342,7 +1342,7 @@ fn write_pruned_floor(dir: &Path, floor: u32) -> StorageResult<()> {
         ))
     })?;
     drop(file);
-    fs::rename(&tmp, &dst).map_err(|err| {
+    neo_primitives::durable_fs::replace_file_durable(&tmp, &dst).map_err(|err| {
         StorageError::io(format!(
             "failed replacing static pruned floor marker {}: {err}",
             dst.display()

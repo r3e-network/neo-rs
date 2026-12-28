@@ -1419,12 +1419,10 @@ impl ApplicationLogsService {
     }
 
     fn read_log(&self, prefix: u8, hash: &UInt256) -> Option<Value> {
-        let mut key = Vec::with_capacity(1 + 32);
-        key.push(prefix);
-        key.extend_from_slice(hash.as_byte_slice());
-        let snapshot = self.store.snapshot();
-        let raw = snapshot.try_get(&key)?;
-        Self::decode_log_payload(&raw)
+        let snapshot = self.store.try_snapshot().ok()?;
+        Self::read_checked_log(snapshot.as_ref(), prefix, hash)
+            .ok()
+            .flatten()
     }
 
     fn block_log_json(&self, block_hash: &UInt256, executions: &[ApplicationExecuted]) -> Value {

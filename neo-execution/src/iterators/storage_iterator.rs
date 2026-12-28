@@ -10,6 +10,32 @@ use std::sync::Arc;
 
 use crate::iterators::iterator::StorageIterator as Iter;
 
+fn pick_compound_field(
+    item: StackItem,
+    idx: usize,
+    err_oob: &str,
+    err_type: &str,
+) -> Result<StackItem, String> {
+    let picked = match item {
+        StackItem::Array(mut array) => array
+            .with_items_if_unique(|items| {
+                items
+                    .get_mut(idx)
+                    .map(|slot| std::mem::replace(slot, StackItem::Null))
+            })
+            .unwrap_or_else(|| array.with_items(|items| items.get(idx).cloned())),
+        StackItem::Struct(mut structure) => structure
+            .with_items_if_unique(|items| {
+                items
+                    .get_mut(idx)
+                    .map(|slot| std::mem::replace(slot, StackItem::Null))
+            })
+            .unwrap_or_else(|| structure.with_items(|items| items.get(idx).cloned())),
+        _ => return Err(err_type.to_string()),
+    };
+    picked.ok_or_else(|| err_oob.to_string())
+}
+
 type LazyTransformFn = Arc<
     dyn Fn(StorageKey, StorageItem) -> Result<Option<(StorageKey, StorageItem)>, String>
         + Send
@@ -470,33 +496,19 @@ impl StorageIterator {
 
         // Pick field if requested
         if self.options.contains(FindOptions::PickField0) {
-            value_item = match value_item {
-                StackItem::Array(array) => array
-                    .items()
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| "PickField0 index out of bounds".to_string())?,
-                StackItem::Struct(struct_item) => struct_item
-                    .items()
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| "PickField0 index out of bounds".to_string())?,
-                _ => return Err("PickField0 requires an Array or Struct value".to_string()),
-            };
+            value_item = pick_compound_field(
+                value_item,
+                0,
+                "PickField0 index out of bounds",
+                "PickField0 requires an Array or Struct value",
+            )?;
         } else if self.options.contains(FindOptions::PickField1) {
-            value_item = match value_item {
-                StackItem::Array(array) => array
-                    .items()
-                    .get(1)
-                    .cloned()
-                    .ok_or_else(|| "PickField1 index out of bounds".to_string())?,
-                StackItem::Struct(struct_item) => struct_item
-                    .items()
-                    .get(1)
-                    .cloned()
-                    .ok_or_else(|| "PickField1 index out of bounds".to_string())?,
-                _ => return Err("PickField1 requires an Array or Struct value".to_string()),
-            };
+            value_item = pick_compound_field(
+                value_item,
+                1,
+                "PickField1 index out of bounds",
+                "PickField1 requires an Array or Struct value",
+            )?;
         }
 
         // Return based on options (ValuesOnly skips key allocation completely).

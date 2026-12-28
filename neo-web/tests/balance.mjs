@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { LightClient, NATIVE_TOKENS, formatAmount } from "../web/neo-web.js";
+import { LightClient, NATIVE_TOKENS, NeoWeb, formatAmount } from "../web/neo-web.js";
 
 const account = "0x" + "23".repeat(20);
 
@@ -114,4 +114,25 @@ test("a previous proof cannot be displayed for a failed or changed query", async
   assert.match(elements.status.textContent, /block 14/);
   await fire("connect", "submit");
   assert.equal(elements.balance.textContent, "–");
+});
+
+test("null WASM allocation or call pointer throws before touching memory", () => {
+  const nullAlloc = new NeoWeb({
+    memory: { buffer: new ArrayBuffer(16) },
+    neo_web_alloc: () => 0,
+    neo_web_call: () => { throw new Error("must not call"); },
+    neo_web_free: () => { throw new Error("must not free"); },
+  });
+  assert.throws(() => nullAlloc.call({ method: "chain_tip" }), (err) => err.code === "ALLOC_FAILED");
+
+  const freed = [];
+  const nullCall = new NeoWeb({
+    memory: { buffer: new ArrayBuffer(64) },
+    neo_web_alloc: () => 4,
+    neo_web_call: () => 0,
+    neo_web_free: (ptr, len) => freed.push([ptr, len]),
+  });
+  assert.throws(() => nullCall.call({ method: "chain_tip" }), (err) => err.code === "CALL_FAILED");
+  assert.equal(freed.length, 1);
+  assert.equal(freed[0][0], 4);
 });

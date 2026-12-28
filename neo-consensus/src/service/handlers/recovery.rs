@@ -117,14 +117,36 @@ impl ConsensusService {
                 ChangeViewReason::BlockRejectedByPolicy,
             ];
 
+            let now_ms = self.now_ms();
             for cv in &recovery.change_view_messages {
                 if cv.validator_index as usize >= self.context.validator_count() {
+                    continue;
+                }
+                let Some(new_view) = cv.original_view_number.checked_add(1) else {
+                    continue;
+                };
+                if self
+                    .context
+                    .change_views
+                    .get(&cv.validator_index)
+                    .is_some_and(|&(existing, _)| new_view <= existing)
+                {
                     continue;
                 }
                 let Some(signature) = signature_from_invocation_script(&cv.invocation_script)
                 else {
                     continue;
                 };
+                let mut fp_buf = Vec::with_capacity(4 + 1 + 1 + 8 + signature.len());
+                fp_buf.extend_from_slice(&payload.block_index.to_le_bytes());
+                fp_buf.push(cv.validator_index);
+                fp_buf.push(cv.original_view_number);
+                fp_buf.extend_from_slice(&cv.timestamp.to_le_bytes());
+                fp_buf.extend_from_slice(signature);
+                let fp = neo_primitives::UInt256::from(neo_cryptography::Crypto::sha256(&fp_buf));
+                if self.context.has_recently_rejected_message(&fp, now_ms) {
+                    continue;
+                }
                 let witness = signature.to_vec();
                 let mut matched_payload = None;
                 for reason in CANDIDATE_REASONS {
@@ -150,10 +172,12 @@ impl ConsensusService {
                         break;
                     }
                 }
-                if let Some(recovered) = matched_payload
-                    && let Err(err) = self.on_change_view_with_verification(&recovered, false)
-                {
-                    debug!(error = %err, msg_type = ?recovered.message_type, "Ignored recovery payload");
+                if let Some(recovered) = matched_payload {
+                    if let Err(err) = self.on_change_view_with_verification(&recovered, false) {
+                        debug!(error = %err, msg_type = ?recovered.message_type, "Ignored recovery payload");
+                    }
+                } else {
+                    self.context.mark_message_rejected(&fp, now_ms);
                 }
             }
 
@@ -377,6 +401,16 @@ impl ConsensusService {
             return Ok(());
         }
         if !self.should_send_recovery_response(request_payload.validator_index)? {
+            return Ok(());
+        }
+        if !self
+            .context
+            .allow_recovery_response(request_payload.validator_index, self.now_ms())
+        {
+            debug!(
+                validator = request_payload.validator_index,
+                "Throttling excessive RecoveryRequest responses from validator"
+            );
             return Ok(());
         }
 

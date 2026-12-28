@@ -20,7 +20,6 @@ use super::RemoteNode;
 use crate::p2p::message_command::OutboundClass;
 use crate::p2p::messages::{NetworkMessage, ProtocolMessage};
 use crate::p2p::{ChannelResult, InventoryType, MessageCommand};
-use neo_primitives::codec::Serializable;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tracing::warn;
@@ -539,6 +538,12 @@ impl RemoteNode {
         class: OutboundClass,
     ) -> ChannelResult<bool> {
         let command = message.command();
+        let is_block_req = match &message.payload {
+            ProtocolMessage::GetBlockByIndex(_) => true,
+            ProtocolMessage::GetData(inv) => inv.inventory_type == InventoryType::Block,
+            _ => false,
+        };
+        let tracked = is_block_req.then(|| message.payload.clone());
 
         match self.message_queues.push_back_as(
             message,
@@ -546,7 +551,11 @@ impl RemoteNode {
             Self::MAX_QUEUE_SIZE,
             Self::MAX_MEMORY_PER_PEER,
         ) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(req) = tracked {
+                    self.record_outbound_block_request(&req);
+                }
+            }
             Err(QueuePushError::Full) => {
                 warn!(
                     target: "neo",
@@ -738,29 +747,7 @@ impl RemoteNode {
 
 fn estimate_message_size(message: &NetworkMessage) -> usize {
     const BASE_OVERHEAD: usize = 64;
-    const FIXED_PAYLOAD_OVERHEAD: usize = 128;
-
-    // Review §5.1: the per-peer byte budget must reflect what the message
-    // will actually retain on the wire, not fixed guesses (a Block guessed
-    // at 2 KiB can serialize to hundreds of KiB). Variable payloads use
-    // their real serialized size; fixed-shape payloads keep exact-size
-    // arithmetic.
-    let payload_size = match &message.payload {
-        ProtocolMessage::Block(block) => block.size(),
-        ProtocolMessage::Headers(headers) => headers
-            .headers
-            .iter()
-            .map(Serializable::size)
-            .sum::<usize>(),
-        ProtocolMessage::Transaction(tx) => tx.size(),
-        ProtocolMessage::Inv(inv) => inv.hashes.len() * 32,
-        ProtocolMessage::GetData(inv) => inv.hashes.len() * 32,
-        ProtocolMessage::GetBlocks(_) => 64,
-        ProtocolMessage::Extensible(ext) => ext.data.len() + FIXED_PAYLOAD_OVERHEAD,
-        _ => FIXED_PAYLOAD_OVERHEAD,
-    };
-
-    BASE_OVERHEAD + payload_size
+    BASE_OVERHEAD.saturating_add(message.payload.wire_payload_size())
 }
 
 #[cfg(test)]

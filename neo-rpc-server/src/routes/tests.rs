@@ -1635,3 +1635,41 @@ async fn health_probes_charge_single_rate_limit_token_and_require_auth() {
     let (status2, _, _) = send_test_request(&routes, second).await;
     assert_eq!(status2, StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn test_ws_origin_check() {
+    let router = build_ws_route(
+        Arc::new(crate::ws::WsEventBridge::new(16)),
+        Arc::new(crate::ws::SubscriptionManager::new()),
+        Arc::new(None),
+        crate::rpc_transport::WsConnectionLimiter::new(4, 4),
+    );
+    let ws_req = |host: &str, origin: axum::http::HeaderValue| {
+        axum::http::Request::builder()
+            .method("GET")
+            .uri("/ws")
+            .header(axum::http::header::HOST, host)
+            .header(axum::http::header::ORIGIN, origin)
+            .header(axum::http::header::CONNECTION, "Upgrade")
+            .header(axum::http::header::UPGRADE, "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(axum::body::Body::empty())
+            .expect("req")
+    };
+
+    // Non-UTF-8 Origin must be rejected (403), never skipped.
+    let bad_utf8 = axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap();
+    let (status, _, _) = send_test_request(&router, ws_req("127.0.0.1:10332", bad_utf8)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Cross-port Origin on same hostname must be rejected (403).
+    let cross_port = axum::http::HeaderValue::from_static("http://127.0.0.1");
+    let (status, _, _) = send_test_request(&router, ws_req("127.0.0.1:10332", cross_port)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Exact bracketed IPv6 host:port match must pass the Origin check (not 403).
+    let ok_v6 = axum::http::HeaderValue::from_static("http://[::1]:10332");
+    let (status, _, _) = send_test_request(&router, ws_req("[::1]:10332", ok_v6)).await;
+    assert_ne!(status, StatusCode::FORBIDDEN);
+}

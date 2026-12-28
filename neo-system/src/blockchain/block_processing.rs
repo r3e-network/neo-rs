@@ -116,7 +116,7 @@ impl Blockchain {
             Some(next_header_height) => block_index > next_header_height,
             None => false,
         } {
-            self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref());
+            let _ = self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref());
             return VerifyResult::UnableToVerify;
         }
 
@@ -304,7 +304,7 @@ impl Blockchain {
         &self,
         block: Arc<Block>,
         sender_id: Option<&str>,
-    ) {
+    ) -> bool {
         let block_hash = match Self::try_block_hash(block.as_ref()) {
             Ok(hash) => hash,
             Err(error) => {
@@ -314,7 +314,7 @@ impl Blockchain {
                     index = block.index(),
                     "unverified block hash computation failed, dropping block"
                 );
-                return;
+                return false;
             }
         };
         if let Some(sender) = sender_id {
@@ -329,13 +329,13 @@ impl Blockchain {
                         >= neo_execution::ledger::MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT
                             .saturating_mul(4)
                 {
-                    return;
+                    return false;
                 }
             } else if senders.len() >= neo_execution::ledger::MAX_UNVERIFIED_CACHE_SIZE
                 && let Some(&highest) = senders.keys().next_back()
                 && height >= highest
             {
-                return;
+                return false;
             }
         }
         let admitted =
@@ -346,6 +346,7 @@ impl Blockchain {
             if !self.cache.contains_unverified_height(height)
                 && let Some(context) = self.system_context.as_ref()
             {
+                let _ = context.task_manager.forget_hash(block_hash);
                 let _ = context.task_manager.release_block_heights(vec![height]);
             }
         }
@@ -357,12 +358,13 @@ impl Blockchain {
                 && let Some(&highest) = senders.keys().next_back()
             {
                 if height >= highest {
-                    return;
+                    return true;
                 }
                 senders.remove(&highest);
             }
             senders.entry(height).or_default().insert(sender.to_owned());
         }
+        admitted
     }
 
     fn relay_persisted_blocks_if_near_tip(
@@ -497,7 +499,9 @@ impl Blockchain {
                     "dropping unverified block that failed pre-persist verification"
                 );
                 self.cache.discard_verified_twin(&next);
+                let _ = context.task_manager.forget_hash(next.hash);
                 if !self.cache.contains_unverified_height(next_block.index()) {
+                    self.unverified_senders.lock().remove(&next_block.index());
                     let _ = context
                         .task_manager
                         .release_block_heights(vec![next_block.index()]);
@@ -597,7 +601,9 @@ impl Blockchain {
                     "drain_unverified: block failed pre-persist verification"
                 );
                 self.cache.discard_verified_twin(&next);
+                let _ = context.task_manager.forget_hash(next.hash);
                 if !self.cache.contains_unverified_height(next_index) {
+                    self.unverified_senders.lock().remove(&next_index);
                     let _ = context.task_manager.release_block_heights(vec![next_index]);
                 }
                 continue;
@@ -681,16 +687,29 @@ impl Blockchain {
         if current_height < payload.valid_block_start || current_height >= payload.valid_block_end {
             return VerifyResult::Invalid;
         }
+        drop(whitelist);
 
         const MAX_EXTENSIBLE_WITNESS_GAS: i64 = 6_000_000;
-        if !neo_execution::ledger::verify_witnesses(
-            &payload,
-            settings.as_ref(),
-            snapshot,
-            MAX_EXTENSIBLE_WITNESS_GAS,
-            true,
-        ) {
-            return VerifyResult::Invalid;
+        let verify_payload = payload.clone();
+        let verify_settings = Arc::clone(&settings);
+        let verify_store = context.store_cache();
+        let witnesses_ok = tokio::task::spawn_blocking(move || {
+            neo_execution::ledger::verify_witnesses(
+                &verify_payload,
+                verify_settings.as_ref(),
+                verify_store.data_cache(),
+                MAX_EXTENSIBLE_WITNESS_GAS,
+                true,
+            )
+        })
+        .await;
+        match witnesses_ok {
+            Ok(true) => {}
+            Ok(false) => return VerifyResult::Invalid,
+            Err(error) => {
+                warn!(target: "neo", %error, "extensible witness verification task failed");
+                return VerifyResult::Invalid;
+            }
         }
 
         if payload.category == STATE_SERVICE_CATEGORY

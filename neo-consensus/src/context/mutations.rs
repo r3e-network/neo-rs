@@ -162,6 +162,8 @@ impl ConsensusContext {
         // Clear message hash caches at the block boundary.
         self.seen_message_hashes.clear();
         self.recovery_response_hashes.clear();
+        self.recovery_response_budget.clear();
+        self.pending_commit_block_sig = None;
         self.local_commit_persistence = None;
     }
 
@@ -336,6 +338,26 @@ impl ConsensusContext {
     /// Records a recovery response for this request payload.
     pub fn mark_recovery_response_sent(&mut self, hash: &UInt256) {
         self.recovery_response_hashes.put(*hash, ());
+    }
+
+    /// Checks and consumes the per-validator recovery-response rate limit
+    /// (at most 4 responses per validator within a 2-second window).
+    pub fn allow_recovery_response(&mut self, validator_index: u8, now_ms: u64) -> bool {
+        const RECOVERY_RESPONSE_WINDOW_MS: u64 = 2_000;
+        const MAX_RECOVERY_RESPONSES_PER_WINDOW: u8 = 4;
+
+        let entry = self
+            .recovery_response_budget
+            .entry(validator_index)
+            .or_insert((now_ms, 0));
+        if now_ms.saturating_sub(entry.0) >= RECOVERY_RESPONSE_WINDOW_MS {
+            *entry = (now_ms, 0);
+        }
+        if entry.1 >= MAX_RECOVERY_RESPONSES_PER_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
+        true
     }
 
     pub(super) fn current_commit_persistence_permit(
@@ -544,6 +566,8 @@ impl ConsensusContext {
             seen_message_hashes: Self::new_seen_message_cache(), // Not persisted
             rejected_message_hashes: Self::new_rejected_message_cache(), // Not persisted
             recovery_response_hashes: Self::new_seen_message_cache(), // Not persisted
+            recovery_response_budget: HashMap::new(), // Not persisted
+            pending_commit_block_sig: None,     // Not persisted
             local_commit_persistence,
         })
     }

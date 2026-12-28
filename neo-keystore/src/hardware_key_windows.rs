@@ -181,7 +181,12 @@ impl WindowsCngTpmProvider {
             *slot = Some(open_pcp()?);
         }
         let prov = slot.as_ref().expect("provider initialized above");
-        op(prov)
+        let res = op(prov);
+        if res.is_err() {
+            // Re-open the platform crypto provider after TPM reset or resume errors.
+            *slot = None;
+        }
+        res
     }
 
     /// Probes whether `MS_PLATFORM_CRYPTO_PROVIDER` can be opened on this host.

@@ -274,7 +274,11 @@ pub(super) fn spawn_core_tasks(
     let (local_node, local_node_task) =
         LocalNodeActor::spawn(local_node_state, shutdown.child_token());
     let (task_manager, task_manager_task) = TaskManager::spawn(shutdown.child_token());
-    let tx_router = TransactionRouterHandle::spawn(settings, blockchain.clone());
+    let tx_router = TransactionRouterHandle::spawn_with_context(
+        settings,
+        blockchain.clone(),
+        Some(Arc::clone(&blockchain_ctx)),
+    );
     (
         blockchain,
         blockchain_ctx,

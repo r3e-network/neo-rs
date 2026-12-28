@@ -212,6 +212,10 @@ pub struct RemoteNode {
     last_mempool_reply: Option<Instant>,
     /// Highest contiguous height re-forwarded from a known-hash frontier retry burst.
     pub(super) reprocess_frontier: u32,
+    /// Block index ranges requested from this peer (`(start, count)`), bounded.
+    requested_block_ranges: std::collections::VecDeque<(u32, u32)>,
+    /// Block hashes explicitly requested from this peer via `GetData(Block)`.
+    requested_block_hashes: HashSetCache<UInt256>,
 }
 
 impl std::fmt::Debug for RemoteNode {
@@ -372,6 +376,8 @@ impl RemoteNode {
             query_last_refill: Instant::now(),
             last_mempool_reply: None,
             reprocess_frontier: 0,
+            requested_block_ranges: std::collections::VecDeque::new(),
+            requested_block_hashes: HashSetCache::new(1024),
         }
     }
 
@@ -823,6 +829,11 @@ fn service_mask(capabilities: &[super::payloads::NodeCapability]) -> u64 {
 }
 
 fn should_forget_rejected_relay_hash(inventory_type: InventoryType, result: VerifyResult) -> bool {
+    if inventory_type == InventoryType::Block && result == VerifyResult::UnableToVerify {
+        // Future blocks parked in `cache.unverified` return `UnableToVerify`;
+        // forgetting them here triggers tight fast-sync re-download loops.
+        return false;
+    }
     matches!(
         inventory_type,
         InventoryType::Block | InventoryType::Transaction | InventoryType::Extensible

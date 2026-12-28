@@ -382,16 +382,28 @@ fn validate_admin_path(
     label: &str,
     allowed_roots: &[PathBuf],
 ) -> Result<std::path::PathBuf, String> {
-    if raw.starts_with(r"\\.\") || raw.starts_with(r"\\?\") || raw.starts_with(r"\\") {
+    if raw.starts_with(r"\\.\")
+        || raw.starts_with(r"\\?\")
+        || raw.starts_with(r"\\")
+        || raw.starts_with("//")
+        || raw.starts_with("/\\")
+        || raw.starts_with("\\/")
+    {
         return Err(format!("{label} must not use Windows device or UNC paths"));
     }
     let candidate = Path::new(raw);
-    if candidate
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if candidate.components().any(|c| match c {
+        std::path::Component::ParentDir => true,
+        std::path::Component::Prefix(p) => matches!(
+            p.kind(),
+            std::path::Prefix::UNC(..)
+                | std::path::Prefix::VerbatimUNC(..)
+                | std::path::Prefix::DeviceNS(..)
+        ),
+        _ => false,
+    }) {
         return Err(format!(
-            "{label} must not contain parent-directory ('..') traversal"
+            "{label} must not contain parent-directory traversal or device/UNC prefixes"
         ));
     }
     if let Ok(meta) = std::fs::symlink_metadata(candidate)
@@ -996,3 +1008,20 @@ fn parse_purposes(params: &JsonValue) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod wallet_tests;
+
+#[cfg(test)]
+#[test]
+fn test_admin_path_rejects_unc_slashes() {
+    let dir = std::env::temp_dir();
+    let roots = vec![dir];
+    for raw in [
+        "//server/share/file",
+        "/\\server/share/file",
+        "\\/server/share/file",
+        r"\\server\share\file",
+        r"\\.\pipe\neo",
+        r"\\?\C:\Windows\System32",
+    ] {
+        assert!(validate_admin_path(raw, "test", &roots).is_err(), "{raw}");
+    }
+}

@@ -380,20 +380,9 @@ impl LocalNodeActor {
                 stream,
                 remote,
                 local,
+                reserved_peer,
             } => {
-                // SECURITY: Validate inbound connection against rate limits and bans
-                if let Err(reason) = self.state.validate_inbound_connection(&remote) {
-                    debug!(
-                        target: "neo",
-                        remote = %remote,
-                        reason = %reason,
-                        "inbound connection rejected by security policy"
-                    );
-                    // Connection will be dropped when stream goes out of scope
-                    return Ok(());
-                }
-
-                // SECURITY: Validate peer endpoint
+                // SECURITY: Validate peer endpoint and ban list before consuming rate limits.
                 if let Err(reason) = crate::p2p::validate_peer_endpoint(&remote) {
                     debug!(
                         target: "neo",
@@ -403,8 +392,44 @@ impl LocalNodeActor {
                     );
                     return Ok(());
                 }
+                if self.state.is_ip_banned(&remote.ip()) {
+                    debug!(
+                        target: "neo",
+                        remote = %remote,
+                        reason = "peer is banned",
+                        "inbound connection rejected by security policy"
+                    );
+                    return Ok(());
+                }
+                if reserved_peer.is_none() {
+                    if let Err(reason) = self.state.validate_inbound_connection(&remote) {
+                        debug!(
+                            target: "neo",
+                            remote = %remote,
+                            reason = %reason,
+                            "inbound connection rejected by security policy"
+                        );
+                        return Ok(());
+                    }
+                } else if !self.state.check_inbound_rate_limit() {
+                    debug!(
+                        target: "neo",
+                        remote = %remote,
+                        reason = "rate limit exceeded",
+                        "inbound connection rejected by security policy"
+                    );
+                    return Ok(());
+                }
 
-                self.spawn_remote(self_handle, stream, remote, local, false, true)?;
+                self.spawn_remote(
+                    self_handle,
+                    stream,
+                    remote,
+                    local,
+                    false,
+                    true,
+                    reserved_peer,
+                )?;
             }
             LocalNodeCommand::OutboundTcpConnected {
                 stream,
@@ -412,9 +437,15 @@ impl LocalNodeActor {
                 local,
                 is_trusted,
             } => {
-                if let Err(error) =
-                    self.spawn_remote(self_handle, stream, endpoint, local, is_trusted, false)
-                {
+                if let Err(error) = self.spawn_remote(
+                    self_handle,
+                    stream,
+                    endpoint,
+                    local,
+                    is_trusted,
+                    false,
+                    None,
+                ) {
                     warn!(
                         target: "neo",
                         endpoint = %endpoint,
@@ -752,7 +783,7 @@ impl LocalNodeActor {
         for entry in self.state.remote_entries() {
             // For blocks, optionally skip peers that already have this block height.
             if let Some(target_index) = block_height
-                && entry.snapshot.last_block_index >= target_index
+                && entry.last_block_index() >= target_index
             {
                 continue;
             }

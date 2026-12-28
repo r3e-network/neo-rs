@@ -212,13 +212,18 @@ fn fallback_redact(input: &str) -> String {
         "api_key=",
         "apikey=",
     ] {
-        let lower = out.to_ascii_lowercase();
-        if let Some(pos) = lower.find(needle) {
-            let start = pos + needle.len();
+        let mut cursor = 0usize;
+        loop {
+            let lower = out[cursor..].to_ascii_lowercase();
+            let Some(rel) = lower.find(needle) else {
+                break;
+            };
+            let start = cursor + rel + needle.len();
             let end = out[start..]
                 .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | '"' | '\''))
                 .map_or(out.len(), |off| start + off);
             out.replace_range(start..end, "[REDACTED]");
+            cursor = start + "[REDACTED]".len();
         }
     }
     out
@@ -302,6 +307,9 @@ pub(crate) fn install_crash_panic_hook(
 }
 
 fn write_crash_bundle(storage_dir: &Path, bundle: &CrashForensicsBundle) -> std::io::Result<()> {
+    static HISTORY_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    let _guard = HISTORY_LOCK.lock();
+
     let latest_path = storage_dir.join(CRASH_LATEST_FILE);
     let encoded = serde_json::to_vec_pretty(bundle)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -632,5 +640,16 @@ mod tests {
             assert_eq!(firewall.active_count(), 0);
         }
         system.shutdown().await.unwrap();
+    }
+
+    #[cfg(not(feature = "ai-diagnostics"))]
+    #[test]
+    fn test_fallback_redact_all_occurrences() {
+        let raw = "password=one foo token=two password=three,secret=four";
+        let redacted = fallback_redact(raw);
+        assert_eq!(
+            redacted,
+            "password=[REDACTED] foo token=[REDACTED] password=[REDACTED],secret=[REDACTED]"
+        );
     }
 }

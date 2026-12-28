@@ -421,6 +421,15 @@ impl MemoryPool {
         self.tx_firewall = firewall;
     }
 
+    pub(crate) fn shares_tx_firewall(
+        &self,
+        firewall: &Arc<crate::mempool::TxAnomalyFirewall>,
+    ) -> bool {
+        self.tx_firewall
+            .as_ref()
+            .is_some_and(|installed| Arc::ptr_eq(installed, firewall))
+    }
+
     /// Installs (or with `None` removes) the read-only admission verdict observer.
     ///
     /// Every [`crate::mempool::admission::admit_transaction`] verdict is reported to it
@@ -649,7 +658,7 @@ impl MemoryPool {
         snapshot: &PersistenceDataCache,
         settings: &ProtocolSettings,
     ) -> VerifyResult {
-        self.try_add_inner(tx, snapshot, settings, false, None)
+        self.try_add_inner(tx, snapshot, settings, false, None, None, false)
     }
 
     /// Attempts to add a transaction whose state-independent checks (structure,
@@ -660,7 +669,19 @@ impl MemoryPool {
         snapshot: &PersistenceDataCache,
         settings: &ProtocolSettings,
     ) -> VerifyResult {
-        self.try_add_inner(tx, snapshot, settings, true, None)
+        self.try_add_inner(tx, snapshot, settings, true, None, None, false)
+    }
+
+    /// Attempts to add a preverified transaction carrying pre-classified standard
+    /// witness results from [`crate::mempool::TransactionRouter`].
+    pub fn try_add_preverified_classified(
+        &mut self,
+        tx: Transaction,
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        classified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
+    ) -> VerifyResult {
+        self.try_add_inner(tx, snapshot, settings, true, None, classified, false)
     }
 
     pub(crate) fn try_add_admitted(
@@ -670,8 +691,18 @@ impl MemoryPool {
         settings: &ProtocolSettings,
         preverified: bool,
         prefetched_presence: Option<neo_execution::TransactionPresence>,
+        preclassified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
+        firewall_checked: bool,
     ) -> VerifyResult {
-        self.try_add_inner(tx, snapshot, settings, preverified, prefetched_presence)
+        self.try_add_inner(
+            tx,
+            snapshot,
+            settings,
+            preverified,
+            prefetched_presence,
+            preclassified,
+            firewall_checked,
+        )
     }
 
     /// Capture the pool inputs for a read-only admission check. Call
@@ -728,6 +759,7 @@ impl MemoryPool {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_add_inner(
         &mut self,
         tx: Transaction,
@@ -735,6 +767,8 @@ impl MemoryPool {
         settings: &ProtocolSettings,
         preverified: bool,
         prefetched_presence: Option<neo_execution::TransactionPresence>,
+        preclassified: Option<&[neo_execution::ledger::StandardWitnessVerification]>,
+        firewall_checked: bool,
     ) -> VerifyResult {
         let hash = match tx.try_hash() {
             Ok(hash) => hash,
@@ -748,7 +782,8 @@ impl MemoryPool {
             }
         };
 
-        if let Some(fw) = &self.tx_firewall
+        if !firewall_checked
+            && let Some(fw) = &self.tx_firewall
             && let Some(matched) =
                 fw.check_transaction(&tx, neo_primitives::time_provider::unix_millis())
         {
@@ -809,9 +844,11 @@ impl MemoryPool {
             settings,
             snapshot,
             &self.verification_context,
-            classified
-                .as_ref()
-                .map(neo_execution::ledger::ClassifiedWitnesses::as_slice),
+            preclassified.or_else(|| {
+                classified
+                    .as_ref()
+                    .map(neo_execution::ledger::ClassifiedWitnesses::as_slice)
+            }),
             prefetched_presence,
             validation_cache,
         );

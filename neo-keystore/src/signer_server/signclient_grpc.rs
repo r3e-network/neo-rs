@@ -44,6 +44,10 @@ const MAX_CATEGORY_BYTES: usize = 32;
 const MAX_PAYLOAD_DATA_BYTES: usize = 1024 * 1024;
 /// Maximum accepted `TrimmedBlock.tx_hashes` entries.
 const MAX_BLOCK_TX_HASHES: usize = u16::MAX as usize;
+/// Maximum decoded gRPC message size for SignClient server and client (4 MiB).
+const MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum `script_hashes` entries accepted in one `SignExtensiblePayload` call.
+const MAX_EXTENSIBLE_SCRIPT_HASHES: usize = 64;
 /// `System.Crypto.CheckSig` 4-byte interop ID (little-endian).
 const CHECK_SIG_SYSCALL: [u8; 4] = [0x56, 0xe7, 0xb3, 0x27];
 
@@ -861,7 +865,8 @@ impl SignClientGrpcClient {
             .await
             .context("failed to connect to SignClient gRPC server")?;
         Ok(Self {
-            inner: proto::servicepb::secure_sign_client::SecureSignClient::new(channel),
+            inner: proto::servicepb::secure_sign_client::SecureSignClient::new(channel)
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         })
     }
 
@@ -882,7 +887,8 @@ impl SignClientGrpcClient {
             .await
             .context("failed to connect to SignClient gRPC server over mTLS")?;
         Ok(Self {
-            inner: proto::servicepb::secure_sign_client::SecureSignClient::new(channel),
+            inner: proto::servicepb::secure_sign_client::SecureSignClient::new(channel)
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         })
     }
 
@@ -1079,7 +1085,7 @@ impl<B: SignClientBackend> SignClientGrpcService<B> {
     /// Converts this service into a tonic [`SecureSignServer`].
     #[must_use]
     pub fn into_server(self) -> SecureSignServer<Self> {
-        SecureSignServer::new(self)
+        SecureSignServer::new(self).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
     }
 }
 
@@ -1118,6 +1124,11 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
         // Validate script hashes, network magic, and payload category BEFORE
         // advancing the durable watermark so malformed or unauthorized requests
         // can never permanently brick the validator at height u32::MAX.
+        if req.script_hashes.len() > MAX_EXTENSIBLE_SCRIPT_HASHES {
+            return Err(Status::invalid_argument(format!(
+                "script_hashes exceeds maximum count {MAX_EXTENSIBLE_SCRIPT_HASHES}"
+            )));
+        }
         let mut script_hashes = Vec::with_capacity(req.script_hashes.len());
         for raw in req.script_hashes {
             let hash: [u8; 20] = raw

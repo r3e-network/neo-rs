@@ -66,6 +66,12 @@ fn busy_witness_preserves_unverified_entry_and_yields_to_the_next_transaction() 
     // Even the one-item throttle should let the next transaction progress.
     assert!(pool.reverify_with_witness_budget(1, &snapshot, &settings, None, budget, Some(&gate)));
     assert!(pool.unverified.contains_key(&high.hash()));
+    assert!(
+        pool.unverified
+            .get(&high.hash())
+            .unwrap()
+            .state_independent_verified
+    );
     assert!(pool.verified.contains_key(&low.hash()));
     assert!(pool.unverified.contains_key(&tail.hash()));
     // Without progress, the five-second maintenance tick will retry. Do not

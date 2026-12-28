@@ -109,7 +109,7 @@ mod types;
 // Re-exports
 pub use actor::LocalNodeActor;
 pub use handle::{LocalNodeHandle, LocalNodeMsg};
-pub use state::LocalNode;
+pub use state::{InboundSlotGuard, LocalNode};
 pub use types::{BroadcastEvent, LocalNodeCommand, RelayInventory, RemoteNodeSnapshot};
 
 #[cfg(test)]

@@ -255,8 +255,12 @@ impl OracleHttpsProtocol {
                     .and_then(|value| value.to_str().ok())
                     .and_then(parse_content_type_charset);
 
-                // Read response body with size limit
-                let mut body = Vec::new();
+                // Read response body with size limit (cap initial preallocation at 64 KiB)
+                let initial_cap = response
+                    .content_length()
+                    .and_then(|l| usize::try_from(l).ok())
+                    .map_or(0, |l| l.min(settings.max_response_size).min(64 * 1024));
+                let mut body = Vec::with_capacity(initial_cap);
                 let mut stream = response.bytes_stream();
                 while let Some(chunk) = stream.next().await {
                     let chunk = match chunk {

@@ -691,7 +691,7 @@ fn verify_object_session_token(
 /// Verifies object content addressing (`SHA-256(header) == address.object`),
 /// reported container/object IDs, the cryptographic signature over
 /// `refs.ObjectID`, and owner / session-token authority binding.
-fn verify_object_identity_and_signature(
+pub fn verify_object_identity_and_signature(
     address: &ObjectAddress,
     object_id: Option<&refs::ObjectId>,
     header: &object::Header,

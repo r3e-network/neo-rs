@@ -112,13 +112,11 @@ impl NativeContract for ContractManagement {
                 )
             }
             "getContract" if args.len() == 1 => {
-                let StackItem::ByteString(bytes) = &args[0] else {
-                    return None;
-                };
+                let bytes = crate::native::helpers::stack_item_to_byte_arg(&args[0])?;
                 if bytes.len() != neo_primitives::UINT160_SIZE {
                     return None;
                 }
-                let hash = UInt160::from_bytes(bytes).ok()?;
+                let hash = UInt160::from_bytes(&bytes).ok()?;
                 if let Some(contract) = engine.cached_contract_metadata(&hash) {
                     return Some(Ok(contract.to_stack_item_direct()));
                 }
@@ -128,9 +126,7 @@ impl NativeContract for ContractManagement {
                 )
             }
             "getContractById" if args.len() == 1 => {
-                let StackItem::Integer(id_val) = &args[0] else {
-                    return None;
-                };
+                let id_val = crate::native::helpers::stack_item_to_int_arg(&args[0])?;
                 let id = id_val.to_i64().and_then(|v| i32::try_from(v).ok())?;
                 let snapshot = engine.snapshot_cache();
                 let Some(item) = snapshot.as_ref().get(&Self::contract_id_key(id)) else {

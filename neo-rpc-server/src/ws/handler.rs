@@ -214,6 +214,10 @@ pub async fn ws_handler_with_replay_timeout(
                                         MAX_WS_REPLAY_EVENTS,
                                         |ev| sub.is_subscribed(ev.event_type()),
                                     ) {
+                                        if tokio::time::Instant::now() >= session_deadline {
+                                            break 'session;
+                                        }
+                                        last_activity = tokio::time::Instant::now();
                                         let notification = WsNotification::from_event(&ws_event);
                                         if !send_ws_with_timeout(
                                             &mut tx,
@@ -248,7 +252,15 @@ pub async fn ws_handler_with_replay_timeout(
                         break;
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        last_activity = tokio::time::Instant::now();
+                        let now = tokio::time::Instant::now();
+                        last_activity = now;
+                        let elapsed = now.saturating_duration_since(last_refill).as_secs_f64();
+                        tokens = (tokens + elapsed * WS_RATE_LIMIT_RPS).min(WS_RATE_LIMIT_BURST);
+                        last_refill = now;
+                        if tokens < 1.0 {
+                            continue;
+                        }
+                        tokens -= 1.0;
                         if !send_ws_with_timeout(
                             &mut tx,
                             Message::Pong(payload),

@@ -369,14 +369,16 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
     }
     if let Some(config) = events.webhook {
         let target_count = config.targets.len();
-        let mut client_builder = reqwest::Client::builder()
+        let resolver = if events.allow_private {
+            neo_oracle::SsrfGuardDnsResolver::ALLOW_PRIVATE
+        } else {
+            neo_oracle::SsrfGuardDnsResolver::STRICT
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(config.request_timeout);
-        if !events.allow_private {
-            client_builder =
-                client_builder.dns_resolver(Arc::new(neo_oracle::SsrfGuardDnsResolver::STRICT));
-        }
-        let client = client_builder
+            .timeout(config.request_timeout)
+            .dns_resolver(Arc::new(resolver))
             .build()
             .context("failed to build webhook HTTP client")?;
         let transport = build_reqwest_webhook_transport(client);

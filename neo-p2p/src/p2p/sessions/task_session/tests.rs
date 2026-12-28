@@ -19,8 +19,8 @@ fn supplied_height_leaves_the_queued_requests() {
     assert_eq!(session.pending_index_request(), Some((11, 2)));
     assert_eq!(
         session.queued_request_count(),
-        3,
-        "the split request waits too"
+        2,
+        "split fragments share the same wire request ID"
     );
     session.note_height_supplied(23);
     assert_eq!(session.queued_request_count(), 2);
@@ -44,6 +44,16 @@ fn supplied_height_leaves_the_queued_requests() {
     );
     session.note_height_supplied(21);
     assert_eq!(session.pending_index_request(), Some((20, 1)));
+}
+
+#[test]
+fn test_split_request_id_count() {
+    let mut session = TaskSession::new(&VersionPayload::default());
+    session.note_index_request(100, 10);
+    session.note_height_supplied(105);
+    assert_eq!(session.queued_request_count(), 1);
+    session.note_block_arrived(101);
+    assert_eq!(session.queued_request_count(), 0);
 }
 
 #[test]

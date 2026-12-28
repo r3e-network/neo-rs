@@ -318,13 +318,20 @@ where
         self.entries.contains_key(hash)
     }
 
+    #[inline]
+    fn has_mutated_entry(&self, hash: &UInt256) -> bool {
+        self.entries
+            .get(hash)
+            .is_some_and(|entry| entry.state != TrackState::None)
+    }
+
     pub(crate) fn extend_fast_commit_nodes(&mut self, batch: Vec<(UInt256, Vec<u8>)>) {
         if batch.is_empty() {
             return;
         }
         self.fast_commit_nodes.reserve(batch.len());
         for (hash, encoded) in batch {
-            if !self.entries.contains_key(&hash) {
+            if !self.has_mutated_entry(&hash) {
                 self.fast_commit_nodes.entry(hash).or_insert(encoded);
             }
         }
@@ -729,7 +736,7 @@ where
         let active_cache = Self::active_cache(self.node_cache.as_ref(), self.use_global_cache);
         if self.use_fast_full_state_commit() {
             if !self.entries.is_empty() && !direct_batch.is_empty() {
-                direct_batch.retain(|hash| !self.entries.contains_key(hash));
+                direct_batch.retain(|hash| !self.has_mutated_entry(hash));
             }
             if !self.fast_commit_nodes.is_empty() {
                 for (hash, data) in self.fast_commit_nodes.drain() {
@@ -935,5 +942,36 @@ where
             cache.put(*hash, Arc::clone(&node_arc));
         }
         Ok(Some(node_arc))
+    }
+}
+
+#[cfg(test)]
+mod neg_cache_tests {
+    use super::*;
+    use crate::tests::mpt_tests::MockStore;
+    use neo_primitives::codec::SerializableExtensions;
+
+    #[test]
+    fn test_neg_cache_fast_commit() {
+        let store = Arc::new(MockStore::new());
+        let mut cache = MptCache::new(Arc::clone(&store), 0x01);
+        cache.full_state = true;
+        assert!(cache.use_fast_full_state_commit());
+
+        let node = Node::new_leaf(b"hello".to_vec());
+        let hash = node.hash();
+        let encoded = node.to_array().unwrap();
+
+        // Populate TrackState::None negative entry in cache.entries.
+        assert!(cache.resolve(&hash).unwrap().is_none());
+        assert!(cache.has_entry(&hash));
+
+        // Fast full-state commit must still persist the newly created node.
+        let mut direct_batch = MptEncodedNodes::new();
+        direct_batch.push_slice(hash, &encoded);
+        cache.commit_with_fast_batch(&mut direct_batch).unwrap();
+
+        let mut fresh = MptCache::new(store, 0x01);
+        assert!(fresh.resolve(&hash).unwrap().is_some());
     }
 }

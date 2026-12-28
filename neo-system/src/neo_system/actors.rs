@@ -45,14 +45,18 @@ impl TransactionRouter {
     fn preverify_batch(
         &self,
         envelopes: Vec<TransactionRouterEnvelope>,
+        snapshot: Option<&neo_storage::persistence::PersistenceDataCache>,
     ) -> Vec<(Option<RelayReply>, crate::blockchain::PreverifyCompleted)> {
         let (replies, transactions): (Vec<_>, Vec<_>) = envelopes
             .into_iter()
             .map(|envelope| (envelope.reply, (envelope.transaction, envelope.relay)))
             .unzip();
 
-        self.inner
-            .preverify_batch(transactions)
+        let completed = match snapshot {
+            Some(snap) => self.inner.preverify_batch_with_snapshot(transactions, snap),
+            None => self.inner.preverify_batch(transactions),
+        };
+        completed
             .into_iter()
             .zip(replies)
             .map(|(completed, reply)| (reply, completed))
@@ -72,9 +76,20 @@ pub struct TransactionRouterHandle {
 
 impl TransactionRouterHandle {
     /// Spawns a typed transaction-router worker.
+    #[cfg(test)]
     pub(crate) fn spawn(
         settings: Arc<ProtocolSettings>,
         blockchain: impl Into<BlockchainHandle>,
+    ) -> Self {
+        Self::spawn_with_context(settings, blockchain, None)
+    }
+
+    /// Spawns a typed transaction-router worker with optional shared system context
+    /// so cheap state-dependent prechecks run before ECDSA verification.
+    pub(crate) fn spawn_with_context(
+        settings: Arc<ProtocolSettings>,
+        blockchain: impl Into<BlockchainHandle>,
+        shared_ctx: Option<Arc<std::sync::OnceLock<Arc<super::NeoSystemContext>>>>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(TX_ROUTER_MAILBOX_CAPACITY);
         let router = TransactionRouter::new((*settings).clone());
@@ -82,6 +97,7 @@ impl TransactionRouterHandle {
             router,
             blockchain.into(),
             receiver,
+            shared_ctx,
         )));
 
         Self { sender, task }
@@ -209,6 +225,7 @@ async fn run_transaction_router(
     router: TransactionRouter,
     blockchain: BlockchainHandle,
     mut receiver: mpsc::Receiver<TransactionRouterEnvelope>,
+    shared_ctx: Option<Arc<std::sync::OnceLock<Arc<super::NeoSystemContext>>>>,
 ) {
     while let Some(first) = receiver.recv().await {
         let mut envelopes = Vec::with_capacity(TX_ROUTER_PREVERIFY_BATCH_SIZE);
@@ -223,9 +240,34 @@ async fn run_transaction_router(
         }
 
         let router_clone = router.clone();
+        let ctx_opt = shared_ctx.as_ref().and_then(|c| c.get().cloned());
         let Ok(Ok(batch_results)) = tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                router_clone.preverify_batch(envelopes)
+                if let Some(ctx) = ctx_opt {
+                    if ctx.is_deep_catchup() {
+                        return envelopes
+                            .into_iter()
+                            .map(|env| {
+                                let hash = env.transaction.try_hash().unwrap_or_default();
+                                (
+                                    env.reply,
+                                    crate::blockchain::PreverifyCompleted {
+                                        hash,
+                                        result: neo_primitives::VerifyResult::UnableToVerify,
+                                        transaction: env.transaction,
+                                        relay: env.relay,
+                                        classified_witnesses: None,
+                                    },
+                                )
+                            })
+                            .collect();
+                    }
+                    if let Ok(store_cache) = ctx.try_read_snapshot_cache() {
+                        return router_clone
+                            .preverify_batch(envelopes, Some(store_cache.data_cache()));
+                    }
+                }
+                router_clone.preverify_batch(envelopes, None)
             }))
         })
         .await
@@ -340,7 +382,7 @@ mod tests {
             })
             .collect();
 
-        let completed = router.preverify_batch(envelopes);
+        let completed = router.preverify_batch(envelopes, None);
 
         assert_eq!(completed.len(), TX_ROUTER_PREVERIFY_BATCH_SIZE);
         for (nonce, (reply, result)) in completed.into_iter().enumerate() {

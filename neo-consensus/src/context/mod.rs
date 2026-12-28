@@ -314,6 +314,10 @@ pub struct ConsensusContext {
     /// Payload hashes for which this node already sent a recovery response.
     /// C# keeps these hashes for the whole block, including stale ChangeView payloads.
     recovery_response_hashes: LruCache<UInt256, ()>,
+    /// Per-validator recovery-response rate window `(window_start_ms, count)`.
+    recovery_response_budget: HashMap<u8, (u64, u8)>,
+    /// Cached step-1 block-hash signature for two-step Commit retries.
+    pub(crate) pending_commit_block_sig: Option<(UInt256, Vec<u8>)>,
     /// Last sealed local Commit permit, retained across view changes so a
     /// RecoveryMessage cannot expose an earlier-view signature without proof.
     local_commit_persistence: Option<CommitPersistencePermit>,
@@ -380,6 +384,8 @@ impl ConsensusContext {
             seen_message_hashes: Self::new_seen_message_cache(),
             rejected_message_hashes: Self::new_rejected_message_cache(),
             recovery_response_hashes: Self::new_seen_message_cache(),
+            recovery_response_budget: HashMap::new(),
+            pending_commit_block_sig: None,
             local_commit_persistence: None,
         }
     }

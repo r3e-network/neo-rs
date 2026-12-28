@@ -85,33 +85,44 @@ pub fn validate_webhook_url_with_policy(
             RpcError::invalid_params().with_data("webhook URL must include a non-empty host")
         );
     };
-    if !allow_private {
-        match host {
-            url::Host::Ipv4(v4) => {
-                if is_disallowed_webhook_ip(std::net::IpAddr::V4(v4)) {
-                    return Err(RpcError::invalid_params().with_data(format!(
+    match host {
+        url::Host::Ipv4(v4) => {
+            if neo_p2p::ssrf::is_blocked_by_ssrf_policy(std::net::IpAddr::V4(v4), allow_private) {
+                return Err(RpcError::invalid_params().with_data(if allow_private {
+                    format!("webhook URL IP '{v4}' is blocked by SSRF policy")
+                } else {
+                    format!(
                         "webhook URL IP '{v4}' is blocked by SSRF policy (set allow_private to override)"
-                    )));
-                }
+                    )
+                }));
             }
-            url::Host::Ipv6(v6) => {
-                if is_disallowed_webhook_ip(std::net::IpAddr::V6(v6)) {
-                    return Err(RpcError::invalid_params().with_data(format!(
+        }
+        url::Host::Ipv6(v6) => {
+            if neo_p2p::ssrf::is_blocked_by_ssrf_policy(std::net::IpAddr::V6(v6), allow_private) {
+                return Err(RpcError::invalid_params().with_data(if allow_private {
+                    format!("webhook URL IP '{v6}' is blocked by SSRF policy")
+                } else {
+                    format!(
                         "webhook URL IP '{v6}' is blocked by SSRF policy (set allow_private to override)"
-                    )));
-                }
+                    )
+                }));
             }
-            url::Host::Domain(domain) => {
-                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-                if lower.is_empty() {
-                    return Err(RpcError::invalid_params()
-                        .with_data("webhook URL must include a non-empty host"));
-                }
-                if neo_p2p::ssrf::is_localhost_name(domain) {
-                    return Err(RpcError::invalid_params().with_data(format!(
-                        "webhook URL host '{domain}' is blocked by SSRF policy (set allow_private to override)"
-                    )));
-                }
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() {
+                return Err(RpcError::invalid_params()
+                    .with_data("webhook URL must include a non-empty host"));
+            }
+            if neo_p2p::ssrf::is_cloud_metadata_hostname(domain) {
+                return Err(RpcError::invalid_params().with_data(format!(
+                    "webhook URL host '{domain}' is blocked by SSRF policy"
+                )));
+            }
+            if !allow_private && neo_p2p::ssrf::is_localhost_name(domain) {
+                return Err(RpcError::invalid_params().with_data(format!(
+                    "webhook URL host '{domain}' is blocked by SSRF policy (set allow_private to override)"
+                )));
             }
         }
     }
@@ -770,5 +781,20 @@ mod tests {
         assert!(validate_webhook_url("https://#evil").is_err());
         assert!(validate_webhook_url("https://example.com/a b").is_err());
         assert!(validate_webhook_url("https://example.com/\r\nX-Injected: 1").is_err());
+    }
+
+    #[test]
+    fn test_webhook_allow_priv() {
+        assert!(validate_webhook_url_with_policy("http://127.0.0.1:8080/hook", true).is_ok());
+        assert!(validate_webhook_url_with_policy("http://10.0.0.5:8080/hook", true).is_ok());
+        assert!(
+            validate_webhook_url_with_policy("http://169.254.169.254/latest/meta-data/", true)
+                .is_err()
+        );
+        assert!(
+            validate_webhook_url_with_policy("http://metadata.google.internal/", true).is_err()
+        );
+        assert!(validate_webhook_url_with_policy("http://[fd00:ec2::254]/", true).is_err());
+        assert!(validate_webhook_url_with_policy("http://127.0.0.1:8080/hook", false).is_err());
     }
 }

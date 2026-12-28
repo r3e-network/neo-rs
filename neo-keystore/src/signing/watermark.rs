@@ -64,9 +64,16 @@ impl WatermarkSlot {
     /// In dBFT 2.0, committing two different blocks at the same height across
     /// distinct views is equivocation (safety violation), so `commit` /
     /// `dbft-commit` / `block` slots are height-only (`view_number = 0`).
+    /// Legacy `commit_block` / `commit_envelope` labels are canonicalized to
+    /// `block` / `dbft-commit` so all transports share the same slots.
     #[must_use]
     pub fn consensus(network_id: u32, block_height: u32, view_number: u8, phase: &str) -> Self {
-        let phase = phase.to_ascii_lowercase();
+        let lower = phase.to_ascii_lowercase();
+        let phase = match lower.as_str() {
+            "commit_block" => "block".to_string(),
+            "commit_envelope" => "dbft-commit".to_string(),
+            _ => lower,
+        };
         let view_number = if matches!(phase.as_str(), "commit" | "dbft-commit" | "block") {
             0
         } else {
@@ -77,6 +84,18 @@ impl WatermarkSlot {
             block_height,
             view_number,
             phase,
+        }
+    }
+
+    fn normalized(self) -> Self {
+        match self {
+            Self::Consensus {
+                network_id,
+                block_height,
+                view_number,
+                phase,
+            } => Self::consensus(network_id, block_height, view_number, &phase),
+            other => other,
         }
     }
 
@@ -380,16 +399,60 @@ impl GuardState {
         }
     }
 
-    fn apply(&mut self, record: WatermarkRecord) -> Result<(), DoubleSignError> {
-        if let Some(&existing) = self.slots.get(&record.slot)
-            && !neo_cryptography::ct_hash_eq(&existing, &record.digest)
+    fn check_conflicts(
+        &self,
+        slot: &WatermarkSlot,
+        digest: &[u8; 32],
+    ) -> Result<(), DoubleSignError> {
+        if let Some(&existing) = self.slots.get(slot)
+            && !neo_cryptography::ct_hash_eq(&existing, digest)
         {
             return Err(DoubleSignError::Equivocation {
-                slot: record.slot.describe(),
+                slot: slot.describe(),
                 existing_hex: to_hex(&existing),
-                attempted_hex: to_hex(&record.digest),
+                attempted_hex: to_hex(digest),
             });
         }
+        if let WatermarkSlot::Consensus {
+            network_id,
+            block_height,
+            view_number: 0,
+            phase,
+        } = slot
+        {
+            let aliases: &[&str] = match phase.as_str() {
+                "commit" => &["block", "dbft-commit"],
+                "block" | "dbft-commit" => &["commit"],
+                _ => &[],
+            };
+            for &alias in aliases {
+                let alias_slot = WatermarkSlot::Consensus {
+                    network_id: *network_id,
+                    block_height: *block_height,
+                    view_number: 0,
+                    phase: alias.to_string(),
+                };
+                if let Some(&existing) = self.slots.get(&alias_slot)
+                    && !neo_cryptography::ct_hash_eq(&existing, digest)
+                {
+                    return Err(DoubleSignError::Equivocation {
+                        slot: format!(
+                            "{} (conflicts with {})",
+                            slot.describe(),
+                            alias_slot.describe()
+                        ),
+                        existing_hex: to_hex(&existing),
+                        attempted_hex: to_hex(digest),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, mut record: WatermarkRecord) -> Result<(), DoubleSignError> {
+        record.slot = record.slot.normalized();
+        self.check_conflicts(&record.slot, &record.digest)?;
         let net = match &record.slot {
             WatermarkSlot::Consensus {
                 network_id,
@@ -559,18 +622,13 @@ impl DoubleSignGuard {
         slot: WatermarkSlot,
         digest: [u8; 32],
     ) -> Result<(), DoubleSignError> {
+        let slot = slot.normalized();
         let mut guard = self.inner.lock();
         let (journal, state) = &mut *guard;
         state.check_floor(&slot)?;
-        if let Some(&existing) = state.slots.get(&slot) {
-            if neo_cryptography::ct_hash_eq(&existing, &digest) {
-                return Ok(());
-            }
-            return Err(DoubleSignError::Equivocation {
-                slot: slot.describe(),
-                existing_hex: to_hex(&existing),
-                attempted_hex: to_hex(&digest),
-            });
+        state.check_conflicts(&slot, &digest)?;
+        if state.slots.contains_key(&slot) {
+            return Ok(());
         }
         let record = WatermarkRecord {
             slot: slot.clone(),
@@ -1051,6 +1109,80 @@ mod tests {
         assert_eq!(guard.highest_consensus_height(net), Some(100));
         assert!(matches!(
             guard.check_and_record(WatermarkSlot::state_root_vote(net, 5000), [0x77; 32]),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+    }
+
+    #[test]
+    fn test_cross_commit_aliases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("alias_wm.jsonl");
+        let guard = DoubleSignGuard::open(&path).expect("open");
+        let net = 860_833_102;
+
+        guard
+            .check_and_record(WatermarkSlot::consensus(net, 10, 0, "block"), [0x11; 32])
+            .expect("block");
+        // commit_block canonicalizes to block across views.
+        guard
+            .check_and_record(
+                WatermarkSlot::consensus(net, 10, 2, "commit_block"),
+                [0x11; 32],
+            )
+            .expect("same commit_block");
+        assert!(matches!(
+            guard.check_and_record(
+                WatermarkSlot::consensus(net, 10, 1, "commit_block"),
+                [0x99; 32]
+            ),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+        // commit_envelope canonicalizes to dbft-commit and may coexist with block.
+        guard
+            .check_and_record(
+                WatermarkSlot::consensus(net, 10, 0, "dbft-commit"),
+                [0x22; 32],
+            )
+            .expect("dbft-commit");
+        assert!(matches!(
+            guard.check_and_record(
+                WatermarkSlot::consensus(net, 10, 2, "commit_envelope"),
+                [0x88; 32]
+            ),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+        // Generic HTTPS "commit" conflicts with both "block" and "dbft-commit".
+        assert!(matches!(
+            guard.check_and_record(WatermarkSlot::consensus(net, 10, 0, "commit"), [0x33; 32]),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+        // Reverse direction: HTTPS "commit" blocks conflicting gRPC "block" / "dbft-commit".
+        guard
+            .check_and_record(WatermarkSlot::consensus(net, 11, 0, "commit"), [0x44; 32])
+            .expect("commit h=11");
+        assert!(matches!(
+            guard.check_and_record(WatermarkSlot::consensus(net, 11, 0, "block"), [0x55; 32]),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+        assert!(matches!(
+            guard.check_and_record(
+                WatermarkSlot::consensus(net, 11, 0, "dbft-commit"),
+                [0x66; 32]
+            ),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+        drop(guard);
+
+        // Pre-upgrade legacy slot names are normalized on replay.
+        let legacy = format!(
+            "{{\"slot\":{{\"kind\":\"consensus\",\"network_id\":{net},\"block_height\":12,\"view_number\":3,\"phase\":\"commit_block\"}},\"digest\":[{}],\"slot_kind\":null}}\n",
+            vec!["1"; 32].join(",")
+        );
+        let legacy_path = dir.path().join("legacy_wm.jsonl");
+        std::fs::write(&legacy_path, legacy.replace(",\"slot_kind\":null", "")).unwrap();
+        let reopened = DoubleSignGuard::open(&legacy_path).expect("reopen legacy");
+        assert!(matches!(
+            reopened.check_and_record(WatermarkSlot::consensus(net, 12, 0, "block"), [0x02; 32]),
             Err(DoubleSignError::Equivocation { .. })
         ));
     }

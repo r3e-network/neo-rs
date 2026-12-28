@@ -387,7 +387,7 @@ pub(super) fn values(engine: &mut ExecutionEngine, _instruction: &Instruction) -
         }
     };
 
-    let new_array = Array::new(Vec::new());
+    let mut out = Vec::with_capacity(values.len());
     if is_referenced {
         // The source is still referenced, so every value (or its struct clone)
         // gains a stack reference of its own.
@@ -400,9 +400,9 @@ pub(super) fn values(engine: &mut ExecutionEngine, _instruction: &Instruction) -
                 }
                 other => (other, 0),
             };
-            new_array.push(cp_item.clone())?;
-            cloned_items += cloned;
             engine.reference_counter().add_stack_reference(&cp_item, 1);
+            out.push(cp_item);
+            cloned_items += cloned;
         }
         refs_delta = engine.reference_count() - r;
     } else {
@@ -418,17 +418,17 @@ pub(super) fn values(engine: &mut ExecutionEngine, _instruction: &Instruction) -
                     engine.reference_counter().remove_stack_reference(&value);
                     refs_delta += r - engine.reference_count();
                     engine.reference_counter().add_stack_reference(&cp_item, 1);
-                    new_array.push(cp_item)?;
+                    out.push(cp_item);
                     cloned_items += cloned;
                     refs_delta += cloned;
                 }
-                other => new_array.push(other)?,
+                other => out.push(other),
             }
         }
     }
 
-    let length = new_array.len();
-    let new_item = StackItem::Array(new_array);
+    let length = out.len();
+    let new_item = StackItem::Array(Array::new(out));
     add_raw_stack_references(&new_item, 1);
     engine.push_item_counted(new_item, 0)?;
     engine.collect_ref_delta(refs_delta);

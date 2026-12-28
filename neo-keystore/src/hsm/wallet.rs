@@ -412,6 +412,7 @@ mod tests {
 
     #[test]
     fn wallet_signs_preimages_and_builds_witnesses_inside_current_thread_runtime() {
+        let _guard = crate::hsm::runtime::hsm_permit_test_lock();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("Tokio runtime");
@@ -468,6 +469,7 @@ mod tests {
 
     #[test]
     fn lock_invalid_pin_and_device_failure_never_return_a_signature() {
+        let _guard = crate::hsm::runtime::hsm_permit_test_lock();
         let signer = Arc::new(MockHardwareSigner::new());
         let settings = Arc::new(ProtocolSettings::default());
         let wallet = unlocked_wallet(&signer, &settings);
@@ -502,6 +504,7 @@ mod tests {
 
     #[test]
     fn verify_password_checks_pin_even_when_unlocked_without_locking_session() {
+        let _guard = crate::hsm::runtime::hsm_permit_test_lock();
         let signer = Arc::new(MockHardwareSigner::new());
         let settings = Arc::new(ProtocolSettings::default());
         let wallet = unlocked_wallet(&signer, &settings);

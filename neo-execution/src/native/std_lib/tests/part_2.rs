@@ -606,3 +606,41 @@ fn base64_url_decode_replaces_invalid_utf8_like_csharp() {
         .expect("base64_url_decode must not error on invalid UTF-8 bytes");
     assert_eq!(decoded, "\u{FFFD}".as_bytes());
 }
+
+#[test]
+fn test_json_deser_buf() {
+    use neo_vm::{ExecutionEngineLimits, StackItem, stack_item::Buffer};
+    let mut json = b"[".to_vec();
+    for i in 0..1_000 {
+        if i > 0 {
+            json.push(b',');
+        }
+        json.push(b'1');
+    }
+    json.push(b',');
+    json.push(b'"');
+    json.extend(std::iter::repeat_n(b'a', 129_000));
+    json.push(b'"');
+    json.push(b']');
+    assert!(json.len() <= ExecutionEngineLimits::default().max_item_size as usize);
+
+    let snapshot = std::sync::Arc::new(neo_storage::persistence::PersistenceDataCache::new(false));
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        None,
+        snapshot,
+        None,
+        ProtocolSettings::default(),
+        10_000_000_000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("engine");
+    let stdlib = StdLib::new();
+    let arg = StackItem::Buffer(Buffer::new(json));
+    let out = stdlib
+        .try_invoke_stack_items(&mut engine, "jsonDeserialize", &[arg], true)
+        .expect("fast path must handle Buffer")
+        .expect("deserialize ok");
+    assert!(matches!(out, StackItem::Array(_)));
+}

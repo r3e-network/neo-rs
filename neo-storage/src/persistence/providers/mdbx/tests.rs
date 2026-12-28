@@ -1437,6 +1437,25 @@ fn mdbx_open_shared_uses_self_weak_and_durable_tracked_commit_clears_dirty_flag(
 }
 
 #[test]
+fn test_mdbx_gen_and_dirty() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MdbxStore::open_shared(&test_config(dir.path())).expect("open");
+    store.enable_fast_sync_mode();
+    let g0 = store.state_generation();
+    let key = StorageKey::new(1, vec![0x99]).to_array();
+    store
+        .apply_sorted_mutations(&[(key.as_slice(), Some(&[1, 2, 3][..]))], false, None)
+        .expect("non-durable");
+    assert_eq!(store.state_generation(), g0 + 1);
+    assert!(store.dirty_since_sync_for_test());
+    store
+        .apply_sorted_mutations(&[(key.as_slice(), Some(&[4, 5, 6][..]))], true, None)
+        .expect("durable");
+    assert_eq!(store.state_generation(), g0 + 2);
+    assert!(!store.dirty_since_sync_for_test());
+}
+
+#[test]
 fn mdbx_snapshot_mvcc_epoch_clears_on_mutation_and_pin_release() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = MdbxStore::open(&test_config(dir.path())).expect("open v2");

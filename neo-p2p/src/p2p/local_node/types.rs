@@ -193,6 +193,8 @@ pub enum LocalNodeCommand {
         remote: SocketAddr,
         /// Local socket address.
         local: SocketAddr,
+        /// Pre-allocated peer ID and slot reservation captured in the accept loop.
+        reserved_peer: Option<(crate::p2p::PeerId, InboundSlotGuard)>,
     },
     /// Outbound TCP connection established asynchronously.
     OutboundTcpConnected {

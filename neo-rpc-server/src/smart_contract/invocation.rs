@@ -365,7 +365,7 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
             && engine
                 .result_stack()
                 .iter()
-                .any(|item| stack_item_contains_interop(item, 0));
+                .any(stack_item_contains_interop);
         let (notifications_snapshot, stack_snapshot) = if keep_session_outputs {
             (
                 engine.notifications().to_vec(),
@@ -470,31 +470,86 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
     Ok(Value::Object(result))
 }
 
-fn stack_item_contains_interop(item: &neo_vm::StackItem, depth: usize) -> bool {
-    if depth >= 16 {
-        // Conservatively keep session outputs if nesting exceeds quick-scan depth.
-        return true;
+fn stack_item_contains_interop(item: &neo_vm::StackItem) -> bool {
+    const MAX_SCAN_STEPS: usize = 4_096;
+    let mut visited = std::collections::HashSet::<(u8, usize)>::new();
+    let mut work = vec![item.clone()];
+    let mut steps = 0usize;
+
+    while let Some(curr) = work.pop() {
+        steps += 1;
+        if steps > MAX_SCAN_STEPS {
+            // Conservatively keep session outputs if graph traversal hits the step bound.
+            return true;
+        }
+        match curr {
+            neo_vm::StackItem::InteropInterface(_) => return true,
+            neo_vm::StackItem::Array(arr) => {
+                if !visited.insert((0, arr.id())) {
+                    continue;
+                }
+                let found = arr.with_items(|items| {
+                    for child in items {
+                        match child {
+                            neo_vm::StackItem::InteropInterface(_) => return true,
+                            neo_vm::StackItem::Array(_)
+                            | neo_vm::StackItem::Struct(_)
+                            | neo_vm::StackItem::Map(_) => work.push(child.clone()),
+                            _ => {}
+                        }
+                    }
+                    false
+                });
+                if found {
+                    return true;
+                }
+            }
+            neo_vm::StackItem::Struct(s) => {
+                if !visited.insert((1, s.id())) {
+                    continue;
+                }
+                let found = s.with_items(|items| {
+                    for child in items {
+                        match child {
+                            neo_vm::StackItem::InteropInterface(_) => return true,
+                            neo_vm::StackItem::Array(_)
+                            | neo_vm::StackItem::Struct(_)
+                            | neo_vm::StackItem::Map(_) => work.push(child.clone()),
+                            _ => {}
+                        }
+                    }
+                    false
+                });
+                if found {
+                    return true;
+                }
+            }
+            neo_vm::StackItem::Map(m) => {
+                if !visited.insert((2, m.id())) {
+                    continue;
+                }
+                let found = m.with_items(|entries| {
+                    for (k, v) in entries.iter() {
+                        for child in [k, v] {
+                            match child {
+                                neo_vm::StackItem::InteropInterface(_) => return true,
+                                neo_vm::StackItem::Array(_)
+                                | neo_vm::StackItem::Struct(_)
+                                | neo_vm::StackItem::Map(_) => work.push(child.clone()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    false
+                });
+                if found {
+                    return true;
+                }
+            }
+            _ => {}
+        }
     }
-    match item {
-        neo_vm::StackItem::InteropInterface(_) => true,
-        neo_vm::StackItem::Array(arr) => arr.with_items(|items| {
-            items
-                .iter()
-                .any(|child| stack_item_contains_interop(child, depth + 1))
-        }),
-        neo_vm::StackItem::Struct(s) => s.with_items(|items| {
-            items
-                .iter()
-                .any(|child| stack_item_contains_interop(child, depth + 1))
-        }),
-        neo_vm::StackItem::Map(m) => m.with_items(|entries| {
-            entries.iter().any(|(k, v)| {
-                stack_item_contains_interop(k, depth + 1)
-                    || stack_item_contains_interop(v, depth + 1)
-            })
-        }),
-        _ => false,
-    }
+    false
 }
 
 fn parse_max_fee_datoshi(options: Option<&Value>) -> Result<Option<i64>, RpcError> {
@@ -888,5 +943,52 @@ mod firewall_tests {
                 "expected -32602 for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn test_cyclic_interop_scan() {
+        use neo_vm::{ExecutionEngine, OpCode, Script, StackItem, VmOrderedDictionary};
+
+        // 4-byte self-referential array: NEWARRAY0; DUP; DUP; APPEND
+        let script = Script::new(
+            vec![
+                OpCode::NEWARRAY0.byte(),
+                OpCode::DUP.byte(),
+                OpCode::DUP.byte(),
+                OpCode::APPEND.byte(),
+            ],
+            false,
+        )
+        .unwrap();
+        let mut engine = ExecutionEngine::new(None);
+        engine.load_script(script, -1, 0).unwrap();
+        assert_eq!(engine.execute(), neo_vm::VmState::HALT);
+        assert!(!stack_item_contains_interop(
+            engine.result_stack().peek(0).unwrap()
+        ));
+
+        // Self-referential map (key 1 -> map itself).
+        let map = StackItem::from_map(VmOrderedDictionary::new());
+        if let StackItem::Map(ref m) = map {
+            m.set(StackItem::from_i64(1), map.clone()).unwrap();
+        }
+        assert!(!stack_item_contains_interop(&map));
+
+        // 14-level shared DAG of width 16 (no cycles, no interop).
+        let mut node = StackItem::from_i64(42);
+        for _ in 0..14 {
+            let children = vec![node.clone(); 16];
+            node = StackItem::from_array(children);
+        }
+        assert!(!stack_item_contains_interop(&node));
+
+        // Nested interop inside a cyclic container.
+        let holder = StackItem::from_array(vec![]);
+        let interop = StackItem::from_interface(neo_execution::iterators::IteratorInterop::new(1));
+        if let StackItem::Array(ref arr) = holder {
+            arr.push(holder.clone()).unwrap();
+            arr.push(interop).unwrap();
+        }
+        assert!(stack_item_contains_interop(&holder));
     }
 }

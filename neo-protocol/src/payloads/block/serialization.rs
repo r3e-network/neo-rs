@@ -22,10 +22,10 @@ fn tx_hash_seed() -> u64 {
     })
 }
 
-/// Fast seeded `u64`-word mixer for `UInt256` transaction hashes (whose `Hash`
-/// implementation emits four `write_u64` calls), eliminating per-tx SipHash-1-3
-/// overhead during block transaction deduplication while resisting collision DoS
-/// and preserving full 32-byte equality checks.
+/// Fast seeded `u64`-word mixer for `UInt256` transaction hashes (which hash as
+/// 32-byte slices), processing 8-byte chunks per step to eliminate per-byte and
+/// SipHash-1-3 overhead during block transaction deduplication while resisting
+/// collision DoS and preserving full 32-byte equality checks.
 #[derive(Default)]
 struct TxHashBuildHasher;
 
@@ -48,7 +48,11 @@ impl Hasher for TxHashHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let mut h = self.0;
-        for &byte in bytes {
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h ^ u64::from_ne_bytes(*chunk)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        for &byte in remainder {
             h = (h ^ u64::from(byte)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
         self.0 = h;

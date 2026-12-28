@@ -36,8 +36,20 @@ fn create_valid_multisig(
         pairs.push((pub_key, priv_key));
     }
 
-    // Sort by public key (matches Rust implementation line 219-220)
-    pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    // Sort by ECPoint order (X then Y, matching C# ECPoint.CompareTo and Helper::multi_sig_redeem_script).
+    pairs.sort_by(|(a, _), (b, _)| {
+        let pa = neo_cryptography::ecc::ECPoint::decode_compressed_with_curve(
+            neo_cryptography::ecc::ECCurve::Secp256r1,
+            a,
+        )
+        .unwrap();
+        let pb = neo_cryptography::ecc::ECPoint::decode_compressed_with_curve(
+            neo_cryptography::ecc::ECCurve::Secp256r1,
+            b,
+        )
+        .unwrap();
+        pa.cmp(&pb)
+    });
 
     let public_keys: Vec<Vec<u8>> = pairs.iter().map(|(p, _)| p.clone()).collect();
 
@@ -225,10 +237,22 @@ fn test_public_key_sorting_deterministic() {
      */
     let message = b"sort-test";
     let (keys1, _pubkey_drop, _acc1) = create_valid_multisig(2, 3, message);
-    // Verify sorting happened - keys should be in ascending order
+    // Verify sorting happened - keys should be in ascending ECPoint order (X then Y).
     assert!(
-        keys1.windows(2).all(|w| w[0] <= w[1]),
-        "Keys should be sorted lexicographically"
+        keys1.windows(2).all(|w| {
+            let pa = neo_cryptography::ecc::ECPoint::decode_compressed_with_curve(
+                neo_cryptography::ecc::ECCurve::Secp256r1,
+                &w[0],
+            )
+            .unwrap();
+            let pb = neo_cryptography::ecc::ECPoint::decode_compressed_with_curve(
+                neo_cryptography::ecc::ECCurve::Secp256r1,
+                &w[1],
+            )
+            .unwrap();
+            pa <= pb
+        }),
+        "Keys should be sorted in ECPoint order"
     );
 }
 

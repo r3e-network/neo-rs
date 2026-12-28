@@ -700,7 +700,7 @@ fn write_head_meta_atomic(path: &Path, meta: HistoryHeadMeta, durable: bool) -> 
             .map_err(|e| StorageError::io(format!("sync temp flat history meta: {e}")))?;
     }
     drop(file);
-    fs::rename(&tmp, path)
+    neo_primitives::durable_fs::replace_file_durable(&tmp, path)
         .map_err(|e| StorageError::io(format!("commit flat history meta rename: {e}")))?;
     Ok(())
 }

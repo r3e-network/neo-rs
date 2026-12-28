@@ -591,4 +591,29 @@ mod remote_node_backpressure_and_dedup {
         };
         assert_eq!(queued_blocks, 1);
     }
+
+    #[tokio::test]
+    async fn test_unsolicited_future_block_dropped() {
+        let mut ctx = StubP2PContext::default();
+        let (tm_tx, _tm_rx) = mpsc::channel(8);
+        ctx.tasks = Some(TaskManagerHandle::new(tm_tx));
+        let Some((mut node, _socket)) = build_test_remote_node(Arc::new(ctx)).await else {
+            return;
+        };
+        let peer = PeerRef::new(allocate_peer_id(), mpsc::channel(1).0, mpsc::channel(1).0);
+
+        let mut future = Block::default();
+        future.header.set_index(10);
+        let future_hash = future.hash();
+        node.on_block(future.clone(), &peer).await.unwrap();
+        assert!(
+            !node.known_hashes.contains(&future_hash),
+            "unsolicited future block must not enter known_hashes"
+        );
+
+        node.record_outbound_block_request(&ProtocolMessage::GetBlockByIndex(
+            GetBlockByIndexPayload::create(10, 1),
+        ));
+        assert!(node.was_block_solicited(10, &future_hash));
+    }
 }

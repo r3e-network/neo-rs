@@ -53,47 +53,29 @@ impl ConsensusService {
                 .now_ms()
                 .max(self.context.prev_timestamp.saturating_add(1));
             let nonce = self.next_nonce();
+            let my_index = self.my_index()?;
 
-            // Store proposal data
-            self.context.proposed_timestamp = timestamp;
-            self.context.proposed_tx_hashes.clone_from(&tx_hashes);
-            // The primary selected these hashes from its own validated mempool.
-            self.context.mark_transactions_available();
-            self.context.nonce = nonce;
-
-            // Create and broadcast PrepareRequest
+            // Build, sign, compute hashes, and broadcast BEFORE mutating context
+            // so a signing or channel error leaves no partial dirty round state.
             let msg = PrepareRequestMessage::new(
                 self.context.block_index,
                 self.context.view_number,
-                self.my_index()?,
+                my_index,
                 self.context.version,
                 self.context.prev_hash,
                 timestamp,
                 nonce,
-                tx_hashes,
+                tx_hashes.clone(),
             );
 
             let payload =
                 self.create_payload(ConsensusMessageType::PrepareRequest, msg.serialize())?;
-
-            // Cache the primary PrepareRequest payload hash (ExtensiblePayload.Hash)
-            // and purge any early PrepareResponses that voted for a different hash.
-            if let Ok(hash) = self.dbft_payload_hash(&payload) {
-                self.context.preparation_hash = Some(hash);
-                self.context.purge_mismatched_prepare_responses(hash);
-            }
-            self.context.prepare_request_invocation = if payload.witness.is_empty() {
-                None
-            } else {
-                Some(super::helpers::invocation_script_from_signature(
-                    &payload.witness,
-                ))
-            };
-
-            // Compute block header hash for commit signatures.
-            let merkle_root = compute_merkle_root(&self.context.proposed_tx_hashes);
+            let prep_hash = self.dbft_payload_hash(&payload).ok();
+            let prepare_request_invocation = (!payload.witness.is_empty())
+                .then(|| super::helpers::invocation_script_from_signature(&payload.witness));
+            let merkle_root = compute_merkle_root(&tx_hashes);
             let next_consensus = self.context.next_consensus_address();
-            self.context.proposed_block_hash = Some(compute_header_hash(
+            let proposed_block_hash = compute_header_hash(
                 self.context.version,
                 self.context.prev_hash,
                 merkle_root,
@@ -102,12 +84,20 @@ impl ConsensusService {
                 self.context.block_index,
                 self.context.primary_index(),
                 next_consensus,
-            ));
+            );
 
             self.broadcast(payload)?;
 
-            // Mark that we've sent the prepare request and keep the post-request
-            // timer specified by C# ConsensusService.
+            self.context.proposed_timestamp = timestamp;
+            self.context.proposed_tx_hashes = tx_hashes;
+            self.context.mark_transactions_available();
+            self.context.nonce = nonce;
+            if let Some(hash) = prep_hash {
+                self.context.preparation_hash = Some(hash);
+                self.context.purge_mismatched_prepare_responses(hash);
+            }
+            self.context.prepare_request_invocation = prepare_request_invocation;
+            self.context.proposed_block_hash = Some(proposed_block_hash);
             self.context.prepare_request_received = true;
             self.context
                 .change_timer(self.now_ms(), self.context.prepare_request_timeout());

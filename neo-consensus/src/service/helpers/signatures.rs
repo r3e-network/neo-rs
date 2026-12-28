@@ -152,7 +152,19 @@ impl ConsensusService {
             "Sending Commit for verified proposal"
         );
 
-        let signature = self.sign_block_hash(&block_hash)?;
+        let signature =
+            if let Some((signed_hash, ref cached_sig)) = self.context.pending_commit_block_sig {
+                if signed_hash != block_hash {
+                    return Err(ConsensusError::state_error(
+                        "already signed a different block hash at this height",
+                    ));
+                }
+                cached_sig.clone()
+            } else {
+                let sig = self.sign_block_hash(&block_hash)?;
+                self.context.pending_commit_block_sig = Some((block_hash, sig.clone()));
+                sig
+            };
         let commit = CommitMessage::new(
             self.context.block_index,
             self.context.view_number,
@@ -168,6 +180,7 @@ impl ConsensusService {
         // broadcast helper derives its permit from this post-signing state.
         self.context
             .add_commit(my_index, self.context.view_number, signature)?;
+        self.context.pending_commit_block_sig = None;
         if !commit_witness.is_empty() {
             self.context
                 .commit_invocations

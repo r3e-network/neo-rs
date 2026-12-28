@@ -118,7 +118,12 @@ impl Blockchain {
         let result = if self.is_deep_catchup(context) {
             VerifyResult::UnableToVerify
         } else if task.result == VerifyResult::Succeed {
-            self.on_preverified_transaction(&task.transaction)
+            self.on_preverified_transaction_classified(
+                &task.transaction,
+                task.classified_witnesses
+                    .as_ref()
+                    .map(neo_execution::ledger::ClassifiedWitnesses::as_slice),
+            )
         } else {
             task.result
         };

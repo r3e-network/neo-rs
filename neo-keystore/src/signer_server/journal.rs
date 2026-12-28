@@ -87,12 +87,20 @@ pub struct ConsensusSlot {
 impl ConsensusSlot {
     /// Builds a slot explicitly.
     ///
-    /// `commit` slots are height-only (`view_number = 0`) because dBFT 2.0
-    /// forbids committing conflicting blocks at the same height in any view.
+    /// `commit` / `commit_block` / `commit_envelope` slots are height-only
+    /// (`view_number = 0`) because dBFT 2.0 forbids committing conflicting
+    /// blocks at the same height in any view.
     #[must_use]
     pub fn new(network_id: u32, block_height: u32, view_number: u8, phase: &str) -> Self {
         let phase = phase.to_ascii_lowercase();
-        let view_number = if phase == "commit" { 0 } else { view_number };
+        let view_number = if matches!(
+            phase.as_str(),
+            "commit" | "commit_block" | "commit_envelope"
+        ) {
+            0
+        } else {
+            view_number
+        };
         Self {
             network_id,
             block_height,
@@ -118,7 +126,14 @@ impl ConsensusSlot {
                     return None;
                 }
                 let block_height = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                let view_number = if phase == "commit" { 0 } else { bytes[4] };
+                let view_number = if matches!(
+                    phase.as_str(),
+                    "commit" | "commit_block" | "commit_envelope"
+                ) {
+                    0
+                } else {
+                    bytes[4]
+                };
                 Some(Self {
                     network_id: request.network,
                     block_height,
@@ -163,6 +178,8 @@ const CONSENSUS_ALLOWED_PHASES: &[&str] = &[
     "prepare_request",
     "prepare_response",
     "commit",
+    "commit_block",
+    "commit_envelope",
     "change_view",
     "recovery_request",
     "recovery_message",

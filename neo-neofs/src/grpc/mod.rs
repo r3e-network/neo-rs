@@ -61,6 +61,6 @@ mod membership;
 
 pub use client::{
     NeoFsClient, NeoFsContainer, NeoFsObject, SearchResultItem, get_from_pool, number_ge_filter,
-    string_eq_filter,
+    string_eq_filter, verify_object_identity_and_signature,
 };
 pub use membership::{LocalMembership, MembershipSnapshot, local_membership};

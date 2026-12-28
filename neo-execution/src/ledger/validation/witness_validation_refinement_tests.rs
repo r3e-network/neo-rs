@@ -297,7 +297,19 @@ fn test_multisig_insufficient_signatures_rejected() {
     let pub2 = Secp256r1Crypto::derive_public_key(&priv2).unwrap();
     let pub3 = Secp256r1Crypto::derive_public_key(&priv3).unwrap();
     let mut pairs = [(pub1, priv1), (pub2, priv2), (pub3, priv3)];
-    pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    pairs.sort_by(|(a, _), (b, _)| {
+        let pa = neo_cryptography::ecc::ECPoint::decode_compressed_with_curve(
+            neo_cryptography::ecc::ECCurve::Secp256r1,
+            a,
+        )
+        .unwrap();
+        let pb = neo_cryptography::ecc::ECPoint::decode_compressed_with_curve(
+            neo_cryptography::ecc::ECCurve::Secp256r1,
+            b,
+        )
+        .unwrap();
+        pa.cmp(&pb)
+    });
     let public_keys: Vec<Vec<u8>> = pairs.iter().map(|(p, _)| p.clone()).collect();
     let m = 2usize; // Require 2 signatures
     let verification_script = Helper::multi_sig_redeem_script(m, &public_keys);
@@ -535,7 +547,19 @@ fn test_multi_signature_verification_success() {
     let pub2 = Secp256r1Crypto::derive_public_key(&priv2).unwrap();
     let pub3 = Secp256r1Crypto::derive_public_key(&priv3).unwrap();
     let mut pairs = [(pub1, priv1), (pub2, priv2), (pub3, priv3)];
-    pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    pairs.sort_by(|(a, _), (b, _)| {
+        let pa = neo_cryptography::ecc::ECPoint::decode_compressed_with_curve(
+            neo_cryptography::ecc::ECCurve::Secp256r1,
+            a,
+        )
+        .unwrap();
+        let pb = neo_cryptography::ecc::ECPoint::decode_compressed_with_curve(
+            neo_cryptography::ecc::ECCurve::Secp256r1,
+            b,
+        )
+        .unwrap();
+        pa.cmp(&pb)
+    });
     let public_keys: Vec<Vec<u8>> = pairs.iter().map(|(p, _)| p.clone()).collect();
     let m = 2usize; // Required signatures
     let verification_script = Helper::multi_sig_redeem_script(m, &public_keys);

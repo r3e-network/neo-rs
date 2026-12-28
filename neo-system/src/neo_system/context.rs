@@ -283,6 +283,15 @@ impl NeoSystemContext {
         self.fast_sync_mode.load(Ordering::Relaxed)
     }
 
+    /// Returns true when header tip leads persisted height by more than 64 blocks.
+    #[must_use]
+    pub fn is_deep_catchup(&self) -> bool {
+        const CATCHUP_TX_DROP_THRESHOLD: u32 = 64;
+        self.observed_header_height()
+            .saturating_sub(self.current_block_index())
+            > CATCHUP_TX_DROP_THRESHOLD
+    }
+
     /// Enable fast sync mode for initial chain synchronization.
     pub fn enable_fast_sync_mode(&self) {
         self.fast_sync_mode.store(true, Ordering::Relaxed);
@@ -572,10 +581,17 @@ impl P2PContext for NeoSystemContext {
             .is_tx_hash_blacklisted(hash, neo_primitives::time_provider::unix_millis())
     }
 
+    fn is_deep_catchup(&self) -> bool {
+        NeoSystemContext::is_deep_catchup(self)
+    }
+
     fn precheck_transaction_ingress(
         &self,
         tx: &Transaction,
     ) -> Option<neo_primitives::VerifyResult> {
+        if self.is_deep_catchup() {
+            return Some(neo_primitives::VerifyResult::UnableToVerify);
+        }
         let now_ms = neo_primitives::time_provider::unix_millis();
         if let Some(matched) = self.tx_firewall.check_transaction(tx, now_ms) {
             self.admission_failures_total

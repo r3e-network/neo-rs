@@ -351,7 +351,7 @@ impl LocalNode {
     /// placing `InboundTcpAccepted` onto the shared `LocalNode` control mailbox.
     /// Does not consume rate-limit tokens (which are enforced on handoff).
     pub fn should_enqueue_inbound(&self, remote: &SocketAddr) -> bool {
-        if self.is_ip_banned(&remote.ip()) {
+        if self.is_ip_banned(&remote.ip()) || crate::p2p::validate_peer_endpoint(remote).is_err() {
             return false;
         }
         let config = self.config();
@@ -370,6 +370,69 @@ impl LocalNode {
                 return false;
             }
         }
+        let remote_ip = Self::normalize_ip(*remote);
+        if config.max_connections_per_address > 0 {
+            let established = self
+                .peers_by_ip
+                .read()
+                .get(&remote_ip)
+                .map_or(0, HashSet::len);
+            if established + self.pending_inbound_for_ip(remote_ip)
+                >= config.max_connections_per_address
+            {
+                return false;
+            }
+        }
+        if !remote_ip.is_loopback() && config.max_connections_per_subnet > 0 {
+            let bucket = Self::subnet_bucket(remote_ip);
+            let established: usize = self
+                .peers_by_ip
+                .read()
+                .iter()
+                .filter(|(ip, _)| Self::subnet_bucket(**ip) == bucket)
+                .map(|(_, peers)| peers.len())
+                .sum();
+            let reserved = self
+                .pending_inbound
+                .read()
+                .values()
+                .filter(|addr| Self::subnet_bucket(Self::normalize_ip(**addr)) == bucket)
+                .count();
+            if established + reserved >= config.max_connections_per_subnet {
+                return false;
+            }
+        }
         true
+    }
+}
+
+/// RAII guard that releases a pre-reserved inbound connection slot on drop
+/// unless ownership is transferred to a spawned `RemoteNode` task.
+#[derive(Debug)]
+pub struct InboundSlotGuard {
+    state: Arc<LocalNode>,
+    key: Option<String>,
+}
+
+impl InboundSlotGuard {
+    /// Wraps a slot reservation already recorded on `state` under `key`.
+    pub fn new(state: Arc<LocalNode>, key: String) -> Self {
+        Self {
+            state,
+            key: Some(key),
+        }
+    }
+
+    /// Transfers ownership of the slot reservation to the caller without releasing it.
+    pub fn disarm(&mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for InboundSlotGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.state.release_inbound_slot(&key);
+        }
     }
 }

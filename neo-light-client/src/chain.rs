@@ -16,7 +16,7 @@ use neo_primitives::consensus::required_signatures;
 use neo_primitives::{UInt160, UInt256, Verifiable};
 use neo_protocol::contract_scripts::{
     Contract, create_genesis_block, parse_multi_sig_contract_full, parse_multi_sig_invocation,
-    verify_witness_multi_signature, verify_witness_signature,
+    verify_multi_sig_signatures, verify_witness_signature,
 };
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::{Header, Witness};
@@ -283,6 +283,11 @@ impl HeaderChain {
     /// while the state validators are not named, and the witness errors of
     /// [`Self::add_header`] for a signature that does not verify.
     pub fn verify_state_root(&self, root: &StateRoot) -> Result<(), ChainError> {
+        if root.version != 0 {
+            return Err(ChainError::UnsupportedVersion {
+                actual: u32::from(root.version),
+            });
+        }
         let lowest = self.anchor.index;
         let highest = self.tip.index;
         if root.index < lowest || root.index > highest {
@@ -408,7 +413,7 @@ fn verify_witness(
         else {
             return Err(ChainError::InvalidSignature);
         };
-        return if verify_witness_multi_signature(
+        return if verify_multi_sig_signatures(
             sign_data,
             account,
             required,
@@ -426,5 +431,58 @@ fn verify_witness(
         Ok(true) => Ok(()),
         Ok(false) => Err(ChainError::InvalidSignature),
         Err(_) => Err(ChainError::UnsupportedWitness),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_cryptography::Secp256r1Crypto;
+    use neo_vm::{OpCode, ScriptBuilder};
+
+    #[test]
+    fn test_noncanon_multisig_witness() {
+        let sk1 = [0x11u8; 32];
+        let sk2 = [0x22u8; 32];
+        let pk1 = Secp256r1Crypto::derive_public_key(&sk1).unwrap();
+        let pk2 = Secp256r1Crypto::derive_public_key(&sk2).unwrap();
+        let (low_pk, low_sk, high_pk, high_sk) = if pk1 < pk2 {
+            (pk1, sk1, pk2, sk2)
+        } else {
+            (pk2, sk2, pk1, sk1)
+        };
+        // Non-minimal PUSHINT8 for m=2 and n=2, plus unsorted key order [high, low].
+        let mut script = vec![OpCode::PUSHINT8.byte(), 2];
+        script.push(OpCode::PUSHDATA1.byte());
+        script.push(33);
+        script.extend_from_slice(&high_pk);
+        script.push(OpCode::PUSHDATA1.byte());
+        script.push(33);
+        script.extend_from_slice(&low_pk);
+        script.push(OpCode::PUSHINT8.byte());
+        script.push(2);
+        script.push(OpCode::SYSCALL.byte());
+        script.extend_from_slice(&neo_protocol::contract_scripts::check_multisig_hash());
+
+        let account = UInt160::from_script(&script);
+        let msg = b"light-witness";
+        let sig_high = Secp256r1Crypto::sign(msg, &high_sk).unwrap();
+        let sig_low = Secp256r1Crypto::sign(msg, &low_sk).unwrap();
+        let mut inv = ScriptBuilder::new();
+        inv.emit_push(&sig_high);
+        inv.emit_push(&sig_low);
+        let witness = Witness::new_with_scripts(inv.to_array(), script);
+        assert!(verify_witness(&witness, &account, msg).is_ok());
+    }
+
+    #[test]
+    fn test_state_root_nonzero_version_rejected() {
+        let settings = ProtocolSettings::default_settings();
+        let chain = HeaderChain::genesis(&settings).unwrap();
+        let root = StateRoot::new(1, 0, UInt256::zero(), None);
+        assert!(matches!(
+            chain.verify_state_root(&root),
+            Err(ChainError::UnsupportedVersion { actual: 1 })
+        ));
     }
 }

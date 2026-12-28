@@ -64,11 +64,9 @@ impl NativeContract for StdLib {
                     .map_err(|e| Error::native_contract(format!("Serialize failed: {e}"))),
             ),
             "deserialize" if args.len() == 1 => {
-                let StackItem::ByteString(bytes) = &args[0] else {
-                    return None;
-                };
+                let bytes = crate::native::helpers::stack_item_to_byte_arg(&args[0])?;
                 Some(
-                    BinarySerializer::deserialize(bytes, engine.execution_limits(), None)
+                    BinarySerializer::deserialize(&bytes, engine.execution_limits(), None)
                         .map_err(|e| Error::native_contract(format!("Deserialize failed: {e}"))),
                 )
             }
@@ -81,14 +79,12 @@ impl NativeContract for StdLib {
                 .map_err(|e| Error::native_contract(format!("JSON serialization error: {e}"))),
             ),
             "jsonDeserialize" if args.len() == 1 => {
-                let StackItem::ByteString(bytes) = &args[0] else {
-                    return None;
-                };
+                let bytes = crate::native::helpers::stack_item_to_byte_arg(&args[0])?;
                 let max_items = engine.execution_limits().max_stack_size as usize;
                 let is_basilisk = engine.is_hardfork_enabled(Hardfork::HfBasilisk);
                 Some(
                     JsonSerializer::deserialize_with_max_items_for_hardfork(
-                        bytes,
+                        &bytes,
                         10,
                         max_items,
                         is_basilisk,

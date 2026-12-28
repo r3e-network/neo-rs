@@ -12,9 +12,13 @@ impl LocalNodeActor {
         local: SocketAddr,
         is_trusted: bool,
         inbound: bool,
+        reserved_peer: Option<(crate::p2p::PeerId, InboundSlotGuard)>,
     ) -> ChannelResult<()> {
         let config = self.peer.config().clone();
-        let peer_id = crate::p2p::allocate_peer_id();
+        let (peer_id, mut slot_guard) = match reserved_peer {
+            Some((id, guard)) => (id, Some(guard)),
+            None => (crate::p2p::allocate_peer_id(), None),
+        };
         let slot_key = peer_id.to_string();
 
         let version_payload = self.state.version_payload();
@@ -28,14 +32,20 @@ impl LocalNodeActor {
         // task, and remote node task are created. Connections that withhold the
         // `version` message previously consumed all of those resources without
         // counting against `max_connections` / `max_connections_per_address`.
-        if inbound && let Err(reason) = self.state.try_reserve_inbound_slot(&slot_key, remote) {
-            debug!(
-                target: "neo",
-                endpoint = %remote,
-                reason = %reason,
-                "inbound connection rejected: no connection slot available"
-            );
-            return Ok(());
+        if inbound && slot_guard.is_none() {
+            if let Err(reason) = self.state.try_reserve_inbound_slot(&slot_key, remote) {
+                debug!(
+                    target: "neo",
+                    endpoint = %remote,
+                    reason = %reason,
+                    "inbound connection rejected: no connection slot available"
+                );
+                return Ok(());
+            }
+            slot_guard = Some(InboundSlotGuard::new(
+                Arc::clone(&self.state),
+                slot_key.clone(),
+            ));
         }
 
         let connection =
@@ -60,6 +70,10 @@ impl LocalNodeActor {
         let parent = self_handle.clone();
         let peer_cancel = self.task_cancellation.child_token();
         let run_ref = peer_ref.clone();
+        // Transfer slot ownership to PeerTeardownGuard inside `remote_node.run`.
+        if let Some(ref mut guard) = slot_guard {
+            guard.disarm();
+        }
         drop(self.spawned_tasks.spawn(async move {
             remote_node
                 .run(run_ref, parent, task_manager, rx, relay_rx, peer_cancel)
@@ -259,13 +273,23 @@ impl LocalNodeActor {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, remote)) => {
-                                // Drop banned or over-cap TCP sockets immediately in the
-                                // accept loop so a SYN/connect flood cannot fill the
-                                // 65,536-slot shared LocalNode control mailbox or exhaust FDs.
-                                if !state.should_enqueue_inbound(&remote) {
+                                // Reserve a slot immediately in the accept loop so a
+                                // SYN/connect flood cannot fill the 65,536-slot shared
+                                // LocalNode control mailbox or race past per-IP/subnet caps.
+                                if state.is_ip_banned(&remote.ip())
+                                    || crate::p2p::validate_peer_endpoint(&remote).is_err()
+                                {
                                     drop(stream);
                                     continue;
                                 }
+                                let peer_id = crate::p2p::allocate_peer_id();
+                                let slot_key = peer_id.to_string();
+                                if state.try_reserve_inbound_slot(&slot_key, remote).is_err() {
+                                    drop(stream);
+                                    continue;
+                                }
+                                let slot_guard =
+                                    InboundSlotGuard::new(Arc::clone(&state), slot_key);
                                 let local = stream.local_addr().unwrap_or(endpoint);
                                 if let Err(err) = stream.set_nodelay(true) {
                                     warn!(target: "neo", endpoint = %remote, error = %err, "failed to enable TCP_NODELAY for inbound connection");
@@ -274,6 +298,7 @@ impl LocalNodeActor {
                                     stream,
                                     remote,
                                     local,
+                                    reserved_peer: Some((peer_id, slot_guard)),
                                 }) {
                                     warn!(target: "neo", error = %err, "failed to enqueue inbound connection");
                                 }

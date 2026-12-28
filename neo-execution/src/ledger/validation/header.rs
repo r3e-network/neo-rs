@@ -742,12 +742,13 @@ pub fn verify_header_batch_parallel(
         }
     }
 
-    // Phase 2: Parallel Rayon ECDSA witness verification over all structurally valid entries.
+    // Phase 2: Verify `pos = 0` first to short-circuit forged batches without
+    // burning Rayon workers on 2,000 signatures, then verify remaining entries
+    // in bounded waves of 64 with early abort on the first invalid header.
+    const VERIFY_WAVE_SIZE: usize = 64;
     let plan_count = plans.len();
-    let parallel_results: Vec<Option<bool>> = plans
-        .par_iter()
-        .enumerate()
-        .map(|(pos, plan)| match plan {
+    let eval_plan_parallel = |pos: usize, plan: &HeaderPlan| -> Option<bool> {
+        match plan {
             HeaderPlan::Fail => Some(false),
             HeaderPlan::Serial => None,
             HeaderPlan::Standard {
@@ -769,15 +770,10 @@ pub fn verify_header_batch_parallel(
                     exec_fee_factor,
                 )
             }
-        })
-        .collect();
-
-    // Phase 3: Materialize final results, falling back serially only on `None`
-    // (cold-cache first header or non-standard VM witness), stopping at first failure.
-    let mut verified = vec![false; run.len()];
-    let mut last_ok_pos: Option<usize> = None;
-    for pos in 0..plan_count {
-        let ok = match parallel_results[pos] {
+        }
+    };
+    let resolve_plan = |pos: usize, par_res: Option<bool>| -> bool {
+        match par_res {
             Some(res) => res,
             None => {
                 let prev = if pos > 0 {
@@ -847,12 +843,41 @@ pub fn verify_header_batch_parallel(
                     None => verify_header(&run[pos], settings, store_cache),
                 }
             }
-        };
-        if !ok {
-            break;
         }
-        verified[pos] = true;
-        last_ok_pos = Some(pos);
+    };
+
+    let mut verified = vec![false; run.len()];
+    let mut last_ok_pos: Option<usize> = None;
+    if plan_count > 0 {
+        if !resolve_plan(0, eval_plan_parallel(0, &plans[0])) {
+            return verified;
+        }
+        verified[0] = true;
+        last_ok_pos = Some(0);
+
+        let mut start = 1usize;
+        while start < plan_count {
+            let end = (start + VERIFY_WAVE_SIZE).min(plan_count);
+            let wave_results: Vec<Option<bool>> = plans[start..end]
+                .par_iter()
+                .enumerate()
+                .map(|(offset, plan)| eval_plan_parallel(start + offset, plan))
+                .collect();
+            let mut failed = false;
+            for (offset, res) in wave_results.into_iter().enumerate() {
+                let pos = start + offset;
+                if !resolve_plan(pos, res) {
+                    failed = true;
+                    break;
+                }
+                verified[pos] = true;
+                last_ok_pos = Some(pos);
+            }
+            if failed {
+                break;
+            }
+            start = end;
+        }
     }
 
     // Only publish verified v1 scripts into the global cache.

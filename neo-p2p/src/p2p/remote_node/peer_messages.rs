@@ -73,10 +73,10 @@ impl RemoteNode {
         &mut self,
         payload: GetBlockByIndexPayload,
     ) -> ChannelResult<()> {
-        if !self.allow_peer_query() {
+        let count = Self::normalize_request(payload.count, MAX_HEADERS_COUNT);
+        if !self.allow_peer_query_weighted(1.0 + (count as f64 / 128.0)) {
             return Ok(());
         }
-        let count = Self::normalize_request(payload.count, MAX_HEADERS_COUNT);
         let headers = self.system.headers_from_index(payload.index_start, count);
 
         if headers.is_empty() {
@@ -92,20 +92,35 @@ impl RemoteNode {
         if !self.consume_sent_command(MessageCommand::GetHeaders) {
             return;
         }
-        // Forward the last delivered header index as a peer-height hint (C#
-        // updates TaskManager from OnHeaders). The session keeps the maximum
-        // of all reports, so this cannot lower a Version/Ping height.
-        if !payload.headers.is_empty() {
-            if let Some(last) = payload.headers.last() {
-                self.update_last_block_index(last.index(), self_ref);
+        if payload.headers.is_empty() || payload.headers.len() > MAX_HEADERS_COUNT {
+            return;
+        }
+        let header_height = self
+            .system
+            .header_tip_index()
+            .unwrap_or(0)
+            .max(self.system.highest_header_index())
+            .max(self.current_local_block_index());
+        let first_index = payload.headers[0].index();
+        if first_index > header_height.saturating_add(1) {
+            return;
+        }
+        // Advance the peer-height hint only from the contiguous prefix extending
+        // from <= header_height + 1 so forged tail heights cannot poison scheduling.
+        let mut contiguous_tip = first_index;
+        for header in &payload.headers[1..] {
+            if header.index() != contiguous_tip.saturating_add(1) {
+                break;
             }
-            if let Err(err) = self.system.submit_headers(payload.headers).await {
-                warn!(target: "neo", error = %err, "failed to forward headers to blockchain");
-            }
+            contiguous_tip = header.index();
+        }
+        self.update_last_block_index(contiguous_tip, self_ref);
+        if let Err(err) = self.system.submit_headers(payload.headers).await {
+            warn!(target: "neo", error = %err, "failed to forward headers to blockchain");
+        }
 
-            if let Err(err) = self.system.task_manager().headers(self_ref.clone()) {
-                warn!(target: "neo", error = %err, "failed to notify task manager about headers");
-            }
+        if let Err(err) = self.system.task_manager().headers(self_ref.clone()) {
+            warn!(target: "neo", error = %err, "failed to notify task manager about headers");
         }
     }
 
