@@ -1,0 +1,14 @@
+[package]
+name = "neo-zk-ncsp-shard-guest"
+version = "0.1.0"
+edition = "2024"
+description = "SP1 guest rebuilding one bounded Neo N3 contract-state subtree"
+license = "MIT"
+
+[lib]
+name = "neo_zk_ncsp_shard_guest"
+
+[dependencies]
+neo-zk-guest = { path = "../../neo-zk-guest" }
+sha2 = { version = "0.10", default-features = false }
+sp1-zkvm = "6.0.1"

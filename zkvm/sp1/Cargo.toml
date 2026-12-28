@@ -1,5 +1,5 @@
 [workspace]
-members = ["guest", "host", "ncsp-guest", "ncsp-host"]
+members = ["guest", "host", "ncsp-guest", "ncsp-shard-guest", "ncsp-host"]
 resolver = "2"
 
 [patch.crates-io]

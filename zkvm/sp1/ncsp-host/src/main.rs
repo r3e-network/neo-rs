@@ -4,6 +4,8 @@
 
 #![deny(unsafe_code)]
 
+mod shards;
+
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use clap::{Args, Parser, Subcommand};
@@ -34,6 +36,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Plan, prove or verify bounded canonical subtrees of a complete NCSR stream.
+    Shards {
+        #[command(subcommand)]
+        action: shards::Command,
+    },
     /// Print the key of this compiled program to pin separately on the verifier.
     Vkey,
     /// Execute in SP1 without generating a proof.
@@ -97,6 +104,11 @@ impl Anchor {
             journal.len() == 152 && journal.starts_with(b"NCSJ\x01\0\0\0"),
             "expected the NCSJ v1 journal"
         );
+        self.check_checkpoint(journal)
+    }
+
+    fn check_checkpoint(&self, journal: &[u8]) -> Result<()> {
+        ensure!(journal.len() >= 112, "truncated checkpoint");
         let (height, root) = self
             .trusted_state_root
             .split_once(':')
@@ -155,6 +167,9 @@ fn proof_codec() -> impl Options {
 }
 
 fn run(action: Action) -> Result<Value> {
+    if let Action::Shards { action } = action {
+        return shards::run(action);
+    }
     // The local light client verifies the same proofs without initializing
     // a prover or using environment-selected backends on a receiving node.
     let started = Instant::now();
@@ -165,6 +180,7 @@ fn run(action: Action) -> Result<Value> {
     let vkey = key.bytes32();
     let mut output = json!({"scope":SCOPE,"vkey":vkey,"setup_ms":setup_ms,"verified":false});
     let (proof, expected, destination) = match action {
+        Action::Shards { .. } => unreachable!(),
         Action::Vkey => return Ok(output),
         Action::Execute { input } => {
             let (stdin, expected) = read_stdin(&input)?;
@@ -232,17 +248,22 @@ fn run(action: Action) -> Result<Value> {
     output["verified"] = json!(true);
     output["journal"] = json!(hex::encode(expected));
     if let Some(path) = destination {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        proof_codec().serialize_into(tmp.as_file_mut(), &proof)?;
-        tmp.as_file().sync_all()?;
-        output["bytes"] = json!(tmp.as_file().metadata()?.len());
-        tmp.persist_noclobber(path)?;
+        output["bytes"] = json!(write_proof(&path, &proof)?);
     }
     Ok(output)
+}
+
+fn write_proof(path: &Path, proof: &SP1ProofWithPublicValues) -> Result<u64> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    proof_codec().serialize_into(tmp.as_file_mut(), proof)?;
+    tmp.as_file().sync_all()?;
+    let bytes = tmp.as_file().metadata()?.len();
+    tmp.persist_noclobber(path)?;
+    Ok(bytes)
 }
 
 fn main() -> Result<()> {

@@ -12,18 +12,20 @@ fn main() {
         .canonicalize()
         .expect("resolve CARGO_HOME");
     println!("cargo:rerun-if-env-changed=CARGO_HOME");
-    build_program_with_args(
-        "../ncsp-guest",
-        BuildArgs {
-            ignore_rust_version: true,
-            locked: true,
-            rustflags: vec![
-                // Drop checkout-specific codegen unit names from the ELF symbol table.
-                "-Cstrip=symbols".into(),
-                format!("--remap-path-prefix={}=/neo-rs", repo.display()),
-                format!("--remap-path-prefix={}=/cargo", cargo.display()),
-            ],
-            ..Default::default()
-        },
-    );
+    for program in ["../ncsp-guest", "../ncsp-shard-guest"] {
+        build_program_with_args(
+            program,
+            BuildArgs {
+                ignore_rust_version: true,
+                locked: true,
+                rustflags: vec![
+                    // Drop checkout-specific codegen unit names from the ELF symbol table.
+                    "-Cstrip=symbols".into(),
+                    format!("--remap-path-prefix={}=/neo-rs", repo.display()),
+                    format!("--remap-path-prefix={}=/cargo", cargo.display()),
+                ],
+                ..Default::default()
+            },
+        );
+    }
 }

@@ -2023,11 +2023,23 @@ dependencies = [
  "clap",
  "hex",
  "neo-primitives",
+ "neo-zk-guest",
  "neo-zk-ncsp-guest",
+ "neo-zk-ncsp-shard-guest",
  "serde_json",
+ "sha2",
  "sp1-build",
  "sp1-sdk",
  "tempfile",
+]
+
+[[package]]
+name = "neo-zk-ncsp-shard-guest"
+version = "0.1.0"
+dependencies = [
+ "neo-zk-guest",
+ "sha2",
+ "sp1-zkvm",
 ]
 
 [[package]]
