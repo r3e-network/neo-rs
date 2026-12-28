@@ -540,6 +540,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             }
         }
 
+        crate::sync::ncsp::state_snapshot::bootstrap::refresh_root_progress(system)?;
         system
             .reanchor_runtime_caches_to_store_tip()
             .map_err(|e| anyhow::anyhow!("reanchor runtime caches after NCSP v3 import: {e}"))?;

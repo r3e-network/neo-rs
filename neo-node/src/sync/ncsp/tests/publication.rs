@@ -174,7 +174,9 @@ async fn plugin_flush_error_prevents_checkpoint_publication() {
     );
     assert_eq!(tracker.last_indexed_height(), None);
     assert!(history().is_none());
+    super::assert_live_root_indices(&dst, 0);
     assert_eq!(import_ncsp_file(&dst, &path).unwrap().final_height, 60);
+    super::assert_live_root_indices(&dst, 60);
     assert_eq!(tracker.last_indexed_height(), Some(60));
     assert_eq!(history().unwrap().height, 60);
     dst.shutdown().await.unwrap();

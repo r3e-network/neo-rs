@@ -617,6 +617,33 @@ impl StateStoreService for StateRootStore {
         self.write_lock.lock().remove(index);
     }
 
+    fn reload_after_import(&self) -> Result<(), StateServiceError> {
+        let mut staged = self.write_lock.lock();
+        if staged.physical_batch_depth != 0 {
+            return Err(StateServiceError::new(
+                "cannot reload StateRoot progress during a physical batch",
+            ));
+        }
+        // A raw restore bypasses the block hooks. Recover both heights from
+        // one fresh view before publishing either, just as on a cold open.
+        let snapshot = self
+            .store
+            .try_snapshot()
+            .map_err(|e| StateServiceError::new(format!("open imported StateRoot view: {e}")))?;
+        let cache = StoreCache::new_from_snapshot(snapshot);
+        let local = recover_progress(&cache, PREFIX_LOCAL_ROOT_INDEX, false)?;
+        let validated = recover_progress(&cache, PREFIX_VALIDATED_ROOT_INDEX, true)?;
+        // Never promote a future vote from the old chain. Unlike live block
+        // commits, rollback can move either cursor backwards or clear it.
+        *staged = StagedLocalRoots::default();
+        self.store_cache.data_cache().clear_hot_key_cache();
+        self.local_root_index
+            .store(encode_root_index(local), Ordering::Release);
+        self.validated_root_index
+            .store(encode_root_index(validated), Ordering::Release);
+        Ok(())
+    }
+
     fn local_root_index(&self) -> u64 {
         u64::from(self.local_root_index_opt().unwrap_or(0))
     }

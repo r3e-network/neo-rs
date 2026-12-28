@@ -182,6 +182,7 @@ fn restore(
         handlers.recover_from_storage()?;
         handlers.undo_ring().clear();
         system.clear_execution_caches_after_state_import();
+        crate::sync::ncsp::state_snapshot::bootstrap::refresh_root_progress(system)?;
         system
             .reanchor_runtime_caches_to_store_tip()
             .map_err(anyhow::Error::msg)?;

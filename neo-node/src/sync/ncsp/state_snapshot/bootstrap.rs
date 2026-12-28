@@ -317,6 +317,11 @@ pub(in crate::sync::ncsp) fn rollback_incomplete_ncsp_import(system: &Arc<NeoSys
         );
         return;
     }
+    if let Err(err) = refresh_root_progress(system) {
+        tracing::error!(target: "neo::ncsp", error = %err,
+            "failed to clear StateRoot progress after rollback, retaining import marker");
+        return;
+    }
     if let Err(err) = finish_import(&store, None) {
         tracing::error!(
             target: "neo::ncsp",
@@ -341,6 +346,15 @@ pub(in crate::sync::ncsp) fn rollback_incomplete_ncsp_import(system: &Arc<NeoSys
         );
     }
     let _ = system.reanchor_runtime_caches_to_store_tip();
+}
+
+/// Raw ledger writes and the StateService trie recovery both bypass the
+/// independent StateRootStore counters exposed by getstateheight.
+pub(in crate::sync::ncsp) fn refresh_root_progress(system: &NeoSystem) -> Result<()> {
+    if let Some(store) = system.state_store_typed()? {
+        store.reload_after_import()?;
+    }
+    Ok(())
 }
 
 /// Validates every cutoff manifest, record, `MaxTraceableBlocks`, `StateRoot`
@@ -578,6 +592,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         handlers.undo_ring().clear();
     }
     system.clear_execution_caches_after_state_import();
+    refresh_root_progress(system)?;
     system
         .reanchor_runtime_caches_to_store_tip()
         .map_err(|e| anyhow::anyhow!("reanchor runtime caches: {e}"))?;

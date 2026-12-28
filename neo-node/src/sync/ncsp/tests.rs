@@ -63,6 +63,18 @@ fn sign_header_witness(header: &Header, network: u32, key_pair: &KeyPair) -> Wit
     Witness::new_with_scripts(inv_sb.to_array(), ver_script)
 }
 
+fn assert_live_root_indices(system: &NeoSystem, height: u32) {
+    let view = system.try_read_snapshot().unwrap();
+    let local = neo_system::state_service::commit_handlers::read_local_root_cursor(&view).unwrap();
+    let signed = neo_system::state_service::read_validated_root_cursor(&view).unwrap();
+    assert_eq!(local, Some(height));
+    assert_eq!(
+        system.state_store_typed().unwrap().unwrap().root_indices(),
+        (local, signed),
+        "getstateheight must match the durable cursors without a restart"
+    );
+}
+
 fn make_test_system(settings: ProtocolSettings) -> Arc<NeoSystem> {
     test_system_with_history(settings, false)
 }
@@ -552,6 +564,7 @@ async fn ncsp_v3_single_store_roundtrip_keeps_traceable_ledger_and_rejects_tampe
 
     let dst = make_test_system(settings.clone());
     let summary = import_ncsp_file(&dst, &pkg).expect("import single-store v3");
+    assert_live_root_indices(&dst, 60);
     assert_eq!(summary.final_height, 60);
     assert_eq!(summary.traceable_window_start, 45);
     let actual_root = read_state_root_record(&dst.store_cache(), 60)
@@ -1538,6 +1551,7 @@ async fn ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_sta
         attach_stateful_plugins(&dst, Some(15), Some(5));
 
     let summary = import_ncsp_file(&dst, &pkg).expect("import NCSP v3");
+    assert_live_root_indices(&dst, 30);
     assert_eq!(summary.final_height, 30);
     assert_eq!(summary.epoch_roots_verified, 2);
     assert!(summary.tip_witness_verified);

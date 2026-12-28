@@ -167,6 +167,56 @@ fn precommitted_local_cursor_is_consumed_without_losing_recovery() {
 }
 
 #[test]
+fn offline_replacement_refreshes_both_cursors_or_neither_and_drops_old_votes() {
+    let fixture = fixture();
+    let live = reopen(&fixture);
+    let hash = UInt256::from([7; 32]);
+    let signed = signed_root(&fixture, HEIGHT, hash);
+    let future = signed_root(&fixture, HEIGHT + 1, UInt256::from([8; 32]));
+    assert!(live.on_new_state_root(future));
+    assert!(!live.write_lock.lock().future_roots.is_empty());
+    persist_root(&fixture.store, &StateRoot::new_current(HEIGHT, hash));
+    let mut writer = StoreCache::new(fixture.store.clone());
+    stage_progress(&writer, PREFIX_LOCAL_ROOT_INDEX, HEIGHT).unwrap();
+    crate::state_service::commit_handlers::stage_validated_state_root_record(&writer, &signed)
+        .unwrap();
+    writer.try_commit().unwrap();
+    assert_eq!(live.root_indices(), (None, None));
+    live.begin_physical_batch();
+    assert!(live.reload_after_import().is_err());
+    live.finish_physical_batch(true);
+    assert_eq!(live.root_indices(), (None, None));
+    live.reload_after_import().unwrap();
+    assert_eq!(live.root_indices(), (Some(HEIGHT), Some(HEIGHT)));
+    assert!(live.write_lock.lock().future_roots.is_empty());
+
+    // A partial or corrupt replacement must leave the old pair intact.
+    persist_root(
+        &fixture.store,
+        &StateRoot::new_current(0, UInt256::from([2; 32])),
+    );
+    let mut writer = StoreCache::new(fixture.store.clone());
+    stage_progress(&writer, PREFIX_LOCAL_ROOT_INDEX, 0).unwrap();
+    stage_progress(&writer, PREFIX_VALIDATED_ROOT_INDEX, HEIGHT + 5).unwrap();
+    writer.try_commit().unwrap();
+    assert!(live.reload_after_import().is_err());
+    assert_eq!(live.root_indices(), (Some(HEIGHT), Some(HEIGHT)));
+
+    // A rejected bootstrap can roll back all the way to unsigned genesis.
+    let mut writer = StoreCache::new(fixture.store.clone());
+    writer
+        .try_delete(progress_key(PREFIX_VALIDATED_ROOT_INDEX))
+        .unwrap();
+    writer
+        .try_delete(validated_state_root_record_key(HEIGHT))
+        .unwrap();
+    writer.try_commit().unwrap();
+    live.reload_after_import().unwrap();
+    assert_eq!(live.root_indices(), (Some(0), None));
+    assert_eq!(live.root_indices(), reopen(&fixture).root_indices());
+}
+
+#[test]
 fn rollback_discards_staged_local_root_marker() {
     let fixture = fixture();
     let state_store = StateRootStore::new(

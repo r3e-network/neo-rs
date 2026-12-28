@@ -72,6 +72,13 @@ pub trait StateStoreService: Send + Sync {
     /// Discards a staged marker when the surrounding block transaction rolls back.
     fn discard_staged_local_root(&self, index: u32);
 
+    /// Refresh cached heights after an offline replacement of the underlying
+    /// chain, before RPC or live block processing starts. Stateless readers
+    /// that always read the current database have nothing to refresh.
+    fn reload_after_import(&self) -> Result<(), super::commit_handlers::StateServiceError> {
+        Ok(())
+    }
+
     /// Get the current local root index
     fn local_root_index(&self) -> u64;
 
