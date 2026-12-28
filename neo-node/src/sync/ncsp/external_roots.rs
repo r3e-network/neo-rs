@@ -166,11 +166,37 @@ fn fetch_external_tip_anchors_blocking(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build external state-root RPC client")?;
-    let mut anchors = Vec::with_capacity(endpoints.len());
-    for endpoint in endpoints {
-        anchors.push(fetch_one_tip_anchor(&client, endpoint, height)?);
+    fetch_providers(endpoints, |endpoint| {
+        fetch_one_tip_anchor(&client, endpoint, height)
+    })
+}
+
+fn fetch_providers(
+    endpoints: &[String],
+    fetch: impl Fn(&str) -> Result<ExternalTipAnchor> + Sync,
+) -> Result<Vec<ExternalTipAnchor>> {
+    use rayon::prelude::*;
+
+    // Blocking HTTP work must not occupy the global CPU pool or the Tokio
+    // runtime. A single provider only needs the outer fetch thread.
+    const MAX_CONCURRENT_PROVIDERS: usize = 4;
+    if endpoints.len() < 2 {
+        return endpoints.iter().map(|endpoint| fetch(endpoint)).collect();
     }
-    Ok(anchors)
+    let pool = rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("ncsp-rpc-{i}"))
+        .num_threads(endpoints.len().min(MAX_CONCURRENT_PROVIDERS))
+        .build()
+        .context("start NCSP reference RPC workers")?;
+    // Collect in configuration order before propagating errors. An early
+    // success never wins over an unavailable or conflicting provider.
+    let replies: Vec<_> = pool.install(|| {
+        endpoints
+            .par_iter()
+            .map(|endpoint| fetch(endpoint))
+            .collect()
+    });
+    replies.into_iter().collect()
 }
 
 fn fetch_one_tip_anchor(
@@ -193,7 +219,8 @@ fn fetch_one_tip_anchor(
             "method": "getstateroot",
             "params": [height],
         }),
-    )?;
+    )
+    .with_context(|| format!("request getstateroot({height}) from {origin}"))?;
     let (root_hash, witness) = parse_state_root_result(&root_payload, height)
         .with_context(|| format!("parse getstateroot({height}) from {origin}"))?;
     let hash_payload = post_rpc(
@@ -205,7 +232,8 @@ fn fetch_one_tip_anchor(
             "method": "getblockhash",
             "params": [height],
         }),
-    )?;
+    )
+    .with_context(|| format!("request getblockhash({height}) from {origin}"))?;
     let block_hash = parse_block_hash_result(&hash_payload)
         .with_context(|| format!("parse getblockhash({height}) from {origin}"))?;
     Ok(ExternalTipAnchor {
@@ -242,13 +270,23 @@ fn post_rpc(client: &reqwest::blocking::Client, endpoint: &str, body: Value) -> 
     serde_json::from_slice(&bytes).context("decode NCSP reference RPC response")
 }
 
+// Provider error bodies can echo project tokens and URLs. Operators only
+// need the method, origin and numeric code to identify a failed request.
+fn check_rpc_status(payload: &Value, method: &str) -> Result<()> {
+    if let Some(error) = payload.get("error") {
+        if let Some(code) = error.get("code").and_then(Value::as_i64) {
+            bail!("{method} RPC error (code {code})");
+        }
+        bail!("{method} RPC error");
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_state_root_result(
     payload: &Value,
     height: u32,
 ) -> Result<(UInt256, Option<Witness>)> {
-    if let Some(error) = payload.get("error") {
-        bail!("getstateroot RPC error: {error}");
-    }
+    check_rpc_status(payload, "getstateroot")?;
     let result = payload
         .get("result")
         .filter(|result| !result.is_null())
@@ -286,9 +324,7 @@ pub(crate) fn parse_state_root_result(
 }
 
 fn parse_block_hash_result(payload: &Value) -> Result<UInt256> {
-    if let Some(error) = payload.get("error") {
-        bail!("getblockhash RPC error: {error}");
-    }
+    check_rpc_status(payload, "getblockhash")?;
     let hash = payload
         .get("result")
         .and_then(Value::as_str)
@@ -357,6 +393,64 @@ fn check_commitments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_providers_overlap_and_keep_input_order() {
+        use parking_lot::{Condvar, Mutex};
+
+        let endpoints = ["slow", "fast"].map(String::from);
+        let ready = Mutex::new(false);
+        let available = Condvar::new();
+        let anchors = fetch_providers(&endpoints, |endpoint| {
+            let mut signalled = ready.lock();
+            if endpoint == "fast" {
+                *signalled = true;
+                available.notify_one();
+            } else if !*signalled
+                && available
+                    .wait_for(&mut signalled, Duration::from_secs(3))
+                    .timed_out()
+            {
+                bail!("second provider could not run while the first was waiting");
+            }
+            Ok(ExternalTipAnchor {
+                endpoint: endpoint.into(),
+                root_hash: UInt256::from([3; 32]),
+                block_hash: UInt256::from([4; 32]),
+                witness: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(anchors[0].endpoint, "slow");
+        assert_eq!(anchors[1].endpoint, "fast");
+        let failed = fetch_providers(&endpoints, |endpoint| {
+            if endpoint == "fast" {
+                bail!("provider failed");
+            }
+            Ok(anchors[0].clone())
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "provider failed");
+    }
+
+    #[test]
+    fn rpc_error_diagnostics_keep_code_but_drop_provider_payloads() {
+        for error in [
+            json!({"code":-100,"message":"opaque-token","data":"opaque-token"}),
+            json!("opaque-token"),
+        ] {
+            let payload = json!({"error":error});
+            for message in [
+                parse_state_root_result(&payload, 42)
+                    .unwrap_err()
+                    .to_string(),
+                parse_block_hash_result(&payload).unwrap_err().to_string(),
+            ] {
+                assert!(message.contains("RPC error"));
+                assert!(!message.contains("opaque-token"));
+                assert_eq!(message.contains("-100"), error.is_object());
+            }
+        }
+    }
 
     #[test]
     fn each_anchor_needs_full_agreement_and_a_witness() {
