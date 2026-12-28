@@ -73,7 +73,6 @@ jobs:
         with:
           name: coq-full-evidence
           path: reports/formal/full-run
-          retention-days: 7
           if-no-files-found: error
 
   # ------------------------------------------------------------------
@@ -124,7 +123,6 @@ jobs:
         with:
           name: tlc-bounded-evidence
           path: reports/tlc
-          retention-days: 7
           if-no-files-found: error
 
   # ------------------------------------------------------------------

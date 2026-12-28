@@ -87,7 +87,6 @@ jobs:
           path: |
             benchmark-results/
             target/criterion/
-          retention-days: 30
 
       - name: Check for regressions
         if: always()

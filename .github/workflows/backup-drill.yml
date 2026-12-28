@@ -258,4 +258,3 @@ jobs:
         with:
           name: backup-drill-logs
           path: drill/*.log
-          retention-days: 7

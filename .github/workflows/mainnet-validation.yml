@@ -146,4 +146,3 @@ jobs:
           name: mainnet-state-root-differential-${{ inputs.expected_end_height }}
           path: reports/mainnet/
           if-no-files-found: error
-          retention-days: 14

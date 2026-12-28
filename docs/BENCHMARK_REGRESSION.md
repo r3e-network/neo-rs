@@ -20,8 +20,10 @@ baseline on the first commit as described below.
 The [benchmark workflow](../.github/workflows/benchmark-regression.yml)
 runs on manual dispatch. It runs the short check in a single job with a
 15-minute timeout and uploads `benchmark-results/` and `target/criterion/`
-as a 30-day artifact when available. A timeout leaves the comparison
-incomplete.
+as the `benchmark-results` artifact when available. The repository's Actions
+retention policy controls expiration. Download the artifact while it is
+available if you need it for a later comparison. A timeout leaves the
+comparison incomplete.
 
 ## Compare revisions locally
 
