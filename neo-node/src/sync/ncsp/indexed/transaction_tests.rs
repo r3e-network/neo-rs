@@ -78,7 +78,7 @@ async fn unreferenced_retained_transaction_fails_export_and_restore() {
         &input,
         &sig,
         key.public_key(),
-        None,
+        &Default::default(),
         None,
         None,
         &Default::default(),

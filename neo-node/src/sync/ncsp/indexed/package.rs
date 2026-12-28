@@ -102,7 +102,7 @@ pub(in crate::sync::ncsp) fn inspect(
     path: &Path,
     sig: &Path,
     key: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
-    expected_id: Option<&str>,
+    pins: &crate::cli::InspectPins,
     state_input: Option<&Path>,
     state_stream: Option<&Path>,
     target: &crate::cli::InspectTarget,
@@ -112,6 +112,10 @@ pub(in crate::sync::ncsp) fn inspect(
         "--state-input and --state-stream cannot be combined"
     );
     let mut package = Package::open(path, sig, key)?;
+    ensure!(
+        pins.expect_sha256.is_none_or(|pin| pin == package.digest),
+        "indexed NCSP package SHA-256 mismatch"
+    );
     let (mut audit, receiver) = receiver::check(target, &package)?;
     if state_input.is_some() {
         audit.digests.capture_state();
@@ -123,7 +127,7 @@ pub(in crate::sync::ncsp) fn inspect(
     let contents = audit
         .finish(&mut history, None)?
         .finish(&package.manifest, package.counts)?;
-    if let Some(expected) = expected_id {
+    if let Some(expected) = pins.expect_id.as_deref() {
         ensure!(
             contents.snapshot_id.eq_ignore_ascii_case(expected),
             "indexed NCSP snapshot ID mismatch"

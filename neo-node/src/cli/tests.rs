@@ -124,6 +124,22 @@ fn ncsp_inspect_applies_only_explicit_target_arguments_in_either_position() {
 }
 
 #[test]
+fn ncsp_inspect_byte_pin_does_not_require_a_receiving_role() {
+    let digest = "aB".repeat(32);
+    let args = ["ncsp", "inspect", "--package", "a.ncsp", "--expect-sha256"];
+    for value in ["", &digest[1..], &format!("0x{digest}"), &"z".repeat(64)] {
+        assert!(parse_startup_args(&[args.as_slice(), &[value]].concat()).is_err());
+    }
+    let cmd = parse_startup_args(&[args.as_slice(), &[&digest]].concat()).unwrap();
+    let Some(NcspCommand::Inspect { pins, target, .. }) = cmd.ncsp_command else {
+        panic!("expected inspect")
+    };
+    assert_eq!(pins.expect_sha256, Some([0xab; 32]));
+    assert!(pins.expect_id.is_none());
+    assert_eq!(*target, InspectTarget::default());
+}
+
+#[test]
 fn ncsp_inspect_state_outputs_are_mutually_exclusive() {
     let base = ["ncsp", "inspect", "--package", "role.ncsp"];
     let args = [base.as_slice(), &["--state-stream", "rows.ncsr"]].concat();

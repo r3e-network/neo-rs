@@ -80,6 +80,7 @@ class VerifyNcsp(unittest.TestCase):
             opts = dict(zip(args[3::2], args[4::2]))
             self.assertEqual(opts.pop("--package"), str(self.base / "archive"))
             self.assertEqual(opts.pop("--pubkey"), self.key)
+            self.assertEqual(opts.pop("--expect-sha256"), self.sha)
             if "--expect-id" in self.common:
                 self.assertEqual(opts.pop("--expect-id"), self.snapshot_id)
             if "--state-stream" in opts:

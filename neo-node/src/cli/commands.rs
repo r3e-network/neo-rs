@@ -562,6 +562,18 @@ pub(crate) enum SnapshotCommand {
     },
 }
 
+/// Independent pins for a file and its decoded contents. A physical pin
+/// does not select a network or imply trust in indexes for import.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub(crate) struct InspectPins {
+    /// Require this independently obtained logical snapshot ID.
+    #[arg(long, value_name = "SHA256")]
+    pub expect_id: Option<String>,
+    /// Require the exact signed file digest before decoding any state rows.
+    #[arg(long, value_name = "SHA256", value_parser = crate::config::parse_ncsp_package_sha256)]
+    pub expect_sha256: Option<[u8; 32]>,
+}
+
 /// Opt-in, offline deployment checks for "ncsp inspect". Do not inherit
 /// environment defaults for an otherwise target-independent inspection.
 #[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
@@ -652,9 +664,8 @@ pub(crate) enum NcspCommand {
         /// Explicit operator public key. Defaults to NEO_NCSP_ML_DSA_PUBKEY.
         #[arg(long, value_name = "HEX")]
         pubkey: Option<String>,
-        /// Require this independently obtained logical snapshot ID.
-        #[arg(long, value_name = "SHA256")]
-        expect_id: Option<String>,
+        #[command(flatten)]
+        pins: InspectPins,
         /// Write a new NCSI proof input for up to 8192 complete state rows (8 MiB).
         #[arg(long, value_name = "NEW_PATH")]
         state_input: Option<PathBuf>,

@@ -116,7 +116,7 @@ def inspect(args, work, stream):
     require(re.fullmatch(rb"[0-9a-fA-F]{3904}(?:\r?\n)?", data), "invalid operator public key file")
     key = data.decode("ascii").strip()
     command = [args.node.absolute(), "ncsp", "inspect", "--package", args.package.absolute(),
-               "--pubkey", key]
+               "--pubkey", key, "--expect-sha256", args.package_sha256]
     if args.expect_id:
         command.extend(["--expect-id", args.expect_id])
     if args.proofs:

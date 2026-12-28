@@ -495,7 +495,10 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
                 path,
                 &path.with_extension("ncsp.sig"),
                 fixture.key.public_key(),
-                expected,
+                &crate::cli::InspectPins {
+                    expect_id: expected.map(str::to_owned),
+                    ..Default::default()
+                },
                 input,
                 stream,
                 &Default::default(),
@@ -520,7 +523,7 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
         &fixture.path,
         &fixture.path.with_extension("ncsp.sig"),
         fixture.key.public_key(),
-        None,
+        &Default::default(),
         None,
         Some(&rejected),
         &target,
@@ -573,6 +576,31 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
     // still names only the exact file that the operator inspected.
     let pin =
         crate::config::parse_ncsp_package_sha256(one["package_sha256"].as_str().unwrap()).unwrap();
+    // A byte pin must reject a recompressed version of identical contents
+    // before attempting to stage an output file, even on a private chain.
+    let mut pins = crate::cli::InspectPins {
+        expect_id: Some(id.to_owned()),
+        expect_sha256: Some(pin),
+    };
+    let pinned = |path: &Path, pins: &crate::cli::InspectPins, stream: Option<&Path>| {
+        indexed::inspect(
+            path,
+            &path.with_extension("ncsp.sig"),
+            fixture.key.public_key(),
+            pins,
+            None,
+            stream,
+            &Default::default(),
+        )
+    };
+    assert_eq!(pinned(&fixture.path, &pins, None).unwrap(), one);
+    let unstaged = capture.with_file_name("not-a-dir").join("unstaged.ncsr");
+    let err = pinned(&compressed, &pins, Some(&unstaged)).unwrap_err();
+    assert!(err.to_string().contains("SHA-256"), "{err:#}");
+    assert!(!unstaged.parent().unwrap().exists());
+    pins.expect_id = Some("aa".repeat(32));
+    let err = pinned(&fixture.path, &pins, None).unwrap_err();
+    assert!(err.to_string().contains("snapshot ID"), "{err:#}");
     let (logs, tracker, _, _) = attach_stateful_plugins(&target, None, None);
     enable_reads(&target);
     let genesis = target.genesis_block();
