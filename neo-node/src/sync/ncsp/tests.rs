@@ -165,6 +165,60 @@ fn build_hybrid_chain(
 }
 
 #[tokio::test]
+async fn ncsp_v3_failed_tail_export_preserves_the_last_package() {
+    let (settings, key, address) = make_single_validator_settings();
+    let cutoff = make_test_system(settings.clone());
+    let tip = make_test_system(settings.clone());
+    let fork = make_test_system(settings.clone());
+    let genesis = cutoff.genesis_block();
+    let time = genesis.header.timestamp() + 15_000;
+    let signed = |prev, height, timestamp| {
+        let mut block = make_empty_block(prev, height, timestamp, address);
+        block.header.witness = sign_header_witness(&block.header, settings.network, &key);
+        block
+    };
+    let first = signed(genesis.hash(), 1, time);
+    let second = signed(first.hash(), 2, time + 15_000);
+    fork.persist_block(signed(genesis.hash(), 1, time + 1))
+        .unwrap();
+    cutoff.persist_block(first.clone()).unwrap();
+    tip.persist_block(first).unwrap();
+    tip.persist_block(second).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("latest.ncsp");
+    let export = |src: &NeoSystem, height| {
+        export_ncsp_v3(
+            src.store().as_ref(),
+            tip.store().as_ref(),
+            None,
+            &settings,
+            ExportNcspV3Options {
+                cutoff_height: 1,
+                tip_height: height,
+                traceable_window: None,
+                zstd_level: 3,
+                token_holder_hints: Vec::new(),
+            },
+            &out,
+        )
+    };
+    export(&cutoff, 1).expect("publish the first checkpoint");
+    let original = std::fs::read(&out).unwrap();
+    // A different cutoff is only detected while writing the final section.
+    let err = export(&fork, 2).expect_err("mismatched tail");
+    assert!(err.to_string().contains("tail hash chain broken"), "{err}");
+    assert_eq!(std::fs::read(&out).expect("prior snapshot"), original);
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    let report = export(&cutoff, 2).expect("replace with a valid checkpoint");
+    assert_eq!(report.tail_blocks, 1);
+    let mut file = std::fs::File::open(&out).unwrap();
+    let (_, manifest) = format::read_v3_manifest(&mut file).unwrap();
+    assert_eq!(manifest.tip_height, 2);
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn ncsp_v3_rejects_legacy_v1_and_v2_version_headers() {
     isolate_ncsp_trust_env();
     let (settings, signing_key, bft_addr) = make_single_validator_settings();

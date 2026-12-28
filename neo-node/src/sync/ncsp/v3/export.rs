@@ -27,7 +27,6 @@ use neo_system::state_service::commit_handlers::{
     read_state_root_record, read_validated_state_root_record,
 };
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -94,7 +93,10 @@ pub(crate) fn export_ncsp_v3(
         );
     }
 
-    let cutoff_cache = StoreCache::new_from_snapshot(cutoff_store.snapshot());
+    let cutoff_snapshot = cutoff_store
+        .try_snapshot()
+        .context("open NCSP cutoff snapshot")?;
+    let cutoff_cache = StoreCache::new_from_snapshot(cutoff_snapshot.clone());
     let tip_cache = StoreCache::new_from_snapshot(tip_store.snapshot());
     let ledger = LedgerContract::new();
 
@@ -125,7 +127,8 @@ pub(crate) fn export_ncsp_v3(
         .get_block(&tip_cache, HashOrIndex::Index(0))
         .map_err(|e| anyhow::anyhow!("read genesis from tip store: {e}"))?
         .context("missing genesis block in tip store")?;
-    if genesis.hash() != tip_genesis.hash() {
+    let genesis_hash = genesis.hash();
+    if genesis_hash != tip_genesis.hash() {
         bail!("NCSP v3 cutoff store and tip store have different genesis blocks");
     }
 
@@ -171,7 +174,7 @@ pub(crate) fn export_ncsp_v3(
     let window_start =
         anchor_window_start(opts.cutoff_height, max_traceable, opts.traceable_window)?;
     let window_prev_hash = if window_start <= 1 {
-        genesis.hash()
+        genesis_hash
     } else {
         ledger
             .get_block_hash_by_index(&cutoff_cache, window_start - 1)
@@ -202,25 +205,14 @@ pub(crate) fn export_ncsp_v3(
     };
 
     // 3. Cutoff anchor window + compact ledger records.
+    // The window is inclusive and starts at height >= 1. Genesis is separate.
+    let window_len = usize::try_from(u64::from(opts.cutoff_height - window_start) + 2)?;
     let mut window_headers = Vec::new();
     let mut window_hashes = Vec::new();
+    window_headers.try_reserve_exact(window_len)?;
+    window_hashes.try_reserve_exact(window_len)?;
     let mut window_txs = Vec::new();
-    let packed_heights = if window_start > 1 {
-        let mut heights = vec![0u32];
-        heights.extend(window_start..=opts.cutoff_height);
-        heights
-    } else {
-        (0..=opts.cutoff_height).collect()
-    };
-    for height in packed_heights {
-        let block = if height == 0 {
-            genesis.clone()
-        } else {
-            ledger
-                .get_block(&cutoff_cache, HashOrIndex::Index(height))
-                .map_err(|e| anyhow::anyhow!("read cutoff anchor block {height}: {e}"))?
-                .with_context(|| format!("missing cutoff anchor block {height}"))?
-        };
+    let mut push_anchor = |height: u32, mut block: neo_protocol::payloads::Block| -> Result<()> {
         let mut hashes = Vec::with_capacity(block.transactions.len());
         for tx in &block.transactions {
             let hash = tx
@@ -239,10 +231,22 @@ pub(crate) fn export_ncsp_v3(
             });
             hashes.push(hash);
         }
-        window_headers.push(block.header.clone());
+        // Section 5 encodes only unsigned header columns. The manifest retains
+        // the complete cutoff and tip witnesses separately.
+        block.header.witness = neo_protocol::payloads::Witness::empty();
+        window_headers.push(block.header);
         window_hashes.push(hashes);
+        Ok(())
+    };
+    push_anchor(0, genesis)?;
+    for height in window_start..=opts.cutoff_height {
+        let block = ledger
+            .get_block(&cutoff_cache, HashOrIndex::Index(height))
+            .map_err(|e| anyhow::anyhow!("read cutoff anchor block {height}: {e}"))?
+            .with_context(|| format!("missing cutoff anchor block {height}"))?;
+        push_anchor(height, block)?;
     }
-    let (historical, stubs) = collect_compact_ledger(&cutoff_cache, window_start)?;
+    let (historical, stubs) = collect_compact_ledger(cutoff_snapshot.as_ref(), window_start)?;
     let cutoff_ledger_records = historical.len() + window_txs.len() + stubs.len();
 
     // 4. Section 6 untrusted non-native token holder hints (deduplicated & sorted).
@@ -257,7 +261,7 @@ pub(crate) fn export_ncsp_v3(
     let tail_block_count = u64::from(opts.tip_height - opts.cutoff_height);
     let manifest = NcspV3Manifest {
         network_magic: settings.network,
-        genesis_hash: genesis.hash(),
+        genesis_hash,
         cutoff_height: opts.cutoff_height,
         cutoff_header: cutoff_block.header.clone(),
         cutoff_state_root,
@@ -272,9 +276,16 @@ pub(crate) fn export_ncsp_v3(
         tail_block_count,
     };
 
-    let file =
-        File::create(output_path).with_context(|| format!("create {}", output_path.display()))?;
-    let result = (|| -> Result<u64> {
+    // The tail is still being checked while frames are written. Keep the
+    // previous package available until the entire replacement is durable.
+    let parent = output_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (file, staged) = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("stage NCSP export in {}", parent.display()))?
+        .into_parts();
+    let written = (|| -> Result<u64> {
         let mut writer = BufWriter::new(file);
         let mut written = write_v3_manifest(&mut writer, &manifest, opts.zstd_level)?;
 
@@ -451,15 +462,14 @@ pub(crate) fn export_ncsp_v3(
         writer.write_all(&[TAG_EOF])?;
         written += 1;
         writer.flush()?;
+        writer.get_ref().sync_all().context("sync NCSP export")?;
         Ok(written)
-    })();
-    let written = match result {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = std::fs::remove_file(output_path);
-            return Err(err);
-        }
-    };
+    })()?;
+    staged
+        .persist(output_path)
+        .with_context(|| format!("publish NCSP export at {}", output_path.display()))?;
+    neo_primitives::durable_fs::sync_parent_directory(output_path)
+        .context("sync NCSP directory after publishing the package")?;
 
     info!(
         target: "neo::ncsp",
