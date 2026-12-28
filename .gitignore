@@ -1,6 +1,9 @@
 # Build artifacts
 /target/
 **/target/
+/dist/
+/neo-rust-node-*.tar.gz
+/backups/
 
 # Data and logs
 *.log
@@ -87,6 +90,7 @@ Thumbs.db
 # Python tooling caches
 __pycache__/
 *.pyc
+.ruff_cache/
 
 # Large test data
 /chain.*
