@@ -1,4 +1,7 @@
-//! Unit, stateful-parity, and tamper-rejection tests for `NCSP v3` (`.ncsp`).
+//! Unit, stateful parity and rejection tests for NCSP packages.
+
+#[path = "tests/indexed.rs"]
+mod indexed_cases;
 
 use super::*;
 use neo_execution::LedgerContract;
@@ -59,9 +62,13 @@ fn sign_header_witness(header: &Header, network: u32, key_pair: &KeyPair) -> Wit
 }
 
 fn make_test_system(settings: ProtocolSettings) -> Arc<NeoSystem> {
+    test_system_with_history(settings, false)
+}
+
+fn test_system_with_history(settings: ProtocolSettings, full_state: bool) -> Arc<NeoSystem> {
     let provider: Arc<dyn StoreProvider> = Arc::new(MemoryStoreProvider::new());
     let state_settings = StateServiceSettings {
-        full_state: false,
+        full_state,
         path: String::new(),
         network: settings.network,
         auto_verify: false,
@@ -1403,7 +1410,11 @@ fn seed_genesis_state_validator(sys: &Arc<NeoSystem>, signing_key: &KeyPair) {
         cache.delete(neo_storage::StorageKey::new(i32::MIN, sr0_key));
         cache.try_commit().expect("commit role");
     }
-    neo_system::state_service::snap_sync::rebuild_mpt_from_plain_state(&sys.store(), 0, false)
+    let full = sys
+        .state_commit_handlers()
+        .expect("handlers")
+        .is_full_state();
+    neo_system::state_service::snap_sync::rebuild_mpt_from_plain_state(&sys.store(), 0, full)
         .expect("rebuild genesis mpt");
     sys.state_commit_handlers()
         .expect("handlers")
