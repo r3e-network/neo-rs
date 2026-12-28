@@ -57,7 +57,7 @@ jobs:
         run: |
           bash -n scripts/backup-rocksdb.sh
           bash -n scripts/restore-backup.sh
-          python3 -B -m unittest scripts.tests.test_restore_backup
+          python3 -B -m unittest scripts.tests.test_restore_backup scripts.tests.test_mainnet_backup
           bash -n deployment/mainnet/scripts/backup.sh
       - name: Storage checkpoint tests
         run: cargo test -p neo-storage --features mdbx --lib checkpoint

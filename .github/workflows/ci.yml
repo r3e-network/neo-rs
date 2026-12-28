@@ -346,7 +346,7 @@ jobs:
         command -v pwsh
         command -v flock
         python -B -m unittest scripts.tests.test_service_restarts scripts.tests.test_role_entrypoints
-        python -B -m unittest scripts.tests.test_restore_backup scripts.test_extract_acc_range
+        python -B -m unittest scripts.tests.test_restore_backup scripts.tests.test_mainnet_backup scripts.test_extract_acc_range
 
   protocol-consistency-goldens:
     name: Protocol consistency goldens

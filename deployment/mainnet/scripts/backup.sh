@@ -114,6 +114,7 @@ backup_stores_online() {
 
 verify_backup() {
     local manifest="$BACKUP_DIR/$BACKUP_NAME/data/BACKUP_MANIFEST" stores name
+    local -a names
     log "Verifying backup layout..."
     if [[ ! -f "$manifest" ]]; then
         fail "no BACKUP_MANIFEST in the backup; it is not a restorable backup"
@@ -121,11 +122,18 @@ verify_backup() {
     if ! grep -qx 'format=neo-rs-backup/1' "$manifest"; then
         fail "$manifest is not a neo-rs backup manifest"
     fi
-    stores="$(sed -n 's/^stores=//p' "$manifest")"
-    if [[ -z "${stores//[[:space:],]/}" ]]; then
-        fail "BACKUP_MANIFEST lists no stores; backup is empty or corrupted"
-    fi
-    for name in ${stores//,/ }; do
+    stores="$(grep '^stores=' "$manifest")" || fail "BACKUP_MANIFEST lists no stores"
+    stores="${stores#stores=}"
+    # read consumes one line and drops a trailing empty field. Reject both
+    # ambiguous manifests and missing names before checking each literal path.
+    case "$stores" in
+        ""|,*|*,|*,,*|*$'\n'*) fail "BACKUP_MANIFEST has an invalid store list" ;;
+    esac
+    IFS=, read -r -a names <<< "$stores"
+    for name in "${names[@]}"; do
+        case "$name" in
+            .|..|*/*|*\\*) fail "BACKUP_MANIFEST has an invalid store name: $name" ;;
+        esac
         if [[ ! -f "$BACKUP_DIR/$BACKUP_NAME/data/$name/mdbx.dat" ]]; then
             fail "the copy of store '$name' is incomplete (missing mdbx.dat)"
         fi
