@@ -563,7 +563,9 @@ async fn ncsp_v3_single_store_roundtrip_keeps_traceable_ledger_and_rejects_tampe
     let tx10 = blocks[9].transactions[0].hash();
 
     let dst = make_test_system(settings.clone());
+    let progress = v3::progress_tests::record(&dst);
     let summary = import_ncsp_file(&dst, &pkg).expect("import single-store v3");
+    v3::progress_tests::check(&progress, &report, 17); // Genesis and H45..=60.
     assert_live_root_indices(&dst, 60);
     assert!(
         !summary.tip_witness_verified,
@@ -1554,7 +1556,9 @@ async fn ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_sta
     let (dst_logs_svc, dst_tracker_svc, dst_logs_store, dst_tracker_store) =
         attach_stateful_plugins(&dst, Some(15), Some(5));
 
+    let progress = v3::progress_tests::record(&dst);
     let summary = import_ncsp_file(&dst, &pkg).expect("import NCSP v3");
+    v3::progress_tests::check(&progress, &report, 16); // Genesis and H1..=15.
     assert_live_root_indices(&dst, 30);
     assert_eq!(summary.final_height, 30);
     assert_eq!(summary.epoch_roots_verified, 2);

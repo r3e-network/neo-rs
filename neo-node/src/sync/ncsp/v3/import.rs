@@ -45,6 +45,7 @@ use crate::sync::ncsp::state_snapshot::window_payload::CompactPayload;
 use crate::sync::ncsp::verify::{
     verify_tip_header_witness_with_prev, verify_tip_state_root_witness_with_snapshot,
 };
+use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
 use anyhow::{Context, Result, bail};
 use neo_protocol::payloads::Block;
 use neo_rpc_server::application_logs::ApplicationLogsService;
@@ -80,13 +81,37 @@ pub(crate) struct ImportNcspSummary {
 
 /// Imports a verifiable stateful `NCSP v3` package into `system`.
 pub(crate) fn import_ncsp_v3(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
-    import_downloaded_ncsp(system, path, ImportLayout::V3)
+    let progress = SyncProgress::of(system);
+    progress.begin(SyncKind::NcspV3, Phase::VerifyingSignature);
+    import_package(system, path, ImportLayout::V3, &progress)
 }
 
 pub(in crate::sync) fn import_downloaded_ncsp(
     system: &Arc<NeoSystem>,
     path: &Path,
     layout: ImportLayout,
+) -> Result<ImportNcspSummary> {
+    let progress = SyncProgress::of(system);
+    let kind = match layout {
+        ImportLayout::Mainnet15929943 => SyncKind::NcspV2,
+        ImportLayout::V3 => SyncKind::NcspV3,
+    };
+    // A normal fast sync already entered this phase when fetching the
+    // detached signature. Keep its timer, catalog target and download count.
+    if progress
+        .snapshot()
+        .is_none_or(|event| event.kind != kind || event.phase != Phase::VerifyingSignature)
+    {
+        progress.begin(kind, Phase::VerifyingSignature);
+    }
+    import_package(system, path, layout, &progress)
+}
+
+fn import_package(
+    system: &Arc<NeoSystem>,
+    path: &Path,
+    layout: ImportLayout,
+    progress: &SyncProgress,
 ) -> Result<ImportNcspSummary> {
     let started = Instant::now();
     let mut stage = started;
@@ -160,6 +185,8 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         }
     }
     finish_stage(&mut stage, "verify_package");
+    progress.target_height(manifest.tip_height);
+    progress.phase(Phase::CheckingReferences);
     let external_tip_anchors =
         fetch_matching_anchors(&manifest.tip_state_root, manifest.tip_header.hash())?;
     // An offline export may have a computed cutoff root but no stored
@@ -205,6 +232,16 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             .unwrap_or(0)
             .min(65_536),
     );
+    // The validated anchor range starts above zero. Include genesis once
+    // and both endpoints of the window. The manifest's ledger record count
+    // includes hashes, transaction rows and stubs but excludes these headers.
+    let headers = u64::from(manifest.cutoff_height - manifest.anchor_window_start) + 2;
+    let rows = manifest.total_cutoff_state_entries
+        + manifest.total_cutoff_ledger_records
+        + headers
+        + manifest.total_token_holder_hints
+        + manifest.tail_block_count;
+    progress.update(Phase::Extracting, Unit::Rows, 0, Some(rows));
     // Each section is consumed in order. The next frame may be decompressed
     // while its predecessor is being checked, before any store mutation.
     for_each_frame(reader, |frame_tag, kind, raw| {
@@ -249,6 +286,13 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             }
             other => bail!("NCSP v3 unexpected stream tag {other:#04x}"),
         }
+        // Count only the successfully consumed frame, never read-ahead.
+        let decoded = cutoff_state_entries.len() as u64
+            + payload.ledger_count() as u64
+            + payload.block_count() as u64
+            + seen_hints.len() as u64
+            + tail_blocks.len() as u64;
+        progress.update(Phase::Extracting, Unit::Rows, decoded, Some(rows));
         Ok(())
     })?;
 
@@ -309,6 +353,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     // state before returning `Err`. The sentinel is cleared only after Phase 4
     // verification and durable flush succeed.
     finish_stage(&mut stage, "decode_frames");
+    progress.phase(Phase::CheckingLedger);
     let mut anchor_blocks = payload.take_window()?;
     verify_window(&cutoff_manifest, &anchor_blocks, &settings)?;
     finish_stage(&mut stage, "verify_window");
@@ -354,6 +399,15 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         }
 
         // 5. Phase 3: Verified parallel tail replay (`cutoff_height + 1 ..= tip_height`).
+        let report_replay = |height| {
+            progress.update(
+                Phase::Replaying,
+                Unit::Blocks,
+                u64::from(height),
+                Some(u64::from(manifest.tip_height)),
+            );
+        };
+        report_replay(manifest.cutoff_height);
         let min_log_height = system
             .get_service::<ApplicationLogsService>()
             .ok()
@@ -380,9 +434,9 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         let flush_tail_batch = |batch: &mut Vec<Arc<Block>>,
                                 parallel: &mut Option<ParallelReplayCoordinator>|
          -> Result<()> {
-            if batch.is_empty() {
+            let Some(last_height) = batch.last().map(|block| block.index()) else {
                 return Ok(());
-            }
+            };
             let first_height = batch[0].index();
             if let Some(coord) = parallel.as_mut() {
                 coord.ensure_range_started(system, first_height)?;
@@ -407,6 +461,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             if let (Some(coord), Some(committed)) = (parallel.as_mut(), to_push) {
                 coord.push_committed_blocks(committed)?;
             }
+            report_replay(last_height);
             Ok(())
         };
 
@@ -448,6 +503,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
 
         finish_stage(&mut stage, "replay_tail");
         // 6. Phase 4: Final Tip Cryptographic Seal.
+        progress.phase(Phase::VerifyingState);
         let store = system.store();
         let local_tip_root = if let Some(handlers) = system.state_commit_handlers()
             && handlers.is_state_root_enabled()
@@ -552,6 +608,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     })();
 
     let import_result = import_result.and_then(|counts| {
+        progress.phase(Phase::Flushing);
         crate::sync::ncsp::history::flush_indexes(system)?;
         let history = crate::sync::ncsp::history::compact_history(
             system,

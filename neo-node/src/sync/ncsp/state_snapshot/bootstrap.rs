@@ -552,7 +552,11 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
     payload: &CompactPayload,
     external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor],
 ) -> Result<()> {
+    use crate::sync::progress::{Phase, SyncProgress};
+
     let mut stage = std::time::Instant::now();
+    let progress = SyncProgress::of(system);
+    progress.phase(Phase::VerifyingState);
     let verified_witness = preflight_validate_before_wipe(
         system,
         settings,
@@ -564,12 +568,14 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
     )?;
     restore_cutoff_witness(anchor_blocks, verified_witness);
     crate::sync::ncsp::finish_stage(&mut stage, "preflight");
+    progress.phase(Phase::RestoringState);
     prepare_import(system, false)?;
     let store = system.store();
     crate::sync::ncsp::finish_stage(&mut stage, "prepare_store");
     write_state_entries(&store, state_entries)?;
     crate::sync::ncsp::finish_stage(&mut stage, "write_state");
 
+    progress.phase(Phase::BuildingTrie);
     let full_state = system
         .state_commit_handlers()
         .is_some_and(|handlers| handlers.is_full_state());
@@ -589,6 +595,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
     }
 
     crate::sync::ncsp::finish_stage(&mut stage, "rebuild_mpt");
+    progress.phase(Phase::RestoringLedger);
     ledger::write::<STATE_BATCH, SECTION_FRAME_SOFT_BYTES>(
         &store,
         manifest,
@@ -617,6 +624,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
     if let Ok(Some(tracker)) =
         system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
     {
+        progress.phase(Phase::RestoringTokens);
         let bootstrapped = tracker
             .bootstrap_native_balances_from_import(manifest.cutoff_height, |prefix| {
                 let start = state_entries.partition_point(|(key, _)| key.as_slice() < prefix);
@@ -633,6 +641,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
         );
     }
     crate::sync::ncsp::finish_stage(&mut stage, "seed_native_balances");
+    progress.phase(Phase::Flushing);
     flush_store_durable_best_effort(&store, "durable flush after NCSP cutoff import")?;
     crate::sync::ncsp::finish_stage(&mut stage, "flush_cutoff");
     Ok(())

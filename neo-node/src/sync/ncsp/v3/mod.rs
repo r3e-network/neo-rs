@@ -17,6 +17,8 @@ pub(super) mod frame_reader;
 pub(crate) mod hints;
 mod import;
 mod options;
+#[cfg(test)]
+pub(super) mod progress_tests;
 mod tail_blocks;
 
 pub(crate) use export::export_ncsp_v3;

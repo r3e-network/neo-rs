@@ -110,6 +110,10 @@ impl CompactPayload {
         Ok(())
     }
 
+    pub(in crate::sync::ncsp) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub(in crate::sync::ncsp) fn ledger_count(&self) -> usize {
         self.historical.len() + self.window_txs.len() + self.stubs.len()
     }

@@ -9,6 +9,7 @@
 use crate::sync::ncsp::format::{
     V3_HINT_STANDARD_NEP11_DIVISIBLE, V3_HINT_STANDARD_NEP11_INDIVISIBLE, V3_HINT_STANDARD_NEP17,
 };
+use crate::sync::progress::{Phase, SyncProgress};
 use anyhow::{Result, bail};
 use neo_execution::native::contract_management::ContractManagement;
 use neo_execution::native::{GasToken, NeoToken, PolicyContract};
@@ -528,6 +529,7 @@ pub(crate) fn verify_and_seed_token_hints_at_cutoff(
     let Ok(Some(tracker)) = system.get_service::<TokensTrackerService>() else {
         return Ok(VerifiedTokenHintsReport::default());
     };
+    SyncProgress::of(system).phase(Phase::RestoringTokens);
     if hints.is_empty() {
         tracker
             .write_verified_ncsp_cutoff_balances(
