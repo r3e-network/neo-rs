@@ -115,7 +115,10 @@ def package(tag, target, bin_dir, legacy):
     with tempfile.TemporaryDirectory(dir=dist) as work:
         archive = Path(work) / (name + (".zip" if windows else ".tar.gz"))
         if windows:
-            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as out:
+            # Clamp only out-of-range ZIP metadata, e.g. epoch-dated source tarballs.
+            with zipfile.ZipFile(
+                archive, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False
+            ) as out:
                 for relative, source in entries.items():
                     out.write(source, f"{name}/{relative}")
         else:

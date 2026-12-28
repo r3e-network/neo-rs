@@ -165,7 +165,7 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_native_readme_selection_does_not_depend_on_sp1(self):
         self.check_native_package(with_verifier=False, native_readme=True)
 
-    def test_windows_zip_uses_portable_paths(self):
+    def test_windows_zip_uses_portable_paths_and_accepts_epoch_sources(self):
         self.check_native_package(with_verifier=True, native_readme=True, windows=True)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("make"), "needs POSIX make")
@@ -277,6 +277,9 @@ class ReleaseWorkflow(unittest.TestCase):
         path.parent.mkdir(exist_ok=True)
         (path.parent / "stale.conf").write_bytes(b"old private configuration")
         (self.root / "config/extra.toml").write_text("private configuration")
+        if windows:
+            # Reproducible source archives may reset all file times to the Unix epoch.
+            os.utime(self.root / "LICENSE", (0, 0))
         if via_make:
             shutil.copyfile(src / "Makefile", self.root / "Makefile")
             # A previous local build must not be packaged when Cargo writes elsewhere.
@@ -320,6 +323,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn(filename, (path.name, "*" + path.name))
         if windows:
             with zipfile.ZipFile(path) as z:
+                self.assertEqual(z.getinfo(f"{pkg}/LICENSE").date_time, (1980, 1, 1, 0, 0, 0))
                 self.assertFalse(any("\\" in name for name in z.namelist()))
                 files = {k: z.read(k) for k in z.namelist() if not k.endswith("/")}
         else:
