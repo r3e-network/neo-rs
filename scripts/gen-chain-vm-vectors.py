@@ -9,9 +9,8 @@ contract calls, multi-sig checks), which no hand-written boundary probe covers.
 
 Source
 ------
-``neo-core/tests/protocol_compliance/test_vectors/mainnet_blocks.json`` -- 27 real
-blocks captured from a live node, covering every hardfork activation height
-(Aspidochelone .. Gorgon) plus a 512-transaction deep-merkle block.
+Run scripts/generate-block-test-vectors.py to capture MainNet blocks into
+``target/vectors/mainnet_blocks.json``, or select an existing capture with --blocks.
 
 What is extracted
 -----------------
@@ -34,7 +33,7 @@ so the same two runners consume it unchanged.
 
 Usage
 -----
-    python scripts/gen-chain-vm-vectors.py [--out vectors/vm/chain-vectors.json]
+    python scripts/gen-chain-vm-vectors.py [--blocks PATH] [--out PATH]
 """
 
 from __future__ import annotations
@@ -45,10 +44,7 @@ import pathlib
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-BLOCKS = (
-    REPO
-    / "neo-core/tests/protocol_compliance/test_vectors/mainnet_blocks.json"
-)
+BLOCKS = REPO / "target" / "vectors" / "mainnet_blocks.json"
 DEFAULT_OUT = REPO / "vectors/vm/chain-vectors.json"
 
 
@@ -195,7 +191,7 @@ def skip_attrs(r: Reader) -> None:
     """Skip Neo N3 transaction attributes by their typed wire payload.
 
     Attributes are *not* generic varbytes.  This mirrors
-    ``TransactionAttribute::deserialize_from`` in neo-core.
+    the wire layout in neo-protocol/src/payloads/transaction_attribute.rs.
     """
     for _ in range(r.varint()):
         attr_type = r.u8()
@@ -221,7 +217,7 @@ def skip_attrs(r: Reader) -> None:
 def skip_header_prefix(r: Reader) -> None:
     """The part of the header before the witness list.
 
-    Layout (matches ``neo-core/src/ledger/block_header.rs``):
+    Layout (matches ``neo-protocol/src/header_wire.rs``):
     version:u32, prev:32, merkle:32, timestamp:u64, nonce:u64, index:u32,
     primary_index:u8, next_consensus:20.
 
@@ -291,10 +287,13 @@ def hexs(b: bytes) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--blocks", type=pathlib.Path, default=BLOCKS)
     ap.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
     args = ap.parse_args()
 
-    data = json.loads(BLOCKS.read_text(encoding="utf-8"))
+    if not args.blocks.is_file():
+        ap.error("missing --blocks input; run scripts/generate-block-test-vectors.py first")
+    data = json.loads(args.blocks.read_text(encoding="utf-8"))
     vectors: list[dict] = []
     seen: set[str] = set()
     stats = {"blocks": 0, "tx_witnesses": 0, "header_witnesses": 0, "empty": 0}
@@ -334,9 +333,16 @@ def main() -> int:
                     }
                 )
 
+    if not vectors:
+        print("No nonempty scripts. Output left unchanged.", file=sys.stderr)
+        return 1
+    try:
+        source = args.blocks.resolve().relative_to(REPO).as_posix()
+    except ValueError:
+        source = args.blocks.name
     out = {
         "generated_by": "scripts/gen-chain-vm-vectors.py",
-        "source": str(BLOCKS.relative_to(REPO)).replace("\\", "/"),
+        "source": source,
         "network": data.get("network"),
         "chain_tip": data.get("chain_tip"),
         "stats": stats,

@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 """Generate real MainNet block test vectors from a live Neo N3 node.
 
-The repository previously shipped placeholder vectors (an all-zero
-``mainnet_block_1000.hex`` and an empty ``mainnet_block_vectors()``), which
-meant block serialisation/hashing was never checked against real chain data.
-This script pulls genuine blocks over JSON-RPC and writes them to
-
-    neo-core/tests/protocol_compliance/test_vectors/mainnet_blocks.json
+This script captures MainNet blocks over JSON-RPC for gen-chain-vm-vectors.py.
+The default intermediate file is target/vectors/mainnet_blocks.json.
 
 Each vector carries the exact bytes the C# node produced, plus the fields a
 Rust implementation must reproduce: hash, size, merkle root, timestamp and
@@ -32,16 +28,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_URL = "http://seed1.neo.org:10332"
-DEFAULT_OUT = (
-    REPO_ROOT
-    / "neo-core"
-    / "tests"
-    / "protocol_compliance"
-    / "test_vectors"
-    / "mainnet_blocks.json"
-)
+DEFAULT_OUT = REPO_ROOT / "target" / "vectors" / "mainnet_blocks.json"
 
-# Hardfork activation heights on MainNet (verified via getversion, Neo 3.10.1).
+# Match the MainNet preset in neo-protocol/src/config.rs.
 HARDFORKS = {
     "Aspidochelone": 1_730_000,
     "Basilisk": 4_120_000,
@@ -50,6 +39,7 @@ HARDFORKS = {
     "Echidna": 7_300_000,
     "Faun": 8_800_000,
     "Gorgon": 12_020_000,
+    "Huyao": 15_990_000,
 }
 
 # Hard cap so a pathological block cannot bloat the checked-in fixture.
@@ -67,8 +57,8 @@ TX_BEARING_BLOCKS = [
     (2_335_784, "Aspidochelone era, 2 transactions"),
     (3_970_760, "Aspidochelone era, 2 transactions"),
     (4_554_680, "Basilisk era, 512 transactions - deep merkle tree"),
-    (6_131_264, "Echidna era, 3 transactions"),
-    (6_773_576, "Echidna era, 3 transactions"),
+    (6_131_264, "Domovoi era, 3 transactions"),
+    (6_773_576, "Domovoi era, 3 transactions"),
     (8_583_728, "Echidna era, 2 transactions"),
     (10_744_232, "Faun era, 1 large transaction"),
     (12_145_640, "Gorgon era, 1 transaction"),
@@ -96,11 +86,13 @@ def rpc(url: str, method: str, params: list):
 def fetch_block(url: str, height: int):
     """Return a vector for `height`, or None if it is unusable."""
     raw = rpc(url, "getblock", [height, 0])  # base64-encoded block bytes
-    data = base64.b64decode(raw)
+    data = base64.b64decode(raw, validate=True)
     if len(data) > MAX_BLOCK_BYTES:
         print(f"  skip {height}: {len(data)} bytes exceeds cap")
         return None
     meta = rpc(url, "getblock", [height, 1])
+    if len(data) != meta["size"] or len(data) < 109 or int.from_bytes(data[84:88], "little") != height:
+        raise ValueError("block size or height does not match the request")
     tx = meta.get("tx", [])
     return {
         "height": height,
@@ -155,6 +147,8 @@ def main() -> int:
 
     version = rpc(args.url, "getversion", [])
     net = version["protocol"]["network"]
+    if net != 860833102:
+        parser.error("the selected RPC endpoint must serve MainNet")
     agent = version["useragent"]
     tip = rpc(args.url, "getblockcount", []) - 1
     print(f"source    : {args.url}  ({agent})")
@@ -188,6 +182,9 @@ def main() -> int:
             f"hash={vec['hash'][:18]}...  {note}"
         )
 
+    if not vectors:
+        print("No usable blocks. Output left unchanged.", file=sys.stderr)
+        return 1
     vectors.sort(key=lambda v: v["height"])
     payload = {
         "network": "mainnet",

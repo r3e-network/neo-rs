@@ -3,10 +3,7 @@
 
 These vectors require a *hosted* ApplicationEngine (syscalls + native-contract
 initialization), unlike vectors/vm/diff-vectors.json which runs on a bare
-engine. They are consumed by BOTH:
-
-  - Rust  : neo-core/examples/vm_syscall_runner.rs
-  - C#    : tools/csharp-app-runner (Neo 3.10.1)
+engine. The hosted C# runner lives in tools/csharp-app-runner.
 
 Design rules
 ------------
@@ -50,9 +47,7 @@ VALID_PUBKEY = bytes.fromhex("024b817ef37f2fc3d4a33fe36687e592d9f30fe24b3e28187d
 ZERO_SIG = bytes(64)
 
 # Canonical mainnet native-contract hashes, shared verbatim by the C# reference
-# (Neo 3.10.1) and the neo-rs native registry. Verified in
-# `neo-core/tests/native_contract_tests.rs` (NeoToken id=-5) and the repo's
-# offline comparison scripts. Both engines route System.Contract.Call to the
+# (Neo 3.10.1) and the neo-rs native registry. Both engines route System.Contract.Call to the
 # same native contract when handed these bytes, so we embed the same bytes in
 # every vector consumed by both runners.
 NEO_HASH = bytes.fromhex("ef4073a0f2b305a38ec4050e4d3d28bc40ea63f5")

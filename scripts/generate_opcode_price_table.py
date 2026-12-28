@@ -1,35 +1,20 @@
+"""Print a NeoVM price table from C# prices and the local Rust opcode map."""
+
 import re
-import json
-import subprocess
+import urllib.request
 from pathlib import Path
 
-metadata = json.loads(
-    subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True)
-)
-neo_vm_rs = next(
-    package for package in metadata["packages"] if package["name"] == "neo-vm-rs"
-)
-opcode_path = Path(neo_vm_rs["manifest_path"]).parent / "src" / "vm" / "opcode.rs"
-
-with opcode_path.open("r") as f:
-    rust_code = f.read()
-
-opcode_values = {}
-for line in rust_code.split('\n'):
-    line = line.strip()
-    if '=' in line and ',' in line and '0x' in line:
-        parts = line.split('=')
-        name = parts[0].strip()
-        val_str = parts[1].split(',')[0].strip()
-        try:
-            val = int(val_str, 16)
-            opcode_values[name] = val
-        except ValueError:
-            pass
-
-import urllib.request
+opcode_path = Path(__file__).resolve().parents[1] / "neo-vm/src/vm/opcode.rs"
+rust_code = opcode_path.read_text(encoding="utf-8")
+opcode_values = {
+    name: int(value, 16)
+    for name, value in re.findall(r"^\s*([A-Z][A-Z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+)\s*,", rust_code, re.M)
+}
+if not opcode_values:
+    raise SystemExit(f"no opcodes parsed from {opcode_path}")
 url = "https://raw.githubusercontent.com/neo-project/neo/master/src/Neo/SmartContract/ApplicationEngine.OpCodePrices.cs"
-csharp_code = urllib.request.urlopen(url).read().decode('utf-8')
+with urllib.request.urlopen(url, timeout=30) as response:
+    csharp_code = response.read().decode('utf-8')
 
 prices = [0] * 256
 for line in csharp_code.split('\n'):
@@ -49,6 +34,9 @@ for line in csharp_code.split('\n'):
                 prices[opcode_values[name]] = val
             else:
                 print(f"// Warning: {name} not found in Rust opcodes")
+
+if not any(prices):
+    raise SystemExit("no nonzero prices matched the local opcode map")
 
 out = "        "
 for i in range(256):

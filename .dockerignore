@@ -35,6 +35,21 @@ neo-*/*
 !neo-keystore/proto
 !neo-neofs/proto
 
+# Cargo checks explicitly declared test and bench targets even in a node-only
+# release build. Keep just those target files from these directories.
+!neo-primitives/benches
+!neo-cryptography/benches
+!neo-cryptography/tests
+!neo-keystore/tests
+neo-*/benches/*
+neo-*/tests/*
+!neo-primitives/benches/serialization.rs
+!neo-cryptography/benches/crypto_ops.rs
+!neo-cryptography/tests/bloom_filter_tests.rs
+!neo-cryptography/tests/murmur_tests.rs
+!neo-keystore/tests/signer_e2e_mtls.rs
+!neo-keystore/tests/tee_sealing_fail_closed.rs
+
 # Cargo also resolves these members and their declared targets for a locked
 # build of neo-node. Exclude unrelated tools, reports and local binaries.
 !tests

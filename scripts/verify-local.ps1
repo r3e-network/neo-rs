@@ -1,10 +1,9 @@
 <#
 .SYNOPSIS
-Runs on the developer's machine the checks that CI does not run any more.
+Runs selected local verification lanes.
 
 .DESCRIPTION
-CI (.github/workflows/ci.yml) is the quick gate: seven jobs, each finished
-within fifteen minutes or failed. Everything slower lives here.
+The Bash script exposes the same lanes. CI also calls the offline lane directly.
 
 A lane whose tool this machine lacks is reported as skipped, never as passed.
 The exit code is 1 when a lane failed.
@@ -14,14 +13,14 @@ The exit code is 1 when a lane failed.
   test      workspace tests and doctests (nextest when it is installed)
   offline   MainNet import, sampling, comparison and recovery tests without RPC
   parity    offline tests, then protocol surface and preset checks against the C# node
-  deny      licence, ban and source policy (advisories are reported, as in CI)
+  deny      enforce licence, ban, source and advisory policy
   stable    workspace check with the latest stable toolchain
-  features  every optional feature set of the node and its crates
+  features  selected optional feature sets of the node and its crates
   runtime   tests behind a feature: state verifier, consensus, RPC server, validator
-  full      the node with every feature: check and test
+  full      check and test the node's full feature profile
   backup    checkpoint tests of the storage layer and the in-process drill
   roles     private 1/4/7-validator networks, operating roles, web and explorer
-  miri      the interpreted tests of neo-primitives and neo-json
+  miri      the interpreted tests of neo-primitives
   coverage  line and region coverage of the workspace (target/coverage/lcov.info)
   bench     the benchmark regression gate (about ten minutes, needs bash)
   fuzz      a minute of libFuzzer per target (Linux and macOS only)
@@ -30,7 +29,7 @@ The exit code is 1 when a lane failed.
 
 .EXAMPLE
 scripts/verify-local.ps1
-The quick gate, the same commands as CI.
+The local quick gate.
 
 .EXAMPLE
 scripts/verify-local.ps1 miri coverage
@@ -127,7 +126,6 @@ $featureSets = @(
     'neo-node --all-targets --no-default-features --features hsm-pkcs11'
     'neo-node --all-targets --no-default-features --features full'
     'neo-node --all-targets --no-default-features --features full,tee-sgx,hsm-ledger,hsm-pkcs11'
-    'neo-rpc-client --all-targets --no-default-features'
     'neo-rpc-server --all-targets --no-default-features'
     'neo-system --all-targets --no-default-features --features state-verifier'
     'neo-system --all-targets --no-default-features --features full'
@@ -150,6 +148,7 @@ $miriEnvironment = @{
 function Invoke-OfflineVerification {
     if (-not $python) { Skip 'python is not installed' }
     Run $python -B -m unittest discover -s scripts/tests -p 'test_mainnet_*.py'
+    Run $python -B -m unittest scripts/tests/test_script_layout.py scripts/tests/test_validate_state_roots.py scripts/tests/test_audit_entrypoints.py scripts/tests/test_operator_entrypoints.py
     Run $python -B -m unittest scripts/tests/test_download_reference_roots.py scripts/tests/test_compare_offline_runs.py scripts/tests/test_compare_state_roots.py scripts/tests/test_verify_protocol_consistency.py scripts/tests/test_parity_runners.py scripts/tests/test_reconcile_vector_report.py
     Run $python -B -m unittest discover -s tools/parity-oracle -p 'test_*.py'
 }
@@ -216,7 +215,7 @@ $checks = [ordered]@{
         if (-not $rustup) { Skip 'rustup is not installed' }
         & $rustup run nightly cargo miri --version 2>$null
         if ($LASTEXITCODE -ne 0) { Skip 'cargo-miri is not installed for nightly (rustup component add miri --toolchain nightly)' }
-        With-Env $miriEnvironment { Run $rustup run nightly cargo miri test -p neo-primitives -p neo-json }
+        With-Env $miriEnvironment { Run $rustup run nightly cargo miri test -p neo-primitives }
     }
     coverage = {
         if (-not (Has 'cargo-llvm-cov')) { Skip 'cargo-llvm-cov is not installed' }
@@ -257,7 +256,7 @@ $checks = [ordered]@{
 
 if (-not $Lanes) {
     $Lanes = $quick
-    Write-Host "No lane named: the quick gate, as CI runs it. 'all' runs every lane."
+    Write-Host "No lane named: running the quick gate. 'all' runs every lane."
 }
 if ($Lanes -contains 'all') { $Lanes = $every }
 $unknown = @($Lanes | Where-Object { -not $checks.Contains($_) })

@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Runs on the developer's machine the checks that CI does not run any more.
+# Local verification lanes. CI also calls the offline lane directly.
 #
-# CI (.github/workflows/ci.yml) is the quick gate: seven jobs, each finished
-# within fifteen minutes or failed. Everything slower lives here.
-#
-#   scripts/verify-local.sh                 the quick gate, the same commands
+#   scripts/verify-local.sh                 the quick gate
 #   scripts/verify-local.sh miri coverage   the named lanes
 #   scripts/verify-local.sh all             every lane this machine can run
 #
@@ -16,14 +13,14 @@
 #   test      workspace tests and doctests (nextest when it is installed)
 #   offline   MainNet import, sampling, comparison and recovery tests without RPC
 #   parity    offline tests, then protocol surface and preset checks against the C# node
-#   deny      licence, ban and source policy (advisories are reported, as in CI)
+#   deny      enforce licence, ban, source and advisory policy
 #   stable    workspace check with the latest stable toolchain
-#   features  every optional feature set of the node and its crates
+#   features  selected optional feature sets of the node and its crates
 #   runtime   tests behind a feature: state verifier, consensus, RPC server, validator
-#   full      the node with every feature: check and test
+#   full      check and test the node's full feature profile
 #   backup    checkpoint tests of the storage layer and the in-process drill
 #   roles     private 1/4/7-validator networks, operating roles, web and explorer
-#   miri      the interpreted tests of neo-primitives and neo-json
+#   miri      the interpreted tests of neo-primitives
 #   coverage  line and region coverage of the workspace (target/coverage/lcov.info)
 #   bench     the benchmark regression gate (about ten minutes)
 #   fuzz      a minute of libFuzzer per target (Linux and macOS only)
@@ -81,6 +78,7 @@ lane_test() {
 
 lane_offline() {
   python -B -m unittest discover -s scripts/tests -p 'test_mainnet_*.py' &&
+    python -B -m unittest scripts/tests/test_script_layout.py scripts/tests/test_validate_state_roots.py scripts/tests/test_audit_entrypoints.py scripts/tests/test_operator_entrypoints.py &&
     python -B -m unittest scripts/tests/test_download_reference_roots.py scripts/tests/test_compare_offline_runs.py scripts/tests/test_compare_state_roots.py scripts/tests/test_verify_protocol_consistency.py scripts/tests/test_parity_runners.py scripts/tests/test_reconcile_vector_report.py &&
     python -B -m unittest discover -s tools/parity-oracle -p 'test_*.py'
 }
@@ -98,9 +96,7 @@ lane_parity() {
 lane_deny() {
   need cargo-deny
   run cargo deny check licenses bans sources || return
-  # Soft on purpose, as in CI: four advisories are open on the rustls 0.21
-  # stack of neo-rpc. The list is in the `deny` job of ci.yml.
-  run cargo deny check advisories || echo "advisories are open: see the deny job in .github/workflows/ci.yml"
+  run cargo deny check advisories
 }
 
 lane_stable() {
@@ -118,7 +114,6 @@ lane_features() {
     "neo-node --all-targets --no-default-features --features hsm-pkcs11" \
     "neo-node --all-targets --no-default-features --features full" \
     "neo-node --all-targets --no-default-features --features full,tee-sgx,hsm-ledger,hsm-pkcs11" \
-    "neo-rpc-client --all-targets --no-default-features" \
     "neo-rpc-server --all-targets --no-default-features" \
     "neo-system --all-targets --no-default-features --features state-verifier" \
     "neo-system --all-targets --no-default-features --features full" \
@@ -163,7 +158,7 @@ lane_miri() {
   # proptest switches are named in MIRIFLAGS as well.
   run PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 PROPTEST_CASES=16 \
     MIRIFLAGS="-Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE -Zmiri-env-forward=PROPTEST_CASES" \
-    rustup run nightly cargo miri test -p neo-primitives -p neo-json
+    rustup run nightly cargo miri test -p neo-primitives
 }
 
 lane_coverage() {
@@ -176,7 +171,7 @@ lane_coverage() {
 lane_bench() {
   # Two passes over the gated subset, so a number has something to be
   # compared with.
-  run scripts/bench-regression.sh --gate --threshold 20
+  run bash scripts/bench-regression.sh --gate --threshold 20
 }
 
 lane_fuzz() {
@@ -194,7 +189,7 @@ lane_fuzz() {
 
 lane_formal() {
   need coqc
-  run python formal/ci/check_coq.py --all --output reports/formal/local
+  python formal/ci/check_coq.py --all --output reports/formal/local
 }
 
 lane_release() {
@@ -220,7 +215,7 @@ run_lane() {
 
 if [[ $# -eq 0 ]]; then
   set -- "${QUICK[@]}"
-  echo "No lane named: the quick gate, as CI runs it. 'all' runs every lane."
+  echo "No lane named: running the quick gate. 'all' runs every lane."
 fi
 
 for lane in "$@"; do

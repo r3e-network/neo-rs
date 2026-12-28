@@ -100,9 +100,8 @@ log_error() {
 # automatically, since the manifests are parsed rather than a name list being
 # hard-coded) while skipping harnesses that cannot accept criterion's flags.
 #
-# The package is always emitted next to the bench name: `serialization` exists
-# in both `neo-core` and `neo-io`, so a bare `--bench serialization` would
-# select several packages and make the "which targets ran" question unanswerable.
+# Pair each bench name with its package so names shared across crates stay
+# unambiguous.
 #
 # `harness` is not exposed by `cargo metadata`, hence the manifest parse.
 # Targets whose `required-features` are not satisfied by the package's default
