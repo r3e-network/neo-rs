@@ -86,6 +86,7 @@ pub(super) fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> 
     }
 }
 
+#[cfg(any(feature = "mdbx", test))]
 pub(super) fn rebuild_mpt_for_store(
     store: &Arc<dyn neo_storage::persistence::Store>,
     explicit_height: Option<u32>,

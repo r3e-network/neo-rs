@@ -1,23 +1,21 @@
 //! Read-only store open and early CLI maintenance commands.
 
 #[cfg(feature = "mdbx")]
-use super::offline::prune_storage_history;
-use super::offline::rebuild_mpt_for_store;
+use super::offline::{prune_storage_history, rebuild_mpt_for_store};
 use super::*;
 #[cfg(any(feature = "full", feature = "mdbx"))]
 use crate::sync::progress::{Phase, SyncProgress};
 
-#[cfg(any(feature = "full", feature = "mdbx"))]
 pub(super) fn open_read_only_store(
     path: &str,
 ) -> Result<Arc<dyn neo_storage::persistence::store::Store>> {
-    let cfg = StorageConfig {
-        path: path.into(),
-        read_only: true,
-        ..Default::default()
-    };
     #[cfg(feature = "mdbx")]
     {
+        let cfg = StorageConfig {
+            path: path.into(),
+            read_only: true,
+            ..Default::default()
+        };
         let p = neo_storage::persistence::providers::mdbx::MdbxStoreProvider::new(
             neo_storage::persistence::providers::mdbx::MdbxConfig::from_storage_config(cfg),
         );
@@ -25,14 +23,12 @@ pub(super) fn open_read_only_store(
     }
     #[cfg(not(feature = "mdbx"))]
     {
-        let _ = cfg;
         anyhow::bail!("persistent store at '{path}' requires a build with the 'mdbx' feature")
     }
 }
 
 pub(super) fn handle_early_cli_checks(
     cli: &NodeCli,
-    #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
     node_config: &NodeConfig,
     backend_name: Option<&str>,
     storage_path: Option<&str>,
@@ -445,12 +441,10 @@ pub(super) fn handle_early_cli_checks(
         }
     }
 
-    #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
     if let Some(out_path) = &cli.export_ncsp {
-        #[cfg(not(any(feature = "full", feature = "mdbx")))]
-        anyhow::bail!("--export-ncsp requires a build with 'full' or 'mdbx' storage support");
-        #[cfg(any(feature = "full", feature = "mdbx"))]
-        {
+        // Keep both store-independent exporters type-checked in memory-only
+        // builds. Only opening the CLI's persistent source requires MDBX.
+        if cfg!(feature = "mdbx") {
             let Some(path) = storage_path else {
                 anyhow::bail!(
                     "--export-ncsp requires a storage path (--storage or [storage.path])"
@@ -537,8 +531,10 @@ pub(super) fn handle_early_cli_checks(
                 report.elapsed_secs,
                 out_path.display()
             );
-            return Ok(true);
+        } else {
+            anyhow::bail!("--export-ncsp requires a build with 'full' or 'mdbx' storage support");
         }
+        return Ok(true);
     }
 
     #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
