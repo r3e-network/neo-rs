@@ -15,6 +15,10 @@ use neo_storage::persistence::store_snapshot::with_exclusive_snapshot;
 use neo_system::state_service::{StateRoot, commit_handlers::stage_validated_state_root_record};
 use std::time::Instant;
 
+#[cfg(test)]
+#[path = "transaction_tests.rs"]
+mod transaction_tests;
+
 pub(in crate::sync) fn import(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
     // Never implicitly authorize the published state-snapshot key to attest
     // to transaction receipts and transfer indexes.
@@ -106,6 +110,7 @@ fn restore(
         let mut history = manifest.history.clone();
         let primary = &target.primary;
         let view = primary.try_snapshot()?;
+        let retained_bodies = audit.retained_bodies;
         let contents = audit
             .finish(&mut history, target.full.then_some(view.as_ref()))?
             .finish(&manifest, package.counts)?;
@@ -115,6 +120,7 @@ fn restore(
         ));
         let cache = StoreCache::new_from_snapshot(view);
         let tip = chain::check(&cache, system.settings(), &manifest, target.logs.as_deref())?;
+        tip.check_body_count(retained_bodies)?;
         let root_hash = history.state_root.parse()?;
         let mut witness = tip.witness.clone();
         for anchor in anchors {

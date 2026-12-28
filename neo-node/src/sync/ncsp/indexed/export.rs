@@ -192,6 +192,7 @@ pub(super) fn export_stores(
             );
             buffer.flush()?;
         }
+        tip.check_body_count(audit.retained_bodies)?;
         let contents = audit
             .finish(&mut manifest.history.clone(), Some(snapshot.as_ref()))?
             .finish(&manifest, counts)?;

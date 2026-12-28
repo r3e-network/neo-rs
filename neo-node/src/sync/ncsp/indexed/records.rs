@@ -62,6 +62,7 @@ pub(super) struct Audit {
     before_huyao: bool,
     blocks: u64,
     block_indexes: u64,
+    pub(super) retained_bodies: u64,
     receipts: u64,
     tx_receipts: u64,
     archive: archive::Coverage,
@@ -141,6 +142,14 @@ impl Audit {
                                         tx.try_transaction_hash()?.as_ref() == suffix,
                                         "NCSP transaction key mismatch"
                                     );
+                                    // A compact store can still retain old full bodies.
+                                    // Only genesis and the declared window have blocks
+                                    // whose transaction references can be checked.
+                                    if record.block_index == 0
+                                        || record.block_index >= h.ledger_from
+                                    {
+                                        self.retained_bodies += 1;
+                                    }
                                 } else {
                                     ensure!(
                                         record.block_index < h.ledger_from

@@ -21,6 +21,20 @@ pub(super) struct Tip {
     pub transactions: Vec<UInt256>,
     pub witness: Option<Witness>,
     pub logs_from: Option<u32>,
+    referenced_transactions: u64,
+}
+
+impl Tip {
+    /// Each retained reference resolves to a distinct body at its own height.
+    /// Equal counts therefore exclude extra bodies without a chain-wide hash set.
+    pub(super) fn check_body_count(&self, bodies: u64) -> Result<()> {
+        ensure!(
+            bodies == self.referenced_transactions,
+            "NCSP retained transaction body count {bodies} differs from {} block references",
+            self.referenced_transactions
+        );
+        Ok(())
+    }
 }
 
 pub(super) fn source_anchor(cache: &StoreCache) -> Result<(u32, UInt256, UInt256)> {
@@ -96,6 +110,8 @@ pub(super) fn check(
     let mut previous: Option<neo_protocol::payloads::Header> = None;
     let mut signer = None;
     let mut transactions = Vec::new();
+    let mut referenced_transactions = 0u64;
+    let mut seen_in_block = std::collections::HashSet::new();
     for height in std::iter::once(0).chain(h.ledger_from..=tip) {
         let block_hash = ledger
             .get_block_hash_by_index(cache, height)?
@@ -108,6 +124,13 @@ pub(super) fn check(
             header.index() == height && header.hash() == block_hash,
             "inconsistent NCSP header at {height}"
         );
+        if block.hashes.len() > 1 {
+            seen_in_block.clear();
+            ensure!(
+                block.hashes.iter().all(|hash| seen_in_block.insert(*hash)),
+                "duplicate transaction reference in NCSP block at {height}"
+            );
+        }
         let merkle =
             neo_cryptography::MerkleTree::compute_root(&block.hashes).unwrap_or_else(UInt256::zero);
         ensure!(
@@ -150,6 +173,7 @@ pub(super) fn check(
             );
             verify_ledger_vm_states(settings, height, &[state.vm_state_raw()])?;
         }
+        referenced_transactions += block.hashes.len() as u64;
         if let (Some(view), Some(first)) = (&receipts, logs_from)
             && height >= first
         {
@@ -202,5 +226,6 @@ pub(super) fn check(
         transactions,
         witness,
         logs_from,
+        referenced_transactions,
     })
 }
