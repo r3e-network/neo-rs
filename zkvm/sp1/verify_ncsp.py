@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -21,6 +22,9 @@ INDEX_SECTIONS = {9: "application_logs", 10: "tokens_tracker", 11: "state_reads"
 MAX_SHARDS = 131072
 MAX_ROWS = 8192
 MAX_REPORT = 64 * 1024
+MAX_POLICY = 64 * 1024
+MAX_PROOF = 128 * 1024 * 1024
+MAX_VERIFIER = 512 * 1024 * 1024
 
 
 class VerificationError(Exception):
@@ -68,6 +72,37 @@ def run_json(command, work, name):
     return report
 
 
+def policy_proofs(args):
+    """Match the node's indexed/policy/sp1.rs file checks before and after verification."""
+    def check_file(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            raise VerificationError(f"missing proof file {path.name}") from exc
+        require(stat.S_ISREG(info.st_mode) and 1 <= info.st_size <= MAX_PROOF,
+                "expected a nonempty regular proof file of at most 128 MiB")
+
+    if args.proof:
+        check_file(args.proof)
+        return None
+
+    # The host opens only its planned parts. The importer counts every
+    # .proof entry, including stale parts from earlier plans.
+    target = args.write_node_policy
+    require(target.suffix != ".proof" or not target.parent.samefile(args.proofs),
+            "the policy file would add a proof to the shard directory")
+    count = 0
+    with os.scandir(args.proofs) as entries:
+        for entry in entries:
+            if Path(entry.name).suffix == ".proof":
+                count += 1
+                require(count <= MAX_SHARDS, "too many shard proof files")
+    require(count > 0, "missing shard proof files")
+    for i in range(count):
+        check_file(args.proofs / f"part-{i:06}.proof")
+    return count
+
+
 def inputs(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for arg, help_text in [
@@ -91,7 +126,19 @@ def inputs(argv):
     group.add_argument("--proof", type=Path, help="Single-frame proof file")
     group.add_argument("--proofs", type=Path, help="Complete directory of part-NNNNNN.proof files")
     parser.add_argument("--rows-per-shard", help="Subtree row limit for --proofs (1..8192, default 8192)")
+    parser.add_argument("--write-node-policy", type=Path, metavar="FILE",
+                        help="Create a new local import policy only after full proof verification")
+    parser.add_argument("--root-authority", choices=("state_validator", "pinned_checkpoint"),
+                        help="For --write-node-policy only. Default state_validator. "
+                             "Use pinned_checkpoint only with a trusted, independently replayed checkpoint.")
     args = parser.parse_args(argv)
+    if args.write_node_policy is None:
+        require(args.root_authority is None, "--root-authority requires --write-node-policy")
+    else:
+        args.root_authority = args.root_authority or "state_validator"
+        args.write_node_policy = args.write_node_policy.absolute()
+        require(not os.path.lexists(args.write_node_policy), "node policy file already exists")
+        require(args.write_node_policy.parent.is_dir(), "node policy directory does not exist")
     args.network = number(args.network, 2**32 - 1)
     height, _, root = args.trusted_state_root.partition(":")
     args.height = number(height, 2**32 - 1, 1)
@@ -117,6 +164,11 @@ def inputs(argv):
         require(args.proof.is_file(), "expected a proof file")
     for path in [args.node, args.host, args.package, Path(str(args.package) + ".sig"), args.operator_key]:
         require(path.is_file(), "missing local executable, package, signature or public key")
+    if args.write_node_policy:
+        pins = [args.genesis, args.block_hash, args.root, args.package_sha256, args.expected_vkey,
+                *args.index_pins.values()]
+        require(all(pin[-64:] != "0" * 64 for pin in pins), "node policy requires nonzero pins")
+        args.policy_shards = policy_proofs(args)
     return args
 
 
@@ -154,6 +206,9 @@ def inspect(args, work, stream):
     state = report["contract_state"]
     limit = MAX_SHARDS * args.rows_per_shard if args.proofs else MAX_ROWS
     rows = uint(state["rows"], limit, 1)
+    if args.write_node_policy and args.proofs:
+        require(args.policy_shards <= rows <= args.policy_shards * args.rows_per_shard,
+                "insufficient or excess NCSP shard proofs")
     state_digest = digest(state["sha256"])
     sections = report["sections"]
     require(isinstance(sections, list) and len(sections) == 4, "invalid section list")
@@ -203,6 +258,16 @@ def verify(args, work):
     out = run_json(command, work, "SP1 verification")
     require(out["scope"] == SCOPE and out["verified"] is True
             and digest(out["vkey"], "0x") == args.expected_vkey, "wrong proof scope, key or verdict")
+    if args.write_node_policy:
+        # Import deserializes strict verdicts and compares canonical values.
+        require(out["vkey"] == args.expected_vkey, "noncanonical SP1 program key")
+        if args.proofs:
+            require(set(out) == {"scope", "verified", "vkey", "height", "state_root", "root_checked",
+                                 "rows", "state_sha256", "shards", "verified_shards", "proven_rows",
+                                 "generated_shards", "native_rows"}, "unexpected SP1 shard verdict")
+        else:
+            for name in ("setup_ms", "verify_ms"):
+                uint(out[name], 2**64 - 1)
     state = report["contract_state"]
     rows = state["rows"]
     shards = None
@@ -216,8 +281,11 @@ def verify(args, work):
                 and rows <= args.rows_per_shard * shards and uint(out["native_rows"], 0) == 0
                 and uint(out["generated_shards"], 0) == 0
                 and not {"index", "subroot", "journal"}.intersection(out), "incomplete or mixed proof coverage")
-        for i in range(shards):
-            require((args.proofs / f"part-{i:06}.proof").is_file(), "missing proof file")
+        if args.write_node_policy:
+            require(shards == args.policy_shards, "verified shard count differs from the proof directory")
+        else:
+            for i in range(shards):
+                require((args.proofs / f"part-{i:06}.proof").is_file(), "missing proof file")
     else:
         require(set(out) <= {"scope", "verified", "vkey", "setup_ms", "verify_ms", "journal"}
                 and out["journal"] == state["journal"], "single proof journal or mode mismatch")
@@ -238,11 +306,74 @@ def verify(args, work):
     return result
 
 
+def verifier_sha256(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as source:
+        require(0 < os.fstat(source.fileno()).st_size <= MAX_VERIFIER, "invalid SP1 verifier size")
+        while chunk := source.read(1024 * 1024):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def write_node_policy(args, result, verifier_hash):
+    sp1 = {"verifier_sha256": verifier_hash, "expected_vkey": args.expected_vkey}
+    if args.proofs:
+        sp1.update(proofs=str(args.proofs.absolute()), rows_per_shard=args.rows_per_shard)
+    else:
+        sp1["proof"] = str(args.proof.absolute())
+    policy = {
+        "schema": "neo-rs.ncsp.policy.v1", "root_authority": args.root_authority,
+        "network": args.network, "genesis": args.genesis, "height": args.height,
+        "block_hash": args.block_hash, "state_root": args.root,
+        "package_sha256": args.package_sha256,
+        "operator_key_sha256": digest(result["operator_key_sha256"]),
+        "expected_indexes": args.index_pins, "sp1": sp1,
+    }
+    # Publish the complete file without replacing a concurrent writer's policy.
+    data = (json.dumps(policy, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    require(len(data) <= MAX_POLICY, "node policy exceeds 64 KiB")
+    target = args.write_node_policy
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".ncsp-policy-") as directory:
+        payload = Path(directory) / "policy.json"
+        with payload.open("xb") as handle:
+            payload.chmod(0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(payload, target)
+        except FileExistsError as exc:
+            raise VerificationError("node policy file already exists") from exc
+    if os.name == "posix":
+        parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    result["node_args"].extend(["--trust-ncsp-indexes", "--trusted-state-root",
+                                f"{args.height}:{args.root}", "--ncsp-policy", str(target)])
+    print("For import, set NEO_NCSP_SP1_HOST to the absolute path of the same trusted --host "
+          "and NEO_NCSP_ML_DSA_PUBKEY to the hex public key from --operator-key.", file=sys.stderr)
+    anchors = ("matching roots and block hashes from at least two distinct RPC hosts"
+               if args.root_authority == "pinned_checkpoint"
+               else "at least one matching RPC anchor and a valid StateValidator witness")
+    print(f"Set NEO_NCSP_STATE_ROOT_RPC for the node to obtain {anchors}.", file=sys.stderr)
+
+
 def main(argv=None):
     try:
         args = inputs(argv)
+        if args.root_authority == "pinned_checkpoint":
+            print("Use the height, block hash and state root from a trusted machine that independently "
+                  "completed replay. A ZKP does not authenticate the chain checkpoint.", file=sys.stderr)
+        if args.write_node_policy:
+            verifier_hash = verifier_sha256(args.host)
         with tempfile.TemporaryDirectory(prefix="ncsp-verify-") as tmp:
             result = verify(args, Path(tmp).absolute())
+        if args.write_node_policy:
+            require(verifier_sha256(args.host) == verifier_hash, "local SP1 verifier changed during verification")
+            require(policy_proofs(args) == args.policy_shards, "proof directory changed during verification")
+            write_node_policy(args, result, verifier_hash)
     except VerificationError as exc:
         print(f"NCSP verification failed: {exc}", file=sys.stderr)
         return 1

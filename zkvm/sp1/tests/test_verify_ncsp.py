@@ -64,6 +64,8 @@ class VerifyNcsp(unittest.TestCase):
                        "--package-sha256", self.sha.upper(), "--expect-id", self.snapshot_id, *self.anchors]
         self.one = ["--proof", str(self.base / "full.proof")]
         self.many = ["--proofs", str(self.parts), "--rows-per-shard", "2"]
+        self.policy = self.base / "node policy.json"
+        self.write = ["--write-node-policy", str(self.policy)]
         self.calls = []
         self.index_pins = []
         self.child_error = (None, None)
@@ -140,7 +142,21 @@ class VerifyNcsp(unittest.TestCase):
         self.assertEqual(result["schema"], "neo-rs.ncsp.verify.v1")
         self.assertEqual(result["scope"], "contract_state_only")
         self.assertIs(result["verified"], True)
-        self.assertEqual(result["node_args"], ["--ncsp-package-sha256", self.sha])
+        node_args = ["--ncsp-package-sha256", self.sha]
+        if "--write-node-policy" in flags:
+            node_args.extend(["--trust-ncsp-indexes", "--trusted-state-root", "6:" + self.root,
+                              "--ncsp-policy", str(self.policy)])
+            self.assertIn("NEO_NCSP_SP1_HOST", stderr.getvalue())
+            self.assertIn("absolute", stderr.getvalue())
+            self.assertIn("NEO_NCSP_ML_DSA_PUBKEY", stderr.getvalue())
+            self.assertIn("NEO_NCSP_STATE_ROOT_RPC", stderr.getvalue())
+            self.assertNotIn(self.key, stderr.getvalue())
+            self.assertNotIn(json.dumps(str(self.base / "host")), stdout.getvalue())
+        else:
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertFalse(self.policy.exists())
+        self.stderr = stderr.getvalue()
+        self.assertEqual(result["node_args"], node_args)
         self.assertEqual(result["proven_rows"], self.report["contract_state"]["rows"])
         self.assertEqual(result["state_sha256"], self.digest)
         self.assertTrue(result["limitations"])
@@ -157,6 +173,219 @@ class VerifyNcsp(unittest.TestCase):
         self.assertEqual(single["snapshot_id"], many["snapshot_id"])
         for result in (single, many):
             self.assertNotIn("matched_indexes", result)
+
+    def test_node_policy_single_uses_only_local_inputs_and_verified_fields(self):
+        (self.base / "host").write_bytes(b"local verifier")
+        self.report.update(host="ignored", proof="ignored", verifier_sha256=self.digest)
+        self.report["operator_key_sha256"] = self.report["operator_key_sha256"].upper()
+        self.call(self.one + self.write, True)
+        self.assertIn("StateValidator witness", self.stderr)
+        self.assertEqual(json.loads(self.policy.read_bytes()), {
+            "schema": "neo-rs.ncsp.policy.v1", "root_authority": "state_validator",
+            "network": 123, "genesis": self.genesis, "height": 6,
+            "block_hash": self.block, "state_root": self.root, "package_sha256": self.sha,
+            "operator_key_sha256": hashlib.sha256(bytes.fromhex(self.key)).hexdigest(),
+            "expected_indexes": {},
+            "sp1": {"verifier_sha256": hashlib.sha256(b"local verifier").hexdigest(),
+                    "expected_vkey": self.vkey, "proof": str(self.base / "full.proof")},
+        })
+
+    def test_node_policy_shards_only_pin_explicit_indexes_and_warn_for_local_checkpoint(self):
+        self.index_pins = ["tokens_tracker=" + self.digest]
+        self.report["history"].update(tokens_tracker={}, application_logs={})
+        self.report["checks"]["indexes_matched"] = ["tokens_tracker"]
+        self.call(self.many + self.write + ["--expect-index", "tokens_tracker=" + self.digest.upper(),
+                                           "--root-authority", "pinned_checkpoint"], True)
+        p = json.loads(self.policy.read_bytes())
+        self.assertEqual(p["root_authority"], "pinned_checkpoint")
+        self.assertEqual(p["expected_indexes"], {"tokens_tracker": self.digest})
+        self.assertEqual(p["sp1"], {"verifier_sha256": self.sha, "expected_vkey": self.vkey,
+                                    "proofs": str(self.parts), "rows_per_shard": 2})
+        for word in ("independent", "replay", "height", "block hash", "state root", "ZKP",
+                     "two distinct RPC hosts"):
+            self.assertIn(word, self.stderr)
+
+    def test_node_policy_default_shard_limit_and_explicit_validator(self):
+        self.many[-1] = "8192"
+        self.call(self.many[:2] + self.write + ["--root-authority", "state_validator"], True)
+        p = json.loads(self.policy.read_bytes())
+        self.assertEqual(p["root_authority"], "state_validator")
+        self.assertEqual(p["sp1"]["rows_per_shard"], 8192)
+        self.assertEqual(p["expected_indexes"], {})
+
+    def test_node_policy_relative_paths_are_persisted_as_absolute(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.base)
+        self.policy = Path.cwd() / self.policy.name
+        self.one[1] = str(Path.cwd() / "full.proof")
+        self.call(["--proof", "full.proof", "--write-node-policy", self.policy.name], True)
+        self.assertEqual(json.loads(self.policy.read_bytes())["sp1"]["proof"], self.one[1])
+
+    def test_root_authority_only_applies_to_explicit_node_policy(self):
+        for authority in ("state_validator", "pinned_checkpoint"):
+            self.call(self.one + ["--root-authority", authority])
+            self.assertFalse(self.calls)
+        self.call(self.one + self.write + ["--root-authority", "other"])
+        self.assertFalse(self.calls)
+        self.assertFalse(self.policy.exists())
+
+    def test_node_policy_requires_complete_success(self):
+        for tool, key, value, flags, count in (
+                (self.report, "genesis", self.block, self.one, 1),
+                (self.single, "verified", False, self.one, 2),
+                (self.shards, "verified_shards", 1, self.many, 2),
+                (self.shards, "native_rows", 1, self.many, 2)):
+            with self.subTest(key=key), patch.dict(tool, {key: value}):
+                self.call(flags + self.write)
+                self.assertEqual(len(self.calls), count)
+                self.assertFalse(self.policy.exists())
+
+    def test_node_policy_does_not_replace_existing_or_concurrently_created_file(self):
+        self.policy.write_bytes(b"previous policy")
+        self.call(self.one + self.write)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.policy.read_bytes(), b"previous policy")
+        self.policy = self.base / "other policy.json"
+        child = self.child
+
+        def create_during_verification(command, **kwargs):
+            result = child(command, **kwargs)
+            if command[0] == self.base / "host":
+                self.policy.write_bytes(b"another writer")
+            return result
+
+        with patch.object(self, "child", create_during_verification):
+            self.call(self.one + ["--write-node-policy", str(self.policy)])
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.policy.read_bytes(), b"another writer")
+
+    def test_node_policy_rejects_changed_verifier(self):
+        child = self.child
+
+        def replace_host(command, **kwargs):
+            result = child(command, **kwargs)
+            if command[0] == self.base / "host":
+                (self.base / "host").write_bytes(b"different verifier")
+            return result
+
+        with patch.object(self, "child", replace_host):
+            self.call(self.many + self.write)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.policy.exists())
+
+    def test_node_policy_rejects_stale_extra_proof_but_legacy_host_scan_is_unchanged(self):
+        (self.parts / "old.proof").write_bytes(b"old plan")
+        self.call(self.many, True)
+        self.call(self.many + self.write)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.policy.exists())
+
+    def test_node_policy_cannot_itself_add_a_proof_to_the_directory(self):
+        target = self.parts / "policy.proof"
+        self.call(self.many + ["--write-node-policy", str(target)])
+        self.assertFalse(self.calls)
+        self.assertFalse(target.exists())
+
+    def test_node_policy_requires_exact_shard_count_and_row_coverage(self):
+        (self.parts / "notes.txt").write_bytes(b"not a proof")
+        self.many[-1] = "1"  # Two files cannot cover three rows at one row per shard.
+        self.call(self.many + self.write)
+        self.assertEqual(len(self.calls), 1)
+        self.many[-1] = "2"
+        (self.parts / "part-000002.proof").write_bytes(b"not in the verified plan")
+        self.call(self.many + self.write)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.policy.exists())
+
+    def test_node_policy_rejects_empty_files_and_gaps_before_inspection(self):
+        for path, mode in [(Path(self.one[1]), self.one),
+                           (self.parts / "part-000000.proof", self.many)]:
+            path.write_bytes(b"")
+            self.call(mode + self.write)
+            self.assertFalse(self.calls)
+        (self.parts / "part-000000.proof").unlink()
+        self.call(self.many + self.write)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.policy.exists())
+
+    def test_node_policy_rejects_symlink_at_proof_file(self):
+        link = self.parts / "part-000000.proof"
+        link.unlink()
+        try:
+            link.symlink_to(self.one[1])
+        except OSError as exc:
+            self.skipTest(f"cannot create test symlink: {exc}")
+        for flags in (["--proof", str(link)], self.many):
+            self.call(flags + self.write)
+            self.assertFalse(self.calls)
+        self.assertFalse(self.policy.exists())
+
+    def test_node_policy_rechecks_proofs_before_publication(self):
+        child = self.child
+
+        def truncate_proof(command, **kwargs):
+            result = child(command, **kwargs)
+            if command[0] == self.base / "host":
+                (self.parts / "part-000000.proof").write_bytes(b"")
+            return result
+
+        with patch.object(self, "child", truncate_proof):
+            self.call(self.many + self.write)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.policy.exists())
+
+    def test_node_policy_size_limits_are_inclusive(self):
+        self.assertEqual((verify.MAX_PROOF, verify.MAX_VERIFIER, verify.MAX_POLICY, verify.MAX_SHARDS),
+                         (128 << 20, 512 << 20, 64 << 10, 131072))
+        # Exercise both sides of the boundaries without creating large files.
+        size = len(b"fixture")
+        for limit, maximum, mode, calls in [("MAX_PROOF", size - 1, self.one, 0),
+                                           ("MAX_PROOF", size - 1, self.many, 0),
+                                           ("MAX_VERIFIER", size - 1, self.one, 0),
+                                           ("MAX_SHARDS", 1, self.many, 0),
+                                           ("MAX_POLICY", 1, self.many, 2)]:
+            with self.subTest(limit=limit, mode=mode[0]), patch.object(verify, limit, maximum):
+                self.call(mode + self.write)
+                self.assertEqual(len(self.calls), calls)
+                self.assertFalse(self.policy.exists())
+        with patch.multiple(verify, MAX_PROOF=size, MAX_VERIFIER=size, MAX_SHARDS=2):
+            self.call(self.many + self.write, True)
+        length = self.policy.stat().st_size
+        self.policy = self.base / "same size.json"
+        with patch.object(verify, "MAX_POLICY", length):
+            self.call(self.many + ["--write-node-policy", str(self.policy)], True)
+        self.assertEqual(self.policy.stat().st_size, length)
+
+    def test_node_policy_rejects_zero_digests(self):
+        zero = "0" * 64
+        for option, value in [("--package-sha256", zero), ("--expected-vkey", "0x" + zero),
+                              ("--genesis", "0x" + zero), ("--block-hash", "0x" + zero),
+                              ("--trusted-state-root", "6:0x" + zero),
+                              ("--expect-index", "state_reads=" + zero)]:
+            with self.subTest(option=option):
+                self.call(self.one + [option, value] + self.write)
+                self.assertFalse(self.calls)
+        self.assertFalse(self.policy.exists())
+
+    def test_node_policy_requires_the_importers_exact_host_verdict(self):
+        for obj, mode, field, value in [(self.single, self.one, "setup_ms", True),
+                                        (self.single, self.one, "verify_ms", 2**64),
+                                        (self.shards, self.many, "extra", 1)]:
+            with self.subTest(field=field), patch.dict(obj, {field: value}):
+                self.call(mode + self.write)
+                self.assertEqual(len(self.calls), 2)
+                self.assertFalse(self.policy.exists())
+        del self.single["setup_ms"]
+        self.call(self.one + self.write)
+        self.assertFalse(self.policy.exists())
+
+    def test_node_policy_requires_canonical_verdict_key_only_for_import(self):
+        self.anchors[-1] = self.common[-1] = "0x" + "ab" * 32
+        self.single["vkey"] = "0x" + "AB" * 32
+        self.call(self.one, True)
+        self.call(self.one + self.write)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.policy.exists())
 
     def test_expected_indexes_are_matched_separately_from_the_proof(self):
         expected = {}
