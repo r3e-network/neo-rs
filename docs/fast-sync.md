@@ -115,6 +115,17 @@ offline maintenance.
 
 ### Source
 
+Before stopping a node built from a compact snapshot, check
+`snapshot_history.compact_through` in authenticated `GET /api/roles`
+with `--web` or `neo_get_node_status` with `--agent`. A retained ledger
+that starts above height 1 needs a recorded compact cutoff. If the export
+reports `unknown compact ledger provenance`, waiting for new blocks cannot
+restore the missing record. Use a complete source, or import a trusted
+compact package with the current node into new ledger and plugin directories.
+Keep the old stores intact until the replacement has been checked.
+Older v4 records may lack `source.indexes` even when the compact cutoff is
+present. Missing source digests alone do not cause this rejection.
+
 1. Stop the source cleanly after the ledger and enabled indexes reach the
    same committed tip above genesis. Reuse its normal network, profile,
    working directory, plugin root and any `--storage` override. Relative
@@ -248,7 +259,7 @@ neo-node --network mainnet --role archive --storage ./data/archive \
 ```
 
 An export with ApplicationLogs requires real receipts through the tip in
-the retained execution range. A zero-tail compact import has only an
+the retained execution range. With a recorded cutoff, a zero-tail import has an
 unexecuted log anchor at its cutoff. Wait for later blocks with real receipts
 before attempting that indexed export. Any earlier compact cutoff, missing
 holder hints, retention limits and transfer caps still apply after re-export.

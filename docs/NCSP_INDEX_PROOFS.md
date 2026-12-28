@@ -362,9 +362,11 @@ For unattended use, `zkvm/sp1/verify_ncsp.py` in the source checkout
 accepts a local signed file, independent operator key, exact file digest,
 checkpoint and approved SP1 program key. Use a node with `ncsp inspect
 --expect-sha256` support. The wrapper creates a fresh inspection
-in a private temporary directory, verifies the receipts, then removes the
-temporary data. It never generates proofs, accesses the network or starts
-a node service. Use only trusted local executables.
+in a private temporary directory and verifies the supplied SP1 proof or
+the full set of subtree proofs. It then removes the temporary data.
+Optional index comparisons check digests. They do not prove transaction
+receipts or replay execution. The wrapper never generates proofs, accesses
+the network or starts a node service. Use only trusted local executables.
 
 After building the verifier and establishing independent pins as above,
 run one of the following commands in Bash. Set `PACKAGE_SHA256` to the

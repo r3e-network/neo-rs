@@ -59,7 +59,7 @@ Neo 合约存储键包含合约编号与变长内容。现有调用还要保留�
 
 ### 范围和复验
 
-- A 为 `667348b79`，B 的生产代码为 `ff72db4a2`。使用同一台 Intel Core Ultra 9 285K、Ubuntu 24.04（WSL 2）、Linux x86_64 的 release 构建。测试进程使用 CPU 4–15、8 个 Rayon 线程和 2 个 Tokio 工作线程。顺序为 `ABBA BAAB`，每次创建空的 MDBX 目录。输入在页缓存中，禁用外部网络，节点用回环服务重放两份独立取得的检查点响应。
+- A 为 `667348b79`，B 的生产代码为 `ff72db4a2`。使用同一台 Intel Core Ultra 9 285K、Ubuntu 24.04（WSL 2）、Linux x86_64 的 release 构建。在脚本外用 `taskset` 将进程绑定到 CPU 4–15。两个版本均传入 `RAYON_NUM_THREADS=8` 和 `TOKIO_WORKER_THREADS=2`。本次主网导入的[主运行时](../neo-node/src/main.rs#L91)显式按 `num_cpus::get().max(4)` 选取 Tokio 工作线程数，因此不能将环境值当成实际线程数。顺序为 `ABBA BAAB`，每次创建空的 MDBX 目录。输入在页缓存中，禁用外部网络，节点用回环服务重放两份独立取得的检查点响应。
 - 样本是用测试密钥签名的 v3 包，主网高度 15,929,943。包 SHA-256 为 `230c0ad7e8170f0046fcadc2bf565befc8c147b32c258aa80e991b3d60ab9826`。同一份包和签名用于八次运行。独立固定的状态根为 `0x438c5b5e3b24aa34caf14baaa3dfe658fc4214b234c061f793ca985a55e2bda1`。
 - [对照脚本](../scripts/benchmark/bench_ncsp_import.py)核对输入、进程退出、日志及锚点响应，记录子进程的墙钟时间、`ru_maxrss` 和目录实际分配字节数。运行前后复算输入摘要。脚本要求普通 Linux 用户，命令和输入格式见 `--help`。
 - 数字涵盖本地导入，未计远程下载、P2P 追块、生成证明、补齐更早的应用日志或归档历史。与上面的以太坊数字不能直接比较。这里只测量合并效果，无法据此给每项改动分配收益。
