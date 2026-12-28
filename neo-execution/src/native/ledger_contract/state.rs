@@ -273,6 +273,12 @@ pub(super) fn serialize_transaction_state_direct(
     Ok(out)
 }
 
+/// The fixed-width compact record fits directly in an inline storage item.
+pub(super) const fn hash_only_record_bytes(block_index: u32) -> [u8; 5] {
+    let [b0, b1, b2, b3] = block_index.to_le_bytes();
+    [RECORD_KIND_HASH_ONLY, b0, b1, b2, b3]
+}
+
 pub(super) fn serialize_transaction_record(record: &TransactionStateRecord) -> Result<Vec<u8>> {
     match record {
         TransactionStateRecord::Full(state) => serialize_transaction_state_direct(
@@ -289,10 +295,7 @@ pub(super) fn serialize_transaction_record(record: &TransactionStateRecord) -> R
             Ok(out)
         }
         TransactionStateRecord::HashOnly { block_index } => {
-            let mut out = Vec::with_capacity(5);
-            out.push(RECORD_KIND_HASH_ONLY);
-            out.extend_from_slice(&block_index.to_le_bytes());
-            Ok(out)
+            Ok(hash_only_record_bytes(*block_index).to_vec())
         }
     }
 }

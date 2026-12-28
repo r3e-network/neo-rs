@@ -218,11 +218,10 @@ impl LedgerContract {
         hash: &UInt256,
         block_index: u32,
     ) -> Result<(StorageKey, StorageItem)> {
-        let bytes =
-            serialize_transaction_record(&TransactionStateRecord::HashOnly { block_index })?;
+        let bytes = super::state::hash_only_record_bytes(block_index);
         Ok((
             self.transaction_storage_key(hash),
-            StorageItem::from_bytes(bytes),
+            StorageItem::from_slice(&bytes),
         ))
     }
 
@@ -1106,6 +1105,28 @@ mod fast_persist_tests {
     use super::*;
     use neo_primitives::{UInt160, UInt256};
     use neo_protocol::payloads::{Header, Witness};
+
+    #[test]
+    fn hash_only_entry_preserves_record_tag_and_little_endian_height() {
+        let ledger = LedgerContract::new();
+        let hash = UInt256::from([0x52; 32]);
+        for (block_index, expected) in [
+            (0, [3u8, 0, 0, 0, 0]),
+            (1, [3, 1, 0, 0, 0]),
+            (0x8123_4567, [3, 0x67, 0x45, 0x23, 0x81]),
+            (u32::MAX, [3, 0xff, 0xff, 0xff, 0xff]),
+        ] {
+            let (key, item) = ledger
+                .encode_transaction_hash_only_entry(&hash, block_index)
+                .unwrap();
+            let owned =
+                serialize_transaction_record(&TransactionStateRecord::HashOnly { block_index })
+                    .unwrap();
+            assert_eq!(key, LedgerContract::transaction_storage_key_static(&hash));
+            assert_eq!(item.value(), expected);
+            assert_eq!(owned, expected);
+        }
+    }
 
     #[test]
     fn hash_only_records_confirm_inclusion_without_creating_a_native_transaction() {
