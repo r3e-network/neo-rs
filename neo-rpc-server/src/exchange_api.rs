@@ -1299,6 +1299,7 @@ fn bounded_trial(
 
 /// Run an operator or Council preview on an owned, disposable snapshot.
 /// The caller checks the local firewall. Only a completed trial can be reviewed.
+#[cfg(feature = "admin")]
 pub(crate) fn simulate_application(
     tx: &Transaction,
     store_cache: StoreCache,
