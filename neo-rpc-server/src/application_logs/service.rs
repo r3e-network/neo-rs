@@ -25,6 +25,7 @@ mod fault_messages;
 mod gap;
 mod handlers;
 mod json;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod tip;
@@ -435,6 +436,15 @@ impl ApplicationLogsService {
         else {
             return Ok(None);
         };
+        Self::check_log_identity(&log, prefix, hash)?;
+        Ok(Some(log))
+    }
+
+    fn check_log_identity(
+        log: &Value,
+        prefix: u8,
+        hash: &UInt256,
+    ) -> neo_storage::StorageResult<()> {
         let (identity, other) = if prefix == Self::PREFIX_TX {
             ("txid", "blockhash")
         } else {
@@ -453,7 +463,7 @@ impl ApplicationLogsService {
                 "application log identity conflicts with its storage key",
             ));
         }
-        Ok(Some(log))
+        Ok(())
     }
 
     /// Read a committed transaction log, checking its stored identity when present.
