@@ -12,7 +12,7 @@ use neo_execution::native::ledger_contract::{
 use neo_execution::stateless::STATE_ROOT_STORAGE_ID;
 use neo_primitives::constants::{MAX_STORAGE_KEY_SIZE, MAX_STORAGE_VALUE_SIZE};
 use neo_protocol::Hardfork;
-use neo_system::StateReadsService;
+use neo_system::state_reads::StateReadsSnapshotAudit;
 use neo_system::state_service::record_schema;
 
 fn read_height(raw: &[u8]) -> Result<u32> {
@@ -65,6 +65,7 @@ pub(super) struct Audit {
     pub(super) retained_bodies: u64,
     receipts: u64,
     tx_receipts: u64,
+    reads: StateReadsSnapshotAudit,
     archive: archive::Coverage,
     pub(super) digests: commitment::Commitments,
 }
@@ -108,7 +109,9 @@ impl Audit {
             }
             Section::Tokens => TokensTrackerService::verify_snapshot_record(key, value, h.height)
                 .map_err(anyhow::Error::msg)?,
-            Section::Reads => StateReadsService::verify_snapshot_record(key, value, h.height)
+            Section::Reads => self
+                .reads
+                .observe(key, value, h.height)
                 .map_err(anyhow::Error::msg)?,
         }
         let is_state = section == Section::Chain && !matches!(id(key)?, -4 | STATE_ROOT_STORAGE_ID);
@@ -274,6 +277,13 @@ impl Audit {
             logs.block_logs = Some(self.receipts);
             logs.transaction_logs = Some(self.tx_receipts);
         }
+        if let Some(reads) = history.state_reads.as_mut() {
+            reads.coverage = Some(
+                self.reads
+                    .finish(history.height)
+                    .map_err(anyhow::Error::msg)?,
+            );
+        }
         Ok(self.digests)
     }
 }
@@ -297,6 +307,88 @@ mod tests {
             state_reads: None,
             source: None,
         }
+    }
+
+    #[test]
+    fn state_reads_must_cover_their_rows_even_on_a_receiver_without_that_index() {
+        let mut history = history(7);
+        history.state_reads = Some(
+            serde_json::from_value(serde_json::json!({
+                "persistent":true,"retention_blocks":null
+            }))
+            .unwrap(),
+        );
+        let manifest = Manifest {
+            genesis: UInt256::from([1; 32]).to_string(),
+            history,
+        };
+        manifest.validate().unwrap();
+        // One canonical S row at height 4. Only heights 2..=3 and 6..=7
+        // have actually been indexed. A row in the gap is inconsistent.
+        let row = [1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 42, 1];
+        let key = b"S\x00\x00\x00\x04";
+        let mut ranges = vec![1, 2, 0, 0, 0];
+        for h in [2u32, 3, 6, 7] {
+            ranges.extend_from_slice(&h.to_le_bytes());
+        }
+        let setup = || {
+            let mut audit = Audit {
+                blocks: 8,
+                block_indexes: 8,
+                ..Default::default()
+            };
+            audit.archive.roots = 1;
+            audit
+        };
+        let mut reported = manifest.clone();
+        assert!(setup().finish(&mut reported.history, None).is_err());
+        let mut valid = setup();
+        valid
+            .observe(&manifest, Section::Reads, b"R", &ranges)
+            .unwrap();
+        valid
+            .observe(&manifest, Section::Reads, b"S\x00\x00\x00\x07", &row)
+            .unwrap();
+        valid.finish(&mut reported.history, None).unwrap();
+        let summary = reported
+            .history
+            .state_reads
+            .as_ref()
+            .unwrap()
+            .coverage
+            .unwrap();
+        assert_eq!(
+            (
+                summary.continuous_from,
+                summary.covered_blocks,
+                summary.ranges
+            ),
+            (6, 4, 2)
+        );
+        // Derived facts can only be written to the local record, never
+        // accepted as claims by a package producer.
+        assert!(reported.validate().is_err());
+        assert!(
+            !serde_json::to_string(&manifest)
+                .unwrap()
+                .contains("coverage")
+        );
+        let mut audit = Audit::default();
+        audit
+            .observe(&manifest, Section::Reads, b"R", &ranges)
+            .unwrap();
+        let err = audit
+            .observe(&manifest, Section::Reads, key, &row)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("outside completed ranges"),
+            "{err:#}"
+        );
+        let mut missing = Audit::default();
+        let err = missing
+            .observe(&manifest, Section::Reads, key, &row)
+            .unwrap_err();
+        assert!(err.to_string().contains("missing state-reads"), "{err:#}");
     }
 
     fn temporary_key(prefix: u8, user_len: usize) -> Vec<u8> {

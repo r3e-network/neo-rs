@@ -139,6 +139,7 @@ pub(super) fn compact_history(
         state_reads: reads.is_enabled().then(|| ReadHistory {
             retention_blocks: reads.retention_blocks(),
             persistent: reads.has_persistent_store(),
+            coverage: None,
         }),
     })
 }

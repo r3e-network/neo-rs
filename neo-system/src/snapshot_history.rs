@@ -116,6 +116,10 @@ pub struct ReadHistory {
     pub retention_blocks: Option<u32>,
     /// Whether read sets survive a restart.
     pub persistent: bool,
+    /// Derived from the v4 section's completed ranges. Older imports may
+    /// have only settings. This is never a claim supplied by a manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<crate::state_reads::StateReadsSnapshotCoverage>,
 }
 
 impl SnapshotHistory {

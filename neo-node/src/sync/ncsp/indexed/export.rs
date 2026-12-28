@@ -132,6 +132,7 @@ pub(super) fn export_stores(
         }),
         state_reads: source.reads.as_ref().map(|reads| ReadHistory {
             persistent: reads.has_persistent_store(),
+            coverage: None,
             retention_blocks: reads.retention_blocks(),
         }),
     };

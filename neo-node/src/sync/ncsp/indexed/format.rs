@@ -89,6 +89,10 @@ impl Manifest {
         }
         if let Some(reads) = &h.state_reads {
             ensure!(
+                reads.coverage.is_none(),
+                "indexed NCSP must derive StateReads coverage locally"
+            );
+            ensure!(
                 reads.persistent && reads.retention_blocks != Some(0),
                 "indexed NCSP requires persistent StateReads"
             );

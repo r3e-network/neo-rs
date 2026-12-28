@@ -25,6 +25,86 @@ const MAX_STATE_READS_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const DISK_RANGES_KEY: &[u8] = b"R";
 const DISK_RANGES_VERSION: u8 = 1;
 
+/// Completed read-set heights recorded at an offline checkpoint, including
+/// empty read-sets. These counts describe the index, not an execution replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateReadsSnapshotCoverage {
+    /// First height in the final uninterrupted run through the snapshot tip.
+    pub continuous_from: u32,
+    /// Total heights across all runs, including genesis when present.
+    pub covered_blocks: u64,
+    /// Number of disjoint, coalesced runs.
+    pub ranges: u64,
+}
+
+/// Check a sorted StateReads section without expanding ranges into block rows.
+#[derive(Debug, Default)]
+pub struct StateReadsSnapshotAudit {
+    completed: BTreeMap<u32, u32>,
+    last_height: Option<u32>,
+    failed: bool,
+}
+
+impl StateReadsSnapshotAudit {
+    /// Observe one logical record, starting with R and then strictly increasing
+    /// S keys. A failed record invalidates the whole section.
+    pub fn observe(&mut self, key: &[u8], value: &[u8], tip: u32) -> Result<(), String> {
+        if self.failed {
+            return Err("state-reads snapshot audit already failed".into());
+        }
+        self.failed = true;
+        if key == DISK_RANGES_KEY {
+            if !self.completed.is_empty() {
+                return Err("duplicate state-reads completed ranges".into());
+            }
+            self.completed = snapshot_ranges(value, tip)?;
+        } else {
+            self.tail_start(tip)?;
+            let height = StateReadsService::verify_snapshot_entry(key, value, tip)?;
+            if self.last_height.is_some_and(|last| height <= last) {
+                return Err("state-reads snapshot heights must be strictly increasing".into());
+            }
+            if !ranges_contain(&self.completed, height) {
+                return Err(format!(
+                    "state-reads record at {height} outside completed ranges"
+                ));
+            }
+            self.last_height = Some(height);
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    fn tail_start(&self, tip: u32) -> Result<u32, String> {
+        let (&start, &end) = self
+            .completed
+            .last_key_value()
+            .ok_or("missing state-reads completed ranges")?;
+        if end != tip {
+            return Err("state-reads snapshot tip changed".into());
+        }
+        Ok(start)
+    }
+
+    /// Summarize only the intervals declared by R. An absent S row counts as
+    /// an empty read-set inside a run and contributes nothing in a gap.
+    pub fn finish(&self, tip: u32) -> Result<StateReadsSnapshotCoverage, String> {
+        if self.failed {
+            return Err("state-reads snapshot audit already failed".into());
+        }
+        Ok(StateReadsSnapshotCoverage {
+            continuous_from: self.tail_start(tip)?,
+            covered_blocks: self
+                .completed
+                .iter()
+                .map(|(&start, &end)| u64::from(end) - u64::from(start) + 1)
+                .sum(),
+            ranges: self.completed.len() as u64,
+        })
+    }
+}
+
 /// Bounded in-memory retention limits for committed block read-sets.
 #[derive(Debug, Clone, Copy)]
 pub struct StateReadsConfig {
@@ -158,6 +238,10 @@ impl StateReadsService {
         if key == DISK_RANGES_KEY {
             return snapshot_ranges(value, tip).map(drop);
         }
+        Self::verify_snapshot_entry(key, value, tip).map(|_| ())
+    }
+
+    fn verify_snapshot_entry(key: &[u8], value: &[u8], tip: u32) -> Result<u32, String> {
         let [b'S', a, b, c, d] = key else {
             return Err("invalid state-reads snapshot key".into());
         };
@@ -188,7 +272,7 @@ impl StateReadsService {
         if raw.len() != len || reads.is_empty() || !reads.is_sorted_by(|a, b| a.0 < b.0) {
             return Err(format!("invalid state-reads snapshot record at {height}"));
         }
-        Ok(())
+        Ok(height)
     }
 
     /// Publishes a restored offline snapshot after per-row validation. Gaps
@@ -1123,6 +1207,96 @@ mod tests {
         for first in [2, 3] {
             let invalid = encode_entry_bytes(&[(vec![first], vec![]), (vec![2], vec![])]);
             assert!(verify(&key, &invalid, 256).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_audit_counts_completed_heights_including_empty_blocks_and_skips_gaps() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let service = StateReadsService::default();
+        service.set_enabled(true);
+        service.set_persistent_store(Arc::clone(&store));
+        service.commit_empty_blocks([0, 1]);
+        service.commit_blocks([2]); // No collector for this height.
+        service
+            .commit_range_batch(
+                254,
+                257,
+                vec![
+                    (255, vec![(vec![1], vec![2])]),
+                    (256, vec![(vec![3], vec![4; 512])]),
+                ],
+            )
+            .unwrap();
+        let mut audit = StateReadsSnapshotAudit::default();
+        for (key, value) in store
+            .snapshot()
+            .find(None, neo_storage::SeekDirection::Forward)
+        {
+            audit.observe(&key, &value, 257).unwrap();
+        }
+        assert_eq!(
+            audit.finish(257).unwrap(),
+            StateReadsSnapshotCoverage {
+                continuous_from: 254,
+                covered_blocks: 6,
+                ranges: 2,
+            }
+        );
+        assert!(audit.finish(256).is_err());
+        assert!(service.try_get_block(2).is_none());
+        assert!(service.try_get_block(257).unwrap().reads.is_empty());
+    }
+
+    #[test]
+    fn snapshot_audit_accepts_ranges_only_without_expanding_empty_heights() {
+        for (start, tip) in [(0, 0), (7, 7), (0, u32::MAX)] {
+            let raw = encode_completed_ranges(&BTreeMap::from([(start, tip)]));
+            let mut audit = StateReadsSnapshotAudit::default();
+            audit.observe(b"R", &raw, tip).unwrap();
+            assert_eq!(
+                audit.finish(tip).unwrap(),
+                StateReadsSnapshotCoverage {
+                    continuous_from: start,
+                    covered_blocks: u64::from(tip) - u64::from(start) + 1,
+                    ranges: 1,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_audit_rejects_missing_ranges_orphaned_rows_and_reordered_keys() {
+        let ranges = encode_completed_ranges(&BTreeMap::from([(2, 3), (6, 7)]));
+        let record = encode_entry_bytes(&[(vec![1], vec![2])]);
+        let mut missing = StateReadsSnapshotAudit::default();
+        assert!(missing.finish(7).is_err());
+        assert!(missing.observe(&disk_key(2), &record, 7).is_err());
+        let mut stale = StateReadsSnapshotAudit::default();
+        assert!(stale.observe(b"R", &ranges, 8).is_err());
+        let empty_record = encode_entry_bytes(&[]);
+        for (key, value, tip) in [
+            (b"R".to_vec(), &ranges, 7),
+            (disk_key(1), &record, 7),
+            (disk_key(4), &record, 7),
+            (disk_key(8), &record, 7),
+            (disk_key(7), &record, 8),
+            (disk_key(6), &empty_record, 7),
+        ] {
+            let mut audit = StateReadsSnapshotAudit::default();
+            audit.observe(b"R", &ranges, 7).unwrap();
+            assert!(audit.observe(&key, value, tip).is_err());
+            assert!(audit.finish(7).is_err());
+        }
+        for duplicate_or_older in [2, 6] {
+            let mut audit = StateReadsSnapshotAudit::default();
+            audit.observe(b"R", &ranges, 7).unwrap();
+            audit.observe(&disk_key(6), &record, 7).unwrap();
+            assert!(
+                audit
+                    .observe(&disk_key(duplicate_or_older), &record, 7)
+                    .is_err()
+            );
         }
     }
 

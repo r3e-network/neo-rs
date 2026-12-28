@@ -137,7 +137,12 @@ async fn archive_matches_all_indexes_and_continues_after_restore() {
         assert_eq!(facts.block_logs, Some(TIP.into()));
         assert_eq!(facts.transaction_logs, Some((TIP / 2).into()));
         assert!(history.tokens_tracker.unwrap().nep17);
-        assert!(history.state_reads.unwrap().persistent);
+        let reads = history.state_reads.unwrap();
+        assert!(reads.persistent);
+        let coverage = reads.coverage.unwrap();
+        assert_eq!(coverage.continuous_from, 1);
+        assert_eq!(coverage.covered_blocks, u64::from(TIP));
+        assert_eq!(coverage.ranges, 1);
         assert_eq!(
             rows(tracker.store().as_ref()),
             rows(
@@ -506,6 +511,12 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
     assert_eq!(one["checks"]["ledger_checked"], false);
     assert_eq!(one["checks"]["state_root_verified"], false);
     assert_eq!(one["history"]["application_logs"]["transaction_logs"], 3);
+    assert_eq!(
+        one["history"]["state_reads"]["coverage"],
+        serde_json::json!({
+            "continuous_from":1,"covered_blocks":TIP,"ranges":1
+        })
+    );
     let input = std::fs::read(&capture).unwrap();
     assert_eq!(&input[..8], b"NCSI\x01\0\0\0");
     assert!(inspect(&fixture.path, None, Some(&capture), None).is_err());
