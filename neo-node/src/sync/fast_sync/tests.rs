@@ -808,7 +808,7 @@ async fn resume_missing_segments(connections: usize) {
     partial[2048..3072].copy_from_slice(&body[2048..3072]);
     std::fs::write(super::part_data_path(&dest), &partial).expect("write partial data");
     let meta = super::PartMeta {
-        url: server.url.clone(),
+        source_sha256: super::source_id(&server.url),
         total_len: body.len() as u64,
         segment_bytes: 1024,
         completed: vec![true, false, true, false],
@@ -892,7 +892,7 @@ async fn download_parallel_ranges_falls_back_on_ignored_or_unsatisfiable_ranges_
         super::save_part_meta(
             &super::part_meta_path(&dest),
             &super::PartMeta {
-                url: server.url.clone(),
+                source_sha256: super::source_id(&server.url),
                 total_len: body.len() as u64,
                 segment_bytes: opts.segment_bytes,
                 completed: vec![true, false],
@@ -952,6 +952,56 @@ async fn download_custom_url_without_md5_validates_zip_and_caches_marker() {
         .expect("cached custom zip reused");
     assert_cache_hit(&progress);
     assert_eq!(server.request_count.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn download_metadata_tracks_the_source_without_copying_access_urls() {
+    use super::{
+        check_verified_marker, load_or_init_part_meta, save_part_meta, verified_marker_path,
+        write_verified_marker,
+    };
+    let dir = TempDir::new().unwrap();
+    let url = "https://files.example.com/temporary/chain.zip?access=local-test-only";
+    let other = "https://files.example.com/temporary/chain.zip?access=rotated";
+    let package = write_package_zip(dir.path(), &[0x42; 4096]);
+    let len = package.metadata().unwrap().len();
+    let marker = verified_marker_path(&package);
+    write_verified_marker(&package, url, len).unwrap();
+    let contents = std::fs::read_to_string(&marker).unwrap();
+    assert!(!contents.contains("temporary") && !contents.contains("local-test-only"));
+    assert!(check_verified_marker(&package, url));
+    assert!(!check_verified_marker(&package, other));
+
+    // A previous client kept the original URL in both files. It can still
+    // resume the matching archive. A new checkpoint drops that literal.
+    std::fs::write(
+        &marker,
+        serde_json::json!({"url":url, "size":len}).to_string(),
+    )
+    .unwrap();
+    assert!(check_verified_marker(&package, url));
+    assert!(!check_verified_marker(&package, other));
+    let meta = super::part_meta_path(&package);
+    let old = serde_json::json!({"url":url, "total_len":2048, "segment_bytes":1024,
+                                 "completed":[true, false]});
+    std::fs::write(&meta, old.to_string()).unwrap();
+    let (saved, resumed) = load_or_init_part_meta(&meta, url, 2048, 1024);
+    assert!(resumed && saved.completed == [true, false]);
+    save_part_meta(&meta, &saved).unwrap();
+    let contents = std::fs::read_to_string(&meta).unwrap();
+    assert!(!contents.contains("temporary") && !contents.contains("local-test-only"));
+    assert!(load_or_init_part_meta(&meta, url, 2048, 1024).1);
+    assert!(!load_or_init_part_meta(&meta, other, 2048, 1024).1);
+}
+
+#[tokio::test]
+async fn download_metadata_omits_access_url_from_catalog_failures() {
+    let server = TestHttpServer::serve_with(Arc::new(vec![0; 16]), 1, true, |_| Some(503));
+    let url = format!("{}?access=local-test-only", server.url);
+    let error = super::fetch_catalog(&url, None).await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("503"), "{text}");
+    assert!(!text.contains("local-test-only"));
 }
 
 #[test]

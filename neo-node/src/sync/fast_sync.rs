@@ -123,7 +123,8 @@ enum DownloadTarget {
 /// Crash-resumable metadata persisted beside `<dest>.part`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PartMeta {
-    url: String,
+    #[serde(alias = "url")]
+    source_sha256: String,
     total_len: u64,
     segment_bytes: u64,
     completed: Vec<bool>,
@@ -132,7 +133,8 @@ struct PartMeta {
 /// Marker persisted beside a custom-URL archive verified without an explicit MD5.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct VerifiedMarker {
-    url: String,
+    #[serde(alias = "url")]
+    source_sha256: String,
     size: u64,
 }
 
@@ -221,8 +223,7 @@ fn fast_sync_ssrf_policy() -> neo_oracle::SsrfHostPolicy {
 /// Appends `.sig` to the URL path component while preserving any query string
 /// or fragment (e.g. pre-signed CDN/object-storage URLs).
 fn append_sig_suffix_to_url(url: &str) -> Result<String> {
-    let mut parsed =
-        reqwest::Url::parse(url).with_context(|| format!("invalid URL '{url}' for .sig lookup"))?;
+    let mut parsed = reqwest::Url::parse(url).context("invalid URL for .sig lookup")?;
     let mut new_path = parsed.path().to_string();
     new_path.push_str(".sig");
     parsed.set_path(&new_path);
@@ -234,8 +235,7 @@ fn validate_http_url_with_policy(
     label: &str,
     policy: neo_oracle::SsrfHostPolicy,
 ) -> Result<reqwest::Url> {
-    let parsed =
-        reqwest::Url::parse(raw).with_context(|| format!("{label}: invalid URL '{raw}'"))?;
+    let parsed = reqwest::Url::parse(raw).with_context(|| format!("{label}: invalid URL"))?;
     match parsed.scheme() {
         "http" | "https" => {}
         other => bail!("{label}: unsupported URL scheme '{other}' (expected http or https)"),
@@ -622,7 +622,12 @@ pub(crate) async fn run_ngd_fast_sync(
             let network_key = ngd_network_key(network)?;
             let catalog = fetch_catalog(&catalog_url, operator.as_deref())
                 .await
-                .with_context(|| format!("fast sync: failed to fetch catalog {catalog_url}"))?;
+                .with_context(|| {
+                    format!(
+                        "fast sync: failed to fetch catalog from {}",
+                        download_origin(&catalog_url)
+                    )
+                })?;
             let packages = catalog
                 .network(network_key)
                 .with_context(|| format!("fast sync: catalog has no '{network_key}' packages"))?;
@@ -785,7 +790,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 .connect_timeout(Duration::from_secs(30))
                 .timeout(CATALOG_TIMEOUT)
                 .build()?;
-            let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
+            let sig_resp = fetch_document(&client, &sig_url).await?;
             let sig_bytes = read_bounded_bytes(
                 sig_resp,
                 crate::sync::ncsp::detached_signature::NCSP_SIG_ENVELOPE_LEN,
@@ -910,13 +915,26 @@ async fn read_bounded_bytes(
         bail!("{label} content-length {len} exceeds {max_bytes} bytes");
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
             bail!("{label} exceeds {max_bytes} byte limit");
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+async fn fetch_document(client: &reqwest::Client, url: &str) -> Result<reqwest::Response> {
+    Ok(client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)?)
 }
 
 async fn fetch_catalog(
@@ -928,7 +946,7 @@ async fn fetch_catalog(
         .connect_timeout(Duration::from_secs(30))
         .timeout(CATALOG_TIMEOUT)
         .build()?;
-    let response = client.get(source_url).send().await?.error_for_status()?;
+    let response = fetch_document(&client, source_url).await?;
     let bytes = read_bounded_bytes(response, MAX_CATALOG_BYTES, "fast sync catalog").await?;
     // The same explicit operator must attest to both the catalog and
     // package, even at a URL whose ordinary block catalog is unsigned.
@@ -947,7 +965,7 @@ async fn fetch_catalog(
     if let Some(pinned_pk) = verify_pk {
         let sig_url = append_sig_suffix_to_url(source_url)?;
         validate_http_url(&sig_url, "fast sync catalog signature")?;
-        let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
+        let sig_resp = fetch_document(&client, &sig_url).await?;
         let sig_bytes = read_bounded_bytes(
             sig_resp,
             crate::sync::ncsp::detached_signature::NCSP_SIG_ENVELOPE_LEN,
@@ -959,7 +977,7 @@ async fn fetch_catalog(
         )?;
         info!(
             target: "neo::fast_sync",
-            catalog = %source_url,
+            catalog = %download_origin(source_url),
             "fast sync catalog ML-DSA-65 signature verified"
         );
     }
@@ -977,7 +995,8 @@ async fn probe_range_total(client: &reqwest::Client, url: &str) -> Result<Option
             .send(),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("range probe timed out"))??;
+    .map_err(|_| anyhow::anyhow!("range probe timed out"))?
+    .map_err(reqwest::Error::without_url)?;
 
     if resp.status().as_u16() != 206 {
         return Ok(None);
@@ -989,28 +1008,78 @@ async fn probe_range_total(client: &reqwest::Client, url: &str) -> Result<Option
     Ok(probe.total)
 }
 
+// Keep signed object paths, query parameters and credentials out of durable
+// resume files. Older releases stored the URL itself. Match it exactly once
+// and rewrite as a fingerprint the next time this checkpoint is saved.
+fn source_id(url: &str) -> String {
+    Hex::encode(Crypto::sha256(url.as_bytes()))
+}
+
+pub(crate) fn download_origin(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .map_or_else(|_| "<invalid>".into(), |u| u.origin().ascii_serialization())
+}
+
+fn load_metadata<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    // 64 GiB at the default 8 MiB per segment needs at most 8192 flags.
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let info = path.symlink_metadata().ok()?;
+    if !info.is_file() || info.len() > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_metadata(path: &Path, value: &impl Serialize) -> Result<()> {
+    let folder = path
+        .parent()
+        .context("download metadata path requires a parent")?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".neo-sync-meta-")
+        .tempfile_in(folder)?;
+    std::io::Write::write_all(file.as_file_mut(), &serde_json::to_vec(value)?)?;
+    file.persist(path)
+        .context("publish fast sync download metadata")?;
+    Ok(())
+}
+
 fn check_verified_marker(dest: &Path, url: &str) -> bool {
-    let marker_path = verified_marker_path(dest);
-    let Ok(bytes) = fs::read(&marker_path) else {
-        return false;
-    };
-    let Ok(marker) = serde_json::from_slice::<VerifiedMarker>(&bytes) else {
+    let Some(marker) = load_metadata::<VerifiedMarker>(&verified_marker_path(dest)) else {
         return false;
     };
     let Ok(meta) = dest.metadata() else {
         return false;
     };
-    marker.url == url && meta.len() == marker.size && verify_package_archive_header(dest).is_ok()
+    let legacy = marker.source_sha256 == url;
+    if (!legacy && marker.source_sha256 != source_id(url))
+        || meta.len() != marker.size
+        || verify_package_archive_header(dest).is_err()
+    {
+        return false;
+    }
+    if legacy {
+        let _ = write_verified_marker(dest, url, marker.size);
+    }
+    true
 }
 
 fn write_verified_marker(dest: &Path, url: &str, size: u64) -> Result<()> {
-    let marker = VerifiedMarker {
-        url: url.to_string(),
-        size,
-    };
-    let bytes = serde_json::to_vec(&marker)?;
-    fs::write(verified_marker_path(dest), bytes)?;
-    Ok(())
+    save_metadata(
+        &verified_marker_path(dest),
+        &VerifiedMarker {
+            source_sha256: source_id(url),
+            size,
+        },
+    )
 }
 
 /// Validates that `path` is either a readable `.zip` containing an `.acc` entry
@@ -1115,18 +1184,19 @@ fn load_or_init_part_meta(
     segment_bytes: u64,
 ) -> (PartMeta, bool) {
     let seg_count = total_len.div_ceil(segment_bytes) as usize;
-    if let Ok(bytes) = fs::read(meta_path)
-        && let Ok(meta) = serde_json::from_slice::<PartMeta>(&bytes)
-        && meta.url == url
+    let source_sha256 = source_id(url);
+    if let Some(mut meta) = load_metadata::<PartMeta>(meta_path)
+        && (meta.source_sha256 == source_sha256 || meta.source_sha256 == url)
         && meta.total_len == total_len
         && meta.segment_bytes == segment_bytes
         && meta.completed.len() == seg_count
     {
+        meta.source_sha256 = source_sha256;
         return (meta, true);
     }
     (
         PartMeta {
-            url: url.to_string(),
+            source_sha256,
             total_len,
             segment_bytes,
             completed: vec![false; seg_count],
@@ -1136,16 +1206,7 @@ fn load_or_init_part_meta(
 }
 
 fn save_part_meta(meta_path: &Path, meta: &PartMeta) -> Result<()> {
-    let bytes = serde_json::to_vec(meta)?;
-    let tmp_path = {
-        let mut os = meta_path.as_os_str().to_os_string();
-        os.push(".tmp");
-        PathBuf::from(os)
-    };
-    fs::write(&tmp_path, bytes)?;
-    let _ = fs::remove_file(meta_path);
-    fs::rename(&tmp_path, meta_path)?;
-    Ok(())
+    save_metadata(meta_path, meta)
 }
 
 fn segment_bounds(seg_idx: usize, segment_bytes: u64, total_len: u64) -> (u64, u64) {
@@ -1175,7 +1236,8 @@ async fn fetch_segment_with_retry(
                 .get(url)
                 .header(reqwest::header::RANGE, &range_header)
                 .send()
-                .await?;
+                .await
+                .map_err(reqwest::Error::without_url)?;
             let status = response.status();
             if matches!(status.as_u16(), 200 | 416) {
                 // The server ignored the range or it no longer fits the resource.
@@ -1191,7 +1253,7 @@ async fn fetch_segment_with_retry(
                 .await
                 .map_err(|_| anyhow::anyhow!("segment {seg_idx} stalled while reading chunk"))?
             {
-                let chunk = chunk?;
+                let chunk = chunk.map_err(reqwest::Error::without_url)?;
                 if buf.len().saturating_add(chunk.len()) > expected_len {
                     bail!("segment {seg_idx} returned more bytes than requested ({expected_len})");
                 }
@@ -1516,6 +1578,14 @@ async fn download_package_with_options(
             Err(error) if pinned_sha && !resumed && error.is::<DigestMismatch>() => {
                 return Err(error);
             }
+            Err(error) if attempt == DOWNLOAD_ATTEMPTS => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "fast sync: download from {} failed after {attempt} attempts",
+                        download_origin(url)
+                    )
+                });
+            }
             Err(error) => {
                 warn!(
                     target: "neo::fast_sync",
@@ -1524,13 +1594,11 @@ async fn download_package_with_options(
                     error = %error,
                     "fast sync: download attempt failed; retrying"
                 );
-                if attempt < DOWNLOAD_ATTEMPTS {
-                    tokio::time::sleep(RETRY_DELAY).await;
-                }
+                tokio::time::sleep(RETRY_DELAY).await;
             }
         }
     }
-    bail!("fast sync: download failed after {DOWNLOAD_ATTEMPTS} attempts: {url}")
+    bail!("fast sync: no download attempts configured")
 }
 
 /// Extracts the `.acc` payload from the package archive.

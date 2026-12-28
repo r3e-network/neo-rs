@@ -111,7 +111,7 @@ pub(super) async fn download_attempt_single(
         if offset > 0 {
             request = request.header(header::RANGE, format!("bytes={offset}-"));
         }
-        let response = request.send().await?;
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
         let (end, total) = match response.status() {
             StatusCode::RANGE_NOT_SATISFIABLE => {
                 let _ = tokio::fs::remove_file(dest).await;
@@ -197,7 +197,7 @@ async fn write_body(
         .await
         .context("fast sync download stalled while reading chunk")?
     {
-        let chunk = chunk?;
+        let chunk = chunk.map_err(reqwest::Error::without_url)?;
         downloaded = downloaded
             .checked_add(chunk.len() as u64)
             .context("fast sync download size overflow")?;

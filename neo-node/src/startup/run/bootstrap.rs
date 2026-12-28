@@ -79,13 +79,13 @@ pub(super) fn resolve_bootstrap_sync_modes(
         tracing::info!(
             target: "neo::fast_sync",
             storage = storage_path.unwrap_or(""),
-            catalog = %crate::sync::fast_sync::effective_fast_sync_url(
+            catalog = %crate::sync::fast_sync::download_origin(crate::sync::fast_sync::effective_fast_sync_url(
                 &node_config.fast_sync,
                 node_config
                     .network
                     .network_magic
                     .unwrap_or(neo_primitives::constants::MAINNET_MAGIC),
-            ),
+            )),
             "fresh storage directory; starting automatic fast sync"
         );
     }
