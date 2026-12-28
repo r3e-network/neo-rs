@@ -193,6 +193,9 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             )?,
             TAG_SECTION5_ANCHOR_FRAME => {
                 payload.ingest(&cutoff_manifest, kind, &raw)?;
+                if payload.ledger_count() as u64 > manifest.total_cutoff_ledger_records {
+                    bail!("NCSP v3 cutoff ledger section exceeds manifest count");
+                }
             }
             TAG_SECTION6_TOKEN_HINTS_FRAME => {
                 let decoded = decode_token_hints(&raw)?;
@@ -281,6 +284,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     // verification and durable flush succeed.
     let mut anchor_blocks = payload.take_window()?;
     verify_window(&cutoff_manifest, &anchor_blocks, &settings)?;
+    payload.sort_history_for_storage();
     let cutoff_external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor] =
         if manifest.cutoff_height == manifest.tip_height {
             &external_tip_anchors
