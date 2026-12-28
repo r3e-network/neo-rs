@@ -18,7 +18,7 @@ use neo_primitives::durable_fs::JournalLease;
 use neo_primitives::time_provider::unix_secs;
 use neo_storage::persistence::StoreCheckpoint;
 use neo_system::NeoSystem;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 // The console-triggered job below exists only in builds that embed the
 // console; the restore drill is the only other user of shared handles.
@@ -69,10 +69,8 @@ pub(crate) struct BackupReport {
 /// `target` must not exist. Each provider flushes and checkpoints one store
 /// at a time. A live index can include writes beyond the primary snapshot.
 /// Verify the restored tips before serving traffic from indexed roles.
-/// On failure `target` is removed, unless the store
-/// copies succeeded and only the manifest could not be written; such a
-/// directory is reported and left for the operator, because a copy that
-/// crossed filesystems can take hours.
+/// Until checkpoint_all succeeds, only the provider knows whether it created
+/// the target. Keep completed copies on a manifest error for inspection.
 pub(crate) fn create_backup(
     system: &NeoSystem,
     storage_path: Option<&str>,
@@ -106,31 +104,15 @@ pub(crate) fn create_backup(
 
     let height_at_start = system.current_block_index();
     let hash_at_start = system.block_hash_at(height_at_start);
-    let stores = match system.store_provider().checkpoint_all(&target) {
-        Ok(stores) => stores,
-        Err(err) => {
-            warn!(
-                target: "neo",
-                target = %target.display(),
-                error = %err,
-                "storage backup failed; removing the incomplete directory"
-            );
-            if let Err(cleanup) = fs::remove_dir_all(&target)
-                && cleanup.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(
-                    target: "neo",
-                    target = %target.display(),
-                    error = %cleanup,
-                    "failed to remove the incomplete backup directory; delete it by hand"
-                );
-            }
-            return Err(format!(
+    let stores = system
+        .store_provider()
+        .checkpoint_all(&target)
+        .map_err(|err| {
+            format!(
                 "failed to checkpoint the node's stores into {}: {err}",
                 target.display()
-            ));
-        }
-    };
+            )
+        })?;
     let height_at_end = system.current_block_index();
 
     // Flush any live FlatHistoryStore before snapshotting sidecar files so
@@ -1011,6 +993,43 @@ mod tests {
         ];
         assert!(write_manifest(&path, &fields).is_err());
         assert!(!path.exists(), "a refused manifest is not written");
+    }
+
+    #[tokio::test]
+    async fn losing_a_backup_target_race_preserves_the_other_copy() {
+        use neo_storage::persistence::{Store, StoreProvider, providers::MemoryStoreProvider};
+        use neo_storage::{StorageError, StorageResult};
+        use std::sync::Arc;
+
+        struct Contended;
+        impl StoreProvider for Contended {
+            fn name(&self) -> &str {
+                "Contended"
+            }
+
+            fn get_store(&self, path: &str) -> StorageResult<Arc<dyn Store>> {
+                MemoryStoreProvider.get_store(path)
+            }
+
+            fn checkpoint_all(&self, target: &Path) -> StorageResult<Vec<StoreCheckpoint>> {
+                // Another job claims the target after the node's preflight.
+                fs::create_dir(target).unwrap();
+                fs::write(target.join(BACKUP_MANIFEST), b"other copy").unwrap();
+                Err(StorageError::invalid_operation("already exists"))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("backup");
+        let system =
+            NeoSystem::new(ProtocolSettings::default(), Some(Arc::new(Contended)), None).unwrap();
+        let err = create_backup(&system, None, &target).unwrap_err();
+        system.shutdown().await.unwrap();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(
+            fs::read(target.join(BACKUP_MANIFEST)).unwrap(),
+            b"other copy"
+        );
     }
 
     #[tokio::test]

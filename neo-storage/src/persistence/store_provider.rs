@@ -39,6 +39,8 @@ pub trait StoreProvider: Send + Sync + Any {
     /// Stores are copied one after another while the node keeps running, so a
     /// later store may include writes the first one does not. `target` must not
     /// exist; a provider that cannot take checkpoints writes nothing there.
+    /// The provider must claim the target exclusively. On failure only the
+    /// provider may clean up a target it successfully created.
     fn checkpoint_all(&self, target: &Path) -> StorageResult<Vec<StoreCheckpoint>> {
         let _ = target;
         Err(crate::error::StorageError::InvalidOperation {

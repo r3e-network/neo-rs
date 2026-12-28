@@ -171,7 +171,16 @@ impl StoreProvider for MdbxStoreProvider {
             )));
         }
 
-        fs::create_dir_all(target).map_err(|err| {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                StorageError::io(format!(
+                    "failed to create checkpoint parent {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        // A competing job may have claimed the name after the preflight.
+        fs::create_dir(target).map_err(|err| {
             StorageError::io(format!(
                 "failed to create checkpoint directory {}: {err}",
                 target.display()
@@ -183,7 +192,17 @@ impl StoreProvider for MdbxStoreProvider {
         for (source, store) in live {
             let name = unique_store_name(&source, &mut taken);
             let checkpoint_path = target.join(&name);
-            store.checkpoint(&checkpoint_path)?;
+            if let Err(err) = store.checkpoint(&checkpoint_path) {
+                if let Err(cleanup) = fs::remove_dir_all(target)
+                    && cleanup.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(StorageError::io(format!(
+                        "{err}; failed to remove incomplete checkpoint {}: {cleanup}",
+                        target.display()
+                    )));
+                }
+                return Err(err);
+            }
             checkpoints.push(StoreCheckpoint {
                 name,
                 source_path: source,

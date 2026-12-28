@@ -620,11 +620,13 @@ fn runtime_sync_modes_reopen_checkpoint_and_key_space_sizes() {
     assert_eq!(report.bytes, (5 + 20) + (6 + 2048));
 
     // Checkpoint_all while store is open.
-    let ckpt_target = ckpt_dir.path().join("backup");
+    let ckpt_target = ckpt_dir.path().join("nested/backup");
     let ckpts = provider
         .checkpoint_all(&ckpt_target)
         .expect("checkpoint_all");
     assert_eq!(ckpts.len(), 1);
+    assert!(provider.checkpoint_all(&ckpt_target).is_err());
+    assert!(ckpts[0].checkpoint_path.join("mdbx.dat").is_file());
 
     drop(store);
 
