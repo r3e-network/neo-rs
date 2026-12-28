@@ -1,13 +1,17 @@
 ## Summary
-- 
 
-## Testing
-- [ ] `cargo fmt --all`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] Additional (if applicable): 
+Describe the observed problem and the expected behavior. Link the relevant issue.
 
-## Checklist
-- [ ] Changelog updated (if behaviour/tooling/CLI changes)
-- [ ] Docs updated (if user-facing config/runtime changes)
-- [ ] Security impact considered (follow `SECURITY.md` for vuln reports)
+## Checks
+
+- [ ] Run `cargo fmt --all --check`.
+- [ ] Run `cargo clippy --locked --workspace --all-targets --profile test -- -D warnings`.
+- [ ] Run `cargo test --locked --workspace`.
+- [ ] Include focused regression results and call out skipped checks.
+
+## Operator impact
+
+- [ ] Update the changelog and relevant guides for configuration, CLI or behavior changes.
+- [ ] Describe data compatibility and recovery for storage or deployment changes.
+- [ ] For protocol changes, cover replay before, at and after activation.
+- [ ] Review security implications. Use [private reporting](../SECURITY.md) for sensitive issues.
