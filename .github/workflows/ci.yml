@@ -1,9 +1,9 @@
 name: CI
 
-# The quick gate on every push and pull request uses Linux jobs limited to
-# 15 minutes each. The broader feature matrix, Miri and benchmarks run on the
-# developer's machine with scripts/verify-local. Fuzz targets are run locally
-# by hand (cargo fuzz run ...), not in CI.
+# Linux jobs have a 15-minute limit or less, except for the workspace test
+# job that also compiles all test binaries. Run the broader feature matrix,
+# Miri and benchmarks locally with scripts/verify-local. Run fuzz targets
+# separately with cargo fuzz run <target>.
 
 'on':
   push:
@@ -121,11 +121,9 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    # Fifteen minutes, like every job here. The build takes about five on a
-    # warm cargo cache and more than fifteen on a cold one, so a first run after
-    # the cache expired can run out of time; the cache is then saved all the
-    # same and the next run finishes.
-    timeout-minutes: 15
+    # Restoring cached dependencies still leaves all workspace test binaries
+    # to compile. Allow time for nextest and doctests after a slow build.
+    timeout-minutes: 25
     steps:
     - uses: actions/checkout@v4
     - name: Reclaim runner disk space

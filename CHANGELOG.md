@@ -31,6 +31,7 @@ See the [operator release notes](docs/releases/v1.3.0.md) for installation and u
 ### Distribution and maintenance
 
 - Fixed the [browser light client](docs/light-client.md) loader and aligned TypeScript exports with JavaScript. A missing storage proof now leaves the balance unknown. The build verifies the actual WebAssembly bundle.
+- Increased the workspace test job limit from 15 to 25 minutes so a slow cached build leaves time for the tests and doctests.
 - Unified native packaging. Installers check that all three binaries exist and are nonempty, then verify the node version before replacement. Automatic upgrades still replace only the node. Keep the matching guides and scripts with the deployment.
 - Replaced host-specific watchdog and database inspection scripts with [current operator commands](scripts/README.md). The C# migration helper makes a private backup and a bootstrap plan. It leaves conversion and node startup to the operator.
 - Reorganized the [documentation index](docs/README.md), [architecture map](ARCHITECTURE.md) and [historical material](docs/archive/README.md).
