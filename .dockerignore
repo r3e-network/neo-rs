@@ -1,27 +1,98 @@
-target
-# Per-task cargo target directories (dozens of GB on a developer machine).
-.target-*
-dist
-data
-Logs
-logs
-ApplicationLogs_*
-Data_*
-benchmark-results
-backups
-tmp
-reports
-*.tar.gz
-*.log
-.git
-.github
-formal
-rust_out
+# Both node images build from the repository root. Keep the context limited to
+# their COPY inputs, even when a local checkout contains separate build trees.
+*
+!.dockerignore
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+
+# Workspace crates need manifests, sources (including Web and Explorer assets)
+# and the two gRPC build scripts with their protobuf definitions.
+!neo-primitives
+!neo-cryptography
+!neo-mpt
+!neo-storage
+!neo-vm
+!neo-protocol
+!neo-execution
+!neo-p2p
+!neo-neofs
+!neo-oracle
+!neo-light-client
+!neo-web
+!neo-rpc-server
+!neo-system
+!neo-wallets
+!neo-keystore
+!neo-consensus
+!neo-probe
+!neo-node
+neo-*/*
+!neo-*/Cargo.toml
+!neo-*/src
+!neo-*/build.rs
+!neo-keystore/proto
+!neo-neofs/proto
+
+# Cargo also resolves these members and their declared targets for a locked
+# build of neo-node. Exclude unrelated tools, reports and local binaries.
+!tests
+tests/*
+!tests/Cargo.toml
+!tests/src
+!tests/tests
+!tests/benches
+!benches-package
+benches-package/*
+!benches-package/Cargo.toml
+!benches-package/benches
+!tools
+tools/*
+!tools/neo-anvil
+!tools/neo-validator
+!tools/state-root-diff
+!tools/parity-oracle
+!tools/parity-fuzz
+tools/*/*
+!tools/*/Cargo.toml
+!tools/*/src
+!tools/state-root-diff/*.rs
+!tools/state-root-diff/mainnet_state_verifier
+!tools/state-root-diff/rpc_block
+!tools/state-root-diff/sweep
+
+# Only these scripts and templates are copied into either image.
+!scripts
+scripts/*
+!scripts/docker-entrypoint.sh
+!config
+config/*
+!config/config.example.toml
+!deployment
+deployment/*
+!deployment/mainnet
+deployment/mainnet/*
+!deployment/mainnet/Dockerfile
+!deployment/neofs
+deployment/neofs/*
+!deployment/neofs/neofs-storage.toml
+
+# Keep local artifacts out of allowed subtrees too.
+**/target
+**/target-*
+**/.target-*
+**/.tools
+**/outputs
+**/.ruff_cache
 **/__pycache__
-tools/csharp-*/bin
-tools/csharp-*/obj
-tools/parity-oracle/csharp-oracle/bin
-tools/parity-oracle/csharp-oracle/obj
+**/node_modules
+**/*.log
+**/*.tar.gz
+**/*.acc
+**/*.ncsp
+**/mdbx.dat
+**/mdbx.lck
 
 # Local operator state, credentials and devnet identities
 **/.env
