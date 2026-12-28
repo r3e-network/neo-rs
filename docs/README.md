@@ -67,6 +67,7 @@ results. For launch commands and current defaults use the guides above.
 
 | Evidence | Scope |
 | --- | --- |
+| [v1.3.0 发布前核对记录](releases/v1.3.0-validation.md) | Installation, distribution, network and replay checks and their limits |
 | [Bug ledger](BUGFIX_LEDGER.md) and [optimization review](OPTIMIZATION_REVIEW.md) | Initial audit, reproduction records and comparisons |
 | [Consensus recovery review](CONSENSUS_RECOVERY_REVIEW.md) | Recovery, supervision and local transaction handling |
 | [Snapshot restore review](NCSP_RESTORE_REVIEW.md) and [sync acceptance](NCSP_SYNC_ACCEPTANCE.md) | Restore checks, sync phases and delivery evidence |
