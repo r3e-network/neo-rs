@@ -69,6 +69,17 @@ def check_shards(args, work, command, report, frame, anchor):
         subset = work / "partial"
         subset.mkdir()
         partial = [*host, "verify", *inputs, *pins, "--proofs", subset]
+        run([*partial, "--native-rest"], reject=b"no proofs verified")
+        # Reuse existing files without creating a CPU proof. A successful
+        # single-shard result must not claim to verify the aggregate.
+        one = json.loads(run([*host, "prove", *flags, "--index", "0"]))
+        require(one["generated_shards"] == 0 and one["verified_shards"] == 1
+                and one["scope"] == "contract_state_shard_only" and one["index"] == 0
+                and not one["verified"] and not one["root_checked"],
+                "unexpected single-shard resume")
+        resumed = json.loads(run([*host, "prove", *flags]))
+        require(resumed == out and resumed["generated_shards"] == 0,
+                "failed to reuse the existing proofs")
         first = subset / "part-000000.proof"
         first.write_bytes((args.shard_proofs / first.name).read_bytes())
         run(partial, reject=b"missing proof for shard 1")
@@ -163,7 +174,7 @@ def check(args, work):
         state.write_bytes(altered)
         run([args.host, "execute", "--input", state], reject=b"state root mismatch")
         run([*command[:-1], "00" * 32], reject=b"snapshot ID mismatch")
-        count = len(cases) + 5 + (5 if shards else 0)
+        count = len(cases) + 5 + (6 if shards else 0)
     print(json.dumps({
         "fixture_only": True, "height": root["index"], "snapshot_id": original["snapshot_id"],
         "rows": original["contract_state"]["rows"], "scope": result["scope"],

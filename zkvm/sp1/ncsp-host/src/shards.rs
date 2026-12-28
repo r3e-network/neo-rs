@@ -225,7 +225,9 @@ pub(super) fn run(command: Command) -> Result<Value> {
             stdin.write_vec(shard.frame(&mut file)?);
             prover.prove(&pk, stdin).compressed().run()?
         } else if native_rest {
-            roots.push(native_root(shard, &mut file)?);
+            // Check every supplied proof first. An empty directory or an
+            // invalid receipt should never trigger a full native rebuild.
+            roots.push(None);
             continue;
         } else {
             anyhow::bail!("missing proof for shard {i}");
@@ -240,7 +242,7 @@ pub(super) fn run(command: Command) -> Result<Value> {
             write_proof(&dest, &proof)?;
             generated += 1;
         }
-        roots.push(root);
+        roots.push(Some(root));
         proven += shard.rows as u64;
         verified += 1;
     }
@@ -252,8 +254,16 @@ pub(super) fn run(command: Command) -> Result<Value> {
     if let Some(i) = index {
         out["scope"] = json!("contract_state_shard_only");
         out["index"] = json!(i);
-        out["subroot"] = json!(roots[0].to_string());
+        out["subroot"] = json!(roots[0].context("missing proven subtree")?.to_string());
     } else {
+        let roots = roots
+            .into_iter()
+            .zip(&plan.shards)
+            .map(|(root, shard)| match root {
+                Some(root) => Ok(root),
+                None => native_root(shard, &mut file),
+            })
+            .collect::<Result<Vec<_>>>()?;
         check_root(&plan, &roots, &mut out)?;
         out["native_rows"] = json!(plan.rows - proven);
         out["verified"] = json!(verified == plan.shards.len() && proven == plan.rows);

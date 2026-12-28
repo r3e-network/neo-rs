@@ -2,7 +2,7 @@
 name = "neo-zk-ncsp-host"
 version = "0.1.0"
 edition = "2024"
-description = "Local SP1 prover and offline verifier for a small indexed NCSP contract state"
+description = "Local SP1 prover and offline verifier for indexed NCSP contract states and subtrees"
 license = "MIT"
 
 [dependencies]
