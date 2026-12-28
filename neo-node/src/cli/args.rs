@@ -882,7 +882,8 @@ pub(crate) struct NodeCli {
     #[arg(long, env = "NEO_FAST_SYNC", help_heading = "Sync & Maintenance")]
     pub fast_sync: bool,
 
-    /// Do not start fast sync automatically when the storage directory is missing or empty.
+    /// Disable package downloads for this launch, including explicit URLs and --fast-sync.
+    /// Local imports, NeoFS block sync and normal P2P catch-up are separate.
     #[arg(long, help_heading = "Sync & Maintenance")]
     pub no_fast_sync: bool,
 

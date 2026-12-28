@@ -33,7 +33,7 @@ use std::{
     io::{Read, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -48,6 +48,7 @@ use tracing::{info, warn};
 
 use crate::config::FastSyncSection;
 use crate::sync::ncsp::ImportLayout;
+use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
 
 mod catalog_source;
 pub(crate) use catalog_source::{effective_fast_sync_url, url_selects_ngd_package};
@@ -64,8 +65,6 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle timeout between streamed response chunks.
 const DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Download progress log interval.
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 /// Read chunk for streaming MD5 over large package files.
 const MD5_CHUNK: usize = 4 * 1024 * 1024;
 /// Maximum downloadable package size (64 GiB, covering compressed and raw `.acc`).
@@ -576,6 +575,13 @@ pub(crate) async fn run_ngd_fast_sync(
     temp_state_verifier: bool,
     import_only: bool,
 ) -> Result<()> {
+    let progress = SyncProgress::of(system);
+    let kind = if settings.trust_indexes {
+        SyncKind::NcspV4
+    } else {
+        SyncKind::FastSync
+    };
+    progress.begin(kind, Phase::Resolving);
     settings.validate_package_pin()?;
     let target = resolve_download_target(settings, network)?;
     let operator = if settings.trust_indexes {
@@ -627,6 +633,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 bail!("indexed NCSP catalog is empty");
             }
             if local_height >= tip {
+                progress.target_height(tip);
                 info!(
                     target: "neo::fast_sync",
                     local_height,
@@ -652,8 +659,6 @@ pub(crate) async fn run_ngd_fast_sync(
             ensure_ncsp_bootstrap_allowed_for_height(url.path(), package.start, local_height)?;
             info!(
                 target: "neo::fast_sync",
-                catalog = %catalog_url,
-                package = %package.path,
                 start = package.start,
                 end = package.end,
                 local_height,
@@ -690,7 +695,6 @@ pub(crate) async fn run_ngd_fast_sync(
             }
             info!(
                 target: "neo::fast_sync",
-                url = %url,
                 has_md5 = expected_md5.is_some(),
                 connections = opts.connections,
                 "fast sync: using custom package download URL"
@@ -700,18 +704,22 @@ pub(crate) async fn run_ngd_fast_sync(
         }
     };
 
+    if let Some(height) = catalog_tip {
+        progress.target_height(height);
+    }
+    if layout == ImportLayout::Mainnet15929943 {
+        progress.kind(SyncKind::NcspV2);
+    }
     fs::create_dir_all(&cache_dir)
         .with_context(|| format!("fast sync: failed to create {}", cache_dir.display()))?;
-    let received = std::time::Instant::now();
-    download_package_with_options(&download_url, &package_path, expected_md5.as_deref(), opts)
-        .await?;
-
-    info!(
-        target: "neo::fast_sync",
-        package = %package_path.display(),
-        elapsed_ms = received.elapsed().as_secs_f64() * 1_000.0,
-        "fast sync: package ready for import"
-    );
+    download_package_with_options(
+        &download_url,
+        &package_path,
+        expected_md5.as_deref(),
+        opts,
+        &progress,
+    )
+    .await?;
     if layout == ImportLayout::Mainnet15929943 || crate::sync::ncsp::is_ncsp_file(&package_path)? {
         let mut sig_path = package_path.as_os_str().to_os_string();
         sig_path.push(".sig");
@@ -738,6 +746,9 @@ pub(crate) async fn run_ngd_fast_sync(
                 layout.version()
             );
         }
+        if !settings.trust_indexes && layout == ImportLayout::V3 {
+            progress.kind(SyncKind::NcspV3);
+        }
         // An extensionless URL can also deliver an NCSP. Recheck the live store.
         require_fresh_ncsp_destination(bootstrap_height(system))?;
         let require_pqc_sig = settings.trust_indexes
@@ -752,6 +763,7 @@ pub(crate) async fn run_ngd_fast_sync(
             );
         }
         if require_pqc_sig {
+            progress.phase(Phase::VerifyingSignature);
             let sig_url = append_sig_suffix_to_url(&download_url)?;
             validate_http_url(&sig_url, "fast sync NCSP package signature")?;
             let client = fast_sync_http_client_builder()
@@ -768,17 +780,21 @@ pub(crate) async fn run_ngd_fast_sync(
             fs::write(&sig_path, &sig_bytes)
                 .with_context(|| format!("write NCSP package signature {}", sig_path.display()))?;
         }
-        let summary = if let Some(key) = operator.as_deref() {
-            crate::sync::ncsp::indexed::import_with_key(
-                system,
-                &package_path,
-                key,
-                catalog_tip,
-                settings,
-            )
-        } else {
-            crate::sync::ncsp::import_downloaded_ncsp(system, &package_path, layout)
-        }
+        let import_settings = settings.clone();
+        let summary = super::on_import_worker(system, &package_path, move |system, path| {
+            if let Some(key) = operator.as_deref() {
+                crate::sync::ncsp::indexed::import_with_key(
+                    system,
+                    path,
+                    key,
+                    catalog_tip,
+                    &import_settings,
+                )
+            } else {
+                crate::sync::ncsp::import_downloaded_ncsp(system, path, layout)
+            }
+        })
+        .await
         .context("fast sync: failed to verify and import the NCSP package")?;
         if !settings.keep_package {
             let _ = fs::remove_file(&sig_path);
@@ -797,6 +813,7 @@ pub(crate) async fn run_ngd_fast_sync(
         if settings.trust_indexes {
             bail!("--trust-ncsp-indexes cannot fall back to a block archive");
         }
+        progress.kind(SyncKind::Acc);
         if crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
             bail!(
                 "fast sync: a block archive cannot resume an incomplete NCSP import. Retry with a verified NCSP package"
@@ -808,8 +825,12 @@ pub(crate) async fn run_ngd_fast_sync(
             handlers.set_state_root_enabled(false);
             let _ = handlers.shutdown_async_pipeline(Duration::from_secs(30));
         }
-        let summary = crate::sync::import_acc::import_acc_file(system, &package_path, storage_path)
-            .context("fast sync: failed to import the data package")?;
+        let storage = storage_path.map(str::to_owned);
+        let summary = super::on_import_worker(system, &package_path, move |system, path| {
+            crate::sync::import_acc::import_acc_file(system, path, storage.as_deref())
+        })
+        .await
+        .context("fast sync: failed to import the data package")?;
         crate::startup::log_acc_import_summary(&summary);
         info!(
             target: "neo::fast_sync",
@@ -1194,6 +1215,7 @@ async fn download_parallel_ranges(
     total_len: u64,
     expected_md5: Option<&str>,
     opts: DownloadOptions,
+    progress: &SyncProgress,
 ) -> Result<RangeDownload> {
     let part_path = part_data_path(dest);
     let meta_path = part_meta_path(dest);
@@ -1226,11 +1248,16 @@ async fn download_parallel_ranges(
         })
         .sum();
 
+    // The preallocated file already has total_len bytes, including holes.
+    // Only a valid checkpoint can credit completed ranges before this pass.
+    progress.update(
+        Phase::Downloading,
+        Unit::Bytes,
+        already_bytes,
+        Some(total_len),
+    );
     info!(
         target: "neo::fast_sync",
-        url = %url,
-        total_mb = format_args!("{:.1}", total_len as f64 / (1024.0 * 1024.0)),
-        resumed_mb = format_args!("{:.1}", already_bytes as f64 / (1024.0 * 1024.0)),
         pending_segments = pending.len(),
         total_segments = meta.completed.len(),
         connections = opts.connections,
@@ -1243,8 +1270,7 @@ async fn download_parallel_ranges(
             tokio::sync::mpsc::channel::<(usize, u64, Vec<u8>)>(opts.connections.max(1));
         let writer_part = part_path.clone();
         let writer_meta_path = meta_path.clone();
-        let writer_url = url.to_string();
-        let writer_connections = opts.connections;
+        let writer_progress = progress.clone();
         let writer_task = tokio::spawn(async move {
             let mut file = tokio::fs::OpenOptions::new()
                 .read(true)
@@ -1252,17 +1278,18 @@ async fn download_parallel_ranges(
                 .open(&writer_part)
                 .await?;
             let mut downloaded = already_bytes;
-            let mut interval_bytes = 0u64;
             let mut written_since_checkpoint = 0usize;
-            let started = Instant::now();
-            let mut last_log = Instant::now();
 
             while let Some((seg_idx, offset, data)) = rx.recv().await {
                 file.seek(SeekFrom::Start(offset)).await?;
                 file.write_all(&data).await?;
-                let len = data.len() as u64;
-                downloaded = downloaded.saturating_add(len);
-                interval_bytes = interval_bytes.saturating_add(len);
+                downloaded = downloaded.saturating_add(data.len() as u64);
+                writer_progress.update(
+                    Phase::Downloading,
+                    Unit::Bytes,
+                    downloaded,
+                    Some(total_len),
+                );
                 meta.completed[seg_idx] = true;
                 written_since_checkpoint += 1;
                 if written_since_checkpoint >= META_CHECKPOINT_INTERVAL {
@@ -1270,28 +1297,11 @@ async fn download_parallel_ranges(
                     save_part_meta(&writer_meta_path, &meta)?;
                     written_since_checkpoint = 0;
                 }
-                if last_log.elapsed() >= PROGRESS_INTERVAL {
-                    let secs = last_log.elapsed().as_secs_f64().max(0.001);
-                    let inst_mbps = (interval_bytes as f64 / (1024.0 * 1024.0)) / secs;
-                    let pct = (downloaded as f64 * 100.0) / (total_len.max(1) as f64);
-                    info!(
-                        target: "neo::fast_sync",
-                        downloaded_mb = format_args!("{:.1}", downloaded as f64 / (1024.0 * 1024.0)),
-                        total_mb = format_args!("{:.1}", total_len as f64 / (1024.0 * 1024.0)),
-                        progress_pct = format_args!("{pct:.1}"),
-                        rate_mb_per_s = format_args!("{inst_mbps:.2}"),
-                        connections = writer_connections,
-                        elapsed_secs = format_args!("{:.1}", started.elapsed().as_secs_f64()),
-                        "fast sync: downloading package"
-                    );
-                    interval_bytes = 0;
-                    last_log = Instant::now();
-                }
             }
             file.flush().await?;
             file.sync_all().await?;
             save_part_meta(&writer_meta_path, &meta)?;
-            Ok::<(PartMeta, u64), anyhow::Error>((meta, downloaded))
+            Ok::<_, anyhow::Error>(meta)
         });
 
         let fetch_url = url.to_string();
@@ -1325,7 +1335,7 @@ async fn download_parallel_ranges(
         }
         drop(stream);
         drop(tx);
-        let (final_meta, _downloaded) = writer_task
+        let final_meta = writer_task
             .await
             .context("fast sync writer task panicked")??;
         if let Some(err) = fetch_err {
@@ -1335,10 +1345,11 @@ async fn download_parallel_ranges(
             return Err(err);
         }
         if final_meta.completed.iter().any(|&done| !done) {
-            bail!("fast sync: server no longer honors byte ranges for {writer_url}");
+            bail!("fast sync: server no longer honors byte ranges");
         }
     }
 
+    progress.phase(Phase::VerifyingDownload);
     if let Err(err) = verify_downloaded_file(&part_path, expected_md5).await {
         let _ = fs::remove_file(&part_path);
         let _ = fs::remove_file(&meta_path);
@@ -1357,13 +1368,6 @@ async fn download_parallel_ranges(
     if expected_md5.is_none() {
         let _ = write_verified_marker(dest, url, total_len);
     }
-    info!(
-        target: "neo::fast_sync",
-        path = %dest.display(),
-        size_mb = format_args!("{:.1}", total_len as f64 / (1024.0 * 1024.0)),
-        verified_md5 = expected_md5.is_some(),
-        "fast sync: package archive downloaded and verified"
-    );
     Ok(RangeDownload::Complete)
 }
 
@@ -1378,7 +1382,9 @@ async fn download_package_with_options(
     dest: &Path,
     expected_md5: Option<&str>,
     opts: DownloadOptions,
+    progress: &SyncProgress,
 ) -> Result<()> {
+    progress.phase(Phase::CheckingCache);
     if dest.is_file() {
         if let Some(expected) = expected_md5 {
             let path = dest.to_path_buf();
@@ -1391,28 +1397,17 @@ async fn download_package_with_options(
                 }
             })
             .await??;
-            let label = if is_sha256 { "SHA-256" } else { "MD5" };
             if existing.eq_ignore_ascii_case(expected) {
-                info!(
-                    target: "neo::fast_sync",
-                    path = %dest.display(),
-                    digest = label,
-                    "fast sync: package archive already verified; reusing it"
-                );
+                progress.phase(Phase::Cached);
                 return Ok(());
             }
             warn!(
                 target: "neo::fast_sync",
-                path = %dest.display(),
-                digest = label,
+                digest = if is_sha256 { "SHA-256" } else { "MD5" },
                 "fast sync: local package archive does not match expected checksum; re-downloading"
             );
         } else if check_verified_marker(dest, url) {
-            info!(
-                target: "neo::fast_sync",
-                path = %dest.display(),
-                "fast sync: custom package archive already verified; reusing it"
-            );
+            progress.phase(Phase::Cached);
             return Ok(());
         }
     }
@@ -1426,6 +1421,7 @@ async fn download_package_with_options(
 
     let mut attempted_ranges = false;
     if opts.connections > 1 {
+        progress.phase(Phase::Downloading);
         match probe_range_total(&client, url).await {
             Ok(Some(total_len)) if total_len >= opts.min_parallel_bytes => {
                 attempted_ranges = true;
@@ -1443,6 +1439,7 @@ async fn download_package_with_options(
                         total_len,
                         expected_md5,
                         pass,
+                        progress,
                     )
                     .await
                     {
@@ -1490,7 +1487,7 @@ async fn download_package_with_options(
     }
 
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        match download_attempt_single(&client, url, dest, expected_md5).await {
+        match download_attempt_single(&client, url, dest, expected_md5, progress).await {
             Ok(()) => {
                 if attempted_ranges {
                     let _ = fs::remove_file(part_meta_path(dest));
@@ -1515,33 +1512,14 @@ async fn download_package_with_options(
     bail!("fast sync: download failed after {DOWNLOAD_ATTEMPTS} attempts: {url}")
 }
 
-#[cfg(test)]
-async fn download_package(url: &str, dest: &Path, expected_md5: &str) -> Result<()> {
-    download_package_with_options(
-        url,
-        dest,
-        Some(expected_md5),
-        DownloadOptions::from_connections(1),
-    )
-    .await
-}
-
-#[cfg(test)]
-async fn download_attempt(
-    client: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    expected_md5: &str,
-) -> Result<()> {
-    download_attempt_single(client, url, dest, Some(expected_md5)).await
-}
-
 async fn download_attempt_single(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
     expected_md5: Option<&str>,
+    progress: &SyncProgress,
 ) -> Result<()> {
+    progress.phase(Phase::Downloading);
     let resume_from = if dest.is_file() {
         dest.metadata()?.len()
     } else {
@@ -1560,14 +1538,13 @@ async fn download_attempt_single(
     if !status.is_success() {
         bail!("HTTP {status}");
     }
+    let content_range = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok());
     let resuming = if status.as_u16() == 206 && resume_from > 0 {
         let expected_prefix = format!("bytes {resume_from}-");
-        let valid_range = response
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|cr| cr.starts_with(&expected_prefix));
-        if !valid_range {
+        if !content_range.is_some_and(|cr| cr.starts_with(&expected_prefix)) {
             bail!(
                 "HTTP 206 Content-Range mismatch for resume offset {resume_from} (expected prefix '{expected_prefix}')"
             );
@@ -1600,11 +1577,21 @@ async fn download_attempt_single(
     if downloaded > MAX_DOWNLOAD_BYTES {
         bail!("fast sync resume offset exceeds maximum byte cap");
     }
+    // A streamed 206 can omit Content-Length but still name the full size.
+    // Use this hint only for reporting, never for allocation or verification.
+    let total = if resuming && total.is_none() {
+        content_range
+            .and_then(parse_content_range_total)
+            .filter(|&size| size > downloaded && size <= MAX_DOWNLOAD_BYTES)
+    } else {
+        total
+    };
+    // Only an accepted 206 response can reuse the existing prefix. A 200
+    // starts from zero even after a parallel attempt wrote other segments.
+    progress.update(Phase::Downloading, Unit::Bytes, downloaded, total);
     let use_inline_sha256 = !resuming && expected_md5.is_some_and(is_valid_sha256_hex);
     let mut inline_md5 = (!resuming && expected_md5.is_some() && !use_inline_sha256).then(Md5::new);
     let mut inline_sha256 = use_inline_sha256.then(neo_cryptography::Sha256Hasher::new);
-    let mut interval_bytes: u64 = 0;
-    let mut last_log = Instant::now();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, stream.next())
         .await
@@ -1625,24 +1612,12 @@ async fn download_attempt_single(
             hasher.update(&chunk);
         }
         file.write_all(&chunk).await?;
-        interval_bytes = interval_bytes.saturating_add(len);
-        if last_log.elapsed() >= PROGRESS_INTERVAL {
-            let elapsed_secs = last_log.elapsed().as_secs_f64().max(0.001);
-            let rate = (interval_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs;
-            info!(
-                target: "neo::fast_sync",
-                downloaded_mb = (downloaded / 1024 / 1024),
-                total_mb = total.map(|len| len / 1024 / 1024),
-                rate_mb_per_s = format_args!("{rate:.1}"),
-                "fast sync: downloading package"
-            );
-            interval_bytes = 0;
-            last_log = Instant::now();
-        }
+        progress.update(Phase::Downloading, Unit::Bytes, downloaded, total);
     }
     file.flush().await?;
     drop(file);
 
+    progress.phase(Phase::VerifyingDownload);
     if let Some(expected) = expected_md5 {
         let is_sha256 = is_valid_sha256_hex(expected);
         let actual = if let Some(hasher) = inline_sha256 {
@@ -1671,12 +1646,6 @@ async fn download_attempt_single(
     } else {
         let _ = write_verified_marker(dest, url, downloaded);
     }
-    info!(
-        target: "neo::fast_sync",
-        path = %dest.display(),
-        size = downloaded,
-        "fast sync: package archive downloaded and verified"
-    );
     Ok(())
 }
 

@@ -59,6 +59,13 @@ pub(super) fn check_indexed_services(config: &NodeConfig, system: &NeoSystem) ->
     Ok(())
 }
 
+pub(super) fn offline_maintenance(cli: &NodeCli) -> bool {
+    cli.backup_dir.is_some()
+        || crate::env::is_set("NEO_REWRITE_PERSIST_VMSTATE")
+        || crate::env::is_set("NEO_REWRITE_GAS_EXCEPTION")
+        || crate::env::is_set("NEO_EXIT_AFTER_GENESIS")
+}
+
 pub(super) async fn initialize_chain_and_run_maintenance(
     cli: &NodeCli,
     config: &NodeConfig,
@@ -214,7 +221,12 @@ pub(super) async fn initialize_chain_and_run_maintenance(
             || interrupted_ncsp
             || crate::sync::ncsp::is_ncsp_file(import_path)?
         {
-            let summary = crate::sync::ncsp::import_local(system, import_path, &config.fast_sync)
+            let settings = config.fast_sync.clone();
+            let summary =
+                crate::sync::on_import_worker(system, import_path, move |system, path| {
+                    crate::sync::ncsp::import_local(system, path, &settings)
+                })
+                .await
                 .context("failed to verify and import NCSP package")?;
             info!(
                 target: "neo",
@@ -230,9 +242,13 @@ pub(super) async fn initialize_chain_and_run_maintenance(
                 "NCSP import completed"
             );
         } else {
+            let storage = storage_path.map(str::to_owned);
             let summary =
-                crate::sync::import_acc::import_acc_file(system, import_path, storage_path)
-                    .context("failed to import blocks from .acc file")?;
+                crate::sync::on_import_worker(system, import_path, move |system, path| {
+                    crate::sync::import_acc::import_acc_file(system, path, storage.as_deref())
+                })
+                .await
+                .context("failed to import blocks from .acc file")?;
             import_summary::log_acc_import_summary(&summary);
         }
         if cli.import_only {

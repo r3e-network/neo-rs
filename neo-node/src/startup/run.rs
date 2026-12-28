@@ -615,6 +615,41 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         }
     }
 
+    // Publish observations only after acquiring the ledger writer. One-shot
+    // maintenance commands must not replace the last sync or open any port.
+    use crate::sync::progress::{Phase, SyncKind, SyncProgress};
+    let sync_progress = SyncProgress::node(protocol_settings.network);
+    system.add_service::<SyncProgress, _>(sync_progress.clone())?;
+    let monitor_bootstrap = bootstrap_requested && !maintenance::offline_maintenance(&cli);
+    let attempt = sync_progress.attempt();
+    let heartbeat = monitor_bootstrap.then(|| {
+        sync_progress.attach_directory(persistent_storage_dir.as_deref());
+        let kind = if neofs_sync_requested {
+            SyncKind::Neofs
+        } else if cli.import_acc.is_some() && !importing_ncsp {
+            SyncKind::Acc
+        } else {
+            SyncKind::FastSync
+        };
+        sync_progress.begin(kind, Phase::Resolving);
+        sync_progress.heartbeat()
+    });
+    #[cfg(feature = "admin")]
+    let (admin_setup, bootstrap_web) = match admin_setup {
+        Some(setup) if monitor_bootstrap && !cli.import_only => {
+            let web = setup.bind().await.context("could not start --web")?;
+            (
+                None,
+                Some(web.monitor(
+                    sync_progress.clone(),
+                    protocol_settings.network,
+                    node_config.role,
+                )),
+            )
+        }
+        other => (other, None),
+    };
+
     if initialize_chain_and_run_maintenance(
         &cli,
         &node_config,
@@ -625,6 +660,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     )
     .await?
     {
+        attempt.complete();
         return Ok(StartupOutcome::CleanExit);
     }
 
@@ -674,6 +710,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
             .shutdown(std::time::Duration::from_secs(5))
             .await;
         shut_down(Arc::clone(&system), "after bootstrap import").await?;
+        attempt.complete();
         return Ok(StartupOutcome::CleanExit);
     }
 
@@ -683,8 +720,20 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         crate::keystore::watermark_reconcile::check_required_indexes(&system, node_config.role)?;
     }
 
-    // Reserve optional listeners before creating RUNNING.lock or starting
-    // signing roles. Do not accept requests until the sources are ready.
+    drop(heartbeat);
+    attempt.complete();
+    if !monitor_bootstrap {
+        sync_progress.attach_directory(persistent_storage_dir.as_deref());
+    }
+    sync_progress.peers(
+        system.current_block_index(),
+        system.context().observed_header_height(),
+        0,
+        None,
+    );
+
+    // Reserve the remaining listeners before creating RUNNING.lock or
+    // starting signing roles. Operational routes still wait for their sources.
     let probes = crate::ops::listeners::reserve_health(&cli, &node_config).await?;
     let explorer_task = if let Some(port) = cli.explorer_listener() {
         use crate::ops::explorer;
@@ -701,9 +750,12 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         None
     };
     #[cfg(feature = "admin")]
-    let admin_setup = match admin_setup {
-        Some(setup) => Some(setup.bind().await.context("could not start --web")?),
-        None => None,
+    let admin_setup = if let Some(web) = bootstrap_web {
+        Some(web.finish().await?)
+    } else if let Some(setup) = admin_setup {
+        Some(setup.bind().await.context("could not start --web")?)
+    } else {
+        None
     };
 
     #[cfg(all(feature = "mcp", feature = "admin"))]

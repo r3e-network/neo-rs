@@ -232,6 +232,7 @@ pub(crate) fn spawn_metrics_pump(
         move |shutdown, hb| {
             let metrics_storage_path = storage_path.clone();
             let metrics_system = Arc::clone(&system);
+            let sync_progress = crate::sync::progress::SyncProgress::of(&system);
             let pump_health_state = Arc::clone(&health_state);
             let pump_crash_height = crash_height_atomic.clone();
             let pump_crash_fatal = crash_fatal_flag.clone();
@@ -276,7 +277,8 @@ pub(crate) fn spawn_metrics_pump(
                         crash_height.store(block_height, std::sync::atomic::Ordering::Relaxed);
                     }
                     let ledger = metrics_system.ledger_context();
-                    let ledger_lag = ledger.highest_header_index().saturating_sub(block_height);
+                    let ledger_header = ledger.highest_header_index();
+                    let ledger_lag = ledger_header.saturating_sub(block_height);
                     let header_height = metrics_system.context().observed_header_height();
                     let header_lag = header_height.saturating_sub(block_height);
                     // Publish H together with H's timestamp. A newly committed
@@ -334,6 +336,12 @@ pub(crate) fn spawn_metrics_pump(
                     }
                     let (max_peer_height, sampled_count) =
                         sample_peer_height_and_count(&metrics_system).await;
+                    sync_progress.peers(
+                        block_height,
+                        header_height.max(ledger_header),
+                        max_peer_height,
+                        sampled_count,
+                    );
                     let peer_lag = max_peer_height.saturating_sub(block_height);
                     // External readiness also observes buffered headers. Keep
                     // catch-up mode and storage tuning on their existing
@@ -783,9 +791,17 @@ mod tests {
         let mut future = neo_protocol::payloads::Header::new();
         future.set_index(6_000);
         system.context().header_cache().reset_to_tip(Some(future));
+        use crate::sync::progress::{Phase, SyncProgress};
+        let progress = SyncProgress::recording();
+        system
+            .add_service::<SyncProgress, _>(progress.clone())
+            .unwrap();
         spawn_metrics_pump(&tasks, system.clone(), None, state.clone(), None, None);
         gate.0.wait().await;
         gate.pause().await;
+        let catching = progress.snapshot().unwrap();
+        assert_eq!(catching.phase, Phase::CatchingUp);
+        assert_eq!((catching.done, catching.total), (0, Some(6_000)));
         let original = readiness(&state, limit, false).await;
         let switched = system.context().is_fast_sync_mode();
         let genesis_time = system.genesis_block().header.timestamp();
@@ -800,6 +816,9 @@ mod tests {
         let early = readiness(&state, limit, false).await;
         gate.pause().await;
         let late = readiness(&state, limit, false).await;
+        let waiting = progress.snapshot().unwrap();
+        assert_eq!(waiting.phase, Phase::Connecting);
+        assert_eq!((waiting.done, waiting.total), (1, None));
         gate.0.wait().await;
         assert!(tasks.shutdown(Duration::from_secs(5)).await);
         system.shutdown().await.unwrap();

@@ -10,16 +10,21 @@ use std::{
 };
 
 use super::{
-    DownloadOptions, DownloadTarget, NgdCatalog, NgdNetworkPackages, download_attempt,
-    download_package, download_package_with_options, extract_acc, file_md5_hex, ngd_network_key,
+    DownloadOptions, DownloadTarget, NgdCatalog, NgdNetworkPackages, download_attempt_single,
+    download_package_with_options, extract_acc, file_md5_hex, ngd_network_key,
     parse_content_range_total, remove_package_files, resolve_download_target, storage_dir_is_fresh,
 };
 use crate::config::FastSyncSection;
+use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
 use md5::{Digest, Md5};
 use neo_cryptography::Hex;
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
+
+#[cfg(feature = "admin")]
+#[path = "progress_console.rs"]
+mod progress_console;
 
 #[test]
 fn only_the_default_mainnet_catalog_can_select_the_published_cutoff() {
@@ -100,12 +105,13 @@ struct TestHttpServer {
 impl TestHttpServer {
     /// Serves `body`; handles both `Range: bytes=N-` and `Range: bytes=N-M`.
     fn serve(body: Arc<Vec<u8>>, requests: usize) -> Self {
-        Self::serve_with(body, requests, |_| None)
+        Self::serve_with(body, requests, true, |_| None)
     }
 
     fn serve_with(
         body: Arc<Vec<u8>>,
         requests: usize,
+        send_length: bool,
         mut override_status: impl FnMut(Option<(u64, Option<u64>)>) -> Option<u16> + Send + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
@@ -179,14 +185,17 @@ impl TestHttpServer {
                 } else {
                     &body[served_from..=served_end_inclusive]
                 };
-                let headers = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\
-                     Content-Range: bytes {}-{}/{}\r\n\r\n",
-                    served.len(),
-                    served_from,
-                    served_end_inclusive,
-                    body.len()
-                );
+                let mut headers = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+                if send_length {
+                    headers.push_str(&format!("Content-Length: {}\r\n", served.len()));
+                }
+                if range.is_some() {
+                    headers.push_str(&format!(
+                        "Content-Range: bytes {served_from}-{served_end_inclusive}/{}\r\n",
+                        body.len()
+                    ));
+                }
+                headers.push_str("\r\n");
                 bytes.fetch_add(served.len(), Ordering::Relaxed);
                 let _ = stream.write_all(headers.as_bytes());
                 let _ = stream.write_all(served);
@@ -204,6 +213,41 @@ impl TestHttpServer {
 
 fn md5_hex(bytes: &[u8]) -> String {
     Hex::encode(Md5::digest(bytes))
+}
+
+fn recording_download() -> SyncProgress {
+    let progress = SyncProgress::recording();
+    progress.begin(SyncKind::FastSync, Phase::Resolving);
+    progress
+}
+
+fn download_bytes(progress: &SyncProgress, total: Option<u64>) -> Vec<u64> {
+    let events = progress.events();
+    let verifying = events.last().unwrap();
+    assert_eq!(verifying.phase, Phase::VerifyingDownload);
+    let bytes: Vec<_> = events
+        .iter()
+        .filter(|event| event.phase == Phase::Downloading && event.unit == Some(Unit::Bytes))
+        .map(|event| {
+            assert_eq!(event.kind, SyncKind::FastSync);
+            assert_eq!(event.total, total);
+            event.done
+        })
+        .collect();
+    let report = serde_json::to_value(verifying).unwrap();
+    assert_eq!(
+        report["download"],
+        serde_json::json!({"done": bytes.last().unwrap(), "total": total})
+    );
+    bytes
+}
+
+fn assert_cache_hit(progress: &SyncProgress) {
+    let phases: Vec<_> = progress.events().iter().map(|event| event.phase).collect();
+    assert_eq!(
+        phases,
+        [Phase::Resolving, Phase::CheckingCache, Phase::Cached]
+    );
 }
 
 fn sample_catalog() -> NgdCatalog {
@@ -398,10 +442,14 @@ async fn download_attempt_downloads_and_verifies() {
     let dest = dir.path().join("package.zip");
     let client = reqwest::Client::new();
 
-    download_attempt(&client, &server.url, &dest, &digest)
+    let progress = recording_download();
+    download_attempt_single(&client, &server.url, &dest, Some(&digest), &progress)
         .await
         .expect("download succeeds");
     assert_eq!(std::fs::read(&dest).expect("read download"), body);
+    let bytes = download_bytes(&progress, Some(body.len() as u64));
+    assert_eq!(bytes.first(), Some(&0));
+    assert_eq!(bytes.last(), Some(&(body.len() as u64)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -409,16 +457,50 @@ async fn download_attempt_resumes_partial_files() {
     let dir = TempDir::new().expect("temp dir");
     let body: Vec<u8> = (0..64u8).cycle().take(4096).collect();
     let digest = md5_hex(&body);
-    let server = TestHttpServer::serve(Arc::new(body.clone()), 1);
     let dest = dir.path().join("package.zip");
-    // A partial file from an interrupted attempt: the first 1 KiB.
-    std::fs::write(&dest, &body[..1024]).expect("write partial");
     let client = reqwest::Client::new();
 
-    download_attempt(&client, &server.url, &dest, &digest)
-        .await
-        .expect("resumed download succeeds");
-    assert_eq!(std::fs::read(&dest).expect("read download"), body);
+    for send_length in [true, false] {
+        let server = TestHttpServer::serve_with(Arc::new(body.clone()), 1, send_length, |_| None);
+        // The full size remains available from the 206 Content-Range alone.
+        std::fs::write(&dest, &body[..1024]).expect("write partial");
+        let progress = recording_download();
+        download_attempt_single(&client, &server.url, &dest, Some(&digest), &progress)
+            .await
+            .expect("resumed download succeeds");
+        assert_eq!(std::fs::read(&dest).expect("read download"), body);
+        let bytes = download_bytes(&progress, Some(4096));
+        assert_eq!(bytes.first(), Some(&1024));
+        assert_eq!(bytes.last(), Some(&4096));
+        assert!(bytes.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+}
+
+#[tokio::test]
+async fn download_progress_restarts_at_zero_for_unknown_length_ignored_range() {
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("partial.acc");
+    let prefix = b"stale prefix";
+    std::fs::write(&dest, prefix).unwrap();
+    let body = Arc::new(vec![0x5a; 4096]);
+    let server = TestHttpServer::serve_with(Arc::clone(&body), 1, false, move |range| {
+        assert_eq!(range, Some((prefix.len() as u64, None)));
+        Some(200)
+    });
+    let progress = recording_download();
+    download_attempt_single(
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
+        &server.url,
+        &dest,
+        Some(&md5_hex(&body)),
+        &progress,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), *body);
+    let bytes = download_bytes(&progress, None);
+    assert_eq!(bytes.first(), Some(&0));
+    assert_eq!(bytes.last(), Some(&4096));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -428,11 +510,12 @@ async fn download_attempt_deletes_corrupt_downloads() {
     let dest = dir.path().join("package.zip");
     let client = reqwest::Client::new();
 
-    let error = download_attempt(
+    let error = download_attempt_single(
         &client,
         &server.url,
         &dest,
-        "00000000000000000000000000000000",
+        Some("00000000000000000000000000000000"),
+        &SyncProgress::default(),
     )
     .await
     .expect_err("MD5 mismatch fails");
@@ -451,11 +534,12 @@ async fn download_attempt_discards_file_on_unsatisfiable_range() {
     std::fs::write(&dest, vec![0u8; 1024]).expect("write stale partial");
     let client = reqwest::Client::new();
 
-    let error = download_attempt(
+    let error = download_attempt_single(
         &client,
         &server.url,
         &dest,
-        "00000000000000000000000000000000",
+        Some("00000000000000000000000000000000"),
+        &SyncProgress::default(),
     )
     .await
     .expect_err("416 fails");
@@ -472,9 +556,17 @@ async fn download_package_reuses_verified_files_without_network() {
     std::fs::write(&dest, &body).expect("write verified file");
 
     // The URL never needs to resolve: an already-verified file short-circuits.
-    download_package("http://127.0.0.1:1/unreachable", &dest, &digest)
-        .await
-        .expect("verified file reused");
+    let progress = recording_download();
+    download_package_with_options(
+        "http://127.0.0.1:1/unreachable",
+        &dest,
+        Some(&digest),
+        DownloadOptions::from_connections(1),
+        &progress,
+    )
+    .await
+    .expect("verified file reused");
+    assert_cache_hit(&progress);
     assert_eq!(std::fs::read(&dest).expect("read reused file"), body);
 }
 
@@ -645,10 +737,18 @@ async fn download_parallel_ranges_reassembles_segments_and_verifies_md5() {
         min_parallel_bytes: 2048,
     };
 
-    download_package_with_options(&server.url, &dest, Some(&digest), opts)
+    let progress = recording_download();
+    download_package_with_options(&server.url, &dest, Some(&digest), opts, &progress)
         .await
         .expect("parallel download succeeds");
     assert_eq!(std::fs::read(&dest).expect("read downloaded"), body);
+    let bytes = download_bytes(&progress, Some(5500));
+    assert_eq!(bytes.first(), Some(&0));
+    assert_eq!(bytes.last(), Some(&5500));
+    // Completion order can vary. The probe and preallocated space do not count.
+    let mut writes: Vec<_> = bytes.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    writes.sort_unstable();
+    assert_eq!(writes, [380, 1024, 1024, 1024, 1024, 1024]);
     assert_eq!(server.request_count.load(Ordering::Relaxed), 7);
     assert!(!super::part_data_path(&dest).exists());
     assert!(!super::part_meta_path(&dest).exists());
@@ -682,9 +782,11 @@ async fn download_parallel_ranges_resumes_only_missing_segments() {
     };
     super::save_part_meta(&super::part_meta_path(&dest), &meta).expect("write partial meta");
 
-    download_package_with_options(&server.url, &dest, Some(&digest), opts)
+    let progress = recording_download();
+    download_package_with_options(&server.url, &dest, Some(&digest), opts, &progress)
         .await
         .expect("resumed parallel download succeeds");
+    assert_eq!(download_bytes(&progress, Some(4096)), [2048, 3072, 4096]);
     assert_eq!(std::fs::read(&dest).expect("read downloaded"), body);
     assert_eq!(server.request_count.load(Ordering::Relaxed), 3);
 }
@@ -697,22 +799,28 @@ async fn download_parallel_ranges_retries_only_missing_bytes_after_transient_fai
     let attempts = super::SEGMENT_MAX_ATTEMPTS as usize;
     // Probe, three good segments, an exhausted final segment, one recovery request.
     let mut failures = attempts;
-    let server = TestHttpServer::serve_with(Arc::new(body.clone()), attempts + 5, move |range| {
-        if range == Some((3072, Some(4095))) && failures > 0 {
-            failures -= 1;
-            return Some(503);
-        }
-        None
-    });
+    let server =
+        TestHttpServer::serve_with(Arc::new(body.clone()), attempts + 5, true, move |range| {
+            if range == Some((3072, Some(4095))) && failures > 0 {
+                failures -= 1;
+                return Some(503);
+            }
+            None
+        });
     let dest = dir.path().join("recover.acc");
     let opts = DownloadOptions {
         connections: 2,
         segment_bytes: 1024,
         min_parallel_bytes: 2048,
     };
-    download_package_with_options(&server.url, &dest, Some(&digest), opts)
+    let progress = recording_download();
+    download_package_with_options(&server.url, &dest, Some(&digest), opts, &progress)
         .await
         .expect("recover the missing segment");
+    assert_eq!(
+        download_bytes(&progress, Some(4096)),
+        [0, 1024, 2048, 3072, 3072, 4096]
+    );
     assert_eq!(std::fs::read(&dest).unwrap(), body);
     assert_eq!(server.request_count.load(Ordering::Relaxed), attempts + 5);
     assert_eq!(server.served_bytes.load(Ordering::Relaxed), 1 + body.len());
@@ -732,7 +840,7 @@ async fn download_parallel_ranges_falls_back_on_ignored_or_unsatisfiable_ranges_
     for status in [Some(200), Some(416), None] {
         let dir = TempDir::new().expect("temp dir");
         let dest = dir.path().join("fallback.acc");
-        let server = TestHttpServer::serve_with(Arc::clone(&body), 3, move |range| {
+        let server = TestHttpServer::serve_with(Arc::clone(&body), 3, true, move |range| {
             if range == Some((1024, Some(2047))) {
                 status
             } else {
@@ -752,13 +860,23 @@ async fn download_parallel_ranges_falls_back_on_ignored_or_unsatisfiable_ranges_
         )
         .unwrap();
 
+        let progress = recording_download();
         tokio::time::timeout(
             Duration::from_secs(15),
-            download_package_with_options(&server.url, &dest, Some(&digest), opts),
+            download_package_with_options(&server.url, &dest, Some(&digest), opts, &progress),
         )
         .await
         .expect("bounded fallback")
         .expect("single-stream recovery");
+        let bytes = download_bytes(&progress, Some(2048));
+        // The serial GET starts over even if the discarded bitmap had reached 100%.
+        assert_eq!(bytes.first(), Some(&1024));
+        let restart = bytes.iter().position(|&n| n == 0).expect("fresh GET");
+        assert_eq!(
+            bytes[restart - 1],
+            if status.is_none() { 2048 } else { 1024 }
+        );
+        assert_eq!(bytes.last(), Some(&2048));
         assert_eq!(std::fs::read(&dest).unwrap(), *body);
         // One probe, one range and one whole-file request.
         assert_eq!(server.request_count.load(Ordering::Relaxed), 3);
@@ -781,16 +899,18 @@ async fn download_custom_url_without_md5_validates_zip_and_caches_marker() {
         min_parallel_bytes: 512,
     };
 
-    download_package_with_options(&server.url, &dest, None, opts)
+    download_package_with_options(&server.url, &dest, None, opts, &SyncProgress::default())
         .await
         .expect("custom zip download succeeds");
     assert_eq!(std::fs::read(&dest).expect("read downloaded"), body);
     assert!(super::verified_marker_path(&dest).exists());
 
     let before = server.request_count.load(Ordering::Relaxed);
-    download_package_with_options(&server.url, &dest, None, opts)
+    let progress = recording_download();
+    download_package_with_options(&server.url, &dest, None, opts, &progress)
         .await
         .expect("cached custom zip reused");
+    assert_cache_hit(&progress);
     assert_eq!(server.request_count.load(Ordering::Relaxed), before);
 }
 
@@ -940,6 +1060,7 @@ async fn download_package_rejects_link_local_url_before_dial() {
         &dest,
         None,
         DownloadOptions::from_connections(1),
+        &SyncProgress::default(),
     )
     .await
     .expect_err("link-local package URL must fail closed");
@@ -1101,6 +1222,14 @@ fn persist_first_block(system: &neo_system::NeoSystem) {
 
 pub(super) use crate::sync::ncsp::mark_test_import_interrupted as mark_interrupted_ncsp;
 
+fn record_bootstrap(system: &neo_system::NeoSystem) -> SyncProgress {
+    let progress = SyncProgress::recording();
+    system
+        .add_service::<SyncProgress, _>(progress.clone())
+        .unwrap();
+    progress
+}
+
 async fn expect_bootstrap_error(
     system: &Arc<neo_system::NeoSystem>,
     settings: &FastSyncSection,
@@ -1118,6 +1247,7 @@ async fn interrupted_ncsp_rejects_downloaded_acc_before_import() {
 
     let system =
         neo_system::NeoSystem::new(neo_protocol::ProtocolSettings::testnet(), None, None).unwrap();
+    let progress = record_bootstrap(&system);
     system.persist_genesis_if_absent().unwrap();
     let genesis = system.genesis_block().to_array().unwrap();
     let mut acc = vec![0, 0, 0, 0, 1, 0, 0, 0];
@@ -1140,6 +1270,7 @@ async fn interrupted_ncsp_rejects_downloaded_acc_before_import() {
         "cannot resume an incomplete NCSP import",
     )
     .await;
+    assert_eq!(progress.snapshot().unwrap().kind, SyncKind::Acc);
     assert_eq!(server.request_count.load(Ordering::Relaxed), 1);
     assert_eq!(system.current_block_index(), 0);
     assert!(crate::sync::ncsp::has_incomplete_ncsp_import(
@@ -1152,6 +1283,7 @@ async fn interrupted_ncsp_rejects_downloaded_acc_before_import() {
 async fn direct_ncsp_refuses_existing_chain_before_cache_or_download() {
     let system =
         neo_system::NeoSystem::new(neo_protocol::ProtocolSettings::testnet(), None, None).unwrap();
+    let progress = record_bootstrap(&system);
     persist_first_block(&system);
     let ledger = neo_execution::LedgerContract::new();
     let tip = ledger.current_hash(&system.store_cache()).unwrap();
@@ -1165,6 +1297,7 @@ async fn direct_ncsp_refuses_existing_chain_before_cache_or_download() {
     // The query alone cannot identify a snapshot. Detect NCSP bytes after GET.
     settings.url = Some(format!("{}/download?name=tip.ncsp", server.url));
     expect_bootstrap_error(&system, &settings, "existing chain at height 1").await;
+    assert_eq!(progress.snapshot().unwrap().kind, SyncKind::NcspV3);
     assert_eq!(server.request_count.load(Ordering::Relaxed), 1);
     assert_eq!(system.current_block_index(), 1);
     assert_eq!(ledger.current_hash(&system.store_cache()).unwrap(), tip);
@@ -1199,15 +1332,20 @@ async fn direct_ncsp_downloads_at_genesis_and_during_interrupted_import() {
 async fn catalog_ncsp_checks_the_package_path_and_allows_interrupted_recovery() {
     let system =
         neo_system::NeoSystem::new(neo_protocol::ProtocolSettings::testnet(), None, None).unwrap();
+    let progress = record_bootstrap(&system);
     persist_first_block(&system);
     let dir = TempDir::new().unwrap();
     let cache = dir.path().join("bootstrap");
     let (package, mut settings) = direct_ncsp_source(2, 1, &cache);
     let digest = settings.md5.take().unwrap();
+    let source = settings.url.take().unwrap();
+    // The later increment cannot restore an empty or interrupted store.
+    // Report the selected package's end, not the highest advertised height.
     let catalog = serde_json::json!({
-        "n3testnet": { "full": {
-            "path": settings.url.take().unwrap(), "md5": digest, "start": 0, "end": 2
-        }}
+        "n3testnet": {
+            "full": { "path": source, "md5": digest, "start": 0, "end": 2 },
+            "increment": [{ "path": source, "md5": digest, "start": 2, "end": 5 }]
+        }
     });
     let index = TestHttpServer::serve(Arc::new(serde_json::to_vec(&catalog).unwrap()), 2);
     settings.url = Some(format!("{}/config.json?name=tip.ncsp", index.url));
@@ -1216,12 +1354,27 @@ async fn catalog_ncsp_checks_the_package_path_and_allows_interrupted_recovery() 
     assert_eq!(index.request_count.load(Ordering::Relaxed), 1);
     assert_eq!(package.request_count.load(Ordering::Relaxed), 0);
     assert!(!cache.exists());
+    assert!(
+        !progress
+            .events()
+            .iter()
+            .any(|e| e.phase == Phase::Downloading)
+    );
 
     mark_interrupted_ncsp(&system);
     expect_bootstrap_error(&system, &settings, "unsupported NCSP version 2").await;
     assert_eq!(index.request_count.load(Ordering::Relaxed), 2);
     assert_eq!(package.request_count.load(Ordering::Relaxed), 1);
     assert!(cache.join(format!("{digest}.ncsp")).is_file());
+    let events = progress.events();
+    let mut bytes = events
+        .iter()
+        .filter(|e| e.phase == Phase::Downloading && e.unit == Some(Unit::Bytes));
+    assert_eq!(
+        bytes.next().expect("download started").target_height,
+        Some(2)
+    );
+    assert!(bytes.all(|e| e.target_height == Some(2)));
     assert!(crate::sync::ncsp::has_incomplete_ncsp_import(
         &system.store()
     ));
