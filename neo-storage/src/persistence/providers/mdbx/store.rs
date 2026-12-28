@@ -570,6 +570,21 @@ impl MdbxStore {
         Ok(())
     }
 
+    /// A raw, strictly ordered run has no duplicate or tracked keys to merge.
+    /// Reuse the ordinary logical commit so tiering, durability, and cleanup
+    /// stay identical. Other inputs keep the stable last-writer-wins path.
+    fn try_commit_ordered_puts<'a>(
+        &self,
+        puts: impl ExactSizeIterator<Item = (&'a [u8], &'a [u8])> + Clone,
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<StorageResult<()>> {
+        if puts.len() < BULK_WRITE_ROWS || !puts.clone().is_sorted_by(|a, b| a.0 < b.0) {
+            return None;
+        }
+        let mutations: Vec<_> = puts.map(|(key, value)| (key, Some(value))).collect();
+        Some(self.apply_sorted_mutations(&mutations, false, profiler))
+    }
+
     fn commit_tracked_and_raw_sources_impl(
         &self,
         entries: &mut [(&StorageKey, Option<&[u8]>)],
@@ -1249,6 +1264,14 @@ impl Store for MdbxStore {
         raw_puts: &[(Vec<u8>, Vec<u8>)],
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> Option<StorageResult<()>> {
+        if entries.is_empty()
+            && let Some(result) = self.try_commit_ordered_puts(
+                raw_puts.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
+                profiler,
+            )
+        {
+            return Some(result);
+        }
         Some(self.commit_tracked_and_raw_sources_impl(entries, None, raw_puts, &[], profiler))
     }
 
@@ -1279,6 +1302,11 @@ impl Store for MdbxStore {
         deletes: &[Vec<u8>],
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> Option<StorageResult<()>> {
+        if deletes.is_empty()
+            && let Some(result) = self.try_commit_ordered_puts(puts.iter(), profiler)
+        {
+            return Some(result);
+        }
         Some(self.commit_raw_arena_and_deletes_impl(puts, deletes, profiler))
     }
 
@@ -1871,11 +1899,17 @@ fn del_raw_with_dbi(
 /// Per-table rightmost-key latch enabling `MDBX_APPEND` on strictly ascending
 /// tail inserts across all 5 v2 tables without risking `MDBX_KEYEXIST`/`MDBX_EKEYMISMATCH`.
 enum TableAppendState {
+    Disabled,
     Unknown,
     Empty,
     LastU32(u32),
     LastBytes(Vec<u8>),
 }
+
+/// Amortize order checks and a rightmost-page lookup over a bulk commit.
+/// Small steady-state blocks should not probe tables whose cursors already
+/// sort after almost every new key.
+pub(super) const BULK_WRITE_ROWS: usize = 4096;
 
 /// Minimum inline payload length at which `MDBX_RESERVE` avoids copying through `val_buf`.
 const MDBX_RESERVE_MIN_INLINE_BYTES: usize = 128;
@@ -1891,13 +1925,12 @@ fn write_mutations_to_tables(
     val_buf: &mut Vec<u8>,
 ) -> StorageResult<()> {
     let mut cursors: [Option<WriteCursor>; 5] = [None, None, None, None, None];
-    let mut append_states: [TableAppendState; 5] = [
-        TableAppendState::Unknown,
-        TableAppendState::Unknown,
-        TableAppendState::Unknown,
-        TableAppendState::Unknown,
-        TableAppendState::Unknown,
-    ];
+    let mut append_states = std::array::from_fn(|_| TableAppendState::Unknown);
+    if mutations.len() < BULK_WRITE_ROWS {
+        for table in [DataTable::State, DataTable::Ledger, DataTable::Mpt] {
+            append_states[table as usize] = TableAppendState::Disabled;
+        }
+    }
     let mut key_scratch = AlignedU32Key::default();
     let mut next_cold_pos = 0usize;
 
@@ -1954,7 +1987,10 @@ fn write_mutations_to_tables(
             None => {
                 del_raw_with_dbi(txn_raw, dbi, phys_key)?;
                 // Deleting may lower the table maximum; re-query lazily before appending again.
-                append_states[table as usize] = TableAppendState::Unknown;
+                let state = &mut append_states[table as usize];
+                if !matches!(state, TableAppendState::Disabled) {
+                    *state = TableAppendState::Unknown;
+                }
             }
         }
     }
@@ -2000,11 +2036,10 @@ fn resolve_cursor_and_append<'a>(
         return Ok((cursor, can_append));
     }
 
-    // Post-genesis `State` (ContractManagement = -1 = 0xFFFFFFFF at max),
-    // `Ledger` (`PREFIX_CURRENT_BLOCK = 0x0C` above `0x05`/`0x0B`), and `Mpt`
-    // (`0xF2`/`0xF6` cursors above `0xF0`/`0xF1` nodes) have 0% `MDBX_APPEND`
-    // hit rate — skip the wasted rightmost B+Tree descent and `Vec<u8>` alloc.
-    if !matches!(table, DataTable::Other) {
+    // A cleared store can receive millions of ordered state and ledger
+    // keys before the new tip is published. Probe the actual right edge in
+    // this write transaction, never infer emptiness from the import mode.
+    if matches!(append_states[tidx], TableAppendState::Disabled) {
         return Ok((cursor, false));
     }
 

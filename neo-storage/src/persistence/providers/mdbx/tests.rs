@@ -21,6 +21,116 @@ fn test_config(dir: &std::path::Path) -> MdbxConfig {
 }
 
 #[test]
+fn mdbx_bulk_puts_preserve_backfills_tail_overwrites_and_pinned_views() {
+    use super::store::BULK_WRITE_ROWS;
+    use crate::persistence::data_cache::RawWriteArena;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let key = |id, i: usize| {
+        let mut suffix = [0; 33];
+        suffix[0] = if id == i32::MIN { 0xf0 } else { 0x0b };
+        suffix[1..5].copy_from_slice(&(i as u32).to_be_bytes());
+        StorageKey::from_slice(id, &suffix).to_array()
+    };
+    let n = BULK_WRITE_ROWS;
+    // Exercise inline, reserved inline and cold references. Existing maximum
+    // keys deliberately overlap later sorted runs in each physical table.
+    {
+        let store = MdbxStore::open(&cfg).unwrap();
+        for (id, width) in [(1, 130), (-4, 5), (i32::MIN, 32)] {
+            for (first, count, mark) in [(n, n - 1, 1), (0, n, 2), (2 * n - 2, n + 1, 3)] {
+                let rows: Vec<_> = (first..first + count)
+                    .map(|i| (key(id, i), vec![mark; width]))
+                    .collect();
+                store
+                    .commit_tracked_and_raw_entries(&mut [], &rows, None)
+                    .unwrap()
+                    .unwrap();
+            }
+            let pinned = store.snapshot();
+            let edge = 3 * n - 2;
+            assert_eq!(pinned.try_get(&key(id, edge)), Some(vec![3; width]));
+            let mut arena = RawWriteArena::new();
+            for i in edge + 1..=edge + n {
+                arena.push(&key(id, i), &[4]);
+            }
+            store
+                .commit_raw_arena_and_deletes(&arena, &[], None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(pinned.try_get(&key(id, edge + 1)), None);
+
+            // Disordered and duplicate rows, including a deletion, retain
+            // the stable delete-then-put semantics of the general path.
+            arena.push(&key(id, 0), &[8]);
+            arena.push(&key(id, 0), &[9]);
+            store
+                .commit_raw_arena_and_deletes(&arena, &[key(id, 0), key(id, edge)], None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(pinned.try_get(&key(id, 0)), Some(vec![2; width]));
+            assert_eq!(pinned.try_get(&key(id, edge)), Some(vec![3; width]));
+        }
+        store.try_flush_durable().unwrap();
+    }
+    let store = MdbxStore::open(&cfg).unwrap();
+    let view = store.snapshot();
+    for (id, width) in [(1, 130), (-4, 5), (i32::MIN, 32)] {
+        for i in 0..4 * n {
+            let expected = if i == 0 {
+                Some(vec![9])
+            } else if i < n {
+                Some(vec![2; width])
+            } else if i < 2 * n - 2 {
+                Some(vec![1; width])
+            } else if i < 3 * n - 2 {
+                Some(vec![3; width])
+            } else if i == 3 * n - 2 || i == 4 * n - 1 {
+                None
+            } else {
+                Some(vec![4])
+            };
+            assert_eq!(view.try_get(&key(id, i)), expected, "id={id}, i={i}");
+        }
+    }
+}
+
+#[test]
+fn mdbx_equal_bulk_keys_keep_the_last_value_on_both_raw_paths() {
+    use super::store::BULK_WRITE_ROWS;
+    use crate::persistence::data_cache::RawWriteArena;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = MdbxStore::open(&test_config(dir.path())).unwrap();
+    let mut rows: Vec<_> = (0..BULK_WRITE_ROWS)
+        .map(|i| {
+            (
+                StorageKey::from_slice(-4, &(i as u32).to_be_bytes()).to_array(),
+                vec![1],
+            )
+        })
+        .collect();
+    let key = rows.last().unwrap().0.clone();
+    rows.push((key.clone(), vec![2]));
+    store
+        .commit_tracked_and_raw_entries(&mut [], &rows, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.snapshot().try_get(&key), Some(vec![2]));
+    let mut arena = RawWriteArena::new();
+    for (k, v) in &rows {
+        arena.push(k, v);
+    }
+    arena.push(&key, &[]);
+    store
+        .commit_raw_arena_and_deletes(&arena, &[], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.snapshot().try_get(&key), Some(vec![]));
+}
+
+#[test]
 fn hybrid_keeps_tiny_ledger_values_inline_and_reopens_old_references() {
     use crate::persistence::providers::static_file::StaticFileRef;
 
