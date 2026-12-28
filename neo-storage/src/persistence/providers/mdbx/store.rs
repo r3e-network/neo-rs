@@ -905,6 +905,10 @@ impl ConsistentRawReader for MdbxRawReader<'_> {
 }
 
 impl Store for MdbxStore {
+    fn database_file(&self) -> Option<PathBuf> {
+        Some(self.path.join("mdbx.dat"))
+    }
+
     fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
         // FAIL-CLOSED: non-consensus callers may use `Store::try_snapshot`.
         self.try_snapshot()

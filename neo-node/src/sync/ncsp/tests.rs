@@ -1691,7 +1691,7 @@ async fn ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_sta
         &retry,
     )
     .expect("export cutoff-only retry");
-    super::state_snapshot::bootstrap::mark_ncsp_import_in_progress(&dst.store()).unwrap();
+    super::mark_test_import_interrupted(&dst);
     import_ncsp_file(&dst, &retry).expect("retry interrupted import");
     let history = read_history();
     assert_eq!(history.height, 15);

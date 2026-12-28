@@ -74,6 +74,11 @@ fn publish<T>(
     Ok(result)
 }
 
+#[cfg(test)]
+pub(crate) fn mark_test_import_interrupted(system: &neo_system::NeoSystem) {
+    state_snapshot::bootstrap::mark_test_import_interrupted(system);
+}
+
 pub(crate) fn import_local(
     system: &std::sync::Arc<neo_system::NeoSystem>,
     path: &std::path::Path,

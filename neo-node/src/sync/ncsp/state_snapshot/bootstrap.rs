@@ -29,6 +29,9 @@ use std::io::Read;
 use std::sync::Arc;
 
 mod ledger;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
 
 pub(in crate::sync::ncsp) fn anchor_window_start(
     tip: u32,
@@ -193,7 +196,13 @@ fn ncsp_import_sentinel_key() -> StorageKey {
 }
 
 pub(crate) fn has_incomplete_ncsp_import(store: &Arc<dyn Store>) -> bool {
-    store.try_get(&ncsp_import_sentinel_key()).is_some()
+    match recovery::marker(store) {
+        Ok(marker) => marker.is_some(),
+        Err(err) => {
+            tracing::error!(target: "neo::ncsp", error = %err, "cannot establish NCSP completion");
+            true
+        }
+    }
 }
 
 fn flush_store_durable_best_effort(store: &Arc<dyn Store>, context: &str) -> Result<()> {
@@ -208,12 +217,21 @@ fn flush_store_durable_best_effort(store: &Arc<dyn Store>, context: &str) -> Res
     }
 }
 
-pub(in crate::sync::ncsp) fn mark_ncsp_import_in_progress(store: &Arc<dyn Store>) -> Result<()> {
+#[cfg(test)]
+fn mark_ncsp_import_in_progress(store: &Arc<dyn Store>) -> Result<()> {
+    write_import_marker(store, vec![1])
+}
+
+#[cfg(test)]
+pub(in crate::sync::ncsp) fn mark_test_import_interrupted(system: &NeoSystem) {
+    let marker = recovery::binding(system, None).unwrap();
+    write_import_marker(&system.store(), marker).unwrap();
+    assert!(has_incomplete_ncsp_import(&system.store()));
+}
+
+fn write_import_marker(store: &Arc<dyn Store>, marker: Vec<u8>) -> Result<()> {
     let mut cache = StoreCache::new_from_store(Arc::clone(store), false);
-    cache.update(
-        ncsp_import_sentinel_key(),
-        StorageItem::from_bytes(vec![1u8]),
-    );
+    cache.update(ncsp_import_sentinel_key(), StorageItem::from_bytes(marker));
     cache
         .try_commit()
         .map_err(|e| anyhow::anyhow!("commit NCSP v3 in-progress sentinel: {e}"))?;
@@ -271,6 +289,12 @@ fn reset_import_indexes(system: &NeoSystem) -> Result<()> {
 /// Wipes any partially persisted or cryptographically rejected NCSP v3 state
 /// from `system`'s store so the node cannot boot onto an unverified chain.
 pub(in crate::sync::ncsp) fn rollback_incomplete_ncsp_import(system: &Arc<NeoSystem>) {
+    // A failed prepare can also enter this path while a previous attempt's
+    // marker is still present. Never wipe stores on that marker alone.
+    if let Err(err) = recovery::ensure_rollback_owner(system) {
+        tracing::error!(target: "neo::ncsp", error = %err, "leaving unrecognized NCSP stores intact");
+        return;
+    }
     if let Some(handlers) = system.state_commit_handlers()
         && handlers.is_async_pipeline_enabled()
     {
@@ -468,6 +492,12 @@ pub(in crate::sync::ncsp) fn prepare_import(
     system: &Arc<NeoSystem>,
     replace_indexes: bool,
 ) -> Result<()> {
+    let store = system.store();
+    let previous = recovery::marker(&store)?;
+    let marker = recovery::binding(system, previous.as_ref().map(StorageItem::value))?;
+    if system.current_block_index() > 0 && previous.is_none() {
+        bail!("NCSP refuses to overwrite a non-empty chain");
+    }
     if let Some(handlers) = system.state_commit_handlers()
         && handlers.is_async_pipeline_enabled()
     {
@@ -475,13 +505,8 @@ pub(in crate::sync::ncsp) fn prepare_import(
             .shutdown_async_pipeline(PIPELINE_SHUTDOWN)
             .map_err(|e| anyhow::anyhow!("stop async state-root pipeline: {e}"))?;
     }
-    let store = system.store();
-    let interrupted = has_incomplete_ncsp_import(&store);
-    if system.current_block_index() > 0 && !interrupted {
-        bail!("NCSP refuses to overwrite a non-empty chain");
-    }
-    mark_ncsp_import_in_progress(&store)?;
-    if interrupted || replace_indexes {
+    write_import_marker(&store, marker)?;
+    if previous.is_some() || replace_indexes {
         reset_import_indexes(system)?;
     }
     wipe_store_preserving_sentinel(&store)

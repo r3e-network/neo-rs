@@ -196,6 +196,12 @@ pub trait ConsistentRawReader: Sync {
 /// This interface provides methods for reading, writing from/to database.
 /// Developers should implement this interface to provide new storage engines for NEO.
 pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + Any {
+    /// Existing data file of this store, for local recovery identity checks.
+    /// A store without a stable file can only be identified within this process.
+    fn database_file(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Creates a snapshot of the database.
     fn snapshot(&self) -> Arc<dyn StoreSnapshot>;
 
