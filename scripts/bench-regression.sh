@@ -7,6 +7,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BASELINE_DIR="${PROJECT_ROOT}/target/criterion"
+# Match the directory inspected and restored by this script, even when
+# Cargo places compiled artifacts in a shared target directory.
+export CRITERION_HOME="$BASELINE_DIR"
 RESULTS_DIR="${PROJECT_ROOT}/benchmark-results"
 REPORT_FILE="${RESULTS_DIR}/regression-report.json"
 # Percentage threshold for a change to count as a regression.
@@ -141,6 +144,7 @@ metadata = json.loads(
         [
             "cargo",
             "metadata",
+            "--locked",
             "--no-deps",
             "--format-version",
             "1",
@@ -238,24 +242,39 @@ load_bench_pairs() {
     done
 }
 
-# Runs every selected target individually and fails when a target writes no
-# `<bench>/new/estimates.json`. Without that assertion a stale/renamed target
-# would silently measure nothing and leave the regression gate permanently
-# green — worse than a red gate.
-#
+# Criterion case names need not contain the Cargo target name. Check the
+# files written during each invocation, pairing each case in both directions.
+check_target_estimates() {
+    local target=$1 flags=$2 stamp=$3 file other found=false
+    while IFS= read -r -d '' file; do
+        if [[ "$file" == */new/estimates.json ]]; then
+            found=true
+            other="${file%/new/estimates.json}/change/estimates.json"
+        else
+            other="${file%/change/estimates.json}/new/estimates.json"
+        fi
+        if [[ "$flags" == "--baseline "* && ( ! -f "$other" || ! "$other" -nt "$stamp" ) ]]; then
+            log_error "Bench target $target missing a fresh comparison pair: $other"
+            return 1
+        fi
+    done
+    if [[ "$found" != true ]]; then
+        log_error "Bench target $target produced no new estimates"
+        return 1
+    fi
+}
+
 # Arguments are extra criterion flags appended after `--` (for example
 # `--save-baseline baseline`).
 run_bench_targets() {
     local extra_flags="${1:-}"
-    local -a silent_targets=()
-    local entry package name produced
+    local entry package name
     # Timestamp marker: `find -newer` then tells us whether the target actually
     # wrote fresh estimates. It lives under target/ so no temp-file cleanup is
     # needed (and so `rm` is never invoked on an MSYS /tmp path).
     local stamp="${PROJECT_ROOT}/target/.bench-progress-stamp"
 
     mkdir -p "$BASELINE_DIR"
-    : > "$stamp"
     for entry in "${BENCH_PAIRS[@]}"; do
         package="${entry%%$'\t'*}"
         name="${entry#*$'\t'}"
@@ -263,22 +282,14 @@ run_bench_targets() {
         # Refresh the marker immediately before the target runs.
         : > "$stamp"
         if [ -n "$extra_flags" ]; then
-            cargo bench -p "$package" --bench "$name" --no-fail-fast -- $extra_flags
+            cargo bench --locked -p "$package" --bench "$name" --no-fail-fast -- $extra_flags
         else
-            cargo bench -p "$package" --bench "$name" --no-fail-fast
+            cargo bench --locked -p "$package" --bench "$name" --no-fail-fast
         fi
-        produced="$(find "$BASELINE_DIR" -path '*/new/estimates.json' -newer "$stamp" -print -quit)"
-
-        if [ -z "$produced" ]; then
-            log_error "Bench target ${package}::${name} produced no new estimates"
-            silent_targets+=("${package}::${name}")
-        fi
+        find "$BASELINE_DIR" -type f -newer "$stamp" \
+            \( -path '*/new/estimates.json' -o -path '*/change/estimates.json' \) -print0 |
+            check_target_estimates "${package}::${name}" "$extra_flags" "$stamp"
     done
-
-    if [ "${#silent_targets[@]}" -gt 0 ]; then
-        log_error "Bench targets that produced no estimates: ${silent_targets[*]}"
-        return 1
-    fi
 }
 
 save_baseline() {
@@ -317,19 +328,11 @@ run_gate() {
 
     load_bench_pairs "${GATE_BENCHES[@]}"
 
-    # Criterion keeps `change/` directories from earlier runs. Rather than
-    # deleting them (a bulk recursive delete is refused outright in sandboxed
-    # environments) the analyzer is told to ignore anything older than this.
-    local started_at
-    started_at="$(date +%s)"
-
     log_info "Pass 1/2: recording the baseline on this machine..."
     run_bench_targets "--save-baseline gatebase"
 
     log_info "Pass 2/2: measuring against the in-job baseline..."
-    run_bench_targets "--baseline gatebase"
-
-    analyze_results "$started_at"
+    compare_targets gatebase
 }
 
 run_comparison() {
@@ -347,27 +350,24 @@ run_comparison() {
 
     load_bench_pairs
 
-    # Run benchmarks with comparison
-    run_bench_targets "--baseline baseline"
+    compare_targets baseline
 
     log_info "Benchmark comparison complete"
 }
 
-analyze_results() {
+compare_targets() {
+    # The baseline pass can itself generate change/ files. Exclude it and
+    # any restored historical comparisons, even within the same second.
+    local changed_since
+    changed_since="$(python3 -c 'import time; print(time.time())')"
+    run_bench_targets "--baseline $1"
+
     log_info "Analyzing benchmark results for regressions..."
-
-    local changed_since="${1:-}"
-
     local baseline_dir="${RESULTS_DIR}/baseline"
     if [ ! -d "$baseline_dir" ]; then
         # Gate mode has no stored baseline: criterion already compared against
         # the in-job baseline, and the analyzer only reads `change/` files.
         baseline_dir="$BASELINE_DIR"
-    fi
-
-    local -a extra=()
-    if [ -n "$changed_since" ]; then
-        extra=(--changed-since "$changed_since")
     fi
 
     local status=0
@@ -377,7 +377,7 @@ analyze_results() {
         --threshold "$THRESHOLD_PERCENT" \
         --min-abs-ns "$MIN_ABS_NS" \
         --output "$REPORT_FILE" \
-        "${extra[@]}" || status=$?
+        --changed-since "$changed_since" || status=$?
 
     case "$status" in
         0)
@@ -445,7 +445,6 @@ elif [ "$SAVE_BASELINE" = true ]; then
     save_baseline
 elif [ "$COMPARE" = true ]; then
     run_comparison
-    analyze_results
 else
     log_error "No action specified. Use --gate, --save-baseline or --compare"
     usage
