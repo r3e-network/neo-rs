@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CONFIG_PATH="neo_mainnet_node.toml"
-NODE_BIN="target/debug/neo-node"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONFIG_PATH="${NEO_CONFIG:-}"
+NODE_BIN="$ROOT/target/debug/neo-node"
 TEE_DATA_PATH="/tmp/neo-tee-strict-test"
 ORDERING_POLICY="batched"
-RPC_URL="http://127.0.0.1:10332"
-RPC_URL_EXPLICIT=0
-RPC_USER="neo"
-RPC_PASS="change-me-mainnet-rpc-password"
+RPC_URL=""
+RPC_USER="${NEO_RPC_USER:-}"
+RPC_PASS="${NEO_RPC_PASS:-}"
 LISTEN_PORT=""
 RPC_PORT=""
 ITERATIONS=100
@@ -26,16 +26,17 @@ usage() {
 Usage: scripts/validate-tee-sgx-runtime.sh [options]
 
 Options:
-  --config <path>                  Node config path (default: neo_mainnet_node.toml)
+  --config <path>                  Optional TOML or NEO_CONFIG with local wallet RPC and console logs
+                                   (default: built-in MainNet, no package download)
   --binary <path>                  neo-node binary path (default: target/debug/neo-node)
   --tee-data-path <path>           TEE data path with sgx.quote/sgx.sealing_key
-  --storage <path>                 Optional storage path override
+  --storage <path>                 Storage override (built-in profile: <tee-data-path>/chain)
   --ordering-policy <policy>       TEE ordering policy (default: batched)
   --listen-port <port>             Override node P2P listen port for this run
   --rpc-port <port>                Override node RPC port for this run
-  --rpc-url <url>                  RPC URL (default: http://127.0.0.1:10332)
-  --rpc-user <user>                RPC basic auth user (default: neo)
-  --rpc-pass <pass>                RPC basic auth pass
+  --rpc-url <url>                  RPC URL (default: loopback on the configured port)
+  --rpc-user <user>                Client basic auth user (defaults to NEO_RPC_USER)
+  --rpc-pass <pass>                Client basic auth password (prefer NEO_RPC_PASS)
   --iterations <n>                 Repeated live validation loops (default: 100)
   --startup-timeout <sec>          RPC readiness timeout (default: 120)
   --sync-window <sec>              Block/header progress observation window (default: 30)
@@ -49,6 +50,14 @@ USAGE
 }
 
 while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --config|--binary|--tee-data-path|--storage|--ordering-policy|--listen-port|--rpc-port|--rpc-url|--rpc-user|--rpc-pass|--iterations|--startup-timeout|--sync-window|--block-progress-timeout)
+    if [[ -z "${2:-}" || "$2" == --* ]]; then
+      echo "error: $1 requires a value" >&2
+      exit 2
+    fi
+    ;;
+  esac
   case "$1" in
   --config)
     CONFIG_PATH="$2"
@@ -80,7 +89,6 @@ while [[ $# -gt 0 ]]; do
     ;;
   --rpc-url)
     RPC_URL="$2"
-    RPC_URL_EXPLICIT=1
     shift 2
     ;;
   --rpc-user)
@@ -135,17 +143,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -n "$RPC_PORT" ]]; then
-  rpc_url_from_port="http://127.0.0.1:${RPC_PORT}"
-  if [[ "$RPC_URL_EXPLICIT" -eq 0 ]]; then
-    RPC_URL="$rpc_url_from_port"
-  elif [[ "$RPC_URL" != "$rpc_url_from_port" ]]; then
-    echo "warning: --rpc-url ($RPC_URL) does not match --rpc-port ($RPC_PORT); using explicit RPC URL" >&2
-  fi
+if [[ -n "$CONFIG_PATH" && ( ! -f "$CONFIG_PATH" || ! -r "$CONFIG_PATH" ) ]]; then
+  echo "error: cannot read node profile: $CONFIG_PATH" >&2
+  exit 2
 fi
 
-if ! command -v jq >/dev/null 2>&1; then
-  echo "error: jq is required" >&2
+if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+  echo "error: jq and curl are required" >&2
   exit 1
 fi
 
@@ -154,7 +158,7 @@ if [[ ! -x "$NODE_BIN" ]]; then
   exit 1
 fi
 
-if ! "$NODE_BIN" --help 2>/dev/null | grep -q -- '--tee'; then
+if ! "$NODE_BIN" --help 2>/dev/null | grep -E -- '(^|[[:space:]])--tee([[:space:]]|$)' >/dev/null; then
   cat >&2 <<EOF
 error: neo-node binary does not expose --tee flag: $NODE_BIN
 hint: build with tee-sgx feature, e.g.
@@ -164,12 +168,63 @@ EOF
   exit 1
 fi
 
-mkdir -p "$TEE_DATA_PATH"
+NODE_ARGS=(
+  "$NODE_BIN" --no-fast-sync
+  --tee --tee-data-path "$TEE_DATA_PATH"
+  --tee-ordering-policy "$ORDERING_POLICY"
+  --logging-format json --logging-level info
+)
+if [[ -n "$CONFIG_PATH" ]]; then
+  NODE_ARGS+=(--config "$CONFIG_PATH")
+else
+  NODE_ARGS+=(--network mainnet)
+  STORAGE_PATH="${STORAGE_PATH:-$TEE_DATA_PATH/chain}"
+fi
+if [[ -n "$STORAGE_PATH" ]]; then
+  NODE_ARGS+=(--storage "$STORAGE_PATH")
+fi
+if [[ -n "$LISTEN_PORT" ]]; then
+  NODE_ARGS+=(--listen-port "$LISTEN_PORT")
+fi
+if [[ -n "$RPC_PORT" ]]; then
+  NODE_ARGS+=(--rpc-port "$RPC_PORT")
+fi
+
+# Reject an unusable profile before asking the SGX helper to create evidence.
+"${NODE_ARGS[@]}" --check-config
+profile="$("${NODE_ARGS[@]}" --show-role)"
+if ! jq -e '.rpc.enabled == true' >/dev/null <<<"$profile"; then
+  echo "error: validation requires local RPC with wallet methods enabled" >&2
+  exit 2
+fi
+if [[ -z "$RPC_URL" ]]; then
+  RPC_URL="http://127.0.0.1:$(jq -r '.rpc.port // 10332' <<<"$profile")"
+elif [[ -n "$RPC_PORT" && "$RPC_URL" != "http://127.0.0.1:$RPC_PORT" ]]; then
+  echo "warning: --rpc-url differs from loopback on --rpc-port. Using explicit RPC URL" >&2
+fi
+RPC_AUTH=()
+AUTH_HEADER=""
+if [[ -n "$RPC_USER" || -n "$RPC_PASS" ]] || jq -e '.rpc.auth_required' >/dev/null <<<"$profile"; then
+  if [[ -z "$RPC_USER" || -z "$RPC_PASS" ]]; then
+    echo "error: provide both NEO_RPC_USER and NEO_RPC_PASS for authenticated RPC" >&2
+    exit 2
+  fi
+  AUTH_HEADER="Authorization: Basic $(printf '%s:%s' "$RPC_USER" "$RPC_PASS" | jq -Rrs '@base64')"
+  RPC_AUTH=(-H @-)
+fi
 
 if [[ ! -s "$TEE_DATA_PATH/sgx.quote" || ! -s "$TEE_DATA_PATH/sgx.sealing_key" ]]; then
-  if [[ "$GENERATE_EVIDENCE" -eq 1 ]]; then
+  if [[ -e "$TEE_DATA_PATH/sgx.quote" || -e "$TEE_DATA_PATH/sgx.sealing_key" ]]; then
+    echo "error: incomplete SGX evidence in $TEE_DATA_PATH. Supply a matching pair or use a fresh test directory" >&2
+    exit 1
+  elif [[ "$GENERATE_EVIDENCE" -eq 1 ]]; then
+    if [[ ! -x "$ROOT/scripts/generate-sgx-evidence.sh" ]]; then
+      echo "error: missing executable scripts/generate-sgx-evidence.sh" >&2
+      exit 1
+    fi
+    mkdir -p "$TEE_DATA_PATH"
     echo "SGX evidence missing; generating fresh quote+sealing-key into $TEE_DATA_PATH"
-    ./scripts/generate-sgx-evidence.sh "$TEE_DATA_PATH"
+    "$ROOT/scripts/generate-sgx-evidence.sh" "$TEE_DATA_PATH"
   else
     echo "error: SGX evidence missing in $TEE_DATA_PATH and --no-generate-evidence set" >&2
     exit 1
@@ -179,14 +234,13 @@ fi
 rpc_call() {
   local method="$1"
   local params="${2:-[]}"
-  curl --compressed -sS \
-    -u "${RPC_USER}:${RPC_PASS}" \
+  curl --compressed -sS "${RPC_AUTH[@]}" \
     -H 'content-type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}" \
-    "$RPC_URL"
+    "$RPC_URL" <<<"$AUTH_HEADER"
 }
 
-LOG_FILE="$(mktemp /tmp/neo-tee-sgx-validate-XXXXXX.log)"
+LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/neo-tee-sgx-validate-XXXXXXXX")"
 NODE_PID=""
 
 cleanup() {
@@ -227,23 +281,6 @@ EOF
   exit 1
 }
 
-NODE_ARGS=(
-  "$NODE_BIN"
-  --config "$CONFIG_PATH"
-  --tee
-  --tee-data-path "$TEE_DATA_PATH"
-  --tee-ordering-policy "$ORDERING_POLICY"
-)
-if [[ -n "$STORAGE_PATH" ]]; then
-  NODE_ARGS+=(--storage "$STORAGE_PATH")
-fi
-if [[ -n "$LISTEN_PORT" ]]; then
-  NODE_ARGS+=(--listen-port "$LISTEN_PORT")
-fi
-if [[ -n "$RPC_PORT" ]]; then
-  NODE_ARGS+=(--rpc-port "$RPC_PORT")
-fi
-
 echo "Starting neo-node in strict tee-sgx mode..."
 if [[ "$ALLOW_NON_TERMINAL_QV" -eq 1 && "$ALLOW_EXPIRED_COLLATERAL" -eq 1 ]]; then
   NEO_TEE_SGX_ALLOW_NON_TERMINAL_QV=1 \
@@ -268,20 +305,21 @@ while ((SECONDS < deadline)); do
   fi
 
   response="$(rpc_call getversion 2>/dev/null || true)"
-  if jq -e '.result.protocol.network' >/dev/null 2>&1 <<<"$response"; then
+  # RPC starts before the wallet adapter. Wait for both before inspecting it.
+  if jq -e '.result.protocol.network' >/dev/null 2>&1 <<<"$response" &&
+    grep -qF "TEE wallet adapter enabled for signing" "$LOG_FILE"; then
     break
   fi
   sleep 1
 done
 if ((SECONDS >= deadline)); then
-  fail "RPC did not become ready within ${STARTUP_TIMEOUT}s"
+  fail "RPC and TEE wallet did not become ready within ${STARTUP_TIMEOUT}s"
 fi
 
 required_logs=(
   "verified SGX quote and sealing key binding in strict mode"
   "TEE enclave initialized in SGX hardware mode"
   "TEE startup self-checks passed"
-  "TEE wallet adapter enabled for signing"
 )
 for pattern in "${required_logs[@]}"; do
   if ! grep -q "$pattern" "$LOG_FILE"; then
@@ -302,9 +340,18 @@ if [[ -z "$address" || "$haskey" != "true" ]]; then
   fail "TEE wallet did not expose a signing account"
 fi
 
-dump_json="$(rpc_call dumpprivkey "[\"${address}\"]")"
-dump_text="$(jq -r '(.error.message // "") + " " + (.error.data // "")' <<<"$dump_json")"
-if [[ "$dump_text" != *"TEE accounts cannot export WIF"* ]]; then
+check_export_denied() {
+  local reference
+  # RPC redacts internal errors. An arbitrary -32603 is insufficient. Match
+  # the response ID and the exact denial in this run's local log record.
+  reference="$(rpc_call dumpprivkey "[\"${address}\"]" | jq -er '
+    select(.error.code == -32603 and (has("result") | not))
+    | .error.data | capture("^Internal error\\. Reference: (?<id>[a-f0-9]{16})$").id
+  ')" || return 1
+  [[ "$reference" =~ ^[a-f0-9]{16}$ ]] &&
+    grep -F "$reference" "$LOG_FILE" | grep -F 'TEE accounts cannot export WIF' >/dev/null
+}
+if ! check_export_denied; then
   fail "dumpprivkey did not enforce TEE key export denial"
 fi
 
@@ -363,9 +410,8 @@ for ((i = 1; i <= ITERATIONS; i++)); do
     if [[ "$inv_state" != "HALT" ]]; then
       fail "iteration $i: invokefunction totalSupply state=$inv_state"
     fi
-    dump_text="$(rpc_call dumpprivkey "[\"${address}\"]" | jq -r '(.error.message // "") + " " + (.error.data // "")')"
-    if [[ "$dump_text" != *"TEE accounts cannot export WIF"* ]]; then
-      fail "iteration $i: dumpprivkey unexpectedly allowed export"
+    if ! check_export_denied; then
+      fail "iteration $i: could not confirm the TEE export denial"
     fi
   fi
 

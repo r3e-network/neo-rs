@@ -4,11 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-CONFIG_PATH="neo_testnet_node.toml"
+CONFIG_PATH="${NEO_CONFIG:-}"
 STORAGE_PATH="$ROOT/data/testnet-full"
 BOOTSTRAP_DIR="$ROOT/data/bootstrap-testnet"
 NODE_BIN="$ROOT/target/release/neo-node"
-RPC_URL="http://127.0.0.1:20332"
+RPC_URL=""
 REF_RPC_CSHARP="http://seed1t5.neo.org:20332"
 REF_RPC_NEOGO="http://rpc.t5.n3.nspcc.ru:20332"
 POLL_SECONDS=15
@@ -23,11 +23,11 @@ usage() {
 Usage: scripts/sync-testnet-full.sh [options]
 
 Options:
-  --config <path>           neo-node config path (default: neo_testnet_node.toml)
+  --config <path>           optional TestNet TOML (NEO_CONFIG, otherwise built-in --network testnet)
   --storage <path>          storage path for full sync (default: data/testnet-full)
-  --bootstrap-dir <path>    directory for .acc package and extracted files
+  --bootstrap-dir <path>    directory for the resumable .acc.zip download
   --node-bin <path>         neo-node binary path (default: target/release/neo-node; falls back to debug)
-  --rpc-url <url>           local RPC URL to validate (default: http://127.0.0.1:20332)
+  --rpc-url <url>           local RPC URL (default: loopback on the configured port, normally 20332)
   --ref-csharp <url>        C# reference RPC (default: http://seed1t5.neo.org:20332)
   --ref-neogo <url>         NeoGo reference RPC (default: http://rpc.t5.n3.nspcc.ru:20332)
   --poll <sec>              polling interval (default: 15)
@@ -35,37 +35,21 @@ Options:
   --max-wait <sec>          stop after this many seconds, 0 means no limit (default: 0)
   --skip-bootstrap          skip ACC download/import and just tail-sync current storage
   -h, --help                show this help
+
+Authenticated local RPC requires NEO_RPC_USER and NEO_RPC_PASS.
+Use a profile with ApplicationLogs enabled for the optional VM-state sample.
 USAGE
 }
 
-extract_zip() {
-  local zip_path="$1"
-  local out_dir="$2"
-  if command -v unzip >/dev/null 2>&1; then
-    unzip -o "$zip_path" -d "$out_dir" >/dev/null
-    return
-  fi
-
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$zip_path" "$out_dir" <<'PY'
-import pathlib
-import sys
-import zipfile
-
-zip_path = pathlib.Path(sys.argv[1])
-out_dir = pathlib.Path(sys.argv[2])
-out_dir.mkdir(parents=True, exist_ok=True)
-with zipfile.ZipFile(zip_path) as zf:
-    zf.extractall(out_dir)
-PY
-    return
-  fi
-
-  echo "error: cannot extract $zip_path (need unzip or python3)" >&2
-  exit 1
-}
-
 while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --config|--storage|--bootstrap-dir|--node-bin|--rpc-url|--ref-csharp|--ref-neogo|--poll|--target-lag|--max-wait)
+    if [[ -z "${2:-}" || "$2" == --* ]]; then
+      echo "error: $1 requires a value" >&2
+      exit 2
+    fi
+    ;;
+  esac
   case "$1" in
   --config)
     CONFIG_PATH="$2"
@@ -123,6 +107,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+NODE_ARGS=(--network testnet --storage "$STORAGE_PATH" --no-fast-sync)
+if [[ -n "$CONFIG_PATH" ]]; then
+  if [[ ! -f "$CONFIG_PATH" || ! -r "$CONFIG_PATH" ]]; then
+    echo "error: cannot read TestNet profile: $CONFIG_PATH" >&2
+    exit 2
+  fi
+  NODE_ARGS+=(--config "$CONFIG_PATH")
+fi
+if [[ "$SKIP_BOOTSTRAP" == 0 && ! -x "$ROOT/scripts/download_acc_resume.sh" ]]; then
+  echo "error: missing executable scripts/download_acc_resume.sh" >&2
+  exit 2
+fi
+
 if ! command -v jq >/dev/null 2>&1; then
   echo "error: jq is required" >&2
   exit 1
@@ -141,13 +138,36 @@ if [[ ! -x "$NODE_BIN" ]]; then
   fi
 fi
 
+# Validate both the import and tail profile before writing files or downloading.
+"$NODE_BIN" "${NODE_ARGS[@]}" --check-config
+profile="$("$NODE_BIN" "${NODE_ARGS[@]}" --show-role)"
+expected_magic=$((0x3554334E))
+if ! jq -e --argjson magic "$expected_magic" \
+  '.network_magic == $magic and .rpc.enabled == true' >/dev/null <<<"$profile"; then
+  echo "error: this workflow needs a TestNet profile with RPC enabled" >&2
+  exit 2
+fi
+if [[ -z "$RPC_URL" ]]; then
+  RPC_URL="http://127.0.0.1:$(jq -r '.rpc.port // 20332' <<<"$profile")"
+fi
+RPC_AUTH=()
+AUTH_HEADER=""
+if jq -e '.rpc.auth_required' >/dev/null <<<"$profile"; then
+  if [[ -z "${NEO_RPC_USER:-}" || -z "${NEO_RPC_PASS:-}" ]]; then
+    echo "error: authenticated local RPC requires NEO_RPC_USER and NEO_RPC_PASS" >&2
+    exit 2
+  fi
+  AUTH_HEADER="Authorization: Basic $(printf '%s:%s' "$NEO_RPC_USER" "$NEO_RPC_PASS" | jq -Rrs '@base64')"
+  RPC_AUTH=(-H @-)
+fi
+
 rpc_call() {
   local method="$1"
   local params="${2:-[]}"
-  curl --compressed -sS \
+  curl --compressed -sS "${RPC_AUTH[@]}" \
     -H 'content-type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}" \
-    "$RPC_URL"
+    "$RPC_URL" <<<"$AUTH_HEADER"
 }
 
 rpc_ref_call() {
@@ -194,14 +214,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$STORAGE_PATH" "$BOOTSTRAP_DIR"
-LOG_FILE="$(mktemp /tmp/neo-testnet-full-sync-XXXX.log)"
-IMPORT_LOG="$(mktemp /tmp/neo-testnet-import-XXXX.log)"
+LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/neo-testnet-full-sync-XXXXXXXX")"
 
 if [[ "$SKIP_BOOTSTRAP" -eq 0 ]]; then
+  mkdir -p "$BOOTSTRAP_DIR"
+  IMPORT_LOG="$(mktemp "${TMPDIR:-/tmp}/neo-testnet-import-XXXXXXXX")"
   log "fetching latest TestNet ACC metadata"
-  ACC_URL="$(curl -fsSL https://sync.ngd.network/config.json | jq -r '.n3testnet.full.path')"
-  ACC_MD5="$(curl -fsSL https://sync.ngd.network/config.json | jq -r '.n3testnet.full.md5')"
+  catalog="$(curl -fsSL https://sync.ngd.network/config.json)"
+  ACC_URL="$(jq -r '.n3testnet.full.path' <<<"$catalog")"
+  ACC_MD5="$(jq -r '.n3testnet.full.md5' <<<"$catalog")"
   if [[ -z "$ACC_URL" || "$ACC_URL" == "null" || -z "$ACC_MD5" || "$ACC_MD5" == "null" ]]; then
     echo "error: failed to read n3testnet full ACC metadata" >&2
     exit 1
@@ -211,19 +232,10 @@ if [[ "$SKIP_BOOTSTRAP" -eq 0 ]]; then
   log "downloading ACC snapshot to $ACC_ZIP"
   "$ROOT/scripts/download_acc_resume.sh" "$ACC_URL" "$ACC_ZIP" "$ACC_MD5"
 
-  log "extracting ACC snapshot"
-  extract_zip "$ACC_ZIP" "$BOOTSTRAP_DIR"
-  ACC_FILE="$(find "$BOOTSTRAP_DIR" -maxdepth 1 -type f -name '*.acc' | head -n 1)"
-  if [[ -z "$ACC_FILE" ]]; then
-    echo "error: no .acc file found in $BOOTSTRAP_DIR" >&2
-    exit 1
-  fi
-
-  log "importing ACC snapshot into storage $STORAGE_PATH (this can take time)"
-  "$NODE_BIN" \
-    --config "$CONFIG_PATH" \
-    --storage "$STORAGE_PATH" \
-    --import-acc "$ACC_FILE" \
+  # Stream this exact archive. Do not overwrite or select older extracted files.
+  log "importing ACC snapshot into $STORAGE_PATH (log: $IMPORT_LOG)"
+  "$NODE_BIN" "${NODE_ARGS[@]}" \
+    --import-acc "$ACC_ZIP" \
     --import-only >"$IMPORT_LOG" 2>&1
   log "ACC import complete"
 else
@@ -231,9 +243,7 @@ else
 fi
 
 log "starting neo-node for tail sync"
-"$NODE_BIN" \
-  --config "$CONFIG_PATH" \
-  --storage "$STORAGE_PATH" \
+"$NODE_BIN" "${NODE_ARGS[@]}" \
   --logging-format json \
   --logging-level info >"$LOG_FILE" 2>&1 &
 NODE_PID=$!
@@ -253,7 +263,6 @@ for _ in $(seq 1 180); do
 done
 
 network_magic="$(jq -r '.result.protocol.network // -1' <<<"$version_json")"
-expected_magic=$((0x3554334E))
 if [[ "$network_magic" != "$expected_magic" ]]; then
   echo "error: unexpected network magic $network_magic (expected $expected_magic for TestNet)" >&2
   exit 1
@@ -352,9 +361,9 @@ echo "  peers_connected:     $(rpc_call getconnectioncount | jq -r '.result // 0
 echo "  local_block:         $(rpc_call getblockcount | jq -r '.result // -1')"
 echo "  local_header:        $(rpc_call getblockheadercount | jq -r '.result // -1')"
 echo "  remote_block(max):   $(pick_max_remote_height)"
-echo "  total_supply(local): $(rpc_call invokefunction \"[\\\"${NEO_HASH}\\\",\\\"totalSupply\\\",[]]\" | jq -r '.result.stack[0].value // \"\"')"
+echo "  total_supply(local): $local_supply"
 echo "  sample_tx_hash:      ${sample_tx_hash:-<none-found>}"
 echo "  sample_tx_vmstate:   ${sample_tx_vmstate:-<n/a>}"
 echo "  storage_path:        $STORAGE_PATH"
-echo "  import_log:          $IMPORT_LOG"
+echo "  import_log:          ${IMPORT_LOG:-<skipped>}"
 echo "  node_log:            $LOG_FILE"

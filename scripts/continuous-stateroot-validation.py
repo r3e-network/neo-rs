@@ -11,7 +11,7 @@ Examples:
     python3 scripts/continuous-stateroot-validation.py
 
     python3 scripts/continuous-stateroot-validation.py \
-        --local-config neo_mainnet_node.toml \
+        --local-config /path/to/node.toml \
         --once
 
     python3 scripts/continuous-stateroot-validation.py \
