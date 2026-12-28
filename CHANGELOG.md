@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Migrated GitHub Actions to Node.js 24 across all seven workflows. The manual benchmark job keeps its report and threshold check and drops an unreachable pull request comment step.
+- Selected the GitHub Actions cache before starting sccache in lint, test and benchmark jobs. If the startup probe fails, Cargo still compiles directly.
 
 ## [1.3.0] - 2026-12-28
 

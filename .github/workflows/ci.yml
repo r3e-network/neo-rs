@@ -80,10 +80,17 @@ jobs:
       uses: mozilla-actions/sccache-action@v0.0.11
       continue-on-error: true
     - name: Enable sccache (best-effort)
-      run: "if sccache --start-server 2>/dev/null && sccache --show-stats 2>/dev/null;\
-        \ then\n  echo \"RUSTC_WRAPPER=sccache\" >> \"$GITHUB_ENV\"\n  echo \"SCCACHE_GHA_ENABLED=true\"\
-        \ >> \"$GITHUB_ENV\"\n  echo \"::notice::sccache enabled\"\nelse\n  echo \"\
-        ::warning::sccache unavailable — falling back to direct compilation\"\nfi\n"
+      # The server selects its backend at startup. Export the wrapper only after the probe.
+      env:
+        SCCACHE_GHA_ENABLED: "true"
+      run: |
+        if sccache --start-server 2>/dev/null && sccache --show-stats 2>/dev/null; then
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=$SCCACHE_GHA_ENABLED" >> "$GITHUB_ENV"
+          echo "::notice::sccache enabled"
+        else
+          echo "::warning::sccache unavailable — falling back to direct compilation"
+        fi
     - name: Cache cargo registry & git
       uses: Swatinem/rust-cache@v2
       with:
@@ -145,10 +152,17 @@ jobs:
       uses: mozilla-actions/sccache-action@v0.0.11
       continue-on-error: true
     - name: Enable sccache (best-effort)
-      run: "if sccache --start-server 2>/dev/null && sccache --show-stats 2>/dev/null;\
-        \ then\n  echo \"RUSTC_WRAPPER=sccache\" >> \"$GITHUB_ENV\"\n  echo \"SCCACHE_GHA_ENABLED=true\"\
-        \ >> \"$GITHUB_ENV\"\n  echo \"::notice::sccache enabled\"\nelse\n  echo \"\
-        ::warning::sccache unavailable — falling back to direct compilation\"\nfi\n"
+      # The server selects its backend at startup. Export the wrapper only after the probe.
+      env:
+        SCCACHE_GHA_ENABLED: "true"
+      run: |
+        if sccache --start-server 2>/dev/null && sccache --show-stats 2>/dev/null; then
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=$SCCACHE_GHA_ENABLED" >> "$GITHUB_ENV"
+          echo "::notice::sccache enabled"
+        else
+          echo "::warning::sccache unavailable — falling back to direct compilation"
+        fi
     - name: Install cargo-nextest
       uses: taiki-e/install-action@nextest
     - name: Cache cargo registry & git
