@@ -1,7 +1,7 @@
 //! Unit, stateful parity and rejection tests for NCSP packages.
 
 #[path = "tests/indexed.rs"]
-mod indexed_cases;
+pub(super) mod indexed_cases;
 
 use super::*;
 use neo_execution::LedgerContract;

@@ -30,6 +30,8 @@ mod window_codec;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::sync) use tests::indexed_cases::download_fixture;
 
 pub(in crate::sync) use format::ImportLayout;
 pub(crate) use format::{

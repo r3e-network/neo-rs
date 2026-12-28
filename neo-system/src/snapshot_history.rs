@@ -37,6 +37,27 @@ pub struct SnapshotHistory {
     pub tokens_tracker: Option<TokenHistory>,
     /// StateReads settings for the imported chain.
     pub state_reads: Option<ReadHistory>,
+    /// Original signed v4 package, including sections this node did not enable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SnapshotSource>,
+}
+
+/// Identifies the signed checkpoint. These values do not attest to execution
+/// of historical transactions. The source's signature and the state root are
+/// checked separately during import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotSource {
+    /// Stable over changes to NCSP frame boundaries and compression.
+    pub snapshot_id: String,
+    /// SHA-256 of the actual package verified with the operator key.
+    pub package_sha256: String,
+    /// SHA-256 of the raw ML-DSA-65 public key.
+    pub operator_key_sha256: String,
+    /// Digest of plain contract rows in NCSP order, excluding all indexes.
+    pub contract_state_sha256: String,
+    /// Number of rows covered by the contract-state digest.
+    pub contract_state_rows: u64,
 }
 
 /// ApplicationLogs receipts at import.
@@ -116,6 +137,7 @@ impl SnapshotHistory {
         };
         if history.network != network
             || !(2..=4).contains(&history.version)
+            || (history.version < 4 && history.source.is_some())
             || history.height > tip
             || !(1..=history.height).contains(&history.ledger_from)
             || (history.version < 4 && history.compact_through.is_none())

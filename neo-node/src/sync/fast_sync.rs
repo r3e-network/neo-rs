@@ -474,18 +474,22 @@ pub(crate) async fn run_ngd_fast_sync(
     temp_state_verifier: bool,
 ) -> Result<()> {
     let target = resolve_download_target(settings, network)?;
-    if settings.trust_indexes
-        && crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?.is_none()
-    {
-        bail!("indexed NCSP requires an explicit operator key in NEO_NCSP_ML_DSA_PUBKEY");
-    }
+    let operator = if settings.trust_indexes {
+        Some(
+            crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?.context(
+                "indexed NCSP requires an explicit operator key in NEO_NCSP_ML_DSA_PUBKEY",
+            )?,
+        )
+    } else {
+        None
+    };
     let opts = DownloadOptions::from_connections(settings.connections);
     let cache_dir = PathBuf::from(&settings.cache_dir);
 
-    let (download_url, package_path, expected_md5, layout) = match target {
+    let (download_url, package_path, expected_md5, layout, catalog_tip) = match target {
         DownloadTarget::Catalog { catalog_url } => {
             let network_key = ngd_network_key(network)?;
-            let catalog = fetch_catalog(&catalog_url)
+            let catalog = fetch_catalog(&catalog_url, operator.as_deref())
                 .await
                 .with_context(|| format!("fast sync: failed to fetch catalog {catalog_url}"))?;
             let packages = catalog
@@ -493,7 +497,13 @@ pub(crate) async fn run_ngd_fast_sync(
                 .with_context(|| format!("fast sync: catalog has no '{network_key}' packages"))?;
 
             let local_height = bootstrap_height(system);
+            if operator.is_some() && packages.full.start != 0 {
+                bail!("indexed NCSP catalog must start at genesis");
+            }
             let tip = packages.tip();
+            if operator.is_some() && tip == 0 {
+                bail!("indexed NCSP catalog is empty");
+            }
             if local_height >= tip {
                 info!(
                     target: "neo::fast_sync",
@@ -510,6 +520,12 @@ pub(crate) async fn run_ngd_fast_sync(
                      (catalog tip {tip})"
                 );
             };
+            if operator.is_some() {
+                if package.start != 0 {
+                    bail!("indexed NCSP catalog must start at genesis");
+                }
+                require_fresh_ncsp_destination(local_height)?;
+            }
             let url = validate_http_url(&package.path, "fast sync catalog package")?;
             ensure_ncsp_bootstrap_allowed_for_height(url.path(), package.start, local_height)?;
             info!(
@@ -538,6 +554,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 dest,
                 Some(package.preferred_checksum()),
                 selected,
+                Some(package.end),
             )
         }
         DownloadTarget::DirectPackage {
@@ -546,7 +563,7 @@ pub(crate) async fn run_ngd_fast_sync(
             file_name,
         } => {
             // The cache name uses only the parsed URL path for its extension.
-            if file_name.ends_with(".ncsp") {
+            if operator.is_some() || file_name.ends_with(".ncsp") {
                 require_fresh_ncsp_destination(bootstrap_height(system))?;
             }
             info!(
@@ -557,7 +574,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 "fast sync: using custom package download URL"
             );
             let dest = cache_dir.join(file_name);
-            (url, dest, expected_md5, ImportLayout::V3)
+            (url, dest, expected_md5, ImportLayout::V3, None)
         }
     };
 
@@ -577,8 +594,8 @@ pub(crate) async fn run_ngd_fast_sync(
         let mut sig_path = package_path.as_os_str().to_os_string();
         sig_path.push(".sig");
         let sig_path = PathBuf::from(sig_path);
-        let env_pqc_pin =
-            crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?.is_some();
+        let env_pqc_pin = operator.is_some()
+            || crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?.is_some();
         let version = crate::sync::ncsp::peek_ncsp_version(&package_path)
             .ok()
             .flatten()
@@ -629,8 +646,8 @@ pub(crate) async fn run_ngd_fast_sync(
             fs::write(&sig_path, &sig_bytes)
                 .with_context(|| format!("write NCSP package signature {}", sig_path.display()))?;
         }
-        let summary = if settings.trust_indexes {
-            crate::sync::ncsp::indexed::import(system, &package_path)
+        let summary = if let Some(key) = operator.as_deref() {
+            crate::sync::ncsp::indexed::import_with_key(system, &package_path, key, catalog_tip)
         } else {
             crate::sync::ncsp::import_downloaded_ncsp(system, &package_path, layout)
         }
@@ -733,7 +750,10 @@ async fn read_bounded_bytes(
     Ok(bytes)
 }
 
-async fn fetch_catalog(source_url: &str) -> Result<NgdCatalog> {
+async fn fetch_catalog(
+    source_url: &str,
+    operator: Option<&[u8; neo_cryptography::pqc::ML_DSA_65_PUBLIC_KEY_LEN]>,
+) -> Result<NgdCatalog> {
     validate_http_url(source_url, "fast sync catalog")?;
     let client = fast_sync_http_client_builder()
         .connect_timeout(Duration::from_secs(30))
@@ -741,13 +761,19 @@ async fn fetch_catalog(source_url: &str) -> Result<NgdCatalog> {
         .build()?;
     let response = client.get(source_url).send().await?.error_for_status()?;
     let bytes = read_bounded_bytes(response, MAX_CATALOG_BYTES, "fast sync catalog").await?;
-    let env_pk = crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?;
-    let verify_pk = match catalog_source::catalog_signature_policy(source_url) {
-        catalog_source::CatalogSignaturePolicy::None => None,
-        catalog_source::CatalogSignaturePolicy::Required => {
-            Some(crate::sync::ncsp::published_trust::import_verifying_pubkey()?)
+    // The same explicit operator must attest to both the catalog and
+    // package, even at a URL whose ordinary block catalog is unsigned.
+    let verify_pk = if let Some(key) = operator {
+        Some(Box::new(*key))
+    } else {
+        let env_pk = crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?;
+        match catalog_source::catalog_signature_policy(source_url) {
+            catalog_source::CatalogSignaturePolicy::None => None,
+            catalog_source::CatalogSignaturePolicy::Required => {
+                Some(crate::sync::ncsp::published_trust::import_verifying_pubkey()?)
+            }
+            catalog_source::CatalogSignaturePolicy::IfPubkeyPresent => env_pk,
         }
-        catalog_source::CatalogSignaturePolicy::IfPubkeyPresent => env_pk,
     };
     if let Some(pinned_pk) = verify_pk {
         let sig_url = append_sig_suffix_to_url(source_url)?;
@@ -1617,3 +1643,6 @@ fn file_sha256_hex(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod indexed_tests;

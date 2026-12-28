@@ -110,6 +110,7 @@ pub(super) fn export_stores(
     );
     let history = SnapshotHistory {
         version: VERSION,
+        source: None,
         network: settings.network,
         height,
         block_hash: hash.to_string(),
@@ -149,7 +150,7 @@ pub(super) fn export_stores(
     source.verify_source(&tip, &manifest.history)?;
     let mut audit = Audit::default();
     let mut counts = [0u64; STORE_COUNT];
-    super::super::publish(output, |writer| {
+    let snapshot_id = super::super::publish(output, |writer| {
         manifest.write_header(writer)?;
         for section in Section::ALL {
             let index = section.index();
@@ -191,7 +192,9 @@ pub(super) fn export_stores(
             );
             buffer.flush()?;
         }
-        audit.finish(&mut manifest.history.clone(), Some(snapshot.as_ref()))?;
+        let contents = audit
+            .finish(&mut manifest.history.clone(), Some(snapshot.as_ref()))?
+            .finish(&manifest, counts)?;
         // Avoid publishing a mixed checkpoint if the operator did not stop
         // the source before opening the independent index stores.
         let after = StoreCache::new_from_snapshot(source.primary.try_snapshot()?);
@@ -202,9 +205,9 @@ pub(super) fn export_stores(
         source.verify_source(&tip, &manifest.history)?;
         writer.write_all(&[TAG_EOF])?;
         write_counts(writer, counts)?;
-        Ok(())
+        Ok(contents.snapshot_id)
     })?;
-    tracing::info!(target: "neo::ncsp", height, ?counts, ledger_from, ?compact_through,
+    tracing::info!(target: "neo::ncsp", height, %snapshot_id, ?counts, ledger_from, ?compact_through,
         "exported indexed NCSP v4. Sign this package with the operator key before distribution");
     Ok(())
 }

@@ -604,6 +604,24 @@ pub(crate) enum NcspCommand {
         #[arg(long, value_name = "HEX")]
         pubkey: Option<String>,
     },
+    /// Inspect signed v4 records offline. Does not verify consensus or execution.
+    Inspect {
+        /// Signed indexed NCSP v4 package.
+        #[arg(long, value_name = "PATH")]
+        package: PathBuf,
+        /// Detached signature. Defaults to `<package>.sig`.
+        #[arg(long, value_name = "PATH")]
+        sig: Option<PathBuf>,
+        /// Explicit operator public key. Defaults to NEO_NCSP_ML_DSA_PUBKEY.
+        #[arg(long, value_name = "HEX")]
+        pubkey: Option<String>,
+        /// Require this independently obtained logical snapshot ID.
+        #[arg(long, value_name = "SHA256")]
+        expect_id: Option<String>,
+        /// Write a new NCSI proof input for up to 8192 complete state rows (8 MiB).
+        #[arg(long, value_name = "NEW_PATH")]
+        state_input: Option<PathBuf>,
+    },
     /// Sign a fast-sync catalog JSON file and write `<catalog>.sig`.
     SignCatalog {
         /// Signing key file.

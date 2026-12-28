@@ -43,7 +43,7 @@ impl Manifest {
     pub(super) fn validate(&self) -> Result<()> {
         let h = &self.history;
         ensure!(
-            h.version == VERSION && (1..=h.height).contains(&h.ledger_from),
+            h.version == VERSION && h.source.is_none() && (1..=h.height).contains(&h.ledger_from),
             "invalid indexed NCSP height or version"
         );
         for value in [&self.genesis, &h.block_hash, &h.state_root] {

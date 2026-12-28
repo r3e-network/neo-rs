@@ -3,10 +3,13 @@
 
 mod archive;
 mod chain;
+mod commitment;
 mod export;
 mod format;
 mod import;
+mod package;
 mod records;
+pub(super) use package::inspect;
 
 use super::state_snapshot::bootstrap::has_incomplete_ncsp_import;
 use anyhow::{Context, Result, bail, ensure};
@@ -24,9 +27,7 @@ use std::sync::Arc;
 
 pub(crate) use export::export;
 pub(in crate::sync) use format::VERSION;
-pub(in crate::sync) use import::import;
-#[cfg(test)]
-pub(super) use import::import_with_key;
+pub(in crate::sync) use import::{import, import_with_key};
 
 #[cfg(test)]
 pub(super) fn export_attached(system: &NeoSystem, path: &Path, level: i32) -> Result<()> {

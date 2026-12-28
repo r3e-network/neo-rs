@@ -1,0 +1,142 @@
+//! Shared signed-package reader for import and offline inspection.
+//! Compare the bytes consumed by the decoder with the signed file digest
+//! again before publishing any output or clearing the import sentinel.
+
+use super::commitment::Contents;
+use super::format::{FrameState, Manifest, Rows, STORE_COUNT, Section};
+use super::records::Audit;
+use super::*;
+use crate::sync::ncsp::{detached_signature, v3::frame_reader::for_each_frame};
+use neo_cryptography::{Hex, pqc::ML_DSA_65_PUBLIC_KEY_LEN};
+use sha2::{Digest, Sha256};
+use std::io::{self, BufReader, Read, Seek};
+
+struct MeasuredFile {
+    file: File,
+    hash: Sha256,
+}
+
+impl Read for MeasuredFile {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(out)?;
+        self.hash.update(&out[..n]);
+        Ok(n)
+    }
+}
+
+pub(super) struct Package {
+    pub(super) manifest: Manifest,
+    pub(super) counts: [u64; STORE_COUNT],
+    pub(super) digest: [u8; 32],
+    pub(super) key_sha256: String,
+    reader: BufReader<MeasuredFile>,
+}
+
+impl Package {
+    pub(super) fn open(
+        path: &Path,
+        sig: &Path,
+        key: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
+    ) -> Result<Self> {
+        let mut file = File::open(path)?;
+        let digest = detached_signature::verify_open_package(&file, sig, key)?;
+        file.rewind()?;
+        let mut reader = BufReader::with_capacity(
+            8 * 1024 * 1024,
+            MeasuredFile {
+                file,
+                hash: Sha256::new(),
+            },
+        );
+        let (manifest, counts) = Manifest::read_header(&mut reader)?;
+        Ok(Self {
+            manifest,
+            counts,
+            digest,
+            key_sha256: Hex::encode(Sha256::digest(key)),
+            reader,
+        })
+    }
+
+    pub(super) fn scan(
+        &mut self,
+        capture_state: bool,
+        mut apply: impl FnMut(Section, Rows) -> Result<()>,
+    ) -> Result<Audit> {
+        let mut audit = Audit::default();
+        if capture_state {
+            audit.digests.capture_state();
+        }
+        let mut frames = FrameState::new(self.counts);
+        for_each_frame(&mut self.reader, |tag, kind, raw| {
+            let (section, rows) = frames.decode(tag, kind, &raw)?;
+            drop(raw);
+            for (key, value) in &rows {
+                audit.observe(&self.manifest, section, key, value)?;
+            }
+            apply(section, rows)
+        })?;
+        frames.finish()?;
+        let actual: [u8; 32] = self.reader.get_ref().hash.clone().finalize().into();
+        ensure!(
+            actual == self.digest,
+            "NCSP package changed during verification"
+        );
+        Ok(audit)
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Inspection<'a> {
+    schema: &'static str,
+    package_sha256: String,
+    operator_key_sha256: &'a str,
+    genesis: &'a str,
+    history: &'a SnapshotHistory,
+    #[serde(flatten)]
+    contents: &'a Contents,
+    checks: serde_json::Value,
+}
+
+pub(in crate::sync::ncsp) fn inspect(
+    path: &Path,
+    sig: &Path,
+    key: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
+    expected_id: Option<&str>,
+    state_input: Option<&Path>,
+) -> Result<serde_json::Value> {
+    let mut package = Package::open(path, sig, key)?;
+    let audit = package.scan(state_input.is_some(), |_, _| Ok(()))?;
+    let mut history = package.manifest.history.clone();
+    let contents = audit
+        .finish(&mut history, None)?
+        .finish(&package.manifest, package.counts)?;
+    if let Some(expected) = expected_id {
+        ensure!(
+            contents.snapshot_id.eq_ignore_ascii_case(expected),
+            "indexed NCSP snapshot ID mismatch"
+        );
+    }
+    let report = Inspection {
+        schema: "neo-rs.ncsp.inspect.v1",
+        package_sha256: Hex::encode(package.digest),
+        operator_key_sha256: &package.key_sha256,
+        genesis: &package.manifest.genesis,
+        history: &history,
+        contents: &contents,
+        checks: serde_json::json!({
+            "operator_signature":"ML-DSA-65",
+            "records_checked":true,
+            "ledger_checked":false,
+            "archive_links_checked":false,
+            "state_root_verified":false,
+            "execution_replayed":false,
+            "proof_verified":false
+        }),
+    };
+    let result = serde_json::to_value(report)?;
+    if let Some(path) = state_input {
+        contents.write_input(path)?;
+    }
+    Ok(result)
+}

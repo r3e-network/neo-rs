@@ -1,8 +1,4 @@
-use super::{
-    format::{FrameState, Manifest, Section},
-    records::Audit,
-    *,
-};
+use super::{format::Section, package::Package, *};
 use crate::sync::ncsp::{
     ImportNcspSummary, detached_signature,
     external_roots::{ExternalTipAnchor, fetch_matching_anchors},
@@ -13,15 +9,11 @@ use crate::sync::ncsp::{
         live_state::{collect_state_entries, compute_state_root},
         trusted_root::trusted_state_root_from_env,
     },
-    v3::frame_reader::for_each_frame,
     verify::verify_tip_state_root_witness_with_snapshot,
 };
 use neo_storage::persistence::store_snapshot::with_exclusive_snapshot;
 use neo_system::state_service::{StateRoot, commit_handlers::stage_validated_state_root_record};
-use std::{
-    io::{BufReader, Read, Seek},
-    time::Instant,
-};
+use std::time::Instant;
 
 pub(in crate::sync) fn import(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
     // Never implicitly authorize the published state-snapshot key to attest
@@ -29,27 +21,29 @@ pub(in crate::sync) fn import(system: &Arc<NeoSystem>, path: &Path) -> Result<Im
     let key = detached_signature::pinned_pubkey_from_env()?.context(
         "set NEO_NCSP_ML_DSA_PUBKEY to a trusted operator's public key for indexed NCSP",
     )?;
-    import_with_key(system, path, &key)
+    import_with_key(system, path, &key, None)
 }
 
-pub(in crate::sync::ncsp) fn import_with_key(
+pub(in crate::sync) fn import_with_key(
     system: &Arc<NeoSystem>,
     path: &Path,
     key: &[u8; neo_cryptography::pqc::ML_DSA_65_PUBLIC_KEY_LEN],
+    catalog_tip: Option<u32>,
 ) -> Result<ImportNcspSummary> {
     let started = Instant::now();
     ensure!(
         system.current_block_index() == 0 || has_incomplete_ncsp_import(&system.store()),
         "an indexed NCSP requires an empty primary store"
     );
-    let mut file = File::open(path)?;
     let mut sig = path.as_os_str().to_os_string();
     sig.push(".sig");
-    let digest = detached_signature::verify_open_package(&file, Path::new(&sig), key)?;
-    file.rewind()?;
-    let mut reader = BufReader::with_capacity(8 * 1024 * 1024, file);
-    let (manifest, rows) = Manifest::read_header(&mut reader)?;
+    let package = Package::open(path, Path::new(&sig), key)?;
+    let manifest = &package.manifest;
     let h = &manifest.history;
+    ensure!(
+        catalog_tip.is_none_or(|end| end == h.height),
+        "indexed NCSP height does not match catalog"
+    );
     let genesis = system.genesis_block().hash();
     ensure!(
         manifest.genesis == genesis.to_string() && system.settings().network == h.network,
@@ -71,9 +65,9 @@ pub(in crate::sync::ncsp) fn import_with_key(
         witness: None,
     };
     let anchors = fetch_matching_anchors(&expected, hash)?;
-    tracing::info!(target: "neo::ncsp", height = h.height, package_sha256 = %neo_cryptography::Hex::encode(digest),
+    tracing::info!(target: "neo::ncsp", height = h.height, package_sha256 = %neo_cryptography::Hex::encode(package.digest),
         "verified indexed NCSP operator signature and external commitments");
-    let history = restore(system, &target, manifest, rows, reader, &anchors)?;
+    let history = restore(system, &target, package, &anchors)?;
     let elapsed_secs = started.elapsed().as_secs_f64();
     tracing::info!(target: "neo::ncsp", height = history.height, ?history, elapsed_secs,
         "restored indexed NCSP v4 with operator-attested history");
@@ -92,22 +86,12 @@ pub(in crate::sync::ncsp) fn import_with_key(
 fn restore(
     system: &Arc<NeoSystem>,
     target: &Stores,
-    manifest: Manifest,
-    counts: [u64; format::STORE_COUNT],
-    reader: impl Read + Send,
+    mut package: Package,
     anchors: &[ExternalTipAnchor],
 ) -> Result<SnapshotHistory> {
     let result = (|| {
         prepare_import(system, true)?;
-        let mut history = manifest.history.clone();
-        let mut frames = FrameState::new(counts);
-        let mut audit = Audit::default();
-        for_each_frame(reader, |tag, kind, raw| {
-            let (section, mut rows) = frames.decode(tag, kind, &raw)?;
-            drop(raw);
-            for (key, value) in &rows {
-                audit.observe(&manifest, section, key, value)?;
-            }
+        let audit = package.scan(false, |section, mut rows| {
             // A consensus-only recipient may not have any RPC index stores.
             if let Some(store) = target.store(section) {
                 if section == Section::Chain && !target.full {
@@ -117,10 +101,17 @@ fn restore(
             }
             Ok(())
         })?;
-        frames.finish()?;
+        let manifest = package.manifest;
+        let mut history = manifest.history.clone();
         let primary = &target.primary;
         let view = primary.try_snapshot()?;
-        audit.finish(&mut history, target.full.then_some(view.as_ref()))?;
+        let contents = audit
+            .finish(&mut history, target.full.then_some(view.as_ref()))?
+            .finish(&manifest, package.counts)?;
+        history.source = Some(contents.source(
+            neo_cryptography::Hex::encode(package.digest),
+            package.key_sha256,
+        ));
         let cache = StoreCache::new_from_snapshot(view);
         let tip = chain::check(&cache, system.settings(), &manifest, target.logs.as_deref())?;
         let root_hash = history.state_root.parse()?;

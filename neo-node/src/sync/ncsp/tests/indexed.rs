@@ -34,9 +34,25 @@ struct Fixture {
     _temp: tempfile::TempDir,
 }
 
+pub(in crate::sync) fn download_fixture() -> (
+    Arc<NeoSystem>,
+    Arc<NeoSystem>,
+    MlDsa65KeyPair,
+    PathBuf,
+    tempfile::TempDir,
+) {
+    let f = Fixture::build(false, None);
+    let dest = f.target(false);
+    (f.source, dest, f.key, f.path, f._temp)
+}
+
 impl Fixture {
     fn new(full: bool, retention: Option<u32>) -> Self {
         isolate_ncsp_trust_env();
+        Self::build(full, retention)
+    }
+
+    fn build(full: bool, retention: Option<u32>) -> Self {
         let (settings, key, bft) = make_single_validator_settings();
         let source = test_system_with_history(settings.clone(), full);
         seed_genesis_state_validator(&source, &key);
@@ -91,7 +107,7 @@ impl Fixture {
     }
 
     fn restore(&self, target: &Arc<NeoSystem>) -> anyhow::Result<ImportNcspSummary> {
-        indexed::import_with_key(target, &self.path, self.key.public_key())
+        indexed::import_with_key(target, &self.path, self.key.public_key(), None)
     }
 
     fn target(&self, full: bool) -> Arc<NeoSystem> {
@@ -179,7 +195,7 @@ async fn trust_and_role_mismatches_leave_the_original_store_intact() {
     let untouched = f.target(false);
     let initial = rows(untouched.store().as_ref());
     let other = MlDsa65KeyPair::generate().unwrap();
-    assert!(indexed::import_with_key(&untouched, &f.path, other.public_key()).is_err());
+    assert!(indexed::import_with_key(&untouched, &f.path, other.public_key(), None).is_err());
     assert!(
         import_local(&untouched, &f.path, false)
             .unwrap_err()
@@ -433,7 +449,7 @@ async fn compact_reexport_keeps_exactly_one_predecessor_and_does_not_upgrade_cov
     let operator = MlDsa65KeyPair::generate().unwrap();
     detached_signature::sign_ncsp_file(&out, &out.with_extension("ncsp.sig"), &operator).unwrap();
     let target = make_test_system(settings);
-    indexed::import_with_key(&target, &out, operator.public_key()).unwrap();
+    indexed::import_with_key(&target, &out, operator.public_key(), None).unwrap();
     let cache = target.store_cache();
     let ck = SnapshotHistory::read(&cache).unwrap().unwrap();
     assert_eq!(ck.ledger_from, TIP - 2);
@@ -459,4 +475,57 @@ async fn compact_reexport_keeps_exactly_one_predecessor_and_does_not_upgrade_cov
     for node in [src, middle, target] {
         node.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection() {
+    let fixture = Fixture::new(true, None);
+    let compressed = fixture.path.with_file_name("second.ncsp");
+    let capture = fixture.path.with_file_name("state.ncsi");
+    indexed::export_attached(&fixture.source, &compressed, 12).unwrap();
+    fixture.sign(&compressed);
+    let inspect = |path: &Path, expected: Option<&str>, input: Option<&Path>| {
+        indexed::inspect(
+            path,
+            &path.with_extension("ncsp.sig"),
+            fixture.key.public_key(),
+            expected,
+            input,
+        )
+    };
+    let one = inspect(&fixture.path, None, Some(&capture)).unwrap();
+    let id = one["snapshot_id"].as_str().unwrap();
+    let second = inspect(&compressed, Some(id), None).unwrap();
+    assert_ne!(one["package_sha256"], second["package_sha256"]);
+    assert_eq!(one["sections"], second["sections"]);
+    assert_eq!(one["contract_state"], second["contract_state"]);
+    assert_eq!(one["checks"]["proof_verified"], false);
+    assert_eq!(one["checks"]["execution_replayed"], false);
+    assert_eq!(one["checks"]["ledger_checked"], false);
+    assert_eq!(one["checks"]["state_root_verified"], false);
+    assert_eq!(one["history"]["application_logs"]["transaction_logs"], 3);
+    let input = std::fs::read(&capture).unwrap();
+    assert_eq!(&input[..8], b"NCSI\x01\0\0\0");
+    assert!(inspect(&fixture.path, None, Some(&capture)).is_err());
+    assert_eq!(std::fs::read(&capture).unwrap(), input);
+    let missing = capture.with_extension("bad");
+    assert!(inspect(&fixture.path, Some(&"a".repeat(64)), Some(&missing)).is_err());
+    assert!(!missing.exists());
+    let target = fixture.target(false);
+    fixture.restore(&target).unwrap();
+    let source = SnapshotHistory::read(&target.store_cache())
+        .unwrap()
+        .unwrap()
+        .source
+        .unwrap();
+    assert_eq!(source.snapshot_id, id);
+    assert_eq!(source.package_sha256, one["package_sha256"]);
+    assert_eq!(source.operator_key_sha256, one["operator_key_sha256"]);
+    assert_eq!(
+        source.contract_state_sha256,
+        one["contract_state"]["sha256"]
+    );
+    assert_eq!(source.contract_state_rows, one["contract_state"]["rows"]);
+    target.shutdown().await.unwrap();
+    fixture.source.shutdown().await.unwrap();
 }

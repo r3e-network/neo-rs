@@ -124,6 +124,7 @@ pub(super) fn compact_history(
     }
     Ok(SnapshotHistory {
         version,
+        source: None,
         network: manifest.network_magic,
         height: tip,
         block_hash: hash.to_string(),

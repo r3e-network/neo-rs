@@ -41,6 +41,7 @@ pub(super) struct Audit {
     receipts: u64,
     tx_receipts: u64,
     archive: archive::Coverage,
+    pub(super) digests: commitment::Commitments,
 }
 
 impl Audit {
@@ -77,6 +78,8 @@ impl Audit {
             Section::Reads => StateReadsService::verify_snapshot_record(key, value, h.height)
                 .map_err(anyhow::Error::msg)?,
         }
+        let is_state = section == Section::Chain && !matches!(id(key)?, -4 | STATE_ROOT_STORAGE_ID);
+        self.digests.observe(section, key, value, is_state);
         Ok(())
     }
 
@@ -194,7 +197,7 @@ impl Audit {
         self,
         history: &mut SnapshotHistory,
         archive: Option<&dyn neo_storage::persistence::StoreSnapshot>,
-    ) -> Result<()> {
+    ) -> Result<commitment::Commitments> {
         let expected = u64::from(history.height - history.ledger_from) + 2;
         // The clipped v3 ledger also has one hash-only predecessor.
         // It authenticates the link into the first retained header.
@@ -227,6 +230,6 @@ impl Audit {
             logs.block_logs = Some(self.receipts);
             logs.transaction_logs = Some(self.tx_receipts);
         }
-        Ok(())
+        Ok(self.digests)
     }
 }

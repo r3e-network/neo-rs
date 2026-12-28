@@ -96,6 +96,27 @@ pub(crate) fn run_ncsp_signing_command(command: &crate::cli::NcspCommand) -> Res
             println!("package signature verified: {}", package.display());
             Ok(())
         }
+        NcspCommand::Inspect {
+            package,
+            sig,
+            pubkey,
+            expect_id,
+            state_input,
+        } => {
+            let pinned = resolve_ncsp_verify_pubkey(pubkey.as_deref())?;
+            let sig = sig
+                .clone()
+                .unwrap_or_else(|| default_detached_sig_path(package));
+            let report = super::indexed::inspect(
+                package,
+                &sig,
+                &pinned,
+                expect_id.as_deref(),
+                state_input.as_deref(),
+            )?;
+            println!("{report}");
+            Ok(())
+        }
         NcspCommand::SignCatalog {
             key,
             catalog,

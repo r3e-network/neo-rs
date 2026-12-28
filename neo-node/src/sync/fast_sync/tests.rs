@@ -919,7 +919,7 @@ fn resolve_download_target_rejects_metadata_urls() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn fetch_catalog_rejects_metadata_url_before_dial() {
-    let err = super::fetch_catalog("http://169.254.169.254/config.json")
+    let err = super::fetch_catalog("http://169.254.169.254/config.json", None)
         .await
         .expect_err("metadata catalog URL must fail closed");
     assert!(err.to_string().contains("SSRF policy"), "{err}");
