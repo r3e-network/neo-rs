@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 #[derive(Debug)]
 pub(super) struct OfflineBlock {
@@ -16,6 +17,7 @@ pub(super) struct OfflineBlockSource {
     pub(super) start: u32,
     pub(super) end: u32,
     next_height: u32,
+    package_hash: Option<Sha256>,
 }
 
 impl OfflineBlockSource {
@@ -40,7 +42,41 @@ impl OfflineBlockSource {
             start,
             end,
             next_height: start,
+            package_hash: None,
         })
+    }
+
+    /// Authenticate the input before opening an index store. Hash the exact
+    /// bytes used during replay as well, in case the file changes in place.
+    pub(super) fn pin(&mut self, expected: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.next_height == 0 && self.file.stream_position()? == 8,
+            "pin the package before reading any block"
+        );
+        self.file.rewind()?;
+        let mut hash = Sha256::new();
+        let size = std::io::copy(&mut self.file, &mut hash)?;
+        anyhow::ensure!(
+            size == self.file_len && format!("{:x}", hash.finalize()) == expected,
+            "offline package SHA-256 mismatch"
+        );
+        self.file.seek(SeekFrom::Start(8))?;
+        let mut replay = Sha256::new();
+        replay.update(self.start.to_le_bytes());
+        replay.update((self.end - self.start + 1).to_le_bytes());
+        self.package_hash = Some(replay);
+        Ok(())
+    }
+
+    pub(super) fn check_replay_digest(&self, expected: &str) -> Result<()> {
+        let hash = self.package_hash.as_ref().context("missing package pin")?;
+        anyhow::ensure!(
+            self.next_height.checked_sub(1) == Some(self.end)
+                && self.file.metadata()?.len() == self.file_len
+                && format!("{:x}", hash.clone().finalize()) == expected,
+            "replayed bytes do not match the complete pinned package"
+        );
+        Ok(())
     }
 
     pub(super) fn read_one(&mut self) -> Result<OfflineBlock> {
@@ -57,6 +93,10 @@ impl OfflineBlockSource {
         self.file
             .read_exact(&mut raw)
             .with_context(|| format!("offline block {height} is truncated"))?;
+        if let Some(hash) = self.package_hash.as_mut() {
+            hash.update((size as u32).to_le_bytes());
+            hash.update(&raw);
+        }
         let next_offset = self.file.stream_position()?;
         if height == self.end && next_offset != self.file_len {
             bail!("offline package has trailing bytes or an incorrect declared count");
@@ -85,6 +125,7 @@ impl OfflineBlockSource {
         checkpoint: &neo_validator::state::VerifiedPoint,
         record: &AuditRecord,
     ) -> Result<()> {
+        anyhow::ensure!(self.package_hash.is_none(), "a pinned replay cannot resume");
         let block_offset = record
             .offline_block_offset
             .context("offline audit checkpoint has no block offset")?;

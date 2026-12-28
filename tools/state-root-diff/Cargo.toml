@@ -13,6 +13,7 @@ neo-p2p.workspace = true
 neo-system.workspace = true
 neo-primitives.workspace = true
 neo-protocol.workspace = true
+neo-rpc-server.workspace = true
 neo-validator = { workspace = true, default-features = false, features = ["mdbx"] }
 neo-vm.workspace = true
 neo-wallets.workspace = true
@@ -24,10 +25,10 @@ base64.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls"] }
 clap = { version = "4.0", features = ["derive"] }
 sysinfo.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-neo-rpc-server.workspace = true
 
 [[bin]]
 name = "rust-state-processor"

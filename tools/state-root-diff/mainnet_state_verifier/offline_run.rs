@@ -2,6 +2,7 @@ use super::offline::{OfflineBlock, OfflineBlockSource, read_last_audit_record};
 use super::profile::{ExecutionStageProfile, MptNodeCacheProfile, ReplayProfile};
 use super::receipt_samples::{SampleSummary, Samples};
 use super::*;
+use super::{indexed_source, indexes};
 use crate::{reference, reference_index::HeightHashIndex};
 use neo_validator::state::VerifiedPoint;
 
@@ -12,9 +13,10 @@ enum OfflineBatchMode {
     Import,
 }
 
-struct Checks {
+struct Checks<'a> {
     roots: Option<ReferenceGate>,
     samples: Samples,
+    indexes: Option<&'a indexes::Indexes>,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +34,8 @@ struct OfflineRunSummary {
     receipt_samples_compared: Option<SampleSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt_archive_compared: Option<SampleSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    indexed_source: Option<indexed_source::SourceSummary>,
     batch_durable: bool,
     empty_block_write_back: bool,
     offline_block_batch: bool,
@@ -48,7 +52,7 @@ struct OfflineRunSummary {
     complete_for_target: bool,
 }
 
-pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
+pub(super) async fn run_offline(mut args: Args, package: &Path) -> Result<()> {
     if args.verify_receipts {
         bail!("offline packages do not contain upstream execution receipts");
     }
@@ -58,7 +62,7 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
     if args.offline_run_seconds == Some(0) {
         bail!("--offline-run-seconds must be positive");
     }
-    let source = OfflineBlockSource::open(package)?;
+    let mut source = OfflineBlockSource::open(package)?;
     let target = match args.end {
         Some(target) if target > source.end => {
             bail!(
@@ -69,20 +73,52 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         Some(target) => target,
         None => source.end,
     };
+    let build = indexed_source::Build::prepare(&mut args, &mut source, target)?;
     let executor = NeoExecutor::open_with_batch_durability_checkpoint_replay(
         ProtocolSettings::mainnet(),
         &args.data_path,
         args.batch_durable,
     )?;
     let output_dir = args.audit_path.parent().unwrap_or_else(|| Path::new("."));
-    let result = replay_package(&args, package, source, target, &executor, output_dir);
+    let result = (|| -> Result<_> {
+        let observers = build
+            .as_ref()
+            .map(|b| indexes::attach(executor.replay_system(), &b.work))
+            .transpose()?;
+        let summary = replay_package(
+            &args,
+            package,
+            source,
+            target,
+            &executor,
+            output_dir,
+            observers.as_ref(),
+        )?;
+        if let Some(indexes) = observers {
+            let tip = executor
+                .checkpoint()?
+                .context("missing indexed ledger tip")?;
+            anyhow::ensure!(
+                tip.height == target && summary.complete_for_target,
+                "incomplete indexed replay"
+            );
+            executor.flush_durable()?;
+            indexes.finish(tip.height, tip.block_hash)?;
+        }
+        Ok(summary)
+    })();
     // Always close the store, including on invalid checkpoints and reference files.
     // A failed speculative batch must never produce a success summary.
     let shutdown = executor.shutdown().await;
+    drop(executor);
     let summary = result?;
     shutdown?;
     let summary = serde_json::to_string_pretty(&summary)?;
-    fs::write(output_dir.join("last-run.json"), &summary)?;
+    if let Some(build) = build {
+        build.publish(&summary)?;
+    } else {
+        fs::write(output_dir.join("last-run.json"), &summary)?;
+    }
     println!("{summary}");
     Ok(())
 }
@@ -94,6 +130,7 @@ fn replay_package(
     target: u32,
     executor: &NeoExecutor,
     output_dir: &Path,
+    indexes: Option<&indexes::Indexes>,
 ) -> Result<OfflineRunSummary> {
     let mode = ExecutionMode::from(args.execution_mode);
     let batch_mode = if args.offline_block_batch {
@@ -143,7 +180,11 @@ fn replay_package(
         }
         None => None,
     };
-    let mut checks = Checks { roots, samples };
+    let mut checks = Checks {
+        roots,
+        samples,
+        indexes,
+    };
     let started = Instant::now();
     let mut executed = 0_u64;
     let mut replay_profile = ReplayProfile::default();
@@ -173,6 +214,37 @@ fn replay_package(
     }
     let mut compared = checks.samples.finish()?;
     let archive = args.receipt_archive.as_ref().and_then(|_| compared.take());
+    let indexed_source = if checks.indexes.is_some() {
+        let package_sha256 = args
+            .package_sha256
+            .clone()
+            .context("missing package SHA-256")?;
+        source.check_replay_digest(&package_sha256)?;
+        let count = u64::from(target) + 1;
+        let receipts = archive
+            .as_ref()
+            .context("missing execution receipt coverage")?;
+        anyhow::ensure!(
+            initial_height.is_none()
+                && executed == count
+                && checks
+                    .roots
+                    .as_ref()
+                    .is_some_and(|gate| gate.compared == count)
+                && receipts.heights == count
+                && receipts.system_receipts == 2 * count,
+            "incomplete root or receipt coverage"
+        );
+        let tip = executor.checkpoint()?.context("missing final checkpoint")?;
+        Some(indexed_source::SourceSummary {
+            package_sha256,
+            block_hash: tip.block_hash.to_string(),
+            state_root: tip.state_root.to_string(),
+            header_witnesses_checked: target,
+        })
+    } else {
+        None
+    };
     Ok(OfflineRunSummary {
         network: "mainnet".to_owned(),
         source: package.display().to_string(),
@@ -188,6 +260,7 @@ fn replay_package(
         receipts_verified: false,
         receipt_samples_compared: compared,
         receipt_archive_compared: archive,
+        indexed_source,
         batch_durable: args.batch_durable,
         empty_block_write_back: batch_mode != OfflineBatchMode::Single,
         offline_block_batch: batch_mode == OfflineBatchMode::Import,
@@ -281,7 +354,7 @@ fn replay_offline_range(
     executed: &mut u64,
     profile: &mut ReplayProfile,
     process_memory: &mut Option<ProcessMemoryMonitor>,
-    checks: &mut Checks,
+    checks: &mut Checks<'_>,
 ) -> Result<()> {
     if start > target {
         return Ok(());
@@ -295,16 +368,23 @@ fn replay_offline_range(
         profile.upstream_seconds += stage.elapsed().as_secs_f64();
         let result =
             run_audited_batch(executor, batch_durable, audit, profile, |audit, profile| {
-                process_offline_batch(
-                    executor,
-                    batch,
-                    !batch_durable,
-                    batch_mode,
-                    audit,
-                    executed,
-                    profile,
-                    checks,
-                )
+                let indexes = checks.indexes.filter(|_| batch_durable);
+                let process = || {
+                    process_offline_batch(
+                        executor,
+                        batch,
+                        !batch_durable,
+                        batch_mode,
+                        audit,
+                        executed,
+                        profile,
+                        checks,
+                    )
+                };
+                match indexes {
+                    Some(indexes) => indexes.durable_batch(batch_end, process),
+                    None => process(),
+                }
             });
         result?;
         if let Some(monitor) = process_memory.as_mut() {
@@ -335,7 +415,7 @@ fn process_offline_batch(
     audit: &mut dyn Write,
     executed: &mut u64,
     profile: &mut ReplayProfile,
-    checks: &mut Checks,
+    checks: &mut Checks<'_>,
 ) -> Result<()> {
     let decode_started = Instant::now();
     let mut prepared = Vec::with_capacity(batch.len());
@@ -379,8 +459,17 @@ fn process_offline_batch(
         let last_height = run[run.len() - 1].0.height;
         let stage = Instant::now();
         let mut receipt_duration = Duration::ZERO;
+        if checks.indexes.is_some() {
+            anyhow::ensure!(
+                sampled && run.len() == 1,
+                "missing receipt coverage at {first_height}"
+            );
+        }
         let points = if run.len() == 1 {
             let block = blocks.next().context("missing decoded offline block")?;
+            if checks.indexes.is_some() {
+                indexed_source::verify_commitment(executor, &block, &run[0].0.raw)?;
+            }
             let ids = sampled.then(|| {
                 block
                     .transactions

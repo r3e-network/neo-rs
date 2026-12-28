@@ -40,6 +40,16 @@ pub(super) struct Args {
         "offline_run_seconds"
     ])]
     pub(super) receipt_archive: Option<PathBuf>,
+    /// Build an NCSP v4 export source under a new directory. Requires a complete
+    /// pinned MainNet package, independent roots and all execution receipts.
+    #[arg(long, value_name = "NEW_DIR", requires_all = [
+        "offline_package", "reference_roots", "receipt_archive", "package_sha256"
+    ], conflicts_with_all = ["data_path", "audit_path", "offline_block_batch"])]
+    pub(super) indexed_source: Option<PathBuf>,
+    /// Independently approved SHA-256 of the entire uncompressed .acc file.
+    #[arg(long, value_name = "HEX", requires = "indexed_source",
+        value_parser = super::indexed_source::parse_sha256)]
+    pub(super) package_sha256: Option<String>,
     /// Explicitly reconstruct a short missing audit tail from the package and persisted roots.
     #[arg(long)]
     pub(super) repair_offline_audit: bool,

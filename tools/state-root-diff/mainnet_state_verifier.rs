@@ -511,6 +511,10 @@ fn validate_audit_resume(
 
 #[path = "mainnet_state_verifier/config.rs"]
 mod config;
+#[path = "mainnet_state_verifier/indexed_source.rs"]
+mod indexed_source;
+#[path = "mainnet_state_verifier/indexes.rs"]
+mod indexes;
 #[path = "mainnet_state_verifier/offline.rs"]
 mod offline;
 #[path = "mainnet_state_verifier/offline_run.rs"]

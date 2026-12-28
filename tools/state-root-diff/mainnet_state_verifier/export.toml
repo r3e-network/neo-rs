@@ -1,0 +1,33 @@
+# Offline NCSP v4 export only. Run in this directory, with NEO_PLUGINS_DIR
+# pointing at ./data/Plugins. Keep these stores separate from any live node.
+[network]
+network_type = "MainNet"
+network_magic = 0x334F454E
+
+[storage]
+backend = "mdbx"
+path = "./data/mainnet"
+
+[fast_sync]
+enabled = false
+auto = false
+
+[rpc]
+enabled = false
+
+[state_service]
+enabled = true
+full_state = false
+auto_verify = false
+
+[application_logs]
+enabled = true
+
+[tokens_tracker]
+enabled = true
+track_history = true
+enabled_trackers = ["NEP-11", "NEP-17"]
+
+[state_reads]
+enabled = true
+persist = true

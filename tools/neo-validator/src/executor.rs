@@ -62,6 +62,12 @@ impl std::fmt::Debug for NeoExecutor {
 }
 
 impl NeoExecutor {
+    /// The local system for registering replay observers before genesis and
+    /// inspecting the last committed state between sequential block executions.
+    pub fn replay_system(&self) -> &Arc<NeoSystem> {
+        &self.system
+    }
+
     /// Opens an MDBX-backed validator executor at `data_path`.
     #[cfg(feature = "mdbx")]
     pub fn open(settings: ProtocolSettings, data_path: &Path) -> Result<Self> {
