@@ -282,7 +282,9 @@ print(status["network_magic"], status["current_height"], status["reason"])
 
 先核对 `network_magic` 与预期部署，再比较连续样本的 `current_height`、`tip_hash`、`header_lag` 和 `sample_status`。若 `sample_status` 为 `unavailable`、`stale` 或 `height_changed`，等下一轮采样。`null` 不能当作零票、空交易池或角色落选。`fast_sync=true` 或区块头尚未追平时先排查同步。`reason` 可用于分类，`next_check` 供管理员阅读。
 
-普通 N3 节点的 `neo_get_node_status` 和 `neo_get_sync_status` 可返回 `snapshot_history`。可直接从 MCP 结果或 `agent_monitor.py` 输出的 `node.snapshot_history` 核对最近一次完成的 [NCSP 导入](fast-sync.md#restore-role-indexes-with-ncsp-v4)。实时采样过期时监控脚本仍保留这份历史记录。节点会检查记录的网络和导入高度对应的区块哈希。对象缺失或为 `null` 时来源未知。
+普通 N3 节点的 `neo_get_node_status` 和 `neo_get_sync_status` 返回 `state_local_root_index` 和 `state_validated_root_index`，对应 JSON-RPC `getstateheight` 的 `localrootindex`（本机状态根高度）和 `validatedrootindex`（带状态验证人见证的最高根高度）。`null` 表示缺少相应高度，0 是创世块。`agent_monitor.py` 只保留后者为 `node.state_validated_root_index`。签名高度可以跳跃，核对某个高度 H 时请查 `getstateroot(H)` 的 `witnesses`，或查看该块转账结果的 `state_root_validated`。
+
+可从上述两个 MCP 结果的 `snapshot_history` 或 `agent_monitor.py` 输出的 `node.snapshot_history` 核对最近一次完成的 [NCSP 导入](fast-sync.md#restore-role-indexes-with-ncsp-v4)。实时采样过期时监控脚本仍保留这份历史记录。节点会检查记录的网络和导入高度对应的区块哈希。对象缺失或为 `null` 时来源未知。
 
 - `height` 是导入完成时的高度。`ledger_from` 是保留的首个非创世区块头高度，`compact_through` 是精简历史的最后一个高度。v4 也可能继承早期的精简区间。
 - v4 可带 `source`。用 `source.snapshot_id` 对照原包的逻辑内容，包括本机未启用的索引。仅改变压缩级别或分帧不会改变这个值。核对实际文件和签名方时，将 `source.package_sha256` 与[经审核的原包摘要](fast-sync.md#pin-the-approved-v4-file)比较，将 `source.operator_key_sha256` 与原始公钥字节的摘要比较。`source.contract_state_sha256` 和 `source.contract_state_rows` 只覆盖合约状态行，不能证明历史交易已逐笔执行。
@@ -291,6 +293,12 @@ print(status["network_magic"], status["current_height"], status["reason"])
 - v4 的 `snapshot_history.state_reads.coverage` 来自实际恢复的 StateReads 索引。[离线预检](CLI_USAGE.md#choose-an-ncsp-package)中的 `history.state_reads.coverage` 描述包内记录，接收方可能未启用该索引。缺少 `coverage` 时覆盖范围未知。
 
 例如导入高度为 8，`continuous_from=6`、`covered_blocks=5`、`ranges=2` 表示最后一段从 6 连续到 8，两段共记录了 5 个高度。已记录的空读取集也计入，包含创世块时从 0 计数。摘要没有列出较早区间的具体位置，不能把缺口当成空读取集，也不能据此判断交易回执或转账记录是否完整。
+
+使用[本地策略](SYSTEM_INTEGRATION.md#ncsp-service-policy)接收 v4 后，查看 `snapshot_history.source.assurance`。旧记录和未使用策略的导入可能没有此项，不能据此判断是否有签名。
+
+- `root_authority=state_validator` 要求状态验证人签名。`pinned_checkpoint` 允许使用独立核准的检查点，至少需要两台不同的 RPC 主机。`rpc_origins` 按主机去重，运营方是否独立仍需人工确认。以 `state_validator_witness` 判断导入时是否验过该高度的见证。即使之后收到签名，导入记录也不会更新。
+- `matched_indexes` 只列导入时与策略摘要比对过的原包索引。空数组表示没有指定比对项。它不代表本机已启用的索引或当前覆盖范围。
+- `proof=null` 表示未记录合约状态证明。若有证明，`scope=contract_state_only`，`proven_rows` 应等于 `source.contract_state_rows`。`mode=single` 表示单帧，`mode=shards` 另列已验证分片数 `verified_shards` 和每片行数上限 `rows_per_shard`。按独立核准的值复核程序验证键 `vkey` 和验证器摘要 `verifier_sha256`。证明范围不包括主链归属、回执或转账历史。
 
 `neo_get_node_status` 和 `neo_get_consensus_status` 的新鲜样本可包含 `consensus_recovery`。监控脚本会在 `node` 和启用的 `consensus` 下分别保留该对象。`enabled` 指看门狗的自动处置开关。结合 `heartbeat_age_ms`、`height_age_ms`、`last_action` 和 `retry_in_ms` 区分同伴断开、停高、任务无响应和退避。`peer_retries`、`recovery_requests`、`restarts` 只统计本进程的补连、成功排队的恢复请求和共识任务重启。出现 `exhausted` 时请转人工核实。缺少该对象时不能推断运行正常。参见[共识值守](NODE_ROLES.md#consensus-recovery)。
 

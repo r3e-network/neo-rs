@@ -130,7 +130,11 @@ neo-node devnet --nodes 7 --web
 `neo-node roles` 列出角色。`--show-role` 用于预览身份和服务设置，请与 `--check-config` 分开执行。
 切换部署角色需在主机操作。交易所与只读 RPC 还需单独的 RPC 凭据。
 
-完成 [NCSP 快照导入](fast-sync.md#restore-role-indexes-with-ncsp-v4) 后，可在 **角色与服务 → NCSP 导入时的历史范围** 核对精简历史截止高度、回执范围与转账保留限制。没有该面板时来源未知。当前可查范围仍需结合索引进度和实际查询判断。页面还会列出 NEP-17 与 NEP-11 开关、已核对的持有人余额条目和状态读取记录的持久化设置。展开 **链上锚点与原包摘要**，复制 v4 [原包 SHA-256](fast-sync.md#pin-the-approved-v4-file) 与离线批准的文件比对。对应 API 字段是 `GET /api/roles` 中可选的 `snapshot_history.source.package_sha256`。该记录不包含零知识证明的验证结论。
+完成 [NCSP 快照导入](fast-sync.md#restore-role-indexes-with-ncsp-v4) 后，可在 **角色与服务 → NCSP 导入时的历史范围** 核对精简历史截止高度、回执范围与转账保留限制。没有该面板时来源未知。当前可查范围仍需结合索引进度和实际查询判断。页面还会列出 NEP-17 与 NEP-11 开关、已核对的持有人余额条目和状态读取记录的持久化设置。展开 **链上锚点与原包摘要**，复制 v4 [原包 SHA-256](fast-sync.md#pin-the-approved-v4-file) 与离线批准的文件比对。对应 API 字段是 `GET /api/roles` 中可选的 `snapshot_history.source.package_sha256`。
+
+使用[本地导入策略](SYSTEM_INTEGRATION.md#ncsp-service-policy)时，**导入时的校验** 显示 `snapshot_history.source.assurance`。先看 **状态根依据** 和 **状态验证人见证**。选用固定检查点时，即使两个不同 RPC 主机给出一致结果，也可能没有见证。要核实导入后收到的签名，请在启用 StateService 的 RPC 节点查询该高度的 `getstateroot(H)`。
+
+**已比对索引** 只列与策略摘要相符的原包索引。若有合约状态证明，可核对行数、分片数并复制程序验证键和验证器 SHA-256。该证明不覆盖主链归属、交易回执或转账历史。未显示校验信息时，请勿推断导入时采用的策略。
 
 同一面板可复制原包中应用日志、代币索引、状态读取记录的 `名称=摘要`。要[比对独立重放结果](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes)，从独立参考节点取得这些值，在待验包上逐项传给 `neo-node ncsp inspect --expect-index`。对应字段是 `snapshot_history.source.indexes`，行数包含索引元数据。原包可能包含本机未启用的索引。旧版导入记录可能不显示这些值。
 
@@ -530,8 +534,20 @@ cutoff, and read-set persistence separately. Expand **Checkpoint and package
 digests** for the chain anchors and any v4 package and signing key fingerprints.
 Compare **Package SHA-256** (`snapshot_history.source.package_sha256`)
 to the [approved file digest](fast-sync.md#pin-the-approved-v4-file).
-These fields do not establish that a ZK proof was verified.
 The logical `snapshot_id` can survive recompression.
+
+For a v4 import with a [local policy](SYSTEM_INTEGRATION.md#ncsp-service-policy),
+**Checks at import** shows `snapshot_history.source.assurance`. Check
+**Root authority** and **State validator witness** separately.
+A **Pinned checkpoint** can lack a witness even when two distinct RPC hosts agree.
+**Matched indexes** lists only the source sections compared with policy
+digests. A missing panel leaves those checks unknown.
+
+If **Contract-state proof** reports verified rows, compare the program
+verification key and verifier SHA-256 with your approved values. These
+checks apply to the imported height. They do not prove chain membership,
+transaction receipts or transfer history. To check a signature received
+later, inspect `getstateroot(H)` at that height on a StateService RPC node.
 
 For an imported v4 StateReads index, **Continuous read sets** runs from
 `snapshot_history.state_reads.coverage.continuous_from` through

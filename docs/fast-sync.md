@@ -89,7 +89,9 @@ uses its published key and built-in reference RPC list without extra settings.
 
 Production imports query `getstateroot(H)` and `getblockhash(H)` at the
 package tip. Every configured endpoint must agree on the root and block hash,
-and at least one must return a state-validator witness. A v3 cutoff below
+and by default at least one must return a StateValidator witness.
+[An independently approved v4 checkpoint](#recover-without-a-statevalidator-witness)
+is the only mode that accepts a missing tip witness. A v3 cutoff below
 the tip without a stored witness needs the same checks at **its own height**.
 A distinct tip witness cannot substitute for it. An optional
 `--trusted-state-root HEIGHT:ROOT` adds a tip pin and leaves RPC verification
@@ -100,9 +102,11 @@ approved checkpoint.
 
 Use `NEO_NCSP_STATE_ROOT_RPC` for a comma-separated list of independent
 RPCs on the package network. The fallback is `NEO_REFERENCE_ROOTS_RPC` and
-then the built-in MainNet list. Configure the correct network explicitly
-for other chains. The reference node must already serve the requested
-heights and witnesses. Even `--import-only` performs these requests.
+then the built-in MainNet list for ordinary imports. With a local policy,
+only MainNet `state_validator` mode permits that built-in fallback.
+Configure the correct network explicitly for other chains. The reference
+nodes must serve the requested heights. Even `--import-only` performs
+these requests.
 
 ## Restore role indexes with NCSP v4
 
@@ -146,7 +150,8 @@ neo-node ncsp sign --package ./exchange.ncsp \
   --key ./keys/ncsp-signer.json --password-file ./keys/ncsp-signer.pass
 ```
 
-Transfer only `exchange.ncsp` and `exchange.ncsp.sig`. On the recipient,
+Transfer `exchange.ncsp` and `exchange.ncsp.sig`. If you require SP1,
+also stage the approved proof files. On the recipient,
 obtain the trusted operator key as `operator.pub` through an independent
 channel. Keep the signing key and password on the signing host.
 
@@ -233,6 +238,88 @@ network restored from a local file. The original file need not stay on disk.
 | CLI pin conflicts with the profile | Check the service arguments and profile together. Neither value takes precedence. |
 | Package SHA-256 does not match the required file | Compare the reviewed `package_sha256` with the actual package. Recompression can change it while preserving the logical `snapshot_id`. |
 | Installed SHA-256 is missing or mismatched | Check the network, working directory, data path and original inspection report. Use fresh stores to install a different checkpoint. |
+
+### Recover without a StateValidator witness
+
+A Neo committee signature is never requested. The normal check uses a
+StateValidator witness. When a reference RPC is stale or unavailable,
+retry with a healthy independent node. If no witness exists for the
+required height, use the following procedure only for a signed **v4** file
+and a checkpoint you can authenticate independently.
+
+1. From your own verified replay or another independently trusted source,
+   obtain the network, genesis, height, block hash and state root for the
+   **same block**. Compare against the intended deployment. Separately
+   approve the operator public key and the exact file SHA-256. A hash copied
+   out of the candidate package alone supplies no independent evidence.
+2. Choose at least two independently operated reference RPCs for this network.
+   Set `NEO_NCSP_STATE_ROOT_RPC` explicitly. The fallback
+   `NEO_REFERENCE_ROOTS_RPC` is accepted. Every endpoint must agree on
+   both the block hash and state root. Ports, paths and aliases on a single
+   machine do not provide operator independence. The node counts normalized
+   hosts and cannot determine common ownership.
+3. Use a trusted receiver profile and fresh data directories. For an exchange,
+   also [compare the receipt and token indexes](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes)
+   against an independent replay with the same plugins and retention.
+   For a consensus-only node, omit index arguments you do not require.
+
+The following Bash example continues the exchange setup with an
+independently obtained `operator.pub`. Use RPC display order with `0x` for
+block and root hashes. Use 64 hexadecimal digits without a prefix for SHA-256.
+Create a new local policy in an administrator-controlled directory.
+Keep the downloaded archive outside that directory.
+
+```bash
+set -euo pipefail
+export NEO_NCSP_ML_DSA_PUBKEY="$(cat ./operator.pub)"
+export NEO_NCSP_STATE_ROOT_RPC="${RPC_A:?},${RPC_B:?}"
+target=(--network mainnet --role exchange --config ./exchange.toml)
+root="${HEIGHT:?}:${STATE_ROOT:?}"
+neo-node ncsp inspect --package ./exchange.ncsp "${target[@]}" \
+  --trusted-state-root "$root" --expect-block-hash "${BLOCK_HASH:?}" \
+  --expect-sha256 "${PACKAGE_SHA256:?}" \
+  --expect-index "application_logs=${LOGS_SHA256:?}" \
+  --expect-index "tokens_tracker=${TOKENS_SHA256:?}" \
+  --write-checkpoint-policy ./approved.json
+
+accept=(--trust-ncsp-indexes --ncsp-package-sha256 "$PACKAGE_SHA256"
+        --trusted-state-root "$root" --ncsp-policy ./approved.json)
+rpc=(--rpc-user exchange-custody --rpc-pass-file ./secrets/rpc.pass)
+neo-node "${target[@]}" "${rpc[@]}" "${accept[@]}" --check-config
+neo-node "${target[@]}" "${rpc[@]}" "${accept[@]}" \
+  --import-ncsp ./exchange.ncsp --import-only
+```
+
+`--write-checkpoint-policy` creates a `pinned_checkpoint` policy **without
+an SP1 requirement**. It refuses to replace an existing file. A missing
+StateValidator witness is permitted only by this explicit policy mode.
+An invalid witness still fails. The operator signature, local checkpoint,
+required RPCs, consensus header, rebuilt state root, ledger, role and
+index checks all remain mandatory. For a proof requirement, create a
+[proof-backed policy](NCSP_INDEX_PROOFS.md#require-proof-verification-at-import)
+instead. A proof does not identify the canonical checkpoint.
+
+For repeated starts, retain the same `target`, `rpc` and `accept` arguments
+or their profile equivalents. Remove the import path and `--import-only`.
+
+```bash
+neo-node "${target[@]}" "${rpc[@]}" "${accept[@]}" --no-fast-sync
+```
+
+Check `getstateheight` and [import evidence](admin-console.md#ncsp-import-history)
+before enabling traffic. `localrootindex` can reach the imported height
+while `validatedrootindex` is null or lower. The latter advances only on
+a verified StateValidator record. A signed earlier record used for recovery
+must match its local root and pass verification at its own height. The
+receiver never uses the sender's validation cursor as evidence.
+
+For [a managed service](SYSTEM_INTEGRATION.md#ncsp-service-policy), keep
+the policy readable at every start. The node checks the recorded import
+against it even after advancing past the checkpoint. A matching installation
+does not need the package, proof, verifier or reference RPCs for that check.
+An older installation with no corresponding evidence cannot acquire it by
+adding a policy on restart. Keep a backup before upgrading because older
+binaries can reject the extended local metadata.
 
 ### Match role and history
 
@@ -323,6 +410,12 @@ if an identity or watermark check fails.
    normal P2P synchronization follows.
 
 ## Acceleration measures (automatic)
+
+An indexed v4 policy with expected index digests checks them before any
+restore writes. The index-only pass measures the signed bytes and checks
+chain frame boundaries. The importer decodes primary records once during
+restore. An SP1 requirement adds a complete preflight decode to derive the
+proof input. Both paths check the complete signed digest again on restore.
 
 The ACC importer uses the following settings. Explicit operator settings
 take precedence.

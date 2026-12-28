@@ -332,6 +332,15 @@ Each request pins one chain snapshot for blocks, the tip, state roots and curren
 - Pass up to 64 contract hashes in `?asset=0xef40...,0xd2a4...` or use the alias `assets`. Supplying both names or a blank filter returns an error. In JSON-RPC, an empty asset array matches nothing. Omitting the asset filter allows all assets. Combine it with `address` to match a sender or recipient.
 - For the exact requested height, `state_root_validated` is `true` for a stored signed root, `false` for an unsigned root and `null` when the root is unavailable. The highest validated index can skip heights. Check each block's flag independently.
 
+To diagnose a missing signature, call `getstateheight` with no parameters or
+`GET /api/v1/stateheight`. `localrootindex` tracks local state roots.
+`validatedrootindex` tracks the highest root with a state-validator witness.
+Either can be `null`. Height 0 means genesis. For example, a gateway can
+restore a pinned checkpoint at H and report `localrootindex=H` while
+`validatedrootindex` is earlier or `null`. Check `getstateroot(H)` and its
+`witnesses` at the required height. A later signed root cannot satisfy a
+deposit policy that requires a signature at H.
+
 ```bash
 # Choose heights covered by your local logs. This request selects NEO and GAS events.
 curl --fail-with-body -sS --user exchange-custody \
@@ -557,7 +566,9 @@ Import once on fresh stores with `--import-ncsp PATH --trust-ncsp-indexes --impo
 
 After normal startup, read `snapshot_history` from authenticated `GET /api/roles` or the Agent's `neo_get_sync_status`. If the v4 `source` object is present, match `source.package_sha256` to the transferred file and `source.operator_key_sha256` to the pinned operator's raw public key digest.
 
-For a second source, [compare independently replayed indexes](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes) at the same checkpoint and retention settings. Pin both `application_logs` and `tokens_tracker` in the inspection. Match the approved file at import. The recorded `source.indexes` describes the original package, including services disabled locally.
+For a second source, [compare independently replayed indexes](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes) at the same checkpoint and retention settings. Pin both `application_logs` and `tokens_tracker` with `--expect-index` during inspection. To require both matches at import, include their approved digests in the local policy's `expected_indexes` and use [`--ncsp-policy` with the package and root pins](SYSTEM_INTEGRATION.md#ncsp-service-policy) from the first import.
+
+Check `source.assurance` in the installed record. `matched_indexes` lists what the receiver compared against the policy. `source.indexes` alone describes the original package, including services disabled locally. If a state-validator signature is mandatory, use `root_authority=state_validator` and check `state_validator_witness=true`. The explicit `pinned_checkpoint` alternative can accept an unsigned root. Missing `assurance` leaves the policy checks unknown. Even a verified `proof` covers only contract state. It cannot establish that a receipt exists or a transfer occurred.
 
 Compare the saved scanner cursor with `compact_through` (inclusive) and `application_logs.verified_from` (first checked height at import). A missing record or range gives no coverage guarantee. `tokens_tracker.transfers=true` indicates that transfer indexing was enabled. Verify receipts and transfers at the actual cursor before resuming. Neither a matching tip nor the imported counts prove that the range is still readable.
 

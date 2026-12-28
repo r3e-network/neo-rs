@@ -292,8 +292,8 @@ To [pin the reviewed v4 file](fast-sync.md#pin-the-approved-v4-file), pass
 `--ncsp-package-sha256 HEX` at import or startup, or set `package_sha256`
 under `[fast_sync]`. Use the 64 hex digits in `package_sha256` from the
 approved report. CLI and profile pins must agree. Import requires explicit
-index trust. During `ncsp inspect`, `target.package_pin_checked` refers to
-the receiver's configured file pin. To require an exact file independently
+index trust. During `ncsp inspect`, `target.package_pin_checked` covers a
+file pin supplied by the profile or `--expect-sha256`. To require an exact file independently
 of a profile, pass `--expect-sha256 HEX` to `ncsp inspect`. Any supplied
 profile pin must also match. The optional `--expect-id` checks the logical
 `snapshot_id`, which can stay the same after recompression.
@@ -303,6 +303,15 @@ Use `--expect-index NAME=SHA256` once per required nonempty section
 [compare independently replayed indexes](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes).
 Check `checks.indexes_matched` in the inspection, then pin the approved
 package digest at import. An index match does not replay transactions.
+
+Add `--ncsp-policy FILE` or `[fast_sync] ncsp_policy` to enforce a local
+v4 policy. Combine it with `--trust-ncsp-indexes`, `--ncsp-package-sha256`
+and `--trusted-state-root` or their profile equivalents. Choose an
+[explicit checkpoint without a StateValidator witness](fast-sync.md#recover-without-a-statevalidator-witness)
+only after independent authentication. `ncsp inspect --write-checkpoint-policy FILE`
+requires `--expect-block-hash`, `--expect-sha256` and `--trusted-state-root`.
+The [proof policy writer](NCSP_INDEX_PROOFS.md#require-proof-verification-at-import)
+can additionally require SP1 verification during import.
 
 Run a fixed package import separately before installing a service or using
 `--supervise` or `--autoupgrade`. On success, remove the import arguments

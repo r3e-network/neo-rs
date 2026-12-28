@@ -9,7 +9,7 @@ an independently authenticated Neo Merkle Patricia trie (MPT) root.
 to state at one height. It does not record which transactions produced that
 state, the order of notifications or the contents of a plugin database.
 Two packages can have the same contract-state proof and different receipts.
-The proof does not authorize an import or establish MainNet history.
+Proof verification alone cannot authorize an import or establish MainNet history.
 
 ## What each check establishes
 
@@ -21,8 +21,9 @@ The proof does not authorize an import or establish MainNet history.
 | SP1 host `shards verify` | Every required subtree proof matches local data and the combined root matches the supplied checkpoint. | Same external trust requirements as a single-frame proof. |
 | [Indexed import](fast-sync.md#restore-role-indexes-with-ncsp-v4) | The node checks chain identity, independent RPC commitments, witnesses, retained ledger, rebuilt root and requested indexes. A full-state receiver also checks archive references. | Earlier execution and index completeness still depend on the source and its retention policy. |
 
-The importer runs its own checks without consuming an SP1 proof. It does
-not replay the v4 transaction history. A [compact v3 replay tail](ncsp-v3.md#import-checks)
+By default the importer runs without a proof. A [receiver policy](#require-proof-verification-at-import)
+can require the importer to verify SP1 independently. Neither mode replays
+the v4 transaction history. A [compact v3 replay tail](ncsp-v3.md#import-checks)
 executes only the blocks after its cutoff.
 
 ## Inspect a package locally
@@ -359,11 +360,14 @@ split even when the whole checkpoint fits a single guest.
 ## Verify an approved package in one command
 
 For unattended use, `zkvm/sp1/verify_ncsp.py` in the source checkout
+(`scripts/verify_ncsp.py` when extracted from the native release archive)
 accepts a local signed file, independent operator key, exact file digest,
 checkpoint and approved SP1 program key. Use a node with `ncsp inspect
 --expect-sha256` support. The wrapper creates a fresh inspection
 in a private temporary directory and verifies the supplied SP1 proof or
 the full set of subtree proofs. It then removes the temporary data.
+Binary installation and automatic upgrade do not install the script or
+SP1 host. Extract the script separately or use the matching source tree.
 Optional index comparisons check digests. They do not prove transaction
 receipts or replay execution. The wrapper never generates proofs, accesses
 the network or starts a node service. Use only trusted local executables.
@@ -414,13 +418,111 @@ Check the selected command's exit status and single JSON
 result (`schema=neo-rs.ncsp.verify.v1`, `scope=contract_state_only`,
 `verified=true`, `proven_rows=rows`). A missing shard, unverified result,
 incorrect file or unrelated checkpoint fails without a success report.
-The wrapper never permits `--native-rest`. Its `node_args` contain only
+The wrapper never permits `--native-rest`. By default `node_args` contains only
 `--ncsp-package-sha256` and the matching digest. Pass those values as
 separate arguments to the [normal v4 import](fast-sync.md#pin-the-approved-v4-file)
 after reviewing the remaining trust conditions. Avoid shell evaluation
 of reports. The node still requires explicit index trust, the approved
 operator key and independent reference checks. It never infers an approval
 from a proof file.
+
+## Require proof verification at import
+
+Use a **local** JSON policy to make a proof mandatory. Only the receiving
+operator can choose this file. The archive, catalog and RPCs cannot select
+the verifier, proof, program key or root authority. Keep the policy and
+trusted executables outside directories writable by the provider.
+
+The following example continues the Bash `verify` array above. Verify the
+build and SHA-256 of `host` through your own release process before running
+it. The wrapper records that executable's digest. The digest identifies
+the executable you chose and does not vouch for its provenance. Generate a
+new policy on the receiving host after staging the files at their final
+paths. Choose **one** command.
+
+```bash
+# Single-frame proof
+"${verify[@]}" --proof ./state.sp1proof --expected-vkey "$EXPECTED_VKEY" \
+  --write-node-policy ./approved.json
+```
+
+```bash
+# Every subtree in the plan
+"${verify[@]}" --proofs ./parts --rows-per-shard 8192 --expected-vkey "$SHARD_VKEY" \
+  --write-node-policy ./approved.json
+```
+
+Both commands default to `--root-authority state_validator`. At least one
+reference RPC must return a verified StateValidator witness. If an
+independently authenticated replay checkpoint has no witness, explicitly
+add `--root-authority pinned_checkpoint` and follow the
+[two-provider procedure](fast-sync.md#recover-without-a-statevalidator-witness).
+Both modes check the independent checkpoint and every supplied tip witness.
+
+A successful wrapper run creates the file without replacing an existing
+path. Only `--expect-index` entries supplied by the operator become required
+index matches. A proof file alone never enables verification. Review the
+policy before starting the import. Supply the printed `node_args` as an
+argument vector or pass the same options explicitly. For example, with
+the exchange profile and credentials from the [v4 guide](fast-sync.md#destination)
+and two approved reference hosts, use the following command.
+
+```bash
+export NEO_NCSP_ML_DSA_PUBKEY="$(cat ./operator.pub)"
+export NEO_NCSP_STATE_ROOT_RPC="${RPC_A:?},${RPC_B:?}"
+export NEO_NCSP_SP1_HOST="$(realpath "$host")"
+neo-node --network mainnet --config ./exchange.toml \
+  --rpc-user exchange-custody --rpc-pass-file ./secrets/rpc.pass \
+  --import-ncsp ./checkpoint.ncsp --import-only --trust-ncsp-indexes \
+  --ncsp-package-sha256 "$PACKAGE_SHA256" --trusted-state-root "$HEIGHT:$STATE_ROOT" \
+  --ncsp-policy ./approved.json
+```
+
+The node independently measures the signed package, derives the journal
+or NCSR stream, and runs the pinned verifier **before** replacing ledger
+or plugin contents. A missing part, a partial proof or native fallback,
+a wrong key, a timeout or an inconsistent verdict aborts the import.
+There is no fallback to an unproven import. Actual restoration checks the
+file again, recomputes the root and applies all ledger and index checks.
+The proof covers contract state only.
+
+### Policy fields and files
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `neo-rs.ncsp.policy.v1`. The JSON file is limited to 64 KiB. Unknown and duplicate fields fail. |
+| `root_authority` | `state_validator` or `pinned_checkpoint`. The [native policy writer](fast-sync.md#recover-without-a-statevalidator-witness) emits the latter and omits `sp1`. |
+| `network`, `genesis`, `height`, `block_hash`, `state_root` | Network magic and exact non-genesis checkpoint. Use canonical lowercase RPC hashes with `0x`. |
+| `package_sha256`, `operator_key_sha256` | Exact file and decoded public-key bytes. SHA-256 values are 64 lowercase hex digits without `0x`. |
+| `expected_indexes` | Map from `application_logs`, `tokens_tracker` or `state_reads` to a required nonempty section's SHA-256. An empty object requests no independent digest matches. |
+| `sp1` | Optional object. When present, require `verifier_sha256` and `expected_vkey` plus either `proof` or both `proofs` and `rows_per_shard`. Omit the object to disable this requirement. Explicit null fails. |
+
+- `--ncsp-policy` or `[fast_sync] ncsp_policy` resolves relative to the node
+  working directory. Relative proof paths resolve from the policy's parent.
+  The wrapper emits absolute proof paths. Use a dedicated directory
+  containing `part-000000.proof` through the final part, with no gaps or
+  additional `.proof` files. Each proof must be a nonempty regular file of
+  at most 128 MiB. The limits are 131072 parts and 1–8192 rows per subtree.
+- Provide an absolute `NEO_NCSP_SP1_HOST` or install `neo-zk-ncsp-host`
+  next to `neo-node`. On Windows the executable name ends in `.exe`.
+  A compatible host is a separate build. The node stages a private copy
+  of up to 512 MiB and checks its digest before running it. Provide an
+  executable temporary filesystem and space for the full uncompressed
+  NCSR stream when checking shards. Verification has a 180-second base
+  deadline plus five seconds per shard, capped at six hours.
+- `--check-config` validates the policy and configured pins offline.
+  `ncsp inspect --config` also checks package identity and requested
+  digests. `target.root_authority` and `target.proof_required` report
+  requirements. `checks.proof_verified` remains false on inspection.
+  Neither operation executes the verifier.
+- After import, check `snapshot_history.source.assurance` in authenticated
+  Web or Agent status. It records `root_authority`, `state_validator_witness`,
+  `rpc_origins`, `matched_indexes` and optional `proof`. For a proof, compare
+  `scope`, `mode`, `vkey`, `verifier_sha256` and `proven_rows` with the
+  approval. For shards also check `verified_shards` and `rows_per_shard`.
+  The receipt describes this import. A later export does not transfer it.
+  Keep the [same policy on restart](SYSTEM_INTEGRATION.md#ncsp-service-policy)
+  to continue requiring the original evidence.
 
 ## Reproduce the digests
 

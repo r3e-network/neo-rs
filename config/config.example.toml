@@ -138,7 +138,7 @@ enabled = false
 # A missing or empty storage directory starts fast sync automatically.
 # Set auto = false or pass --no-fast-sync to keep a fresh node on P2P sync.
 auto = true
-# Optional custom `.acc.zip`/`.acc` download URL (or `.json` catalog URL).
+# Optional direct data package or NCSP URL, or a JSON catalog.
 # url = "https://sync.ngd.network/config.json"
 # Optional expected 32-char hex MD5 checksum for direct custom `url`:
 # md5 = "..."
@@ -146,6 +146,15 @@ connections = 16
 # source_url = "https://sync.ngd.network/config.json"
 cache_dir = "./data/bootstrap"
 keep_package = false
+# Optional operator-signed NCSP v4 policy. See docs/fast-sync.md.
+# Approve all pins independently. Set NEO_NCSP_ML_DSA_PUBKEY and
+# NEO_NCSP_STATE_ROOT_RPC on the importing process. For a one-shot restore,
+# pass --import-ncsp PATH --import-only and use fresh ledger and plugin paths.
+# trust_indexes = true
+# package_sha256 = "<64 hex digits for the exact signed file>"
+# trusted_state_root = "<height>:0x<64 hex digits in RPC order>"
+# ncsp_policy = "policies/approved.json"
+# Keep these settings and the policy file to check installed evidence at startup.
 
 [telemetry.metrics]
 enabled = false

@@ -80,8 +80,8 @@ No external database package is required: `libmdbx` is compiled and linked stati
 #### Rust Toolchain
 
 Minimum supported Rust version (MSRV): **1.100**. Inside the repository rustup
-selects the pinned toolchain (1.100.0) from `rust-toolchain.toml`; see
-[TOOLCHAIN.md](TOOLCHAIN.md).
+selects the pinned toolchain (1.100.0) from `rust-toolchain.toml`.
+See `docs/TOOLCHAIN.md` in the source checkout.
 
 ```bash
 # Install Rust via rustup
@@ -382,6 +382,9 @@ to start their respective listeners.
 | `NEO_HEALTH_MAX_HEADER_LAG` | Maximum tolerated header lag. `0` disables the header lag check | `300` |
 | `NEO_STATE_ROOT` | Enable state root calculation | `1` |
 | `NEO_STATE_ROOT_PATH` | State root DB path | `/var/neo/stateroot` |
+| `NEO_NCSP_ML_DSA_PUBKEY` | Independently approved snapshot operator public key, required for indexed v4 imports | Raw public key in hex |
+| `NEO_NCSP_STATE_ROOT_RPC` | Comma-separated reference RPC URLs for the target network | `http://127.0.0.1:30332` for a local signed-root reference |
+| `NEO_NCSP_SP1_HOST` | Absolute path to an approved verifier when an NCSP policy requires SP1 | `/opt/neo/neo-zk-ncsp-host` |
 | `RUST_LOG` | Rust logging directive | `info,neo_p2p=debug` |
 
 ### Console deployment
@@ -482,13 +485,32 @@ NEO_NETWORK=testnet make check-config CONFIG=./node.toml
 make preflight  # Checks both built-in networks and opens their stores
 ```
 
+### NCSP service bootstrap
+
+Run the [v4 import](fast-sync.md#restore-role-indexes-with-ncsp-v4) once
+with `--import-only` on fresh ledger and index paths. Use the service's
+working directory and effective profile. Set the public key and reference
+RPCs in the import shell. All references must agree at the checkpoint.
+The default requires a state-validator witness. An explicitly approved
+`pinned_checkpoint` policy can accept an unsigned root and requires at
+least two distinct RPC hosts. Confirm that their operators are independent.
+
+For [policy-based imports](SYSTEM_INTEGRATION.md#ncsp-service-policy), keep
+`ncsp_policy`, `trusted_state_root`, `package_sha256` and `trust_indexes = true`
+in `[fast_sync]`. Resolve the policy path from the service working directory
+and its proof paths from the policy's directory. `--check-config` checks
+the local policy and pins. Only an actual import runs a required verifier.
+Remove the fixed import path or package URL before starting a supervised
+service. Retain the policy file with the deployment configuration. On
+restart, the node compares it with [recorded import checks](admin-console.md#ncsp-import-history).
+
 ---
 
 ## Docker Deployment
 
 ### Docker Build
 
-Build from the repository root. The [entrypoint](../scripts/docker-entrypoint.sh)
+Build from the repository root. The entrypoint in `scripts/docker-entrypoint.sh`
 invokes `neo-node` and the image has an empty `CMD`. Put Docker options
 before the image name and node arguments after it. These local checks
 use Docker's `--network none` to isolate the container. The node's
@@ -720,7 +742,7 @@ redundant gateways so a restart leaves enough instances running.
 
 ### Docker Compose Setup
 
-The root [Compose file](../docker-compose.yml) builds `neo-rust-node:latest`
+The source tree's `docker-compose.yml` builds `neo-rust-node:latest`
 and runs an ordinary N3 node. It publishes both networks' P2P ports on
 all host interfaces. Stop other instances using those ports first.
 With `NEO_NETWORK` and `NEO_BACKEND` unset or empty, the entrypoint follows
@@ -1424,8 +1446,8 @@ trees, original directories and logs. Check every destination and watermark
 before proceeding. Once consistent, start only the chosen instance and check
 `/readyz`, advancing height, index coverage and the expected signing role.
 
-The [backup drill](../.github/workflows/backup-drill.yml) runs **manually**
-through GitHub Actions. It exercises online backup, script restore, startup on
+Run the backup drill **manually** through GitHub Actions using
+`.github/workflows/backup-drill.yml` from the repository. It exercises online backup, script restore, startup on
 the restored stores and offline backup.
 
 #### Rolling Back

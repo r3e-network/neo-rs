@@ -6,8 +6,8 @@
 
 This document provides comprehensive security information for the neo-rs project, a professional Rust implementation of the Neo N3 blockchain node.
 
-> **v1.2.0 Security & Zero-Trust Verification Enhancements**:
-> - **Zero-Trust `NCSP v3` Verifiable Stateful Sync**: Imports verify detached `ML-DSA-65` package signatures, cutoff and tip committee `StateRoot` + BFT header witnesses, rebuilt MPT state roots, and local NeoVM `balanceOf`/`ownerOf` execution for Section 6 non-native token hints (zero trusted amounts) before dual-lane parallel tail replay.
+> **v1.2.0 security and verification updates**
+> - **NCSP v3 stateful sync** verifies the detached `ML-DSA-65` package signature, reconstructs the cutoff state root and replays the included tail. State validators sign state roots. Consensus validators sign block headers. The importer checks each witness at its corresponding height and resolves non-native token holder hints through local NeoVM calls. A cutoff cannot supply earlier execution logs.
 > - **Fail-Closed TEE Auto Mode & Zero-`unsafe` Core Crates**: `--tee-auto` now fails closed on enclave initialization failure (matching `--tee`) unless `[tee] backend = "software"` is explicitly configured; `neo-cryptography`, `neo-mpt`, and `neo-vm` contain zero `unsafe` code (`#![forbid(unsafe_code)]` on crypto and MPT).
 > - **RPC DoS, Error Echo & Reader-Exhaustion Hardening**: Added O(1) length guard on `validateaddress` (preventing quadratic Base58 CPU DoS on async worker threads), bounded 128 B RPC error echo across `StateService`/`submitblock`/`relay`, aligned Neo `v3.11.6` `max_batch_size = 10` & invoke response size caps (`2 MiB` ceiling), unified client-disconnect cancellation for queued read RPCs, enforced `NEO_RPC_USER`/`NEO_RPC_PASS` on non-loopback Docker binds, and eliminated production `.store_cache()` MDBX reader-exhaustion panics across `neo-rpc-server`.
 > - **Exchange Custody Hardening**: Added `--rpc-exchange` zero-wallet preset (disables node-side wallet/signing/consensus RPCs and jails off `wallet_directory` while keeping `sendrawtransaction` for offline HSM/MPC signing), fail-closed peer CIDR allowlisting (`allowed_ips` / `--rpc-allowed-ips`), direct PEM client CA file loading for native TLS 1.3 mTLS (`trusted_authorities`), structured `neo::rpc::tx_audit` withdrawal audit logs, strictly `HALT`-only WebSocket/Webhook/REST deposit endpoints, and fail-closed `/healthz` checks on enabled `ApplicationLogs`/`TokensTracker` indexers. See [EXCHANGE_DEPLOYMENT.md](EXCHANGE_DEPLOYMENT.md).
@@ -97,6 +97,31 @@ Neo-rs is designed to operate in adversarial environments where threats can orig
 | P2P Network | Low | Untrusted peers, all inputs validated |
 | RPC Interface | Low | Externally accessible, requires authentication |
 | Smart Contracts | None | Arbitrary code, fully sandboxed |
+
+#### NCSP import trust
+
+For [indexed v4 imports](fast-sync.md#restore-role-indexes-with-ncsp-v4),
+approve the package signer's public key independently. Its signature
+authenticates the file. Check the network, genesis, block hash and state
+root against a trusted chain at the same height. Compare any required
+[index digests](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes)
+with an independent replay using matching retention settings.
+
+The default and the `state_validator` policy require a state-validator
+witness from a reference RPC. Only an explicit `pinned_checkpoint` policy
+can accept an unsigned v4 root. Use this option only with an independently
+authenticated checkpoint. All reference RPCs must agree on the block
+hash and state root. The pinned option requires at least two distinct
+hosts. Different ports or paths on one host count once. Operators must
+verify provider independence. Any supplied witness still has to verify.
+
+Keep the [receiver policy](SYSTEM_INTEGRATION.md#ncsp-service-policy)
+under local change control. If it requires SP1, approve the verifier
+executable digest and program verification key independently. The proof
+checks contract state against the selected root. Chain membership, receipt
+authenticity and transfer completeness remain separate checks. A
+[recorded import](admin-console.md#ncsp-import-history) summarizes the
+receiver's checks at that height. Restarting does not re-run the proof.
 
 #### Deployment Trust Boundaries
 
@@ -405,26 +430,26 @@ async fn on_prepare_response_received(
     if message.view_number() != context.view_number() {
         return;
     }
-    
+
     // 2. Verify validator index is valid
     let index = message.validator_index() as usize;
     if index >= context.validators.len() {
         return;
     }
-    
+
     // 3. Verify signature using validator's public key
     let validator_pubkey = context.validators.get(index)
         .expect("Validator exists");
-    
+
     if !verify_payload_signature(&payload, validator_pubkey).await {
         return; // Invalid signature - reject
     }
-    
+
     // 4. Verify preparation hash matches
     if !verify_preparation_hash(&message, &context) {
         return;
     }
-    
+
     // Accept message
     context.preparation_payloads[index] = Some(payload);
 }
@@ -525,23 +550,23 @@ pub fn validate_message(header: &MessageHeader, payload: &[u8]) -> Result<(), P2
     if header.magic != expected_magic {
         return Err(P2PError::InvalidMagic);
     }
-    
+
     // 2. Validate message size limits
     if payload.len() > MAX_MESSAGE_SIZE {
         return Err(P2PError::MessageTooLarge);
     }
-    
+
     // 3. Validate checksum
     let computed_checksum = Crypto::hash256(payload)[..4];
     if computed_checksum != header.checksum {
         return Err(P2PError::InvalidChecksum);
     }
-    
+
     // 4. Validate command type
     if !is_valid_command(header.command) {
         return Err(P2PError::InvalidCommand);
     }
-    
+
     Ok(())
 }
 ```
@@ -606,7 +631,7 @@ impl FramedSocket {
     pub async fn read_message(&mut self) -> NetworkResult<Vec<u8>> {
         let (payload_length, _) = self.read_var_int().await?;
         let payload_len = payload_length as usize;
-        
+
         // Check memory quota before allocation
         let current_usage = self.memory_used.load(Ordering::Relaxed);
         if current_usage + payload_len > PER_PEER_MEMORY_QUOTA {
@@ -614,7 +639,7 @@ impl FramedSocket {
                 "Peer memory quota exceeded".to_string()
             ));
         }
-        
+
         self.memory_used.fetch_add(payload_len, Ordering::Relaxed);
         // ... process message
     }
@@ -656,24 +681,24 @@ pub enum Syscall {
     RuntimeGetTrigger,
     RuntimeGetTime,
     RuntimeGetScriptContainer,
-    
+
     // Storage services
     StorageGet,
     StoragePut,
     StorageDelete,
     StorageFind,
-    
+
     // Crypto services
     CryptoVerify,
     CryptoHash160,
     CryptoHash256,
-    
+
     // Contract services
     ContractCall,
     ContractCreate,
     ContractUpdate,
     ContractDestroy,
-    
+
     // ... (30+ whitelisted syscalls)
 }
 ```
@@ -816,5 +841,6 @@ Day 37:  Public disclosure (7 days after fix)
 
 ---
 
-**Last Updated**: 2026-01-28  
+**Last Updated** 2026-12-28
+
 **Document Version**: 0.7.0
