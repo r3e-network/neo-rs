@@ -279,26 +279,16 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     if fast_sync_requested && !cli.fast_sync {
         crate::sync::import_acc::import_stop_height_from_env()?;
     }
-    let importing_ncsp = cli.import_ncsp.is_some()
-        || cli
-            .import_acc
-            .as_deref()
-            .is_some_and(|p| crate::sync::ncsp::is_ncsp_file(p).unwrap_or(false));
+    let importing_ncsp = super::cli::local_ncsp_import(&cli, std::path::Path::new(""));
     let effective_fast_sync_url = crate::sync::fast_sync::effective_fast_sync_url(
         &node_config.fast_sync,
         protocol_settings.network,
     );
-    if cli.autoupgrade
-        && (importing_ncsp
-            || (fast_sync_requested
-                && effective_fast_sync_url
-                    .split(['?', '#'])
-                    .next()
-                    .is_some_and(|p| p.to_ascii_lowercase().ends_with(".ncsp"))))
-    {
-        bail!(
-            "finish the NCSP import first, then restart with --autoupgrade and no import arguments"
-        );
+    if cli.autoupgrade {
+        super::cli::check_restartable_bootstrap(
+            importing_ncsp,
+            fast_sync_requested.then_some(effective_fast_sync_url),
+        )?;
     }
     // The same bootstrap and storage constraints apply to the installed node
     // and a probed replacement. The latter must never open the live store.

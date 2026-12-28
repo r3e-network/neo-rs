@@ -201,6 +201,7 @@ impl Plan {
                 );
                 super::neofs_node::validate_service(&cli, &config)?;
             } else {
+                crate::startup::cli::validate_service_bootstrap(&cli, &config, &work_dir)?;
                 #[cfg(feature = "admin")]
                 let _ = crate::admin::plan_web_listener(&cli, &config)?;
                 super::listeners::validate(&config, Some(&cli))?;

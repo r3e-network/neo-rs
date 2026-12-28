@@ -55,18 +55,13 @@ pub(super) fn resolve_bootstrap_sync_modes(
     // an automatic fetch → verify → import bootstrap that runs before P2P
     // starts. An explicit `--import-acc` path takes precedence (the operator
     // already supplied a package).
-    let custom_fast_sync_url = node_config
-        .fast_sync
-        .url
-        .as_deref()
-        .is_some_and(|u| !u.trim().is_empty());
     let backend = backend_name
         .filter(|name| !name.is_empty())
         .unwrap_or("memory");
     let persistent = !uses_memory(backend_name);
     let local_import = cli.import_acc.is_some() || cli.import_ncsp.is_some();
     let neofs_sync_requested = !local_import && (cli.neofs_sync || node_config.neofs_sync.enabled);
-    let explicit_fast_sync = cli.fast_sync || node_config.fast_sync.enabled || custom_fast_sync_url;
+    let explicit_fast_sync = crate::startup::cli::explicit_fast_sync(cli, node_config);
     let auto_fast_sync = node_config.fast_sync.auto
         && persistent
         && !neofs_sync_requested
@@ -80,8 +75,7 @@ pub(super) fn resolve_bootstrap_sync_modes(
             )
         )
         && storage_path.is_some_and(crate::sync::fast_sync::storage_dir_is_fresh);
-    let fast_sync_requested =
-        auto_fast_sync || (!cli.no_fast_sync && !local_import && explicit_fast_sync);
+    let fast_sync_requested = auto_fast_sync || explicit_fast_sync;
     if auto_fast_sync {
         tracing::info!(
             target: "neo::fast_sync",

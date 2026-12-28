@@ -100,6 +100,66 @@ fn automatic_plan_has_stable_upgrade_path() {
     assert!(plan(&["--autoupgrade", "--role", "neofs"]).is_err());
 }
 
+#[test]
+fn service_rejects_fixed_ncsp_bootstrap_before_registration() {
+    let work = tempfile::tempdir().unwrap();
+    let url = "https://example.invalid/checkpoint.NcSp?edition=1#anchor";
+    std::fs::write(
+        work.path().join("node.toml"),
+        format!("[fast_sync]\nurl = '{url}'\n"),
+    )
+    .unwrap();
+    std::fs::write(work.path().join("alias.acc"), b"NCSP").unwrap();
+    for action in ["plan", "install"] {
+        for args in [
+            &["--fast-sync-url", url][..],
+            &["--autoupgrade", "--fast-sync-url", url],
+            &["--config", "node.toml"],
+            &["--import-acc", "checkpoint.NCSP"],
+            &["--autoupgrade", "--import-acc", "alias.acc"],
+        ] {
+            let err = resolve(action, work.path(), args).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("NCSP") && message.contains("--import-only"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn service_preserves_catalog_and_incremental_import_precedence() {
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        work.path().join("node.toml"),
+        "[fast_sync]\nurl = 'https://example.invalid/checkpoint.ncsp'\n",
+    )
+    .unwrap();
+    std::fs::write(work.path().join("blocks.acc"), [0u8; 8]).unwrap();
+    for action in ["plan", "install"] {
+        for flags in [
+            &[][..],
+            &["--fast-sync"],
+            &[
+                "--fast-sync-url",
+                "https://example.invalid/config.json?name=a.ncsp",
+            ],
+            &["--config", "node.toml", "--no-fast-sync"],
+            &["--config", "node.toml", "--import-acc", "blocks.acc"],
+            &[
+                "--config",
+                "node.toml",
+                "--fast-sync-url",
+                "https://example.invalid/blocks.acc",
+            ],
+        ] {
+            let args = [&["--autoupgrade"][..], flags].concat();
+            resolve(action, work.path(), &args).unwrap();
+        }
+    }
+}
+
 #[cfg(feature = "admin")]
 fn check_web_options(prefix: &[&str]) {
     let work = tempfile::tempdir().unwrap();

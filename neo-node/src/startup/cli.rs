@@ -5,7 +5,7 @@ use crate::config::{NodeConfig, NodeRole};
 use crate::startup::services::read_labeled_secret_file;
 use anyhow::Result;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const SYSTEMD_RPC_PASS_CREDENTIAL: &str = "neo_rpc_pass";
@@ -130,6 +130,61 @@ pub(crate) fn apply_deployment_overrides(cli: &mut NodeCli, config: &mut NodeCon
     apply_cli_overrides(cli, config);
     resolve_role_paths(config);
     Ok(())
+}
+
+/// Explicit downloads run on every launch. A local import takes precedence,
+/// and a source_url alone only selects the source for an eligible bootstrap.
+pub(super) fn explicit_fast_sync(cli: &NodeCli, config: &NodeConfig) -> bool {
+    !cli.no_fast_sync
+        && cli.import_acc.is_none()
+        && cli.import_ncsp.is_none()
+        && (cli.fast_sync
+            || config.fast_sync.enabled
+            || config
+                .fast_sync
+                .url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty()))
+}
+
+pub(super) fn local_ncsp_import(cli: &NodeCli, work_dir: &Path) -> bool {
+    cli.import_ncsp.is_some()
+        || cli.import_acc.as_deref().is_some_and(|path| {
+            crate::sync::ncsp::is_ncsp_file(&work_dir.join(path)).unwrap_or(false)
+        })
+}
+
+pub(super) fn check_restartable_bootstrap(local_ncsp: bool, url: Option<&str>) -> Result<()> {
+    if local_ncsp
+        || url.is_some_and(|url| {
+            url.split(['?', '#'])
+                .next()
+                .is_some_and(|path| path.to_ascii_lowercase().ends_with(".ncsp"))
+        })
+    {
+        anyhow::bail!(
+            "a fixed NCSP snapshot cannot be imported on every restart. Run the bootstrap separately with --import-only, then remove the fixed import path or URL before starting a service or using --autoupgrade"
+        );
+    }
+    Ok(())
+}
+
+/// Service planning checks repeatable inputs without consulting the live store.
+pub(crate) fn validate_service_bootstrap(
+    cli: &NodeCli,
+    config: &NodeConfig,
+    work_dir: &Path,
+) -> Result<()> {
+    let url = explicit_fast_sync(cli, config).then(|| {
+        crate::sync::fast_sync::effective_fast_sync_url(
+            &config.fast_sync,
+            config
+                .network
+                .network_magic
+                .unwrap_or(neo_primitives::constants::MAINNET_MAGIC),
+        )
+    });
+    check_restartable_bootstrap(local_ncsp_import(cli, work_dir), url)
 }
 
 pub(crate) fn resolve_role_paths(config: &mut NodeConfig) {
