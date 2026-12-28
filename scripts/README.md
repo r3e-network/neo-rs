@@ -11,6 +11,7 @@ files listed in [package_native.py](package_native.py) ship with the binaries.
 | --- | --- | --- |
 | Check local fixtures | `bash scripts/verify-local.sh offline` | Python checks of imports, state roots, comparisons and script compatibility. No live RPC. |
 | Run the private network suite | `bash scripts/verify-local.sh roles` | Builds the node and test binary, then runs temporary networks and role, console, Explorer, Agent and recovery checks. |
+| Restore a stopped devnet in place | `python3 -B scripts/test_devnet_backup.py --node target/debug/neo-node --restore-script scripts/restore-backup.sh` | The [backup drill](../.github/workflows/backup-drill.yml) uses a temporary single validator, checks both restore previews, restores the ledger and nested databases with the native CLI, then checks the old block, its application log and new block production. Use an isolated Linux runner with no running node and free loopback ports 24101, 24111 and 24121. Omit `--restore-script` for the native checks alone. |
 | Isolate one group | `python -B scripts/verify_roles.py --group network` | Choose `network`, `roles`, `operations` or `recovery`. See [private network testing](../docs/DEVNET.md) for the separate NeoFS and mixed-client jobs. |
 | Exercise wallet and VM checks | `bash scripts/security-check.sh` | Source checks, focused Rust tests and `cargo check` for the node. |
 | Check dependency policy | `bash scripts/verify-local.sh deny` | Requires cargo-deny. Checks licenses, bans, sources and advisories. |

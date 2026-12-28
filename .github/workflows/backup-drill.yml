@@ -7,7 +7,9 @@ name: Backup drill
 #    copies),
 # 3. the shipped scripts against a real binary: an online backup through the
 #    admin console, an offline one with `--backup-dir`, and a restore after
-#    which a node boots on the copies.
+#    which a node boots on the copies,
+# 4. in-place restore and resumed block production on a one-validator devnet
+#    with the default nested ApplicationLogs and ConsensusState directories.
 #
 # It is a workflow of its own because it spins up a live node and exercises
 # end-to-end backup, restore, and reboot drills outside the quick CI gate.
@@ -252,6 +254,10 @@ jobs:
             echo "a directory without BACKUP_MANIFEST was restored"; exit 1
           fi
           grep -q "no BACKUP_MANIFEST" drill/notabackup.log
+      - name: Restore a stopped devnet in place and resume consensus
+        run: |
+          python3 -B scripts/test_devnet_backup.py --node target/debug/neo-node \
+            --restore-script scripts/restore-backup.sh
       - name: Drill logs
         if: failure()
         uses: actions/upload-artifact@v7
