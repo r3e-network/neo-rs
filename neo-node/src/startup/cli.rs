@@ -154,6 +154,14 @@ pub(super) fn local_ncsp_import(cli: &NodeCli, work_dir: &Path) -> bool {
         })
 }
 
+/// A repeated launch cannot complete this bootstrap after its first success.
+/// Keep this distinct from transient storage or download errors.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a fixed NCSP snapshot cannot be imported on every restart. Run the bootstrap separately with --import-only, then remove the fixed import path or URL before starting a service or using --supervise or --autoupgrade"
+)]
+pub(crate) struct FixedNcspBootstrap;
+
 pub(super) fn check_restartable_bootstrap(local_ncsp: bool, url: Option<&str>) -> Result<()> {
     if local_ncsp
         || url.is_some_and(|url| {
@@ -162,9 +170,7 @@ pub(super) fn check_restartable_bootstrap(local_ncsp: bool, url: Option<&str>) -
                 .is_some_and(|path| path.to_ascii_lowercase().ends_with(".ncsp"))
         })
     {
-        anyhow::bail!(
-            "a fixed NCSP snapshot cannot be imported on every restart. Run the bootstrap separately with --import-only, then remove the fixed import path or URL before starting a service or using --autoupgrade"
-        );
+        anyhow::bail!(FixedNcspBootstrap);
     }
     Ok(())
 }

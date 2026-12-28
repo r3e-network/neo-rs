@@ -1,10 +1,11 @@
-//! Probe the packaged candidate with its live CLI options, without starting a node.
+//! Probe packaged candidates and verify supervised startup failures without networking.
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     fs,
     io::Write,
     net::{Ipv4Addr, TcpListener},
+    path::Path,
     process::{Output, Stdio},
     time::Duration,
 };
@@ -59,38 +60,16 @@ async fn probe_with_stop(
         file.persist(dir.path().join(name))?;
     }
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_neo-node"));
-    command
-        .current_dir(dir.path())
-        .env_clear()
-        .env("RUST_LOG", "info")
-        .args(args)
-        .args([
-            "--config",
-            "node.toml",
-            "--upgrade-dir",
-            upgrade_dir,
-            "--check-config",
-        ])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    let mut command = isolated_command(dir.path());
+    command.args(args).args([
+        "--config",
+        "node.toml",
+        "--upgrade-dir",
+        upgrade_dir,
+        "--check-config",
+    ]);
     if let Some(stop) = stop {
         command.env("NEO_IMPORT_STOP_HEIGHT", stop);
-    }
-    // Retain platform loader paths, never deployment overrides or credentials.
-    for key in [
-        "PATH",
-        "SystemRoot",
-        "WINDIR",
-        "LD_LIBRARY_PATH",
-        "DYLD_LIBRARY_PATH",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-    for key in ["HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR"] {
-        command.env(key, dir.path());
     }
     let output = timeout(Duration::from_secs(15), command.output())
         .await
@@ -109,6 +88,97 @@ async fn probe_with_stop(
         );
     }
     Ok(output)
+}
+
+fn isolated_command(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_neo-node"));
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("RUST_LOG", "info")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    // Retain platform loader paths, never deployment overrides or credentials.
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for key in ["HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR"] {
+        command.env(key, dir);
+    }
+    command
+}
+
+#[tokio::test]
+async fn supervised_fixed_ncsp_stops_on_the_first_configuration_error() -> Result<()> {
+    for (mode, import) in [
+        ("--supervise", "--import-acc"),
+        ("--autoupgrade", "--import-acc"),
+        ("--supervise", "--import-ncsp"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("node.toml"), PROFILE)?;
+        fs::write(dir.path().join("alias.acc"), b"NCSP")?;
+        let mut cmd = isolated_command(dir.path());
+        #[cfg(feature = "mdbx")]
+        cmd.args(["--backend", "mdbx"]);
+        cmd.args([
+            "--config",
+            "node.toml",
+            "--upgrade-dir",
+            "upgrades",
+            mode,
+            "--max-crash-restarts",
+            "1",
+            import,
+            "alias.acc",
+        ]);
+        let out = timeout(Duration::from_secs(30), cmd.output()).await??;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Both exhausted retries and EX_CONFIG return 78 to the service manager.
+        assert_eq!(out.status.code(), Some(78), "{mode} {import}: {stderr}");
+        assert_eq!(stderr.matches("--import-only").count(), 1, "{stderr}");
+        assert!(
+            stderr.contains("supervised child stopped with a configuration error"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("crash-recovery backoff"), "{stderr}");
+        assert!(!dir.path().join("ledger").exists());
+        assert!(!dir.path().join("logs").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn supervised_import_only_still_checks_the_ncsp_package() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("node.toml"), PROFILE)?;
+    fs::write(dir.path().join("alias.acc"), b"NCSP")?;
+    // A child receives this marker instead of --supervise. Exercise the
+    // actual one-shot import error without allowing the parent to retry it.
+    let mut cmd = isolated_command(dir.path());
+    cmd.env("NEO_SUPERVISED_CHILD", "1").args([
+        "--config",
+        "node.toml",
+        "--import-only",
+        "--import-acc",
+        "alias.acc",
+    ]);
+    let out = timeout(Duration::from_secs(30), cmd.output()).await??;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("failed to verify and import NCSP"),
+        "{stderr}"
+    );
+    Ok(())
 }
 
 fn check_report(output: Output) -> Result<()> {

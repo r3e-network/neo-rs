@@ -107,7 +107,11 @@ fn run_main() -> Result<()> {
     let auto_child = cli.autoupgrade && cli.supervise;
     let handle = rt.spawn(async move { startup::run(cli).await });
     let outcome = match rt.block_on(handle)? {
-        Err(error) if auto_child && error.is::<clap::Error>() => {
+        Err(error)
+            if (auto_child && error.is::<clap::Error>())
+                || (error.is::<startup::cli::FixedNcspBootstrap>()
+                    && env::is_set(ops::supervisor::SUPERVISED_CHILD_ENV)) =>
+        {
             eprintln!("{error}");
             std::process::exit(ops::supervisor::EXIT_CODE_NO_RETRY);
         }

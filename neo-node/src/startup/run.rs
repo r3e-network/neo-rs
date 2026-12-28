@@ -119,6 +119,18 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         );
         return Ok(StartupOutcome::CleanExit);
     }
+    // The parent strips --supervise before launching its child. Reject fixed
+    // inputs before opening the live store, but leave one-shot imports and
+    // configuration probes on their normal paths.
+    let supervised_child = crate::env::is_set(crate::ops::supervisor::SUPERVISED_CHILD_ENV);
+    if supervised_child
+        && !cli.import_only
+        && !cli.check_config
+        && !cli.check_all
+        && !cli.check_storage
+    {
+        super::cli::validate_service_bootstrap(&cli, &node_config, std::path::Path::new(""))?;
+    }
     // Reject incompatible package storage before opening logs, reading wallet
     // material or starting any service, including during --check-config.
     bootstrap::validate_acc_storage(&cli, node_config.storage_backend())?;
@@ -1057,9 +1069,8 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     super::signal::spawn_systemd_watchdog(&background_tasks);
     info!(target: "neo", "node running, press Ctrl+C to stop");
 
-    let upgrade_watch_dir = (std::env::var_os(crate::ops::supervisor::SUPERVISED_CHILD_ENV)
-        .is_some())
-    .then(|| crate::ops::upgrade::resolve_upgrade_dir(cli.upgrade_dir.as_deref(), None));
+    let upgrade_watch_dir = supervised_child
+        .then(|| crate::ops::upgrade::resolve_upgrade_dir(cli.upgrade_dir.as_deref(), None));
 
     wait_and_shutdown(ShutdownContext {
         devnet_member: cli.devnet_member,
