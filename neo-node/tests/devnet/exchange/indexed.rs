@@ -44,6 +44,7 @@ struct Transfers {
     recipient: UInt160,
     asset: UInt160,
     payment: Confirmed,
+    reverted: Confirmed,
     minted: Confirmed,
     sent: Confirmed,
 }
@@ -77,6 +78,10 @@ impl Transfers {
             );
             logs.push(log);
         }
+        let fault = rpc(api, "getapplicationlog", json!([self.reverted.hash])).await?;
+        assert_eq!(fault["txid"], self.reverted.hash);
+        assert_eq!(fault["executions"][0]["vmstate"], "FAULT");
+        logs.push(fault);
         let owner = self.recipient.to_string();
         let nft = rpc(api, "getnep11balances", json!([owner])).await?;
         let token = &nft["balance"][0]["tokens"][0];
@@ -116,6 +121,12 @@ impl Transfers {
                 if account == &former {
                     assert_eq!(result["sent"][0]["txhash"], self.sent.hash);
                 }
+            } else {
+                // Checking the first row alone would miss a later rolled-back credit.
+                assert_eq!(
+                    result["received"].as_array().context("GAS receipts")?.len(),
+                    1
+                );
             }
             history.push(result);
         }
@@ -696,14 +707,19 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
     assert_eq!(txs.receipts(&api).await?, receipts);
     // Pruning old MPT nodes must not turn a full archive's ledger into
     // compact history. Check the actual signed bytes independently.
-    for tx in [&txs.payment, &txs.minted, &txs.sent] {
+    for (tx, state) in [
+        (&txs.payment, "HALT"),
+        (&txs.reverted, "FAULT"),
+        (&txs.minted, "HALT"),
+        (&txs.sent, "HALT"),
+    ] {
         let status = api
             .call(api.get(&format!("transactions/{}/status", tx.hash)))
             .await?;
         assert_eq!(status["status"], "confirmed");
         assert_eq!(status["txid"], tx.hash);
         assert_eq!(status["blockindex"], tx.height);
-        assert_eq!(status["vmstate"], "HALT");
+        assert_eq!(status["vmstate"], state);
         assert_eq!(status["transaction_available"], true);
         assert_eq!(status["compact_history"], false);
         assert_eq!(
@@ -717,5 +733,13 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
             tx.height
         );
     }
+    let scan = api
+        .call(api.get(&format!(
+            "blocks/{}/transfers?address={}",
+            txs.reverted.height, txs.recipient
+        )))
+        .await?;
+    assert_eq!(scan["faulted_tx_count"], 1);
+    assert_eq!(scan["nep17_transfers"], json!([]));
     gateway.shutdown()
 }

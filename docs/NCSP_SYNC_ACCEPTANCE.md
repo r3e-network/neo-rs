@@ -28,7 +28,7 @@
 | R001 | 参考节点 | RPC 返回错误版本、非数组或多份见证时，解析结果可能混同于未签名的状态根。 | 先核对版本、字段和数量。确实没有见证时仍需符合本地信任策略。 | `06b074cd6` · [回归1](../neo-node/src/sync/ncsp/external_roots.rs#L555) |
 | R002 | 在线状态根 | 导入或回滚之后，内存仍可能显示旧的本地根高度和已验证高度。 | 同批更新两个游标，重新装载时丢弃旧投票。通过实际 RPC 复查，无需重启。 | `70c7c4ea0` · [回归1](../neo-system/src/state_service/store/tests.rs#L170) |
 | R003 | 已有创世块 | 账本停在高度 0 时，不同的创世块或已有的日志、代币和读取库可能被当作空库。 | 第一次写入前核对创世块和索引，实际接管目标时复查。此处处理已有创世块，S019 处理尚未写入创世块的情况。 | `9769ece30` · [回归1](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery_tests.rs#L167) [回归2](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery_tests.rs#L50) [回归3](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery_tests.rs#L150) |
-| R004 | 存储占用 | 账本与插件可能指向同一个库。另一个进程也曾在第一个写入进程持有目录时继续恢复。 | 分别核对数据目录与路径别名，写入进程持有操作系统锁。S020 处理有中断记录后的换库问题。 | `9769ece30`、`89f27d893` · [回归1](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery.rs#L134) [回归2](../neo-node/src/startup/writers.rs#L57) [回归3](../neo-node/tests/devnet/exchange/indexed.rs#L371) |
+| R004 | 存储占用 | 账本与插件可能指向同一个库。另一个进程也曾在第一个写入进程持有目录时继续恢复。 | 分别核对数据目录与路径别名，写入进程持有操作系统锁。S020 处理有中断记录后的换库问题。 | `9769ece30`、`89f27d893` · [回归1](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery.rs#L134) [回归2](../neo-node/src/startup/writers.rs#L57) [回归3](../neo-node/tests/devnet/exchange/indexed.rs#L382) |
 | R005 | 中断恢复 | 创世批已落盘、包含链尖的批次尚未写入时退出，重启先初始化不完整账本，无法进入重试。 | 只有显式恢复且中断标记匹配时才推迟加载。普通启动仍拒绝残缺账本。 | `a1a03b730` · [回归1](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery_tests/cold.rs#L114) |
 | R006 | 读取集替换 | 重放把原来非空的区块读取集改为空集，重新打开后仍可能见到旧行。 | 覆盖指定区间内的旧行，包括首尾为空和跨页的情况。相邻高度不变。 | `153b0afca` · [回归1](../neo-system/src/state_reads.rs#L1633) |
 | R007 | 读取集范围 | 批次中混入区间外的高度时，可能写入无关高度或发布错误的完成进度。 | 写入前核对范围和重复高度，拒绝后保留原记录和进度。 | `153b0afca` · [回归1](../neo-system/src/state_reads.rs#L1655) |
@@ -44,7 +44,7 @@
 
 - [未知硬分叉](../neo-node/src/sync/ncsp/tests/publication.rs#L237)的合成用例以高度 60 为恢复点。激活高度为 59 或 60 时拒绝发布，保留中断标记。激活高度为 61 时可发布高度 60。未修改主网的分叉日程、区块版本规则或合约执行。
 - [可追溯窗口中的区块见证](../neo-node/src/sync/ncsp/tests.rs#L505)和状态根见证分别核验。若新检查点获得本地批准但缺少状态根见证，[已验证游标](../neo-node/src/sync/ncsp/indexed/transaction_tests.rs#L49)只能保留确实核验过的高度，必要时退回空值。
-- [命令行和 TOML](../neo-node/src/sync/ncsp/indexed/package/receiver.rs#L161)共同约束接收策略。[归档节点实测](../neo-node/tests/devnet/exchange/indexed.rs#L371)包含本地检查点、索引恢复和重新打开。验证或导入耗时期间，[只读启动界面](../neo-node/src/sync/fast_sync/progress_console.rs#L38)仍能响应。
+- [命令行和 TOML](../neo-node/src/sync/ncsp/indexed/package/receiver.rs#L161)共同约束接收策略。[归档节点实测](../neo-node/tests/devnet/exchange/indexed.rs#L382)包含本地检查点、索引恢复和重新打开。验证或导入耗时期间，[只读启动界面](../neo-node/src/sync/fast_sync/progress_console.rs#L38)仍能响应。
 - [Web、Agent 和就绪检测](../neo-node/src/admin/snapshot.rs#L241)使用同一次采样的高度。[节点正常停止](../neo-node/src/sync/progress/status.rs#L211)时保留最后高度并清除速率、目标和预计剩余时间，延迟到达的旧样本不能覆盖停止记录。
 - HTTP `206` 的响应体长度只代表当前区间。区间末端和对象总长的含义见 [RFC 9110 第 14.4 节](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4)。单连接中途切换到整包下载时也要重新核对最终摘要。
 

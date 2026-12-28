@@ -73,7 +73,7 @@
 | S026 · 迭代 | 新开发的 `ncsp inspect` 接收方预检在不同参数位置遇到冲突的目标设置时，曾静默选取一组继续检查。 | 分别读取显式目标参数并比较，角色、网络或配置不一致时返回 `ArgumentConflict`。 | `ddf4712fa` · [回归](../neo-node/src/cli/tests.rs#L217) |
 | S027 · 工具 | SP1 冒烟工具对单份和分片程序键的解析与离线校验工具不一致，畸形输入未及时中止，混合大小写也未统一。 | 对两个参数共用格式检查和小写规范化，在读取夹具或调用证明程序前完成。 | `970aef5ca` · [回归 1](../zkvm/sp1/tests/test_ncsp_smoke.py#L32) · [回归 2](../zkvm/sp1/tests/test_ncsp_smoke.py#L40) |
 | S028 | 启动时 `--trusted-state-root` 可以覆盖配置文件中不同的 `fast_sync.trusted_state_root`，掩盖预设高度或状态根冲突。 | 覆盖配置前解析两处高度和根，拒绝格式错误或值不同的锚，允许同一根的等价十六进制表示。 | `745452300` · [回归](../neo-node/src/startup/cli.rs#L652) |
-| S029 · 迭代 | 新增的 `ncsp inspect` 目标报告把未选择后端的独立配置误报为持久化，单独给出存储路径仍会实际使用内存。 | 离线预检和启动共用后端解析，未指定或空后端标为内存，按显式覆盖与构建能力判断其他后端。 | `745452300` · [回归](../neo-node/tests/devnet/exchange/indexed.rs#L371) |
+| S029 · 迭代 | 新增的 `ncsp inspect` 目标报告把未选择后端的独立配置误报为持久化，单独给出存储路径仍会实际使用内存。 | 离线预检和启动共用后端解析，未指定或空后端标为内存，按显式覆盖与构建能力判断其他后端。 | `745452300` · [回归](../neo-node/tests/devnet/exchange/indexed.rs#L382) |
 | S030 | 导出索引版 NCSP 时，自动发现的其他网络旧版 ApplicationLogs 或 TokensTracker 配置会阻断本网络导出，和普通启动的选择规则不同。 | 导出、预检和恢复共用插件选择，跳过异网旧配置，显式声明的网络冲突仍报错。 | `6e5243cd0` · [回归](../neo-node/src/sync/ncsp/indexed/requirements/tests.rs#L272) |
 | S031 | 仅经同网旧版插件文件启用 TokensTracker 时，如果旧数据库布局使服务未挂载，索引恢复的创世前检查仍会放行。 | 按实际解析的同网插件配置检查服务是否已挂载，缺失时在初始化创世前停止，显式禁用仍优先。 | `6e5243cd0` · [回归](../neo-node/src/startup/run/maintenance/tests.rs#L209) |
 | S032 · 工具 | 关闭 admin 的最小构建仍编译仅供管理台调用的 `simulate_application`，启用 `-D dead-code` 时构建失败。 | 以 admin 特性限定管理预览入口，保留公开交易所模拟使用的共享超时函数。 | `f4ce6881a` · [实现](../neo-rpc-server/src/exchange_api.rs#L1303) |

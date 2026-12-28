@@ -132,6 +132,19 @@ pub(super) async fn issue(net: &Network) -> Result<Transfers> {
     transfer::sign_payer(net, &mut gas)?;
     let payment = confirm(net, &gas).await?;
 
+    // Include a later failed credit to the same recipient inside the
+    // history range, before the NFT transfers that close the interval.
+    let (hash, raw) = transfer::reverted_credit_wire(net, recipient)?;
+    net.rpc(1, "sendrawtransaction", json!([raw])).await?;
+    let log = net.confirmed_log(1, &hash).await?;
+    assert_eq!(log["executions"][0]["vmstate"], "FAULT");
+    let height = net
+        .rpc(1, "gettransactionheight", json!([hash]))
+        .await?
+        .as_u64()
+        .context("reverted transfer height")?;
+    let reverted = Confirmed { hash, raw, height };
+
     let (nef, manifest) = contract()?;
     let asset = Helper::get_contract_hash(&payer, nef.checksum, "ArchiveNFT");
     let mut deploy = ScriptBuilder::new();
@@ -154,12 +167,14 @@ pub(super) async fn issue(net: &Network) -> Result<Transfers> {
         .emit_push(ID)
         .emit_push(&recipient.to_bytes());
     let sent = invoke(net, payer, send, asset, "transfer", 3, 42).await?;
-    ensure!(payment.height < minted.height && minted.height < sent.height);
+    ensure!(payment.height < reverted.height && reverted.height < minted.height);
+    ensure!(minted.height < sent.height);
     Ok(Transfers {
         payer,
         recipient,
         asset,
         payment,
+        reverted,
         minted,
         sent,
     })

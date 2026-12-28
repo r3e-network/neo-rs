@@ -5,8 +5,6 @@ use anyhow::{Context, Result, bail, ensure};
 use neo_cryptography::Hex;
 use neo_execution::{GasToken, NativeContract};
 use neo_primitives::UInt160;
-use neo_protocol::contract_scripts::get_bft_address;
-use neo_vm::OpCode;
 use neo_wallets::KeyPair;
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
@@ -115,16 +113,7 @@ rpc_pass="{}"
     }
 
     async fn verify_rolled_back_credit(&self, recipient: UInt160) -> Result<(String, u64)> {
-        // The native transfer runs before ABORT. Neither the event scanner
-        // nor the token index may credit a reverted execution.
-        let payer = get_bft_address(&[transfer::committee(self.net)?.remove(0).0]);
-        let mut tx = transfer::unsigned(payer, recipient, 67890)?;
-        let mut script = tx.script().to_vec();
-        script.push(OpCode::ABORT as u8);
-        tx.set_script(script);
-        tx.set_nonce(0x12345679);
-        transfer::sign_payer(self.net, &mut tx)?;
-        let (hash, raw) = transfer::wire(&tx)?;
+        let (hash, raw) = transfer::reverted_credit_wire(self.net, recipient)?;
         let preview = self
             .call(self.post("transactions/validate", json!({"tx":raw})))
             .await

@@ -114,6 +114,19 @@ pub(super) fn wire(tx: &Transaction) -> Result<(String, String)> {
     Ok((tx.try_hash()?.to_string(), Base64::encode(wire)))
 }
 
+/// The native transfer runs before ABORT. Its receipt must survive a
+/// restart or snapshot restore without creating a deposit.
+pub(super) fn reverted_credit_wire(net: &Network, recipient: UInt160) -> Result<(String, String)> {
+    let payer = get_bft_address(&[committee(net)?.remove(0).0]);
+    let mut tx = unsigned(payer, recipient, 67890)?;
+    let mut script = tx.script().to_vec();
+    script.push(OpCode::ABORT as u8);
+    tx.set_script(script);
+    tx.set_nonce(0x12345679);
+    sign_payer(net, &mut tx)?;
+    wire(&tx)
+}
+
 // A transfer is checked both at first inclusion and after the network resumes.
 // Compare confirmations to each response's own tip as other blocks can arrive.
 async fn explorer_inclusion(net: &Network, hash: &str, view: &Value) -> Result<u64> {
