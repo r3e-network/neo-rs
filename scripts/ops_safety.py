@@ -10,9 +10,14 @@ working directory, the user's home, or /data). Legitimate invocations are
 unaffected.
 """
 
+import gzip
+import hashlib
+import json
 import os
+import re
+import zlib
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 
 def validate_rpc_url(url):
@@ -25,6 +30,59 @@ def validate_rpc_url(url):
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"RPC endpoint must be an http(s) URL: {url!r}")
     return url
+
+
+def rpc_endpoint_label(url):
+    """Identify different RPC routes without printing credentials or query values."""
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "<invalid RPC endpoint>"
+    except ValueError:
+        return "<invalid RPC endpoint>"
+    host = parsed.netloc.rsplit("@", 1)[-1]
+    query = "sha256=" + hashlib.sha256(url.encode()).hexdigest() if parsed.query else ""
+    return urlunsplit((parsed.scheme, host, parsed.path, query, ""))
+
+
+def decode_rpc_reply(raw):
+    """Read the unambiguous result of one JSON-RPC request with numeric id 1."""
+    def unique_fields(pairs):
+        item = dict(pairs)
+        if len(item) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return item
+
+    try:
+        if raw.startswith(b"\x1f\x8b"):
+            raw = gzip.decompress(raw)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, OSError, EOFError, zlib.error):
+        return None, "invalid JSON-RPC response"
+    if (not isinstance(data, dict) or data.get("jsonrpc") != "2.0"
+            or type(data.get("id")) is not int or data["id"] != 1
+            or "error" in data or data.get("result") is None):
+        return None, "missing result or RPC error"
+    return data["result"], None
+
+
+def checked_state_root(index, result, error):
+    """Require the requested height and a single normalized root across both aliases."""
+    if error is not None:
+        return None, "state root request failed"
+    if not isinstance(result, dict) or type(result.get("index")) is not int or result["index"] != index:
+        return None, f"expected getstateroot index {index}"
+    roots = set()
+    for name in ("roothash", "rootHash"):
+        if name not in result:
+            continue
+        value = result[name]
+        if not isinstance(value, str) or not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{64}", value.strip()):
+            return None, "invalid state root"
+        roots.add("0x" + value.strip()[-64:].lower())
+    if len(roots) != 1:
+        return None, "missing or conflicting state root"
+    return roots.pop(), None
 
 
 def _allowed_roots():

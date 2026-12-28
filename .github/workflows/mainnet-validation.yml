@@ -11,13 +11,11 @@ on:
   workflow_dispatch:
     inputs:
       blocks_file:
-        description: Genesis-to-tip RPC block JSON produced by block_downloader.py
+        description: Absolute runner path outside the checkout to genesis-to-tip block_downloader.py JSON
         required: true
-        default: data/mainnet-blocks.json
       csharp_state_roots:
-        description: Matching C# state-root JSON for the same contiguous blocks
+        description: Absolute runner path outside the checkout to the matching C# state-root JSON
         required: true
-        default: data/csharp-state-roots.json
       expected_end_height:
         description: Required final height; the input must start at genesis
         required: true
@@ -37,9 +35,6 @@ jobs:
     # applies. Hand-dispatched only, so it never gates a pull request.
     timeout-minutes: 180
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -48,14 +43,7 @@ jobs:
             libsnappy-dev libssl-dev libzstd-dev pkg-config \
             python3 python3-venv zlib1g-dev
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.0"
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
+      # Checkout can clean the workspace. Reject fixtures there before it runs.
       - name: Check bounded validation data
         env:
           BLOCKS_FILE: ${{ inputs.blocks_file }}
@@ -67,29 +55,50 @@ jobs:
           import os
           from pathlib import Path
 
-          end = int(os.environ["EXPECTED_END_HEIGHT"])
-          if end < 0:
-              raise SystemExit("expected end height must be non-negative")
-          blocks_path = Path(os.environ["BLOCKS_FILE"])
-          csharp_path = Path(os.environ["CSHARP_STATE_ROOTS"])
-          if not blocks_path.is_file():
-              raise SystemExit(f"missing block fixture: {blocks_path}")
-          if not csharp_path.is_file():
-              raise SystemExit(f"missing C# state roots: {csharp_path}")
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
 
-          blocks_file = json.loads(blocks_path.read_text(encoding="utf-8"))
+          def external_file(name):
+              path = Path(os.environ[name])
+              if not path.is_absolute() or workspace in path.parents or workspace in path.resolve().parents:
+                  raise SystemExit(f"{name} must be an absolute path outside the checkout")
+              if not path.is_file():
+                  raise SystemExit(f"missing file for {name}")
+              return path
+
+          def unique_fields(pairs):
+              record = dict(pairs)
+              if len(record) != len(pairs):
+                  raise SystemExit("duplicate JSON field in input")
+              return record
+
+          end = int(os.environ["EXPECTED_END_HEIGHT"])
+          if not 0 <= end <= 0xFFFFFFFF:
+              raise SystemExit("expected end height must be a u32")
+          blocks_path = external_file("BLOCKS_FILE")
+          csharp_path = external_file("CSHARP_STATE_ROOTS")
+
+          blocks_file = json.loads(blocks_path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
           if blocks_file.get("network", "").lower() != "mainnet":
               raise SystemExit("block fixture network must be mainnet")
+          if any(type(blocks_file.get(k)) is not int for k in ("start_height", "end_height", "block_count")):
+              raise SystemExit("block range and count must be integers")
           if blocks_file.get("start_height") != 0 or blocks_file.get("end_height") != end:
               raise SystemExit(f"block fixture must cover exactly 0..{end}")
           blocks = blocks_file.get("blocks", [])
           if blocks_file.get("block_count") != end + 1 or len(blocks) != end + 1:
               raise SystemExit("block count does not match the requested range")
-          if [block.get("height") for block in blocks] != list(range(end + 1)):
+          if any(type(block.get("height")) is not int or block["height"] != i for i, block in enumerate(blocks)):
               raise SystemExit("block fixture is not contiguous from genesis")
 
-          csharp_file = json.loads(csharp_path.read_text(encoding="utf-8"))
-          csharp_roots = {root.get("height"): root for root in csharp_file.get("state_roots", [])}
+          csharp_file = json.loads(csharp_path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+          csharp_roots = {}
+          for root in csharp_file.get("state_roots", []):
+              height = root.get("height")
+              if type(height) is not int or not 0 <= height <= 0xFFFFFFFF:
+                  raise SystemExit("C# state root height must be a u32")
+              if height in csharp_roots:
+                  raise SystemExit(f"duplicate C# state root at height {height}")
+              csharp_roots[height] = root
           for block in blocks:
               height = block["height"]
               reference = csharp_roots.get(height)
@@ -99,15 +108,26 @@ jobs:
                   raise SystemExit(f"C#/RPC block hash mismatch at height {height}")
           PY
 
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
       - name: Build canonical state-root replay tool
-        run: cargo build --locked -p state-root-diff
+        run: cargo build --locked -p state-root-diff --bin rust-state-processor
 
       - name: Replay all supplied blocks from genesis
         env:
           BLOCKS_FILE: ${{ inputs.blocks_file }}
         run: |
           mkdir -p reports/mainnet
-          cargo run --locked -p state-root-diff -- \
+          cargo run --locked -p state-root-diff --bin rust-state-processor -- \
             "$BLOCKS_FILE" reports/mainnet/rust-state-roots.json
 
       - name: Compare every Rust and C# state root

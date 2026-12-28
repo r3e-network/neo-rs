@@ -8,26 +8,27 @@ Neo N3 node (C# neo-cli or neogo) for every block during sync.
 Usage:
     python3 scripts/validate-state-roots.py [--local URL] [--reference URL] [--start N] [--end N] [--batch SIZE]
 
-The script polls the local node's getstateheight, then fetches and compares
-state roots in batches against the reference node.
+The script polls the local node's getstateheight, then compares every height
+in the inclusive range. Missing or malformed roots fail the run. For continuous
+polling with a resume file, use continuous-stateroot-validation.py.
 """
 
 import argparse
+import http.client
 import json
 import sys
 import time
 import urllib.request
-import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-import gzip
+from ops_safety import (
+    checked_state_root, decode_rpc_reply, rpc_endpoint_label, safe_output_path, validate_rpc_url,
+)
 
-from ops_safety import safe_output_path, validate_rpc_url
 
 def rpc_call(url, method, params=None, timeout=30):
     """Make a JSON-RPC call."""
-    url = validate_rpc_url(url)
     payload = {
         "jsonrpc": "2.0",
         "method": method,
@@ -35,42 +36,32 @@ def rpc_call(url, method, params=None, timeout=30):
         "id": 1
     }
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "Accept-Encoding": "identity"})
     try:
+        req = urllib.request.Request(validate_rpc_url(url), data=data,
+                                     headers={"Content-Type": "application/json", "Accept-Encoding": "identity"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            if raw.startswith(b"\x1f\x8b"):
-                raw = gzip.decompress(raw)
-            result = json.loads(raw.decode("utf-8"))
-            if "error" in result:
-                return None, result["error"]
-            return result.get("result"), None
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as e:
-        return None, str(e)
+            return decode_rpc_reply(resp.read())
+    except (ValueError, OSError, http.client.HTTPException):
+        return None, "RPC request failed"
+
 
 def get_state_root(url, index, timeout=30):
     """Get state root for a specific block index."""
-    result, err = rpc_call(url, "getstateroot", [index], timeout)
-    if err:
-        return None, err
-    if result and "roothash" in result:
-        return result["roothash"], None
-    return None, f"unexpected response: {result}"
+    return checked_state_root(index, *rpc_call(url, "getstateroot", [index], timeout))
 
 def get_state_height(url, timeout=10):
     """Get current state root heights from local node."""
     result, err = rpc_call(url, "getstateheight", [], timeout)
-    if err:
-        return None, None, err
-    if result:
-        return result.get("localrootindex", 0), result.get("validatedrootindex", 0), None
-    return None, None, "empty response"
+    if (err is not None or not isinstance(result, dict) or type(result.get("localrootindex")) is not int
+            or not 0 <= result["localrootindex"] <= 0xFFFFFFFF):
+        return None, None, "local state height unavailable"
+    return result["localrootindex"], result.get("validatedrootindex"), None
 
 def get_block_count(url, timeout=10):
     """Get current block height."""
     result, err = rpc_call(url, "getblockcount", [], timeout)
-    if err:
-        return None, err
+    if err is not None or type(result) is not int or not 1 <= result <= 2**32:
+        return None, "block count unavailable"
     return result, None
 
 def fetch_reference_roots_batch(ref_url, start, end, workers=8):
@@ -94,16 +85,22 @@ def main():
     parser.add_argument("--local", default="http://127.0.0.1:10332", help="Local neo-rs RPC URL")
     parser.add_argument("--reference", default="http://seed1.neo.org:10332", help="Reference node RPC URL")
     parser.add_argument("--start", type=int, default=0, help="Start block index")
-    parser.add_argument("--end", type=int, default=50000, help="End block index (0 = follow sync)")
+    parser.add_argument("--end", type=int, default=50000, help="Inclusive end block index (0 = genesis)")
     parser.add_argument("--batch", type=int, default=500, help="Batch size for comparison")
     parser.add_argument("--poll-interval", type=int, default=5, help="Seconds between sync polls")
     parser.add_argument("--workers", type=int, default=8, help="Parallel workers for reference fetches")
     parser.add_argument("--output", default=None, help="Output file for results (JSON)")
     args = parser.parse_args()
+    if not 0 <= args.start <= args.end <= 0xFFFFFFFF:
+        parser.error("expected 0 <= start <= end <= 4294967295")
+    if args.batch <= 0 or args.workers <= 0 or args.poll_interval <= 0:
+        parser.error("batch, workers and poll interval must be positive")
 
-    print(f"=== Neo-RS State Root Validator ===")
-    print(f"Local:     {args.local}")
-    print(f"Reference: {args.reference}")
+    local_label = rpc_endpoint_label(args.local)
+    reference_label = rpc_endpoint_label(args.reference)
+    print("=== Neo-RS State Root Validator ===")
+    print(f"Local:     {local_label}")
+    print(f"Reference: {reference_label}")
     print(f"Range:     {args.start} - {args.end}")
     print(f"Batch:     {args.batch}")
     print()
@@ -113,7 +110,7 @@ def main():
     if err:
         print(f"ERROR: Cannot reach reference node: {err}")
         sys.exit(1)
-    print(f"Reference node at block {ref_count}")
+    print(f"Reference node at block {ref_count - 1}")
 
     # Track results
     total_compared = 0
@@ -133,9 +130,6 @@ def main():
             print(f"\r[{datetime.now().strftime('%H:%M:%S')}] Waiting for local node... ({err})", end="", flush=True)
             time.sleep(args.poll_interval)
             continue
-
-        if local_height is None:
-            local_height = 0
 
         # Determine comparison range
         compare_start = last_compared + 1
@@ -198,6 +192,8 @@ def main():
         if total_mismatched > 0:
             print(f"\n  WARNING: {total_mismatched} mismatches found so far!")
 
+    passed = not errors and total_matched == args.end - args.start + 1
+    result = "PASS" if passed else "FAIL"
     # Final summary
     elapsed = time.time() - start_time
     print(f"\n{'='*60}")
@@ -208,7 +204,7 @@ def main():
     print(f"Mismatched:       {total_mismatched}")
     print(f"Errors:           {len(errors)}")
     print(f"Time:             {elapsed:.1f}s ({total_compared/elapsed:.0f} blocks/s)" if elapsed > 0 else "")
-    print(f"Result:           {'PASS - 100% compatible' if total_mismatched == 0 else 'FAIL - divergences found'}")
+    print(f"Result:           {result}")
 
     if mismatches:
         print(f"\nFirst 10 mismatches:")
@@ -219,8 +215,8 @@ def main():
     if args.output:
         report = {
             "timestamp": datetime.now().isoformat(),
-            "local_url": args.local,
-            "reference_url": args.reference,
+            "local_url": local_label,
+            "reference_url": reference_label,
             "range": {"start": args.start, "end": last_compared},
             "total_compared": total_compared,
             "total_matched": total_matched,
@@ -229,13 +225,13 @@ def main():
             "elapsed_seconds": elapsed,
             "mismatches": mismatches,
             "error_details": errors[:100],
-            "result": "PASS" if total_mismatched == 0 else "FAIL"
+            "result": result
         }
         with safe_output_path(args.output).open("w") as f:
             json.dump(report, f, indent=2)
         print(f"\nReport written to {args.output}")
 
-    sys.exit(0 if total_mismatched == 0 else 1)
+    sys.exit(0 if passed else 1)
 
 if __name__ == "__main__":
     main()

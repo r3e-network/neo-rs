@@ -1,12 +1,7 @@
 #!/bin/bash
-# Run benchmarks with flamegraph profiling
+# Run the Criterion payload suite. Pass --profile-time=5 to sample under a profiler.
 
-set -e
+set -euo pipefail
+cd "$(dirname "$0")/../.."
 
-BENCH_DIR="target/criterion"
-
-echo "Running benchmarks with profiling..."
-cargo bench --bench block_processing -- --profile-time=5
-
-echo "Benchmark results in $BENCH_DIR"
-echo "Flamegraphs in $BENCH_DIR/*/profile/flamegraph.svg"
+cargo bench --locked -p neo-benches --bench payload_serialization -- "$@"
