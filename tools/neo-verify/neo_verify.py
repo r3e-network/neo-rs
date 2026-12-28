@@ -31,28 +31,26 @@ def main() -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_parity = sub.add_parser(
-        "parity",
-        help="Run official Neo C# v3.11.3 vs neo-rs differential oracle suite",
-    )
-    p_parity.add_argument("--suite", default="all")
-    p_parity.add_argument("--fuzz-count", type=int, default=5000)
-    p_parity.add_argument("--seed", type=int, default=20261216)
-    p_parity.add_argument("--release", action="store_true")
+    for command, description, count, seed in (
+        ("parity", "Compare Neo C# v3.11.6 and neo-rs", 5000, 20261216),
+        ("3way", "Compare Neo C# v3.11.6, neo-go v0.125.0 and neo-rs", 3000, 20261219),
+    ):
+        runner = sub.add_parser(command, help=description)
+        runner.add_argument("--suite", default="all")
+        runner.add_argument("--fuzz-count", type=int, default=count)
+        runner.add_argument("--seed", type=int, default=seed)
+        runner.add_argument("--release", action="store_true")
+        runner.add_argument("--rust-exe", type=Path)
+        runner.add_argument("--csharp-dll", type=Path)
+        runner.add_argument("--report", type=Path)
+        if command == "3way":
+            runner.add_argument("--go-exe", type=Path)
 
-    p_3way = sub.add_parser(
-        "3way",
-        help="Run 3-way Neo C# v3.11.3 vs neo-go v0.124.0 vs neo-rs differential runner",
-    )
-    p_3way.add_argument("--fuzz-count", type=int, default=3000)
-    p_3way.add_argument("--seed", type=int, default=20261219)
-    p_3way.add_argument("--release", action="store_true")
-
-    sub.add_parser(
-        "state-root",
-        help="Run StateRoot differential comparison helper (when fixtures are present)",
-    )
-    p_list = sub.add_parser("list", help="List available verification suites and status")
+    roots = sub.add_parser("state-root", help="Compare two JSON fixtures and write a Markdown report")
+    roots.add_argument("rust_roots", type=Path)
+    roots.add_argument("csharp_roots", type=Path)
+    roots.add_argument("report", type=Path)
+    p_list = sub.add_parser("list", help="Check for runner scripts, without checking client binaries")
     p_list.add_argument("--check", action="store_true")
 
     args = parser.parse_args()
@@ -70,38 +68,24 @@ def main() -> int:
             return 1
         return 0
 
-    if args.command == "parity":
-        cmd = [
-            sys.executable,
-            str(PARITY_SCRIPT),
-            "--suite",
-            args.suite,
-            "--fuzz-count",
-            str(args.fuzz_count),
-            "--seed",
-            str(args.seed),
-        ]
-        if args.release:
-            cmd.append("--release")
-        return _run(cmd)
-
-    if args.command == "3way":
-        cmd = [
-            sys.executable,
-            str(THREE_WAY_SCRIPT),
-            "--fuzz-count",
-            str(args.fuzz_count),
-            "--seed",
-            str(args.seed),
-        ]
-        if args.release:
-            cmd.append("--release")
-        return _run(cmd)
-
+    # Child runners work from the checkout. Keep relative paths meaningful
+    # to the caller, including paths that name a report yet to be created.
     if args.command == "state-root":
-        return _run([sys.executable, str(STATE_ROOT_SCRIPT)])
+        fixtures = (args.rust_roots, args.csharp_roots, args.report)
+        return _run([sys.executable, str(STATE_ROOT_SCRIPT), *(str(p.absolute()) for p in fixtures)])
 
-    return 2
+    script = PARITY_SCRIPT if args.command == "parity" else THREE_WAY_SCRIPT
+    cmd = [
+        sys.executable, str(script), "--suite", args.suite,
+        "--fuzz-count", str(args.fuzz_count), "--seed", str(args.seed),
+    ]
+    if args.release:
+        cmd.append("--release")
+    for key in ("rust-exe", "csharp-dll", "go-exe", "report"):
+        path = getattr(args, key.replace("-", "_"), None)
+        if path is not None:
+            cmd.extend((f"--{key}", str(path.absolute())))
+    return _run(cmd)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,12 @@ Specify an isolated profile with `--config` or `NEO_CONFIG` to override it.
 
 ## Compare chain data
 
+- [neo_verify.py](../tools/neo-verify/neo_verify.py) lists the available runner
+  scripts with `list --check`. Use `state-root RUST.json CSHARP.json DIFF.md`
+  for [offline root fixtures](../tools/state-root-diff/FULL-VERIFICATION-GUIDE.md).
+  The `parity` and `3way` commands require the
+  [client builds](../tools/parity-oracle/README.md). Select them with
+  `--rust-exe`, `--csharp-dll` and, for three clients, `--go-exe`.
 - [mainnet-full-validation.sh](mainnet-full-validation.sh) orchestrates imports,
   [sampled RPC checks](mainnet-full-verify.py) and campaign runs. For reference
   root archives use [download_reference_roots.py](download_reference_roots.py).

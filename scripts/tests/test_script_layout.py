@@ -136,3 +136,42 @@ class ScriptLayout(unittest.TestCase):
         prices = [int(value) for value in stream.getvalue().split(",") if value.strip()]
         self.assertEqual(len(prices), 256)
         self.assertEqual(prices[0x11], 8)
+
+    def test_unified_state_root_runner_requires_all_paths_and_preserves_working_directory(self):
+        runner = load("../tools/neo-verify/neo_verify.py")
+        compare = ROOT / "tools/state-root-diff/diff_state_roots.py"
+        paths = ["rust roots.json", "reference.json", "reports/diff.md"]
+        with patch.object(runner.subprocess, "call", return_value=1) as run, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(sys, "argv", ["neo-verify", "state-root"]):
+                with self.assertRaises(SystemExit) as status:
+                    runner.main()
+                self.assertEqual(status.exception.code, 2)
+                run.assert_not_called()
+            with patch.object(sys, "argv", ["neo-verify", "state-root", *paths]):
+                self.assertEqual(runner.main(), 1)
+                run.assert_called_once_with(
+                    [sys.executable, str(compare), *(str(Path(p).absolute()) for p in paths)], cwd=ROOT,
+                )
+
+    def test_unified_parity_runners_forward_the_selected_builds_and_report(self):
+        runner = load("../tools/neo-verify/neo_verify.py")
+        for command, script in (("parity", "run_parity_suite.py"), ("3way", "run_3way_check.py")):
+            options = {"--csharp-dll": "my oracle.dll", "--rust-exe": "rust", "--report": "out.json"}
+            if command == "3way":
+                options["--go-exe"] = "go"
+            args = ["neo-verify", command, "--suite", "syscalls", "--fuzz-count", "42", "--seed", "7", "--release"]
+            for name, value in options.items():
+                args.extend((name, value))
+            with self.subTest(command=command), patch.object(sys, "argv", args), \
+                    patch.object(runner.subprocess, "call", return_value=0) as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(runner.main(), 0)
+                call = run.call_args.args[0]
+                self.assertEqual(call[:2], [sys.executable, str(ROOT / "tools/parity-oracle" / script)])
+                self.assertIn("--release", call)
+                for option, value in options.items():
+                    self.assertEqual(call[call.index(option) + 1], str(Path(value).absolute()))
+                self.assertEqual(call[call.index("--suite") + 1], "syscalls")
+                self.assertEqual(call[call.index("--fuzz-count") + 1], "42")
+                self.assertEqual(call[call.index("--seed") + 1], "7")
