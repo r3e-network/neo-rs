@@ -868,6 +868,41 @@ fn deserialize_package_sha256<'de, D: serde::Deserializer<'de>>(
         .map_err(serde::de::Error::custom)
 }
 
+/// Inclusive first heights the receiver needs through an indexed checkpoint.
+/// These describe installation coverage, independent of live pruning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct RequiredHistory {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_from: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transactions_from: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_logs_from: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_reads_from: Option<u32>,
+}
+
+impl RequiredHistory {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            *self != Self::default(),
+            "fast_sync.require_history must specify at least one starting height"
+        );
+        for (name, value) in [
+            ("ledger_from", self.ledger_from),
+            ("transactions_from", self.transactions_from),
+            ("application_logs_from", self.application_logs_from),
+        ] {
+            anyhow::ensure!(
+                value != Some(0),
+                "fast_sync.require_history.{name} starts at block 1 or later"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// One-shot chain bootstrap from an NGD data package or custom package URL.
 ///
 /// When enabled, the node downloads either:
@@ -916,6 +951,8 @@ pub(crate) struct FastSyncSection {
     pub trusted_state_root: Option<String>,
     /// Trusted local v4 policy file, relative to the node's working directory.
     pub ncsp_policy: Option<PathBuf>,
+    /// Optional minimum continuous history for this receiver at installation.
+    pub require_history: Option<RequiredHistory>,
 }
 
 pub(crate) const DEFAULT_FAST_SYNC_CONNECTIONS: usize = 16;
@@ -935,12 +972,20 @@ impl Default for FastSyncSection {
             package_sha256: None,
             trusted_state_root: None,
             ncsp_policy: None,
+            require_history: None,
         }
     }
 }
 
 impl FastSyncSection {
     pub(crate) fn validate_package_pin(&self) -> anyhow::Result<()> {
+        if let Some(required) = &self.require_history {
+            required.validate()?;
+            anyhow::ensure!(
+                self.trust_indexes && self.package_sha256.is_some(),
+                "fast_sync.require_history requires explicit index trust and a pinned v4 package SHA-256"
+            );
+        }
         if let Some(policy) = &self.ncsp_policy {
             if policy.to_str().is_some_and(|name| name.trim().is_empty()) {
                 anyhow::bail!(

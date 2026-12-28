@@ -23,6 +23,8 @@ pub(super) struct Receiver {
     proof_required: Option<bool>,
     #[serde(skip)]
     pub(super) policy: Option<Policy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) require_history: Option<crate::config::RequiredHistory>,
     requirements: Requirements,
 }
 
@@ -125,6 +127,10 @@ pub(super) fn check(
     }
     // The caller already checked --expect-sha256 against the same file.
     config.fast_sync.package_sha256 = pin.or(pins.expect_sha256);
+    if let Some(needed) = config.fast_sync.require_history {
+        config.fast_sync.validate_package_pin()?;
+        needed.check_manifest(history)?;
+    }
     let policy = Policy::load(&config.fast_sync, Path::new(""))?;
     if let Some(local) = &policy {
         local.check_package(package)?;
@@ -144,6 +150,7 @@ pub(super) fn check(
             root_authority: policy.as_ref().map(|p| p.root_authority),
             proof_required: policy.as_ref().map(Policy::proof_required),
             policy,
+            require_history: config.fast_sync.require_history,
             requirements,
         }),
     ))

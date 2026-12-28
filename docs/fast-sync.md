@@ -166,6 +166,9 @@ Neither check establishes receipt history.
 Generate a profile only if this instance has none. Check paths, network,
 retention and tracker options against the source before importing.
 `--show-role` previews effective settings. It cannot verify history coverage.
+The commands below assume no extra receiver policy. For [required history](#require-history-at-installation),
+keep index trust and the approved file pin in the profile for all steps,
+including configuration checks and later starts.
 
 ```bash
 neo-node init --role exchange --output ./exchange.toml
@@ -220,9 +223,9 @@ neo-node --network mainnet --config ./exchange.toml \
 
 ### Pin the approved v4 file
 
-On an ordinary node command without a policy, `--ncsp-package-sha256 HEX`
-is optional for a local import or an explicit v4 download. Cold staging and
-policy-based imports require a pin.
+The file pin is optional for ordinary local imports and explicit v4 downloads.
+Cold staging, a local policy and [required history](#require-history-at-installation)
+each require a pin.
 To keep checking the recorded source on restart,
 set `trust_indexes = true` and `package_sha256 = "…"` in `[fast_sync]`.
 Replace the ellipsis with exactly 64 hex digits, without `0x` or spaces.
@@ -241,6 +244,46 @@ network restored from a local file. The original file need not stay on disk.
 | CLI pin conflicts with the profile | Check the service arguments and profile together. Neither value takes precedence. |
 | Package SHA-256 does not match the required file | Compare the reviewed `package_sha256` with the actual package. Recompression can change it while preserving the logical `snapshot_id`. |
 | Installed SHA-256 is missing or mismatched | Check the network, working directory, data path and original inspection report. Use fresh stores to install a different checkpoint. |
+
+### Require history at installation
+
+Use `[fast_sync.require_history]` on a v4 **receiver** to reject a package
+that starts too late for your workload. Each requested range includes its
+first height and runs through the original snapshot height `H`. Earlier
+coverage is acceptable. Omit the table to keep the normal role checks.
+
+For example, suppose `H = 120000`, `compact_through = 100000` and
+ApplicationLogs retains 10,000 blocks. Put this table after all ordinary
+`[fast_sync]` settings. Keep only the ranges you need.
+
+```toml
+[fast_sync.require_history]
+ledger_from = 90000
+transactions_from = 100001
+application_logs_from = 110001
+# state_reads_from = 115001  # Enable only with persistent StateReads.
+```
+
+| Optional start | Required coverage through `H` |
+| --- | --- |
+| `ledger_from` | Continuous block headers and transaction references. Compact blocks can count. |
+| `transactions_from` | Full, noncompact transaction records. The start must be strictly after `compact_through` if present. This check does not replay transactions. |
+| `application_logs_from` | Enable local ApplicationLogs. The earliest checkable start is the later of the first block after the compact cutoff and the first retained non-genesis block. In this example `110000` is too early. |
+| `state_reads_from` | Enable persistent StateReads. The final uninterrupted run in `history.state_reads.coverage` must start at or before the requested height. Earlier disconnected intervals cannot fill gaps. |
+
+Set at least one field. All are unsigned 32-bit heights at most `H`.
+Only `state_reads_from` accepts zero. Supply `trust_indexes = true` and
+`package_sha256` under `[fast_sync]` or use the equivalent import flags.
+For [offline inspection](NCSP_INDEX_PROOFS.md#check-a-receiving-role),
+use `--trust-ncsp-indexes --expect-sha256 HEX` if the profile omits both.
+Inspection checks package coverage against the request. The importer checks
+the transaction and log records against the restored blocks.
+
+Restarts check the original installation receipt, even after the node advances.
+For example, an older receipt missing `application_logs.verified_from`
+cannot satisfy `application_logs_from`. These requirements do not extend
+retention or guarantee complete token transfer history. Check current plugin
+settings and representative queries before switching traffic.
 
 ### Stage a cold replacement
 
@@ -338,7 +381,9 @@ The following Bash example continues the exchange setup with an
 independently obtained `operator.pub`. Use RPC display order with `0x` for
 block and root hashes. Use 64 hexadecimal digits without a prefix for SHA-256.
 Create a new local policy in an administrator-controlled directory.
-Keep the downloaded archive outside that directory.
+Keep the downloaded archive outside that directory. Use a receiver profile
+without an existing `ncsp_policy` and omit `--ncsp-policy` when generating
+a new policy.
 
 ```bash
 set -euo pipefail
@@ -347,6 +392,7 @@ export NEO_NCSP_STATE_ROOT_RPC="${RPC_A:?},${RPC_B:?}"
 target=(--network mainnet --role exchange --config ./exchange.toml)
 root="${HEIGHT:?}:${STATE_ROOT:?}"
 neo-node ncsp inspect --package ./exchange.ncsp "${target[@]}" \
+  --trust-ncsp-indexes \
   --trusted-state-root "$root" --expect-block-hash "${BLOCK_HASH:?}" \
   --expect-sha256 "${PACKAGE_SHA256:?}" \
   --expect-index "application_logs=${LOGS_SHA256:?}" \
@@ -533,7 +579,8 @@ usable package for the local height, that request fails.
 | `--export-ncsp PATH` | Write v3 by default. See [single-store and two-store commands](ncsp-v3.md#operator-commands). |
 | `--export-ncsp-indexes` | With `--export-ncsp PATH`, export the source tip and enabled indexes as v4. |
 | `[fast_sync] trust_indexes` / `--trust-ncsp-indexes` | Require operator-signed v4 during local import or fast sync. Default `false`. |
-| `[fast_sync] package_sha256` / `--ncsp-package-sha256` | Optional [exact v4 file pin](#pin-the-approved-v4-file). Requires explicit index trust. |
+| `[fast_sync] package_sha256` / `--ncsp-package-sha256` | [Exact v4 file pin](#pin-the-approved-v4-file). Requires explicit index trust. |
+| `[fast_sync.require_history]` | Optional [minimum history through the installed checkpoint](#require-history-at-installation). Requires index trust and the file pin. |
 | `[fast_sync] trusted_state_root` / `--trusted-state-root` | Additional tip pin in `HEIGHT:ROOT` form. |
 | `NEO_NCSP_ML_DSA_PUBKEY` | Public key in hex. Optional override for v3, mandatory explicit pin for v4. The v2 exception requires the published key. |
 | `NEO_NCSP_STATE_ROOT_RPC` | Independent RPC endpoints for the tip and any required cutoff evidence. |

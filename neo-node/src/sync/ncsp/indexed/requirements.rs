@@ -121,6 +121,9 @@ impl Requirements {
         } else {
             None
         };
+        if let Some(needed) = config.fast_sync.require_history {
+            needed.check_services(indexes.logs.is_some(), state_reads.is_some())?;
+        }
         Ok(Self {
             full_state: config
                 .state_service_settings(settings)?

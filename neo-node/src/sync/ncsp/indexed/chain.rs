@@ -16,6 +16,31 @@ use neo_system::state_service::commit_handlers::{
     read_state_root_record, read_validated_state_root_record,
 };
 
+/// First non-genesis height at which the importer will check every receipt.
+/// Keep preflight and actual ledger validation on this same boundary.
+pub(super) fn first_log_height(h: &SnapshotHistory) -> Result<u32> {
+    let logs = h
+        .application_logs
+        .as_ref()
+        .context("missing NCSP logs policy")?;
+    let first = h
+        .compact_through
+        .unwrap_or(0)
+        .checked_add(1)
+        .context("no height after compact cutoff")?;
+    ensure!(
+        first <= h.height,
+        "cannot label an unexecuted tip as an indexed log"
+    );
+    let retained = match logs.retention_blocks {
+        Some(n) => h
+            .height
+            .saturating_sub(n.checked_sub(1).context("zero NCSP logs retention")?),
+        None => 1,
+    };
+    Ok(first.max(retained))
+}
+
 pub(super) struct Tip {
     pub hash: UInt256,
     pub transactions: Vec<UInt256>,
@@ -107,30 +132,7 @@ pub(super) fn check(
     crate::sync::ncsp::oracle::required_window_start(cache.data_cache(), h.ledger_from)?;
 
     let receipts = logs.map(|l| l.store().try_snapshot()).transpose()?;
-    let logs_from = if receipts.is_some() {
-        let policy = h
-            .application_logs
-            .as_ref()
-            .context("missing NCSP logs policy")?;
-        let first = h
-            .compact_through
-            .unwrap_or(0)
-            .checked_add(1)
-            .context("no height after compact cutoff")?;
-        ensure!(
-            first <= tip,
-            "cannot label an unexecuted tip as an indexed log"
-        );
-        Some(
-            first.max(
-                policy
-                    .retention_blocks
-                    .map_or(1, |n| tip.saturating_sub(n - 1)),
-            ),
-        )
-    } else {
-        None
-    };
+    let logs_from = receipts.as_ref().map(|_| first_log_height(h)).transpose()?;
     let mut previous: Option<neo_protocol::payloads::Header> = None;
     let mut signer = None;
     let mut transactions = Vec::new();

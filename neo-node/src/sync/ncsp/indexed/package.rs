@@ -87,6 +87,7 @@ impl Package {
     pub(super) fn preflight_indexes(
         &mut self,
         settings: &ProtocolSettings,
+        required: Option<crate::config::RequiredHistory>,
     ) -> Result<BTreeMap<SnapshotIndex, SnapshotIndexDigest>> {
         use crate::sync::ncsp::state_snapshot::bootstrap::read_compressed_frame;
         use std::io::BufRead;
@@ -115,6 +116,9 @@ impl Package {
             .finish_indexes(&mut history)?
             .finish(&self.manifest, counts)?
             .index_digests();
+        if let Some(needed) = required {
+            needed.check_reads(&history)?;
+        }
         self.rewind_after_preflight()?;
         Ok(indexes)
     }
@@ -270,6 +274,9 @@ pub(in crate::sync::ncsp) fn inspect(
         audit.digests.stream_state(path)?;
     }
     let (history, contents) = package.decode(audit)?;
+    if let Some(needed) = receiver.as_ref().and_then(|r| r.require_history) {
+        needed.check_reads(&history)?;
+    }
     if let Some(policy) = receiver.as_ref().and_then(|r| r.policy.as_ref()) {
         policy.check_indexes(&contents.index_digests())?;
     }
@@ -325,7 +332,7 @@ mod tests {
             || Package::open(&path, &path.with_extension("ncsp.sig"), key.public_key()).unwrap();
         let mut package = open();
         let (_, full) = package.preflight(settings, None).unwrap();
-        let indexes = package.preflight_indexes(settings).unwrap();
+        let indexes = package.preflight_indexes(settings, None).unwrap();
         assert_eq!(indexes.len(), 3);
         assert_eq!(indexes, full.index_digests());
         // Both preflights rewind the same handle. The restore must still see
@@ -338,14 +345,14 @@ mod tests {
 
         let mut changed = open();
         changed.digest[0] ^= 1;
-        let error = changed.preflight_indexes(settings).unwrap_err();
+        let error = changed.preflight_indexes(settings, None).unwrap_err();
         assert!(
             error.to_string().contains("changed during verification"),
             "{error:#}"
         );
         let mut incomplete = open();
         incomplete.counts[Section::Reads.index()] += 1;
-        let error = incomplete.preflight_indexes(settings).unwrap_err();
+        let error = incomplete.preflight_indexes(settings, None).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -354,7 +361,9 @@ mod tests {
         );
         let mut different_header = open();
         different_header.counts[Section::Chain.index()] += 1;
-        let error = different_header.preflight_indexes(settings).unwrap_err();
+        let error = different_header
+            .preflight_indexes(settings, None)
+            .unwrap_err();
         assert!(error.to_string().contains("header changed"), "{error:#}");
         for system in [source, unused] {
             system.shutdown().await.unwrap();

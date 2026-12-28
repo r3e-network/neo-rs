@@ -139,6 +139,7 @@ impl Requirement {
         package: &mut Package,
         settings: &ProtocolSettings,
         policy: &Policy,
+        required_history: Option<crate::config::RequiredHistory>,
     ) -> Result<SnapshotProof> {
         let count = if let Some(path) = &self.proof {
             check_file(path)?;
@@ -168,6 +169,9 @@ impl Requirement {
                 );
         }
         let (history, contents) = package.preflight(settings, count.map(|_| stream.as_path()))?;
+        if let Some(needed) = required_history {
+            needed.check_reads(&history)?;
+        }
         policy.check_indexes(&contents.index_digests())?;
         let state = contents.contract_state.clone();
         if let (Some(n), Some(limit)) = (count, self.rows_per_shard) {

@@ -48,13 +48,13 @@ pub(super) async fn consensus(
     reject(check, "requires --wallet").await?;
     ensure!(!storage.try_exists()?);
 
-    let stage = |pin: &str, policy_path: Option<&Path>| {
+    let stage_in = |work: &Path, pin: &str, policy_path: Option<&Path>| {
         let mut cmd = isolated_command();
-        cmd.current_dir(&dir)
+        cmd.current_dir(work)
             .args(["ncsp", "stage", "--package"])
             .arg(package)
             .args(["--role", "consensus", "--config", "node.toml", "--storage"])
-            .arg(&storage)
+            .arg(work.join("staged"))
             .args(["--ncsp-package-sha256", pin]);
         if let Some(policy_path) = policy_path {
             cmd.args([
@@ -71,6 +71,7 @@ pub(super) async fn consensus(
         set_reference(&mut cmd, net, public);
         cmd
     };
+    let stage = |pin: &str, policy_path: Option<&Path>| stage_in(&dir, pin, policy_path);
 
     // The CLI and the policy agree on the wrong pin. Only checking the
     // signed package bytes can detect the discrepancy.
@@ -92,6 +93,33 @@ pub(super) async fn consensus(
         !storage.try_exists()?,
         "bad file pin created a staging directory"
     );
+
+    // Keep the actual private chain and signed archive. The archive includes
+    // receipts, but this consensus receiver does not mount ApplicationLogs.
+    ensure!(history.application_logs.is_some());
+    let next = history.height.checked_add(1).context("no next block")?;
+    let base = std::str::from_utf8(&profile)?;
+    for (field, from) in [
+        ("transactions_from", next),
+        ("application_logs_from", history.height),
+    ] {
+        let case = tempfile::tempdir_in(net.root.path())?;
+        let work = case.path();
+        fs::write(
+            work.join("node.toml"),
+            format!(
+                "{base}\n[fast_sync.require_history]\n{field}={from}\n\
+                 [application_logs]\nenabled=false\n"
+            ),
+        )?;
+        reject(stage_in(work, pin, Some(policy)), field).await?;
+        for name in ["staged", "data"] {
+            ensure!(
+                !work.join(name).try_exists()?,
+                "{field} rejection created {name}"
+            );
+        }
+    }
 
     // Simulate a separate live process holding the target, before the
     // competing restore has even opened MDBX. The file stays on disk.

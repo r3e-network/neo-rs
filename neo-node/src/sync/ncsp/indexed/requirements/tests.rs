@@ -334,3 +334,114 @@ async fn indexed_plugins_export_skips_only_other_network_legacy_indexes() {
     source.shutdown().await.unwrap();
     target.shutdown().await.unwrap();
 }
+
+#[test]
+fn required_history_distinguishes_compact_logs_and_continuous_read_ranges() {
+    use crate::config::RequiredHistory;
+    use neo_system::{snapshot_history::ReadHistory, state_reads::StateReadsSnapshotCoverage};
+    let mut h = history();
+    h.full_state = false;
+    h.ledger_from = 3;
+    h.compact_through = Some(5);
+    let logs = h.application_logs.as_mut().unwrap();
+    logs.retention_blocks = Some(4);
+    logs.verified_from = Some(7);
+    h.state_reads = Some(ReadHistory {
+        persistent: true,
+        retention_blocks: None,
+        coverage: Some(StateReadsSnapshotCoverage {
+            continuous_from: 8,
+            covered_blocks: 10,
+            ranges: 2,
+        }),
+    });
+    let req = RequiredHistory {
+        ledger_from: Some(3),
+        transactions_from: Some(6),
+        application_logs_from: Some(7),
+        state_reads_from: Some(8),
+    };
+    req.check_services(true, true).unwrap();
+    req.check_manifest(&h).unwrap();
+    req.check_installed(&h).unwrap();
+    for (name, first) in [
+        ("ledger_from", 3),
+        ("transactions_from", 6),
+        ("application_logs_from", 7),
+        ("state_reads_from", 8),
+    ] {
+        for start in [
+            first - 1,
+            first,
+            first + 1,
+            h.height,
+            h.height + 1,
+            u32::MAX,
+        ] {
+            let one: RequiredHistory = serde_json::from_value(json!({(name):start})).unwrap();
+            let result = one.check_installed(&h);
+            assert_eq!(
+                result.is_ok(),
+                (first..=h.height).contains(&start),
+                "{name} {start}: {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(error.to_string().contains(name));
+            }
+        }
+    }
+    assert!(req.check_services(false, true).is_err());
+    assert!(req.check_services(true, false).is_err());
+    h.state_reads.as_mut().unwrap().coverage = None;
+    req.check_manifest(&h).unwrap();
+    assert!(req.check_installed(&h).is_err());
+    let logs_only = RequiredHistory {
+        application_logs_from: Some(7),
+        ..Default::default()
+    };
+    h.application_logs.as_mut().unwrap().verified_from = None;
+    assert!(logs_only.check_installed(&h).is_err());
+    h.application_logs.as_mut().unwrap().verified_from = Some(8);
+    assert!(logs_only.check_installed(&h).is_err());
+    h.compact_through = Some(10);
+    assert!(logs_only.check_manifest(&h).is_err());
+    h.height = u32::MAX;
+    h.compact_through = Some(u32::MAX);
+    assert!(req.check_manifest(&h).is_err());
+}
+
+#[test]
+fn required_history_needs_pins_and_explicitly_enabled_local_services() {
+    use crate::config::FastSyncSection;
+    let digest = "ab".repeat(32);
+    let profile = format!("trust_indexes=true\npackage_sha256='{digest}'\n[require_history]\n");
+    let parse = |value: &str| toml::from_str::<FastSyncSection>(value).unwrap();
+    for bad in [
+        "",
+        "ledger_from=0",
+        "transactions_from=0",
+        "application_logs_from=0",
+    ] {
+        assert!(
+            parse(&format!("{profile}{bad}"))
+                .validate_package_pin()
+                .is_err()
+        );
+    }
+    for bad in [
+        "ledger_from=-1",
+        "transactions_from=4294967296",
+        "application_log_from=1",
+    ] {
+        assert!(toml::from_str::<FastSyncSection>(&format!("{profile}{bad}")).is_err());
+    }
+    let mut valid = parse(&format!("{profile}state_reads_from=0"));
+    valid.validate_package_pin().unwrap();
+    valid.package_sha256 = None;
+    assert!(valid.validate_package_pin().is_err());
+    let partial = format!("[fast_sync]\n{profile}application_logs_from=1")
+        .replace("[require_history]", "[fast_sync.require_history]");
+    requirements(NodeRole::Exchange, &partial).unwrap();
+    let err = requirements(NodeRole::Consensus, &format!("{CHAIN_ONLY}\n{partial}")).unwrap_err();
+    assert!(err.to_string().contains("application_logs_from"), "{err:#}");
+}

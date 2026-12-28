@@ -130,7 +130,7 @@ auto_start = false
 # enabled = false
 # encryption_mode = "ml_kem_768"
 
-# Optional pre-P2P fast sync bootstrap (`NCSP v1/v2/v3` and NGD `.acc` packages).
+# Optional pre-P2P fast sync bootstrap (NCSP and NGD `.acc` packages).
 # A fresh MainNet node downloads the signed NCSP v2 catalog; a fresh TestNet node
 # downloads the NGD catalog. Set source_url or url to keep using NGD packages.
 [fast_sync]
@@ -155,6 +155,15 @@ keep_package = false
 # trusted_state_root = "<height>:0x<64 hex digits in RPC order>"
 # ncsp_policy = "policies/approved.json"
 # Keep these settings and the policy file to check installed evidence at startup.
+#
+# Optional v4 receiver requirements. Under [fast_sync] these dotted keys form
+# [fast_sync.require_history]. Set one or more with index trust and a file pin.
+# Starts are inclusive through the original checkpoint. Live retention is separate.
+# Example for height 120000, compact through 100000 and 10000 retained log blocks.
+# require_history.ledger_from = 90000
+# require_history.transactions_from = 100001
+# require_history.application_logs_from = 110001 # Requires ApplicationLogs.
+# require_history.state_reads_from = 115001 # Requires persistent StateReads.
 
 [telemetry.metrics]
 enabled = false

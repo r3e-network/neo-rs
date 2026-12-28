@@ -54,8 +54,9 @@ exit status before consuming any redirected output.
 To check the exact file too, append `--expect-sha256 HEX` with its approved
 64 hex digits. The inspector checks this digest after verifying the signature
 and before staging any state rows. This works without a receiving profile.
-If you supply one, `target.package_pin_checked` separately indicates a matched
-`fast_sync.package_sha256` in the profile. Both pins must match when provided.
+With a receiver, `target.package_pin_checked` reports a matched file pin
+from `--expect-sha256` or `[fast_sync] package_sha256`. Both pins must match
+the file when supplied together.
 
 The command opens no node database and needs no RPC. Its JSON schema is
 `neo-rs.ncsp.inspect.v1`. Check `genesis`, `history.network`, `history.height`,
@@ -116,13 +117,15 @@ The v4 package format, section digests and guest programs are unchanged.
 Run in the receiver's working directory so legacy plugin discovery agrees
 with startup. Use a trusted local profile. The inspector reads only
 configuration and signed public data. It does not open the target databases,
-unlock an identity, contact peers or start an RPC server. Set `HEIGHT` to
-the checkpoint height and `STATE_ROOT` to the `0x`-prefixed RPC hash at
-that height from an [independently verified source](#verify-independently).
+unlock an identity, contact peers or start an RPC server. Set `PACKAGE_SHA256`
+to the approved file digest, `HEIGHT` to the checkpoint height and `STATE_ROOT`
+to the `0x`-prefixed RPC hash at that height from an
+[independently verified source](#verify-independently).
 
 ```bash
 neo-node ncsp inspect --package ./checkpoint.ncsp \
   --role exchange --network mainnet --config ./exchange.toml \
+  --trust-ncsp-indexes --expect-sha256 "${PACKAGE_SHA256:?}" \
   --trusted-state-root "$HEIGHT:$STATE_ROOT" > ./receiver.json
 ```
 
@@ -131,6 +134,14 @@ For a private committee, pass its TOML and omit the built-in network name.
 `--state-root-full-state` adds the historical trie requirement.
 Without explicit target selectors, `NEO_ROLE`, `NEO_CONFIG` and `NEO_NETWORK`
 do not select a recipient. The ordinary report omits `target`.
+
+The example also works with [minimum history requirements](fast-sync.md#require-history-at-installation)
+in `exchange.toml`. Supply index trust and a file pin via the profile or
+the flags shown. Use `--ncsp-package-sha256` in place of `--expect-sha256`
+when installing. To check an existing policy, add `--ncsp-policy ./approved.json`
+or set `[fast_sync] ncsp_policy`. Inspection checks the package against the
+policy without running the proof verifier. `--write-checkpoint-policy` cannot
+be used with an existing policy from either source.
 
 An incompatible recipient fails before publication of any requested proof
 input. `target.package_compatible=true` covers network magic, genesis,
@@ -144,8 +155,15 @@ heights across all recorded intervals, including genesis when recorded.
 `ranges` is the number of disjoint intervals. When StateReads is present,
 the last recorded interval must reach the checkpoint.
 
-The inspector and importer compare the same full-state, retention and
-tracking requirements. An in-memory receiver loses its data on exit.
+The inspector and importer share the full-state, retention and tracking
+requirements. When configured, `target.require_history` lists the requested
+starts. The inspector compares them against the package's ledger and compact
+boundaries, log retention and recorded StateReads ranges.
+Only installation checks transaction and receipt continuity block by block
+in the restored stores. A successful preflight cannot establish live query
+coverage or prove historical execution.
+
+An in-memory receiver loses its data on exit.
 Review `target.in_memory` before planning a one-shot restore. A standalone
 TOML file with no role, no built-in network and only a storage path still
 uses memory. Use `--backend mdbx` with a configured storage directory for a

@@ -7,7 +7,7 @@ mod sp1;
 mod tests;
 
 use super::{VERSION, format::Manifest, package::Package};
-use crate::config::{FastSyncSection, NodeConfig};
+use crate::config::{FastSyncSection, NodeConfig, RequiredHistory};
 use crate::sync::ncsp::resolve_trusted_state_root;
 use anyhow::{Context, Result, ensure};
 use neo_cryptography::Hex;
@@ -91,6 +91,9 @@ fn hash(value: &str) -> bool {
 }
 
 pub(crate) fn check_local_policy(config: &NodeConfig, work_dir: &Path) -> Result<()> {
+    if config.fast_sync.require_history.is_some() {
+        super::Requirements::from_config(config, &config.protocol_settings())?;
+    }
     if let Some(policy) = Policy::load(&config.fast_sync, work_dir)? {
         policy.check_chain(&config.protocol_settings())?;
     }
@@ -211,16 +214,28 @@ impl Policy {
     /// Run any requested proof over a local decode before prepare_import.
     /// Both passes read the same file handle and measure the signed bytes.
     pub(super) fn verify(
-        &self,
+        policy: Option<&Self>,
         package: &mut Package,
         settings: &ProtocolSettings,
+        history: Option<RequiredHistory>,
     ) -> Result<Option<SnapshotProof>> {
-        self.check_package(package)?;
-        if let Some(required) = &self.sp1 {
-            return required.verify(package, settings, self).map(Some);
+        if let Some(policy) = policy {
+            policy.check_package(package)?;
+            if let Some(required) = &policy.sp1 {
+                return required
+                    .verify(package, settings, policy, history)
+                    .map(Some);
+            }
         }
-        if !self.expected_indexes.is_empty() {
-            self.check_indexes(&package.preflight_indexes(settings)?)?;
+        // A read-coverage requirement and any digest pins share one pass,
+        // including on the default, witnessed path without a policy file.
+        if policy.is_some_and(|p| !p.expected_indexes.is_empty())
+            || history.is_some_and(|h| h.state_reads_from.is_some())
+        {
+            let indexes = package.preflight_indexes(settings, history)?;
+            if let Some(policy) = policy {
+                policy.check_indexes(&indexes)?;
+            }
         }
         Ok(None)
     }
@@ -263,6 +278,9 @@ pub(in crate::sync) fn check_installed_policy(
     chain: &ProtocolSettings,
     history: &SnapshotHistory,
 ) -> Result<()> {
+    if let Some(needed) = settings.require_history {
+        needed.check_installed(history)?;
+    }
     let Some(policy) = Policy::load(settings, Path::new(""))? else {
         return Ok(());
     };

@@ -1,5 +1,5 @@
 use super::{format::Section, package::Package, policy::Policy, *};
-use crate::config::{FastSyncSection, NodeConfig};
+use crate::config::{FastSyncSection, NodeConfig, RequiredHistory};
 use crate::sync::ncsp::{
     ImportNcspSummary, detached_signature,
     external_roots::{ExternalTipAnchor, fetch_matching_anchors, fetch_policy_anchors},
@@ -59,6 +59,9 @@ pub(in crate::sync) fn import_with_key(
     let started = Instant::now();
     require_empty_ledger(system)?;
     let target = Stores::attached(system)?;
+    if let Some(needed) = settings.require_history {
+        needed.check_services(target.logs.is_some(), target.reads.is_some())?;
+    }
     let trusted_root = match settings.trusted_state_root.as_deref() {
         Some(root) => resolve_trusted_state_root(None, Some(root))?,
         None => trusted_state_root_from_env()?,
@@ -95,6 +98,7 @@ pub(crate) struct CheckedImport {
     package: Package,
     anchors: Vec<ExternalTipAnchor>,
     evidence: Option<Evidence>,
+    require_history: Option<RequiredHistory>,
 }
 
 impl CheckedImport {
@@ -133,7 +137,14 @@ impl CheckedImport {
     }
 
     fn apply(self, system: &Arc<NeoSystem>, target: &Stores) -> Result<(SnapshotHistory, bool)> {
-        restore(system, target, self.package, &self.anchors, self.evidence)
+        restore(
+            system,
+            target,
+            self.package,
+            &self.anchors,
+            self.evidence,
+            self.require_history,
+        )
     }
 
     fn verify(
@@ -175,16 +186,26 @@ impl CheckedImport {
             );
         }
         check_target(h)?;
+        if let Some(needed) = settings.require_history {
+            needed.check_manifest(h)?;
+        }
         let expected = EpochRootAnchor {
             height: h.height,
             root_hash,
             witness: None,
         };
         let height = h.height;
-        let (anchors, evidence) = if let Some(policy) = policy {
-            let mut stage = Instant::now();
-            let proof = policy.verify(&mut package, protocol)?;
+        let mut stage = Instant::now();
+        let proof = Policy::verify(
+            policy.as_ref(),
+            &mut package,
+            protocol,
+            settings.require_history,
+        )?;
+        if policy.is_some() || settings.require_history.is_some() {
             crate::sync::ncsp::finish_stage(&mut stage, "indexed_policy");
+        }
+        let (anchors, evidence) = if let Some(policy) = policy {
             let (anchors, rpc_origins) =
                 fetch_policy_anchors(&expected, hash, policy.root_authority, protocol.network)?;
             (
@@ -204,6 +225,7 @@ impl CheckedImport {
             package,
             anchors,
             evidence,
+            require_history: settings.require_history,
         })
     }
 }
@@ -220,6 +242,7 @@ fn restore(
     mut package: Package,
     anchors: &[ExternalTipAnchor],
     evidence: Option<Evidence>,
+    require_history: Option<RequiredHistory>,
 ) -> Result<(SnapshotHistory, bool)> {
     let result = (|| {
         prepare_import(system, true)?;
@@ -350,6 +373,9 @@ fn restore(
             .map_err(anyhow::Error::msg)?;
         flush_indexes(system)?;
         target.reload(&tip, &mut history)?;
+        if let Some(needed) = require_history {
+            needed.check_installed(&history)?;
+        }
         crate::sync::ncsp::history::publish(system, &history)?;
         Ok((history, tip_witness_verified))
     })();

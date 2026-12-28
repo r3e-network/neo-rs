@@ -106,7 +106,14 @@ async fn unsigned_checkpoint_rederives_progress_from_the_latest_verified_older_r
             rpc_origins: 2,
             proof: None,
         };
-        let result = restore(&target, &chain_only(&target), package, &[], Some(evidence));
+        let result = restore(
+            &target,
+            &chain_only(&target),
+            package,
+            &[],
+            Some(evidence),
+            None,
+        );
         if case != "valid" {
             let error = result.expect_err(case);
             assert!(
@@ -186,6 +193,7 @@ async fn unreferenced_retained_transaction_fails_export_and_restore() {
         &Stores::attached(&target).unwrap(),
         package,
         &[],
+        None,
         None,
     );
     assert!(

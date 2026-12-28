@@ -6,6 +6,7 @@ mod chain;
 mod commitment;
 mod export;
 mod format;
+mod history_requirements;
 mod import;
 mod package;
 mod policy;
