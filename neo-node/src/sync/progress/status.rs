@@ -65,34 +65,137 @@ fn load(dir: &Path) -> Result<ProgressEvent> {
     Ok(progress)
 }
 
-/// Read the last sample without opening a database, RPC or wallet.
-pub(crate) fn read_status(dir: &Path, json: bool) -> Result<()> {
-    let mut event = load(dir)?;
-    let age = neo_primitives::time_provider::unix_secs().checked_sub(event.updated_at_unix);
-    let stale = age.is_none_or(|s| s > STALE_AFTER);
-    if stale {
-        event.rate_per_second = None;
-        event.eta_seconds = None;
+#[derive(Serialize)]
+struct Report {
+    #[serde(flatten)]
+    event: ProgressEvent,
+    stale: bool,
+    sample_age_seconds: Option<u64>,
+}
+
+impl Report {
+    fn new(mut event: ProgressEvent, now: u64) -> Self {
+        let age = now.checked_sub(event.updated_at_unix);
+        let stale = age.is_none_or(|s| s > STALE_AFTER);
+        if stale {
+            event.rate_per_second = None;
+            event.eta_seconds = None;
+        }
+        Self {
+            event,
+            stale,
+            sample_age_seconds: age,
+        }
     }
-    if json {
-        let mut report = serde_json::to_value(&event)?;
-        report["stale"] = serde_json::json!(stale);
-        report["sample_age_seconds"] = serde_json::json!(age);
-        println!("{report}");
-    } else {
-        let last = if stale {
-            "Last sample (stale)"
+
+    fn changed(&self, previous: &Self) -> bool {
+        // A phase transition or height can arrive in the same clock second.
+        // Advancing the reader clock alone is not a new observation.
+        self.stale != previous.stale || self.event != previous.event
+    }
+
+    fn line(&self, json: bool) -> Result<String> {
+        if json {
+            Ok(serde_json::to_string(self)?)
         } else {
-            "Last sample"
-        };
-        println!("{last}  {event}");
+            let last = if self.stale {
+                "Last sample (stale)"
+            } else {
+                "Last sample"
+            };
+            Ok(format!("{last}  {}", self.event))
+        }
     }
-    Ok(())
+}
+
+/// Read only the local sample. A watcher never opens a database, RPC or wallet
+/// and does not stop on task completion because P2P can follow an import.
+pub(crate) fn read_status(dir: &Path, json: bool, follow: bool) -> Result<()> {
+    use std::io::{ErrorKind, Write};
+    let mut previous: Option<Report> = None;
+    let mut waiting = false;
+    let mut out = std::io::stdout().lock();
+    loop {
+        let event = match load(dir) {
+            Ok(event) => event,
+            Err(error)
+                if follow
+                    && previous.is_none()
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == ErrorKind::NotFound)
+                    && dir.is_dir() =>
+            {
+                if !waiting {
+                    eprintln!("Waiting for the first sync sample in {}", dir.display());
+                    waiting = true;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let report = Report::new(event, neo_primitives::time_provider::unix_secs());
+        if previous.as_ref().is_none_or(|last| report.changed(last)) {
+            let line = report.line(json)?;
+            if let Err(error) = writeln!(out, "{line}").and_then(|_| out.flush()) {
+                if error.kind() == ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(error.into());
+            }
+            previous = Some(report);
+        }
+        if !follow {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_reports_new_samples_in_the_same_second_and_staleness_once() {
+        let mut live = Live::new(123, Instant::now());
+        live.set(
+            Instant::now(),
+            Phase::Downloading,
+            Some(Unit::Bytes),
+            50,
+            Some(100),
+        );
+        let mut sample = live.sample(Instant::now());
+        sample.updated_at_unix = 100;
+        sample.rate_per_second = Some(2.0);
+        sample.eta_seconds = Some(25);
+        let first = Report::new(sample.clone(), 100);
+        let limit = Report::new(sample.clone(), 130);
+        assert!(!limit.changed(&first));
+        assert!(!limit.stale);
+        let value: serde_json::Value = serde_json::from_str(&limit.line(true).unwrap()).unwrap();
+        assert_eq!(value["schema"], SCHEMA);
+        assert_eq!(value["sample_age_seconds"], 30);
+        assert_eq!(value["eta_seconds"], 25);
+        let stale = Report::new(sample.clone(), 131);
+        assert!(stale.changed(&limit));
+        assert!(!Report::new(sample.clone(), 150).changed(&stale));
+        assert!(
+            stale
+                .line(false)
+                .unwrap()
+                .starts_with("Last sample (stale)")
+        );
+        assert!(!stale.line(false).unwrap().contains("ETA"));
+        let future = Report::new(sample.clone(), 99);
+        assert!(future.stale && future.sample_age_seconds.is_none());
+        assert_eq!(future.event.rate_per_second, None);
+        assert_eq!(future.event.eta_seconds, None);
+        sample.phase = Phase::VerifyingDownload;
+        assert!(Report::new(sample, 100).changed(&first));
+    }
 
     #[test]
     fn status_reads_the_last_phase_without_writing_or_opening_storage() {

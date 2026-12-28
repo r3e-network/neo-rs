@@ -8,6 +8,20 @@ pub(super) const NCSP_POLICY_HELP: &str = "Trusted local NCSP v4 JSON policy. Re
     --trust-ncsp-indexes, --trusted-state-root and --ncsp-package-sha256 (use --expect-sha256 \
     for ncsp inspect) or their TOML equivalents. Only pinned_checkpoint can authorize an unsigned state root.";
 
+/// Local observation mode. No node configuration or listeners are needed.
+#[derive(clap::Args, Debug, Clone, Eq, PartialEq)]
+pub(crate) struct SyncStatusArgs {
+    /// Existing ledger directory used by the node.
+    #[arg(long = "storage", value_name = "LEDGER_DIR")]
+    pub ledger_dir: PathBuf,
+    /// Print one JSON object per observation, including age and staleness.
+    #[arg(long)]
+    pub json: bool,
+    /// Watch for new observations and staleness changes until Ctrl+C.
+    #[arg(long)]
+    pub follow: bool,
+}
+
 /// Optional modern subcommand interface (all legacy top-level flags remain supported).
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum NodeCommand {
@@ -26,14 +40,7 @@ pub(crate) enum NodeCommand {
         action: crate::ops::service::Action,
     },
     /// Read the last local sync progress sample without starting a node.
-    SyncStatus {
-        /// Ledger directory used by the running node. Required even for a configured node.
-        #[arg(long = "storage", value_name = "LEDGER_DIR")]
-        ledger_dir: PathBuf,
-        /// Print a single JSON report including sample age and staleness.
-        #[arg(long)]
-        json: bool,
-    },
+    SyncStatus(SyncStatusArgs),
     /// Run the Neo N3 node daemon (default when no subcommand is given).
     Run {
         /// Deployment profile for the node.

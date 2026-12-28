@@ -12,10 +12,18 @@ fn parse_startup_args(args: &[&str]) -> clap::error::Result<NodeCli> {
 }
 
 #[test]
-fn sync_status_only_accepts_its_own_storage_and_json_options() {
+fn sync_status_only_accepts_its_own_storage_json_and_follow_options() {
     let base = ["sync-status", "--storage", "ledger path"];
     let cli = parse_startup_args(&base).unwrap();
-    assert_eq!(cli.sync_status, Some((PathBuf::from("ledger path"), false)));
+    let report = cli.sync_status.unwrap();
+    assert_eq!(report.ledger_dir, PathBuf::from("ledger path"));
+    assert!(!report.json && !report.follow);
+    let watch = parse_startup_args(&[&base[..], &["--follow", "--json"]].concat())
+        .unwrap()
+        .sync_status
+        .unwrap();
+    assert_eq!(watch.ledger_dir, report.ledger_dir);
+    assert!(watch.follow && watch.json);
     assert!(NodeCli::parse_service_args(&base.map(String::from)).is_err());
 
     for invalid in [
@@ -24,6 +32,9 @@ fn sync_status_only_accepts_its_own_storage_and_json_options() {
         &["--storage", "parent", "sync-status"],
         &["sync-status", "--storage", "one", "--storage", "two"],
         &["sync-status", "--storage", "one", "--json", "--json"],
+        &["sync-status", "--storage", "one", "--follow", "--follow"],
+        &["--follow", "sync-status", "--storage", "one"],
+        &["--follow"],
     ] {
         assert!(parse_startup_args(invalid).is_err(), "{invalid:?}");
     }
@@ -49,6 +60,7 @@ fn sync_status_only_accepts_its_own_storage_and_json_options() {
     assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
     let help = error.to_string();
     assert!(help.contains("--storage <LEDGER_DIR>"));
+    assert!(help.contains("--follow"));
     assert!(help.contains("--json"));
     for hidden in [
         "NEO_STORAGE",
@@ -90,7 +102,9 @@ fn sync_status_ignores_node_environment() {
         clap::error::ErrorKind::MissingRequiredArgument
     );
     let cli = parse_startup_args(&["sync-status", "--json", "--storage=selected"]).unwrap();
-    assert_eq!(cli.sync_status, Some((PathBuf::from("selected"), true)));
+    let report = cli.sync_status.unwrap();
+    assert_eq!(report.ledger_dir, PathBuf::from("selected"));
+    assert!(report.json && !report.follow);
     assert!(cli.storage.is_none() && cli.role.is_none());
 }
 

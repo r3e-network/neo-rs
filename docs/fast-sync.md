@@ -87,15 +87,22 @@ this exception. Other v2 files and all v1 containers are rejected.
 ```sh
 neo-node sync-status --storage ./data/mainnet
 neo-node sync-status --storage ./data/mainnet --json
+neo-node sync-status --storage ./data/mainnet --follow
 ```
+
+加 `--follow` 可持续显示新样本和过期状态变化，按 Ctrl+C 只结束查看。加 `--follow --json` 可逐行读取 JSON。持续查看不会因为一次导入完成就退出，之后还能看到 P2P 追块。
 
 下载到 100% 后还需要验包、恢复数据、核对状态根、回放尾部区块和追赶同伴。节点只显示当前路径实际执行的步骤。百分比和剩余时间只属于当前阶段。若连续 15 秒计数未变，先看阶段和节点日志。等待参考节点、写入磁盘或重建状态树可能耗时，单次读数不足以判断卡死。共识节点恢复签名前，还要单独核对就绪检查、当选状态和签名服务。
 
 ### Reading the last sample
 
 Use a second terminal and supply the same storage directory as the writer.
-The command reads `.neo-rs-sync.json` and exits. It works while the node
-holds the database lock. A missing sample is an error. The file is a
+The command reads `.neo-rs-sync.json` and normally exits. It works while
+the node holds the database lock. A missing sample is an error for a
+one-shot read. Add `--follow` to wait for the first sample in an existing
+directory and poll once per second. With `--follow --json` each new
+observation or staleness change produces one JSON line. A short phase
+can pass between polls. Press Ctrl+C to end the viewer. The file is a
 best-effort observation and can survive a crash or a clean shutdown.
 A sample older than 30 seconds or dated in the future has `stale=true`
 and no rate or ETA. Check the process and its logs before intervening.
@@ -612,8 +619,19 @@ does not use the import limit. Neither NCSP nor NeoFS is an `.acc` stream.
 ## Cache and source selection
 
 `[fast_sync] cache_dir` defaults to `./data/bootstrap`. Catalog downloads use
-the preferred digest as the filename stem. Partial transfers may leave
-`.part` and `.part.meta` files for resumption. Use `--fast-sync-keep-package`
+the preferred digest as the filename stem. A receiver SHA-256 pin takes
+precedence for both catalog and direct URLs, including a mirror that
+rotates a package at a stable URL. Any applicable source checksum still
+has to match. A complete fresh SHA-256 mismatch fails without repeating
+the same download ten times.
+
+Partial transfers may leave `.part` and `.part.meta` files for resumption.
+Keeping the same source and segment size lets a restart with
+`--fast-sync-connections 1` fill only the missing segments when the
+server supports ranges. A partial HTTP response counts against the full
+size reported in `Content-Range`. A full response restarts the counter at
+zero. If the origin gives no total for a range, the node requests the
+whole package. Use `--fast-sync-keep-package`
 or `keep_package = true` to retain a successful download. A cached NCSP still
 requires the signature and independent RPC checks. If the catalog has no
 usable package for the local height, that request fails.

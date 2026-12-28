@@ -282,7 +282,7 @@ print(status["network_magic"], status["current_height"], status["reason"])
 
 普通 N3 节点的 `neo_get_node_status` 和 `neo_get_sync_status` 都会返回顶层 `sync_progress`。监控脚本输出在 `node.sync_progress`。旧节点可能没有这个字段，尚未采样时可以为 `null`。用 [进度字段表](fast-sync.md#observe-sync-progress) 解释各阶段的 `done`、`total`、`unit` 和 `download`，切换阶段后重新计算趋势。`p2p` 的 `target_height` 是可变的估计高度。脚本额外标出 `same_height`，为 `false` 时本次进度和账本采样高度不同。`stale=true` 时只保留历史计数供诊断，不能据此推断节点正在追赶或已卡死。
 
-启动下载和恢复期间，正常 Agent 服务可能还没开始监听。此时可在节点主机执行 `neo-node sync-status --storage ./data/mainnet --json`，替换成实际存储目录。该命令不启动网络服务。若开启了 `--web`，管理员也可登录查看只读进度。不要将阶段完成或监听端口可达当成交易所可入账或共识节点可签名的条件。
+启动下载和恢复期间，正常 Agent 服务可能还没开始监听。此时可在节点主机执行 `neo-node sync-status --storage ./data/mainnet --json`，替换成实际存储目录。再加 `--follow` 时每行输出一份 JSON，样本内容或过期标志变化才会输出。该命令不启动网络服务。若开启了 `--web`，管理员也可登录查看只读进度。不要将阶段完成或监听端口可达当成交易所可入账或共识节点可签名的条件。
 
 先核对 `network_magic` 与预期部署，再比较连续样本的 `current_height`、`tip_hash`、`header_lag` 和 `sample_status`。若 `sample_status` 为 `unavailable`、`stale` 或 `height_changed`，等下一轮采样。`null` 不能当作零票、空交易池或角色落选。`fast_sync=true` 或区块头尚未追平时先排查同步。`reason` 可用于分类，`next_check` 供管理员阅读。
 

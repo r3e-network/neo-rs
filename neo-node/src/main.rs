@@ -61,8 +61,8 @@ fn run_main() -> Result<()> {
         return Ok(());
     }
     let cli = NodeCli::parse_startup_from(std::env::args_os()).unwrap_or_else(|e| e.exit());
-    if let Some((dir, json)) = cli.sync_status.as_ref() {
-        return sync::progress::read_status(dir, *json);
+    if let Some(status) = cli.sync_status.as_ref() {
+        return sync::progress::read_status(&status.ledger_dir, status.json, status.follow);
     }
     #[cfg(all(feature = "mcp", feature = "admin"))]
     if let Some(command) = cli.agent_command {

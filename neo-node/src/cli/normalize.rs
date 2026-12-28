@@ -514,7 +514,7 @@ impl NodeCli {
                             "service" => "place node options after -- in service plan or install\n",
                             "agent" => "agent init accepts provisioning options only\n",
                             _ => {
-                                "sync-status accepts only --storage LEDGER_DIR and --json after the command\n"
+                                "sync-status accepts only --storage LEDGER_DIR, --json and --follow after the command\n"
                             }
                         },
                     ));
@@ -669,9 +669,7 @@ impl NodeCli {
             #[cfg(all(feature = "mcp", feature = "admin"))]
             NodeCommand::Agent { action } => self.agent_command = Some(action),
             NodeCommand::Service { action } => self.service_command = Some(action),
-            NodeCommand::SyncStatus { ledger_dir, json } => {
-                self.sync_status = Some((ledger_dir, json));
-            }
+            NodeCommand::SyncStatus(args) => self.sync_status = Some(args),
             NodeCommand::Devnet(args) => self.devnet = Some(args),
             NodeCommand::Run {
                 role,

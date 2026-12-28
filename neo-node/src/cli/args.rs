@@ -1,6 +1,6 @@
 //! Flat `neo-node` flags shared by subcommands and legacy top-level options.
 
-use super::commands::{NcspCommand, NodeCommand, UpgradeCommand};
+use super::commands::{NcspCommand, NodeCommand, SyncStatusArgs, UpgradeCommand};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -33,9 +33,9 @@ pub(crate) struct NodeCli {
     #[arg(skip)]
     pub service_command: Option<crate::ops::service::Action>,
 
-    /// Offline sync progress lookup (explicit ledger directory, JSON output).
+    /// Local sync progress lookup or read-only watch.
     #[arg(skip)]
-    pub sync_status: Option<(PathBuf, bool)>,
+    pub sync_status: Option<SyncStatusArgs>,
 
     /// Options for the isolated local network launcher.
     #[arg(skip)]
