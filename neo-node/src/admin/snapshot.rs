@@ -95,6 +95,7 @@ async fn status_pump_loop(
     // slower cadence and carry the last known values forward.
     let mut disk = (None, None);
     let mut tick: u32 = 0;
+    let mut sync = crate::sync::progress::PeerSampler::new(&system);
     loop {
         tokio::select! {
             () = tokio::time::sleep(SNAPSHOT_POLL) => {}
@@ -132,6 +133,13 @@ async fn status_pump_loop(
             .max()
             .unwrap_or(0);
         let peer_lag = max_peer_height.saturating_sub(block_height);
+        let progress = sync.sample_at(
+            sampled_at_unix,
+            block_height,
+            header_height,
+            max_peer_height,
+            peer_count,
+        );
         let table = PeerTable {
             peers: snapshots
                 .into_iter()
@@ -168,7 +176,7 @@ async fn status_pump_loop(
 
         peers.update(table).await;
         store
-            .update_dynamic_at(
+            .update_with_progress_at(
                 DynamicStatus {
                     block_height,
                     header_height,
@@ -185,6 +193,7 @@ async fn status_pump_loop(
                     disk_total_gb: disk.1,
                 },
                 sampled_at_unix,
+                Some(serde_json::json!(progress)),
             )
             .await;
     }
@@ -283,11 +292,14 @@ mod tests {
             None,
             None,
         );
-        let web = tokio::time::timeout(Duration::from_secs(12), async {
+        let (web, progress) = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
-                let view = store.read().await;
+                let (view, progress) = store.read_with_progress().await;
                 if view.updated_at_unix != 0 && health.read().await.height_sampled_at.is_some() {
-                    break view;
+                    break (
+                        view,
+                        progress.expect("P2P observation must accompany this height"),
+                    );
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -308,6 +320,13 @@ mod tests {
         let snapshot = system.readiness(Some(1));
         system.shutdown().await.unwrap();
         assert_eq!(agent["header_lag"], 2);
+        assert_eq!(progress["updated_at_unix"], web.updated_at_unix);
+        assert_eq!(progress["kind"], "p2p");
+        assert_eq!(progress["phase"], "catching_up");
+        assert_eq!(progress["done"], web.block_height);
+        assert_eq!(progress["total"], web.header_height);
+        assert_eq!(progress["target_height"], 2);
+        assert_eq!(progress["percent"], 0.0);
         assert_eq!(
             (
                 web.header_height,

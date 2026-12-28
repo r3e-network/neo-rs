@@ -15,7 +15,7 @@ pub(super) fn snapshot_is_stale(sampled: u64, now: u64) -> bool {
 }
 
 pub(super) async fn get_overview(state: Arc<AdminState>) -> Response {
-    let snapshot = state.sources.snapshot.read().await;
+    let (snapshot, progress) = state.sources.snapshot.read_with_progress().await;
     let now = unix_now();
     let fresh_for_secs = snapshot_fresh_for_secs(snapshot.updated_at_unix, now);
     let actions = &state.sources.actions;
@@ -49,8 +49,8 @@ pub(super) async fn get_overview(state: Arc<AdminState>) -> Response {
         "uptime_secs": uptime_secs,
         "server_time_unix": now,
     });
-    if let Some(read) = &state.sources.snapshot.sync_progress {
-        overview["snapshot"]["sync_progress"] = read();
+    if let Some(progress) = progress {
+        overview["snapshot"]["sync_progress"] = progress;
     }
     json_ok(overview)
 }

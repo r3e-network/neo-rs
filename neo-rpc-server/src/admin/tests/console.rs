@@ -7,11 +7,21 @@ use serde_json::{Value, json};
 #[tokio::test]
 async fn bootstrap_console_is_read_only_and_reuses_the_session_for_the_live_node() {
     let dir = tempfile::tempdir().unwrap();
-    let mut state = test_state(dir.path()).await;
-    let snapshots = &mut Arc::get_mut(&mut state).unwrap().sources.snapshot;
-    *snapshots = snapshots
-        .clone()
-        .with_sync_progress(Arc::new(|| json!({"kind":"p2p"})));
+    let state = test_state(dir.path()).await;
+    let snapshots = state.sources.snapshot.clone();
+    let status = DynamicStatus {
+        block_height: 21,
+        header_height: 24,
+        ..Default::default()
+    };
+    let sampled = unix_now();
+    snapshots
+        .update_with_progress_at(
+            status,
+            sampled,
+            Some(json!({"kind":"p2p","done":21,"total":24})),
+        )
+        .await;
     let boot = crate::admin::api::bootstrap_routes(
         Arc::clone(&state.auth),
         Arc::new(|| {
@@ -58,11 +68,32 @@ async fn bootstrap_console_is_read_only_and_reuses_the_session_for_the_live_node
         let view: Value = serde_json::from_slice(resp.body()).unwrap();
         assert_eq!(view["snapshot"]["sync_progress"]["kind"], kind);
         assert_eq!(view["bootstrap"] == true, kind == "ncsp_v4");
+        if kind == "p2p" {
+            let live = &view["snapshot"];
+            assert_eq!(live["updated_at_unix"], sampled);
+            assert_eq!(live["block_height"], live["sync_progress"]["done"]);
+            assert_eq!(live["header_height"], live["sync_progress"]["total"]);
+        }
         assert_eq!(
             request("/api/session", "GET").reply(app).await.status(),
             200
         );
     }
+    // Even if the next height arrives within the same second, an ordinary
+    // update must not retain progress sampled at the previous height.
+    snapshots
+        .update_dynamic_at(
+            DynamicStatus {
+                block_height: 22,
+                ..status
+            },
+            sampled,
+        )
+        .await;
+    let resp = request("/api/overview", "GET").reply(&full).await;
+    let live: Value = serde_json::from_slice(resp.body()).unwrap();
+    assert_eq!(live["snapshot"]["block_height"], 22);
+    assert!(live["snapshot"].get("sync_progress").is_none());
     assert_eq!(
         request("/api/session/logout", "POST")
             .reply(&boot)

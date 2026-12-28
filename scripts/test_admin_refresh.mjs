@@ -401,22 +401,91 @@ for (const lang of ['zh','en']) {
   });
 
   test(lang+' overview labels P2P height estimates and keeps steady tracking compact', async () => {
-    const {render} = syncOverview(lang);
+    const {render,snapshot,module,S} = syncOverview(lang);
     const task = {kind:'p2p',state:'running',unit:'blocks',done:321,total:410,
-      target_height:410,percent:78.29,rate_per_second:2,eta_seconds:45};
+      target_height:410,percent:78.29,rate_per_second:2,eta_seconds:45,updated_at_unix:123};
     let html = await render({...task,phase:'catching_up'});
     assert.match(html,lang==='zh' ? /P2P 估计高度/ : /P2P height estimate/);
     assert.match(html,lang==='zh' ? /已提交高度/ : /Committed height/);
     assert.equal(html.match(/410/g)?.length,1);
     assert.match(html,/321/);
     assert.match(html,/78\.29%/);
+    Object.assign(snapshot,{header_height:321,header_lag:0,peer_lag:0});
     for (const phase of ['connecting','following']) {
-      html = await render({...task,phase});
+      snapshot.peer_count = phase==='connecting' ? 0 : 2;
+      html = await render({...task,phase,total:null,target_height:null});
       assert.match(html,/P2P/);
+      assert.match(html,phase==='connecting' ? /连接对等节点|Connecting to peers/ : /跟随新区块|Following new blocks/);
       assert.match(html,lang==='zh' ? /区块头差距/ : /Header lag/);
       assert.match(html,lang==='zh' ? /对等节点差距/ : /Peer lag/);
       assert.doesNotMatch(html,/<progress|%|预计|ETA|410/);
     }
+    assert.match(module.syncBadge(S.overview),/已同步|Synced/);
+    assert.equal(await render(undefined),'');
+    assert.match(module.syncBadge(S.overview),/已同步|Synced/);
+  });
+
+  test(lang+' overview reconciles P2P peers and lag before reporting that it is following',async()=>{
+    const {render,snapshot,module,S} = syncOverview(lang);
+    const task = {kind:'p2p',phase:'following',state:'running',unit:'blocks',done:321,updated_at_unix:123};
+    Object.assign(snapshot,{header_height:321,header_lag:0,peer_lag:0,peer_count:0});
+    let html = await render(task);
+    assert.doesNotMatch(html,/跟随新区块|Following new blocks/);
+    assert.match(module.syncBadge(S.overview),lang==='zh' ? /暂无对等节点/ : /No peers/);
+    snapshot.peer_count = 2;
+    html = await render({...task,phase:'connecting'});
+    assert.doesNotMatch(html,/连接对等节点|Connecting to peers/);
+    assert.doesNotMatch(module.syncBadge(S.overview),/已同步|Synced/);
+    for (const lag of [{peer_lag:3},{peer_lag:0,header_lag:3,header_height:324}]) {
+      Object.assign(snapshot,lag);
+      html = await render(task);
+      assert.doesNotMatch(html,/跟随新区块|Following new blocks/);
+      assert.match(html,lang==='zh' ? /差距.*3/ : /lag.*3/);
+      assert.match(module.syncBadge(S.overview),lang==='zh' ? /同步中/ : /Syncing/);
+    }
+  });
+
+  test(lang+' overview keeps buffered P2P catch-up visible without peers only for the local header target',async()=>{
+    const {render,snapshot,module,S} = syncOverview(lang);
+    Object.assign(snapshot,{peer_count:0,peer_lag:0,is_syncing:true});
+    const task = {kind:'p2p',phase:'catching_up',state:'running',unit:'blocks',done:321,total:400,
+      target_height:400,percent:80.25,rate_per_second:2,eta_seconds:40,updated_at_unix:123};
+    const html = await render(task);
+    assert.match(html,lang==='zh' ? /追赶链尖/ : /Catching up/);
+    assert.match(html,lang==='zh' ? /本地区块头高度/ : /Local header height/);
+    assert.match(html,/80\.25%/);
+    assert.match(module.syncBadge(S.overview),lang==='zh' ? /暂无对等节点/ : /No peers/);
+    for (const change of [{target_height:401},{total:401},{target_height:null},{phase:'following'}]) {
+      assert.doesNotMatch(await render({...task,...change}),/<progress|%|跟随新区块|Following new blocks/);
+    }
+    snapshot.header_lag = 0;
+    assert.doesNotMatch(await render(task),/<progress|%/);
+  });
+
+  test(lang+' overview drops estimates from a different P2P height or an expired P2P sample',async()=>{
+    const {render,snapshot,module,S,advance} = syncOverview(lang);
+    const task = {kind:'p2p',state:'running',phase:'catching_up',unit:'blocks',done:321,total:410,
+      target_height:410,percent:78.29,rate_per_second:2,eta_seconds:45,updated_at_unix:123};
+    Object.assign(S.overview,{server_time_unix:128,fresh_for_secs:11,freshUntil:11_010});
+    Object.assign(snapshot,{updated_at_unix:128,header_height:321,header_lag:0,peer_lag:0});
+    assert.match(await render(task),/78\.29%/);
+    for (const change of [{done:320},{done:322,updated_at_unix:128},{updated_at_unix:122},{updated_at_unix:129}]) {
+      const html = await render({...task,...change});
+      assert.match(html,lang==='zh' ? /样本|采样/ : /sample/i);
+      assert.doesNotMatch(html,/<progress|%|已提交高度|Committed height|预计|remaining|\/s\b/);
+      assert.doesNotMatch(module.syncBadge(S.overview),/已同步|Synced/);
+    }
+    snapshot.peer_count = 0;
+    const offline = await render(task);
+    assert.doesNotMatch(offline,/<progress|%|预计|remaining/);
+    assert.match(module.syncBadge(S.overview),/暂无对等节点|No peers/);
+    snapshot.peer_count = 2;
+    const following = {...task,phase:'following',total:null,target_height:null};
+    advance(1000);
+    assert.match(await render(following),lang==='zh' ? /进度样本已过期/ : /Stale progress sample/);
+    assert.doesNotMatch(module.syncBadge(S.overview),/已同步|Synced/);
+    assert.match(await render({...following,updated_at_unix:128}),/跟随新区块|Following new blocks/);
+    assert.match(module.syncBadge(S.overview),/已同步|Synced/);
   });
 }
 

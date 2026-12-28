@@ -13,15 +13,49 @@ export function displayName(value) {
   return Object.hasOwn(style,id) ? style[id] : value[0].toUpperCase() + value.slice(1);
 }
 
-export function syncBadge({ snapshot:s, stale:expired, bootstrap }) {
+const count = n => Number.isSafeInteger(n) && n >= 0;
+
+// A disconnected node may still have work up to its locally known header.
+function localHeaderTarget(s,p) {
+  return s.peer_count === 0 && p.kind === 'p2p' && p.phase === 'catching_up' && p.unit === 'blocks' &&
+    s.header_lag > 0 && s.header_lag === s.header_height - s.block_height &&
+    p.total === s.header_height && p.target_height === s.header_height;
+}
+
+// Keep the same five-second window as agent_monitor. Also guard against
+// mixed observations from nodes that sampled P2P progress independently.
+function peerSampleIssue({snapshot:s,bootstrap,server_time_unix:now,fresh_for_secs:ttl,freshUntil}) {
+  const p = s.sync_progress;
+  if (bootstrap || p?.kind !== 'p2p' || p.state !== 'running') return '';
+  const age = (now ?? s.updated_at_unix) - p.updated_at_unix;
+  const received = freshUntil - ttl * 1000;
+  const held = Number.isFinite(received) ? Math.floor(Math.max(0,performance.now() - received) / 1000) : 0;
+  if (!p.updated_at_unix || !count(age) || age + held > 5) return t('进度样本已过期','Stale progress sample');
+  if (p.done !== s.block_height) return t('进度与概览采样高度不同','Sample heights differ');
+  if (s.peer_count === 0 && p.phase !== 'connecting' && !localHeaderTarget(s,p)) {
+    return t('暂无对等节点','No peers');
+  }
+  if (p.phase !== 'catching_up' && (s.header_lag || s.peer_lag || s.is_syncing || s.fast_sync)) {
+    return t('等待追赶进度更新','Awaiting catch-up data');
+  }
+  if (s.peer_count && p.phase === 'connecting') return t('等待连接状态更新','Awaiting peer update');
+  return '';
+}
+
+export function syncBadge(report) {
+  const {snapshot:s,stale:expired,bootstrap} = report;
   if (!s.updated_at_unix) return badge(t('等待采样','Waiting for data'));
   if (expired) return badge(t('数据过期','Stale snapshot'),'err','warn');
   const progress = s.sync_progress;
   if (progress?.state === 'failed') return badge(t('同步失败','Sync failed'),'err','warn');
   if (bootstrap) return badge(t('启动中','Starting'),'info');
+  if (progress?.kind === 'p2p' && s.peer_count === 0) return badge(t('暂无对等节点','No peers'),'warn','warn');
   if (s.fast_sync) return badge(t('快速同步中','Fast sync'),'info');
-  if (s.is_syncing || s.header_lag || s.peer_lag ||
-    (progress?.state === 'running' && !['following','connecting'].includes(progress.phase))) {
+  const lagging = s.is_syncing || s.header_lag || s.peer_lag;
+  if (!lagging && peerSampleIssue(report)) {
+    return badge(t('等待同步采样','Awaiting sync sample'),'info');
+  }
+  if (lagging || (progress?.state === 'running' && !['following','connecting'].includes(progress.phase))) {
     return badge(t('同步中','Syncing'),'info');
   }
   return s.peer_count ? badge(t('已同步','Synced'),'ok','check') :
@@ -179,7 +213,6 @@ const phaseDetails = {
   scanning_prefix:t('正在定位本地尚未导入的区块。扫描不会推进已提交高度。','Locating the first unimported block. Scanning does not advance the committed height.'),
   flushing:t('正在保存同步结果。请等待写入结束再关闭节点。','Saving sync results. Wait for the writes to finish before stopping the node.'),
 };
-const count = n => Number.isSafeInteger(n) && n >= 0;
 
 function syncProgress(report) {
   const s = report.snapshot, p = s.sync_progress;
@@ -191,8 +224,9 @@ function syncProgress(report) {
   const work = !completed && !!p.unit && count(p.done);
   if (!kind && !phase && !failed && !completed && !work) return '';
   const title = completed && !failed ? syncPhases.completed : phase || t('同步进度','Sync progress');
-  const lead = (kind ? badge(kind) : '') + `<h2>${title}</h2>`;
-  if (!failed && p.kind === 'p2p' && ['following','connecting'].includes(p.phase)) {
+  const issue = peerSampleIssue(report);
+  const lead = (kind ? badge(kind) : '') + `<h2>${issue || title}</h2>`;
+  if (issue || (!failed && p.kind === 'p2p' && ['following','connecting'].includes(p.phase))) {
     return `<div class="sync-line">${lead}<span>${t('区块头差距','Header lag')} ${fmt(s.header_lag)}</span>
       <span>${t('对等节点差距','Peer lag')} ${fmt(s.peer_count ? s.peer_lag : null)}</span></div>`;
   }
@@ -205,7 +239,8 @@ function syncProgress(report) {
   const field = (label,value) => details.push(`<span>${label} <b>${esc(value)}</b></span>`);
   const unit = p.unit === 'rows' ? t(' 条',' rows') : p.unit === 'blocks' ? t(' 块',' blocks') : '';
   const format = p.unit === 'bytes' ? bytes : fmt;
-  const target = p.kind === 'p2p' ? t('P2P 估计高度','P2P height estimate') : t('目标高度','Target height');
+  const target = localHeaderTarget(s,p) ? t('本地区块头高度','Local header height') :
+    p.kind === 'p2p' ? t('P2P 估计高度','P2P height estimate') : t('目标高度','Target height');
   const byHeight = p.unit === 'blocks' && !['checking_ledger','scanning_prefix'].includes(p.phase);
   if (work && byHeight) {
     field(t('已提交高度','Committed height'),fmt(p.done));

@@ -339,11 +339,10 @@ impl std::fmt::Debug for AdminSources {
 /// Shared, lock-protected snapshot the embedder updates once per second.
 #[derive(Clone)]
 pub struct NodeSnapshotStore {
-    current: Arc<RwLock<NodeSnapshot>>,
+    current: Arc<RwLock<(NodeSnapshot, Option<JsonValue>)>>,
     history: Arc<parking_lot::Mutex<History>>,
     pub(crate) role: Option<String>,
     pub(crate) explorer_port: Option<u16>,
-    pub(crate) sync_progress: Option<JsonSource>,
 }
 
 impl std::fmt::Debug for NodeSnapshotStore {
@@ -351,7 +350,6 @@ impl std::fmt::Debug for NodeSnapshotStore {
         f.debug_struct("NodeSnapshotStore")
             .field("role", &self.role)
             .field("explorer_port", &self.explorer_port)
-            .field("has_sync_progress", &self.sync_progress.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -429,11 +427,10 @@ impl NodeSnapshotStore {
         let mut history = History::default();
         history.push(&initial);
         Self {
-            current: Arc::new(RwLock::new(initial)),
+            current: Arc::new(RwLock::new((initial, None))),
             history: Arc::new(parking_lot::Mutex::new(history)),
             role: None,
             explorer_port: None,
-            sync_progress: None,
         }
     }
 
@@ -441,14 +438,6 @@ impl NodeSnapshotStore {
     #[must_use]
     pub fn with_role(mut self, role: Option<String>) -> Self {
         self.role = role;
-        self
-    }
-
-    /// Add the current sync phase to the authenticated overview. The callback
-    /// must read a small in-memory observation without I/O.
-    #[must_use]
-    pub fn with_sync_progress(mut self, read: JsonSource) -> Self {
-        self.sync_progress = Some(read);
         self
     }
 
@@ -475,7 +464,20 @@ impl NodeSnapshotStore {
     /// Publishes a sample with the time collection began, before any waits for
     /// node services, slow disks or the snapshot lock.
     pub async fn update_dynamic_at(&self, dynamic: DynamicStatus, sampled_at_unix: u64) {
-        let mut snapshot = self.current.write().await;
+        self.update_with_progress_at(dynamic, sampled_at_unix, None)
+            .await;
+    }
+
+    /// Publish progress with the corresponding height and peer observation.
+    /// Passing `None` clears any progress from an earlier sample.
+    pub async fn update_with_progress_at(
+        &self,
+        dynamic: DynamicStatus,
+        sampled_at_unix: u64,
+        progress: Option<JsonValue>,
+    ) {
+        let mut current = self.current.write().await;
+        let (snapshot, sync_progress) = &mut *current;
         snapshot.block_height = dynamic.block_height;
         snapshot.header_height = dynamic.header_height;
         snapshot.header_lag = dynamic.header_height.saturating_sub(dynamic.block_height);
@@ -502,11 +504,17 @@ impl NodeSnapshotStore {
             snapshot.disk_total_gb = Some(total);
         }
         snapshot.updated_at_unix = sampled_at_unix;
-        self.history.lock().push(&snapshot);
+        *sync_progress = progress;
+        self.history.lock().push(snapshot);
     }
 
     /// Clones the current snapshot.
     pub async fn read(&self) -> NodeSnapshot {
+        self.current.read().await.0.clone()
+    }
+
+    /// Read the snapshot and its optional progress from the same publication.
+    pub async fn read_with_progress(&self) -> (NodeSnapshot, Option<JsonValue>) {
         self.current.read().await.clone()
     }
 }

@@ -199,6 +199,33 @@ impl Live {
         }
     }
 
+    fn observe_peers(
+        &mut self,
+        now: Instant,
+        height: u32,
+        headers: u32,
+        peer_tip: u32,
+        connected: bool,
+    ) {
+        let target = headers.max(peer_tip);
+        let phase = if target > height {
+            Phase::CatchingUp
+        } else if connected {
+            Phase::Following
+        } else {
+            Phase::Connecting
+        };
+        self.event.kind = SyncKind::P2p;
+        self.event.target_height = (target > height).then_some(target);
+        self.set(
+            now,
+            phase,
+            Some(Unit::Blocks),
+            u64::from(height),
+            self.event.target_height.map(u64::from),
+        );
+    }
+
     fn sample(&self, now: Instant) -> ProgressEvent {
         let mut event = self.event.clone();
         event.elapsed_seconds = now.saturating_duration_since(self.started).as_secs();
@@ -236,6 +263,36 @@ impl Live {
             }
         }
         event
+    }
+}
+
+/// The console samples headers and peers independently of the health pump.
+/// Keep its rate baseline with that sample stream too, so a busy catch-up
+/// never joins an older table to progress at a different committed height.
+#[cfg(feature = "admin")]
+pub(crate) struct PeerSampler(Live);
+
+#[cfg(feature = "admin")]
+impl PeerSampler {
+    pub(crate) fn new(system: &NeoSystem) -> Self {
+        let mut live = Live::new(system.settings().network, Instant::now());
+        live.event.download = SyncProgress::of(system).snapshot().and_then(|e| e.download);
+        Self(live)
+    }
+
+    pub(crate) fn sample_at(
+        &mut self,
+        stamp: u64,
+        height: u32,
+        headers: u32,
+        peer_tip: u32,
+        peers: usize,
+    ) -> ProgressEvent {
+        let now = Instant::now();
+        self.0
+            .observe_peers(now, height, headers, peer_tip, peers > 0);
+        self.0.event.updated_at_unix = stamp;
+        self.0.sample(now)
     }
 }
 
@@ -338,23 +395,7 @@ impl SyncProgress {
 
     pub(crate) fn peers(&self, height: u32, headers: u32, peer_tip: u32, peers: Option<usize>) {
         self.change(|s, now| {
-            let target = headers.max(peer_tip);
-            let phase = if target > height {
-                Phase::CatchingUp
-            } else if peers.is_some_and(|n| n > 0) {
-                Phase::Following
-            } else {
-                Phase::Connecting
-            };
-            s.event.kind = SyncKind::P2p;
-            s.event.target_height = (target > height).then_some(target);
-            s.set(
-                now,
-                phase,
-                Some(Unit::Blocks),
-                u64::from(height),
-                s.event.target_height.map(u64::from),
-            );
+            s.observe_peers(now, height, headers, peer_tip, peers.is_some_and(|n| n > 0));
         });
     }
 
