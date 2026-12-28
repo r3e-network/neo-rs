@@ -16,7 +16,6 @@ import zipfile
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
 BASH = "bash"
 if os.name == "nt":
@@ -35,6 +34,11 @@ if [[ "$OSTYPE" == msys* ]]; then jq() { command jq -b "$@"; }; fi
 cargo() {
   [[ "$1" == metadata ]] || return 1
   printf '{"packages":[{"name":"neo-node","version":"%s"}]}\n' "$VERSION"
+}
+node() {
+  [[ "$1" == scripts/test_web_bundle.mjs && -s "$1" && "$2" == "dist/neo-rs-$TAG-wasm32-web-light-client/web" ]] || return 1
+  [[ "$(cat "$2/neo_web.wasm")" == fresh && "$FAIL_AT" != browser ]] || return 1
+  echo loaded >> "$GITHUB_OUTPUT"
 }
 gh() {
   echo "$*" >> calls
@@ -77,7 +81,7 @@ class ReleaseWorkflow(unittest.TestCase):
         result.unlink(missing_ok=True)
         proc = subprocess.run([BASH, "--noprofile", "--norc", "-c", SHIMS + script],
                               cwd=self.root, env=env, text=True, capture_output=True,
-                              timeout=90)
+                              timeout=90, check=False)
         self.assertEqual(proc.returncode == 0, success, (name, overrides, proc.stdout, proc.stderr))
         return result.read_text(encoding="utf-8") if result.exists() else ""
 
@@ -159,7 +163,7 @@ class ReleaseWorkflow(unittest.TestCase):
         def run(target, answer, code=0):
             return subprocess.run(["make", target], cwd=self.root, input=answer + "\n",
                                   env=dict(os.environ, RESTORE_CODE=str(code)),
-                                  text=True, capture_output=True, timeout=10)
+                                  text=True, capture_output=True, timeout=10, check=False)
 
         self.assertNotEqual(run("db-clean", "y").returncode, 0)
         self.assertEqual(old.read_bytes(), b"keep")
@@ -248,14 +252,20 @@ class ReleaseWorkflow(unittest.TestCase):
         (self.root / "config/extra.toml").write_text("private configuration")
         if via_make:
             shutil.copyfile(src / "Makefile", self.root / "Makefile")
-            out = self.root / "target/release"
+            # A previous local build must not be packaged when Cargo writes elsewhere.
+            stale = self.root / "target/release"
+            stale.mkdir(parents=True)
+            (stale / "neo-node").write_bytes(b"#!/bin/sh\nexit 19\n")
+            (stale / "neo-node").chmod(0o755)
+            custom = self.root / "alternate output"
+            out = custom / target / "release"
             shutil.copytree(binaries, out)
             (out / "neo-node").write_bytes(b"#!/bin/sh\necho 'neo-node 1.2.3'\n")
             (out / "neo-node").chmod(0o755)
-            command = ["make", "dist", "CARGO=true", f"HOST_TARGET={target}",
+            command = ["make", "dist", "CARGO=true", f"HOST_TARGET={target}", f"CARGO_TARGET_DIR={custom}",
                        f"PYTHON={sys.executable}", "MAINNET_CONFIG=config/extra.toml"]
             def package():
-                return subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=30)
+                return subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=30, check=False)
 
             for _ in range(2):
                 result = package()
@@ -305,19 +315,19 @@ class ReleaseWorkflow(unittest.TestCase):
             if name in clients or name == verifier or name.endswith(".sh"):
                 (standalone / name).write_bytes(files[f"{pkg}/{name}"])
         proc = subprocess.run([sys.executable, "-I", "-B", verifier, "--help"], cwd=standalone,
-                              capture_output=True, timeout=30)
+                              capture_output=True, timeout=30, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for flag in (b"--host", b"--proofs", b"--expect-index", b"--write-node-policy", b"--root-authority"):
             self.assertIn(flag, proc.stdout)
         for script in ("backup-rocksdb.sh", "restore-backup.sh"):
             result = subprocess.run([BASH, "scripts/" + script, "--help"], cwd=standalone,
-                                    capture_output=True, timeout=30)
+                                    capture_output=True, timeout=30, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(b"--help", result.stdout)
         for client in clients:
             command = ["sync"] if client.endswith("agent_outbox.py") else []
             proc = subprocess.run([sys.executable, "-E", "-B", client, *command, "--help"], cwd=standalone,
-                                  capture_output=True, timeout=30)
+                                  capture_output=True, timeout=30, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(b"--network-magic", proc.stdout)
 
@@ -349,6 +359,38 @@ class ReleaseWorkflow(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "docs/absent.md"):
             self.check_manual_links(files, "pkg")
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("zip"), "needs POSIX zip")
+    def test_browser_archives_use_fresh_build_and_checked_bundle(self):
+        src = WORKFLOW.parents[2]
+        pkg = f"neo-rs-{TAG}-wasm32-web-light-client"
+        step = "Package browser light-client bundle and SHA-256"
+        files = {"LICENSE": "LICENSE", "package.json": "neo-web/package.json", "README.md": "neo-web/README.md"}
+        for name in ("neo-web.js", "index.html", "neo-web.d.ts"):
+            files[f"web/{name}"] = f"neo-web/web/{name}"
+        for name in [*files.values(), "scripts/package_native.py", "scripts/test_web_bundle.mjs"]:
+            dest = self.root / name
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(src / name, dest)
+        (self.root / "neo-web/web/neo_web.wasm").write_bytes(b"stale")
+        wasm = self.root / "target/wasm32-unknown-unknown/release/neo_web.wasm"
+        wasm.parent.mkdir(parents=True)
+        wasm.write_bytes(b"fresh")
+        self.step(step, FAIL_AT="browser", success=False)
+        dist = self.root / "dist"
+        self.assertEqual(list(dist.glob("*.sha256")), [])
+        dist.rename(self.root / "failed")
+        self.assertEqual(self.step(step), "loaded\n")
+        expected = {f"{pkg}/{k}": (src / v).read_bytes() for k, v in files.items()}
+        expected[f"{pkg}/web/neo_web.wasm"] = b"fresh"
+        with tarfile.open(dist / f"{pkg}.tar.gz") as tar:
+            self.assertEqual({m.name: tar.extractfile(m).read() for m in tar if m.isfile()}, expected)
+        with zipfile.ZipFile(dist / f"{pkg}.zip") as bundle:
+            self.assertEqual({f.filename: bundle.read(f) for f in bundle.infolist() if not f.is_dir()}, expected)
+        for suffix in ("tar.gz", "zip"):
+            archive = dist / f"{pkg}.{suffix}"
+            record = Path(str(archive) + ".sha256").read_text()
+            self.assertEqual(record, f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+
     def write_release_archives(self):
         targets = ["x86_64-unknown-linux-gnu.tar.gz", "aarch64-unknown-linux-gnu.tar.gz",
                    "x86_64-apple-darwin.tar.gz", "aarch64-apple-darwin.tar.gz",
@@ -370,10 +412,42 @@ class ReleaseWorkflow(unittest.TestCase):
         assets, targets = self.write_release_archives()
         self.step(BUNDLE)
         self.assertEqual(len((assets / "SHA256SUMS.txt").read_text().splitlines()), len(targets))
+        for generated in ("SHA256SUMS.txt", "SHA256SUMS.txt.sha256"):
+            (assets / generated).unlink()
         (assets / f"neo-rs-{TAG}-{targets[0]}").write_bytes(b"changed")
         self.step(BUNDLE, success=False)
         (assets / f"neo-rs-{TAG}-{targets[0]}").unlink()
         self.step(BUNDLE, success=False)
+
+    def test_current_bundle_requires_both_installers_and_only_expected_assets(self):
+        assets, _ = self.write_release_archives()
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/package_native.py").write_text("# current layout")
+        self.step(BUNDLE, success=False)
+        (self.root / "install.sh").write_text("first")
+        self.step(BUNDLE, success=False)
+        (self.root / "install.ps1").write_text("second")
+        for name in ("stale.conf", ".hidden", "install.sh", "SHA256SUMS.txt"):
+            with self.subTest(extra=name):
+                extra = assets / name
+                extra.write_text("unexpected")
+                self.step(BUNDLE, success=False)
+                extra.unlink()
+        self.step(BUNDLE)
+        self.assertEqual(len(list(assets.iterdir())), 18)
+        self.assertEqual((assets / "install.ps1").read_text(), "second")
+        self.assertEqual((assets / "install.sh").read_text(), "first")
+
+    def test_publish_uses_only_notes_for_the_matching_tag(self):
+        notes = self.root / "docs/releases"
+        notes.mkdir(parents=True)
+        (notes / "v1.2.1.md").write_text("wrong tag")
+        self.assertIn("generate_release_notes=true", self.step(UPLOAD))
+        (notes / f"{TAG}.md").write_text("operator notes")
+        calls = self.step(UPLOAD)
+        self.assertIn(f"body=@docs/releases/{TAG}.md", calls)
+        self.assertNotIn("generate_release_notes", calls)
+        self.assertNotIn("body=", self.step(UPLOAD, RELEASES='[{"tag_name":"v1.2.3","id":17,"draft":false}]'))
 
     def test_bundle_requires_one_matching_checksum_per_archive(self):
         assets, _ = self.write_release_archives()
@@ -402,7 +476,7 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertEqual("PATCH" in calls, fail == "patch")
         draft = json.dumps([{"tag_name": TAG, "draft": True, "name": title, "id": 17}])
         self.step(UPLOAD, RELEASES=draft, success=False)
-        retry = dict(RELEASES="[]\n" + draft, GITHUB_RUN_ATTEMPT="2")
+        retry = {"RELEASES": "[]\n" + draft, "GITHUB_RUN_ATTEMPT": "2"}
         calls = self.step(UPLOAD, **retry)
         self.assertNotIn("POST", calls)
         self.assertIn("--clobber", calls)

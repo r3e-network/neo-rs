@@ -7,68 +7,67 @@ its own revision when backfilling tags that predate the packaging tool.
 import argparse
 import hashlib
 import os
-from pathlib import Path
 import re
 import tarfile
 import tempfile
 import zipfile
-
+from pathlib import Path
 
 TOOLS = ("neo-node", "neo-anvil", "neo-validator")
-OPERATOR_FILES = """
-config/mainnet-full-validation.toml
-docs/AGENT_GUIDE.md
-docs/CLI_USAGE.md
-docs/COUNCIL.md
-docs/DEPLOYMENT.md
-docs/DEVNET.md
-docs/EXCHANGE_DEPLOYMENT.md
-docs/EXCHANGE_INTEGRATION.md
-docs/METRICS.md
-docs/MONITORING.md
-docs/NCSP_INDEX_PROOFS.md
-docs/NODE_ROLES.md
-docs/OPERATIONS.md
-docs/RPC_HARDENING.md
-docs/SYSTEM_INTEGRATION.md
-docs/UPGRADE_GUIDE.md
-docs/admin-console.md
-docs/fast-sync.md
-docs/ncsp-modules.md
-docs/ncsp-signing.md
-docs/ncsp-v3.md
-scripts/agent_consensus.py
-scripts/agent_council.py
-scripts/agent_monitor.py
-scripts/agent_outbox.py
-scripts/agent_receipt.py
-scripts/agent_scan.py
-scripts/backup-rocksdb.sh
-scripts/restore-backup.sh
-scripts/rolling-upgrade.sh
-deployment/exchange/.env.example
-deployment/exchange/.gitignore
-deployment/exchange/compose.agent.yml
-deployment/exchange/compose.monitoring.yml
-deployment/exchange/docker-compose.yml
-deployment/exchange/exchange.toml
-deployment/exchange/monitoring/README.md
-deployment/exchange/monitoring/alerts.test.yml
-deployment/exchange/monitoring/alerts.yml
-deployment/exchange/monitoring/dashboards/exchange.json
-deployment/exchange/monitoring/prometheus.yml
-deployment/k8s/README.md
-deployment/k8s/config.toml
-deployment/k8s/kustomization.yaml
-deployment/k8s/service.yaml
-deployment/k8s/single-node.yaml
-deployment/k8s/statefulset.yaml
-deployment/neofs/neofs-storage.toml
-deployment/systemd/neo-node.service
-deployment/windows/install-service.ps1
-monitoring/grafana/dashboards.yml
-monitoring/grafana/datasources.yml
-""".split()
+OPERATOR_FILES = (
+    "config/mainnet-full-validation.toml",
+    "docs/AGENT_GUIDE.md",
+    "docs/CLI_USAGE.md",
+    "docs/COUNCIL.md",
+    "docs/DEPLOYMENT.md",
+    "docs/DEVNET.md",
+    "docs/EXCHANGE_DEPLOYMENT.md",
+    "docs/EXCHANGE_INTEGRATION.md",
+    "docs/METRICS.md",
+    "docs/MONITORING.md",
+    "docs/NCSP_INDEX_PROOFS.md",
+    "docs/NODE_ROLES.md",
+    "docs/OPERATIONS.md",
+    "docs/RPC_HARDENING.md",
+    "docs/SYSTEM_INTEGRATION.md",
+    "docs/UPGRADE_GUIDE.md",
+    "docs/admin-console.md",
+    "docs/fast-sync.md",
+    "docs/ncsp-modules.md",
+    "docs/ncsp-signing.md",
+    "docs/ncsp-v3.md",
+    "scripts/agent_consensus.py",
+    "scripts/agent_council.py",
+    "scripts/agent_monitor.py",
+    "scripts/agent_outbox.py",
+    "scripts/agent_receipt.py",
+    "scripts/agent_scan.py",
+    "scripts/backup-rocksdb.sh",
+    "scripts/restore-backup.sh",
+    "scripts/rolling-upgrade.sh",
+    "deployment/exchange/.env.example",
+    "deployment/exchange/.gitignore",
+    "deployment/exchange/compose.agent.yml",
+    "deployment/exchange/compose.monitoring.yml",
+    "deployment/exchange/docker-compose.yml",
+    "deployment/exchange/exchange.toml",
+    "deployment/exchange/monitoring/README.md",
+    "deployment/exchange/monitoring/alerts.test.yml",
+    "deployment/exchange/monitoring/alerts.yml",
+    "deployment/exchange/monitoring/dashboards/exchange.json",
+    "deployment/exchange/monitoring/prometheus.yml",
+    "deployment/k8s/README.md",
+    "deployment/k8s/config.toml",
+    "deployment/k8s/kustomization.yaml",
+    "deployment/k8s/service.yaml",
+    "deployment/k8s/single-node.yaml",
+    "deployment/k8s/statefulset.yaml",
+    "deployment/neofs/neofs-storage.toml",
+    "deployment/systemd/neo-node.service",
+    "deployment/windows/install-service.ps1",
+    "monitoring/grafana/dashboards.yml",
+    "monitoring/grafana/datasources.yml",
+)
 
 
 def inputs(bin_dir, ext, legacy):

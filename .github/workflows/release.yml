@@ -315,7 +315,7 @@ jobs:
           PKG_NAME="neo-rs-${TAG}-wasm32-web-light-client"
           STAGE_DIR="dist/${PKG_NAME}"
 
-          rm -rf dist
+          mkdir dist
           mkdir -p "${STAGE_DIR}/web"
           cp target/wasm32-unknown-unknown/release/neo_web.wasm "${STAGE_DIR}/web/neo_web.wasm"
           cp neo-web/web/neo-web.js "${STAGE_DIR}/web/neo-web.js"
@@ -328,6 +328,11 @@ jobs:
             cp README.md "${STAGE_DIR}/README.md"
           fi
           cp LICENSE "${STAGE_DIR}/LICENSE"
+
+          # Old source tags can be rebuilt without modern packaging tools.
+          if [[ -f scripts/package_native.py || -f scripts/test_web_bundle.mjs ]]; then
+            node scripts/test_web_bundle.mjs "${STAGE_DIR}/web"
+          fi
 
           tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
           (
@@ -355,13 +360,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout installer scripts
+      - name: Checkout installer scripts and matching release notes
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
           sparse-checkout: |
-            install.sh
-            install.ps1
+            /install.sh
+            /install.ps1
+            /scripts/package_native.py
+            /docs/releases/
           sparse-checkout-cone-mode: false
       - name: Download built release artifacts
         uses: actions/download-artifact@v4
@@ -375,11 +382,17 @@ jobs:
           TAG: ${{ needs.resolve-tag.outputs.release_tag }}
         run: |
           set -euo pipefail
-          for f in install.sh install.ps1; do
-            if [ -f "$f" ]; then
-              cp "$f" "release-assets/$f"
-            fi
-          done
+          # Some early tags predate both installers. A partial set is never valid.
+          include_installers=false
+          if [[ -f scripts/package_native.py || -e install.sh || -e install.ps1 ]]; then
+            for f in install.sh install.ps1; do
+              if [[ ! -f "$f" || ! -s "$f" || -L "$f" ]]; then
+                echo "::error::Missing or invalid installer $f"
+                exit 1
+              fi
+            done
+            include_installers=true
+          fi
           cd release-assets
           archives=(
             "neo-rs-$TAG-"{x86_64,aarch64}-unknown-linux-gnu.tar.gz
@@ -387,8 +400,17 @@ jobs:
             "neo-rs-$TAG-x86_64-pc-windows-msvc.zip"
             "neo-rs-$TAG-wasm32-web-light-client."{tar.gz,zip}
           )
+          # Only the seven pairs below may reach the upload glob. Check hidden
+          # entries too, before adding the installers and unified checksums.
+          shopt -s dotglob nullglob
+          received=(*)
+          if (( ${#received[@]} != 2 * ${#archives[@]} )); then
+            echo "::error::Expected exactly seven release archives and seven checksums"
+            exit 1
+          fi
           for archive in "${archives[@]}"; do
-            if [[ ! -s "$archive" || ! -s "$archive.sha256" ]]; then
+            if [[ ! -f "$archive" || ! -s "$archive" || -L "$archive" ||
+                  ! -f "$archive.sha256" || ! -s "$archive.sha256" || -L "$archive.sha256" ]]; then
               echo "::error::Missing release archive or checksum for $archive"
               exit 1
             fi
@@ -407,6 +429,9 @@ jobs:
               exit 1
             fi
           done
+          if [[ "$include_installers" == true ]]; then
+            cp ../install.sh ../install.ps1 .
+          fi
           LC_ALL=C sha256sum "${archives[@]}" | sort -k2 > SHA256SUMS.txt
           sha256sum SHA256SUMS.txt > SHA256SUMS.txt.sha256
           cat SHA256SUMS.txt
@@ -445,8 +470,12 @@ jobs:
               exit 1
             fi
           else
+            notes=(-F generate_release_notes=true)
+            if [[ -s "docs/releases/$TAG.md" ]]; then
+              notes=(-F "body=@docs/releases/$TAG.md")
+            fi
             id=$(gh api --method POST "$releases" --jq '.id' \
-              -f tag_name="$TAG" -f name="$marker" -F generate_release_notes=true \
+              -f tag_name="$TAG" -f name="$marker" "${notes[@]}" \
               -F draft=true -F prerelease="$PRERELEASE")
           fi
           if [[ ! "$id" =~ ^[1-9][0-9]*$ ]]; then

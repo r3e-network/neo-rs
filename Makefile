@@ -16,13 +16,17 @@ endif
 DOCKER = docker
 DOCKER_IMAGE = neo-rust-node
 DOCKER_TAG = latest
-RELEASE_DIR = target/release
-DEBUG_DIR = target/debug
+TARGET_DIR = $(or $(CARGO_TARGET_DIR),target)
+BUILD_DIR = $(TARGET_DIR)$(if $(CARGO_BUILD_TARGET),/$(CARGO_BUILD_TARGET))
+RELEASE_DIR = $(BUILD_DIR)/release
+DEBUG_DIR = $(BUILD_DIR)/debug
+DIST_BUILD_DIR = $(TARGET_DIR)/$(HOST_TARGET)/release
+NODE_RELEASE_ARGS = --locked --release -p neo-node --features $(RELEASE_FEATURES)
 DATA_DIR = data
 CLI_BIN = neo-node
 WEB_TARGET = wasm32-unknown-unknown
-WEB_WASM = target/$(WEB_TARGET)/release/neo_web.wasm
-WEB_OUT = target/web
+WEB_WASM = $(TARGET_DIR)/$(WEB_TARGET)/release/neo_web.wasm
+WEB_OUT = $(TARGET_DIR)/web
 MAINNET_CONFIG ?=
 TESTNET_CONFIG ?=
 CONFIG ?= config/config.example.toml
@@ -99,13 +103,13 @@ help:
 .PHONY: build
 build:
 	@echo "$(GREEN)Building Neo node in debug mode...$(NC)"
-	$(CARGO) build --locked -p neo-node
+	$(CARGO) build --locked -p neo-node --target-dir "$(TARGET_DIR)"
 	@echo "$(GREEN)Build complete!$(NC)"
 
 .PHONY: build-release
 build-release:
 	@echo "$(GREEN)Building Neo node in release mode...$(NC)"
-	$(CARGO) build --locked --release -p neo-node --features $(RELEASE_FEATURES)
+	$(CARGO) build $(NODE_RELEASE_ARGS) --target-dir "$(TARGET_DIR)"
 	@echo "$(GREEN)Release build complete!$(NC)"
 
 .PHONY: build-all
@@ -119,15 +123,15 @@ build-all:
 .PHONY: build-web
 build-web:
 	@echo "$(GREEN)Building the browser light client (WebAssembly)...$(NC)"
-	$(CARGO) build --locked -p neo-web --release --target $(WEB_TARGET)
-	@mkdir -p $(WEB_OUT)
-	cp $(WEB_WASM) neo-web/web/neo-web.js neo-web/web/neo-web.d.ts neo-web/web/index.html $(WEB_OUT)/
+	$(CARGO) build --locked -p neo-web --release --target $(WEB_TARGET) --target-dir "$(TARGET_DIR)"
+	@mkdir -p "$(WEB_OUT)"
+	cp "$(WEB_WASM)" neo-web/web/neo-web.js neo-web/web/neo-web.d.ts neo-web/web/index.html "$(WEB_OUT)/"
 	@echo "$(GREEN)Light client ready in $(WEB_OUT): run 'make serve-web' and open the page$(NC)"
 
 .PHONY: serve-web
 serve-web:
 	@echo "$(GREEN)Serving $(WEB_OUT) at http://127.0.0.1:8765 (Ctrl+C to stop)...$(NC)"
-	python3 -m http.server 8765 --bind 127.0.0.1 --directory $(WEB_OUT) || python -m http.server 8765 --bind 127.0.0.1 --directory $(WEB_OUT)
+	"$(PYTHON)" -m http.server 8765 --bind 127.0.0.1 --directory "$(WEB_OUT)"
 
 .PHONY: clean
 clean:
@@ -139,28 +143,28 @@ clean:
 .PHONY: run
 run: build-release
 	@echo "$(GREEN)Starting Neo Node on MainNet...$(NC)"
-	./$(RELEASE_DIR)/$(CLI_BIN) $(MAINNET_ARGS)
+	"$(RELEASE_DIR)/$(CLI_BIN)$(BIN_EXT)" $(MAINNET_ARGS)
 
 .PHONY: run-release
 run-release: build-release
 	@echo "$(GREEN)Starting Neo Node (release)...$(NC)"
-	./$(RELEASE_DIR)/$(CLI_BIN) $(MAINNET_ARGS)
+	"$(RELEASE_DIR)/$(CLI_BIN)$(BIN_EXT)" $(MAINNET_ARGS)
 
 .PHONY: run-testnet
 run-testnet: build
 	@echo "$(GREEN)Starting Neo Node on TestNet...$(NC)"
-	./$(DEBUG_DIR)/$(CLI_BIN) $(TESTNET_ARGS)
+	"$(DEBUG_DIR)/$(CLI_BIN)$(BIN_EXT)" $(TESTNET_ARGS)
 
 .PHONY: run-mainnet
 run-mainnet: build-release
 	@echo "$(GREEN)Starting Neo Node on MainNet...$(NC)"
-	./$(RELEASE_DIR)/$(CLI_BIN) $(MAINNET_ARGS)
+	"$(RELEASE_DIR)/$(CLI_BIN)$(BIN_EXT)" $(MAINNET_ARGS)
 
 .PHONY: run-daemon
 run-daemon: build
 	@echo "$(GREEN)Starting Neo Node in daemon mode...$(NC)"
 	mkdir -p Logs
-	nohup ./$(DEBUG_DIR)/$(CLI_BIN) $(TESTNET_ARGS) > Logs/neo-daemon.log 2>&1 &
+	nohup "$(DEBUG_DIR)/$(CLI_BIN)$(BIN_EXT)" $(TESTNET_ARGS) > Logs/neo-daemon.log 2>&1 &
 	@echo "$(GREEN)Daemon started; logs in Logs/neo-daemon.log$(NC)"
 
 # Docker targets
@@ -304,11 +308,12 @@ backup-rocksdb:
 # "make release" stages only executables. "make dist" uses the same explicit
 # inputs and archive layout as the GitHub release. Never copy local profiles.
 .PHONY: release
-release: build-release
-	$(CARGO) build --locked --release -p neo-anvil -p neo-validator
+release:
+	$(CARGO) build $(NODE_RELEASE_ARGS) --target "$(HOST_TARGET)" --target-dir "$(TARGET_DIR)"
+	$(CARGO) build --locked --release -p neo-anvil -p neo-validator --target "$(HOST_TARGET)" --target-dir "$(TARGET_DIR)"
 	@mkdir -p dist/bin
 	@for tool in neo-node neo-anvil neo-validator; do \
-		cp "$(RELEASE_DIR)/$$tool$(BIN_EXT)" dist/bin/ || exit 1; \
+		cp "$(DIST_BUILD_DIR)/$$tool$(BIN_EXT)" dist/bin/ || exit 1; \
 	done
 
 .PHONY: dist

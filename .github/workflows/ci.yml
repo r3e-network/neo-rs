@@ -35,6 +35,31 @@ jobs:
         toolchain: "1.100.0"
         components: rustfmt
     - run: cargo fmt --all --check
+  browser:
+    name: Browser light client
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: "1.100.0"
+        targets: wasm32-unknown-unknown
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Check browser code and declarations
+      run: |
+        node --test neo-web/tests/exports.mjs neo-web/tests/balance.mjs
+        npm exec --yes --package=typescript@5.9.3 -- tsc --strict --allowJs --checkJs --noEmit --module NodeNext --target ES2022 neo-web/tests/exports.mjs
+        cargo clippy --locked -p neo-web --lib --target wasm32-unknown-unknown -- -D warnings
+    - name: Load the WebAssembly module with the shipped JavaScript
+      run: |
+        cargo build --locked -p neo-web --release --target wasm32-unknown-unknown
+        stage="$(mktemp -d)"
+        cp neo-web/package.json neo-web/web/neo-web.js target/wasm32-unknown-unknown/release/neo_web.wasm "$stage/"
+        node scripts/test_web_bundle.mjs "$stage"
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
