@@ -17,6 +17,7 @@ import tempfile
 
 
 SCOPE = "contract_state_only"
+INDEX_SECTIONS = {9: "application_logs", 10: "tokens_tracker", 11: "state_reads"}
 MAX_SHARDS = 131072
 MAX_ROWS = 8192
 MAX_REPORT = 64 * 1024
@@ -78,6 +79,9 @@ def inputs(argv):
         parser.add_argument("--" + arg, required=True, type=Path, help=help_text)
     parser.add_argument("--package-sha256", required=True, help="Approved file SHA-256, 64 hex digits")
     parser.add_argument("--expect-id", help="Optional additional logical snapshot ID, 64 hex digits")
+    parser.add_argument("--expect-index", action="append", metavar="NAME=HEX",
+                        help="Compare a section SHA-256 outside the proof. Use once per index ("
+                             + ", ".join(INDEX_SECTIONS.values()) + ").")
     parser.add_argument("--network", required=True, help="Decimal network magic")
     parser.add_argument("--genesis", required=True, help="Genesis hash, Neo RPC format")
     parser.add_argument("--block-hash", required=True, help="Authenticated checkpoint block hash")
@@ -98,6 +102,12 @@ def inputs(argv):
     args.package_sha256 = digest(args.package_sha256)
     if args.expect_id is not None:
         args.expect_id = digest(args.expect_id)
+    args.index_pins = {}
+    for pin in args.expect_index or ():
+        name, sep, value = pin.partition("=")
+        require(sep and name in INDEX_SECTIONS.values(), "expected a supported --expect-index NAME=HEX")
+        require(name not in args.index_pins, "duplicate --expect-index name")
+        args.index_pins[name] = digest(value)
     if args.proofs:
         require(args.proofs.is_dir(), "expected a proof directory")
         limit = args.rows_per_shard if args.rows_per_shard is not None else str(MAX_ROWS)
@@ -119,6 +129,8 @@ def inspect(args, work, stream):
                "--pubkey", key, "--expect-sha256", args.package_sha256]
     if args.expect_id:
         command.extend(["--expect-id", args.expect_id])
+    for name, value in args.index_pins.items():
+        command.extend(["--expect-index", f"{name}={value}"])
     if args.proofs:
         command.extend(["--state-stream", stream])
     report = run_json(command, work, "ncsp inspect")
@@ -145,10 +157,18 @@ def inspect(args, work, stream):
     state_digest = digest(state["sha256"])
     sections = report["sections"]
     require(isinstance(sections, list) and len(sections) == 4, "invalid section list")
+    matched = {}
     for tag, section in enumerate(sections, 8):
         require(uint(section["tag"], 11) == tag, "invalid section order")
-        uint(section["rows"], 2**64 - 1, rows if tag == 8 else 0)
-        digest(section["sha256"])
+        count = uint(section["rows"], 2**64 - 1, rows if tag == 8 else 0)
+        checksum = digest(section["sha256"])
+        name = INDEX_SECTIONS.get(tag)
+        if name in args.index_pins:
+            require(count > 0 and isinstance(history.get(name), dict), f"missing {name} index")
+            require(checksum == args.index_pins[name], f"{name} index SHA-256 mismatch")
+            matched[name] = {"rows": count, "sha256": checksum}
+    if args.index_pins:
+        require(checks.get("indexes_matched") == list(matched), "unexpected index checks")
 
     # Neo RPC hashes are in display order. The NCSJ frame uses wire order.
     def wire(value):
@@ -163,12 +183,12 @@ def inspect(args, work, stream):
     if not args.proofs or state["journal"] is not None:
         require(rows <= MAX_ROWS and state["journal"] == (b"NCSJ" + header).hex() + state_digest,
                 "unsupported or inconsistent state journal")
-    return report
+    return report, matched
 
 
 def verify(args, work):
     stream = work / "state.ncsr"
-    report = inspect(args, work, stream)
+    report, matched = inspect(args, work, stream)
     local = work / "inspect.json"
     local.write_text(json.dumps(report, separators=(",", ":")), encoding="utf-8")
     command = [args.host.absolute()]
@@ -201,7 +221,7 @@ def verify(args, work):
     else:
         require(set(out) <= {"scope", "verified", "vkey", "setup_ms", "verify_ms", "journal"}
                 and out["journal"] == state["journal"], "single proof journal or mode mismatch")
-    return {
+    result = {
         "schema": "neo-rs.ncsp.verify.v1", "scope": SCOPE, "verified": True,
         "mode": "shards" if args.proofs else "single", "network": args.network,
         "genesis": args.genesis, "height": args.height, "block_hash": args.block_hash,
@@ -213,6 +233,9 @@ def verify(args, work):
         "limitations": ["anchors_supplied_by_operator", "execution_not_replayed",
                         "history_logs_and_indexes_not_proven", "no_import_performed"],
     }
+    if matched:
+        result["matched_indexes"] = matched
+    return result
 
 
 def main(argv=None):

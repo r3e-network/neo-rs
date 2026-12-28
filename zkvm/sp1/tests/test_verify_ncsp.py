@@ -65,6 +65,7 @@ class VerifyNcsp(unittest.TestCase):
         self.one = ["--proof", str(self.base / "full.proof")]
         self.many = ["--proofs", str(self.parts), "--rows-per-shard", "2"]
         self.calls = []
+        self.index_pins = []
         self.child_error = (None, None)
 
     def child(self, command, **options):
@@ -77,7 +78,9 @@ class VerifyNcsp(unittest.TestCase):
         self.assertEqual(options["stdin"], subprocess.DEVNULL)
         if args[0] == str(self.base / "node"):
             self.assertEqual(args[1:3], ["ncsp", "inspect"])
-            opts = dict(zip(args[3::2], args[4::2]))
+            pairs = list(zip(args[3::2], args[4::2]))
+            self.assertCountEqual([v for k, v in pairs if k == "--expect-index"], self.index_pins)
+            opts = {k: v for k, v in pairs if k != "--expect-index"}
             self.assertEqual(opts.pop("--package"), str(self.base / "archive"))
             self.assertEqual(opts.pop("--pubkey"), self.key)
             self.assertEqual(opts.pop("--expect-sha256"), self.sha)
@@ -152,6 +155,72 @@ class VerifyNcsp(unittest.TestCase):
         many = self.call(self.many, True)
         self.assertEqual((many["mode"], many["verified_shards"]), ("shards", 2))
         self.assertEqual(single["snapshot_id"], many["snapshot_id"])
+        for result in (single, many):
+            self.assertNotIn("matched_indexes", result)
+
+    def test_expected_indexes_are_matched_separately_from_the_proof(self):
+        expected = {}
+        flags = []
+        for i, name in enumerate(("application_logs", "tokens_tracker", "state_reads"), 1):
+            value = ("a" + str(i)) * 32
+            expected[name] = {"rows": i, "sha256": value}
+            self.report["sections"][i].update(expected[name])
+            self.report["history"][name] = {}
+            self.index_pins.append(name + "=" + value)
+            flags[:0] = ["--expect-index", name + "=" + value.upper()]
+        self.report["checks"]["indexes_matched"] = list(expected)
+        for mode in (self.one, self.many):
+            with self.subTest(mode=mode[0]):
+                out = self.call(mode + flags, True)
+                self.assertEqual(out["matched_indexes"], expected)
+                self.assertIn("history_logs_and_indexes_not_proven", out["limitations"])
+        with patch.dict(self.report["checks"], indexes_matched=list(reversed(expected))):
+            self.call(self.one + flags)
+            self.assertEqual(len(self.calls), 1)
+        self.single["verified"] = False
+        self.call(self.one + flags)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_expected_index_requires_its_own_nonempty_section_and_inspection(self):
+        name = "tokens_tracker"
+        self.index_pins = [name + "=" + self.digest]
+        flags = self.one + ["--expect-index", self.index_pins[0]]
+        history, checks = self.report["history"], self.report["checks"]
+        section = self.report["sections"][2]
+        history[name] = {}
+        checks["indexes_matched"] = [name]
+        self.report["sections"][3]["rows"] = 0  # Unrequested, absent index.
+        for target, key, value in [
+            (section, "tag", 9), (section, "rows", 0), (section, "rows", True),
+            (section, "rows", 2**64), (section, "sha256", self.sha),
+            (history, name, None), (history, name, []),
+            (checks, "indexes_matched", []), (checks, "indexes_matched", name),
+            (checks, "indexes_matched", [name, name]),
+            (checks, "indexes_matched", ["application_logs", name]),
+        ]:
+            with self.subTest(key=key, value=value), patch.dict(target, {key: value}):
+                self.call(flags)
+                self.assertEqual(len(self.calls), 1)
+        for target, key in [(checks, "indexes_matched"), (history, name)]:
+            with self.subTest(missing=key), patch.dict(target):
+                del target[key]
+                self.call(flags)
+                self.assertEqual(len(self.calls), 1)
+        result = self.call(flags, True)
+        self.assertEqual(result["matched_indexes"], {name: {"rows": 8, "sha256": self.digest}})
+
+    def test_invalid_or_duplicate_index_fails_before_inspection(self):
+        prefix = "state_reads="
+        valid = prefix + self.digest
+        for bad in ["", "state_reads", "State_Reads=" + self.digest, "chain=" + self.digest,
+                    prefix + "0x" + self.digest, valid[:-1], valid + "0", valid[:-1] + "g",
+                    valid + " ", valid + "=extra"]:
+            with self.subTest(bad=bad):
+                self.call(self.one + ["--expect-index", bad])
+                self.assertFalse(self.calls)
+        for repeat in (valid, prefix + self.sha):
+            self.call(self.one + ["--expect-index", valid, "--expect-index", repeat])
+            self.assertFalse(self.calls)
 
     def test_large_state_without_single_frame_journal_requires_all_shards(self):
         self.header = self.header[:112] + struct.pack("<Q", 8193)
