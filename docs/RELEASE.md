@@ -39,20 +39,27 @@ individual Rust crates.
 
 ## Tagging
 
+The `v1.3.0` source tag remains in place. A progress reporting error during
+the live backup drill halted the release before any assets were published.
+Do not move that tag, re-run its push workflow or backfill its assets.
+Use `v1.3.1` for the corrected release.
+
 Use a `v`-prefixed SemVer tag, at most 64 ASCII characters, matching the
 `neo-node` package in the tagged commit. For an approved release such as
-`v1.3.0`, tag the reviewed commit and push only that tag to the intended remote.
+`v1.3.1`, tag the reviewed commit and push only that tag to the intended remote.
 
 ```bash
-git tag -a v1.3.0 -m "neo-rs v1.3.0"
-git push origin refs/tags/v1.3.0
+git tag -a v1.3.1 -m "neo-rs v1.3.1"
+git push origin refs/tags/v1.3.1
 ```
 
 The tag workflow checks the version before building. It packages Linux and
 macOS for x86-64 and ARM64, Windows for x86-64, and both `.tar.gz` and
 `.zip` for the browser client. Each native archive contains `neo-node`,
 `neo-anvil`, `neo-validator`, the example profile, operator guides and
-selected scripts. Inspect the actual file list for older tags.
+selected scripts. The two macOS jobs use native Intel and ARM64 runners
+and test all three tools before packaging. Inspect the actual file list
+for older tags.
 
 ## Publication and backfills
 
@@ -64,12 +71,18 @@ selected scripts. Inspect the actual file list for older tags.
   tag. Verify the target commit first. Select `skip_docker` for an
   archive-only backfill. A branch dispatch with no tag builds development
   artifacts without creating a GitHub release.
-- Only a stable release tag push promotes GitHub's latest release and the
-  Docker `latest` tag. Prereleases and manual backfills do not promote
-  either. After publication the workflow builds and pushes a versioned
-  image. A separate step checks GitHub’s current release again before
-  assigning the built digest to `latest`. Retrying an older build leaves
-  `latest` in place. Check the image separately after publication.
+- Starting with v1.3.1, publication jobs are serialized. Wait for publication
+  before pushing another release. GitHub keeps one pending job per group and
+  can replace an earlier waiting job with a newer one.
+- Only a stable tag push with a version higher than every published stable
+  release requests promotion to GitHub's latest release. Build metadata does
+  not affect precedence. Prereleases and manual backfills do not promote
+  either channel. For eligible historical tags, use a manual backfill from
+  the current branch. This excludes the cancelled v1.3.0 release. Re-running
+  an original push would use its older workflow rules.
+- After publication the workflow builds and pushes a versioned image. A
+  separate step checks GitHub's current release again before assigning the
+  built digest to `latest`. Check the image separately after publication.
 
 ## Post-release
 - Check that the published release body matches the reviewed notes for this tag.

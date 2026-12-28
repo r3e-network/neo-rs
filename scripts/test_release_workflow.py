@@ -50,6 +50,7 @@ gh() {
   case "$1 $2 ${3:-}" in
     "api --paginate "*)
       if [[ "${4:-}" == --jq ]]; then jq -r "$5" <<< "$RELEASES"; else printf '%s\n' "$RELEASES"; fi
+      [[ "$FAIL_AT" != releases ]] || return 1
       ;;
     "api repos/$GITHUB_REPOSITORY/releases/latest "*)
       [[ "$FAIL_AT" != latest ]] || return 1
@@ -120,6 +121,15 @@ class ReleaseWorkflow(unittest.TestCase):
         self.step(VERSION, success=False)
         web.write_text('{}')
         self.step(VERSION, success=False)
+
+    def test_both_macos_targets_run_the_native_smoke_test(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"target: aarch64-apple-darwin\s+os: macos-15\s")
+        self.assertRegex(workflow, r"target: x86_64-apple-darwin\s+os: macos-15-intel\s")
+        smoke = workflow.split("- name: Smoke-test binaries", 1)[1].split("- name:", 1)[0]
+        self.assertNotIn("if:", smoke)
+        for binary in ("neo-node", "neo-anvil", "neo-validator"):
+            self.assertIn(f"/{binary}${{EXT}}", smoke)
 
     def test_image_build_only_pushes_a_versioned_tag(self):
         step = "Prepare tags"
@@ -498,6 +508,57 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(calls.index("POST"), calls.index("release upload"))
         self.assertLess(calls.index("release upload"), calls.index("PATCH"))
         self.assertNotIn("release upload", self.step(UPLOAD, POST_ID="null", success=False))
+
+    def test_publishers_serialize_across_tags(self):
+        publish = WORKFLOW.read_text(encoding="utf-8").split("\n  publish-assets:\n", 1)[1]
+        job = publish.split("\n    steps:", 1)[0]
+        self.assertRegex(job, r"concurrency:\s+group: [a-zA-Z0-9-]+\s+cancel-in-progress: false\s")
+
+    def test_first_stable_push_is_promoted(self):
+        calls = self.step(UPLOAD)
+        self.assertIn("make_latest=true", calls)
+        self.assertLess(calls.index("release upload"), calls.index("PATCH"))
+
+    def test_latest_uses_numeric_stable_precedence_across_release_pages(self):
+        for tag, published, expected in (
+            ("v1.3.0", "v1.3.1", False),
+            ("v1.3.1", "v1.3.0", True),
+            ("v1.9.99", "v1.10.0", False),
+            ("v1.10.0", "v1.9.99", True),
+            ("v1.3.10", "v1.3.9", True),
+            ("v1.3.0+different", "v1.3.0+old.4-git", False),
+            ("v1.3.0", "v1.3.0+old", False),
+            ("v1.3.0+build", "v1.2.99", True),
+            ("v1.3.9007199254740993", "v1.3.9007199254740992", True),
+        ):
+            with self.subTest(tag=tag, published=published):
+                records = [
+                    {"tag_name": "v99.0.0", "draft": True, "prerelease": False},
+                    {"tag_name": "v98.0.0", "draft": False, "prerelease": True},
+                    {"tag_name": "v97.0.0-rc.1", "draft": False, "prerelease": False},
+                    {"tag_name": "v1.0.0", "draft": False, "prerelease": False},
+                ]
+                later_page = [{"tag_name": published, "draft": False, "prerelease": False}]
+                pages = json.dumps(records) + "\n" + json.dumps(later_page)
+                calls = self.step(UPLOAD, TAG=tag, RELEASES=pages)
+                self.assertIn(f"release upload {tag}", calls)
+                self.assertIn(f"make_latest={str(expected).lower()}", calls)
+
+    def test_resuming_an_older_draft_does_not_promote_it(self):
+        draft = {"tag_name": TAG, "draft": True, "prerelease": False, "id": 17,
+                 "name": f"neo-rs {TAG} (run 321)"}
+        published = {"tag_name": "v1.3.1", "draft": False, "prerelease": False}
+        calls = self.step(UPLOAD, GITHUB_RUN_ATTEMPT="2", RELEASES=json.dumps([published, draft]))
+        self.assertNotIn("POST", calls)
+        self.assertIn("release upload", calls)
+        self.assertIn("make_latest=false", calls)
+
+    def test_incomplete_release_listing_stops_before_writing(self):
+        for failure in ({"FAIL_AT": "releases"}, {"RELEASES": ""}, {"RELEASES": "{}"},
+                        {"RELEASES": "[]\ninvalid"}, {"RELEASES": '[{"tag_name":"v1.3.1"}]'}):
+            with self.subTest(failure=failure):
+                calls = self.step(UPLOAD, success=False, **failure).splitlines()
+                self.assertEqual(calls, ["api --paginate repos/test/repo/releases?per_page=100"])
 
     def test_failed_publish_resumes_only_its_own_draft(self):
         title = f"neo-rs {TAG} (run 321)"

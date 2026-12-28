@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Target release tag to build and upload assets to (e.g. v1.3.0)'
+        description: 'Target release tag to build and upload assets to (e.g. v1.3.1)'
         required: false
         type: string
       skip_docker:
@@ -236,7 +236,7 @@ jobs:
             ext: ""
             node_features: full,ai-first,tee
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
             ext: ""
             node_features: full,ai-first,tee
           - target: x86_64-pc-windows-msvc
@@ -274,7 +274,6 @@ jobs:
           cargo build --release --locked --target "${{ matrix.target }}" -p neo-node --features "${{ matrix.node_features }}"
           cargo build --release --locked --target "${{ matrix.target }}" -p neo-anvil -p neo-validator
       - name: Smoke-test binaries
-        if: ${{ !(matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64') }}
         shell: bash
         env:
           NODE_VERSION: ${{ needs.resolve-tag.outputs.node_version }}
@@ -398,6 +397,11 @@ jobs:
     if: ${{ success() && needs.resolve-tag.outputs.publish_release == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Serialize the release list read and publication across tags without
+    # interrupting an upload already in progress.
+    concurrency:
+      group: release-publish-assets
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -488,9 +492,11 @@ jobs:
           title="neo-rs $TAG"
           marker="$title (run $GITHUB_RUN_ID)"
           # This ID is stable across re-runs. Match every page, including drafts.
-          existing=$(gh api --paginate "$releases?per_page=100" |
-            jq -r --arg tag "$TAG" --arg marker "$marker" '
-              .[] | select(.tag_name == $tag) | [.id, .draft, (.name == $marker)] | @tsv')
+          catalog=$(gh api --paginate "$releases?per_page=100" |
+            jq -ce 'if type == "array" then map({id, tag_name, name, draft, prerelease})
+                    else error("Expected a page of GitHub releases") end')
+          existing=$(jq -r --arg tag "$TAG" --arg marker "$marker" '
+            .[] | select(.tag_name == $tag) | [.id, .draft, (.name == $marker)] | @tsv' <<< "$catalog")
           if [[ "$existing" == *$'\n'* ]]; then
             echo "::error::Multiple releases match $TAG. Resolve them before uploading assets."
             exit 1
@@ -510,7 +516,27 @@ jobs:
               echo "::error::An existing draft for $TAG belongs to another release. Resume the original run or review that draft."
               exit 1
             fi
-          else
+          fi
+
+          # A slow build or a resumed draft can finish after a newer release.
+          # Compare each canonical decimal component by digit count, then by
+          # equal-width digits. jq's floating-point numbers can lose precision.
+          latest=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$PRERELEASE" == false ]]; then
+            latest=$(jq -ser --arg tag "$TAG" '
+              def stable_version:
+                sub("^[vV]"; "") | sub("[+][0-9A-Za-z-]+([.][0-9A-Za-z-]+)*$"; "") |
+                split(".") | select(length == 3 and all(.[]; test("^(0|[1-9][0-9]*)$"))) |
+                map([length, .]);
+              ($tag | stable_version) as $candidate |
+              [.[][] | select(.draft != true and .prerelease != true) |
+                if .draft != false or .prerelease != false or (.tag_name | type) != "string" or .tag_name == ""
+                then error("Incomplete GitHub release metadata")
+                else .tag_name | stable_version end] |
+              ($candidate > (max // [])) | tostring' <<< "$catalog")
+          fi
+
+          if [[ -z "$existing" ]]; then
             notes=(-F generate_release_notes=true)
             if [[ -s "docs/releases/$TAG.md" ]]; then
               notes=(-F "body=@docs/releases/$TAG.md")
@@ -526,8 +552,6 @@ jobs:
           gh release upload "$TAG" release-assets/* --clobber
           # Keep the marker until every upload succeeds and publication is confirmed.
           # The API otherwise promotes a newly published historical backfill.
-          latest=false
-          if [[ "$GITHUB_EVENT_NAME" == push && "$PRERELEASE" == false ]]; then latest=true; fi
           if ! gh api --method PATCH "$releases/$id" -f name="$title" -F draft=false -f make_latest="$latest" |
               jq -e --arg tag "$TAG" --arg name "$title" \
                 '.tag_name == $tag and .draft == false and .name == $name' >/dev/null; then
