@@ -315,7 +315,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     payload.sort_history_for_storage();
     finish_stage(&mut stage, "sort_history");
     let mut hints_report = super::hints::VerifiedTokenHintsReport::default();
-    let import_result: Result<(u64, u64)> = (|| {
+    let import_result: Result<(u64, u64, bool)> = (|| {
         apply_cutoff_import(
             system,
             &settings,
@@ -345,7 +345,12 @@ pub(in crate::sync) fn import_downloaded_ncsp(
                     .map_err(anyhow::Error::msg)
                     .context("persist verified NCSP cutoff in ApplicationLogs")?;
             }
-            return Ok((0, 0));
+            // The cutoff is the tip. Only its verified StateRoot (possibly
+            // supplied by an RPC) advances the durable validation cursor.
+            let verified = neo_system::state_service::read_validated_root_cursor(
+                &system.try_read_snapshot()?,
+            )? == Some(manifest.tip_height);
+            return Ok((0, 0, verified));
         }
 
         // 5. Phase 3: Verified parallel tail replay (`cutoff_height + 1 ..= tip_height`).
@@ -482,15 +487,14 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         }
 
         let tip_cache = StoreCache::new_from_snapshot(store.snapshot());
-        let tip_witness_verified = verify_tip_state_root_witness_with_snapshot(
+        let mut tip_witness_verified = verify_tip_state_root_witness_with_snapshot(
             tip_cache.data_cache(),
             &manifest.tip_state_root,
             &settings,
         )?;
-        let mut external_tip_witness_verified = false;
         for anchor in &external_tip_anchors {
             if let Some(witness) = &anchor.witness {
-                verify_tip_state_root_witness_with_snapshot(
+                tip_witness_verified |= verify_tip_state_root_witness_with_snapshot(
                     tip_cache.data_cache(),
                     &EpochRootAnchor {
                         height: manifest.tip_height,
@@ -499,10 +503,9 @@ pub(in crate::sync) fn import_downloaded_ncsp(
                     },
                     &settings,
                 )?;
-                external_tip_witness_verified = true;
             }
         }
-        if !cfg!(test) && !tip_witness_verified && !external_tip_witness_verified {
+        if !cfg!(test) && !tip_witness_verified {
             bail!(
                 "NCSP v3 import requires a verified StateValidator witness at tip height {}",
                 manifest.tip_height
@@ -521,7 +524,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
                 .iter()
                 .find_map(|anchor| anchor.witness.clone())
         });
-        if let Some(witness) = verified_tip_witness {
+        if let Some(witness) = verified_tip_witness.filter(|_| tip_witness_verified) {
             let mut validated = neo_system::state_service::StateRoot::new_current(
                 manifest.tip_height,
                 manifest.tip_state_root.root_hash,
@@ -545,7 +548,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             .reanchor_runtime_caches_to_store_tip()
             .map_err(|e| anyhow::anyhow!("reanchor runtime caches after NCSP v3 import: {e}"))?;
 
-        Ok((tail_empty_blocks, tail_tx_blocks))
+        Ok((tail_empty_blocks, tail_tx_blocks, tip_witness_verified))
     })();
 
     let import_result = import_result.and_then(|counts| {
@@ -559,7 +562,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         finish_import(&system.store(), Some(&history))?;
         Ok(counts)
     });
-    let (tail_empty_blocks, tail_tx_blocks) = match import_result {
+    let (tail_empty_blocks, tail_tx_blocks, tip_witness_verified) = match import_result {
         Ok(counts) => counts,
         Err(err) => {
             if has_incomplete_ncsp_import(&system.store()) {
@@ -587,7 +590,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         traceable_empty_blocks_folded: tail_empty_blocks,
         traceable_tx_blocks: tail_tx_blocks,
         epoch_roots_verified: if manifest.tail_block_count == 0 { 1 } else { 2 },
-        tip_witness_verified: !manifest.tip_header.witness.invocation_script().is_empty(),
+        tip_witness_verified,
         elapsed_secs,
     })
 }

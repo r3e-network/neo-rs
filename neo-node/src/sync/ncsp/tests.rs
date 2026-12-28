@@ -565,6 +565,10 @@ async fn ncsp_v3_single_store_roundtrip_keeps_traceable_ledger_and_rejects_tampe
     let dst = make_test_system(settings.clone());
     let summary = import_ncsp_file(&dst, &pkg).expect("import single-store v3");
     assert_live_root_indices(&dst, 60);
+    assert!(
+        !summary.tip_witness_verified,
+        "the block header alone is not a StateRoot witness"
+    );
     assert_eq!(summary.final_height, 60);
     assert_eq!(summary.traceable_window_start, 45);
     let actual_root = read_state_root_record(&dst.store_cache(), 60)
