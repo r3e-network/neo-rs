@@ -36,7 +36,7 @@ fn autoupgrade_conflict(option: &str) -> clap::Error {
 fn check_deployment_arguments(matches: &clap::ArgMatches) -> clap::error::Result<()> {
     use crate::config::NodeRole;
     use clap::parser::ValueSource;
-    let Some((command @ ("run" | "init"), child)) = matches.subcommand() else {
+    let Some((command @ ("run" | "init" | "import-ncsp"), child)) = matches.subcommand() else {
         return Ok(());
     };
     let repeated = |id: &str| {
@@ -49,6 +49,32 @@ fn check_deployment_arguments(matches: &clap::ArgMatches) -> clap::error::Result
             format!("conflicting --{name} values before and after {command}\n"),
         )
     };
+    if command != "init" {
+        let pin = "ncsp_package_sha256";
+        if repeated(pin) && matches.get_one::<[u8; 32]>(pin) != child.get_one::<[u8; 32]>(pin) {
+            return Err(conflict("ncsp-package-sha256"));
+        }
+        let policy = "ncsp_policy";
+        if repeated(policy)
+            && matches.get_one::<std::path::PathBuf>(policy)
+                != child.get_one::<std::path::PathBuf>(policy)
+        {
+            return Err(conflict("ncsp-policy"));
+        }
+        let root = "trusted_state_root";
+        if repeated(root)
+            && crate::sync::ncsp::resolve_trusted_state_root(
+                matches.get_one::<String>(root).map(String::as_str),
+                child.get_one::<String>(root).map(String::as_str),
+            )
+            .is_err()
+        {
+            return Err(conflict("trusted-state-root"));
+        }
+        if command == "import-ncsp" {
+            return Ok(());
+        }
+    }
     if repeated("role") && matches.get_one::<NodeRole>("role") != child.get_one::<NodeRole>("role")
     {
         return Err(conflict("role"));
@@ -463,15 +489,8 @@ impl NodeCli {
             ));
         }
         let parent_export = cli.export_ncsp.is_some();
-        let parent_pin = cli.ncsp_package_sha256;
         cli.normalize_subcommand();
-        if parent_pin.is_some() && parent_pin != cli.ncsp_package_sha256 {
-            return Err(clap::Error::raw(
-                clap::error::ErrorKind::ArgumentConflict,
-                "conflicting --ncsp-package-sha256 values before and after the subcommand\n",
-            ));
-        }
-        if cli.ncsp_package_sha256.is_some()
+        if (cli.ncsp_package_sha256.is_some() || cli.ncsp_policy.is_some())
             && (cli.list_roles
                 || cli.incompatible_operation(false, true).is_some()
                 || matches
@@ -480,7 +499,7 @@ impl NodeCli {
         {
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
-                "--ncsp-package-sha256 applies only to indexed NCSP imports and node startup\n",
+                "--ncsp-package-sha256 and --ncsp-policy apply only to indexed NCSP imports and node startup\n",
             ));
         }
         // Clap checks conflicts within each command. Check both positions
@@ -551,6 +570,8 @@ impl NodeCli {
                 backend,
                 trust_ncsp_indexes,
                 ncsp_package_sha256,
+                ncsp_policy,
+                trusted_state_root,
                 health_port,
                 health_max_header_lag,
                 health_min_peers,
@@ -568,6 +589,8 @@ impl NodeCli {
                 self.role = role.or(self.role);
                 self.trust_ncsp_indexes |= trust_ncsp_indexes;
                 self.ncsp_package_sha256 = ncsp_package_sha256.or(self.ncsp_package_sha256);
+                self.ncsp_policy = ncsp_policy.or(self.ncsp_policy.take());
+                self.trusted_state_root = trusted_state_root.or(self.trusted_state_root.take());
                 if role_public_key.is_some() {
                     self.role_public_key = role_public_key;
                 }
@@ -657,10 +680,14 @@ impl NodeCli {
                 input,
                 trust_indexes,
                 ncsp_package_sha256,
+                ncsp_policy,
+                trusted_state_root,
             } => {
                 self.import_ncsp = Some(input);
                 self.trust_ncsp_indexes |= trust_indexes;
                 self.ncsp_package_sha256 = ncsp_package_sha256.or(self.ncsp_package_sha256);
+                self.ncsp_policy = ncsp_policy.or(self.ncsp_policy.take());
+                self.trusted_state_root = trusted_state_root.or(self.trusted_state_root.take());
             }
             NodeCommand::Ncsp { action } => {
                 self.ncsp_command = Some(action);

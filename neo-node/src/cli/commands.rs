@@ -4,6 +4,10 @@ use clap::Subcommand;
 use neo_system::snapshot_history::SnapshotIndex;
 use std::path::PathBuf;
 
+pub(super) const NCSP_POLICY_HELP: &str = "Trusted local NCSP v4 JSON policy. Requires \
+    --trust-ncsp-indexes, --ncsp-package-sha256 and --trusted-state-root or their TOML \
+    equivalents. Only pinned_checkpoint can authorize an unsigned state root.";
+
 /// Optional modern subcommand interface (all legacy top-level flags remain supported).
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum NodeCommand {
@@ -50,6 +54,11 @@ pub(crate) enum NodeCommand {
         /// Pin the exact v4 package_sha256 from ncsp inspect. Requires explicit index trust.
         #[arg(long, value_name = "HEX", value_parser = crate::config::parse_ncsp_package_sha256)]
         ncsp_package_sha256: Option<[u8; 32]>,
+        #[arg(long, value_name = "FILE", help = NCSP_POLICY_HELP)]
+        ncsp_policy: Option<PathBuf>,
+        /// Trusted NCSP state root at the package tip. Must match the profile pin.
+        #[arg(long, value_name = "HEIGHT:ROOT")]
+        trusted_state_root: Option<String>,
         /// Overrides the health/metrics HTTP port.
         #[arg(long, value_name = "PORT")]
         health_port: Option<u16>,
@@ -157,6 +166,11 @@ pub(crate) enum NodeCommand {
         /// Pin the exact v4 package_sha256 from ncsp inspect. Requires explicit index trust.
         #[arg(long, value_name = "HEX", value_parser = crate::config::parse_ncsp_package_sha256)]
         ncsp_package_sha256: Option<[u8; 32]>,
+        #[arg(long, value_name = "FILE", help = NCSP_POLICY_HELP)]
+        ncsp_policy: Option<PathBuf>,
+        /// Trusted NCSP state root at the package tip. Must match the profile pin.
+        #[arg(long, value_name = "HEIGHT:ROOT")]
+        trusted_state_root: Option<String>,
     },
     /// Stream live contract storage entries to JSONL or CSV.
     DumpStorage {
@@ -265,7 +279,7 @@ pub(crate) enum NodeCommand {
         /// Remote sidecar TCP address (`HOST:PORT`).
         #[arg(long, value_name = "ADDR")]
         peer: String,
-        /// Trusted committee-signed StateRoot hash (`0x...` hex).
+        /// Independently authenticated `StateRoot` hash (`0x...` hex).
         #[arg(long, value_name = "ROOT_HASH")]
         root: String,
         /// Destination persistent storage directory.
@@ -322,10 +336,10 @@ pub(crate) enum NodeCommand {
         /// Expected Neo N3 network magic number (default: MainNet `860833102`).
         #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
         network_magic: u32,
-        /// Trusted committee-signed `StateRoot` block height.
+        /// Independently authenticated `StateRoot` block height.
         #[arg(long, value_name = "HEIGHT")]
         root_index: u32,
-        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        /// Independently authenticated `StateRoot` hash (`0x...` hex).
         #[arg(long, value_name = "ROOT_HASH")]
         root: String,
     },
@@ -346,10 +360,10 @@ pub(crate) enum NodeCommand {
         /// Expected Neo N3 network magic number (default: MainNet `860833102`).
         #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
         network_magic: u32,
-        /// Trusted committee-signed `StateRoot` block height.
+        /// Independently authenticated `StateRoot` block height.
         #[arg(long, value_name = "HEIGHT")]
         root_index: u32,
-        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        /// Independently authenticated `StateRoot` hash (`0x...` hex).
         #[arg(long, value_name = "ROOT_HASH")]
         root: String,
         /// Concurrent NeoFS chunk download workers.
@@ -509,10 +523,10 @@ pub(crate) enum SnapshotCommand {
         /// Expected Neo N3 network magic number (default: MainNet `860833102`).
         #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
         network_magic: u32,
-        /// Trusted committee-signed `StateRoot` block height.
+        /// Independently authenticated `StateRoot` block height.
         #[arg(long, value_name = "HEIGHT")]
         root_index: u32,
-        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        /// Independently authenticated `StateRoot` hash (`0x...` hex).
         #[arg(long, value_name = "ROOT_HASH")]
         root: String,
     },
@@ -521,7 +535,7 @@ pub(crate) enum SnapshotCommand {
         /// Remote sidecar TCP address (`HOST:PORT`).
         #[arg(long, value_name = "ADDR")]
         peer: String,
-        /// Trusted committee-signed StateRoot hash (`0x...` hex).
+        /// Independently authenticated `StateRoot` hash (`0x...` hex).
         #[arg(long, value_name = "ROOT_HASH")]
         root: String,
         /// Destination persistent storage directory.
@@ -551,10 +565,10 @@ pub(crate) enum SnapshotCommand {
         /// Expected Neo N3 network magic number (default: MainNet `860833102`).
         #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
         network_magic: u32,
-        /// Trusted committee-signed `StateRoot` block height.
+        /// Independently authenticated `StateRoot` block height.
         #[arg(long, value_name = "HEIGHT")]
         root_index: u32,
-        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        /// Independently authenticated `StateRoot` hash (`0x...` hex).
         #[arg(long, value_name = "ROOT_HASH")]
         root: String,
         /// Concurrent NeoFS chunk download workers.
@@ -573,6 +587,18 @@ pub(crate) struct InspectPins {
     /// Require the exact signed file digest before decoding any state rows.
     #[arg(long, value_name = "SHA256", value_parser = crate::config::parse_ncsp_package_sha256)]
     pub expect_sha256: Option<[u8; 32]>,
+    /// Independently authenticated block hash at the committed checkpoint height.
+    #[arg(long, value_name = "0xHASH")]
+    pub expect_block_hash: Option<String>,
+    /// Write a local pinned_checkpoint policy without SP1. This can authorize
+    /// an unsigned state root. Obtain --trusted-state-root and --expect-block-hash
+    /// from a trusted full-replay node at the same height.
+    #[arg(
+        long, value_name = "NEW_PATH",
+        requires_all = ["expect_block_hash", "expect_sha256", "trusted_state_root"],
+        conflicts_with_all = ["state_stream", "state_input"]
+    )]
+    pub write_checkpoint_policy: Option<PathBuf>,
     /// Match a nonempty signed section against an independently approved digest.
     /// Repeat for application_logs, tokens_tracker and/or state_reads.
     #[arg(long, value_name = "NAME=SHA256", value_parser = parse_index_pin)]

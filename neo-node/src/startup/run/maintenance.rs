@@ -50,13 +50,14 @@ pub(super) async fn initialize_chain_and_run_maintenance(
     }
     let trust_indexes = config.fast_sync.trust_indexes;
     config.fast_sync.validate_package_pin()?;
-    let pinned_restore = if let Some(pin) = config.fast_sync.package_sha256 {
+    let pinned_restore = if config.fast_sync.package_sha256.is_some() {
         if explicit_maintenance {
             bail!(
                 "an NCSP package pin cannot be combined with log rewrites or NEO_EXIT_AFTER_GENESIS"
             );
         }
-        let installed = crate::sync::fast_sync::check_installed_package_pin(system, pin)?;
+        let installed =
+            crate::sync::fast_sync::check_installed_package_pin(system, &config.fast_sync)?;
         // Backup never imports a file, even with an enabled bootstrap profile.
         if !installed && (!ncsp_requested || cli.backup_dir.is_some()) {
             bail!(

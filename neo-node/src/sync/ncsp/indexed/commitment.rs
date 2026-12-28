@@ -65,20 +65,20 @@ pub(super) struct SectionDigest {
     sha256: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct StateDigest {
     pub(super) rows: u64,
     pub(super) sha256: String,
     /// Absent outside the guest's supported limits. This is an expected
     /// public output, never evidence that a proof exists or was verified.
-    journal: Option<String>,
+    pub(super) journal: Option<String>,
 }
 
 #[derive(Serialize)]
 pub(super) struct Contents {
     pub(super) snapshot_id: String,
     sections: [SectionDigest; STORE_COUNT],
-    contract_state: StateDigest,
+    pub(super) contract_state: StateDigest,
     #[serde(skip)]
     input: Option<Capture>,
 }

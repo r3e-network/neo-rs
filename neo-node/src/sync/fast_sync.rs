@@ -304,6 +304,18 @@ fn direct_package_file_name(
     format!("{stem}.{ext}")
 }
 
+/// Validate explicit v4 download configuration without connecting to a
+/// mirror. Private networks may use direct packages but have no NGD key.
+pub(crate) fn check_indexed_download(settings: &FastSyncSection, network: u32) -> Result<()> {
+    if matches!(
+        resolve_download_target(settings, network)?,
+        DownloadTarget::Catalog { .. }
+    ) {
+        ngd_network_key(network)?;
+    }
+    Ok(())
+}
+
 fn resolve_download_target(settings: &FastSyncSection, network: u32) -> Result<DownloadTarget> {
     let raw_url = catalog_source::effective_fast_sync_url(settings, network);
     let parsed = validate_http_url(raw_url, "fast sync")?;
@@ -462,12 +474,20 @@ fn ensure_ncsp_bootstrap_allowed_for_height(
 
 /// A local package can belong to a private network with no NGD catalog.
 /// A fresh or interrupted import must still verify the file itself.
-pub(crate) fn check_installed_package_pin(system: &NeoSystem, pin: [u8; 32]) -> Result<bool> {
+pub(crate) fn check_installed_package_pin(
+    system: &NeoSystem,
+    settings: &FastSyncSection,
+) -> Result<bool> {
+    settings.validate_package_pin()?;
+    anyhow::ensure!(
+        settings.package_sha256.is_some(),
+        "missing NCSP package pin"
+    );
     if bootstrap_height(system) == 0 {
         return Ok(false);
     }
     let key = crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?;
-    installed_indexed_snapshot(system, system.settings().network, key.as_deref(), Some(pin))
+    installed_indexed_snapshot(system, system.settings().network, key.as_deref(), settings)
 }
 
 /// Only the recorded source of a completed v4 restore can satisfy a file
@@ -476,7 +496,7 @@ fn installed_indexed_snapshot(
     system: &NeoSystem,
     network: u32,
     operator: Option<&[u8; neo_cryptography::pqc::ML_DSA_65_PUBLIC_KEY_LEN]>,
-    package_sha256: Option<[u8; 32]>,
+    settings: &FastSyncSection,
 ) -> Result<bool> {
     let height = bootstrap_height(system);
     if height == 0 {
@@ -486,7 +506,7 @@ fn installed_indexed_snapshot(
     let history = neo_system::snapshot_history::SnapshotHistory::read_bound(&view, network, height)
         .map_err(anyhow::Error::msg)?
         .filter(|h| h.version == crate::sync::ncsp::indexed::VERSION);
-    if let Some(pin) = package_sha256
+    if let Some(pin) = settings.package_sha256
         && !history
             .as_ref()
             .and_then(|h| h.source.as_ref())
@@ -516,6 +536,7 @@ fn installed_indexed_snapshot(
     {
         bail!("fast sync: installed indexed NCSP does not match the trusted state root");
     }
+    crate::sync::ncsp::indexed::check_installed_policy(settings, system.settings(), &history)?;
     let Some(source) = history.source else {
         // Older records do not identify the signer. Keep the original path.
         return Ok(false);
@@ -552,7 +573,7 @@ pub(crate) async fn run_ngd_fast_sync(
         let key = crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?;
         let can_resume = !import_only && matches!(target, DownloadTarget::Catalog { .. });
         if (can_resume || settings.package_sha256.is_some())
-            && installed_indexed_snapshot(system, network, key.as_deref(), settings.package_sha256)?
+            && installed_indexed_snapshot(system, network, key.as_deref(), settings)?
             && can_resume
         {
             ngd_network_key(network)?;
@@ -744,7 +765,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 &package_path,
                 key,
                 catalog_tip,
-                settings.package_sha256,
+                settings,
             )
         } else {
             crate::sync::ncsp::import_downloaded_ncsp(system, &package_path, layout)

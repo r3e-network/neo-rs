@@ -31,7 +31,7 @@ mod window_codec;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(in crate::sync) use tests::indexed_cases::download_fixture;
+pub(in crate::sync) use tests::indexed_cases::{download_fixture, download_target};
 
 pub(in crate::sync) use format::ImportLayout;
 pub(crate) use format::{
@@ -89,7 +89,7 @@ pub(crate) fn import_local(
 ) -> anyhow::Result<ImportNcspSummary> {
     settings.validate_package_pin()?;
     if settings.trust_indexes {
-        return indexed::import(system, path, settings.package_sha256);
+        return indexed::import(system, path, settings);
     }
     if peek_ncsp_version(path)? == Some(indexed::VERSION) {
         anyhow::bail!(

@@ -3,10 +3,11 @@
 use super::{Audit, Package};
 use crate::cli::InspectTarget;
 use crate::config::{NodeConfig, NodeRole, StorageBackend};
-use crate::sync::ncsp::indexed::Requirements;
+use crate::sync::ncsp::indexed::{Requirements, policy::Policy};
 use crate::sync::ncsp::resolve_trusted_state_root;
 use anyhow::{Result, ensure};
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
+use std::path::Path;
 
 #[derive(serde::Serialize)]
 pub(super) struct Receiver {
@@ -16,12 +17,19 @@ pub(super) struct Receiver {
     package_compatible: bool,
     package_pin_checked: bool,
     state_root_pin_checked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_authority: Option<neo_system::snapshot_history::SnapshotRootAuthority>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof_required: Option<bool>,
+    #[serde(skip)]
+    pub(super) policy: Option<Policy>,
     requirements: Requirements,
 }
 
 pub(super) fn check(
     target: &InspectTarget,
     package: &Package,
+    expected_file: Option<[u8; 32]>,
 ) -> Result<(Audit, Option<Receiver>)> {
     if target == &InspectTarget::default() {
         return Ok((Audit::default(), None));
@@ -90,6 +98,13 @@ pub(super) fn check(
             height == history.height && root.to_string() == history.state_root,
             "indexed NCSP tip does not match the trusted state root"
         );
+        config.fast_sync.trusted_state_root = Some(format!("{height}:{root}"));
+    }
+    // The caller already checked --expect-sha256 against the same file.
+    config.fast_sync.package_sha256 = pin.or(expected_file);
+    let policy = Policy::load(&config.fast_sync, Path::new(""))?;
+    if let Some(local) = &policy {
+        local.check_package(package)?;
     }
     let requirements = Requirements::from_config(&config, &settings)?;
     requirements.check(history)?;
@@ -104,8 +119,11 @@ pub(super) fn check(
             network: settings.network,
             in_memory: StorageBackend::resolve(backend)? == StorageBackend::Memory,
             package_compatible: true,
-            package_pin_checked: pin.is_some(),
+            package_pin_checked: config.fast_sync.package_sha256.is_some(),
             state_root_pin_checked: anchor.is_some(),
+            root_authority: policy.as_ref().map(|p| p.root_authority),
+            proof_required: policy.as_ref().map(Policy::proof_required),
+            policy,
             requirements,
         }),
     ))

@@ -129,6 +129,75 @@ fn service_rejects_fixed_ncsp_bootstrap_before_registration() {
 }
 
 #[test]
+fn service_checks_ncsp_policy_in_the_work_dir_without_the_installed_package() {
+    let work = tempfile::tempdir().unwrap();
+    let profile_dir = work.path().join("profiles");
+    std::fs::create_dir(&profile_dir).unwrap();
+    let file = work.path().join("policy.json");
+    let digest = "ab".repeat(32);
+    let root = format!("0x{}", "cd".repeat(32));
+    let pins = format!(
+        "[fast_sync]\ntrust_indexes = true\npackage_sha256 = '{digest}'\ntrusted_state_root = '12:{root}'\nauto = false\n"
+    );
+    let settings = NodeConfig::parse_deployment(&pins, Some("mainnet"), None)
+        .unwrap()
+        .protocol_settings();
+    let policy = json!({
+        "schema": "neo-rs.ncsp.policy.v1", "root_authority": "pinned_checkpoint",
+        "network": settings.network, "genesis": neo_execution::ledger::create_genesis_block(&settings).hash().to_string(),
+        "height": 12, "block_hash": format!("0x{}", "12".repeat(32)), "state_root": root,
+        "package_sha256": digest, "operator_key_sha256": "34".repeat(32), "expected_indexes": {},
+    });
+    std::fs::write(profile_dir.join("cli.toml"), &pins).unwrap();
+    std::fs::write(
+        profile_dir.join("profile.toml"),
+        pins + "ncsp_policy = 'policy.json'\n",
+    )
+    .unwrap();
+    let cli = [
+        "run",
+        "--network",
+        "mainnet",
+        "--config",
+        "profiles/cli.toml",
+        "--ncsp-policy",
+        "policy.json",
+    ];
+    let profile = ["--network", "mainnet", "--config", "profiles/profile.toml"];
+    for action in ["plan", "install"] {
+        std::fs::write(&file, policy.to_string()).unwrap();
+        for args in [cli.as_slice(), profile.as_slice()] {
+            let plan = resolve(action, work.path(), args).unwrap();
+            assert_eq!(plan.args, args);
+        }
+        // A local NCSP supplied through the ACC alias is still a fixed import.
+        let args = [profile.as_slice(), &["--import-acc", "local.acc"]].concat();
+        for version in [3, 4] {
+            let mut header = [0u8; 32];
+            header[..4].copy_from_slice(b"NCSP");
+            header[4] = version;
+            std::fs::write(work.path().join("local.acc"), header).unwrap();
+            let err = resolve(action, work.path(), &args).unwrap_err();
+            if version == 4 {
+                assert!(
+                    err.is::<crate::startup::cli::FixedNcspBootstrap>(),
+                    "{err:#}"
+                );
+            } else {
+                assert!(err.to_string().contains("NCSP v4"), "{err:#}");
+            }
+        }
+        let mut wrong = policy.clone();
+        wrong["height"] = json!(13);
+        std::fs::write(&file, wrong.to_string()).unwrap();
+        for args in [cli.as_slice(), profile.as_slice()] {
+            let err = resolve(action, work.path(), args).unwrap_err();
+            assert!(format!("{err:#}").contains("NCSP policy"), "{err:#}");
+        }
+    }
+}
+
+#[test]
 fn service_preserves_catalog_and_incremental_import_precedence() {
     let work = tempfile::tempdir().unwrap();
     std::fs::write(

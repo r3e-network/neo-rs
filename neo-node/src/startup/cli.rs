@@ -133,6 +133,12 @@ pub(crate) fn apply_deployment_overrides(cli: &mut NodeCli, config: &mut NodeCon
     {
         anyhow::bail!("--ncsp-package-sha256 conflicts with fast_sync.package_sha256");
     }
+    if let (Some(cli_policy), Some(profile_policy)) =
+        (&cli.ncsp_policy, &config.fast_sync.ncsp_policy)
+        && cli_policy != profile_policy
+    {
+        anyhow::bail!("--ncsp-policy conflicts with fast_sync.ncsp_policy");
+    }
     crate::sync::ncsp::resolve_trusted_state_root(
         cli.trusted_state_root.as_deref(),
         config.fast_sync.trusted_state_root.as_deref(),
@@ -168,6 +174,25 @@ pub(super) fn local_ncsp_import(cli: &NodeCli, work_dir: &Path) -> bool {
         })
 }
 
+/// Keep the same storage requirements in configuration checks, service
+/// planning and execution. Local files can still be used for memory-only tests.
+pub(super) fn validate_download_storage(
+    mode: &str,
+    backend: Option<&str>,
+    storage_path: Option<&str>,
+) -> Result<()> {
+    if crate::config::uses_memory(backend) {
+        let backend = backend.filter(|name| !name.is_empty()).unwrap_or("memory");
+        anyhow::bail!(
+            "{mode} requires a persistent storage backend (mdbx; configured '{backend}')"
+        );
+    }
+    if storage_path.is_none_or(|path| path.trim().is_empty()) {
+        anyhow::bail!("{mode} requires a storage path (--storage or [storage.path])");
+    }
+    Ok(())
+}
+
 /// A trusted index import must not silently take the ACC/NeoFS archive path.
 /// The importer verifies the actual version and operator signature.
 pub(super) fn validate_indexed_bootstrap(
@@ -178,6 +203,16 @@ pub(super) fn validate_indexed_bootstrap(
     config.fast_sync.validate_package_pin()?;
     if !config.fast_sync.trust_indexes {
         return Ok(());
+    }
+    crate::sync::ncsp::indexed::check_local_policy(config, work_dir)?;
+    // Only a requested local import needs the original file. A restart checks
+    // the installed snapshot source instead. The importer rechecks the bytes.
+    if config.fast_sync.ncsp_policy.is_some()
+        && let Some(path) = cli.import_ncsp.as_ref().or(cli.import_acc.as_ref())
+        && crate::sync::ncsp::peek_ncsp_version(&work_dir.join(path))?
+            != Some(crate::sync::ncsp::indexed::VERSION)
+    {
+        anyhow::bail!("NCSP policy requires an indexed NCSP v4 package");
     }
     if cli.import_ncsp.is_none() && cli.import_acc.is_none() {
         if cli.neofs_sync || config.neofs_sync.enabled {
@@ -208,6 +243,17 @@ pub(super) fn validate_indexed_bootstrap(
         {
             anyhow::bail!("state_reads.network must match the target network for indexed NCSP");
         }
+    }
+    if explicit_fast_sync(cli, config) {
+        validate_download_storage(
+            "fast sync",
+            config.storage_backend(),
+            config.storage.path.as_deref(),
+        )?;
+        crate::sync::fast_sync::check_indexed_download(
+            &config.fast_sync,
+            config.protocol_settings().network,
+        )?;
     }
     if let Some(path) = cli.import_acc.as_deref()
         && !crate::sync::ncsp::is_ncsp_file(&work_dir.join(path))?
@@ -440,6 +486,12 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
     node_config.fast_sync.package_sha256 = cli
         .ncsp_package_sha256
         .or(node_config.fast_sync.package_sha256);
+    if cli.ncsp_policy.is_some() {
+        node_config
+            .fast_sync
+            .ncsp_policy
+            .clone_from(&cli.ncsp_policy);
+    }
     if cli.fast_sync && !cli.no_fast_sync {
         node_config.fast_sync.enabled = true;
     }
@@ -639,6 +691,62 @@ mod tests {
     }
 
     #[test]
+    fn ncsp_policy_requires_all_merged_pins_and_a_single_file() {
+        let digest = "ab".repeat(32);
+        let root = format!("12:0x{}", "cd".repeat(32));
+        let profile =
+            format!("[fast_sync]\nncsp_policy = 'policy.json'\ntrusted_state_root = '{root}'");
+        let mut config: NodeConfig = toml::from_str(&profile).unwrap();
+        let mut cli = NodeCli::parse_from([
+            "neo-node",
+            "--check-config",
+            "--trust-ncsp-indexes",
+            "--ncsp-package-sha256",
+            &digest,
+            "--ncsp-policy",
+            "policy.json",
+            "--trusted-state-root",
+            &root,
+        ]);
+        apply_deployment_overrides(&mut cli, &mut config).unwrap();
+        let settings = &config.fast_sync;
+        assert_eq!(
+            settings.ncsp_policy.as_deref(),
+            Some(Path::new("policy.json"))
+        );
+        assert_eq!(settings.package_sha256, Some([0xab; 32]));
+        assert!(settings.trust_indexes);
+        for missing in ["trust", "digest", "root", "empty", "blank"] {
+            let mut incomplete = settings.clone();
+            match missing {
+                "trust" => incomplete.trust_indexes = false,
+                "digest" => incomplete.package_sha256 = None,
+                "root" => incomplete.trusted_state_root = None,
+                "empty" => incomplete.ncsp_policy = Some(PathBuf::new()),
+                _ => incomplete.ncsp_policy = Some("  ".into()),
+            }
+            assert!(incomplete.validate_package_pin().is_err(), "{missing}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        cli.no_fast_sync = true;
+        apply_deployment_overrides(&mut cli, &mut config).unwrap();
+        let error = validate_indexed_bootstrap(&cli, &config, dir.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("NCSP policy"), "{error:#}");
+        assert!(!dir.path().join("policy.json").exists());
+        cli.ncsp_policy = Some("other.json".into());
+        let err = apply_deployment_overrides(&mut cli, &mut config).unwrap_err();
+        assert!(err.to_string().contains("conflict"));
+        assert_eq!(
+            config.fast_sync.ncsp_policy.as_deref(),
+            Some(Path::new("policy.json"))
+        );
+        cli.ncsp_policy = None;
+        config.role = Some(NodeRole::NeoFs);
+        let err = apply_deployment_overrides(&mut cli, &mut config).unwrap_err();
+        assert!(err.to_string().contains("NeoFS"), "{err:#}");
+    }
+
+    #[test]
     fn indexed_ncsp_policy_rejects_acc_without_disabling_magic_detection() {
         let dir = tempfile::tempdir().unwrap();
         let package = dir.path().join("chain.acc");
@@ -742,6 +850,58 @@ mod tests {
         cli.import_ncsp = Some("local.ncsp".into());
         validate_indexed_bootstrap(&cli, &config, dir).unwrap();
         assert!(config.fast_sync.trust_indexes);
+    }
+
+    #[test]
+    fn indexed_ncsp_checks_explicit_download_storage_and_catalog_before_startup() {
+        let mut cli = NodeCli::parse_from([
+            "neo-node",
+            "--check-config",
+            "--trust-ncsp-indexes",
+            "--fast-sync-url",
+            "https://operator.example/catalog.json",
+        ]);
+        let mut config = NodeConfig::built_in_profile("mainnet").unwrap();
+        apply_deployment_overrides(&mut cli, &mut config).unwrap();
+        let d = Path::new("");
+        for check in [validate_indexed_bootstrap, validate_service_bootstrap] {
+            config.storage.backend = Some("memory".into());
+            assert!(
+                check(&cli, &config, d)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("persistent storage")
+            );
+            config.storage.backend = Some("mdbx".into());
+            config.storage.path = None;
+            assert!(
+                check(&cli, &config, d)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("storage path")
+            );
+            config.storage.path = Some("ledger".into());
+            check(&cli, &config, d).unwrap();
+            config.network.network_magic = Some(55);
+            assert!(
+                check(&cli, &config, d)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("MainNet and TestNet")
+            );
+            config.network.network_magic = Some(neo_primitives::constants::MAINNET_MAGIC);
+        }
+        config.network.network_magic = Some(55);
+        config.fast_sync.url = Some("https://operator.example/chain.ncsp".into());
+        validate_indexed_bootstrap(&cli, &config, d).unwrap();
+        config.storage.backend = Some("memory".into());
+        config.fast_sync.url = Some("https://operator.example/catalog.json".into());
+        cli.import_ncsp = Some("local.ncsp".into());
+        validate_indexed_bootstrap(&cli, &config, d).unwrap();
+        cli.import_ncsp = None;
+        cli.no_fast_sync = true;
+        config.fast_sync.package_sha256 = Some([1; 32]);
+        validate_service_bootstrap(&cli, &config, d).unwrap();
     }
 
     #[test]

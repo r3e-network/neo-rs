@@ -63,6 +63,7 @@ pub(super) struct Audit {
     blocks: u64,
     block_indexes: u64,
     pub(super) retained_bodies: u64,
+    pub(super) latest_signed: Option<u32>,
     receipts: u64,
     tx_receipts: u64,
     reads: StateReadsSnapshotAudit,
@@ -194,6 +195,9 @@ impl Audit {
                                 state.witness.is_some(),
                                 "signed state record lacks a witness"
                             );
+                            // Height keys are big-endian and strictly increasing. The
+                            // receiver may need to authenticate this cursor itself.
+                            self.latest_signed = Some(height);
                             self.archive.signed += 1;
                         }
                     }

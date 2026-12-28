@@ -48,6 +48,30 @@ pub(super) fn source_anchor(cache: &StoreCache) -> Result<(u32, UInt256, UInt256
     Ok((tip, hash, root.root_hash))
 }
 
+/// With an unsigned tip, a cold StateRootStore would otherwise infer
+/// progress from the last transported signature without checking it.
+pub(super) fn verified_previous_root(
+    cache: &StoreCache,
+    settings: &ProtocolSettings,
+    height: u32,
+) -> Result<neo_system::state_service::StateRoot> {
+    let local = read_state_root_record(cache, height)
+        .map_err(anyhow::Error::msg)?
+        .context("missing local record for previous StateRoot")?;
+    let signed = read_validated_state_root_record(cache, height)
+        .map_err(anyhow::Error::msg)?
+        .context("missing signature for previous StateRoot")?;
+    ensure!(
+        local.version == signed.version && local.root_hash == signed.root_hash,
+        "previous StateRoot at {height} differs from local state"
+    );
+    ensure!(
+        signed.verify(settings, cache.data_cache()),
+        "invalid previous StateRoot witness at {height}"
+    );
+    Ok(signed)
+}
+
 /// Compare every retained height to the chain of trimmed headers and the
 /// transaction bodies. Only the genesis-to-window gap of an explicitly
 /// compact source is allowed. Verify logs at or after the retained horizon.
@@ -198,28 +222,30 @@ pub(super) fn check(
 
     let header = previous.context("missing NCSP tip header")?;
     verify_tip_header_witness_with_prev(cache.data_cache(), &header, signer, settings)?;
-    let witness = match read_validated_state_root_record(cache, tip).map_err(anyhow::Error::msg)? {
-        Some(state) => {
-            ensure!(
-                state.root_hash == root_hash,
-                "validated state root differs from NCSP tip"
-            );
-            state.witness
+    // Both representations are served to readers. An invalid signature in
+    // one must not be masked by a valid signature (or absence) in the other.
+    let local = read_state_root_record(cache, tip).map_err(anyhow::Error::msg)?;
+    let validated = read_validated_state_root_record(cache, tip).map_err(anyhow::Error::msg)?;
+    let mut witness = None;
+    for state in [validated, local].into_iter().flatten() {
+        ensure!(
+            state.root_hash == root_hash
+                && state.version
+                    == neo_system::state_service::StateRoot::new_current(tip, root_hash).version,
+            "StateRoot version or hash differs from NCSP tip"
+        );
+        if let Some(signature) = state.witness {
+            verify_tip_state_root_witness_with_snapshot(
+                cache.data_cache(),
+                &EpochRootAnchor {
+                    height: tip,
+                    root_hash,
+                    witness: Some(signature.clone()),
+                },
+                settings,
+            )?;
+            witness.get_or_insert(signature);
         }
-        None => read_state_root_record(cache, tip)
-            .map_err(anyhow::Error::msg)?
-            .and_then(|r| r.witness),
-    };
-    if let Some(signature) = &witness {
-        verify_tip_state_root_witness_with_snapshot(
-            cache.data_cache(),
-            &EpochRootAnchor {
-                height: tip,
-                root_hash,
-                witness: Some(signature.clone()),
-            },
-            settings,
-        )?;
     }
     Ok(Tip {
         hash,

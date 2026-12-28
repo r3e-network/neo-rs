@@ -46,6 +46,101 @@ fn write_chain(source: &Stores, mut manifest: format::Manifest, path: &Path) -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsigned_checkpoint_rederives_progress_from_the_latest_verified_older_record() {
+    use neo_system::state_service::{
+        commit_handlers::{read_local_root_cursor, stage_validated_state_root_record},
+        read_validated_root_cursor,
+        record_schema::{local_root_cursor_key, validated_state_root_record_key},
+    };
+    let (source, target, key, path, dir) = download_fixture();
+    let manifest = Package::open(&path, &path.with_extension("ncsp.sig"), key.public_key())
+        .unwrap()
+        .manifest;
+    let tip = manifest.history.height;
+    let (_, signer, _) = ncsp::tests::make_single_validator_settings();
+    let signed = ncsp::tests::seed_state_validator_and_sign_root(
+        &source,
+        tip - 1,
+        source.settings().network,
+        &signer,
+    );
+    // Simulate a pre-cursor peer with a stale validated marker and an
+    // unsigned tip. Exercise rollback and retry against the same store.
+    let mut cache = StoreCache::new_from_store(source.store(), false);
+    cache
+        .try_delete(validated_state_root_record_key(tip))
+        .unwrap();
+    cache.try_delete(local_root_cursor_key()).unwrap();
+    cache.try_commit().unwrap();
+    drop(cache);
+    let input = dir.path().join("previous.ncsp");
+    let sig = input.with_extension("ncsp.sig");
+    for case in ["wrong signature", "wrong root", "valid"] {
+        let mut record = signed.clone();
+        match case {
+            "wrong signature" => record
+                .witness
+                .as_mut()
+                .unwrap()
+                .set_invocation_script(vec![0]),
+            "wrong root" => record.root_hash = UInt256::from([7; 32]),
+            _ => {}
+        }
+        let mut cache = StoreCache::new_from_store(source.store(), false);
+        stage_validated_state_root_record(&cache, &record).unwrap();
+        cache.try_commit().unwrap();
+        drop(cache);
+        write_chain(&chain_only(&source), manifest.clone(), &input).unwrap();
+        detached_signature::sign_ncsp_file(&input, &sig, &key).unwrap();
+        let package = Package::open(&input, &sig, key.public_key()).unwrap();
+        let policy = serde_json::from_value(serde_json::json!({
+            "schema": "neo-rs.ncsp.policy.v1", "root_authority": "pinned_checkpoint",
+            "network": manifest.history.network, "genesis": manifest.genesis, "height": tip,
+            "block_hash": manifest.history.block_hash, "state_root": manifest.history.state_root,
+            "package_sha256": neo_cryptography::Hex::encode(package.digest),
+            "operator_key_sha256": package.key_sha256, "expected_indexes": {}
+        }))
+        .unwrap();
+        let evidence = super::Evidence {
+            policy,
+            rpc_origins: 2,
+            proof: None,
+        };
+        let result = restore(&target, &chain_only(&target), package, &[], Some(evidence));
+        if case != "valid" {
+            let error = result.expect_err(case);
+            assert!(
+                format!("{error:#}").contains("previous StateRoot"),
+                "{error:#}"
+            );
+            assert_eq!(target.current_block_index(), 0);
+            assert!(!has_incomplete_ncsp_import(&target.store()));
+            continue;
+        }
+        let (history, verified) = result.unwrap();
+        assert!(!verified);
+        assert!(
+            !history
+                .source
+                .unwrap()
+                .assurance
+                .unwrap()
+                .state_validator_witness
+        );
+        let cache = target.store_cache();
+        assert_eq!(read_local_root_cursor(&cache).unwrap(), Some(tip));
+        assert_eq!(read_validated_root_cursor(&cache).unwrap(), Some(tip - 1));
+        assert_eq!(
+            target.state_store_typed().unwrap().unwrap().root_indices(),
+            (Some(tip), Some(tip - 1))
+        );
+    }
+    for system in [source, target] {
+        system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unreferenced_retained_transaction_fails_export_and_restore() {
     let (source, target, key, path, dir) = download_fixture();
     let ledger = LedgerContract::new();
@@ -86,7 +181,13 @@ async fn unreferenced_retained_transaction_fails_export_and_restore() {
     .unwrap();
     assert_eq!(report["checks"]["ledger_checked"], false);
     let package = Package::open(&input, &sig, key.public_key()).unwrap();
-    let restored = restore(&target, &Stores::attached(&target).unwrap(), package, &[]);
+    let restored = restore(
+        &target,
+        &Stores::attached(&target).unwrap(),
+        package,
+        &[],
+        None,
+    );
     assert!(
         exported.is_err() && restored.is_err(),
         "export={exported:?} restore={restored:?}"

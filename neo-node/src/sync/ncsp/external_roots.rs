@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use neo_cryptography::Base64;
 use neo_primitives::UInt256;
 use neo_protocol::witness::Witness;
+use neo_system::snapshot_history::SnapshotRootAuthority;
 use serde_json::{Value, json};
 use std::thread;
 use std::time::Duration;
@@ -31,6 +32,10 @@ pub(crate) struct ExternalTipAnchor {
 
 /// Reads configured RPC endpoints. Empty means no external fetch.
 pub(crate) fn configured_rpc_endpoints() -> Result<Vec<String>> {
+    rpc_endpoints(false)
+}
+
+fn rpc_endpoints(explicit: bool) -> Result<Vec<String>> {
     let raw = std::env::var(STATE_ROOT_RPC_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -40,6 +45,11 @@ pub(crate) fn configured_rpc_endpoints() -> Result<Vec<String>> {
                 .filter(|value| !value.trim().is_empty())
         });
     let Some(raw) = raw else {
+        if explicit {
+            bail!(
+                "NCSP policy requires explicit {STATE_ROOT_RPC_ENV} or {REFERENCE_ROOTS_RPC_ENV} for this checkpoint"
+            );
+        }
         if cfg!(test) {
             return Ok(Vec::new());
         }
@@ -64,7 +74,7 @@ pub(super) fn fetch_matching_anchors(
     expected: &EpochRootAnchor,
     block_hash: UInt256,
 ) -> Result<Vec<ExternalTipAnchor>> {
-    let anchors = fetch_external_tip_anchors(expected.height)?;
+    let anchors = fetch_external_tip_anchors(expected.height, configured_rpc_endpoints()?)?;
     if cfg!(test) && anchors.is_empty() {
         // Offline unit fixtures use synthetic chains without reference RPCs.
         return Ok(anchors);
@@ -73,9 +83,63 @@ pub(super) fn fetch_matching_anchors(
     Ok(anchors)
 }
 
+/// An explicit receiver policy can authorize an independently replayed
+/// checkpoint. Count distinct RPC hosts, never paths or ports on one host.
+/// The operator is responsible for choosing independent providers.
+pub(super) fn fetch_policy_anchors(
+    expected: &EpochRootAnchor,
+    block_hash: UInt256,
+    authority: SnapshotRootAuthority,
+    network: u32,
+) -> Result<(Vec<ExternalTipAnchor>, u32)> {
+    // The built-in list is for witnessed MainNet checkpoints. It cannot
+    // choose independent providers for an operator's separate trust decision.
+    let explicit = authority == SnapshotRootAuthority::PinnedCheckpoint
+        || network != neo_primitives::constants::MAINNET_MAGIC;
+    let anchors = fetch_external_tip_anchors(expected.height, rpc_endpoints(explicit)?)?;
+    let origins = check_policy_anchors(&anchors, expected, block_hash, authority)?;
+    Ok((anchors, origins))
+}
+
+fn check_policy_anchors(
+    anchors: &[ExternalTipAnchor],
+    expected: &EpochRootAnchor,
+    block_hash: UInt256,
+    authority: SnapshotRootAuthority,
+) -> Result<u32> {
+    use std::collections::BTreeSet;
+    use url::{Host, Url};
+    if authority == SnapshotRootAuthority::StateValidator {
+        require_matching_anchors(anchors, expected.height, expected.root_hash, block_hash)?;
+    } else {
+        check_commitments(anchors, expected.height, expected.root_hash, block_hash)?;
+    }
+    let mut hosts = BTreeSet::new();
+    for anchor in anchors {
+        let url = Url::parse(&anchor.endpoint).context("invalid NCSP reference RPC URL")?;
+        let host = match url.host().context("missing NCSP reference RPC host")? {
+            Host::Domain(domain) => domain.trim_end_matches('.').to_ascii_lowercase(),
+            Host::Ipv4(v4) => v4.to_string(),
+            Host::Ipv6(v6) => std::net::IpAddr::V6(v6).to_canonical().to_string(),
+        };
+        if host.is_empty() || !matches!(url.scheme(), "https" | "http") {
+            bail!("invalid NCSP reference RPC host");
+        }
+        hosts.insert(host);
+    }
+    if authority == SnapshotRootAuthority::PinnedCheckpoint && hosts.len() < 2 {
+        bail!(
+            "NCSP pinned_checkpoint requires matching responses from at least two distinct RPC hosts in {STATE_ROOT_RPC_ENV}"
+        );
+    }
+    Ok(u32::try_from(hosts.len())?)
+}
+
 /// Fetches state roots and block hashes from every configured endpoint.
-fn fetch_external_tip_anchors(height: u32) -> Result<Vec<ExternalTipAnchor>> {
-    let endpoints = configured_rpc_endpoints()?;
+fn fetch_external_tip_anchors(
+    height: u32,
+    endpoints: Vec<String>,
+) -> Result<Vec<ExternalTipAnchor>> {
     if endpoints.is_empty() {
         if cfg!(test) {
             return Ok(Vec::new());
@@ -114,6 +178,12 @@ fn fetch_one_tip_anchor(
     endpoint: &str,
     height: u32,
 ) -> Result<ExternalTipAnchor> {
+    // Provider URLs can contain credentials, project identifiers or keys.
+    // Retain only the scheme, host and port in errors and local evidence.
+    let origin = url::Url::parse(endpoint)
+        .context("invalid NCSP reference RPC URL")?
+        .origin()
+        .ascii_serialization();
     let root_payload = post_rpc(
         client,
         endpoint,
@@ -125,7 +195,7 @@ fn fetch_one_tip_anchor(
         }),
     )?;
     let (root_hash, witness) = parse_state_root_result(&root_payload, height)
-        .with_context(|| format!("parse getstateroot({height}) from {endpoint}"))?;
+        .with_context(|| format!("parse getstateroot({height}) from {origin}"))?;
     let hash_payload = post_rpc(
         client,
         endpoint,
@@ -137,9 +207,9 @@ fn fetch_one_tip_anchor(
         }),
     )?;
     let block_hash = parse_block_hash_result(&hash_payload)
-        .with_context(|| format!("parse getblockhash({height}) from {endpoint}"))?;
+        .with_context(|| format!("parse getblockhash({height}) from {origin}"))?;
     Ok(ExternalTipAnchor {
-        endpoint: endpoint.to_string(),
+        endpoint: origin,
         root_hash,
         block_hash,
         witness,
@@ -153,23 +223,23 @@ fn post_rpc(client: &reqwest::blocking::Client, endpoint: &str, body: Value) -> 
         .post(endpoint)
         .json(&body)
         .send()
-        .with_context(|| format!("query {endpoint}"))?
-        .error_for_status()
-        .with_context(|| format!("RPC HTTP error from {endpoint}"))?;
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)
+        .context("query NCSP reference RPC")?;
     if let Some(len) = response.content_length()
         && len > MAX_RPC_RESPONSE_BYTES as u64
     {
-        bail!("RPC response from {endpoint} exceeds {MAX_RPC_RESPONSE_BYTES} bytes");
+        bail!("RPC response exceeds {MAX_RPC_RESPONSE_BYTES} bytes");
     }
     let mut bytes = Vec::new();
     response
         .take((MAX_RPC_RESPONSE_BYTES as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .with_context(|| format!("read RPC response from {endpoint}"))?;
+        .context("read NCSP reference RPC response")?;
     if bytes.len() > MAX_RPC_RESPONSE_BYTES {
-        bail!("RPC response from {endpoint} exceeds {MAX_RPC_RESPONSE_BYTES} bytes");
+        bail!("RPC response exceeds {MAX_RPC_RESPONSE_BYTES} bytes");
     }
-    serde_json::from_slice(&bytes).with_context(|| format!("decode JSON from {endpoint}"))
+    serde_json::from_slice(&bytes).context("decode NCSP reference RPC response")
 }
 
 pub(crate) fn parse_state_root_result(
@@ -249,10 +319,22 @@ fn require_matching_anchors(
     root_hash: UInt256,
     block_hash: UInt256,
 ) -> Result<()> {
+    check_commitments(anchors, height, root_hash, block_hash)?;
+    if !anchors.iter().any(|a| a.witness.is_some()) {
+        bail!("no configured RPC returned a state-validator witness for getstateroot({height})");
+    }
+    Ok(())
+}
+
+fn check_commitments(
+    anchors: &[ExternalTipAnchor],
+    height: u32,
+    root_hash: UInt256,
+    block_hash: UInt256,
+) -> Result<()> {
     if anchors.is_empty() {
         bail!("NCSP import fetched no external anchors at height {height}");
     }
-    let mut signed = 0usize;
     for anchor in anchors {
         if anchor.root_hash != root_hash {
             bail!(
@@ -268,12 +350,6 @@ fn require_matching_anchors(
                 anchor.block_hash
             );
         }
-        if anchor.witness.is_some() {
-            signed += 1;
-        }
-    }
-    if signed == 0 {
-        bail!("no configured RPC returned a state-validator witness for getstateroot({height})");
     }
     Ok(())
 }
@@ -314,6 +390,70 @@ mod tests {
         ] {
             let err = check(&[signed.clone(), other]).unwrap_err();
             assert!(err.to_string().contains("height 17"));
+        }
+    }
+
+    #[test]
+    fn checkpoint_authority_needs_independent_hosts_and_unanimous_commitments() {
+        use SnapshotRootAuthority::{PinnedCheckpoint, StateValidator};
+        let expected = EpochRootAnchor {
+            height: 19,
+            root_hash: UInt256::from([1; 32]),
+            witness: None,
+        };
+        let hash = UInt256::from([2; 32]);
+        let one = ExternalTipAnchor {
+            endpoint: "https://one.example/first".into(),
+            root_hash: expected.root_hash,
+            block_hash: hash,
+            witness: None,
+        };
+        let mut two = ExternalTipAnchor {
+            endpoint: "https://two.example:443".into(),
+            ..one.clone()
+        };
+        let check = |a: &[ExternalTipAnchor], authority| {
+            check_policy_anchors(a, &expected, hash, authority)
+        };
+        for authority in [PinnedCheckpoint, StateValidator] {
+            assert!(check(&[], authority).is_err());
+            assert!(check(std::slice::from_ref(&one), authority).is_err());
+        }
+        assert!(check(&[one.clone(), two.clone()], StateValidator).is_err());
+        assert_eq!(
+            check(&[one.clone(), two.clone()], PinnedCheckpoint).unwrap(),
+            2
+        );
+        for (a, b) in [
+            (
+                "https://ONE.example.:8080/second",
+                "http://one.example/first",
+            ),
+            ("http://127.0.0.1:10332", "http://[::ffff:127.0.0.1]:20332"),
+        ] {
+            let dupes = [a, b].map(|url| ExternalTipAnchor {
+                endpoint: url.into(),
+                ..one.clone()
+            });
+            assert!(check(&dupes, PinnedCheckpoint).is_err());
+        }
+        two.witness = Some(Witness::new_with_scripts(vec![1], vec![2]));
+        assert_eq!(
+            check(std::slice::from_ref(&two), StateValidator).unwrap(),
+            1
+        );
+        assert!(check(std::slice::from_ref(&two), PinnedCheckpoint).is_err());
+        for mismatch in [
+            ExternalTipAnchor {
+                root_hash: hash,
+                ..two.clone()
+            },
+            ExternalTipAnchor {
+                block_hash: expected.root_hash,
+                ..two
+            },
+        ] {
+            assert!(check(&[one.clone(), mismatch], PinnedCheckpoint).is_err());
         }
     }
 

@@ -59,6 +59,64 @@ fn ncsp_package_pin_is_strict_and_agrees_across_command_positions() {
 }
 
 #[test]
+fn ncsp_policy_is_an_explicit_startup_or_import_option_in_either_position() {
+    let digest = "ab".repeat(32);
+    let root = format!("12:0x{}", "cd".repeat(32));
+    let flags = [
+        "--trust-ncsp-indexes",
+        "--ncsp-package-sha256",
+        &digest,
+        "--trusted-state-root",
+        &root,
+        "--ncsp-policy",
+        "review.json",
+    ];
+    for cmd in [
+        &[][..],
+        &["run", "--check-config"],
+        &["import-ncsp", "--input", "a.ncsp"],
+    ] {
+        for args in [[flags.as_slice(), cmd].concat(), [cmd, &flags].concat()] {
+            let cli = parse_startup_args(&args).unwrap();
+            assert_eq!(cli.ncsp_policy, Some("review.json".into()));
+            assert!(cli.trust_ncsp_indexes);
+            assert_eq!(cli.ncsp_package_sha256, Some([0xab; 32]));
+            assert_eq!(cli.trusted_state_root.as_deref(), Some(root.as_str()));
+        }
+    }
+    for cmd in [&["run"][..], &["import-ncsp", "--input", "a.ncsp"]] {
+        let same = [
+            "--ncsp-policy",
+            "review.json",
+            "--trusted-state-root",
+            &format!("12:{}", "CD".repeat(32)),
+        ];
+        parse_startup_args(&[flags.as_slice(), cmd, &same].concat()).unwrap();
+        for other in [
+            ["--ncsp-policy", "other.json"],
+            ["--trusted-state-root", &format!("13:0x{}", "cd".repeat(32))],
+        ] {
+            let args = [flags.as_slice(), cmd, &other].concat();
+            assert_eq!(
+                parse_startup_args(&args).unwrap_err().kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
+    }
+    for other in [
+        &["ncsp", "inspect", "--package", "a.ncsp"][..],
+        &["devnet"],
+        &["--db-stat"],
+        &["--export-ncsp", "b.ncsp"],
+        &["--show-role"],
+        &["--check-storage"],
+    ] {
+        assert!(parse_startup_args(&[&["--ncsp-policy", "p.json"][..], other].concat()).is_err());
+    }
+    assert!(parse_startup_args(&["--ncsp-policy", ""]).is_err());
+}
+
+#[test]
 fn ncsp_inspect_applies_only_explicit_target_arguments_in_either_position() {
     let base = ["ncsp", "inspect", "--package", "a.ncsp"];
     let flags = [
@@ -137,6 +195,40 @@ fn ncsp_inspect_byte_pin_does_not_require_a_receiving_role() {
     assert_eq!(pins.expect_sha256, Some([0xab; 32]));
     assert!(pins.expect_id.is_none());
     assert_eq!(*target, InspectTarget::default());
+}
+
+#[test]
+fn ncsp_checkpoint_policy_output_requires_all_pins_and_excludes_state_outputs() {
+    let digest = "ab".repeat(32);
+    let hash = format!("0x{}", "cd".repeat(32));
+    let base = ["ncsp", "inspect", "--package", "a.ncsp"];
+    let file = ["--expect-sha256", digest.as_str()];
+    let block = ["--expect-block-hash", hash.as_str()];
+    let write = ["--write-checkpoint-policy", "policy.json"];
+    let root = format!("10:{hash}");
+    let anchor = ["--trusted-state-root", root.as_str()];
+    for pins in [[file, block], [file, anchor], [block, anchor]] {
+        let args = [base.as_slice(), &pins.concat(), &write].concat();
+        assert_eq!(
+            parse_startup_args(&args).unwrap_err().kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+    let args = [base.as_slice(), &file, &block, &anchor, &write].concat();
+    for other in ["--state-input", "--state-stream"] {
+        let both = [args.as_slice(), &[other, "state.bin"]].concat();
+        assert_eq!(
+            parse_startup_args(&both).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+    let Some(NcspCommand::Inspect { pins, .. }) = parse_startup_args(&args).unwrap().ncsp_command
+    else {
+        panic!("expected inspect");
+    };
+    assert_eq!(pins.write_checkpoint_policy, Some("policy.json".into()));
+    assert_eq!(pins.expect_block_hash, Some(hash));
+    assert_eq!(pins.expect_sha256, Some([0xab; 32]));
 }
 
 #[test]

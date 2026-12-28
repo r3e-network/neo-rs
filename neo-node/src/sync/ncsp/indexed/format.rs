@@ -8,7 +8,7 @@ use crate::sync::ncsp::state_snapshot::record_codec::{decode_kv_records, write_k
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, Write};
 
-pub(in crate::sync) const VERSION: u8 = 4;
+pub(crate) const VERSION: u8 = 4;
 const MAX_MANIFEST: usize = 16 * 1024;
 const ROWS_OFFSET: u64 = 12;
 pub(super) const STORE_COUNT: usize = 4;
@@ -32,7 +32,7 @@ impl Section {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
     pub genesis: String,

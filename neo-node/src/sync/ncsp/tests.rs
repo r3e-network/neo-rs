@@ -37,7 +37,7 @@ fn isolate_ncsp_trust_env() {
     }
 }
 
-fn make_single_validator_settings() -> (ProtocolSettings, KeyPair, UInt160) {
+pub(super) fn make_single_validator_settings() -> (ProtocolSettings, KeyPair, UInt160) {
     let mut secret_bytes = [0u8; 32];
     secret_bytes[31] = 7;
     let key_pair = KeyPair::from_private_key(&secret_bytes).expect("key pair");
@@ -1381,7 +1381,7 @@ fn make_gas_transfer_block(
     }
 }
 
-fn seed_state_validator_and_sign_root(
+pub(super) fn seed_state_validator_and_sign_root(
     sys: &Arc<NeoSystem>,
     height: u32,
     network: u32,

@@ -10,16 +10,24 @@ use neo_system::snapshot_history::SnapshotHistory;
 use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
+mod checkpoint;
+
+const CHILD: &str = "NEO_RS_TEST_INDEXED_DOWNLOAD";
+
 // Environment pins belong to the child only. Concurrent imports in the test
 // runner must not inherit this key, reference endpoints or a modified CWD.
 fn in_child(name: &str, operator: Option<&MlDsa65KeyPair>) -> bool {
-    const CHILD: &str = "NEO_RS_TEST_INDEXED_DOWNLOAD";
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
     let directory = tempfile::tempdir().unwrap();
+    run_child(name, operator, directory.path(), None);
+    false
+}
+
+fn run_child(name: &str, operator: Option<&MlDsa65KeyPair>, work_dir: &Path, rpc: Option<&str>) {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.current_dir(directory.path())
+    cmd.current_dir(work_dir)
         .args([
             "--exact",
             &format!("sync::fast_sync::indexed_tests::{name}"),
@@ -31,6 +39,9 @@ fn in_child(name: &str, operator: Option<&MlDsa65KeyPair>) -> bool {
         .env_remove("NEO_REFERENCE_ROOTS_RPC")
         .env_remove("NEO_TRUSTED_STATE_ROOT")
         .env_remove(detached_signature::NCSP_ML_DSA_PUBKEY_ENV);
+    if let Some(urls) = rpc {
+        cmd.env(ncsp::external_roots::STATE_ROOT_RPC_ENV, urls);
+    }
     if let Some(key) = operator {
         cmd.env(
             detached_signature::NCSP_ML_DSA_PUBKEY_ENV,
@@ -44,7 +55,6 @@ fn in_child(name: &str, operator: Option<&MlDsa65KeyPair>) -> bool {
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    false
 }
 
 fn profile() -> FastSyncSection {
@@ -107,20 +117,9 @@ async fn indexed_mainnet_download_requires_explicit_operator() {
     system.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
-    if !in_child(
-        "indexed_catalog_restart_keeps_advanced_tip_without_a_download_key",
-        None,
-    ) {
-        return;
-    }
-    let (source, system, key, path, _temp) = ncsp::download_fixture();
-    system.persist_genesis_if_absent().unwrap();
-    let pin = Crypto::sha256(&fs::read(&path).unwrap());
-    ncsp::indexed::import_with_key(&system, &path, key.public_key(), None, Some(pin)).unwrap();
+fn persist_next(system: &Arc<NeoSystem>) -> neo_primitives::UInt256 {
     let ledger = neo_execution::LedgerContract::new();
-    let tip = source.current_block_index();
+    let tip = system.current_block_index();
     let hash = ledger.current_hash(&system.store_cache()).unwrap();
     let header = ledger
         .get_trimmed_block(&system.store_cache(), &hash)
@@ -135,6 +134,28 @@ async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
     next.rebuild_merkle_root();
     let next_hash = next.hash();
     system.persist_block(next).unwrap();
+    next_hash
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
+    if !in_child(
+        "indexed_catalog_restart_keeps_advanced_tip_without_a_download_key",
+        None,
+    ) {
+        return;
+    }
+    let (source, system, key, path, _temp) = ncsp::download_fixture();
+    system.persist_genesis_if_absent().unwrap();
+    let pin = Crypto::sha256(&fs::read(&path).unwrap());
+    let pinned = |pin| FastSyncSection {
+        package_sha256: Some(pin),
+        ..profile()
+    };
+    ncsp::indexed::import_with_key(&system, &path, key.public_key(), None, &pinned(pin)).unwrap();
+    let ledger = neo_execution::LedgerContract::new();
+    let tip = source.current_block_index();
+    let next_hash = persist_next(&system);
 
     // A service may lack the interactive import shell's key and mirror access.
     let mirror = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -150,9 +171,9 @@ async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
         .unwrap();
     ncsp::set_trusted_state_root(&format!("{tip}:{}", history.state_root));
     settings.package_sha256 = Some(pin);
-    assert!(super::check_installed_package_pin(&system, pin).unwrap());
-    assert!(super::check_installed_package_pin(&system, [0; 32]).is_err());
-    assert!(super::check_installed_package_pin(&source, pin).is_err());
+    assert!(super::check_installed_package_pin(&system, &settings).unwrap());
+    assert!(super::check_installed_package_pin(&system, &pinned([0; 32])).is_err());
+    assert!(super::check_installed_package_pin(&source, &settings).is_err());
     download(&system, &settings, false).await.unwrap();
     assert_eq!(system.current_block_index(), tip + 1);
     assert_eq!(
@@ -167,10 +188,10 @@ async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
             .contains("explicit operator key")
     );
     // A regular P2P ledger and an interrupted import are not completed snapshots.
-    assert!(!super::installed_indexed_snapshot(&source, TESTNET_MAGIC, None, None).unwrap());
-    assert!(super::installed_indexed_snapshot(&system, MAINNET_MAGIC, None, None).is_err());
+    assert!(!super::installed_indexed_snapshot(&source, TESTNET_MAGIC, None, &profile()).unwrap());
+    assert!(super::installed_indexed_snapshot(&system, MAINNET_MAGIC, None, &profile()).is_err());
     super::tests::mark_interrupted_ncsp(&system);
-    assert!(!super::check_installed_package_pin(&system, pin).unwrap());
+    assert!(!super::check_installed_package_pin(&system, &settings).unwrap());
     assert_eq!(
         mirror.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -183,6 +204,21 @@ async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
 fn file(router: Router, path: &str, bytes: Vec<u8>) -> Router {
     let bytes = Bytes::from(bytes);
     router.route(path, get(move || std::future::ready(bytes.clone())))
+}
+
+fn serve(listener: TcpListener, routes: Router) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(
+                    TokioIo::new(stream),
+                    TowerToHyperService::new(routes.clone()),
+                )
+                .await
+                .unwrap();
+        }
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -290,18 +326,7 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
         routes = file(routes, &format!("/{name}.json"), catalog);
         routes = file(routes, &format!("/{name}.json.sig"), fs::read(sig).unwrap());
     }
-    let server = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            hyper::server::conn::http1::Builder::new()
-                .keep_alive(false)
-                .serve_connection(
-                    TokioIo::new(stream),
-                    TowerToHyperService::new(routes.clone()),
-                )
-                .await
-                .unwrap();
-        }
-    });
+    let server = serve(listener, routes);
     let mut settings = profile();
     settings.package_sha256 = Some(pin);
     rejects(&target, &settings, "explicit indexed NCSP v4 URL").await;
@@ -336,6 +361,10 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
     settings.package_sha256 = Some(pin);
     download(&target, &settings, false).await.unwrap();
     assert_eq!(target.current_block_index(), tip);
+    assert_eq!(
+        target.state_store_typed().unwrap().unwrap().root_indices(),
+        (Some(tip), Some(tip))
+    );
     let history = SnapshotHistory::read_bound(&target.store_cache(), TESTNET_MAGIC, tip)
         .unwrap()
         .unwrap();
@@ -385,7 +414,10 @@ async fn indexed_download_binds_signed_catalog_and_restores_only_v4() {
             &target,
             TESTNET_MAGIC,
             Some(other.public_key()),
-            Some(pin)
+            &FastSyncSection {
+                package_sha256: Some(pin),
+                ..profile()
+            }
         )
         .unwrap_err()
         .to_string()

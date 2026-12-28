@@ -617,6 +617,10 @@ pub(crate) struct NodeCli {
           help_heading = "Sync & Maintenance")]
     pub ncsp_package_sha256: Option<[u8; 32]>,
 
+    #[arg(long, value_name = "FILE", help = super::commands::NCSP_POLICY_HELP,
+          help_heading = "Sync & Maintenance")]
+    pub ncsp_policy: Option<PathBuf>,
+
     /// Export an NCSP package and exit (v3 by default, v4 with --export-ncsp-indexes).
     #[arg(
         long,

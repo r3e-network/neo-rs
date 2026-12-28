@@ -10,6 +10,7 @@ pub(crate) use neo_probe::ai_agent::DiagnosticsSection;
 pub(crate) use neo_probe::ai_agent::ModelProviderSection;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 /// Stub `[diagnostics]` TOML section used when `ai-diagnostics` is not compiled in,
@@ -913,6 +914,8 @@ pub(crate) struct FastSyncSection {
     pub package_sha256: Option<[u8; 32]>,
     /// Pinned NCSP state root (`HEIGHT:ROOT`).
     pub trusted_state_root: Option<String>,
+    /// Trusted local v4 policy file, relative to the node's working directory.
+    pub ncsp_policy: Option<PathBuf>,
 }
 
 pub(crate) const DEFAULT_FAST_SYNC_CONNECTIONS: usize = 16;
@@ -931,12 +934,31 @@ impl Default for FastSyncSection {
             trust_indexes: false,
             package_sha256: None,
             trusted_state_root: None,
+            ncsp_policy: None,
         }
     }
 }
 
 impl FastSyncSection {
     pub(crate) fn validate_package_pin(&self) -> anyhow::Result<()> {
+        if let Some(policy) = &self.ncsp_policy {
+            if policy.to_str().is_some_and(|name| name.trim().is_empty()) {
+                anyhow::bail!(
+                    "--ncsp-policy / fast_sync.ncsp_policy requires a nonempty file path"
+                );
+            }
+            if !self.trust_indexes
+                || self.package_sha256.is_none()
+                || self
+                    .trusted_state_root
+                    .as_deref()
+                    .is_none_or(|pin| pin.trim().is_empty())
+            {
+                anyhow::bail!(
+                    "NCSP policy requires --trust-ncsp-indexes, --ncsp-package-sha256 and --trusted-state-root or their [fast_sync] equivalents"
+                );
+            }
+        }
         if self.package_sha256.is_some() && !self.trust_indexes {
             anyhow::bail!(
                 "--ncsp-package-sha256 / fast_sync.package_sha256 requires explicit --trust-ncsp-indexes or fast_sync.trust_indexes = true"

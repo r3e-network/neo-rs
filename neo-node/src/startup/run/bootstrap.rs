@@ -50,9 +50,6 @@ pub(super) fn resolve_bootstrap_sync_modes(
     // an automatic fetch → verify → import bootstrap that runs before P2P
     // starts. An explicit `--import-acc` path takes precedence (the operator
     // already supplied a package).
-    let backend = backend_name
-        .filter(|name| !name.is_empty())
-        .unwrap_or("memory");
     let persistent = !uses_memory(backend_name);
     let local_import = cli.import_acc.is_some() || cli.import_ncsp.is_some();
     if cli.import_only && local_import && !persistent {
@@ -97,12 +94,7 @@ pub(super) fn resolve_bootstrap_sync_modes(
         } else {
             "NeoFS sync"
         };
-        if !persistent {
-            bail!("{mode} requires a persistent storage backend (mdbx; configured '{backend}')");
-        }
-        if storage_path.is_none() {
-            bail!("{mode} requires a storage path (--storage or [storage.path])");
-        }
+        crate::startup::cli::validate_download_storage(mode, backend_name, storage_path)?;
     }
 
     if cli.import_only

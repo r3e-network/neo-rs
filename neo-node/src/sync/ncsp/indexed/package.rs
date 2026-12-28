@@ -60,6 +60,41 @@ impl Package {
         })
     }
 
+    fn decode(&mut self, audit: Audit) -> Result<(SnapshotHistory, Contents)> {
+        let audit = self.scan(audit, |_, _| Ok(()))?;
+        let mut history = self.manifest.history.clone();
+        let contents = audit
+            .finish(&mut history, None)?
+            .finish(&self.manifest, self.counts)?;
+        Ok((history, contents))
+    }
+
+    /// Verify before any store can be changed. Keep the signed handle open.
+    /// Re-read and measure the complete package again during actual restore.
+    pub(super) fn preflight(
+        &mut self,
+        settings: &ProtocolSettings,
+        stream: Option<&Path>,
+    ) -> Result<(SnapshotHistory, Contents)> {
+        let mut audit = Audit::for_chain(settings, self.manifest.history.height);
+        if let Some(path) = stream {
+            audit.digests.stream_state(path)?;
+        }
+        let checked = self.decode(audit)?;
+        // scan consumed the complete frame stream and checked EOF. Do not
+        // seek through a live read-ahead buffer or hash prefetched bytes twice.
+        ensure!(self.reader.buffer().is_empty(), "unconsumed NCSP input");
+        let reader = self.reader.get_mut();
+        reader.file.rewind()?;
+        reader.hash = Sha256::new();
+        let (manifest, counts) = Manifest::read_header(&mut self.reader)?;
+        ensure!(
+            self.manifest == manifest && self.counts == counts,
+            "NCSP header changed after preflight"
+        );
+        Ok(checked)
+    }
+
     pub(super) fn scan(
         &mut self,
         mut audit: Audit,
@@ -98,6 +133,37 @@ struct Inspection<'a> {
     target: Option<receiver::Receiver>,
 }
 
+fn inspection_checks() -> serde_json::Value {
+    serde_json::json!({
+        "operator_signature":"ML-DSA-65",
+        "records_checked":true,
+        "ledger_checked":false,
+        "archive_links_checked":false,
+        "state_root_verified":false,
+        "execution_replayed":false,
+        "proof_verified":false
+    })
+}
+
+impl Package {
+    pub(super) fn proof_report(
+        &self,
+        history: &SnapshotHistory,
+        contents: &Contents,
+    ) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&Inspection {
+            schema: "neo-rs.ncsp.inspect.v1",
+            package_sha256: Hex::encode(self.digest),
+            operator_key_sha256: &self.key_sha256,
+            genesis: &self.manifest.genesis,
+            history,
+            contents,
+            checks: inspection_checks(),
+            target: None,
+        })?)
+    }
+}
+
 pub(in crate::sync::ncsp) fn inspect(
     path: &Path,
     sig: &Path,
@@ -111,6 +177,10 @@ pub(in crate::sync::ncsp) fn inspect(
         state_input.is_none() || state_stream.is_none(),
         "--state-input and --state-stream cannot be combined"
     );
+    ensure!(
+        pins.write_checkpoint_policy.is_none() || (state_input.is_none() && state_stream.is_none()),
+        "write only one NCSP inspection artifact at a time"
+    );
     let mut expected = std::collections::BTreeMap::new();
     for (index, pin) in &pins.expect_index {
         ensure!(
@@ -123,32 +193,29 @@ pub(in crate::sync::ncsp) fn inspect(
         pins.expect_sha256.is_none_or(|pin| pin == package.digest),
         "indexed NCSP package SHA-256 mismatch"
     );
-    let (mut audit, receiver) = receiver::check(target, &package)?;
+    if let Some(hash) = &pins.expect_block_hash {
+        ensure!(
+            hash == &package.manifest.history.block_hash,
+            "indexed NCSP block hash mismatch"
+        );
+    }
+    let (mut audit, receiver) = receiver::check(target, &package, pins.expect_sha256)?;
     if state_input.is_some() {
         audit.digests.capture_state();
     } else if let Some(path) = state_stream {
         audit.digests.stream_state(path)?;
     }
-    let audit = package.scan(audit, |_, _| Ok(()))?;
-    let mut history = package.manifest.history.clone();
-    let contents = audit
-        .finish(&mut history, None)?
-        .finish(&package.manifest, package.counts)?;
+    let (history, contents) = package.decode(audit)?;
+    if let Some(policy) = receiver.as_ref().and_then(|r| r.policy.as_ref()) {
+        policy.check_indexes(&contents.index_digests())?;
+    }
     if let Some(expected) = pins.expect_id.as_deref() {
         ensure!(
             contents.snapshot_id.eq_ignore_ascii_case(expected),
             "indexed NCSP snapshot ID mismatch"
         );
     }
-    let mut checks = serde_json::json!({
-        "operator_signature":"ML-DSA-65",
-        "records_checked":true,
-        "ledger_checked":false,
-        "archive_links_checked":false,
-        "state_root_verified":false,
-        "execution_replayed":false,
-        "proof_verified":false
-    });
+    let mut checks = inspection_checks();
     if !expected.is_empty() {
         let actual = contents.index_digests();
         for (index, pin) in &expected {
@@ -175,6 +242,9 @@ pub(in crate::sync::ncsp) fn inspect(
     let result = serde_json::to_value(report)?;
     if let Some(path) = state_input.or(state_stream) {
         contents.write_input(path)?;
+    }
+    if let Some(path) = &pins.write_checkpoint_policy {
+        policy::write_checkpoint(path, &package.manifest, pins, target, &package.key_sha256)?;
     }
     Ok(result)
 }

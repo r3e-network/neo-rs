@@ -8,6 +8,7 @@ mod export;
 mod format;
 mod import;
 mod package;
+mod policy;
 mod records;
 mod requirements;
 pub(super) use package::inspect;
@@ -29,11 +30,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) use export::export;
-pub(in crate::sync) use format::VERSION;
+pub(crate) use format::VERSION;
 pub(in crate::sync) use import::{import, import_with_key};
+pub(in crate::sync) use policy::check_installed_policy;
+pub(crate) use policy::check_local_policy;
 
 #[cfg(test)]
-pub(super) fn export_attached(system: &NeoSystem, path: &Path, level: i32) -> Result<()> {
+pub(in crate::sync) fn export_attached(system: &NeoSystem, path: &Path, level: i32) -> Result<()> {
     export::export_stores(&Stores::attached(system)?, system.settings(), path, level)
 }
 
