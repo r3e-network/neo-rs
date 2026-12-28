@@ -194,6 +194,8 @@ td .hash { color: var(--fg); }
 .logo { display: flex; align-items: center; min-height: 80px; padding: 0 14px; }
 .logo .brand { color: white; }
 .nav-group { border-top: 1px solid #ffffff38; padding: 20px 0 18px; }
+#app[data-bootstrap] .nav-group + .nav-group,
+#app[data-bootstrap] [data-go]:not([data-go="overview"]) { display: none; }
 .nav-group h2 { font-size: 15px; color: #aababd; font-weight: 500; margin: 0 8px 12px; letter-spacing: .03em; }
 nav button {
   width: calc(100% + 16px); max-width: none; margin: 1px -8px; padding: 10px 18px; text-align: left;
@@ -273,6 +275,14 @@ progress { width: 100%; border: 0; border-radius: 10px; overflow: hidden; height
 progress::-webkit-progress-bar { background: var(--rule); }
 progress::-webkit-progress-value { background: var(--bright); border-radius: 10px; }
 progress::-moz-progress-bar { background: var(--bright); }
+#sync-progress { padding-block: 14px; }
+.sync-line,.sync-data { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); font-size: 15px; }
+.sync-line h2 { font-size: 18px; margin-right: auto; }
+.sync-percent strong { font-size: 20px; color: var(--green); margin-left: 5px; }
+#sync-progress progress { display: block; height: 9px; margin-top: 10px; }
+.sync-data { margin-top: 10px; column-gap: 22px; }
+.sync-data b { font-weight: 600; margin-left: 3px; }
+.sync-description { margin: 10px 0 0; color: var(--body); line-height: 1.55; }
 #info small { text-align: right; color: var(--body); }
 #activity header .badge { border-radius: 20px; padding: 4px 12px; font-size: 15px; }
 #activity header .text { margin-left: auto; }
@@ -573,6 +583,9 @@ dialog footer { margin: 0; padding: 15px 22px; }
   .trend .segments { margin: 2px 0 0 auto; }
   .segments button { font-size: 13px; padding: 3px 10px; }
   #info dl > div { font-size: 14px; padding: 7px 0; grid-template-columns: 29% minmax(0,1fr); }
+  .sync-line,.sync-data { gap: 6px 12px; font-size: 14px; }
+  .sync-line h2,.sync-percent strong { font-size: 16px; }
+  .sync-percent { margin-left: auto; }
   header { margin-bottom: 11px; gap: 7px; }
   #activity header .badge { font-size: 12px; padding: 3px 6px; }
   #activity header .text { font-size: 13px; gap: 3px; }

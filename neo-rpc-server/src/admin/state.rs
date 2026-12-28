@@ -337,12 +337,23 @@ impl std::fmt::Debug for AdminSources {
 }
 
 /// Shared, lock-protected snapshot the embedder updates once per second.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NodeSnapshotStore {
     current: Arc<RwLock<NodeSnapshot>>,
     history: Arc<parking_lot::Mutex<History>>,
     pub(crate) role: Option<String>,
     pub(crate) explorer_port: Option<u16>,
+    pub(crate) sync_progress: Option<JsonSource>,
+}
+
+impl std::fmt::Debug for NodeSnapshotStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeSnapshotStore")
+            .field("role", &self.role)
+            .field("explorer_port", &self.explorer_port)
+            .field("has_sync_progress", &self.sync_progress.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 // At most 721 observations in each of four rings. Retain actual timestamps
@@ -422,6 +433,7 @@ impl NodeSnapshotStore {
             history: Arc::new(parking_lot::Mutex::new(history)),
             role: None,
             explorer_port: None,
+            sync_progress: None,
         }
     }
 
@@ -429,6 +441,14 @@ impl NodeSnapshotStore {
     #[must_use]
     pub fn with_role(mut self, role: Option<String>) -> Self {
         self.role = role;
+        self
+    }
+
+    /// Add the current sync phase to the authenticated overview. The callback
+    /// must read a small in-memory observation without I/O.
+    #[must_use]
+    pub fn with_sync_progress(mut self, read: JsonSource) -> Self {
+        self.sync_progress = Some(read);
         self
     }
 

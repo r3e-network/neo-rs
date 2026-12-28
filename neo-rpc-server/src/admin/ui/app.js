@@ -97,6 +97,8 @@ function navGroup(title, ids) {
 function start(session) {
   S.session = session;
   app.className = 'console';
+  // Wait for the first full N3 overview before offering management actions.
+  if (!devnet && !neofs) app.dataset.bootstrap = 'true';
   app.removeAttribute('aria-busy');
   app.innerHTML = `<button type="button" class="scrim" aria-label="${t('关闭导航','Close menu')}" data-menu></button>
     <aside id="sidebar"><div class="logo">${brand}</div>
@@ -147,11 +149,13 @@ function updateHeader(overview) {
   S.overview = overview;
   const s = devnet || neofs ? overview : overview.snapshot;
   $('#node-id').innerHTML = `<i class="dot ${overview.stale ? 'stale' : 'active'}"></i>
-    <strong>${esc(displayName(s.network_name))}</strong><span>v${esc(s.version)}</span>${icon('link')}`;
+    <strong>${esc(displayName(s.network_name))}</strong>${s.version ? `<span>v${esc(s.version)}</span>` : ''}${icon('link')}`;
   if (neofs) {
     if (S.page === 'storage') $('#page-status').innerHTML = storageBadge(overview);
   } else if (!devnet) {
-    $('nav [data-go="council"]').hidden = !councilNode();
+    if (overview.bootstrap === true) app.dataset.bootstrap = 'true';
+    else delete app.dataset.bootstrap;
+    $('nav [data-go="council"]').hidden = overview.bootstrap === true || !councilNode();
     if (S.page !== 'pool' || !current?.loaded) {
       $('#pool-count').hidden = !s.updated_at_unix;
       $('#pool-count').textContent = fmt(s.mempool_total);
@@ -176,6 +180,9 @@ async function refresh(manual = false) {
     if (current !== page) return;
     if (devnet && data.revision < S.overview?.revision) return;
     updateHeader(data);
+    // The startup view makes one small authenticated request. Refresh it
+    // more often than the complete dashboard, still honoring backoff.
+    if (data.bootstrap === true && !data.stale) delay = 2000;
     snapshotReceived = true;
     $('#alert').hidden = true;
     if (manual || !page.loaded) {
@@ -218,6 +225,7 @@ matchMedia('(max-width:960px)').addEventListener('change', () => {
   if (app.classList.contains('nav-open')) menu(false);
 });
 function navigate(page, arg) {
+  if (app.dataset.bootstrap && page !== 'overview') return;
   if (page === 'council' && !councilNode()) return;
   if (!S.session || !Object.hasOwn(pages,page) || !allowDiscard()) return;
   clearTimeout(timer);

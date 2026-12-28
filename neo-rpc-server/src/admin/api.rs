@@ -329,6 +329,18 @@ impl AdminListener {
         })
     }
 
+    /// Show authenticated progress while the ledger is unavailable. The caller
+    /// retains the reservation, access policy, login sessions and token file for
+    /// the fully initialized console. No operational routes are attached here.
+    pub async fn serve_bootstrap(
+        &self,
+        status: JsonSource,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let app = bootstrap_routes(self.auth.clone(), status);
+        serve_http1(&self.listener, app, shutdown, Limits::DEFAULT).await;
+    }
+
     /// Start a console for a fully initialized node using this reservation.
     pub fn serve(
         self,
@@ -393,7 +405,7 @@ impl AdminListener {
 /// The HTTP/1 parser rejects an HTTP/2 preface. Each request carries the
 /// TCP peer as a `SocketAddr` extension for `session::require_auth`.
 pub(crate) async fn serve_http1<F>(
-    listener: tokio::net::TcpListener,
+    listener: impl std::borrow::Borrow<tokio::net::TcpListener>,
     routes: Router,
     shutdown: F,
     limits: Limits,
@@ -412,7 +424,7 @@ pub(crate) async fn serve_http1<F>(
         let (stream, remote) = tokio::select! {
             _ = &mut shutdown => break,
             Some(_) = open.join_next(), if !open.is_empty() => continue,
-            accepted = listener.accept() => match accepted {
+            accepted = listener.borrow().accept() => match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
                     tracing::warn!(target: "neo::admin", %error, "admin console accept failed");
@@ -527,6 +539,18 @@ fn ready_response(ready: bool) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     };
     (status, axum::Json(json!({"ready":ready}))).into_response()
+}
+
+pub(crate) fn bootstrap_routes(auth: Arc<AdminAuth>, status: JsonSource) -> Router {
+    let api = session::login_routes(auth.clone()).route(
+        "/api/overview",
+        routing::get(move || async move { json_ok(fresh_status(status())) }),
+    );
+    console_pages(
+        authenticate(api, auth),
+        routing::get(|| async { ready_response(false) }),
+        Console::Node,
+    )
 }
 
 pub(crate) fn network_routes(
@@ -863,11 +887,14 @@ fn api_routes(state: Arc<AdminState>, integrations: Option<JsonSource>) -> Route
 }
 
 fn protected(api: Router, auth: Arc<AdminAuth>) -> Router {
-    api.merge(session::routes(Arc::clone(&auth)))
-        .route_layer(middleware::from_fn(move |req: Request, next: Next| {
-            let auth = Arc::clone(&auth);
-            session::require_auth(auth, req, next)
-        }))
+    authenticate(api.merge(session::routes(auth.clone())), auth)
+}
+
+fn authenticate(api: Router, auth: Arc<AdminAuth>) -> Router {
+    api.route_layer(middleware::from_fn(move |req: Request, next: Next| {
+        let auth = Arc::clone(&auth);
+        session::require_auth(auth, req, next)
+    }))
 }
 
 async fn config_handler(state: Arc<AdminState>, req: Request) -> Response {

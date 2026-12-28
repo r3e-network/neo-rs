@@ -24,7 +24,7 @@ pub(super) async fn get_overview(state: Arc<AdminState>) -> Response {
         .mempool
         .as_ref()
         .is_some_and(|p| p.simulation_limit > 0);
-    json_ok(json!({
+    let mut overview = json!({
         "snapshot": snapshot,
         "role": state.sources.snapshot.role,
         "explorer_port": state.sources.snapshot.explorer_port,
@@ -48,7 +48,11 @@ pub(super) async fn get_overview(state: Arc<AdminState>) -> Response {
         "fresh_for_secs": fresh_for_secs,
         "uptime_secs": uptime_secs,
         "server_time_unix": now,
-    }))
+    });
+    if let Some(read) = &state.sources.snapshot.sync_progress {
+        overview["snapshot"]["sync_progress"] = read();
+    }
+    json_ok(overview)
 }
 
 #[derive(serde::Deserialize)]

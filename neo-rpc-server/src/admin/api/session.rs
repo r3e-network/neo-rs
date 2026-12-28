@@ -296,12 +296,11 @@ fn login(auth: &AdminAuth, headers: &HeaderMap, source: Option<IpAddr>) -> Respo
     }
 }
 
-pub(super) fn routes(auth: Arc<AdminAuth>) -> Router {
+pub(super) fn login_routes(auth: Arc<AdminAuth>) -> Router {
     use axum::Extension;
     let login_auth = auth.clone();
     let session = auth.clone();
-    let logout = auth.clone();
-    let access = auth.clone();
+    let logout = auth;
     Router::new()
         .route(
             LOGIN,
@@ -332,46 +331,50 @@ pub(super) fn routes(auth: Arc<AdminAuth>) -> Router {
                 }
             }),
         )
-        .route(
-            ACCESS,
-            routing::get(move |Extension(grant): Extension<Grant>| async move {
-                access
-                    .access
-                    .report(&grant, true, unix_now())
-                    .map_or_else(failure, json_ok)
-            })
-            .put(
-                move |Extension(grant): Extension<Grant>, req: Request| async move {
-                    let code =
-                        zeroize::Zeroizing::new(header(req.headers(), "x-neo-otp").to_owned());
-                    let body = match read_limited_body(req).await {
-                        Ok(bytes) => bytes,
-                        Err(response) => return *response,
+}
+
+pub(super) fn routes(auth: Arc<AdminAuth>) -> Router {
+    use axum::Extension;
+    let access = auth.clone();
+    login_routes(auth.clone()).route(
+        ACCESS,
+        routing::get(move |Extension(grant): Extension<Grant>| async move {
+            access
+                .access
+                .report(&grant, true, unix_now())
+                .map_or_else(failure, json_ok)
+        })
+        .put(
+            move |Extension(grant): Extension<Grant>, req: Request| async move {
+                let code = zeroize::Zeroizing::new(header(req.headers(), "x-neo-otp").to_owned());
+                let body = match read_limited_body(req).await {
+                    Ok(bytes) => bytes,
+                    Err(response) => return *response,
+                };
+                let Ok(command) = serde_json::from_slice::<Command>(&body) else {
+                    return failure(AccessError::Invalid("invalid access policy command"));
+                };
+                let result = tokio::task::spawn_blocking(move || {
+                    let unban = match &command {
+                        Command::Unban { source } => Some(*source),
+                        _ => None,
                     };
-                    let Ok(command) = serde_json::from_slice::<Command>(&body) else {
-                        return failure(AccessError::Invalid("invalid access policy command"));
-                    };
-                    let result = tokio::task::spawn_blocking(move || {
-                        let unban = match &command {
-                            Command::Unban { source } => Some(*source),
-                            _ => None,
-                        };
-                        let result = auth.access.change(&grant, command, &code, unix_now());
-                        if result.is_ok()
-                            && let Some(source) = unban
-                        {
-                            auth.clear_backoff(source);
-                        }
-                        if matches!(result, Err(AccessError::Unauthorized)) {
-                            auth.access
-                                .credential_result(grant.source, false, unix_now());
-                        }
-                        result
-                    })
-                    .await
-                    .unwrap_or(Err(AccessError::Storage));
-                    result.map_or_else(failure, json_ok)
-                },
-            ),
-        )
+                    let result = auth.access.change(&grant, command, &code, unix_now());
+                    if result.is_ok()
+                        && let Some(source) = unban
+                    {
+                        auth.clear_backoff(source);
+                    }
+                    if matches!(result, Err(AccessError::Unauthorized)) {
+                        auth.access
+                            .credential_result(grant.source, false, unix_now());
+                    }
+                    result
+                })
+                .await
+                .unwrap_or(Err(AccessError::Storage));
+                result.map_or_else(failure, json_ok)
+            },
+        ),
+    )
 }

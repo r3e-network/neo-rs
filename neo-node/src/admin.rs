@@ -26,6 +26,7 @@ use crate::startup::BackgroundTasks;
 use crate::sync::backup::BackupController;
 
 mod actions;
+mod bootstrap;
 mod council;
 mod neo3scan;
 mod profile;
@@ -414,6 +415,7 @@ pub(crate) fn start_admin_console(
         )
     });
 
+    let sync_progress = crate::sync::progress::SyncProgress::of(&system);
     let snapshot_store = NodeSnapshotStore::new(snapshot::initial_snapshot(
         node_config,
         protocol_settings,
@@ -423,6 +425,9 @@ pub(crate) fn start_admin_console(
         &facts,
     ))
     .with_role(node_config.role.map(|role| role.to_string()))
+    .with_sync_progress(Arc::new(move || {
+        serde_json::json!(sync_progress.snapshot())
+    }))
     .with_explorer_port(cli.explorer_listener());
     let peer_store = PeerTableStore::new();
     // Backups, disk statistics and the status pump follow the running store.

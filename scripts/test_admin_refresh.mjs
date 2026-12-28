@@ -26,7 +26,8 @@ function open(name, language = 'zh', consoleAttribute, fetch, hostname='127.0.0.
   elements.set('#modal',new EventTarget());
   const document = {documentElement:{hasAttribute:key=>key===consoleAttribute,dataset:{}},
     querySelector:element,querySelectorAll:()=>[],addEventListener(){}};
-  const window = {confirm:()=>false, dispatchEvent(){}, addEventListener(){}, scrollTo(){}};
+  const window = {confirm:()=>false, dispatchEvent(){}, scrollTo(){},
+    addEventListener(type,listener){handlers.set('window '+type,listener);}};
   const modules = new Map();
   function load(file) {
     if (modules.has(file)) return modules.get(file);
@@ -265,6 +266,241 @@ for (const [attribute,path] of [[undefined,'/overview'],['data-devnet','/network
     }
   });
 }
+
+function syncOverview(lang='en') {
+  const ui = open('overview',lang);
+  const snapshot = ui.S.overview.snapshot = {
+    updated_at_unix:123,block_height:321,header_height:400,peer_count:2,
+    header_lag:79,peer_lag:89,mempool_total:0,
+  };
+  ui.replies.set('/history?hours=6',{samples:[],bucket_seconds:5});
+  ui.replies.set('/mempool?limit=5',{items:[]});
+  const page = ui.module.overview(ui.root);
+  const panel = ui.element('#sync-progress');
+  const render = async progress => {
+    snapshot.sync_progress = progress;
+    await page.tick();
+    return panel.innerHTML;
+  };
+  return {...ui,snapshot,page,panel,render};
+}
+
+for (const lang of ['zh','en']) {
+  test(lang+' startup only polls overview and hands the same session over to the dashboard',async()=>{
+    const ui = open('app',lang);
+    const app = ui.element('#app'), view = ui.element('#view');
+    view.isConnected = true;
+    let release;
+    ui.replies.set('/overview',new Promise(resolve=>{release=resolve;}));
+    await ui.module;
+    const session = ui.S.session;
+    assert.equal(app.dataset.bootstrap,'true');
+    assert.doesNotMatch(view.innerHTML,/data-go|id="backup"/);
+    const snapshot = {updated_at_unix:123,network_name:'privatenet',network_magic:'0x00000029',
+      block_height:null,fast_sync:true,is_syncing:true,
+      sync_progress:{kind:'ncsp_v4',phase:'checking_references',state:'running'}};
+    const boot = {bootstrap:true,snapshot,role:'council',uptime_secs:37,capabilities:{},fresh_for_secs:10};
+    release(boot);
+    await new Promise(setImmediate);
+    const startup = view.innerHTML;
+    assert.match(startup,/PrivateNet/);
+    assert.match(startup,/0x00000029/);
+    assert.match(startup,/Council/);
+    assert.match(startup,/NCSP v4/);
+    assert.match(startup,lang==='zh' ? /核对参考节点/ : /Checking reference nodes/);
+    assert.match(startup,lang==='zh' ? /自动刷新/ : /refreshes automatically/);
+    assert.match(startup,lang==='zh' ? /区块哈希和状态根/ : /block hashes and state roots/);
+    assert.doesNotMatch(startup,/data-go|id="backup"|id="measure"|undefined|null|NaN/);
+    assert.equal(ui.element('nav [data-go="council"]').hidden,true);
+    assert.doesNotMatch(ui.element('#node-id').innerHTML,/>v<|undefined/);
+    for (const page of ['keys','access','council']) ui.event('window','navigate',{detail:{page}});
+    assert.equal(ui.S.page,'overview');
+    ui.replies.set('/overview',{...boot,snapshot:{...snapshot,sync_progress:null}});
+    await ui.timeout(2000);
+    assert.doesNotMatch(view.innerHTML,/NCSP v4/);
+    assert.deepEqual(ui.calls,['/session','/overview','/overview']);
+
+    ui.replies.set('/overview',{snapshot:{...snapshot,fast_sync:false,is_syncing:false,
+      sync_progress:null,block_height:320,version:'1.0'},role:'council',capabilities:{},fresh_for_secs:10});
+    ui.replies.set('/history?hours=6',{samples:[],bucket_seconds:5});
+    ui.replies.set('/mempool?limit=5',{items:[]});
+    await ui.timeout(2000);
+    assert.equal(app.dataset.bootstrap,undefined);
+    assert.equal(ui.S.session,session);
+    assert.equal(ui.element('nav [data-go="council"]').hidden,false);
+    assert.match(view.innerHTML,/id="graph"/);
+    assert.match(ui.element('.stats').innerHTML,/320/);
+    assert.deepEqual(ui.calls,['/session','/overview','/overview','/overview','/history?hours=6','/mempool?limit=5']);
+    assert.equal(ui.changes.length,0);
+  });
+
+  test(lang+' overview keeps download bytes separate from the current sync phase', async () => {
+    const {render,panel} = syncOverview(lang);
+    const download = {done:400000000,total:900000000};
+    const task = {kind:'ncsp_v4',state:'running',target_height:15993865,updated_at_unix:123};
+    let html = await render({...task,phase:'downloading',unit:'bytes',...download,download,
+      percent:44.44,rate_per_second:1234567,eta_seconds:405,elapsed_seconds:65});
+    assert.match(html,/NCSP v4/);
+    assert.match(html,lang==='zh' ? /下载数据包/ : /Downloading package/);
+    assert.match(html,lang==='zh' ? /本阶段/ : /Phase/);
+    assert.match(html,/<progress [^>]*aria-label="[^"]+"[^>]*value="44.44"/);
+    assert.match(html,/44\.44%/);
+    assert.equal(html.match(/381\.47 MiB/g)?.length,1);
+    assert.match(html,/858\.31 MiB/);
+    assert.match(html,/1\.18 MiB\/s/);
+    assert.match(html,/15,993,865/);
+    assert.match(html,lang==='zh' ? /6分 45秒/ : /6m 45s/);
+    assert.match(html,lang==='zh' ? /1分 5秒/ : /1m 5s/);
+    assert.equal(panel.hidden,false);
+
+    html = await render({...task,phase:'verifying_signature',unit:null,done:0,total:null,
+      percent:null,rate_per_second:null,eta_seconds:null,download:{done:download.total,total:download.total}});
+    assert.match(html,lang==='zh' ? /校验签名/ : /Verifying signature/);
+    assert.match(html,lang==='zh' ? /已下载/ : /Downloaded/);
+    assert.equal(html.match(/858\.31 MiB/g)?.length,1);
+    assert.doesNotMatch(html,/<progress|%|MiB\/s|381\.47|ETA|预计|已处理|Processed|undefined|NaN/);
+  });
+
+  test(lang+' reports quiet scans without advancing the committed block height or keeping an ETA',async()=>{
+    const {render} = syncOverview(lang);
+    const html = await render({kind:'acc',phase:'scanning_prefix',state:'running',unit:'blocks',
+      done:1000,total:2000,percent:50,target_height:12000,elapsed_seconds:55,unchanged_seconds:23,
+      rate_per_second:99,eta_seconds:100});
+    assert.match(html,lang==='zh' ? /扫描已保存的区块/ : /Scanning previously committed blocks/);
+    assert.match(html,lang==='zh' ? /计数未变化/ : /Counter unchanged/);
+    assert.match(html,/1,000 \/ 2,000/);
+    assert.match(html,/12,000/);
+    assert.match(html,/23/);
+    assert.doesNotMatch(html,/已提交高度|Committed height|剩余|预计|remaining|99 blocks/);
+  });
+
+  test(lang+' startup counts checked index rows and ledger blocks separately from committed height',async()=>{
+    const {S,snapshot,page,root,calls} = syncOverview(lang);
+    S.overview.bootstrap = true;
+    snapshot.block_height = null;
+    const check = async phase => {
+      snapshot.sync_progress = {kind:'ncsp_v4',state:'running',target_height:15993865,...phase};
+      await page.tick();
+      return root.innerHTML.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ');
+    };
+
+    const indexes = await check({phase:'checking_indexes',unit:'rows',done:1024,total:4096,percent:25});
+    assert.match(indexes,lang==='zh' ? /校验未启用的索引/ : /Checking unselected indexes/);
+    assert.match(indexes,lang==='zh' ? /1,024 \/ 4,096 条/ : /1,024 \/ 4,096 rows/);
+    assert.doesNotMatch(indexes,/恢复|写入|Restoring|Writing/);
+
+    // Only genesis and the retained window are scanned, even for a much higher tip.
+    const ledger = await check({phase:'checking_ledger',unit:'blocks',done:1056768,total:2113536,percent:50});
+    assert.match(ledger,lang==='zh' ? /校验账本/ : /Checking ledger/);
+    assert.match(ledger,lang==='zh' ? /1,056,768 \/ 2,113,536 块/ : /1,056,768 \/ 2,113,536 blocks/);
+    assert.match(ledger,/50%/);
+    assert.match(ledger,lang==='zh' ? /目标高度 15,993,865/ : /Target height 15,993,865/);
+    assert.match(ledger,lang==='zh' ? /区块高度 —/ : /Block height —/);
+    assert.doesNotMatch(ledger,/已提交高度|Committed height|4,096/);
+    assert.deepEqual(calls,[]);
+  });
+
+  test(lang+' overview labels P2P height estimates and keeps steady tracking compact', async () => {
+    const {render} = syncOverview(lang);
+    const task = {kind:'p2p',state:'running',unit:'blocks',done:321,total:410,
+      target_height:410,percent:78.29,rate_per_second:2,eta_seconds:45};
+    let html = await render({...task,phase:'catching_up'});
+    assert.match(html,lang==='zh' ? /P2P 估计高度/ : /P2P height estimate/);
+    assert.match(html,lang==='zh' ? /已提交高度/ : /Committed height/);
+    assert.equal(html.match(/410/g)?.length,1);
+    assert.match(html,/321/);
+    assert.match(html,/78\.29%/);
+    for (const phase of ['connecting','following']) {
+      html = await render({...task,phase});
+      assert.match(html,/P2P/);
+      assert.match(html,lang==='zh' ? /区块头差距/ : /Header lag/);
+      assert.match(html,lang==='zh' ? /对等节点差距/ : /Peer lag/);
+      assert.doesNotMatch(html,/<progress|%|预计|ETA|410/);
+    }
+  });
+}
+
+test('overview clears stale or unavailable sync measurements and never estimates missing work',async()=>{
+  const {S,advance,panel,render,page} = syncOverview();
+  const task = {kind:'ncsp_v3',state:'running',phase:'restoring_state',unit:'rows',
+    done:0,total:9000,percent:0,rate_per_second:null,eta_seconds:null};
+  let html = await render(task);
+  assert.match(html,/Restoring contract state/);
+  assert.match(html,/0 \/ 9,000 rows/);
+  assert.match(html,/value="0"/);
+  assert.doesNotMatch(html,/ETA|remaining|rows\/s/);
+  html = await render({...task,done:2300,total:null,percent:null,rate_per_second:114.5});
+  assert.match(html,/2,300 rows/);
+  assert.match(html,/114\.5 rows\/s/);
+  assert.doesNotMatch(html,/<progress|ETA|remaining|%/);
+  html = await render({...task,kind:null,phase:null,unit:'frames',done:4500,percent:50});
+  assert.match(html,/4,500 \/ 9,000/);
+  assert.doesNotMatch(html,/rows|bytes|blocks|undefined|null/);
+  for (const missing of [undefined,null,{}, {kind:null,phase:null,unit:null,done:0}]) {
+    await render(missing);
+    assert.equal(panel.hidden,true);
+    assert.equal(panel.innerHTML,'');
+  }
+  await render(task);
+  advance(90);
+  page.expire();
+  assert.equal(panel.innerHTML,'');
+  S.overview.stale = true;
+  assert.equal(await render(task),'');
+});
+
+test('overview separates a running phase at 100% from completed sync and invalid totals',async()=>{
+  const {render,module,S,snapshot} = syncOverview();
+  Object.assign(snapshot,{header_lag:0,peer_lag:0});
+  const task = {kind:'neofs',phase:'downloading',state:'running',unit:'blocks',
+    done:240,total:240,percent:100,eta_seconds:0};
+  const finished = await render(task);
+  assert.match(finished,/Downloading blocks/);
+  assert.match(finished,/Phase progress/);
+  assert.match(finished,/100%/);
+  assert.doesNotMatch(finished,/remaining|Completed/);
+  assert.match(module.syncBadge(S.overview),/Syncing/);
+  for (const change of [{total:0},{total:null},{total:200},{total:1000,eta_seconds:null},
+    {total:480,percent:undefined,eta_seconds:-1}]) {
+    const html = await render({...task,...change});
+    assert.doesNotMatch(html,/<progress|%|remaining|NaN/);
+  }
+});
+
+test('overview does not show sync success or live estimates for a failed phase',async()=>{
+  const {module,S,snapshot,render} = syncOverview();
+  Object.assign(snapshot,{header_lag:0,peer_lag:0,fast_sync:false});
+  const task = {kind:'ncsp_v4',phase:'verifying_state',state:'failed',
+    unit:'rows',done:50,total:100,percent:50,rate_per_second:1,eta_seconds:50};
+  const failed = await render(task);
+  assert.match(failed,/Verifying state root/);
+  assert.match(failed,/Failed/);
+  assert.doesNotMatch(failed,/ETA|remaining|rows\/s/);
+  assert.match(module.syncBadge(S.overview),/Sync failed/);
+  const completed = await render({...task,phase:'completed',state:'completed',elapsed_seconds:0});
+  assert.match(completed,/Completed/);
+  assert.doesNotMatch(completed,/Failed|elapsed|ETA|remaining|rows\/s|50%/);
+  assert.match(module.syncBadge(S.overview),/Synced/);
+});
+
+test('startup hides stale estimates during a failed poll and cannot issue management requests',async()=>{
+  const ui = open('app','en');
+  ui.replies.set('/overview',{bootstrap:true,role:'consensus',fresh_for_secs:10,
+    snapshot:{updated_at_unix:123,block_height:0,fast_sync:true,
+      sync_progress:{kind:'acc',phase:'replaying',state:'running',unit:'blocks',
+        done:0,total:2500,percent:0,eta_seconds:65}}});
+  await ui.module;
+  await new Promise(setImmediate);
+  const view = ui.element('#view');
+  assert.match(view.innerHTML,/1m 5s/);
+  ui.replies.set('/overview',new Error('unavailable'));
+  await ui.timeout(2000);
+  assert.match(view.innerHTML,/Stale sample/);
+  assert.doesNotMatch(view.innerHTML,/<progress|1m 5s|2,500/);
+  ui.event('window','navigate',{detail:{page:'config'}});
+  assert.equal(ui.S.page,'overview');
+  assert.deepEqual(ui.calls,['/session','/overview','/overview']);
+});
 
 function integrationsPage(lang='en') {
   const ui = open('integrations',lang);

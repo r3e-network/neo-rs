@@ -5,6 +5,78 @@ use crate::admin::state::{DynamicStatus, unix_now};
 use serde_json::{Value, json};
 
 #[tokio::test]
+async fn bootstrap_console_is_read_only_and_reuses_the_session_for_the_live_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_state(dir.path()).await;
+    let snapshots = &mut Arc::get_mut(&mut state).unwrap().sources.snapshot;
+    *snapshots = snapshots
+        .clone()
+        .with_sync_progress(Arc::new(|| json!({"kind":"p2p"})));
+    let boot = crate::admin::api::bootstrap_routes(
+        Arc::clone(&state.auth),
+        Arc::new(|| {
+            json!({
+                "bootstrap":true,
+                "updated_at_unix":unix_now(),
+                "snapshot":{"sync_progress":{"kind":"ncsp_v4"}}
+            })
+        }),
+    );
+    assert_eq!(test_req().path("/readyz").reply(&boot).await.status(), 503);
+    assert_eq!(test_req().path("/livez").reply(&boot).await.status(), 200);
+    assert_eq!(
+        test_req().path("/api/overview").reply(&boot).await.status(),
+        401
+    );
+    let (cookie, session) = sign_in(&boot).await;
+    let request = |path, method| {
+        browser(path, method)
+            .header("cookie", &cookie)
+            .header("x-neo-csrf", session["csrf"].as_str().unwrap())
+    };
+    for (path, method) in [
+        ("/api/security/access", "GET"),
+        ("/api/security/access", "PUT"),
+        ("/api/config", "PUT"),
+        ("/api/keys", "GET"),
+        ("/api/mempool", "GET"),
+        ("/api/signing/preview", "POST"),
+        ("/api/signing/approve", "POST"),
+        ("/api/council", "POST"),
+    ] {
+        assert_eq!(
+            request(path, method).reply(&boot).await.status(),
+            404,
+            "{method} {path}"
+        );
+    }
+    let full = routes(state);
+    for (app, kind) in [(&boot, "ncsp_v4"), (&full, "p2p")] {
+        let resp = request("/api/overview", "GET").reply(app).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        let view: Value = serde_json::from_slice(resp.body()).unwrap();
+        assert_eq!(view["snapshot"]["sync_progress"]["kind"], kind);
+        assert_eq!(view["bootstrap"] == true, kind == "ncsp_v4");
+        assert_eq!(
+            request("/api/session", "GET").reply(app).await.status(),
+            200
+        );
+    }
+    assert_eq!(
+        request("/api/session/logout", "POST")
+            .reply(&boot)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        request("/api/overview", "GET").reply(&full).await.status(),
+        401
+    );
+}
+
+#[tokio::test]
 async fn storage_console_only_offers_authenticated_monitoring_and_access_controls() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path()).await;

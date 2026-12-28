@@ -1,6 +1,6 @@
 import {
   $, S, api, badge, change, copy, dialog, duration, empty, esc, field, fmt, icon,
-  input, note, on, pairs, row, section, t, table, toast, toggleLabel, when,
+  input, note, on, pairs, row, section, stale, t, table, toast, toggleLabel, when,
 } from './base.js';
 import { queueTable } from './pool.js';
 import { councilStatus } from './council-status.js';
@@ -13,11 +13,17 @@ export function displayName(value) {
   return Object.hasOwn(style,id) ? style[id] : value[0].toUpperCase() + value.slice(1);
 }
 
-export function syncBadge({ snapshot:s, stale }) {
+export function syncBadge({ snapshot:s, stale:expired, bootstrap }) {
   if (!s.updated_at_unix) return badge(t('等待采样','Waiting for data'));
-  if (stale) return badge(t('数据过期','Stale snapshot'),'err','warn');
+  if (expired) return badge(t('数据过期','Stale snapshot'),'err','warn');
+  const progress = s.sync_progress;
+  if (progress?.state === 'failed') return badge(t('同步失败','Sync failed'),'err','warn');
+  if (bootstrap) return badge(t('启动中','Starting'),'info');
   if (s.fast_sync) return badge(t('快速同步中','Fast sync'),'info');
-  if (s.is_syncing || s.header_lag || s.peer_lag) return badge(t('同步中','Syncing'),'info');
+  if (s.is_syncing || s.header_lag || s.peer_lag ||
+    (progress?.state === 'running' && !['following','connecting'].includes(progress.phase))) {
+    return badge(t('同步中','Syncing'),'info');
+  }
   return s.peer_count ? badge(t('已同步','Synced'),'ok','check') :
     badge(t('暂无对等节点','No peers'),'warn','warn');
 }
@@ -135,6 +141,109 @@ function bytes(n) {
   const i = Math.max(0, Math.min(4, Math.floor(Math.log(n || 1) / Math.log(1024))));
   return (n / 1024 ** i).toFixed(i ? 2 : 0) + ' ' + ['B','KiB','MiB','GiB','TiB'][i];
 }
+
+const syncKinds = {
+  fast_sync:t('快速同步','Fast sync'), ncsp_v2:'NCSP v2', ncsp_v3:'NCSP v3', ncsp_v4:'NCSP v4',
+  acc:'ACC', neofs:'NeoFS', p2p:'P2P',
+  state_bundle:t('状态包','State bundle'), neofs_snapshot:t('NeoFS 状态快照','NeoFS state snapshot'),
+  state_sidecar:t('状态同步服务','State sidecar'),
+};
+const syncPhases = {
+  resolving:t('解析同步源','Resolving source'), checking_cache:t('检查缓存','Checking cache'),
+  cached:t('使用本机缓存','Using local cache'), downloading:t('下载数据包','Downloading package'),
+  verifying_download:t('校验下载文件','Verifying download'), extracting:t('解压数据包','Extracting package'),
+  verifying_signature:t('校验签名','Verifying signature'), verifying_policy:t('核对接收策略','Checking policy'),
+  verifying_proof:t('验证证明','Verifying proof'), checking_references:t('核对参考节点','Checking reference nodes'),
+  restoring_state:t('恢复合约状态','Restoring contract state'), verifying_state:t('校验状态根','Verifying state root'),
+  restoring_ledger:t('恢复账本','Restoring ledger'), restoring_logs:t('恢复应用日志','Restoring application logs'),
+  restoring_tokens:t('恢复代币索引','Restoring token indexes'), restoring_reads:t('恢复状态读取记录','Restoring state reads'),
+  checking_ledger:t('校验账本','Checking ledger'),
+  checking_indexes:t('校验未启用的索引','Checking unselected indexes'), building_trie:t('构建状态树','Building state trie'),
+  scanning_prefix:t('扫描已保存的区块','Scanning previously committed blocks'),
+  replaying:t('重放区块','Replaying blocks'), flushing:t('写入磁盘','Flushing to disk'),
+  connecting:t('连接对等节点','Connecting to peers'), catching_up:t('追赶链尖','Catching up'),
+  following:t('跟随新区块','Following new blocks'), completed:t('已完成','Completed'),
+};
+// Explain long phases whose duration cannot be inferred from a file size.
+const phaseDetails = {
+  resolving:t('正在选择同步来源并检查本地起点。','Selecting a source and checking the local starting point.'),
+  checking_cache:t('正在检查已有文件能否复用。','Checking whether the local files can be reused.'),
+  verifying_download:t('正在检查下载文件，尚未完成导入。','Checking the downloaded file before import.'),
+  verifying_signature:t('正在核对快照文件与发布者签名。','Checking the snapshot against the publisher’s signature.'),
+  verifying_policy:t('正在核对本机配置的导入要求。','Checking the import requirements configured on this node.'),
+  verifying_proof:t('正在验证合约状态证明。交易历史和索引需另行核对。','Verifying the contract state proof. Transaction history and indexes require separate checks.'),
+  checking_references:t('正在比对参考节点在相同高度返回的区块哈希和状态根。','Comparing block hashes and state roots from reference nodes at the same height.'),
+  checking_indexes:t('这些索引在此节点上未启用，当前仅核对包内记录。','Checking package data for indexes that are disabled on this node. These rows are not installed.'),
+  building_trie:t('正在从合约数据重建状态树，以便与快照的状态根核对。','Rebuilding the state trie from contract data to compare it with the snapshot root.'),
+  verifying_state:t('正在核对本地状态与快照承诺的状态根。','Comparing local state with the root committed by the snapshot.'),
+  scanning_prefix:t('正在定位本地尚未导入的区块。扫描不会推进已提交高度。','Locating the first unimported block. Scanning does not advance the committed height.'),
+  flushing:t('正在保存同步结果。请等待写入结束再关闭节点。','Saving sync results. Wait for the writes to finish before stopping the node.'),
+};
+const count = n => Number.isSafeInteger(n) && n >= 0;
+
+function syncProgress(report) {
+  const s = report.snapshot, p = s.sync_progress;
+  if (!p || !s.updated_at_unix || stale(report)) return '';
+  const kind = Object.hasOwn(syncKinds,p.kind) ? syncKinds[p.kind] : '';
+  const phase = p.phase === 'downloading' && p.unit === 'blocks' ? t('下载区块','Downloading blocks') :
+    Object.hasOwn(syncPhases,p.phase) ? syncPhases[p.phase] : '';
+  const failed = p.state === 'failed', completed = p.state === 'completed' || p.phase === 'completed';
+  const work = !completed && !!p.unit && count(p.done);
+  if (!kind && !phase && !failed && !completed && !work) return '';
+  const title = completed && !failed ? syncPhases.completed : phase || t('同步进度','Sync progress');
+  const lead = (kind ? badge(kind) : '') + `<h2>${title}</h2>`;
+  if (!failed && p.kind === 'p2p' && ['following','connecting'].includes(p.phase)) {
+    return `<div class="sync-line">${lead}<span>${t('区块头差距','Header lag')} ${fmt(s.header_lag)}</span>
+      <span>${t('对等节点差距','Peer lag')} ${fmt(s.peer_count ? s.peer_lag : null)}</span></div>`;
+  }
+
+  // Quantities, rate and ETA belong to one phase. The retained download
+  // and the block target can outlive that phase, so never use them as totals.
+  const running = p.state === 'running' && !completed;
+  const measured = work && count(p.total) && p.total > 0 && p.done <= p.total;
+  const details = [];
+  const field = (label,value) => details.push(`<span>${label} <b>${esc(value)}</b></span>`);
+  const unit = p.unit === 'rows' ? t(' 条',' rows') : p.unit === 'blocks' ? t(' 块',' blocks') : '';
+  const format = p.unit === 'bytes' ? bytes : fmt;
+  const target = p.kind === 'p2p' ? t('P2P 估计高度','P2P height estimate') : t('目标高度','Target height');
+  const byHeight = p.unit === 'blocks' && !['checking_ledger','scanning_prefix'].includes(p.phase);
+  if (work && byHeight) {
+    field(t('已提交高度','Committed height'),fmt(p.done));
+  } else if (work) {
+    const progress = format(p.done) + (measured ? ' / ' + format(p.total) : '');
+    field(p.phase === 'downloading' ? t('已下载','Downloaded') : t('已处理','Processed'),progress + unit);
+  }
+  const height = byHeight && measured ? p.total : p.target_height;
+  if (count(height)) field(target,fmt(height));
+  const quiet = running && work && count(p.unchanged_seconds) && p.unchanged_seconds > 0;
+  if (quiet) field(t('计数未变化','Counter unchanged for'),duration(p.unchanged_seconds));
+  if (running && work && !quiet && Number.isFinite(p.rate_per_second) && p.rate_per_second > 0) {
+    field(t('速率','Rate'),format(p.rate_per_second) + unit + '/s');
+  }
+  if (!completed && count(p.elapsed_seconds)) field(t('本阶段用时','Phase elapsed'),duration(p.elapsed_seconds));
+  if (running && measured && !quiet && p.done < p.total && count(p.eta_seconds)) {
+    field(t('本阶段预计还需','Phase remaining (est.)'),duration(p.eta_seconds));
+  }
+  if (p.phase !== 'downloading' && count(p.download?.done)) {
+    const {done,total} = p.download;
+    field(t('已下载','Downloaded'),bytes(done) + (count(total) && total > done ? ' / ' + bytes(total) : ''));
+  }
+  if (count(p.updated_at_unix) && p.updated_at_unix > 0 && p.updated_at_unix < s.updated_at_unix) {
+    field(t('进度更新','Last progress update'),when(p.updated_at_unix,true));
+  }
+  let status = failed ? badge(t('失败','Failed'),'err','warn') : '', bar = '';
+  if (running && measured && Number.isFinite(p.percent) && p.percent >= 0 && p.percent <= 100 &&
+    (p.percent === 100) === (p.done === p.total)) {
+    const label = t('本阶段进度','Phase progress');
+    status = `<span class="sync-percent">${label} <strong>${p.percent}%</strong></span>`;
+    bar = `<progress aria-label="${title} · ${label}" max="100" value="${p.percent}"></progress>`;
+  }
+  const detail = report.bootstrap && running && Object.hasOwn(phaseDetails,p.phase) ? phaseDetails[p.phase] : '';
+  return `<div class="sync-line">${lead}${status}</div>${bar}` +
+    (detail ? `<p class="sync-description">${esc(detail)}</p>` : '') +
+    (details.length ? `<div class="sync-data">${details.join('')}</div>` : '');
+}
+
 function jobs(s, backup, stats) {
   const status = job => !job ? '—' : badge(job.state, job.state === 'failed' ? 'err' : 'info') +
     (job.elapsed_ms != null ? ' ' + fmt(job.elapsed_ms) + ' ms' : '') + (job.error ? note(job.error,'err') : '');
@@ -154,10 +263,48 @@ function jobs(s, backup, stats) {
     <button id="backup" ${!s.storage_path || !backup || backup.state === 'running' ? 'disabled' : ''}>${t('新建备份','Back up')}</button></div>`);
 }
 
+function startupOverview(report) {
+  const s = report.snapshot;
+  const info = pairs([
+    [t('网络','Network'),esc(displayName(s.network_name)) + (s.network_magic != null ? ' · ' + esc(s.network_magic) : '')],
+    [t('启动角色','Configured role'),esc(report.role ? displayName(report.role) : t('自定义','Custom'))],
+    [block,fmt(s.block_height)],
+    [t('运行时长','Uptime'),duration(report.uptime_secs)],
+  ]);
+  const hint = t('启动期间仅可查看同步状态。开启实时更新后，本页会自动刷新，启动完成后显示完整概览。',
+    'Startup is read-only. With Live on, this page refreshes automatically and opens the dashboard when startup finishes.');
+  const progress = syncProgress(report) || empty(stale(report)
+    ? t('采样已过期，请刷新。','Stale sample. Refresh to check again.')
+    : t('等待同步进度','Waiting for sync progress'));
+  return `<section class="panel" id="sync-progress">${progress}</section>` +
+    section(t('节点启动','Node startup'),info + note(hint));
+}
+
+// Only mount the full dashboard after the authenticated overview switches
+// to the normal API. Bootstrapping needs no history, job or mempool requests.
 export function overview(root) {
+  let dashboard;
+  function update(force) {
+    if (S.overview.bootstrap === true) {
+      dashboard?.dispose();
+      dashboard = null;
+      root.innerHTML = startupOverview(S.overview);
+      return;
+    }
+    if (!dashboard) dashboard = nodeOverview(root);
+    return force ? dashboard.refresh() : dashboard.tick();
+  }
+  return {
+    refresh:() => update(true), tick:() => update(false), dispose:() => dashboard?.dispose(),
+    expire:() => { if (dashboard) dashboard.expire(); else if (S.overview?.bootstrap) update(false); },
+  };
+}
+
+function nodeOverview(root) {
   let hours = 6, history = { samples:[], bucket_seconds:5 }, nextHistory = 0, nextJobs = 0;
   let generation = 0, backup, storage, lastCouncil;
   root.innerHTML = `<section class="panel stats"></section>
+    <section class="panel" id="sync-progress" hidden></section>
     <div id="council-status" hidden></div>
     <div class="trend-row"><section class="panel trend"><header><h2>${t('同步趋势','Sync trend')}</h2>
       <div class="legend"><span>${block}</span><span>${header}</span></div>
@@ -183,6 +330,9 @@ export function overview(root) {
 
   function render() {
     const s = S.overview.snapshot, samples = points().slice(-150);
+    const progress = $('#sync-progress',root);
+    progress.innerHTML = syncProgress(S.overview);
+    progress.hidden = !progress.innerHTML;
     const council = councilStatus();
     // Keep the same controls and keyboard focus when only heights change.
     if (lastCouncil !== council) {
