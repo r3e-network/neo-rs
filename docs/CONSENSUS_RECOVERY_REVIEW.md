@@ -62,13 +62,13 @@
 | C029 | 系统时钟回拨可让已复用的人工延长名额重新生效 | 占用名额时同步回收已过期的旧记录，保持每笔最多 3 个延长版本 | `474e2b856` · [测试](../neo-system/src/mempool/tx_firewall/witness.rs#L784) |
 | C030 | 达到延长限额被当成记录失效，影响继续解除该记录 | 保留原记录、原到期时间和解除操作，只提示当前限额 | `7d335153e` · [测试](../neo-rpc-server/src/admin/tests/mempool/witness_bans.rs#L390) |
 | C031 | 恢复交易池快照崩溃后，同脚本的其他支付和只读调用受到牵连 | 只对有明确异常记录的交易哈希作 15 分钟本地拦截 | `ece77dcbf` · [测试](../neo-node/src/ops/crash_recovery.rs#L558) |
-| C032 | 已隔离版本仍被预检判为可用，发送和转发返回了错误原因 | 按当前隔离记录返回可重试状态，已确认的交易仍优先报告链上结果 | `be15ef3df` · [测试 1](../neo-rpc-server/src/rpc_server_node/tests/part_2.rs#L672) · [测试 2](../neo-rpc-server/src/exchange_api.rs#L1996) |
+| C032 | 已隔离版本仍被预检判为可用，发送和转发返回了错误原因 | 按当前隔离记录返回可重试状态，已确认的交易仍优先报告链上结果 | `be15ef3df` · [测试 1](../neo-rpc-server/src/rpc_server_node/tests/part_2.rs#L672) · [测试 2](../neo-rpc-server/src/exchange_api.rs#L2003) |
 | C033 | 恰好触发隔离的那次发送只得到内部异常 | 当次也返回 -500 和重试时间，查询原因不重复计入命中数 | `42e5a9bbd` · [测试](../neo-rpc-server/src/rpc_server_node/tests/part_2.rs#L590) |
-| C034 | 只读预检的见证已超时，仍会进入应用执行 | 立即停止本次预检。只读超时不写正式入池黑名单 | `ecae95624` · [测试](../neo-rpc-server/src/exchange_api.rs#L2145) |
-| C035 | 见证线程忙仍会启动交易模拟 | 返回短时重试提示，区分繁忙和执行超时 | `ce0a163be` · [测试](../neo-rpc-server/src/exchange_api.rs#L2098) |
-| C036 | 同一笔超时模拟可因输入尾部差异而反复执行 | 按账本高度和规范化的完整签名版本缓存 5 秒，命中不续期 | `ecae95624` · [测试](../neo-rpc-server/src/exchange_api.rs#L2201) |
-| C037 | 超出调用方时限的模拟仍可能返回可通过 | 独立模拟线程只在有效时限内交付，迟到的成功不能作为许可 | `4cb941a0b` · [测试](../neo-rpc-server/src/exchange_api.rs#L2283) |
-| C038 | 同版本的上一次应用模拟尚未结束，重复请求仍能进入执行 | 相同存储与签名版本只占一个模拟位置，重复请求返回繁忙 | `4cb941a0b` · [测试](../neo-rpc-server/src/exchange_api.rs#L2337) |
+| C034 | 只读预检的见证已超时，仍会进入应用执行 | 立即停止本次预检。只读超时不写正式入池黑名单 | `ecae95624` · [测试](../neo-rpc-server/src/exchange_api.rs#L2152) |
+| C035 | 见证线程忙仍会启动交易模拟 | 返回短时重试提示，区分繁忙和执行超时 | `ce0a163be` · [测试](../neo-rpc-server/src/exchange_api.rs#L2105) |
+| C036 | 同一笔超时模拟可因输入尾部差异而反复执行 | 按账本高度和规范化的完整签名版本缓存 5 秒，命中不续期 | `ecae95624` · [测试](../neo-rpc-server/src/exchange_api.rs#L2208) |
+| C037 | 超出调用方时限的模拟仍可能返回可通过 | 独立模拟线程只在有效时限内交付，迟到的成功不能作为许可 | `4cb941a0b` · [测试](../neo-rpc-server/src/exchange_api.rs#L2290) |
+| C038 | 同版本的上一次应用模拟尚未结束，重复请求仍能进入执行 | 相同存储与签名版本只占一个模拟位置，重复请求返回繁忙 | `4cb941a0b` · [测试](../neo-rpc-server/src/exchange_api.rs#L2344) |
 | C039 | 复验遇到本地验证线程忙，待验证项被提前移除 | 保留原交易并给后续候选处理机会 | `6ad906874` · [测试](../neo-system/src/mempool/memory_pool/tests/part_2.rs#L32) |
 | C040 | 首次入池超时后原任务一直占用线程，未再次提交就不会进入隔离名单 | 维护任务核对原工作项，持续占用至少 5 秒才触发一次 60 秒隔离 | `8a0c9ef95` · [测试](../neo-system/src/mempool/tx_firewall/witness.rs#L974) |
 | C041 | 工作线程启动偏晚，虽已实际执行且持续占用，维护轮询仍未隔离 | 核对签名版本、提交线程、存储和该次时限。持续占用独立观察，普通暂缓不增加连续超时次数 | `d0de95942` · [测试](../neo-system/src/blockchain/tests/read_pressure.rs#L173) |
