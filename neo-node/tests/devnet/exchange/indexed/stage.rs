@@ -88,6 +88,18 @@ pub(super) async fn consensus(
         "bad file pin created a staging directory"
     );
 
+    // Simulate a separate live process holding the target, before the
+    // competing restore has even opened MDBX. The file stays on disk.
+    fs::create_dir(&storage)?;
+    let owner = fs::File::create_new(storage.join(".neo-rs-writer.lock"))?;
+    owner.try_lock()?;
+    reject(stage(pin, policy), "database is already in use").await?;
+    ensure!(
+        !storage.join("mdbx.dat").exists(),
+        "busy database was initialized"
+    );
+    drop(owner);
+
     let bytes = maintenance(stage(pin, policy), "keyless consensus staging").await?;
     assert_eq!(std::str::from_utf8(&bytes)?.lines().count(), 1);
     let result: Value = serde_json::from_slice(&bytes)?;

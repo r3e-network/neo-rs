@@ -3,6 +3,7 @@
 use super::offline::check_onchain_hardfork_sentinel;
 use super::*;
 use crate::config::uses_memory;
+use crate::startup::writers::StorageWriters;
 
 pub(super) fn log_startup_banner(
     protocol_settings: &ProtocolSettings,
@@ -111,6 +112,11 @@ pub(super) fn resolve_bootstrap_sync_modes(
     Ok((fast_sync_requested, neofs_sync_requested))
 }
 
+pub(super) struct PreparedStorage {
+    pub(super) provider: Option<Arc<dyn StoreProvider>>,
+    writers: Option<StorageWriters>,
+}
+
 pub(super) fn prepare_storage_provider(
     backend_name: Option<&str>,
     storage_path: Option<&str>,
@@ -118,10 +124,16 @@ pub(super) fn prepare_storage_provider(
     protocol_settings: &ProtocolSettings,
     read_only_storage: bool,
     prefer_high_throughput: bool,
-) -> Result<Option<Arc<dyn StoreProvider>>> {
+) -> Result<PreparedStorage> {
     let store_provider =
         select_store_provider_with_profile(backend_name, storage_config, prefer_high_throughput)?;
+    let mut writers = None;
     if let (Some(_provider), Some(path)) = (&store_provider, storage_path) {
+        if !read_only_storage {
+            let guard = StorageWriters::default();
+            guard.acquire(std::path::Path::new(path), "ledger")?;
+            writers = Some(guard);
+        }
         // An unmarked directory receives the marker of the configured network
         // below, so the store itself has to confirm that network first.
         if !std::path::Path::new(path)
@@ -129,14 +141,6 @@ pub(super) fn prepare_storage_provider(
             .exists()
         {
             check_storage_genesis(path, protocol_settings)?;
-        }
-        // The marker files are only written into a directory that exists, and
-        // they are what tells a later boot which network the data belongs to.
-        // Creating the directory first marks a first boot too, instead of
-        // leaving the store unmarked until it is opened a second time.
-        if !read_only_storage {
-            std::fs::create_dir_all(path)
-                .with_context(|| format!("failed to create storage directory {path}"))?;
         }
         check_storage_network(path, protocol_settings.network, read_only_storage)?;
         let backend_label = backend_name.unwrap_or("unknown");
@@ -150,7 +154,10 @@ pub(super) fn prepare_storage_provider(
         let backend = backend_name.unwrap_or("unknown");
         bail!("storage backend '{backend}' requires a data path (--storage or [storage.path])");
     }
-    Ok(store_provider.map(Arc::from))
+    Ok(PreparedStorage {
+        provider: store_provider.map(Arc::from),
+        writers,
+    })
 }
 
 pub(super) fn temporary_state_service(path: Option<&str>, network: u32) -> StateServiceSettings {
@@ -171,10 +178,14 @@ pub(super) fn open_neo_system(
     node_config: &NodeConfig,
     ncsp_import: bool,
     protocol_settings: &ProtocolSettings,
-    store_provider: Option<Arc<dyn StoreProvider>>,
+    storage: PreparedStorage,
     storage_path: Option<String>,
     state_service_settings: Option<StateServiceSettings>,
 ) -> Result<Arc<NeoSystem>> {
+    let PreparedStorage {
+        provider: store_provider,
+        writers,
+    } = storage;
     // Genesis must be persisted after ApplicationLogs and TokensTracker are
     // registered. Construction used to persist it immediately, and the .acc
     // import then skipped height 0, so those plugins never saw the genesis block.
@@ -226,6 +237,9 @@ pub(super) fn open_neo_system(
     }
     .map_err(|e| anyhow::anyhow!(e.to_string()))
     .context("failed to initialise NeoSystem")?;
+    if let Some(writers) = writers {
+        system.add_service::<StorageWriters, _>(writers)?;
+    }
     if ncsp_import && crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
         info!(target:"neo", "deferring ledger hydration until interrupted NCSP recovery completes");
         return Ok(system);
@@ -252,7 +266,7 @@ pub(super) fn initialize_neo_system(
     node_config: &NodeConfig,
     ncsp_import: bool,
     protocol_settings: &ProtocolSettings,
-    store_provider: Option<Arc<dyn StoreProvider>>,
+    storage: PreparedStorage,
     storage_path: Option<String>,
     state_service_settings: Option<StateServiceSettings>,
 ) -> Result<Arc<NeoSystem>> {
@@ -260,7 +274,7 @@ pub(super) fn initialize_neo_system(
         node_config,
         ncsp_import,
         protocol_settings,
-        store_provider,
+        storage,
         storage_path,
         state_service_settings,
     )?;

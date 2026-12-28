@@ -804,6 +804,12 @@ fn fresh_storage_is_missing_or_empty_directory() {
     std::fs::create_dir(&empty).expect("empty dir");
     assert!(storage_dir_is_fresh(empty.to_str().unwrap()));
 
+    let lock = empty.join(crate::startup::STORE_WRITER_LOCK);
+    std::fs::write(&lock, []).unwrap();
+    assert!(storage_dir_is_fresh(empty.to_str().unwrap()));
+    std::fs::write(&lock, b"unexpected").unwrap();
+    assert!(!storage_dir_is_fresh(empty.to_str().unwrap()));
+    std::fs::write(&lock, []).unwrap();
     std::fs::write(empty.join("network.meta"), b"mainnet").expect("marker");
     assert!(!storage_dir_is_fresh(empty.to_str().unwrap()));
 }

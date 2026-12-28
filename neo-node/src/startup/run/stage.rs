@@ -64,7 +64,7 @@ pub(crate) async fn run(args: &StageArgs) -> Result<()> {
     // Fail an incompatible package, bad signature, missing proof or RPC
     // disagreement before creating storage or touching the network marker.
     let checked = indexed::CheckedImport::for_stage(&node, &settings, &args.package)?;
-    let provider = bootstrap::prepare_storage_provider(
+    let storage = bootstrap::prepare_storage_provider(
         node.storage_backend(),
         path,
         node.storage_config(),
@@ -76,7 +76,7 @@ pub(crate) async fn run(args: &StageArgs) -> Result<()> {
         &node,
         true,
         &settings,
-        provider,
+        storage,
         node.storage_path(),
         Some(state),
     )?;

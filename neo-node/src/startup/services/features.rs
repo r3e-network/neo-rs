@@ -192,6 +192,9 @@ fn open_feature_store(
             )
         })?;
     }
+    if let Some(writers) = system.get_service::<crate::startup::writers::StorageWriters>()? {
+        writers.acquire(store_path, feature)?;
+    }
     let path = store_path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("{feature} path is not valid UTF-8"))?;

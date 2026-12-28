@@ -325,7 +325,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         || neofs_sync_requested
         || cli.import_acc.is_some()
         || cli.import_ncsp.is_some();
-    let store_provider = prepare_storage_provider(
+    let storage = prepare_storage_provider(
         backend_name.as_deref(),
         storage_path.as_deref(),
         storage_config,
@@ -396,7 +396,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     // restart markers must have the same lifetime as the in-memory ledger.
     let persistent_storage_dir = storage_path
         .as_deref()
-        .filter(|_| store_provider.is_some())
+        .filter(|_| storage.provider.is_some())
         .map(std::path::PathBuf::from);
     // Mere presence of an unfinished import never opts a normal boot in to
     // recovery. An explicitly selected package or fast-sync source is required.
@@ -406,7 +406,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         &node_config,
         ncsp_import,
         &protocol_settings,
-        store_provider,
+        storage,
         storage_path.clone(),
         state_service_settings.clone(),
     )?;

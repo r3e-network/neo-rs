@@ -391,14 +391,23 @@ fn ngd_network_key(network: u32) -> Result<&'static str> {
     }
 }
 
-/// Returns true when `path` is absent or is an empty directory.
+/// A stopped first boot may leave only the persistent lock file.
+/// Never interpret any database, marker or unreadable entry as fresh.
 pub(crate) fn storage_dir_is_fresh(path: &str) -> bool {
     let path = Path::new(path);
-    if !path.exists() {
-        return true;
+    match path.try_exists() {
+        Ok(false) => return true,
+        Err(_) => return false,
+        Ok(true) => {}
     }
     match fs::read_dir(path) {
-        Ok(mut entries) => entries.next().is_none(),
+        Ok(mut entries) => entries.all(|entry| {
+            entry.is_ok_and(|e| {
+                e.file_name() == crate::startup::STORE_WRITER_LOCK
+                    && e.file_type().is_ok_and(|ty| ty.is_file())
+                    && e.metadata().is_ok_and(|info| info.len() == 0)
+            })
+        }),
         Err(_) => false,
     }
 }
