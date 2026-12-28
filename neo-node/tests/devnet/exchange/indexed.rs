@@ -94,13 +94,18 @@ impl Transfers {
             balances["balance"][0]["lastupdatedblock"],
             self.payment.height
         );
+        // Bound the comparison by the same committed block on both nodes.
+        // A fast private chain can timestamp a transfer ahead of wall time.
+        let end = rpc(api, "getblockheader", json!([self.sent.height, true])).await?["time"]
+            .as_u64()
+            .context("transfer block timestamp")?;
         let mut history = Vec::new();
         for (method, account, tx, asset, amount) in [
             ("getnep17transfers", &owner, &self.payment, gas, "12345"),
             ("getnep11transfers", &former, &self.minted, self.asset, "1"),
             ("getnep11transfers", &owner, &self.sent, self.asset, "1"),
         ] {
-            let result = rpc(api, method, json!([account])).await?;
+            let result = rpc(api, method, json!([account, 1, end])).await?;
             let row = &result["received"][0];
             assert_eq!(row["txhash"], tx.hash);
             assert_eq!(row["blockindex"], tx.height);
