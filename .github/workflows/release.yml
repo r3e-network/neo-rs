@@ -92,6 +92,10 @@ jobs:
             echo "::error::Release tag $TAG does not match neo-node $version"
             exit 1
           fi
+          if [[ -f neo-web/package.json ]] && ! jq -e --arg version "$version" '.version == $version' neo-web/package.json >/dev/null; then
+            echo "::error::Browser package version does not match neo-node $version"
+            exit 1
+          fi
           prerelease=false
           if [[ "${version%%+*}" == *-* ]]; then prerelease=true; fi
           echo "node_version=$version" >> "$GITHUB_OUTPUT"
@@ -180,27 +184,22 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            archive: tar.gz
             ext: ""
             node_features: full,ai-first,tee
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            archive: tar.gz
             ext: ""
             node_features: full,ai-first,tee
           - target: aarch64-apple-darwin
             os: macos-15
-            archive: tar.gz
             ext: ""
             node_features: full,ai-first,tee
           - target: x86_64-apple-darwin
             os: macos-15
-            archive: tar.gz
             ext: ""
             node_features: full,ai-first,tee
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            archive: zip
             ext: ".exe"
             node_features: full,ai-first,tee,windows-tpm
     runs-on: ${{ matrix.os }}
@@ -250,119 +249,30 @@ jobs:
           fi
           "${BIN_DIR}/neo-anvil${EXT}" --help >/dev/null
           "${BIN_DIR}/neo-validator${EXT}" --help >/dev/null
+      - name: Load the packager for tags that predate it
+        if: ${{ github.event_name == 'workflow_dispatch' && hashFiles('scripts/package_native.py') == '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          persist-credentials: false
+          sparse-checkout: scripts/package_native.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Package release archive and SHA-256
         shell: bash
         env:
           TAG: ${{ needs.resolve-tag.outputs.release_tag }}
           TARGET: ${{ matrix.target }}
-          EXT: ${{ matrix.ext }}
-          ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
-          PKG_NAME="neo-rs-${TAG}-${TARGET}"
-          BIN_DIR="target/${TARGET}/release"
-          STAGE_DIR="dist/${PKG_NAME}"
-
-          mkdir -p dist
-          mkdir "${STAGE_DIR}"
-          mkdir "${STAGE_DIR}/config"
-          cp "${BIN_DIR}/neo-node${EXT}" "${STAGE_DIR}/"
-          cp "${BIN_DIR}/neo-anvil${EXT}" "${STAGE_DIR}/"
-          cp "${BIN_DIR}/neo-validator${EXT}" "${STAGE_DIR}/"
-          if [ "${RUNNER_OS}" != "Windows" ]; then
-            chmod 0755 "${STAGE_DIR}/neo-node${EXT}" "${STAGE_DIR}/neo-anvil${EXT}" "${STAGE_DIR}/neo-validator${EXT}"
+          packager=(scripts/package_native.py)
+          if [[ ! -f "${packager[0]}" ]]; then
+            packager=(.release-tools/scripts/package_native.py --legacy)
           fi
-          cp LICENSE "${STAGE_DIR}/"
-          # Older tags only have the source-tree README.
-          if [[ -f README.native.md ]]; then
-            cp README.native.md "${STAGE_DIR}/README.md"
-          else
-            cp README.md "${STAGE_DIR}/"
-          fi
-          cp config/config.example.toml "${STAGE_DIR}/config/config.example.toml"
-          # Historical backfills can predate Agent or system integration.
-          # Keep the client, service scripts and operator documentation in sync.
-          if [[ -f docs/AGENT_GUIDE.md || -f scripts/agent_monitor.py ]]; then
-            mkdir "${STAGE_DIR}/scripts" "${STAGE_DIR}/docs"
-            cp scripts/agent_{monitor,consensus,receipt,scan}.py "${STAGE_DIR}/scripts/"
-            cp docs/{AGENT_GUIDE,NODE_ROLES,EXCHANGE_DEPLOYMENT,UPGRADE_GUIDE,CLI_USAGE,DEVNET,admin-console}.md "${STAGE_DIR}/docs/"
-            if [[ -f docs/COUNCIL.md ]]; then
-              cp docs/COUNCIL.md "${STAGE_DIR}/docs/"
-              if [[ -f scripts/agent_council.py ]]; then
-                cp scripts/agent_council.py "${STAGE_DIR}/scripts/"
-              fi
-            fi
-            if [[ -f docs/SYSTEM_INTEGRATION.md || -f scripts/agent_outbox.py ]]; then
-              cp scripts/agent_outbox.py "${STAGE_DIR}/scripts/"
-              # Native operators can follow the bounded import and recovery
-              # guides from the unpacked tree. Older release tags lack some
-              # of these files, so backfill only the named public assets.
-              for asset in config/mainnet-full-validation.toml \
-                docs/{fast-sync,ncsp-v3,ncsp-modules,ncsp-signing,NCSP_INDEX_PROOFS,OPERATIONS,MONITORING}.md \
-                scripts/{backup-rocksdb,restore-backup}.sh; do
-                if [[ -f "$asset" ]]; then
-                  cp "$asset" "${STAGE_DIR}/$asset"
-                fi
-              done
-              if [[ -f scripts/rolling-upgrade.sh ]]; then
-                cp scripts/rolling-upgrade.sh "${STAGE_DIR}/scripts/"
-              fi
-              if [[ -f deployment/neofs/neofs-storage.toml ]]; then
-                mkdir -p "${STAGE_DIR}/deployment/neofs"
-                cp deployment/neofs/neofs-storage.toml "${STAGE_DIR}/deployment/neofs/"
-              fi
-              cp docs/{SYSTEM_INTEGRATION,EXCHANGE_INTEGRATION,DEPLOYMENT}.md "${STAGE_DIR}/docs/"
-              mkdir -p "${STAGE_DIR}/deployment/"{systemd,windows}
-              cp deployment/systemd/neo-node.service "${STAGE_DIR}/deployment/systemd/"
-              cp deployment/windows/install-service.ps1 "${STAGE_DIR}/deployment/windows/"
-              # List public files explicitly. A working deployment can contain
-              # local credentials, overrides and private .env files.
-              if [[ -f deployment/k8s/kustomization.yaml ]]; then
-                mkdir "${STAGE_DIR}/deployment/k8s"
-                cp deployment/k8s/{README.md,kustomization.yaml,config.toml,service.yaml,single-node.yaml,statefulset.yaml} "${STAGE_DIR}/deployment/k8s/"
-              fi
-              if [[ -f deployment/exchange/compose.monitoring.yml ]]; then
-                mkdir -p "${STAGE_DIR}/deployment/exchange/monitoring/dashboards" "${STAGE_DIR}/monitoring/grafana"
-                cp deployment/exchange/{.env.example,.gitignore,compose.monitoring.yml,docker-compose.yml,exchange.toml} "${STAGE_DIR}/deployment/exchange/"
-                if [[ -f deployment/exchange/compose.agent.yml ]]; then
-                  cp deployment/exchange/compose.agent.yml "${STAGE_DIR}/deployment/exchange/"
-                fi
-                cp deployment/exchange/monitoring/{alerts,prometheus}.yml "${STAGE_DIR}/deployment/exchange/monitoring/"
-                cp deployment/exchange/monitoring/dashboards/exchange.json "${STAGE_DIR}/deployment/exchange/monitoring/dashboards/"
-                cp monitoring/grafana/{datasources,dashboards}.yml "${STAGE_DIR}/monitoring/grafana/"
-                cp docs/METRICS.md "${STAGE_DIR}/docs/"
-                if [[ -f deployment/exchange/monitoring/alerts.test.yml ]]; then
-                  cp deployment/exchange/monitoring/{README.md,alerts.test.yml} "${STAGE_DIR}/deployment/exchange/monitoring/"
-                fi
-                if [[ -f docs/RPC_HARDENING.md ]]; then
-                  cp docs/RPC_HARDENING.md "${STAGE_DIR}/docs/"
-                fi
-              fi
-            fi
-          fi
-          # Older tags lack this standalone client. Operators supply their own
-          # SP1 host and proof material separately.
-          if [[ -f zkvm/sp1/verify_ncsp.py ]]; then
-            mkdir -p "${STAGE_DIR}/scripts"
-            cp zkvm/sp1/verify_ncsp.py "${STAGE_DIR}/scripts/verify_ncsp.py"
-          fi
-
-          OUT_FILE="dist/${PKG_NAME}.${ARCHIVE}"
-          if [ "${ARCHIVE}" = "tar.gz" ]; then
-            tar -C dist -czf "${OUT_FILE}" "${PKG_NAME}"
-          else
-            powershell.exe -NoProfile -Command "Compress-Archive -Path 'dist/${PKG_NAME}' -DestinationPath '${OUT_FILE}' -Force"
-          fi
-
-          (
-            cd dist
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${PKG_NAME}.${ARCHIVE}" > "${PKG_NAME}.${ARCHIVE}.sha256"
-            else
-              shasum -a 256 "${PKG_NAME}.${ARCHIVE}" > "${PKG_NAME}.${ARCHIVE}.sha256"
-            fi
-            cat "${PKG_NAME}.${ARCHIVE}.sha256"
-          )
+          "${PYTHON:-python}" -I -B "${packager[@]}" --tag "$TAG" --target "$TARGET"
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:

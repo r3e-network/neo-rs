@@ -70,14 +70,14 @@ class ReleaseWorkflow(unittest.TestCase):
                    GITHUB_OUTPUT="outputs", GITHUB_REPOSITORY="test/repo", GITHUB_EVENT_NAME="push",
                    GITHUB_RUN_ID="321", GITHUB_RUN_ATTEMPT="1", VERSION="1.2.3", PRERELEASE="false",
                    REGISTRY="registry.local", IMAGE_NAME="sample/neo-rs", RELEASE_TAG=TAG,
-                   PUBLISH_RELEASE="true", RELEASES="[]", FAIL_AT="", STILL_DRAFT="false")
+                   PUBLISH_RELEASE="true", RELEASES="[]", FAIL_AT="", STILL_DRAFT="false",
+                   PYTHON=sys.executable)
         env.update(overrides)
         result = self.root / ("calls" if name == UPLOAD else "outputs")
         result.unlink(missing_ok=True)
         proc = subprocess.run([BASH, "--noprofile", "--norc", "-c", SHIMS + script],
                               cwd=self.root, env=env, text=True, capture_output=True,
-                              # This step also launches the native PowerShell ZIP writer on Windows.
-                              timeout=240 if os.name == "nt" and name == PACKAGE else 90)
+                              timeout=90)
         self.assertEqual(proc.returncode == 0, success, (name, overrides, proc.stdout, proc.stderr))
         return result.read_text(encoding="utf-8") if result.exists() else ""
 
@@ -95,6 +95,16 @@ class ReleaseWorkflow(unittest.TestCase):
         version = "1.2.3-rc.2+test.0001"
         self.assertIn(f"release_tag=v{version}", self.step(RESOLVE, TAG_INPUT=f"v{version}"))
         self.assertIn("prerelease=true", self.step(VERSION, TAG=f"v{version}", VERSION=version))
+
+    def test_browser_version_must_match_the_release(self):
+        web = self.root / "neo-web/package.json"
+        web.parent.mkdir()
+        web.write_text('{"version":"1.2.3"}')
+        self.step(VERSION)
+        web.write_text('{"version":"1.2.2"}')
+        self.step(VERSION, success=False)
+        web.write_text('{}')
+        self.step(VERSION, success=False)
 
     def test_only_stable_push_moves_latest_image(self):
         step = "Prepare tags"
@@ -124,10 +134,50 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_native_readme_selection_does_not_depend_on_sp1(self):
         self.check_native_package(with_verifier=False, native_readme=True)
 
-    def check_native_package(self, *, with_verifier, native_readme):
+    def test_windows_zip_uses_portable_paths(self):
+        self.check_native_package(with_verifier=True, native_readme=True, windows=True)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("make"), "needs POSIX make")
+    def test_make_dist_reuses_the_release_file_list(self):
+        self.check_native_package(with_verifier=True, native_readme=True, via_make=True)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("make"), "needs POSIX make")
+    def test_make_preserves_data_and_propagates_restore_failures(self):
+        shutil.copyfile(WORKFLOW.parents[2] / "Makefile", self.root / "Makefile")
+        old = self.root / "data/blocks/marker"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"keep")
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        backup = self.root / "backup 1"
+        backup.mkdir()
+        (backup / "BACKUP_MANIFEST").write_text("fixture")
+        helper = scripts / "restore-backup.sh"
+        helper.write_text('#!/bin/sh\nprintf "%s" "$1" > called\nexit "$RESTORE_CODE"\n')
+        helper.chmod(0o755)
+
+        def run(target, answer, code=0):
+            return subprocess.run(["make", target], cwd=self.root, input=answer + "\n",
+                                  env=dict(os.environ, RESTORE_CODE=str(code)),
+                                  text=True, capture_output=True, timeout=10)
+
+        self.assertNotEqual(run("db-clean", "y").returncode, 0)
+        self.assertEqual(old.read_bytes(), b"keep")
+        self.assertNotEqual(run("db-restore", "missing").returncode, 0)
+        self.assertFalse((self.root / "called").exists())
+        failed = run("db-restore", backup.name, 7)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn("Restore complete", failed.stdout)
+        self.assertEqual((self.root / "called").read_text(), backup.name)
+        (self.root / "called").unlink()
+        success = run("db-restore", backup.name)
+        self.assertEqual(success.returncode, 0, success)
+        self.assertIn("Restore complete", success.stdout)
+        self.assertEqual((self.root / "called").read_text(), backup.name)
+
+    def check_native_package(self, *, with_verifier, native_readme, windows=False, via_make=False):
         # Exercise the actual native archive command with disposable binaries.
         # Only copy listed public files from the checkout into the isolated staging area.
-        windows = os.name == "nt"
         target = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-gnu"
         archive, ext = ("zip", ".exe") if windows else ("tar.gz", "")
         pkg = f"neo-rs-{TAG}-{target}"
@@ -187,18 +237,59 @@ class ReleaseWorkflow(unittest.TestCase):
                            "agent-a.token", "agent-b.token"]:
             (extra / "secrets" / credential).write_text("fixture only")
         (extra / ".env").write_text("fixture only")
-        self.step(PACKAGE, TARGET=target, ARCHIVE=archive,
-                  RUNNER_OS="Windows" if windows else "Linux", EXT=ext)
+        current = with_verifier and native_readme
+        location = self.root if current else self.root / ".release-tools"
+        (location / "scripts").mkdir(exist_ok=True, parents=True)
+        script = src / "scripts/package_native.py"
+        shutil.copyfile(script, location / "scripts/package_native.py")
         path = self.root / "dist" / f"{pkg}.{archive}"
+        path.parent.mkdir(exist_ok=True)
+        (path.parent / "stale.conf").write_bytes(b"old private configuration")
+        (self.root / "config/extra.toml").write_text("private configuration")
+        if via_make:
+            shutil.copyfile(src / "Makefile", self.root / "Makefile")
+            out = self.root / "target/release"
+            shutil.copytree(binaries, out)
+            (out / "neo-node").write_bytes(b"#!/bin/sh\necho 'neo-node 1.2.3'\n")
+            (out / "neo-node").chmod(0o755)
+            command = ["make", "dist", "CARGO=true", f"HOST_TARGET={target}",
+                       f"PYTHON={sys.executable}", "MAINNET_CONFIG=config/extra.toml"]
+            def package():
+                return subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=30)
+
+            for _ in range(2):
+                result = package()
+                self.assertEqual(result.returncode, 0, result)
+                self.assertTrue(path.is_file(), list(self.root.glob("*.tar.gz")))
+                self.assertFalse((path.parent / "bin/extra.toml").exists())
+        else:
+            self.step(PACKAGE, TARGET=target)
+        if current:
+            original = path.read_bytes()
+            required = self.root / "docs/OPERATIONS.md"
+            required.unlink()
+            if via_make:
+                self.assertNotEqual(package().returncode, 0)
+            else:
+                self.step(PACKAGE, TARGET=target, success=False)
+            self.assertEqual(path.read_bytes(), original)
+            if os.name == "posix" and not via_make:
+                required.symlink_to(self.root / "config/extra.toml")
+                self.step(PACKAGE, TARGET=target, success=False)
+                self.assertEqual(path.read_bytes(), original)
+        self.assertEqual((path.parent / "stale.conf").read_bytes(), b"old private configuration")
         digest, filename = path.with_name(path.name + ".sha256").read_text().split()
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
         self.assertIn(filename, (path.name, "*" + path.name))
         if windows:
             with zipfile.ZipFile(path) as z:
-                files = {k.replace("\\", "/"): z.read(k) for k in z.namelist() if not k.endswith("/")}
+                self.assertFalse(any("\\" in name for name in z.namelist()))
+                files = {k: z.read(k) for k in z.namelist() if not k.endswith("/")}
         else:
             with tarfile.open(path) as t:
                 files = {k.name: t.extractfile(k).read() for k in t if k.isfile()}
+                for exe in ("neo-node", "neo-anvil", "neo-validator", "scripts/restore-backup.sh"):
+                    self.assertEqual(t.getmember(f"{pkg}/{exe}").mode, 0o755)
         self.assertEqual(set(files), {f"{pkg}/{path}" for path in
                                       [*assets, *[f"{name}{ext}" for name in ("neo-node", "neo-anvil", "neo-validator")]]})
         self.assertEqual(files[f"{pkg}/README.md"], inputs["README.md"])

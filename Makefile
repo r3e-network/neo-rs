@@ -3,6 +3,16 @@
 
 # Variables
 CARGO = cargo
+HOST_TARGET ?= $(shell rustc -vV | sed -n 's/^host: //p')
+ifeq ($(OS),Windows_NT)
+PYTHON ?= python
+BIN_EXT = .exe
+RELEASE_FEATURES ?= full,ai-first,tee,windows-tpm
+else
+PYTHON ?= python3
+BIN_EXT =
+RELEASE_FEATURES ?= full,ai-first,tee
+endif
 DOCKER = docker
 DOCKER_IMAGE = neo-rust-node
 DOCKER_TAG = latest
@@ -34,23 +44,22 @@ help:
 	@echo ""
 	@echo "$(YELLOW)Building:$(NC)"
 	@echo "  make build          - Build the node in debug mode"
-	@echo "  make build-release  - Build the node in release mode"
+	@echo "  make build-release  - Build the release node ($(RELEASE_FEATURES))"
 	@echo "  make build-all      - Build every workspace crate"
 	@echo "  make build-web      - Build the browser light client (neo-web, WebAssembly) into target/web"
 	@echo "  make clean          - Clean build artifacts"
 	@echo ""
 	@echo "$(YELLOW)Running:$(NC)"
-	@echo "  make run            - Run neo-node on mainnet (uses $(MAINNET_CONFIG))"
-	@echo "  make run-testnet    - Run neo-node on testnet (uses $(TESTNET_CONFIG))"
+	@echo "  make run            - Run the mainnet profile ($(MAINNET_ARGS))"
+	@echo "  make run-testnet    - Run the testnet profile ($(TESTNET_ARGS))"
 	@echo "  make run-mainnet    - Run neo-node on mainnet (explicit target)"
-	@echo "  make docker-run     - Run neo-node in Docker container"
 	@echo "  make run-release    - Run neo-node in release mode"
 	@echo "  make run-daemon     - Run neo-node in background (testnet config)"
 	@echo "  make serve-web      - Serve the browser light client (after build-web) at http://127.0.0.1:8765"
 	@echo ""
 	@echo "$(YELLOW)Docker:$(NC)"
 	@echo "  make docker         - Build Docker image"
-	@echo "  make docker-run     - Run Docker container (expects image to exist; RPC and health on host loopback)"
+	@echo "  make docker-run     - Run the built image (TestNet, loopback health on 8080)"
 	@echo "  make docker-stop    - Stop Docker container"
 	@echo "  make docker-logs    - View Docker logs"
 	@echo "  make docker-clean   - Remove Docker image"
@@ -67,6 +76,7 @@ help:
 	@echo "  make test-unit      - Run unit tests"
 	@echo "  make test-integration - Run integration tests"
 	@echo "  make fmt            - Format code"
+	@echo "  make fmt-check      - Check workspace formatting without modifying files"
 	@echo "  make clippy         - Run clippy linter"
 	@echo "  make check          - Check code without building"
 	@echo "  make doc            - Generate documentation"
@@ -76,32 +86,32 @@ help:
 	@echo "  make preflight      - Run check-all for bundled mainnet and testnet configs"
 	@echo ""
 	@echo "$(YELLOW)Database:$(NC)"
-	@echo "  make db-clean       - Clean blockchain database"
+	@echo "  make db-clean       - Retired legacy layout (never removes node data)"
 	@echo "  make db-backup      - Consistent backup with the node stopped (neo-node --backup-dir)"
 	@echo "  make db-restore     - Put a backup back in place (node must be stopped)"
 	@echo "  make backup-rocksdb - Online backup through --web (ADMIN_URL, NEO_ADMIN_TOKEN_FILE)"
 	@echo ""
 	@echo "$(YELLOW)Release:$(NC)"
-	@echo "  make release        - Create release binaries"
-	@echo "  make dist           - Create distribution package"
+	@echo "  make release        - Stage neo-node, neo-anvil and neo-validator in dist/bin"
+	@echo "  make dist           - Write the native archive and SHA-256 to dist/ (Python 3.11+)"
 
 # Building targets
 .PHONY: build
 build:
 	@echo "$(GREEN)Building Neo node in debug mode...$(NC)"
-	$(CARGO) build
+	$(CARGO) build --locked -p neo-node
 	@echo "$(GREEN)Build complete!$(NC)"
 
 .PHONY: build-release
 build-release:
 	@echo "$(GREEN)Building Neo node in release mode...$(NC)"
-	$(CARGO) build --release
+	$(CARGO) build --locked --release -p neo-node --features $(RELEASE_FEATURES)
 	@echo "$(GREEN)Release build complete!$(NC)"
 
 .PHONY: build-all
 build-all:
 	@echo "$(GREEN)Building all workspace crates...$(NC)"
-	$(CARGO) build --workspace
+	$(CARGO) build --locked --workspace
 	@echo "$(GREEN)Workspace build complete!$(NC)"
 
 # Browser light client (neo-web): the WebAssembly module plus its page, gathered
@@ -109,9 +119,9 @@ build-all:
 .PHONY: build-web
 build-web:
 	@echo "$(GREEN)Building the browser light client (WebAssembly)...$(NC)"
-	$(CARGO) build -p neo-web --release --target $(WEB_TARGET)
+	$(CARGO) build --locked -p neo-web --release --target $(WEB_TARGET)
 	@mkdir -p $(WEB_OUT)
-	cp $(WEB_WASM) neo-web/web/neo-web.js neo-web/web/index.html $(WEB_OUT)/
+	cp $(WEB_WASM) neo-web/web/neo-web.js neo-web/web/neo-web.d.ts neo-web/web/index.html $(WEB_OUT)/
 	@echo "$(GREEN)Light client ready in $(WEB_OUT): run 'make serve-web' and open the page$(NC)"
 
 .PHONY: serve-web
@@ -194,32 +204,36 @@ docker-clean: docker-stop
 .PHONY: test
 test:
 	@echo "$(GREEN)Running all tests...$(NC)"
-	$(CARGO) test --workspace
+	$(CARGO) test --locked --workspace
 
 .PHONY: test-unit
 test-unit:
 	@echo "$(GREEN)Running unit tests...$(NC)"
-	$(CARGO) test --workspace --lib
+	$(CARGO) test --locked --workspace --lib
 
 .PHONY: test-integration
 test-integration:
 	@echo "$(GREEN)Running integration tests...$(NC)"
-	$(CARGO) test --workspace --test '*'
+	$(CARGO) test --locked --workspace --test '*'
 
 .PHONY: fmt
 fmt:
 	@echo "$(GREEN)Formatting code...$(NC)"
 	$(CARGO) fmt --all
 
+.PHONY: fmt-check
+fmt-check:
+	$(CARGO) fmt --all --check
+
 .PHONY: clippy
 clippy:
 	@echo "$(GREEN)Running clippy...$(NC)"
-	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	$(CARGO) clippy --locked --workspace --all-targets --profile test -- -D warnings
 
 .PHONY: check
 check:
 	@echo "$(GREEN)Checking code...$(NC)"
-	$(CARGO) check --workspace --all-targets
+	$(CARGO) check --locked --workspace --all-targets
 
 .PHONY: doc
 doc:
@@ -229,55 +243,50 @@ doc:
 .PHONY: check-config
 check-config:
 	@echo "$(GREEN)Validating node configuration (no startup)...$(NC)"
-	$(CARGO) run -p neo-node -- --config $(CONFIG) --check-config
+	$(CARGO) run --locked -p neo-node -- --config "$(CONFIG)" --check-config
 
 .PHONY: check-storage
 check-storage:
 	@echo "$(GREEN)Validating storage backend connectivity (no startup)...$(NC)"
-	$(CARGO) run -p neo-node -- --config $(CONFIG) --check-storage
+	$(CARGO) run --locked -p neo-node -- --config "$(CONFIG)" --check-storage
 
 .PHONY: check-all
 check-all:
 	@echo "$(GREEN)Running config and storage checks (no startup)...$(NC)"
-	$(CARGO) run -p neo-node -- --config $(CONFIG) --check-all
+	$(CARGO) run --locked -p neo-node -- --config "$(CONFIG)" --check-all
 
 .PHONY: preflight
 preflight:
 	@echo "$(GREEN)Running preflight checks for built-in network profiles...$(NC)"
-	$(CARGO) run -p neo-node -- --network mainnet --check-all
-	$(CARGO) run -p neo-node -- --network testnet --check-all
+	$(CARGO) run --locked -p neo-node -- --network mainnet --check-all
+	$(CARGO) run --locked -p neo-node -- --network testnet --check-all
 
 # Database targets
 .PHONY: db-clean
 db-clean:
-	@echo "$(YELLOW)Cleaning blockchain database...$(NC)"
-	@read -p "Are you sure you want to delete the blockchain data? [y/N] " confirm; \
-	if [ "$$confirm" = "y" ]; then \
-		rm -rf $(DATA_DIR)/blocks $(DATA_DIR)/state; \
-		echo "$(GREEN)Database cleaned$(NC)"; \
-	else \
-		echo "$(YELLOW)Cancelled$(NC)"; \
-	fi
+	@echo "The old blocks/state directories are obsolete. No files were removed." >&2
+	@echo "Stop the node and verify a consistent backup before retiring any store." >&2
+	@exit 1
 
 .PHONY: db-backup
 db-backup:
 	@echo "$(GREEN)Writing a consistent backup of $(CONFIG) storage (the node must be stopped)...$(NC)"
-	$(CARGO) run -p neo-node --features full -- --config $(CONFIG) --backup-dir $(BACKUP_DIR)/neo-node-$$(date +%Y%m%d-%H%M%S)
+	$(CARGO) run --locked -p neo-node --features full -- --config "$(CONFIG)" --backup-dir "$(BACKUP_DIR)/neo-node-$$(date +%Y%m%d-%H%M%S)"
 	@echo "$(GREEN)Backup complete$(NC)"
 
 .PHONY: db-restore
 db-restore:
 	@echo "$(GREEN)Restoring a consistent backup...$(NC)"
 	@echo "Available backups:"
-	@for d in $(BACKUP_DIR)/*/; do \
+	@for d in "$(BACKUP_DIR)"/*/; do \
 		[ -f "$$d/BACKUP_MANIFEST" ] && echo "  $$d" || true; \
 	done
-	@read -p "Enter backup directory to restore: " backup; \
+	@printf "Enter backup directory to restore: "; read -r backup || exit 1; \
 	if [ -f "$$backup/BACKUP_MANIFEST" ]; then \
-		./scripts/restore-backup.sh "$$backup"; \
+		bash scripts/restore-backup.sh "$$backup" || exit 1; \
 		echo "$(GREEN)Restore complete$(NC)"; \
 	else \
-		echo "$(RED)Not a neo-rs backup (no BACKUP_MANIFEST): $$backup$(NC)"; \
+		echo "$(RED)Not a neo-rs backup (no BACKUP_MANIFEST): $$backup$(NC)" >&2; exit 1; \
 	fi
 
 # Consistent backup of a running node: scripts/backup-rocksdb.sh asks the
@@ -290,35 +299,30 @@ db-restore:
 .PHONY: backup-rocksdb
 backup-rocksdb:
 	@echo "$(GREEN)Requesting a storage backup from the admin console at $(ADMIN_URL)...$(NC)"
-	./scripts/backup-rocksdb.sh --admin-url "$(ADMIN_URL)" --target "$(BACKUP_DIR)/neo-node-$$(date +%Y%m%d-%H%M%S)"
+	bash scripts/backup-rocksdb.sh --admin-url "$(ADMIN_URL)" --target "$(BACKUP_DIR)/neo-node-$$(date +%Y%m%d-%H%M%S)"
 
-# Release targets
+# "make release" stages only executables. "make dist" uses the same explicit
+# inputs and archive layout as the GitHub release. Never copy local profiles.
 .PHONY: release
 release: build-release
-	@echo "$(GREEN)Creating release binaries...$(NC)"
+	$(CARGO) build --locked --release -p neo-anvil -p neo-validator
 	@mkdir -p dist/bin
-	cp $(RELEASE_DIR)/$(CLI_BIN) dist/bin/
-	cp $(MAINNET_CONFIG) dist/bin/ 2>/dev/null || true
-	cp $(TESTNET_CONFIG) dist/bin/ 2>/dev/null || true
-	@echo "$(GREEN)Release binaries created in dist/bin/$(NC)"
+	@for tool in neo-node neo-anvil neo-validator; do \
+		cp "$(RELEASE_DIR)/$$tool$(BIN_EXT)" dist/bin/ || exit 1; \
+	done
 
 .PHONY: dist
 dist: release
-	@echo "$(GREEN)Creating distribution package...$(NC)"
-	@mkdir -p dist/config dist/scripts
-	@cp -r config/* dist/config/ 2>/dev/null || true
-	@cp $(MAINNET_CONFIG) dist/config/ 2>/dev/null || true
-	@cp $(TESTNET_CONFIG) dist/config/ 2>/dev/null || true
-	@cp -r scripts/* dist/scripts/ 2>/dev/null || true
-	tar -czf neo-rust-node-$(shell date +%Y%m%d).tar.gz -C dist .
-	@echo "$(GREEN)Distribution package created: neo-rust-node-$(shell date +%Y%m%d).tar.gz$(NC)"
+	@version=$$(dist/bin/neo-node$(BIN_EXT) --version) && \
+		"$(PYTHON)" -I -B scripts/package_native.py --tag "v$${version#neo-node }" \
+			--target "$(HOST_TARGET)" --bin-dir dist/bin
 
 # Phony targets
 .PHONY: all
 all: build test
 
 .PHONY: ci
-ci: check fmt clippy test
+ci: fmt-check check clippy test
 
 # Convenience aliases for multi-word targets
 .PHONY: testnet
