@@ -518,6 +518,27 @@ def read_set_coverage(data, end):
     return {"continuous_from": start, "covered_blocks": blocks, "ranges": runs}
 
 
+def snapshot_source_indexes(data):
+    """Sections in the signed package, even if the recipient did not restore them."""
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError
+    result = {}
+    for name in ("application_logs", "tokens_tracker", "state_reads"):
+        if name not in data:
+            continue
+        section = data[name]
+        if section is not None:
+            rows = unsigned(section["rows"])
+            digest = section["sha256"]
+            if rows == 0 or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError
+            section = {"rows": rows, "sha256": digest}
+        result[name] = section
+    return result
+
+
 def snapshot_history(data, magic, tip, tip_hash):
     """Project durable facts at import. They do not establish today's index coverage."""
     if data is None:
@@ -549,6 +570,8 @@ def snapshot_history(data, magic, tip, tip_hash):
                     if not re.fullmatch("[0-9a-fA-F]{64}", source[key]):
                         raise ValueError
                     record[key] = source[key].lower()
+            if "indexes" in source:
+                record["indexes"] = snapshot_source_indexes(source["indexes"])
             out["source"] = record
 
     for name, flags in (("application_logs", ()), ("tokens_tracker", ("nep17", "nep11", "transfers")),

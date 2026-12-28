@@ -418,6 +418,25 @@ function bootDetails(report) {
     ${summary(thisBoot,report.deployment)}${summary(nextBoot,report.next_boot || report.deployment)}</div></details>`;
 }
 
+function sourceIndexDetails(indexes) {
+  if (!indexes) return '';
+  const rows = [];
+  for (const [name,label] of [
+    ['application_logs',t('应用日志','Application logs')],
+    ['tokens_tracker',t('代币索引','Token tracker')],
+    ['state_reads',t('状态读取记录','State reads')],
+  ]) {
+    const item = indexes[name];
+    if (!Number.isSafeInteger(item?.rows) || item.rows < 1 ||
+        typeof item.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(item.sha256)) continue;
+    const count = fmt(item.rows) + t(' 行',item.rows === 1 ? ' row' : ' rows');
+    rows.push([label+' · '+count,copy(name+'='+item.sha256)]);
+  }
+  if (!rows.length) return '';
+  return note(t('原包索引不代表本机已启用。复制校验值作为 neo-node ncsp inspect --expect-index 的参数。',
+    'Source package indexes may be disabled locally. Copy a value for neo-node ncsp inspect --expect-index.')) + pairs(rows);
+}
+
 function checkpointDetails(h) {
   const source = h.source;
   if (!source && !h.block_hash && !h.state_root) return '';
@@ -436,7 +455,8 @@ function checkpointDetails(h) {
     ? t('用原包 SHA-256 对照离线批准的文件。此记录不代表已验证零知识证明，也不证明历史执行结果。',
         'Compare the package SHA-256 with the file approved offline. This record does not confirm a ZK proof or historical execution.')
     : t('没有原包摘要，无法核对文件。','The original package digest is unavailable.');
-  return `<details><summary>${t('链上锚点与原包摘要','Checkpoint and package digests')}</summary>${pairs(rows)}${note(message)}</details>`;
+  const indexes = h.version === 4 ? sourceIndexDetails(source?.indexes) : '';
+  return `<details><summary>${t('链上锚点与原包摘要','Checkpoint and package digests')}</summary>${pairs(rows)}${indexes}${note(message)}</details>`;
 }
 
 function importedHistory(h) {

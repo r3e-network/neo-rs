@@ -2188,6 +2188,47 @@ test('a slow session list cannot replace new input on the policy tab', async () 
 });
 
 for (const lang of ['en','zh']) {
+  test(lang+' NCSP source index rows and inspect values stay separate from mounted indexes', async () => {
+    const ui = open('config',lang), page = ui.module.roles(ui.root);
+    const source = {snapshot_id:'11'.repeat(32),package_sha256:'22'.repeat(32)};
+    const history = {version:4,height:1250,ledger_from:1,full_state:false,source};
+    ui.replies.set('/roles',{deployment:{role:'full',rpc:{}},editable:true,roles:[],snapshot_history:history});
+    await page.refresh();
+    assert.doesNotMatch(ui.root.innerHTML,/--expect-index/);
+
+    const indexes = source.indexes = {
+      application_logs:{rows:1501,sha256:'a1'.repeat(32)},
+      tokens_tracker:{rows:2502,sha256:'b2'.repeat(32)},
+      state_reads:{rows:1,sha256:'c3'.repeat(32)},
+      unknown:{rows:4,sha256:'d4'.repeat(32)},
+    };
+    await page.refresh();
+    const html = ui.root.innerHTML;
+    assert.ok(html.includes('neo-node ncsp inspect --expect-index'));
+    assert.match(html,lang==='zh' ? /原包索引.*本机/ : /Source package indexes.*local/i);
+    assert.match(html,lang==='zh' ? /应用日志 · 1,501 行/ : /Application logs · 1,501 rows/);
+    assert.match(html,lang==='zh' ? /代币索引 · 2,502 行/ : /Token tracker · 2,502 rows/);
+    assert.match(html,lang==='zh' ? /状态读取记录 · 1 行/ : /State reads · 1 row</);
+    assert.match(html,lang==='zh' ? /已核对的应用日志.*未包含/ : /Verified application logs.*Not included/);
+    for (const name of ['application_logs','tokens_tracker','state_reads']) {
+      assert.ok(html.includes('data-copy="'+name+'='+indexes[name].sha256+'"'));
+    }
+    assert.ok(!html.includes(indexes.unknown.sha256));
+
+    source.indexes = {application_logs:null,state_reads:indexes.state_reads};
+    await page.refresh();
+    assert.match(ui.root.innerHTML,/data-copy="state_reads=/);
+    assert.doesNotMatch(ui.root.innerHTML,/data-copy="(?:application_logs|tokens_tracker)=/);
+    const digest = indexes.application_logs.sha256;
+    for (const rows of [0,-1,1.5,true,'1',Number.MAX_SAFE_INTEGER+1]) {
+      source.indexes = {application_logs:{rows,sha256:digest},
+        tokens_tracker:{rows:1,sha256:digest.toUpperCase()},state_reads:{rows:2,sha256:digest.slice(1)}};
+      await page.refresh();
+      assert.doesNotMatch(ui.root.innerHTML,/--expect-index|data-copy="(?:application_logs|tokens_tracker|state_reads)=/);
+    }
+    assert.ok(ui.calls.every(path=>path==='/roles'));
+  });
+
   test(lang+' role report separates NCSP import coverage from live indexes and enabled tracking', async () => {
     const ui = open('config',lang), page = ui.module.roles(ui.root);
     const report = {deployment:{role:'exchange',rpc:{},application_logs:true},editable:true,roles:[]};

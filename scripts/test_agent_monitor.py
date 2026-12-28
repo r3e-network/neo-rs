@@ -570,6 +570,48 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertNotIn("indexers", delayed["node"])
         self.assertEqual(delayed["node"]["snapshot_history"], expected)
 
+    def test_snapshot_history_source_indexes_preserve_package_facts_without_local_stores(self):
+        history = self.imported_history()
+        history.update(application_logs=None, tokens_tracker=None, state_reads=None, full_state=False)
+        indexes = history["source"]["indexes"] = {
+            "application_logs": {"rows": 1, "sha256": "ab" * 32},
+            "tokens_tracker": {"rows": 2**64 - 1, "sha256": "cd" * 32},
+            "state_reads": {"rows": 12, "sha256": "09" * 32},
+        }
+        expected = json.loads(json.dumps(history))
+        for section in indexes.values():
+            section.update(path=PRIVATE, active=True)
+        indexes["other_index"] = {"rows": 1, "sha256": PRIVATE}
+        line, = self.run_cli()
+        self.assertEqual(line["node"]["snapshot_history"], expected)
+        self.assertNotIn("indexers", line["node"])
+
+    def test_snapshot_history_source_indexes_preserve_missing_and_null(self):
+        history = self.imported_history()
+        history.update(application_logs=None, tokens_tracker=None, state_reads=None)
+        self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"], history)
+        for indexes in (None, {}, {"application_logs": None, "tokens_tracker": None},
+                        {"state_reads": {"rows": 1, "sha256": "01" * 32}}):
+            with self.subTest(indexes=indexes):
+                history["source"]["indexes"] = indexes
+                self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"], history)
+
+    def test_snapshot_history_source_indexes_reject_invalid_records_before_tx_lookup(self):
+        history = self.imported_history()
+        self.statuses(1)
+        digest = "a1" * 32
+        bad = [[], False, {"application_logs": []}, {"tokens_tracker": {"rows": 1}},
+               {"state_reads": {"sha256": digest}}]
+        bad.extend({"application_logs": {"rows": count, "sha256": digest}}
+                   for count in (0, -1, True, 1.0, "1", None, 2**64))
+        bad.extend({"tokens_tracker": {"rows": 1, "sha256": value}}
+                   for value in (False, None, digest.upper(), "0x" + digest, digest[1:], "g" * 64))
+        for indexes in bad:
+            with self.subTest(indexes=indexes):
+                history["source"]["indexes"] = indexes
+                self.run_cli("--tx", HASHES[0], error="invalid_response")
+        self.assertNotIn(monitor.TRANSACTIONS, [tool for tool, _ in self.calls])
+
     def test_snapshot_history_preserves_compact_cutoff_seed_and_unverified_logs(self):
         self.gateway()
         history = self.imported_history()
