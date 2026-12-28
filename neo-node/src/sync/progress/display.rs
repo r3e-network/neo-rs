@@ -10,6 +10,9 @@ impl SyncKind {
             Self::NcspV4 => "NCSP v4",
             Self::Acc => "ACC",
             Self::Neofs => "NeoFS",
+            Self::StateBundle => "State bundle",
+            Self::NeofsSnapshot => "NeoFS state snapshot",
+            Self::StateSidecar => "State sidecar",
             Self::P2p => "P2P",
         }
     }
@@ -32,16 +35,17 @@ impl Phase {
             Self::RestoringLogs => "Restoring application logs",
             Self::RestoringTokens => "Restoring token indexes",
             Self::RestoringReads => "Restoring state reads",
-            Self::CheckingLedger => "Checking ledger and receipts",
+            Self::CheckingLedger => "Checking ledger",
             Self::CheckingIndexes => "Checking unselected indexes",
             Self::BuildingTrie => "Rebuilding state trie",
             Self::VerifyingState => "Verifying state root",
+            Self::ScanningPrefix => "Scanning already committed blocks",
             Self::Replaying => "Replaying blocks",
             Self::Flushing => "Saving verified data",
             Self::Connecting => "Waiting for peers",
             Self::CatchingUp => "Catching up",
             Self::Following => "Following new blocks",
-            Self::Completed => "Bootstrap completed",
+            Self::Completed => "Sync task completed",
         }
     }
 }
@@ -114,7 +118,11 @@ impl fmt::Display for ProgressEvent {
                 write!(f, "  ETA {}", span(eta))?;
             }
         }
-        if (self.unit != Some(Unit::Blocks) || self.phase == Phase::CheckingLedger)
+        if let Some(seconds) = self.unchanged_seconds {
+            write!(f, "  unchanged for {}", span(seconds))?;
+        }
+        if (self.unit != Some(Unit::Blocks)
+            || matches!(self.phase, Phase::CheckingLedger | Phase::ScanningPrefix))
             && let Some(height) = self.target_height
         {
             write!(f, "  target #{height}")?;

@@ -24,6 +24,9 @@ pub(crate) enum SyncKind {
     NcspV4,
     Acc,
     Neofs,
+    StateBundle,
+    NeofsSnapshot,
+    StateSidecar,
     P2p,
 }
 
@@ -49,6 +52,7 @@ pub(crate) enum Phase {
     CheckingIndexes,
     BuildingTrie,
     VerifyingState,
+    ScanningPrefix,
     Replaying,
     Flushing,
     Connecting,
@@ -96,11 +100,14 @@ pub(crate) struct ProgressEvent {
     rate_per_second: Option<f64>,
     eta_seconds: Option<u64>,
     elapsed_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unchanged_seconds: Option<u64>,
     updated_at_unix: u64,
     download: Option<Download>,
 }
 
 const SCHEMA: &str = "neo-rs.sync.progress.v1";
+const QUIET: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 struct Live {
@@ -132,6 +139,7 @@ impl Live {
                 rate_per_second: None,
                 eta_seconds: None,
                 elapsed_seconds: 0,
+                unchanged_seconds: None,
                 updated_at_unix: 0,
                 download: None,
             },
@@ -170,6 +178,11 @@ impl Live {
             self.last_file = None;
             self.changed = now;
         } else if done != event.done {
+            // A pause can outlast the download or replay that preceded it.
+            // Resume with a fresh baseline instead of carrying a stale ETA.
+            if now.saturating_duration_since(self.changed) >= QUIET {
+                self.baseline = (now, done);
+            }
             self.changed = now;
         }
         if total == Some(done) && event.total != Some(event.done) {
@@ -196,12 +209,21 @@ impl Live {
                 ((event.done as u128 * 10_000 / total as u128) as f64) / 100.0
             }
         });
+        let quiet = now.saturating_duration_since(self.changed);
+        if quiet >= QUIET
+            && event.state == State::Running
+            && event.unit.is_some()
+            && event.total != Some(event.done)
+            && !matches!(event.phase, Phase::Following | Phase::Connecting)
+        {
+            event.unchanged_seconds = Some(quiet.as_secs());
+        }
         let elapsed = now.saturating_duration_since(self.baseline.0);
         let delta = event.done.saturating_sub(self.baseline.1);
         if event.state == State::Running
             && elapsed >= Duration::from_secs(1)
             && delta > 0
-            && now.saturating_duration_since(self.changed) < Duration::from_secs(15)
+            && quiet < QUIET
             && !matches!(event.phase, Phase::Following | Phase::Connecting)
         {
             let rate = delta as f64 / elapsed.as_secs_f64();
@@ -274,8 +296,7 @@ impl SyncProgress {
     pub(crate) fn events(&self) -> Vec<ProgressEvent> {
         self.0
             .as_ref()
-            .map(|m| m.live.lock().events.clone())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |m| m.live.lock().events.clone())
     }
 
     pub(crate) fn snapshot(&self) -> Option<ProgressEvent> {
@@ -372,7 +393,7 @@ impl SyncProgress {
         Heartbeat(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                let Some(monitor) = weak.as_ref().and_then(|w| w.upgrade()) else {
+                let Some(monitor) = weak.as_ref().and_then(std::sync::Weak::upgrade) else {
                     break;
                 };
                 let progress = SyncProgress(Some(monitor));

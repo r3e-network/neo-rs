@@ -12,7 +12,7 @@ use crate::sync::import_telemetry::{
     FastPathDeltas, ImportCounters, LogsDeltas, ParallelDeltas, PersistenceProfileDeltas,
     nanos_to_millis,
 };
-use crate::sync::progress::{BlockProgress, Phase, SyncKind, SyncProgress};
+use crate::sync::progress::{BlockProgress, Phase, SyncKind, SyncProgress, Unit};
 use anyhow::{Context, Result, bail};
 use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_system::{NeoSystem, PERSISTENCE_STAGE_NESTING};
@@ -86,6 +86,55 @@ enum ProducerMsg {
         partial: Vec<DecodedBlock>,
         err: anyhow::Error,
     },
+}
+
+/// Skipping an archive prefix advances the reader, never the ledger. Publish
+/// from the reader itself: the producer can finish the entire prefix before
+/// sending its first batch to the persistence thread.
+struct PrefixScan {
+    progress: SyncProgress,
+    done: u64,
+    total: u64,
+    height: u32,
+    target: Option<u32>,
+}
+
+impl PrefixScan {
+    const INTERVAL: u64 = 4096;
+
+    fn publish(&self) {
+        self.progress.update(
+            Phase::ScanningPrefix,
+            Unit::Blocks,
+            self.done,
+            Some(self.total),
+        );
+    }
+
+    fn skipped(&mut self) {
+        self.done += 1;
+        if self.done == self.total || self.done.is_multiple_of(Self::INTERVAL) {
+            self.publish();
+        }
+        if self.done == self.total {
+            self.progress.update(
+                Phase::Replaying,
+                Unit::Blocks,
+                u64::from(self.height),
+                self.target.map(u64::from),
+            );
+        }
+    }
+}
+
+impl Drop for PrefixScan {
+    fn drop(&mut self) {
+        // A short read can end a partial reporting interval. Keep the last
+        // successful skip and the failed phase without crediting this record.
+        if self.done < self.total && !self.done.is_multiple_of(Self::INTERVAL) {
+            self.publish();
+        }
+    }
 }
 
 fn is_zip_archive(path: &Path, file: &mut File) -> Result<bool> {
@@ -354,7 +403,7 @@ fn import_acc_stream_inner(
         .checked_sub(1)
         .and_then(|offset| declared_start.checked_add(offset))
         .map(|end| end.min(stop_height.unwrap_or(u32::MAX)));
-    let progress = BlockProgress::new(progress, Phase::Replaying, current_height, target);
+    let replay = BlockProgress::new(progress.clone(), Phase::Replaying, current_height, target);
 
     // Stop-height boundary. A resumed import whose local height already meets
     // the limit must not read or import another archive record, so this returns
@@ -438,7 +487,7 @@ fn import_acc_stream_inner(
         started_at,
         policy,
         stop_height,
-        progress,
+        replay,
     )?;
 
     // Validate and seek before opening import sessions or switching write
@@ -580,6 +629,21 @@ fn import_acc_stream_inner(
     // import never reports pre-existing blocks as imported, empty, non-empty or
     // transaction-bearing.
     let loop_result: Result<()> = (|| {
+        // Intersect the archive with [0, current_height], excluding records
+        // already bypassed by a direct seek. Genesis is a record too.
+        let mut scan = PrefixScan {
+            progress,
+            done: 0,
+            total: (u64::from(current_height) + 1)
+                .saturating_sub(u64::from(declared_start))
+                .min(u64::from(declared_count))
+                .saturating_sub(u64::from(first_item)),
+            height: current_height,
+            target,
+        };
+        if scan.total > 0 {
+            scan.publish();
+        }
         if !run.policy.batching_enabled() {
             for i in first_item..declared_count {
                 let decoded = match read_decoded_block(
@@ -591,7 +655,10 @@ fn import_acc_stream_inner(
                     &mut run,
                 ) {
                     Ok(Some(decoded)) => decoded,
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        scan.skipped();
+                        continue;
+                    }
                     Err(err) => {
                         run.drain(DrainTrigger::ReadFailure)?;
                         return Err(err);
@@ -708,6 +775,7 @@ fn import_acc_stream_inner(
                         }
                         skipped_pending += 1;
                         skipped_total += 1;
+                        scan.skipped();
                         if skipped_total.is_multiple_of(100_000) {
                             info!(
                                 target: "neo",

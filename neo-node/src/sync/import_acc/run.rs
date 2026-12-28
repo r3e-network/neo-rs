@@ -38,9 +38,18 @@ impl AccByteStream<'_> {
 
     pub(super) fn skip_bytes(&mut self, len: u64) -> std::io::Result<()> {
         match self {
-            Self::File(reader) => reader.seek_relative(i64::try_from(len).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "skip overflow")
-            })?),
+            Self::File(reader) => {
+                let offset = i64::try_from(len).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "skip overflow")
+                })?;
+                if len <= reader.buffer().len() as u64 {
+                    return reader.seek_relative(offset);
+                }
+                // A file seek can succeed past EOF. Across a buffer boundary
+                // read the final payload byte, even if no record follows it.
+                reader.seek_relative(offset - 1)?;
+                reader.read_exact(&mut [0])
+            }
             Self::Zip(reader) => {
                 let mut limited = reader.by_ref().take(len);
                 let copied = std::io::copy(&mut limited, &mut std::io::sink())?;
