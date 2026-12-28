@@ -104,16 +104,17 @@ jobs:
   docker-release:
     # A tag may move the image channel only after the matching native and WASM
     # assets have been published. A branch build deliberately skips publication.
-    needs: [resolve-tag, publish-assets]
+    needs: [resolve-tag, build-binaries, build-wasm, publish-assets]
     if: >-
       ${{ !cancelled() && needs.resolve-tag.result == 'success' &&
+          needs.build-binaries.result == 'success' && needs.build-wasm.result == 'success' &&
           (github.event_name != 'workflow_dispatch' || !inputs.skip_docker) &&
           (needs.publish-assets.result == 'success' ||
            (needs.resolve-tag.outputs.publish_release == 'false' && needs.publish-assets.result == 'skipped')) }}
     runs-on: ubuntu-latest
-    # The one job that may run past fifteen minutes, and only on a tag: a cold
-    # fat-LTO build of the whole workspace does not fit the cap, and a release
-    # that is cut short publishes nothing.
+    # Cold fat-LTO image builds can take longer than the CI jobs.
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -140,9 +141,7 @@ jobs:
         shell: bash
         env:
           TAG_INPUT: ${{ inputs.image_tag }}
-          PUBLISH_RELEASE: ${{ needs.resolve-tag.outputs.publish_release }}
           RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
-          PRERELEASE: ${{ needs.resolve-tag.outputs.prerelease }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -152,13 +151,9 @@ jobs:
             echo "::error::Expected a single Docker image tag other than latest"
             exit 1
           fi
-          tags="${REGISTRY}/${IMAGE_NAME}:$tag"
-          if [[ "$GITHUB_EVENT_NAME" == push && "$PUBLISH_RELEASE" == true &&
-                "$PRERELEASE" == false && -z "$TAG_INPUT" ]]; then
-            tags+=",${REGISTRY}/${IMAGE_NAME}:latest"
-          fi
-          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "tags=${REGISTRY}/${IMAGE_NAME}:$tag" >> "$GITHUB_OUTPUT"
       - name: Build and push
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -174,6 +169,52 @@ jobs:
           # OCI attestations (`docker buildx imagetools inspect <ref>`).
           provenance: true
           sbom: true
+
+  promote-image:
+    needs: [resolve-tag, docker-release]
+    if: >-
+      ${{ github.event_name == 'push' && needs.resolve-tag.outputs.publish_release == 'true' &&
+          needs.resolve-tag.outputs.prerelease == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-latest-image
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote the current stable release digest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.image_tag }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+          PUBLISH_RELEASE: ${{ needs.resolve-tag.outputs.publish_release }}
+          PRERELEASE: ${{ needs.resolve-tag.outputs.prerelease }}
+          DIGEST: ${{ needs.docker-release.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != push || "$PUBLISH_RELEASE" != true ||
+                "$PRERELEASE" != false || -n "$TAG_INPUT" ]]; then
+            exit 0
+          fi
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Missing image digest"; exit 1; }
+          # A slower build or retry of an older tag must not roll back latest.
+          current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
+            jq -er 'select(.draft == false and .prerelease == false) | .tag_name | strings | select(length > 0)')
+          if [[ "$current" != "$RELEASE_TAG" ]]; then
+            echo "Leaving latest in place. The current release is $current."
+            exit 0
+          fi
+          image="${REGISTRY}/${IMAGE_NAME}"
+          docker buildx imagetools create --tag "$image:latest" "$image@$DIGEST"
 
   build-binaries:
     needs: resolve-tag

@@ -26,6 +26,7 @@ VERSION = "Match the tag to the neo-node package before building any assets"
 PACKAGE = "Package release archive and SHA-256"
 BUNDLE = "Bundle installer scripts and generate unified SHA256SUMS.txt"
 UPLOAD = "Upload assets to GitHub Release"
+PROMOTE = "Promote the current stable release digest"
 
 # Bash functions take precedence over any installed gh or cargo. jq and
 # sha256sum are the local tools used by the Ubuntu release runner.
@@ -40,11 +41,19 @@ node() {
   [[ "$(cat "$2/neo_web.wasm")" == fresh && "$FAIL_AT" != browser ]] || return 1
   echo loaded >> "$GITHUB_OUTPUT"
 }
+docker() {
+  echo "docker $*" >> calls
+  [[ "$1 $2 $3" == "buildx imagetools create" && "$FAIL_AT" != docker ]]
+}
 gh() {
   echo "$*" >> calls
-  case "$1 $2 $3" in
+  case "$1 $2 ${3:-}" in
     "api --paginate "*)
       if [[ "${4:-}" == --jq ]]; then jq -r "$5" <<< "$RELEASES"; else printf '%s\n' "$RELEASES"; fi
+      ;;
+    "api repos/$GITHUB_REPOSITORY/releases/latest "*)
+      [[ "$FAIL_AT" != latest ]] || return 1
+      printf '%s\n' "$LATEST"
       ;;
     "api --method POST") echo "${POST_ID:-17}" ;;
     "release upload "*) [[ "$FAIL_AT" != upload ]] ;;
@@ -75,9 +84,11 @@ class ReleaseWorkflow(unittest.TestCase):
                    GITHUB_RUN_ID="321", GITHUB_RUN_ATTEMPT="1", VERSION="1.2.3", PRERELEASE="false",
                    REGISTRY="registry.local", IMAGE_NAME="sample/neo-rs", RELEASE_TAG=TAG,
                    PUBLISH_RELEASE="true", RELEASES="[]", FAIL_AT="", STILL_DRAFT="false",
+                   DIGEST="sha256:" + "e" * 64,
+                   LATEST=json.dumps({"tag_name": TAG, "draft": False, "prerelease": False}),
                    PYTHON=sys.executable)
         env.update(overrides)
-        result = self.root / ("calls" if name == UPLOAD else "outputs")
+        result = self.root / ("calls" if name in (UPLOAD, PROMOTE) else "outputs")
         result.unlink(missing_ok=True)
         proc = subprocess.run([BASH, "--noprofile", "--norc", "-c", SHIMS + script],
                               cwd=self.root, env=env, text=True, capture_output=True,
@@ -110,10 +121,10 @@ class ReleaseWorkflow(unittest.TestCase):
         web.write_text('{}')
         self.step(VERSION, success=False)
 
-    def test_only_stable_push_moves_latest_image(self):
+    def test_image_build_only_pushes_a_versioned_tag(self):
         step = "Prepare tags"
         image = "registry.local/sample/neo-rs:"
-        self.assertEqual(self.step(step), f"tags={image}{TAG},{image}latest\n")
+        self.assertEqual(self.step(step), f"tags={image}{TAG}\n")
         self.assertEqual(self.step(step, PRERELEASE="true", RELEASE_TAG="v1.2.3-rc.1+x"),
                          f"tags={image}v1.2.3-rc.1_x\n")
         manual = {"GITHUB_EVENT_NAME": "workflow_dispatch"}
@@ -125,6 +136,22 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertEqual(self.step(step, **dev, TAG_INPUT=tag, success=False), "")
         self.step(step, **manual, TAG_INPUT="latest", success=False)
         self.step(step, TAG_INPUT="latest", PRERELEASE="true", success=False)
+
+    def test_latest_requires_the_current_stable_push_and_the_built_digest(self):
+        image = "registry.local/sample/neo-rs"
+        digest = "sha256:" + "e" * 64
+        calls = self.step(PROMOTE).splitlines()
+        self.assertEqual(calls[0], "api repos/test/repo/releases/latest")
+        self.assertEqual(calls[1:], [f"docker buildx imagetools create --tag {image}:latest {image}@{digest}"])
+        newer = json.dumps({"tag_name": "v1.3.0", "draft": False, "prerelease": False})
+        self.assertNotIn("docker ", self.step(PROMOTE, LATEST=newer))
+        for opts in [{"GITHUB_EVENT_NAME": "workflow_dispatch"}, {"PRERELEASE": "true"},
+                     {"PUBLISH_RELEASE": "false"}, {"TAG_INPUT": "lab"}]:
+            self.assertEqual(self.step(PROMOTE, **opts), "")
+        for opts in [{"DIGEST": ""}, {"DIGEST": "sha256:abcd"}, {"FAIL_AT": "latest"},
+                     {"LATEST": "{}"}, {"LATEST": '{"tag_name": "v1.2.3", "draft": true}'}]:
+            self.assertNotIn("docker ", self.step(PROMOTE, success=False, **opts))
+        self.assertIn("docker ", self.step(PROMOTE, FAIL_AT="docker", success=False))
 
     def test_native_package_includes_standalone_agent_clients(self):
         self.check_native_package(with_verifier=True, native_readme=True)
