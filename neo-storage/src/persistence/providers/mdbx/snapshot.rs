@@ -12,7 +12,7 @@ use super::store::{
     fetch_range_chunk_inner, get_logical_with_tables, seek_limited_from_ro_txn,
     with_logical_with_tables,
 };
-use crate::error::StorageResult;
+use crate::error::{StorageError, StorageResult};
 use crate::persistence::{
     commit_profile::StoreCommitProfiler,
     providers::static_file::StaticFileStore,
@@ -582,6 +582,80 @@ impl WriteStore<Vec<u8>, Vec<u8>> for MdbxSnapshot {
 impl StoreSnapshot for MdbxSnapshot {
     fn benefits_from_prewarm(&self) -> bool {
         true
+    }
+
+    fn try_visit_logical_entries(
+        &self,
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> StorageResult<()>,
+    ) -> StorageResult<()> {
+        use super::codec::{
+            ALL_DATA_TABLES, LEDGER_HASH_IDX_TABLE_NAME, LEDGER_TABLE_NAME, MPT_TABLE_NAME,
+            OTHER_TABLE_NAME, STATE_TABLE_NAME, decode_hash_idx_logical_key,
+            with_decoded_tagged_value,
+        };
+        use std::borrow::Cow;
+
+        // Never reopen a released read transaction at a different epoch.
+        let guard = self.tx.lock();
+        let Some((txn, _)) = guard
+            .as_ref()
+            .filter(|_| !self.has_pending_changes.load(Ordering::Acquire))
+        else {
+            return Err(StorageError::invalid_operation(
+                "logical export requires a clean, pinned MDBX snapshot",
+            ));
+        };
+
+        // Keep only one tagged row per table and resolve its cold payload once,
+        // when that row is the next logical key across all cursors.
+        let mut streams = Vec::with_capacity(ALL_DATA_TABLES.len());
+        for table in ALL_DATA_TABLES {
+            let name = match table {
+                DataTable::State => STATE_TABLE_NAME,
+                DataTable::LedgerHashIdx => LEDGER_HASH_IDX_TABLE_NAME,
+                DataTable::Ledger => LEDGER_TABLE_NAME,
+                DataTable::Mpt => MPT_TABLE_NAME,
+                DataTable::Other => OTHER_TABLE_NAME,
+            };
+            let scan_error = move |err| {
+                StorageError::backend(format!("MDBX logical export of {table:?} failed: {err}"))
+            };
+            let dbi = txn.open_table(name).map_err(scan_error)?;
+            let cursor = txn.cursor(&dbi).map_err(scan_error)?;
+            let mut rows = cursor
+                .into_iter_start::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                .map(move |row| {
+                    let (mut key, tagged) = row.map_err(scan_error)?;
+                    if table == DataTable::LedgerHashIdx {
+                        if key.len() != 4 {
+                            return Err(StorageError::serialization(
+                                "invalid MDBX height key length during logical export",
+                            ));
+                        }
+                        key = Cow::Owned(decode_hash_idx_logical_key(&key).to_vec());
+                    }
+                    if classify_data_key(&key) != table {
+                        return Err(StorageError::serialization(format!(
+                            "misrouted key in MDBX {table:?} during logical export"
+                        )));
+                    }
+                    Ok((key, tagged))
+                });
+            if let Some((key, tagged)) = rows.next().transpose()? {
+                streams.push((key, tagged, rows));
+            }
+        }
+        while let Some(index) = (0..streams.len()).min_by_key(|&i| &streams[i].0) {
+            let (key, tagged, rows) = &mut streams[index];
+            with_decoded_tagged_value(tagged, &self.static_files, |value| visit(key, value))??;
+            if let Some((next_key, next_value)) = rows.next().transpose()? {
+                *key = next_key;
+                *tagged = next_value;
+            } else {
+                drop(streams.swap_remove(index));
+            }
+        }
+        Ok(())
     }
 
     fn scan_plain_contract_state(&self) -> Vec<(Vec<u8>, Vec<u8>)> {

@@ -1711,6 +1711,14 @@ fn mdbx_pruned_cold_segment_returns_none_and_skips_in_scans_without_panicking() 
     assert_eq!(fwd.len(), bwd.len());
     assert!(fwd.iter().all(|(k, _)| k != &block_key(0)));
 
+    // A full logical export must never report success with omitted records.
+    let snapshot = store.try_snapshot().unwrap();
+    assert!(matches!(
+        snapshot.try_visit_logical_entries(&mut |_, _| Ok(())),
+        Err(crate::error::StorageError::KeyNotFound { .. })
+    ));
+    drop(snapshot);
+
     // Env telemetry must report non-zero map ceiling and reader limits.
     let stats = store.mdbx_stats().expect("mdbx stats");
     assert!(stats.map_max_bytes > 0);

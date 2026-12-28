@@ -2,6 +2,7 @@ use super::memory_store::{
     MemoryStore, MemoryStoreState, PrefixUpperBuf, bounded_reverse_range,
     compute_slice_seek_bounds, is_empty_slice_range, prefix_bounds, with_opt_serialized_bytes,
 };
+use crate::error::{StorageError, StorageResult};
 use crate::persistence::{
     read_only_store::ReadOnlyStoreGeneric,
     store::Store,
@@ -467,6 +468,50 @@ impl StoreSnapshot for MemorySnapshot {
             }
         }
         out
+    }
+
+    fn try_visit_logical_entries(
+        &self,
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> StorageResult<()>,
+    ) -> StorageResult<()> {
+        let state = self.state.read();
+        if self.pin_released.load(AtomicOrdering::Acquire)
+            || self.has_writes.load(AtomicOrdering::Acquire)
+            || self.version == u64::MAX
+        {
+            return Err(StorageError::invalid_operation(
+                "logical export requires a clean, pinned memory snapshot",
+            ));
+        }
+        if self.version == state.version {
+            for (key, value) in &state.data {
+                visit(key, value)?;
+            }
+            return Ok(());
+        }
+
+        // A newer commit can leave this snapshot backed by the MVCC undo log.
+        // Use the same merge as seek_limited_bytes without copying the whole view.
+        let mut lower = Bound::Unbounded;
+        let empty = BTreeMap::new();
+        loop {
+            let mut page = collect_sorted_range(
+                &state,
+                self.version,
+                &empty,
+                lower,
+                Bound::Unbounded,
+                SeekDirection::Forward,
+                64,
+            );
+            for (key, value) in &page {
+                visit(key, value)?;
+            }
+            let Some((last, _)) = page.pop() else {
+                return Ok(());
+            };
+            lower = Bound::Excluded(last);
+        }
     }
 
     fn seek_limited_bytes(

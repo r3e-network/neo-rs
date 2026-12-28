@@ -2,7 +2,7 @@ use super::{
     commit_profile::StoreCommitProfiler, read_only_store::ReadOnlyStoreGeneric, store::Store,
     write_store::WriteStore,
 };
-use crate::error::StorageError;
+use crate::error::{StorageError, StorageResult};
 use crate::types::{SeekDirection, StorageItem, StorageKey};
 use std::sync::Arc;
 
@@ -95,6 +95,22 @@ pub trait StoreSnapshot:
     /// requiring callers to clone an `Arc<dyn Store>`.
     fn state_generation(&self) -> u64 {
         self.store().state_generation()
+    }
+
+    /// Visits every committed logical key and decoded value in bytewise key order
+    /// for an offline export. Missing cold records, read errors and visitor errors
+    /// abort the scan. Discard any output if this returns an error.
+    ///
+    /// Use a fresh, pinned snapshot with no pending writes. Keep writes and
+    /// pruning stopped throughout the export. The visitor must not re-enter the
+    /// store or snapshot, which may hold read locks during the callback.
+    fn try_visit_logical_entries(
+        &self,
+        _visit: &mut dyn FnMut(&[u8], &[u8]) -> StorageResult<()>,
+    ) -> StorageResult<()> {
+        Err(StorageError::invalid_operation(
+            "snapshot backend does not support a complete logical export",
+        ))
     }
 
     /// Scans at most `limit` raw entries inside `key_prefix`, starting strictly
@@ -452,6 +468,91 @@ mod tests {
         config.storage.path = dir.path().to_path_buf();
         let store = MdbxStoreProvider::new(config).open_mdbx_store("").unwrap();
         check_filtered_pages(store.as_ref());
+    }
+
+    fn check_logical_export(store: &dyn Store) {
+        let collect = |view: &dyn StoreSnapshot| {
+            let mut entries = Vec::new();
+            view.try_visit_logical_entries(&mut |key, value| {
+                entries.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            entries
+        };
+        let mut input = vec![
+            (b"R".to_vec(), vec![]),
+            (b"S".to_vec(), vec![8]),
+            (StorageKey::create(i32::MIN, 0xf0).to_array(), vec![1]),
+            (StorageKey::create(-4, 5).to_array(), vec![2; 4096]),
+        ];
+        for height in (0..132u32).chain([255, 256, 65_535, 65_536, u32::MAX]) {
+            let suffix = height.to_be_bytes();
+            input.push(([&b"S"[..], &suffix].concat(), suffix.to_vec()));
+            let mut key = StorageKey::create(-4, 9).to_array();
+            key.extend_from_slice(&suffix);
+            input.push((key.clone(), vec![3; 32]));
+            // A longer key with the same prefix lives in the regular ledger table.
+            key.push(1);
+            input.push((key, vec![4]));
+        }
+        let mut batch = store.try_snapshot().unwrap();
+        let writer = Arc::get_mut(&mut batch).unwrap();
+        assert!(collect(writer).is_empty());
+        for (key, value) in &input {
+            writer.put(key.clone(), value.clone()).unwrap();
+        }
+        assert!(
+            writer
+                .try_visit_logical_entries(&mut |_, _| panic!("dirty snapshot"))
+                .is_err()
+        );
+        writer.try_commit().unwrap();
+        drop(batch);
+
+        input.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let view = store.try_snapshot().unwrap();
+        assert_eq!(collect(view.as_ref()), input);
+        let mut count = 0;
+        let err = view.try_visit_logical_entries(&mut |_, _| {
+            count += 1;
+            if count == 3 {
+                return Err(StorageError::io("export interrupted"));
+            }
+            Ok(())
+        });
+        assert_eq!(err, Err(StorageError::io("export interrupted")));
+        assert_eq!(count, 3);
+
+        let mut batch = store.try_snapshot().unwrap();
+        let writer = Arc::get_mut(&mut batch).unwrap();
+        writer.delete(b"R".to_vec()).unwrap();
+        writer.put(b"S".to_vec(), vec![9]).unwrap();
+        writer.try_commit().unwrap();
+        drop(batch);
+        assert_eq!(collect(view.as_ref()), input);
+        assert_ne!(collect(store.try_snapshot().unwrap().as_ref()), input);
+        view.release_read_pin();
+        assert!(
+            view.try_visit_logical_entries(&mut |_, _| panic!("released snapshot"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_logical_export_is_ordered_pinned_and_fallible() {
+        check_logical_export(&MemoryStore::new());
+    }
+
+    #[cfg(feature = "mdbx")]
+    #[test]
+    fn mdbx_logical_export_is_ordered_pinned_and_fallible() {
+        use crate::persistence::providers::{MdbxConfig, MdbxStoreProvider};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = MdbxConfig::default().with_max_map_size(128 * 1024 * 1024);
+        config.storage.path = dir.path().to_path_buf();
+        let store = MdbxStoreProvider::new(config).open_mdbx_store("").unwrap();
+        check_logical_export(store.as_ref());
     }
 
     fn check_presence(store: &dyn Store) {
