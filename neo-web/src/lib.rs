@@ -57,7 +57,7 @@ use std::slice;
 
 mod api;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[allow(unsafe_code)]
 mod host_random {
     //! Entropy supplied by the page.
@@ -69,6 +69,22 @@ mod host_random {
     unsafe extern "C" {
         /// Fills `len` bytes at `ptr`; returns 0 on success.
         fn neo_web_random(ptr: *mut u8, len: usize) -> u8;
+    }
+
+    // getrandom 0.4 calls this symbol with a possibly uninitialized buffer.
+    // Pass it directly to Web Crypto without constructing a Rust reference.
+    #[unsafe(no_mangle)]
+    unsafe extern "Rust" fn __getrandom_v03_custom(
+        dest: *mut u8,
+        len: usize,
+    ) -> Result<(), getrandom_04::Error> {
+        // SAFETY: getrandom supplies a writable buffer of len bytes. The host
+        // fills the entire buffer before returning success.
+        if unsafe { neo_web_random(dest, len) } == 0 {
+            Ok(())
+        } else {
+            Err(getrandom_04::Error::new_custom(1))
+        }
     }
 
     pub(crate) fn fill(dest: &mut [u8]) -> Result<(), Error> {
@@ -84,7 +100,7 @@ mod host_random {
 }
 
 // Must be registered once, by the final binary.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 getrandom::register_custom_getrandom!(host_random::fill);
 
 const MAX_WEB_ALLOC_BYTES: usize = 16 * 1024 * 1024;

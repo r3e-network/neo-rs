@@ -2,6 +2,7 @@
 /target/
 **/target/
 /dist/
+/neo-web/web/neo_web.wasm
 /neo-rust-node-*.tar.gz
 /backups/
 

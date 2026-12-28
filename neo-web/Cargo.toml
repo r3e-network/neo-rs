@@ -35,11 +35,11 @@ num-bigint = { workspace = true }
 serde_json = { workspace = true }
 zeroize = { workspace = true }
 
-# `wasm32-unknown-unknown` has no entropy source; key generation receives
-# random bytes from the page through `register_custom_getrandom!`.
+# Both getrandom versions share the page’s Web Crypto import. Cargo selects
+# the 0.4 custom backend for this target in .cargo/config.toml.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.2", features = ["custom"] }
-getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+getrandom_04 = { package = "getrandom", version = "0.4" }
 
 [dev-dependencies]
 # Checks the signed witness of `transfer_sign` with the verifier of the node.
