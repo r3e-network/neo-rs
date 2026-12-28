@@ -411,8 +411,11 @@ impl NodeCli {
             cmd.mut_args(|arg| arg.env(None::<&'static str>))
                 .mut_subcommands(explicit_only)
         }
+        let args: Vec<_> = args.into_iter().collect();
         let mut command = Self::command();
-        if !inherit_env {
+        // This offline reader accepts no parent options. Even a stale or
+        // invalid node environment must not select or block its directory.
+        if !inherit_env || args.get(1).is_some_and(|arg| arg == "sync-status") {
             command = explicit_only(command);
         }
         // Maintenance commands can also resolve role-specific storage paths.
@@ -467,6 +470,7 @@ impl NodeCli {
             "run" => cmd,
             "init" => cmd.args(hidden_node_options.iter().cloned()),
             "devnet" => cmd.args(devnet_hidden.iter().cloned()),
+            "sync-status" => cmd.args(receiver_options.iter().cloned().map(|arg| arg.hide(true))),
             // Separate matches let us reject conflicting roles supplied
             // before ncsp, between ncsp and its action, or after the action.
             "ncsp" => {
@@ -497,7 +501,7 @@ impl NodeCli {
                 "service arguments must start a node or devnet\n",
             ));
         }
-        if let Some((name @ ("service" | "agent"), child)) = matches.subcommand() {
+        if let Some((name @ ("service" | "agent" | "sync-status"), child)) = matches.subcommand() {
             for arg in command.get_arguments() {
                 let id = arg.get_id().as_str();
                 if matches.value_source(id) == Some(ValueSource::CommandLine)
@@ -506,10 +510,12 @@ impl NodeCli {
                 {
                     return Err(clap::Error::raw(
                         clap::error::ErrorKind::ArgumentConflict,
-                        if name == "service" {
-                            "place node options after -- in service plan or install\n"
-                        } else {
-                            "agent init accepts provisioning options only\n"
+                        match name {
+                            "service" => "place node options after -- in service plan or install\n",
+                            "agent" => "agent init accepts provisioning options only\n",
+                            _ => {
+                                "sync-status accepts only --storage LEDGER_DIR and --json after the command\n"
+                            }
                         },
                     ));
                 }
@@ -663,6 +669,9 @@ impl NodeCli {
             #[cfg(all(feature = "mcp", feature = "admin"))]
             NodeCommand::Agent { action } => self.agent_command = Some(action),
             NodeCommand::Service { action } => self.service_command = Some(action),
+            NodeCommand::SyncStatus { ledger_dir, json } => {
+                self.sync_status = Some((ledger_dir, json));
+            }
             NodeCommand::Devnet(args) => self.devnet = Some(args),
             NodeCommand::Run {
                 role,

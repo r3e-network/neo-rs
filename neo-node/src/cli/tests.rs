@@ -12,6 +12,89 @@ fn parse_startup_args(args: &[&str]) -> clap::error::Result<NodeCli> {
 }
 
 #[test]
+fn sync_status_only_accepts_its_own_storage_and_json_options() {
+    let base = ["sync-status", "--storage", "ledger path"];
+    let cli = parse_startup_args(&base).unwrap();
+    assert_eq!(cli.sync_status, Some((PathBuf::from("ledger path"), false)));
+    assert!(NodeCli::parse_service_args(&base.map(String::from)).is_err());
+
+    for invalid in [
+        &["sync-status"][..],
+        &["sync-status", "--storage", ""],
+        &["--storage", "parent", "sync-status"],
+        &["sync-status", "--storage", "one", "--storage", "two"],
+        &["sync-status", "--storage", "one", "--json", "--json"],
+    ] {
+        assert!(parse_startup_args(invalid).is_err(), "{invalid:?}");
+    }
+    for option in [
+        &["--storage", "parent"][..],
+        &["--config", "other.toml"],
+        &["--role", "exchange"],
+        &["--wallet", "other.json"],
+        &["--check-config"],
+        &["--explorer"],
+        &["--supervise"],
+        &["--stop-on-eof"],
+        &["--autoupgrade"],
+        &["--name", "service-name"],
+        &["--web"],
+        &["--agent"],
+    ] {
+        for args in [[option, &base].concat(), [&base[..], option].concat()] {
+            assert!(parse_startup_args(&args).is_err(), "{args:?}");
+        }
+    }
+    let error = parse_startup_args(&["sync-status", "--help"]).unwrap_err();
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    let help = error.to_string();
+    assert!(help.contains("--storage <LEDGER_DIR>"));
+    assert!(help.contains("--json"));
+    for hidden in [
+        "NEO_STORAGE",
+        "--role",
+        "--web",
+        "--explorer",
+        "--wallet",
+        "--agent",
+    ] {
+        assert!(!help.contains(hidden), "{hidden}");
+    }
+}
+
+#[test]
+fn sync_status_ignores_node_environment() {
+    const CHILD: &str = "NEO_SYNC_STATUS_CLI_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::sync_status_ignores_node_environment",
+            ])
+            .env(CHILD, "1")
+            .env("NEO_STORAGE", "unrelated-ledger")
+            .env("NEO_ROLE", "invalid-role")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let error = parse_startup_args(&["sync-status", "--json"]).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    let cli = parse_startup_args(&["sync-status", "--json", "--storage=selected"]).unwrap();
+    assert_eq!(cli.sync_status, Some((PathBuf::from("selected"), true)));
+    assert!(cli.storage.is_none() && cli.role.is_none());
+}
+
+#[test]
 fn ncsp_package_pin_is_strict_and_agrees_across_command_positions() {
     let digest = "aB".repeat(32);
     let pin = "--ncsp-package-sha256";

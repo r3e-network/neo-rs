@@ -25,6 +25,15 @@ pub(crate) enum NodeCommand {
         #[command(subcommand)]
         action: crate::ops::service::Action,
     },
+    /// Read the last local sync progress sample without starting a node.
+    SyncStatus {
+        /// Ledger directory used by the running node. Required even for a configured node.
+        #[arg(long = "storage", value_name = "LEDGER_DIR")]
+        ledger_dir: PathBuf,
+        /// Print a single JSON report including sample age and staleness.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the Neo N3 node daemon (default when no subcommand is given).
     Run {
         /// Deployment profile for the node.

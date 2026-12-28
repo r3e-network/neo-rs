@@ -33,6 +33,10 @@ pub(crate) struct NodeCli {
     #[arg(skip)]
     pub service_command: Option<crate::ops::service::Action>,
 
+    /// Offline sync progress lookup (explicit ledger directory, JSON output).
+    #[arg(skip)]
+    pub sync_status: Option<(PathBuf, bool)>,
+
     /// Options for the isolated local network launcher.
     #[arg(skip)]
     pub devnet: Option<crate::ops::devnet::DevnetArgs>,

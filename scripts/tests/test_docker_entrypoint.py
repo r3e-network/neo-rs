@@ -84,6 +84,7 @@ print(json.dumps(dict(args=args, empty=empty, network=os.getenv("NEO_NETWORK"),
                      ["service", "plan", "--work-dir", "/data", "--", "--config", "node.toml",
                       "--web", "--admin-token-file", "web token", "--autoupgrade"],
                      ["service", "status", "--name", "node"],
+                     ["sync-status", "--storage", "local ledger", "--json"],
                      ["devnet", "--nodes", "1", "--init-only"],
                      ["localnet", "--nodes", "4", "--web", "--explorer"],
                      ["--web", "--admin-port", "49340", "devnet", "--nodes", "1"],
@@ -98,7 +99,7 @@ print(json.dumps(dict(args=args, empty=empty, network=os.getenv("NEO_NETWORK"),
     def test_all_non_run_commands_bypass_the_image_profile(self):
         (self.root / "bad.toml").write_text("[")
         for command in (
-            "devnet localnet agent service init roles doctor decode-id export-acc export-ncsp "
+            "devnet localnet agent service sync-status init roles doctor decode-id export-acc export-ncsp "
             "import-ncsp dump-storage migrate-engine tui attach mcp db snapshot wallet ncsp "
             "verify-audit rebuild-mpt snap-sync prune-history snapshot-export snapshot-import "
             "neofs-snap-sync upgrade help"
