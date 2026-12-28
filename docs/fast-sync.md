@@ -80,6 +80,55 @@ independent state-root and block-hash checks. Supplying even the same catalog
 URL explicitly, using a mirror, or importing the file locally cannot select
 this exception. Other v2 files and all v1 containers are rejected.
 
+## Observe sync progress
+
+在节点终端看 `neo::sync` 日志，或者在同一台主机的第二个终端运行以下命令。把 `./data/mainnet` 换成正在同步的节点使用的存储目录。查询只读最后一份样本，不打开数据库，不需要钱包、RPC、Web 或 Agent。
+
+```sh
+neo-node sync-status --storage ./data/mainnet
+neo-node sync-status --storage ./data/mainnet --json
+```
+
+下载到 100% 后还需要验包、恢复数据、核对状态根、回放尾部区块和追赶同伴。节点只显示当前路径实际执行的步骤。百分比和剩余时间只属于当前阶段。若连续 15 秒计数未变，先看阶段和节点日志。等待参考节点、写入磁盘或重建状态树可能耗时，单次读数不足以判断卡死。共识节点恢复签名前，还要单独核对就绪检查、当选状态和签名服务。
+
+### Reading the last sample
+
+Use a second terminal and supply the same storage directory as the writer.
+The command reads `.neo-rs-sync.json` and exits. It works while the node
+holds the database lock. A missing sample is an error. The file is a
+best-effort observation and can survive a crash or a clean shutdown.
+A sample older than 30 seconds or dated in the future has `stale=true`
+and no rate or ETA. Check the process and its logs before intervening.
+
+| Field in `neo-rs.sync.progress.v1` | Meaning |
+| --- | --- |
+| `network`, `kind`, `phase`, `state` | Network magic, current method, current step and its outcome. A completed import can be followed by P2P catch-up. |
+| `unit`, `done`, `total`, `percent` | Bytes, rows or blocks in this step. A missing total leaves the percentage unknown. A scan count or downloaded file size cannot establish a committed height. |
+| `download` | Last observed transfer counts in bytes when available. Range downloads count written data and exclude preallocated holes. |
+| `target_height` | A package height or the best observed peer or header estimate for catch-up. The estimate can change. |
+| `elapsed_seconds`, `rate_per_second`, `eta_seconds` | Time spent in this step and estimates for this step alone. Early or idle samples may lack estimates. |
+| `unchanged_seconds` | Present after 15 seconds without a counter change during unfinished measured work. A resumed counter needs new samples to estimate speed. |
+| `updated_at_unix` | Producer timestamp. The local command adds `stale` and `sample_age_seconds`. Reading the file does not refresh it. |
+
+The method can change from `fast_sync` to `ncsp_v2`, `ncsp_v3`,
+`ncsp_v4` or `acc` as the archive is identified. A ZIP can have an
+extraction phase. NeoFS block replay uses `neofs`. State-only imports
+use `state_bundle`, `neofs_snapshot` or `state_sidecar`. One-shot state
+tools print their steps to stderr. During `ncsp stage` watch stderr
+for preflight, then query the target directory once the writer owns it.
+
+For `p2p`, `done` is the local committed height. `catching_up` means a
+higher target has been observed. `connecting` means there is no confirmed
+peer connection and no higher known target. `following` means peers are
+connected and no higher target is known. Neither is proof of finality,
+complete index history or validator eligibility.
+
+With [`--web`](admin-console.md#enabling), the startup console shows
+progress after login and switches to the dashboard on the same listener.
+With [`--agent`](AGENT_GUIDE.md), query `neo_get_sync_status` once the
+normal Agent listener starts. Use `sync-status` during the earlier stages.
+A progress sample cannot authorize a restore or replace `snapshot_history`.
+
 ## Signature and RPC checks
 
 For NCSP, keep `chain.ncsp.sig` beside `chain.ncsp`. The package operator

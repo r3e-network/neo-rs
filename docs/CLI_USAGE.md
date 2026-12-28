@@ -197,6 +197,7 @@ Subcommands:
 | `db` | Database inspection, backup, restore, pruning, and MPT rebuild (`backup`, `verify-backup`, `restore`, `prune-history`, `rebuild-mpt`, `dump-storage`) |
 | `snapshot` | Snapshot export/import and NeoFS snap-sync |
 | `export-ncsp` / `db export-ncsp` | Write a compact v3 package with `--output PATH`. Add `--indexes` to export indexed v4 at the current tip. |
+| `sync-status` | [Read sync progress](fast-sync.md#observe-sync-progress) from `--storage PATH`. Add `--json` for structured output. No database or listener is opened. |
 | `import-ncsp` | Read a signed package with `--input PATH`. Add `--trust-indexes` to require v4 and optionally `--ncsp-package-sha256 HEX` to pin the file. Place top-level options such as `--import-only` before the subcommand. |
 | `ncsp` | `ML-DSA-65` operator signing (`keygen`, `pubkey`, `sign`, `verify`, `sign-catalog`, `verify-catalog`), [offline v4 inspection](NCSP_INDEX_PROOFS.md#inspect-a-package-locally) (`inspect`) and [cold v4 restore](fast-sync.md#stage-a-cold-replacement) (`stage`) |
 | `wallet` | Offline wallet creation/inspection utilities |
@@ -351,6 +352,11 @@ The command imports through H100. Run it again without the environment
 assignment to continue from the checkpoint. A malformed limit is an error.
 
 ## Interacting with a running node
+
+For a local progress check even before RPC is available, run
+`neo-node sync-status --storage ./data/mainnet` in another terminal.
+Use the writer's actual storage path. Check `stale` in the `--json`
+output before acting on the last observation.
 
 `neo-node` is a daemon that exposes its capabilities through flags (for
 startup/validation) and a JSON-RPC API (for querying chain, wallet, and

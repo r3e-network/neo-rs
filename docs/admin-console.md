@@ -11,6 +11,8 @@
 NeoFS 存储节点的 [Web 页](#neofs-monitoring)仅提供存储监控和访问安全，Agent 只提供状态查询，不支持区块浏览器。
 只填端口、令牌、环境变量或节点配置，都不会自动开启这三个监听。
 
+启动 N3 节点并开启 `--web` 后，导入期间也可以登录。概览会显示同步类型、下载量、当前校验或恢复阶段、速度和可估计的剩余时间。此时只有登录、退出和只读进度可用，Web 端口的 `/readyz` 返回 503。节点初始化后会自动进入完整管理台，登录会话仍有效。没开 Web 时用 [`neo-node sync-status`](fast-sync.md#observe-sync-progress) 或终端日志查看进度。
+
 在仓库根目录构建后，将 `target/release` 加入 `PATH`，或使用二进制的完整路径。
 Windows 使用 `neo-node.exe`。先用独立的开发目录试用，避免覆盖现有配置。
 
@@ -246,6 +248,21 @@ service with all configured shards writable and online membership. This
 mode has no N3 wallet, transaction, devnet or explorer endpoints.
 See the [storage role instructions](NODE_ROLES.md#neofs-storage).
 
+### Startup progress
+
+On a normal N3 boot with `--web`, sign in as soon as the management
+listener starts. During bootstrap, `GET /api/overview` reports
+`bootstrap=true`, `ready=false` and `snapshot.sync_progress`. Only
+session and progress APIs are available. The browser refreshes the
+progress display every two seconds. After startup the same listener
+accepts the same session on the dashboard. An expired session requires
+a new login. An import failure stops startup. Read the
+[last local sample](fast-sync.md#observe-sync-progress) and the node log.
+
+The startup view does not enable management for one-shot commands such
+as `--import-only` or `ncsp stage`. Leave out `--web` to keep the entire
+Web listener off. Neither `--explorer` nor `--agent` enables it.
+
 ## Enabling
 
 ```sh
@@ -456,8 +473,8 @@ The devnet and NeoFS consoles have separate monitoring pages.
 - **Node readiness** shows the local evaluation even if there is no
   dedicated HTTP health port. On a health port, `/livez` checks process
   liveness. `/healthz` and `/readyz` evaluate readiness, which can be
-  paused for maintenance. On the Web port, `/readyz` checks the age
-  of the console snapshot only. Check **Roles & services** for signing
+  paused for maintenance. On the N3 Web port, `/readyz` returns 503 during
+  bootstrap and checks console sample age after startup. Check **Roles & services** for signing
   status and consensus progress before taking a validator offline.
 - **Version & upgrades** separates the current checker's availability
   from saved check results. A handoff still needs installation confirmation.
@@ -1527,8 +1544,8 @@ managed. See [Devnet](DEVNET.md) for layout, ports and recovery.
 
 The public pages are `/` and bundled assets under `/ui/`. On the management
 listener, `GET /healthz` and `GET /livez` report service liveness.
-`GET /readyz` needs a recent sample (at most ten seconds old) and also a
-ready network under devnet. Check sync and consensus separately. The
+`GET /readyz` returns 503 during N3 startup. It then needs a recent
+sample (at most ten seconds old) and also a ready network under devnet. Check sync and consensus separately. The
 node's dedicated health listener has its own checks.
 
 ### Response handling
