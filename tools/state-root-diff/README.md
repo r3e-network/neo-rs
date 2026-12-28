@@ -2,7 +2,9 @@
 
 ## 目标
 
-从创世开始重放区块，通过真实 neo-rs 执行管线生成状态根，并与两个独立 Neo/C# RPC 上游逐块比较。若启用收据验证，还会比较系统与交易执行的 trigger、VM state、GAS、异常存在性、数量和顺序。本地成功生成状态根不等于跨实现一致；只有完成两侧差分后才能声明对应范围的 parity。
+从创世开始重放区块，通过真实 neo-rs 执行管线生成状态根，并与独立来源逐块比较。若启用收据验证，还会比较系统与交易执行的 trigger、VM state、GAS、异常存在性、数量和顺序。只有完成两侧差分后才能声明对应范围的 parity。
+
+以下命令从仓库根目录执行。已有本地节点和参考节点时，参见 [RPC 区间核对、并行续跑和旧脚本迁移](FULL-VERIFICATION-GUIDE.md)。
 
 ## 有限夹具处理器
 
@@ -16,16 +18,28 @@ cargo run -p state-root-diff --bin rust-state-processor -- \
 
 该示例输入是随仓库提交的创世到高度 10 的测试夹具（`tests/fixtures/test_blocks.json`）；`data/` 目录仅存放运行期下载产物，已被 .gitignore 忽略。
 
-可选的第三个输出路径会导出原生合约存储，用于定位首个键值分歧：
+可选的第三个输出路径会导出原生合约存储，用于定位首个键值分歧。
 
 ```bash
 cargo run -p state-root-diff --bin rust-state-processor -- \
-  reports/mainnet/blocks-0-10.json \
-  reports/mainnet/rust-state-roots-0-10.json \
-  reports/mainnet/rust-state-0-10-native-storage.json
+  tools/state-root-diff/tests/fixtures/test_blocks.json \
+  rust-state-roots-0-10.json rust-state-0-10-native-storage.json
 ```
 
-该命令适合有限夹具和差分实验；完整 MainNet 使用下面的持久化工具。
+也可从明确指定的 MainNet RPC 生成小型夹具。以下示例假设 RPC 已在本机启动，并已独立导出 C# 参考文件 `csharp-roots.json`。
+
+```bash
+python3 tools/state-root-diff/block_downloader.py \
+  --rpc http://127.0.0.1:10332 --start 0 --end 10 --output blocks-0-10.json
+cargo run --locked -p state-root-diff --bin rust-state-processor -- \
+  blocks-0-10.json replay-roots.json
+python3 tools/state-root-diff/diff_state_roots.py \
+  replay-roots.json csharp-roots.json root-diff.md
+```
+
+下载器检查 MainNet 网络号和区块连续性，只有全部获取成功且文件不超过 256 MiB 才替换目标文件。任一步失败时停止，避免把旧文件误作本次结果。非零起点的片段只能用于单独检查，不能交给从创世执行的处理器。
+
+参考 JSON 对象的 `state_roots` 数组每行须有整数 `height` 和 32 字节十六进制 `block_hash`、`state_root_hash`。比较器按 Rust 重放区间逐高度检查两种哈希，允许参考覆盖更长区间。退出码 0 表示匹配，1 表示有缺失或差异，2 表示输入格式、参数或文件读写错误。完整 MainNet 使用下面的持久化工具。
 
 ## 持久化 MainNet 全链验证器
 
@@ -231,7 +245,7 @@ batch 512 已在高度 18,001–20,000 的 A/B 和正式目录 16,001–20,000 �
 
 ## 依赖与边界
 
-- neo-validator、neo-system、neo-ledger、neo-rpc client 与 neo-storage 的真实执行／存储实现。
-- 两个独立且协议配置匹配的 RPC 节点；历史 `getapplicationlog` 必须可用。
+- neo-validator、neo-system、neo-execution 与 neo-storage 的执行和存储实现。
+- 在线双源重放需要两个独立且协议配置匹配的 RPC 节点。在线收据核对还需要历史 `getapplicationlog`。
 - 全链验证需要足够的运行时间、网络稳定性和磁盘容量。当前链高会继续增长，未执行、缺失日志、跳过区块和仅生成根均不计为完成。
 - 全仓单元测试和本地基准不替代 MainNet 全历史、长时运行或部署环境验证。
