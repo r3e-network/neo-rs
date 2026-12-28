@@ -322,6 +322,50 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
         )
         .await?,
     )?;
+    let inspect = signing(&[
+        "inspect",
+        "--package",
+        "archive.ncsp",
+        "--pubkey",
+        public.trim(),
+        "--state-input",
+        "state.ncsi",
+    ]);
+    let report: Value =
+        serde_json::from_slice(&maintenance(inspect, "signed state inspection").await?)?;
+    assert_eq!(report["schema"], "neo-rs.ncsp.inspect.v1");
+    assert_eq!(report["checks"]["proof_verified"], false);
+    assert_eq!(report["checks"]["state_root_verified"], false);
+    assert_eq!(report["history"]["state_root"], history.state_root);
+    assert_eq!(report["history"]["block_hash"], history.block_hash);
+    let genesis = net.rpc(1, "getblockhash", json!([0])).await?;
+    assert_eq!(report["genesis"], genesis);
+    let journal = Hex::try_decode(
+        report["contract_state"]["journal"]
+            .as_str()
+            .context("missing SP1 state journal")?,
+    )?;
+    assert_eq!(journal.len(), 152);
+    let input = std::fs::read(net.root.path().join("state.ncsi"))?;
+    assert_eq!(&input[..4], b"NCSI");
+    assert_eq!(&input[4..120], &journal[4..120]);
+    // Optional cross-workspace proving fixture. The normal role matrix
+    // creates nothing outside its TempDir. Never copy a wallet or secret.
+    if let Some(dir) = std::env::var_os("NEO_TEST_NCSP_FIXTURE") {
+        let dir = Path::new(&dir);
+        std::fs::create_dir(dir)?;
+        for name in ["archive.ncsp", "archive.ncsp.sig", "state.ncsi"] {
+            std::fs::copy(net.root.path().join(name), dir.join(name))?;
+        }
+        std::fs::write(dir.join("inspect.json"), serde_json::to_vec(&report)?)?;
+        std::fs::write(dir.join("operator.pub"), public.trim())?;
+        let reference = json!({
+            "genesis":genesis,"network":net.magic,
+            "block_hash":net.rpc(1,"getblockhash",json!([history.height])).await?,
+            "root":net.rpc(1,"getstateroot",json!([history.height])).await?,
+        });
+        std::fs::write(dir.join("anchor.json"), serde_json::to_vec(&reference)?)?;
+    }
     for (role, profile, slot) in [("archive", &archive, 2), ("exchange", &exchange, 0)] {
         let mut import = member::command_at(&net, role, None, profile, slot)?;
         import
