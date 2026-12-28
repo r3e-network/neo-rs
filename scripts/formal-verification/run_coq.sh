@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Coq (Rocq) example-proof pipeline check.
 # Installed via: winget install Coq.CoqPlatform  (Rocq/Coq 9.0.1)
-COQC="${COQC:-/c/Rocq-Platform~9.0~2025.08/bin/coqc.exe}"
+COQC="${COQC:-coqc}"
 MODEL_DIR="$(cd "$(dirname "$0")/../../formal/coqlib" && pwd)"
 cd "$MODEL_DIR" || exit 2
 echo "== coqc version =="

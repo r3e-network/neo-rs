@@ -157,5 +157,4 @@ cp -al "$SOURCE/mainnet"   "$CHAIN_DB"     2>/dev/null || cp -a "$SOURCE/mainnet
 cp -al "$SOURCE/StateRoot" "$STATEROOT_DB" 2>/dev/null || cp -a "$SOURCE/StateRoot" "$STATEROOT_DB"
 
 echo "restore complete. chain & state DB are now at height ~${SOURCE_HEIGHT}."
-echo "Run print_height to confirm:"
-echo "  cargo run -p neo-core --example print_height --release -- $CHAIN_DB"
+echo "Confirm the height with tooling for the original checkpoint format before starting the node."

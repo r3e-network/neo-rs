@@ -3,8 +3,7 @@
 # Runs 4 checks: correct protocol (expect PASS) and a deliberately buggy variant
 # (expect a counterexample proving each invariant is non-vacuous).
 set -u
-export PATH="/c/Program Files/Eclipse Adoptium/jre-21.0.12.101-hotspot/bin:$PATH"
-APALACHE="$(cd "$(dirname "$0")/../.." && pwd)/.tools/apalache-0.62.2/bin/apalache-mc"
+APALACHE="${APALACHE:-$(cd "$(dirname "$0")/../.." && pwd)/.tools/apalache-0.62.2/bin/apalache-mc}"
 MODEL_DIR="$(cd "$(dirname "$0")/../../formal/consensus/model" && pwd)"
 cd "$MODEL_DIR" || exit 2
 

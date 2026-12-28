@@ -3,7 +3,7 @@
 # and the boundary (unsafe) config, and report a machine-readable verdict.
 set -u
 
-JAVA="${JAVA:-/c/Program Files/Eclipse Adoptium/jre-21.0.12.101-hotspot/bin/java.exe}"
+JAVA="${JAVA:-java}"
 JAR="${JAR:-$(cd "$(dirname "$0")/../.." && pwd)/.tools/tla2tools.jar}"
 MODEL_DIR="$(cd "$(dirname "$0")/../../formal/consensus/model" && pwd)"
 
