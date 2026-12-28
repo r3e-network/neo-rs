@@ -1,0 +1,375 @@
+//! Exercise signed NCSP through the production CLI, including external
+//! StateRoot witnesses from a different node on the same private chain.
+use super::{Gateway, Network, member, transfer};
+use crate::{ChildNode, election, isolated_command};
+use anyhow::{Context, Result, ensure};
+use neo_cryptography::{Base64, Hex};
+use neo_execution::{GasToken, NativeContract, Role};
+use neo_primitives::UInt160;
+use neo_protocol::{contract_scripts::get_bft_address, payloads::Transaction};
+use neo_system::snapshot_history::SnapshotHistory;
+use neo_wallets::KeyPair;
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::Read,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tokio::time::{sleep, timeout};
+
+#[path = "indexed/nft.rs"]
+mod nft;
+
+struct Confirmed {
+    hash: String,
+    raw: String,
+    height: u64,
+}
+
+async fn confirm(net: &Network, tx: &Transaction) -> Result<Confirmed> {
+    let (hash, raw) = transfer::wire(tx)?;
+    Ok(Confirmed {
+        hash,
+        raw,
+        height: election::confirm(net, tx).await?,
+    })
+}
+
+struct Transfers {
+    payer: UInt160,
+    recipient: UInt160,
+    asset: UInt160,
+    payment: Confirmed,
+    minted: Confirmed,
+    sent: Confirmed,
+}
+
+async fn rpc(api: &Gateway<'_>, method: &str, params: Value) -> Result<Value> {
+    // Three independent stores reuse one port across clean process restarts.
+    api.call(api.rpc(method, params).header("Connection", "close"))
+        .await
+        .with_context(|| method.to_owned())
+}
+
+impl Transfers {
+    async fn receipts(&self, api: &Gateway<'_>) -> Result<Value> {
+        let mut logs = Vec::new();
+        let gas = GasToken::new().hash();
+        for (tx, asset) in [
+            (&self.payment, gas),
+            (&self.minted, self.asset),
+            (&self.sent, self.asset),
+        ] {
+            let log = rpc(api, "getapplicationlog", json!([tx.hash])).await?;
+            assert_eq!(log["txid"], tx.hash);
+            let exec = &log["executions"][0];
+            assert_eq!(exec["vmstate"], "HALT");
+            ensure!(
+                exec["notifications"]
+                    .as_array()
+                    .context("missing events")?
+                    .iter()
+                    .any(|e| e["eventname"] == "Transfer" && e["contract"] == asset.to_string())
+            );
+            logs.push(log);
+        }
+        let owner = self.recipient.to_string();
+        let nft = rpc(api, "getnep11balances", json!([owner])).await?;
+        let token = &nft["balance"][0]["tokens"][0];
+        assert_eq!(nft["balance"][0]["assethash"], self.asset.to_string());
+        assert_eq!(token["tokenid"], Hex::encode(nft::ID));
+        assert_eq!(token["amount"], "1");
+        assert_eq!(token["lastupdatedblock"], self.sent.height);
+        let former = self.payer.to_string();
+        let old = rpc(api, "getnep11balances", json!([former])).await?;
+        assert_eq!(old["balance"], json!([]));
+        let balances = rpc(api, "getnep17balances", json!([owner])).await?;
+        assert_eq!(balances["balance"][0]["assethash"], gas.to_string());
+        assert_eq!(balances["balance"][0]["amount"], "12345");
+        assert_eq!(
+            balances["balance"][0]["lastupdatedblock"],
+            self.payment.height
+        );
+        let mut history = Vec::new();
+        for (method, account, tx, asset, amount) in [
+            ("getnep17transfers", &owner, &self.payment, gas, "12345"),
+            ("getnep11transfers", &former, &self.minted, self.asset, "1"),
+            ("getnep11transfers", &owner, &self.sent, self.asset, "1"),
+        ] {
+            let result = rpc(api, method, json!([account])).await?;
+            let row = &result["received"][0];
+            assert_eq!(row["txhash"], tx.hash);
+            assert_eq!(row["blockindex"], tx.height);
+            assert_eq!(row["assethash"], asset.to_string());
+            assert_eq!(row["amount"], amount);
+            if asset == self.asset {
+                assert_eq!(row["tokenid"], Hex::encode(nft::ID));
+                if account == &former {
+                    assert_eq!(result["sent"][0]["txhash"], self.sent.hash);
+                }
+            }
+            history.push(result);
+        }
+        Ok(json!([logs, nft, balances, history]))
+    }
+
+    async fn proofs(&self, api: &Gateway<'_>) -> Result<Value> {
+        let contract = self.asset.to_string();
+        let info = rpc(api, "getcontractstate", json!([contract])).await?;
+        let id = i32::try_from(info["id"].as_i64().context("NFT contract id")?)?;
+        let mut storage_key = vec![0x70];
+        storage_key.extend(id.to_le_bytes());
+        storage_key.extend(nft::ID);
+        let reads = rpc(api, "getblockstatereads", json!([self.sent.height])).await?;
+        assert_eq!(reads["block_index"], self.sent.height);
+        let original = json!({
+            "key": Base64::encode(storage_key),
+            "value": Base64::encode(self.payer.to_bytes())
+        });
+        ensure!(
+            reads["reads"]
+                .as_array()
+                .context("missing read set")?
+                .contains(&original),
+            "the transfer did not retain its first read of the NFT owner"
+        );
+        let mut roots = Vec::new();
+        for (height, owner) in [
+            (self.minted.height, self.payer),
+            (self.sent.height, self.recipient),
+        ] {
+            let root = rpc(api, "getstateroot", json!([height])).await?;
+            assert_eq!(root["index"], height);
+            let hash = &root["roothash"];
+            let params = json!([hash, contract, Base64::encode(nft::ID)]);
+            let proof = rpc(api, "getproof", params.clone()).await?;
+            let verified = rpc(api, "verifyproof", json!([hash, proof])).await?;
+            assert_eq!(verified, Base64::encode(owner.to_bytes()));
+            assert_eq!(rpc(api, "getstate", params).await?, verified);
+            roots.push(hash.clone());
+        }
+        assert_ne!(roots[0], roots[1]);
+        Ok(json!([reads, roots]))
+    }
+}
+
+async fn maintenance(cmd: Command, action: &str) -> Result<Vec<u8>> {
+    let mut command = tokio::process::Command::from(cmd);
+    let child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let output = timeout(Duration::from_secs(90), child.wait_with_output())
+        .await
+        .with_context(|| format!("timed out during {action}"))??;
+    ensure!(
+        output.status.success(),
+        "{action} failed with {}",
+        output.status
+    );
+    Ok(output.stdout)
+}
+
+// The chain continues while the source shuts down. Wait for a witness at
+// the exported height itself, even if later roots are already signed.
+async fn signed_anchor(net: &Network, package: &Path) -> Result<SnapshotHistory> {
+    let mut file = File::open(package)?;
+    let mut header = [0; 44];
+    file.read_exact(&mut header)?;
+    ensure!(&header[..5] == b"NCSP\x04", "expected an indexed NCSP v4");
+    let len = u32::from_le_bytes(header[8..12].try_into()?);
+    ensure!((1..=16 * 1024).contains(&len));
+    let mut manifest = vec![0; len as usize];
+    file.read_exact(&mut manifest)?;
+    let mut manifest: Value = serde_json::from_slice(&manifest)?;
+    let history: SnapshotHistory = serde_json::from_value(manifest["history"].take())?;
+    let h = history.height;
+    ensure!(
+        history.network == net.magic && history.full_state && history.compact_through.is_none()
+    );
+    assert_eq!(
+        net.rpc(1, "getblockhash", json!([h])).await?,
+        history.block_hash
+    );
+    timeout(Duration::from_secs(45), async {
+        loop {
+            let root = net.rpc(1, "getstateroot", json!([h])).await?;
+            assert_eq!(root["index"], h);
+            assert_eq!(root["roothash"], history.state_root);
+            if let Some(witness) = root["witnesses"].get(0) {
+                let invocation = witness["invocation"]
+                    .as_str()
+                    .context("missing state vote")?;
+                ensure!(Base64::decode(invocation)?.len() == 66);
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("state validator did not sign exported height {h}"))??;
+    Ok(history)
+}
+
+async fn offline_start(
+    api: &Gateway<'_>,
+    profile: &str,
+    role: &str,
+    slot: u16,
+    tip: &SnapshotHistory,
+) -> Result<ChildNode> {
+    let mut node = member::launch_at(api.net, role, None, profile, slot)?;
+    // member::state_at intentionally requires peers. The network is stopped
+    // here to rule out filling any missing rows by replaying from a peer.
+    timeout(Duration::from_secs(60), async {
+        loop {
+            ensure!(
+                node.0
+                    .as_mut()
+                    .context("missing child")?
+                    .try_wait()?
+                    .is_none(),
+                "{role} stopped"
+            );
+            match api
+                .rpc("getblockcount", json!([]))
+                .header("Connection", "close")
+                .basic_auth("custody", Some(api.password.as_str()))
+                .send()
+                .await
+            {
+                Err(e) if e.is_connect() => sleep(Duration::from_millis(200)).await,
+                reply => {
+                    let count: Value = reply?.error_for_status()?.json().await?;
+                    assert_eq!(count["result"], u64::from(tip.height) + 1);
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        }
+    })
+    .await
+    .context("restored RPC did not start")??;
+    assert_eq!(
+        rpc(api, "getblockhash", json!([tip.height])).await?,
+        tip.block_hash
+    );
+    let root = rpc(api, "getstateroot", json!([tip.height])).await?;
+    assert_eq!(root["roothash"], tip.state_root);
+    ensure!(
+        root["witnesses"].get(0).is_some(),
+        "restored tip lost its signed root"
+    );
+    Ok(node)
+}
+
+#[tokio::test]
+#[ignore = "signed private archive, full-state and pruned NCSP restores with no backfill peers"]
+async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
+    let mut net = Network::init(1)?;
+    net.start().await?;
+    net.ready(1, 0).await?;
+    let mut producer = std::mem::take(&mut net.owner);
+    let api = Gateway::new(&net);
+    let exchange = api.profile();
+    let mut archive = exchange.clone();
+    archive.push_str("\n[state_reads]\nenabled=true\npersist=true\nmax_cached_blocks=1\n");
+    let mut source = member::launch(&net, "archive", None, &archive)?;
+    member::state(&net, "running", 1).await?;
+    let identity = KeyPair::generate()?;
+    let cfg = election::signing_role(&net, &identity, "state_root", 1);
+    let mut voter = member::launch_at(&net, "state-validator", Some(&identity), &cfg, 1)?;
+    member::state_at(&net, "waiting_for_designation", 1, 1).await?;
+    let assigned = election::designate(&net, Role::StateValidator, &identity, 30).await?;
+    member::state_at(&net, "running", assigned + 1, 1).await?;
+    let txs = nft::issue(&net).await?;
+    member::state(&net, "running", txs.sent.height + 1).await?;
+    let receipts = txs.receipts(&api).await?;
+    let proofs = txs.proofs(&api).await?;
+    source.shutdown()?;
+
+    let package = net.root.path().join("archive.ncsp");
+    let mut export = member::command_at(&net, "archive", None, &archive, 0)?;
+    export
+        .arg("--export-ncsp")
+        .arg(&package)
+        .arg("--export-ncsp-indexes");
+    maintenance(export, "indexed export").await?;
+    let history = signed_anchor(&net, &package).await?;
+    ensure!(u64::from(history.height) > txs.sent.height);
+    let signing = |args: &[&str]| {
+        let mut cmd = isolated_command();
+        cmd.current_dir(net.root.path()).arg("ncsp").args(args);
+        cmd
+    };
+    maintenance(
+        signing(&["keygen", "--out", "signing.key"]),
+        "operator key generation",
+    )
+    .await?;
+    maintenance(
+        signing(&["sign", "--key", "signing.key", "--package", "archive.ncsp"]),
+        "operator signature",
+    )
+    .await?;
+    let public = String::from_utf8(
+        maintenance(
+            signing(&["pubkey", "--key", "signing.key"]),
+            "operator public key",
+        )
+        .await?,
+    )?;
+    for (role, profile, slot) in [("archive", &archive, 2), ("exchange", &exchange, 0)] {
+        let mut import = member::command_at(&net, role, None, profile, slot)?;
+        import
+            .arg("--import-ncsp")
+            .arg(&package)
+            .args(["--trust-ncsp-indexes", "--import-only"])
+            .env("NEO_NCSP_ML_DSA_PUBKEY", public.trim())
+            .env(
+                "NEO_NCSP_STATE_ROOT_RPC",
+                format!("http://127.0.0.1:{}/", net.base + 11),
+            )
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        maintenance(import, role).await?;
+    }
+    voter.shutdown()?;
+    producer.shutdown()?;
+
+    for _ in 0..2 {
+        let mut restored = offline_start(&api, &archive, "archive", 2, &history).await?;
+        assert_eq!(txs.receipts(&api).await?, receipts);
+        assert_eq!(txs.proofs(&api).await?, proofs);
+        restored.shutdown()?;
+    }
+    let mut gateway = offline_start(&api, &exchange, "exchange", 0, &history).await?;
+    assert_eq!(txs.receipts(&api).await?, receipts);
+    // Pruning old MPT nodes must not turn a full archive's ledger into
+    // compact history. Check the actual signed bytes independently.
+    for tx in [&txs.payment, &txs.minted, &txs.sent] {
+        let status = api
+            .call(api.get(&format!("transactions/{}/status", tx.hash)))
+            .await?;
+        assert_eq!(status["status"], "confirmed");
+        assert_eq!(status["txid"], tx.hash);
+        assert_eq!(status["blockindex"], tx.height);
+        assert_eq!(status["vmstate"], "HALT");
+        assert_eq!(status["transaction_available"], true);
+        assert_eq!(status["compact_history"], false);
+        assert_eq!(
+            status.get("witnesses_may_be_incomplete"),
+            Some(&Value::Null)
+        );
+        let raw = rpc(&api, "getrawtransaction", json!([tx.hash, false])).await?;
+        ensure!(
+            raw == tx.raw,
+            "signed transaction changed at height {}",
+            tx.height
+        );
+    }
+    gateway.shutdown()
+}

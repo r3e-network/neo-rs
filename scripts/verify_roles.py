@@ -25,6 +25,7 @@ GROUPS = {
     "operations": (
         "exchange::events::webhook_delivery_without_websocket",
         "exchange::external_transfer_survives_gateway_restart",
+        "exchange::indexed::signed_archive_snapshot_restores_history_and_proofs",
         "exchange::pending_withdrawal_rebroadcasts_after_restart",
         "operator::local_review",
         "signing::manual_approval",

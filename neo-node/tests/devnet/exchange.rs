@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 mod agent_checks;
 #[path = "exchange/events.rs"]
 mod events;
+#[path = "exchange/indexed.rs"]
+mod indexed;
 
 struct Gateway<'a> {
     net: &'a Network,
