@@ -436,7 +436,7 @@ fn preflight_validate_before_wipe(
     }
     if !cfg!(test) && !package_witness_verified && !external_witness_verified {
         bail!(
-            "NCSP v3 import requires a verified committee StateRoot witness at height {}",
+            "NCSP v3 import requires a verified StateValidator witness at height {}",
             manifest.cutoff_height
         );
     }

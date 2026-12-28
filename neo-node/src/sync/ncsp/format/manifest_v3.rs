@@ -30,7 +30,7 @@ pub(crate) struct CutoffManifest {
 ///   against the verified cutoff state root), and
 /// - Section 7: optional full replayable blocks `cutoff_height + 1 ..= tip_height`
 ///   authenticated end-to-end by hash chain, Merkle roots, and local execution
-///   terminating at the committee-signed `tip_state_root` and BFT-signed `tip_header`.
+///   terminating at the state-validator-signed `tip_state_root` and BFT-signed `tip_header`.
 ///   When `cutoff_height == tip_height` (`tail_block_count == 0`), the package
 ///   represents a pure state-first `NCSP v3` snapshot.
 #[derive(Debug, Clone)]

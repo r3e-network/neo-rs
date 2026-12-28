@@ -195,9 +195,22 @@ pub(crate) fn parse_state_root_result(
         .and_then(Value::as_str)
         .context("getstateroot result has no roothash")?;
     let root_hash = UInt256::parse(root).map_err(|e| anyhow::anyhow!("invalid roothash: {e}"))?;
-    let witness = match result.get("witnesses").and_then(Value::as_array) {
-        Some(items) if !items.is_empty() => Some(parse_witness(&items[0])?),
-        _ => None,
+    // Reconstructing a witness against the current version must never
+    // silently reinterpret a different wire version.
+    let current = neo_system::state_service::StateRoot::new_current(height, root_hash);
+    if let Some(version) = result.get("version")
+        && version.as_u64() != Some(u64::from(current.version))
+    {
+        bail!("unsupported getstateroot version at height {height}");
+    }
+    let witness = match result.get("witnesses") {
+        None => None,
+        Some(Value::Array(items)) => match items.as_slice() {
+            [] => None,
+            [one] => Some(parse_witness(one)?),
+            _ => bail!("getstateroot must contain at most one witness at height {height}"),
+        },
+        Some(_) => bail!("getstateroot witnesses must be an array at height {height}"),
     };
     Ok((root_hash, witness))
 }
@@ -302,6 +315,29 @@ mod tests {
             let err = check(&[signed.clone(), other]).unwrap_err();
             assert!(err.to_string().contains("height 17"));
         }
+    }
+
+    #[test]
+    fn malformed_witness_sets_cannot_look_like_unsigned_roots() {
+        let root = UInt256::from([7; 32]);
+        let witness = json!({"invocation":"AQ==","verification":"Ag=="});
+        let mut payload = json!({"result":{
+            "index":42,"version":0,"roothash":root.to_string(),"witnesses":[witness.clone()]
+        }});
+        let parsed = parse_state_root_result(&payload, 42).unwrap();
+        assert!(parsed.1.is_some());
+        for bad in [
+            json!({}),
+            json!(null),
+            json!([witness.clone(), witness]),
+            json!([{}]),
+        ] {
+            payload["result"]["witnesses"] = bad;
+            assert!(parse_state_root_result(&payload, 42).is_err());
+        }
+        payload["result"]["witnesses"] = json!([]);
+        payload["result"]["version"] = json!(1);
+        assert!(parse_state_root_result(&payload, 42).is_err());
     }
 
     #[test]

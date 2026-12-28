@@ -1,4 +1,4 @@
-//! Tip header and committee `StateRoot` witness verification for `NCSP v3`.
+//! Tip header and StateValidator witness verification for NCSP.
 
 use super::format::EpochRootAnchor;
 use anyhow::{Result, bail};
@@ -14,7 +14,7 @@ use neo_protocol::payloads::{Header, Witness};
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::state_service::StateRoot;
 
-/// Verifies the tip state-root committee witness carried in the package or
+/// Verifies the tip StateValidator witness carried in the package or
 /// returned by an external anchor RPC against `snapshot`.
 ///
 /// When a witness is present, both production and test imports run
@@ -36,7 +36,7 @@ pub(crate) fn verify_tip_state_root_witness_with_snapshot(
     state_root.witness = Some(witness.clone());
     if !state_root.verify(settings, snapshot) {
         bail!(
-            "NCSP v3 StateRoot witness verification failed at height {}",
+            "NCSP StateRoot witness verification failed at height {}",
             anchor.height
         );
     }

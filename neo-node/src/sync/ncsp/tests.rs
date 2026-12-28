@@ -569,7 +569,7 @@ async fn ncsp_v3_single_store_roundtrip_keeps_traceable_ledger_and_rejects_tampe
             },
             &settings,
         )
-        .expect("imported committee state-root witness");
+        .expect("imported StateValidator witness");
         let mut bad = expected_root_record.witness.clone().expect("witness");
         let mut inv = bad.invocation_script().to_vec();
         if let Some(byte) = inv.first_mut() {

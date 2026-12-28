@@ -423,7 +423,7 @@ pub(crate) fn index_snapshot_chunk_objects(
 }
 
 /// Downloads a zero-trust state snapshot bundle from a NeoFS container anchored
-/// to a committee-signed `(trusted_root_index, trusted_root_hash)` and commits
+/// to a state-validator-signed `(trusted_root_index, trusted_root_hash)` and commits
 /// every verified range chunk into `store` (zero P2P protocol modifications).
 #[cfg(any(feature = "full", feature = "mdbx"))]
 pub(crate) async fn run_neofs_state_snapshot_sync(

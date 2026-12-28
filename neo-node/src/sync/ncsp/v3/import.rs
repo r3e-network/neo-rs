@@ -1,7 +1,7 @@
 //! `NCSP v3` 4-phase zero-trust verifiable stateful fast-sync importer.
 //!
 //! Phase 1 — Cryptographic Cutoff State Bootstrap:
-//!   Validates `ML-DSA-65` package signature, cutoff committee `StateRoot`
+//!   Validates `ML-DSA-65` package signature, cutoff StateValidator `StateRoot`
 //!   witness & `cutoff_header` BFT witness, writes cutoff plain state, rebuilds
 //!   the MPT in parallel, asserts `rebuilt_root == manifest.cutoff_state_root`,
 //!   stages cutoff ledger anchors, and bootstraps native NEO/GAS balances.
@@ -20,7 +20,7 @@
 //!
 //! Phase 4 — Final Tip Cryptographic Seal:
 //!   Asserts locally-executed `StateRoot(tip_height) == manifest.tip_state_root.root_hash`,
-//!   verifies the tip committee `StateRoot` witness & `tip_header` BFT witness,
+//!   verifies the tip StateValidator `StateRoot` witness & `tip_header` BFT witness,
 //!   persists the validated tip `StateRoot` witness, and durably flushes all stores.
 
 use super::frame_reader::for_each_frame;
@@ -163,7 +163,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     let external_tip_anchors =
         fetch_matching_anchors(&manifest.tip_state_root, manifest.tip_header.hash())?;
     // An offline export may have a computed cutoff root but no stored
-    // committee witness. A distinct tip witness cannot authenticate it.
+    // StateValidator witness. A distinct tip witness cannot authenticate it.
     let cutoff_evidence;
     let cutoff_external_anchors = if manifest.cutoff_height == manifest.tip_height {
         external_tip_anchors.as_slice()
@@ -296,7 +296,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             && external_tip_anchors.iter().all(|a| a.witness.is_none())
         {
             bail!(
-                "NCSP v3 import requires a verified committee StateRoot witness at tip height {}",
+                "NCSP v3 import requires a verified StateValidator witness at tip height {}",
                 manifest.tip_height
             );
         }
@@ -504,7 +504,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         }
         if !cfg!(test) && !tip_witness_verified && !external_tip_witness_verified {
             bail!(
-                "NCSP v3 import requires a verified committee StateRoot witness at tip height {}",
+                "NCSP v3 import requires a verified StateValidator witness at tip height {}",
                 manifest.tip_height
             );
         }

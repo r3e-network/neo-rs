@@ -2,7 +2,7 @@
 //! separate signed history import path.
 //!
 //! The v3 format combines:
-//! - **Section 1**: `NcspV3Manifest` with cutoff and tip headers, committee-signed
+//! - **Section 1**: `NcspV3Manifest` with cutoff and tip headers, state-validator-signed
 //!   `StateRoot` anchors, traceable ledger anchor bounds, and record counts;
 //! - **Section 4**: Prefix-delta + Zstd frames of live plain contract state at
 //!   `cutoff_height` (verified by rebuilding the MPT in parallel and asserting
