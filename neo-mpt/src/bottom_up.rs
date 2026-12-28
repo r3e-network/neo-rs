@@ -492,6 +492,13 @@ where
     })
 }
 
+#[cfg_attr(
+    not(feature = "parallel"),
+    expect(
+        clippy::only_used_in_recursion,
+        reason = "only parallel branches consume the split budget and collect child chunks"
+    )
+)]
 fn build_path_node(
     nibbles: &[u8],
     items: &[PreparedEntry<'_>],

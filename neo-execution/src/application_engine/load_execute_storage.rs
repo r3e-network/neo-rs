@@ -70,6 +70,7 @@ impl ApplicationEngine {
     /// Resolves a deployed contract from the global `ContractMetadataCache` first,
     /// avoiding repeated NEF CRC32 verification and manifest deserialization on
     /// custom-contract witness verification.
+    #[cfg(feature = "ledger")]
     pub(crate) fn resolve_deployed_contract_cached(
         &mut self,
         snapshot: &PersistenceDataCache,
