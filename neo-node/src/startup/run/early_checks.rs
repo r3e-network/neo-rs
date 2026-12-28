@@ -43,7 +43,7 @@ pub(super) fn handle_early_cli_checks(
 
     if cli.check_storage {
         check_storage_access(backend_name, storage_path, read_only_storage)?;
-        info!(target: "neo", "storage backend validated; exiting due to --check-storage");
+        info!(target: "neo", "storage access checks complete; exiting due to --check-storage");
         return Ok(true);
     }
 

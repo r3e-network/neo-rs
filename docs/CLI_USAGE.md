@@ -178,6 +178,9 @@ Notes:
 - If `--tee*` flags are missing from `neo-node --help`, rebuild with `--features tee` or `--features tee-sgx`.
 - For full SGX runtime validation (peer connectivity, sync progression, repeated RPC checks, TEE wallet export denial), use:
   `scripts/validate-tee-sgx-runtime.sh --iterations 100 --require-block-progress`.
+  The script is in the source checkout. Use separate test storage and SGX
+  evidence. For an authenticated test RPC set both `NEO_RPC_USER` and
+  `NEO_RPC_PASS` in the test environment.
 - If default ports are already used by another local process, run validator with explicit overrides:
   `--listen-port <p2p_port> --rpc-port <rpc_port> --rpc-url http://127.0.0.1:<rpc_port>`.
 - If DCAP returns non-terminal QV status (for example `0xA008`), strict mode fails closed by default; use `--allow-non-terminal-qv` only as an explicit operator override.
@@ -242,7 +245,9 @@ Key options:
 
 Ordinary `.acc` imports need persistent storage for checkpointing. Use
 `--import-acc blocks.acc --backend mdbx --storage ./chain` with the intended
-network. Add `--check-config` to check the configuration before replay.
+network. A ZIP with one `.acc` entry can be passed directly. The importer
+streams it without creating an extracted copy. Use `--check-config` to
+check the configuration before replay.
 A storage path alone does not change a `memory` backend. Packages identified
 as NCSP by extension or header follow the NCSP import path. A successful
 configuration check does not verify the package contents.

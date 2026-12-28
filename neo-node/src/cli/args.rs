@@ -575,7 +575,7 @@ pub(crate) struct NodeCli {
     #[arg(long, help_heading = "Sync & Maintenance")]
     pub check_config: bool,
 
-    /// Validate storage backend connectivity and exit without starting the node.
+    /// Check storage directory access without opening the database, then exit.
     #[arg(long, help_heading = "Sync & Maintenance")]
     pub check_storage: bool,
 
@@ -583,11 +583,11 @@ pub(crate) struct NodeCli {
     #[arg(long, help_heading = "Sync & Maintenance")]
     pub check_all: bool,
 
-    /// Import blocks from a Neo `.acc` file before starting networking.
+    /// Import blocks from a Neo `.acc` file or ZIP archive before networking.
     ///
     /// Standard .acc checkpoints require persistent storage (--backend mdbx --storage DIR).
     /// NCSP packages detected by extension or header use their own import path.
-    /// If you have a `.zip` package, unzip it first and pass the inner `.acc` path.
+    /// A ZIP is streamed directly. Use one `.acc` entry per archive.
     #[arg(
         long,
         value_name = "PATH",
