@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parents[2]
 BASH = shutil.which("bash")
 if os.name == "nt" and shutil.which("git"):
     BASH = str(Path(shutil.which("git")).parents[1] / "bin/bash.exe")
-POWERSHELL = shutil.which("pwsh") or shutil.which("powershell.exe")
+# WSL can expose the Windows executable, which cannot use this Linux fixture's
+# paths or isolated environment. On Windows, which applies PATHEXT itself.
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 TOOLS = ("neo-node", "neo-anvil", "neo-validator")
 
 
