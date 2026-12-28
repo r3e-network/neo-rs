@@ -166,7 +166,7 @@ fn normalize_upgrade_paths(
     Ok(())
 }
 
-fn ncsp_stage_accepts_parent_arg(id: &str) -> bool {
+fn ncsp_accepts_parent_arg(id: &str, stage: bool) -> bool {
     matches!(
         id,
         "role"
@@ -176,11 +176,9 @@ fn ncsp_stage_accepts_parent_arg(id: &str) -> bool {
             | "trusted_state_root"
             | "state_root_full_state"
             | "backend"
-            | "storage"
             | "trust_ncsp_indexes"
-            | "ncsp_package_sha256"
             | "ncsp_policy"
-    )
+    ) || (stage && matches!(id, "storage" | "ncsp_package_sha256"))
 }
 
 /// Only explicitly supplied targets belong to the offline receiver. In
@@ -197,9 +195,17 @@ fn normalize_ncsp_target(
         id: &str,
         field: &mut Option<T>,
     ) -> clap::error::Result<()> {
+        inherit_with(args, id, field, T::eq)
+    }
+    fn inherit_with<T: Send + Sync + Clone + 'static>(
+        args: &clap::ArgMatches,
+        id: &str,
+        field: &mut Option<T>,
+        same: impl FnOnce(&T, &T) -> bool,
+    ) -> clap::error::Result<()> {
         if args.value_source(id) == Some(CommandLine) {
             let value = args.get_one::<T>(id).expect("explicit target value");
-            if field.as_ref().is_some_and(|v| v != value) {
+            if field.as_ref().is_some_and(|v| !same(v, value)) {
                 return Err(clap::Error::raw(
                     clap::error::ErrorKind::ArgumentConflict,
                     format!(
@@ -212,44 +218,71 @@ fn normalize_ncsp_target(
         }
         Ok(())
     }
-    let (_, leaf) = ncsp.subcommand().expect("parsed ncsp action");
-    let target = match action {
-        super::NcspCommand::Inspect { target, .. } => target.as_mut(),
+    let (name, leaf) = ncsp.subcommand().expect("parsed ncsp action");
+    let (target, write_policy) = match action {
+        super::NcspCommand::Inspect { target, pins, .. } => {
+            (target.as_mut(), pins.write_checkpoint_policy.is_some())
+        }
         super::NcspCommand::Stage(stage) => {
-            // Staging writes before normal node startup. Never silently turn a
-            // check, export or unrelated command-line option into a restore.
-            for arg in command.get_arguments() {
-                let id = arg.get_id().as_str();
-                if !ncsp_stage_accepts_parent_arg(id)
-                    && [root, ncsp, leaf].into_iter().any(|args| {
-                        args.try_contains_id(id).unwrap_or(false)
-                            && args.value_source(id) == Some(CommandLine)
-                    })
-                {
-                    let flag = arg.get_long().unwrap_or(id);
-                    return Err(clap::Error::raw(
-                        clap::error::ErrorKind::ArgumentConflict,
-                        format!("--{flag} cannot be combined with ncsp stage\n"),
-                    ));
-                }
-            }
             inherit(root, "storage", &mut stage.storage)?;
             inherit(root, "ncsp_package_sha256", &mut stage.ncsp_package_sha256)?;
-            inherit(root, "ncsp_policy", &mut stage.ncsp_policy)?;
-            stage.trust_ncsp_indexes |=
-                root.value_source("trust_ncsp_indexes") == Some(CommandLine);
-            &mut stage.target
+            (&mut stage.target, false)
         }
         _ => return Ok(()),
     };
+    // Both commands can write before startup. Never silently turn a node
+    // check or unrelated option into a restore or an inspection artifact.
+    for arg in command.get_arguments() {
+        let id = arg.get_id().as_str();
+        if !ncsp_accepts_parent_arg(id, name == "stage")
+            && [root, ncsp, leaf].into_iter().any(|args| {
+                args.try_contains_id(id).unwrap_or(false)
+                    && args.value_source(id) == Some(CommandLine)
+            })
+        {
+            let flag = arg.get_long().unwrap_or(id);
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("--{flag} cannot be combined with ncsp {name}\n"),
+            ));
+        }
+    }
     inherit(leaf, "role", &mut target.role)?;
     inherit(ncsp, "role", &mut target.role)?;
     inherit(root, "role", &mut target.role)?;
     inherit(root, "config", &mut target.config)?;
-    inherit(root, "network", &mut target.network)?;
+    inherit_with(root, "network", &mut target.network, |a, b| {
+        let magic = |name: &str| {
+            crate::config::NodeConfig::built_in_profile(name)
+                .ok()
+                .and_then(|profile| profile.network.network_magic)
+        };
+        matches!((magic(a), magic(b)), (Some(x), Some(y)) if x == y)
+    })?;
     inherit(root, "network_magic", &mut target.network_magic)?;
     inherit(root, "backend", &mut target.backend)?;
-    inherit(root, "trusted_state_root", &mut target.trusted_state_root)?;
+    inherit_with(
+        root,
+        "trusted_state_root",
+        &mut target.trusted_state_root,
+        |a, b| crate::sync::ncsp::resolve_trusted_state_root(Some(a), Some(b)).is_ok(),
+    )?;
+    inherit(root, "ncsp_policy", &mut target.ncsp_policy)?;
+    target.trust_ncsp_indexes |= root.value_source("trust_ncsp_indexes") == Some(CommandLine);
+    if write_policy {
+        if target.ncsp_policy.is_some() {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--write-checkpoint-policy cannot be combined with --ncsp-policy. Generate a separate policy without modifying the existing policy or SP1 requirements\n",
+            ));
+        }
+        if target.trusted_state_root.is_none() {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "--write-checkpoint-policy requires an explicit --trusted-state-root\n",
+            ));
+        }
+    }
     if root.value_source("state_root_full_state") == Some(CommandLine) {
         target.state_root_full_state = true;
     }
@@ -401,15 +434,15 @@ impl NodeCli {
             .cloned()
             .map(|arg| arg.hide(true))
             .collect::<Vec<_>>();
-        // Keep the explicit role visible on stage, with no environment
+        // Keep the explicit role visible on inspect and stage, with no environment
         // default. Accept the other globals only to diagnose conflicts.
-        let stage_options = command
+        let receiver_options = command
             .get_arguments()
             .filter(|arg| arg.is_global_set())
             .chain(inherited.iter())
             .cloned()
             .map(|arg| {
-                let hidden = !ncsp_stage_accepts_parent_arg(arg.get_id().as_str());
+                let hidden = !ncsp_accepts_parent_arg(arg.get_id().as_str(), false);
                 arg.env(None::<&'static str>).global(false).hide(hidden)
             })
             .collect::<Vec<_>>();
@@ -440,8 +473,8 @@ impl NodeCli {
                 let local = || inherited.iter().cloned().map(|a| a.global(false));
                 cmd.args(local())
                     .mut_subcommands(|action| {
-                        if action.get_name() == "stage" {
-                            action.args(stage_options.iter().cloned())
+                        if matches!(action.get_name(), "inspect" | "stage") {
+                            action.args(receiver_options.iter().cloned())
                         } else {
                             action.args(local())
                         }
@@ -555,9 +588,12 @@ impl NodeCli {
         cli.normalize_subcommand();
         if let Some(action) = cli.ncsp_command.as_mut() {
             normalize_ncsp_target(&command, &matches, action)?;
-            if matches!(action, super::NcspCommand::Stage(_)) {
-                // Stage accepts its own explicit pins and already checked all
-                // node options. Its remaining requirements can come from TOML.
+            if matches!(
+                action,
+                super::NcspCommand::Stage(_) | super::NcspCommand::Inspect { .. }
+            ) {
+                // Receiver commands already checked all explicit node options.
+                // Their remaining requirements can come from the receiver TOML.
                 return Ok(cli);
             }
         }
@@ -570,7 +606,7 @@ impl NodeCli {
         {
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
-                "--ncsp-package-sha256 and --ncsp-policy apply only to indexed NCSP imports and node startup\n",
+                "--ncsp-package-sha256 and --ncsp-policy cannot be combined with this operation\n",
             ));
         }
         // Clap checks conflicts within each command. Check both positions
@@ -589,7 +625,7 @@ impl NodeCli {
         {
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
-                "--trust-ncsp-indexes applies only to local imports or fast sync\n",
+                "--trust-ncsp-indexes cannot be combined with this operation\n",
             ));
         }
         if cli.export_ncsp_indexes

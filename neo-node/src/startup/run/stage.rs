@@ -17,15 +17,11 @@ fn resolve(args: &StageArgs) -> Result<NodeConfig> {
     cli::check_ncsp_overrides(
         &node,
         args.ncsp_package_sha256,
-        args.ncsp_policy.as_deref(),
+        None, // load_target already merged the explicit receiver policy.
         args.target.trusted_state_root.as_deref(),
     )?;
     let fast = &mut node.fast_sync;
-    fast.trust_indexes |= args.trust_ncsp_indexes;
     fast.package_sha256 = args.ncsp_package_sha256.or(fast.package_sha256);
-    if let Some(path) = &args.ncsp_policy {
-        fast.ncsp_policy = Some(path.clone());
-    }
     if let Some(root) = &args.target.trusted_state_root {
         fast.trusted_state_root = Some(root.trim().to_owned());
     }

@@ -104,7 +104,7 @@ fn ncsp_policy_is_an_explicit_startup_or_import_option_in_either_position() {
         }
     }
     for other in [
-        &["ncsp", "inspect", "--package", "a.ncsp"][..],
+        &["ncsp", "verify", "--package", "a.ncsp"][..],
         &["devnet"],
         &["--db-stat"],
         &["--export-ncsp", "b.ncsp"],
@@ -182,6 +182,95 @@ fn ncsp_inspect_applies_only_explicit_target_arguments_in_either_position() {
 }
 
 #[test]
+fn ncsp_inspect_and_stage_share_explicit_policy_and_equivalent_targets() {
+    let root = format!("21:0x{}", "ab".repeat(32));
+    let same = format!("21:{}", "AB".repeat(32));
+    let flags = [
+        "--trust-ncsp-indexes",
+        "--ncsp-policy",
+        "approved.json",
+        "--trusted-state-root",
+        &root,
+        "--network",
+        "testnet",
+    ];
+    for action in ["inspect", "stage"] {
+        let base = ["ncsp", action, "--package", "a.ncsp"];
+        for args in [
+            [flags.as_slice(), &base].concat(),
+            [base.as_slice(), &flags].concat(),
+            [
+                flags.as_slice(),
+                &base,
+                &[
+                    "--network",
+                    "TEST",
+                    "--trusted-state-root",
+                    &same,
+                    "--ncsp-policy",
+                    "approved.json",
+                ],
+            ]
+            .concat(),
+        ] {
+            let cli = parse_startup_args(&args).unwrap();
+            let target = match cli.ncsp_command.unwrap() {
+                NcspCommand::Inspect { target, .. } => *target,
+                NcspCommand::Stage(stage) => stage.target,
+                _ => panic!("wrong action"),
+            };
+            assert!(target.trust_ncsp_indexes);
+            assert_eq!(target.ncsp_policy, Some("approved.json".into()));
+            assert_eq!(target.trusted_state_root.as_deref(), Some(root.as_str()));
+        }
+        for other in [
+            ["--ncsp-policy", "different.json"],
+            ["--network", "main"],
+            ["--trusted-state-root", &format!("21:{}", "cd".repeat(32))],
+        ] {
+            let args = [flags.as_slice(), &base, &other].concat();
+            let err = parse_startup_args(&args).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert!(err.to_string().contains(other[0]));
+        }
+        for invalid in [
+            ["--network", "unknown"],
+            ["--trusted-state-root", "invalid"],
+        ] {
+            assert!(parse_startup_args(&[invalid.as_slice(), &base, &invalid].concat()).is_err());
+        }
+    }
+}
+
+#[test]
+fn ncsp_inspect_keeps_deployment_and_file_pins_distinct() {
+    let digest = "ab".repeat(32);
+    let base = ["ncsp", "inspect", "--package", "a.ncsp"];
+    for incompatible in [
+        &["--ncsp-package-sha256", digest.as_str()][..],
+        &["--check-config"],
+        &["--show-role"],
+        &["--import-ncsp", "a.ncsp"],
+        &["--export-ncsp", "other.ncsp"],
+    ] {
+        assert!(parse_startup_args(&[incompatible, &base].concat()).is_err());
+        assert!(parse_startup_args(&[base.as_slice(), incompatible].concat()).is_err());
+    }
+    let args = [
+        base.as_slice(),
+        &["--trust-ncsp-indexes", "--expect-sha256", &digest],
+    ]
+    .concat();
+    let Some(NcspCommand::Inspect { pins, target, .. }) =
+        parse_startup_args(&args).unwrap().ncsp_command
+    else {
+        panic!("expected inspect");
+    };
+    assert!(target.trust_ncsp_indexes);
+    assert_eq!(pins.expect_sha256, Some([0xab; 32]));
+}
+
+#[test]
 fn ncsp_stage_merges_only_matching_explicit_targets() {
     let digest = "aB".repeat(32);
     let root = format!("21:0x{}", "cd".repeat(32));
@@ -219,9 +308,7 @@ fn ncsp_stage_merges_only_matching_explicit_targets() {
         };
         assert_eq!(stage.package, PathBuf::from("a.ncsp"));
         assert_eq!(stage.storage, Some("fresh".into()));
-        assert!(stage.trust_ncsp_indexes);
         assert_eq!(stage.ncsp_package_sha256, Some([0xab; 32]));
-        assert_eq!(stage.ncsp_policy, Some("signed.json".into()));
         assert_eq!(
             stage.target,
             InspectTarget {
@@ -232,6 +319,8 @@ fn ncsp_stage_merges_only_matching_explicit_targets() {
                 backend: Some("mdbx".into()),
                 state_root_full_state: true,
                 trusted_state_root: Some(root.clone()),
+                trust_ncsp_indexes: true,
+                ncsp_policy: Some("signed.json".into()),
             }
         );
     }
@@ -342,9 +431,7 @@ fn ncsp_stage_ignores_environment_targets() {
     };
     assert_eq!(stage.target, InspectTarget::default());
     assert_eq!(stage.storage, None);
-    assert!(!stage.trust_ncsp_indexes);
     assert_eq!(stage.ncsp_package_sha256, None);
-    assert_eq!(stage.ncsp_policy, None);
 }
 
 #[test]
@@ -413,6 +500,17 @@ fn ncsp_checkpoint_policy_output_requires_all_pins_and_excludes_state_outputs() 
         );
     }
     let args = [base.as_slice(), &file, &block, &anchor, &write].concat();
+    parse_startup_args(&[anchor.as_slice(), &base, &file, &block, &write].concat()).unwrap();
+    let policy = ["--ncsp-policy", "previous.json"];
+    for both in [
+        [policy.as_slice(), &args].concat(),
+        [args.as_slice(), &policy].concat(),
+    ] {
+        assert_eq!(
+            parse_startup_args(&both).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
     for other in ["--state-input", "--state-stream"] {
         let both = [args.as_slice(), &[other, "state.bin"]].concat();
         assert_eq!(

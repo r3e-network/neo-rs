@@ -263,7 +263,7 @@ pub(in crate::sync::ncsp) fn inspect(
             "indexed NCSP block hash mismatch"
         );
     }
-    let (mut audit, receiver) = receiver::check(target, &package, pins.expect_sha256)?;
+    let (mut audit, receiver) = receiver::check(target, &package, pins)?;
     if state_input.is_some() {
         audit.digests.capture_state();
     } else if let Some(path) = state_stream {

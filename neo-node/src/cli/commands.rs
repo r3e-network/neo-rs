@@ -5,8 +5,8 @@ use neo_system::snapshot_history::SnapshotIndex;
 use std::path::PathBuf;
 
 pub(super) const NCSP_POLICY_HELP: &str = "Trusted local NCSP v4 JSON policy. Requires \
-    --trust-ncsp-indexes, --ncsp-package-sha256 and --trusted-state-root or their TOML \
-    equivalents. Only pinned_checkpoint can authorize an unsigned state root.";
+    --trust-ncsp-indexes, --trusted-state-root and --ncsp-package-sha256 (use --expect-sha256 \
+    for ncsp inspect) or their TOML equivalents. Only pinned_checkpoint can authorize an unsigned state root.";
 
 /// Optional modern subcommand interface (all legacy top-level flags remain supported).
 #[derive(Subcommand, Debug, Clone)]
@@ -595,7 +595,8 @@ pub(crate) struct InspectPins {
     /// from a trusted full-replay node at the same height.
     #[arg(
         long, value_name = "NEW_PATH",
-        requires_all = ["expect_block_hash", "expect_sha256", "trusted_state_root"],
+        // The CLI also requires an explicit root after merging both positions.
+        requires_all = ["expect_block_hash", "expect_sha256"],
         conflicts_with_all = ["state_stream", "state_input"]
     )]
     pub write_checkpoint_policy: Option<PathBuf>,
@@ -633,6 +634,14 @@ pub(crate) struct InspectTarget {
     /// Check that the checkpoint matches this independently pinned height and root.
     #[arg(long, value_name = "HEIGHT:ROOT")]
     pub trusted_state_root: Option<String>,
+    /// Trust operator-signed indexes for this receiver. Required for a policy or staging.
+    #[arg(long)]
+    pub trust_ncsp_indexes: bool,
+    /// Local NCSP v4 JSON policy. Requires explicit index trust, a trusted state root
+    /// and a file SHA-256 pin from flags or TOML. Inspection uses --expect-sha256
+    /// and checks the policy without running a proof verifier.
+    #[arg(long, value_name = "FILE")]
+    pub ncsp_policy: Option<PathBuf>,
     /// Require historical trie nodes, as with --state-root-full-state at startup.
     #[arg(long)]
     pub state_root_full_state: bool,
@@ -651,14 +660,9 @@ pub(crate) struct StageArgs {
     /// Empty MDBX destination. Specify explicitly or set the storage path in the receiver TOML.
     #[arg(long, value_name = "PATH")]
     pub storage: Option<PathBuf>,
-    /// Trust the operator's signed indexes. Required here or in the receiver TOML.
-    #[arg(long)]
-    pub trust_ncsp_indexes: bool,
     /// Require this exact package SHA-256 (64 hex digits). Required here or in the receiver TOML.
     #[arg(long, value_name = "HEX", value_parser = crate::config::parse_ncsp_package_sha256)]
     pub ncsp_package_sha256: Option<[u8; 32]>,
-    #[arg(long, value_name = "FILE", help = NCSP_POLICY_HELP)]
-    pub ncsp_policy: Option<PathBuf>,
 }
 
 /// NCSP commands (`neo-node ncsp <ACTION>`).

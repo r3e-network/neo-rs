@@ -1,7 +1,7 @@
 //! Apply the same package requirements as a receiving node, without opening
 //! its stores, provisioning a wallet, fetching anchors or starting services.
 use super::{Audit, Package};
-use crate::cli::InspectTarget;
+use crate::cli::{InspectPins, InspectTarget};
 use crate::config::{NodeConfig, NodeRole, StorageBackend};
 use crate::sync::ncsp::indexed::{Requirements, policy::Policy};
 use crate::sync::ncsp::resolve_trusted_state_root;
@@ -71,18 +71,36 @@ pub(crate) fn load_target(target: &InspectTarget) -> Result<NodeConfig> {
     if let Some(backend) = &target.backend {
         config.storage.backend = Some(backend.clone());
     }
+    // Apply explicit receiver options before either caller validates the
+    // policy. A file digest alone never grants trust in its indexes.
+    config.fast_sync.trust_indexes |= target.trust_ncsp_indexes;
+    if let Some(policy) = &target.ncsp_policy {
+        ensure!(
+            config
+                .fast_sync
+                .ncsp_policy
+                .as_ref()
+                .is_none_or(|p| p == policy),
+            "--ncsp-policy conflicts with fast_sync.ncsp_policy"
+        );
+        config.fast_sync.ncsp_policy = Some(policy.clone());
+    }
     Ok(config)
 }
 
 pub(super) fn check(
     target: &InspectTarget,
     package: &Package,
-    expected_file: Option<[u8; 32]>,
+    pins: &InspectPins,
 ) -> Result<(Audit, Option<Receiver>)> {
     if target == &InspectTarget::default() {
         return Ok((Audit::default(), None));
     }
     let mut config = load_target(target)?;
+    ensure!(
+        pins.write_checkpoint_policy.is_none() || config.fast_sync.ncsp_policy.is_none(),
+        "cannot generate a checkpoint policy while checking an existing NCSP policy. Preserve its SP1 and index requirements and generate a new policy separately"
+    );
     let settings = config.protocol_settings();
     let history = &package.manifest.history;
     package.check_chain(
@@ -106,7 +124,7 @@ pub(super) fn check(
         config.fast_sync.trusted_state_root = Some(format!("{height}:{root}"));
     }
     // The caller already checked --expect-sha256 against the same file.
-    config.fast_sync.package_sha256 = pin.or(expected_file);
+    config.fast_sync.package_sha256 = pin.or(pins.expect_sha256);
     let policy = Policy::load(&config.fast_sync, Path::new(""))?;
     if let Some(local) = &policy {
         local.check_package(package)?;
@@ -129,4 +147,48 @@ pub(super) fn check(
             requirements,
         }),
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn ncsp_receiver_combines_explicit_index_trust_with_a_profile_policy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let profile = dir.path().join("receiver.toml");
+    let root = format!("0x{}", "33".repeat(32));
+    let digest = "44".repeat(32);
+    let pins = format!("[fast_sync]\npackage_sha256='{digest}'\ntrusted_state_root='19:{root}'\n");
+    std::fs::write(&profile, format!("{pins}ncsp_policy='review.json'\n"))?;
+    let policy = serde_json::json!({
+        "schema": "neo-rs.ncsp.policy.v1", "root_authority": "pinned_checkpoint",
+        "network": MAINNET_MAGIC, "genesis": format!("0x{}", "11".repeat(32)),
+        "height": 19, "block_hash": format!("0x{}", "22".repeat(32)),
+        "state_root": root, "package_sha256": digest,
+        "operator_key_sha256": "55".repeat(32), "expected_indexes": {}
+    });
+    std::fs::write(dir.path().join("review.json"), policy.to_string())?;
+    let mut target = InspectTarget {
+        config: Some(profile.clone()),
+        ..Default::default()
+    };
+    let check = |target: &InspectTarget| Policy::load(&load_target(target)?.fast_sync, dir.path());
+    assert!(check(&target).is_err());
+    target.trust_ncsp_indexes = true;
+    assert!(check(&target)?.is_some());
+    target.ncsp_policy = Some("different.json".into());
+    assert!(
+        load_target(&target)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("conflicts")
+    );
+    target.ncsp_policy = Some("review.json".into());
+    assert!(check(&target)?.is_some());
+    // Conversely, the profile can grant trust while the CLI supplies the path.
+    std::fs::write(&profile, format!("{pins}trust_indexes=true\n"))?;
+    target.trust_ncsp_indexes = false;
+    assert!(check(&target)?.is_some());
+    std::fs::write(&profile, pins)?;
+    assert!(check(&target).is_err());
+    Ok(())
 }
