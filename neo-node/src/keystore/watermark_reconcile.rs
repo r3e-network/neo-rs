@@ -19,18 +19,23 @@ use tracing::{error, info, warn};
 
 mod tokens;
 
-/// Only an already committed genesis can be reconstructed without a historical
-/// state snapshot. Inspect both stores before modifying either. Each commit is
-/// independent, so a retry can fill just the one still empty after a crash.
+/// Before the first genesis commit, even optional plugins must be empty.
+/// On an initialized ledger only required indexes need startup reconciliation.
+/// A committed genesis can be reconstructed without historical state, so a
+/// retry can fill just the required store still empty after a crash.
 pub(crate) fn prepare_required_indexes(
     system: &Arc<NeoSystem>,
     role: Option<NodeRole>,
 ) -> Result<()> {
-    check_required_indexes(system, role)?;
+    let genesis = system.genesis_block().hash();
     if !matches!(role, Some(NodeRole::Exchange | NodeRole::Archive)) {
+        let snapshot = system.try_read_snapshot()?;
+        if !LedgerContract::new().contains_block(&snapshot, &genesis) {
+            check_empty_indexes(system, false)?;
+        }
         return Ok(());
     }
-    let genesis = system.genesis_block().hash();
+    check_required_indexes(system, role)?;
     {
         let snapshot = system.try_read_snapshot()?;
         let ledger = LedgerContract::new();
@@ -89,7 +94,7 @@ pub(crate) fn check_required_indexes(system: &NeoSystem, role: Option<NodeRole>)
         // an initialized genesis-only chain can report runtime height zero.
         let genesis = system.genesis_block().hash();
         if !ledger.contains_block(&snapshot, &genesis) {
-            return check_empty_indexes(logs.as_deref(), tracker.as_deref());
+            return check_empty_indexes(system, true);
         }
         let tip = ledger.current_index(&snapshot)?;
         if tip == 0 {
@@ -128,14 +133,27 @@ pub(crate) fn check_required_indexes(system: &NeoSystem, role: Option<NodeRole>)
 
 /// Even pre-cursor stores can contain transfers and receipts. Inspect at most
 /// one key per attached store before the first genesis commit.
-fn check_empty_indexes(
-    logs: Option<&ApplicationLogsService>,
-    tracker: Option<&TokensTrackerService>,
-) -> Result<()> {
-    let logs = logs.context("ApplicationLogs is required before initializing the ledger")?;
-    let tracker = tracker.context("TokensTracker is required before initializing the ledger")?;
-    require_empty("ApplicationLogs", logs.store().as_ref())?;
-    require_empty("TokensTracker", tracker.store().as_ref())
+fn check_empty_indexes(system: &NeoSystem, required: bool) -> Result<()> {
+    if let Some(logs) = system.get_service::<ApplicationLogsService>()? {
+        require_empty("ApplicationLogs", logs.store().as_ref())?;
+    } else {
+        ensure!(
+            !required,
+            "ApplicationLogs is required before initializing the ledger"
+        );
+    }
+    if let Some(tracker) = system.get_service::<TokensTrackerService>()? {
+        require_empty("TokensTracker", tracker.store().as_ref())?;
+    } else {
+        ensure!(
+            !required,
+            "TokensTracker is required before initializing the ledger"
+        );
+    }
+    if let Some(store) = system.state_reads().persistent_store() {
+        require_empty("StateReads", store.as_ref())?;
+    }
+    Ok(())
 }
 
 fn require_empty(name: &str, store: &dyn Store) -> Result<()> {
@@ -146,7 +164,7 @@ fn require_empty(name: &str, store: &dyn Store) -> Result<()> {
         snapshot
             .seek_limited_bytes(None, None, SeekDirection::Forward, 1)
             .is_empty(),
-        "Refusing to initialize genesis with a nonempty {name} store. Check the ledger and plugin paths. Restore matching stores or choose fresh storage for all three"
+        "Refusing to initialize genesis with a nonempty {name} store. Check the ledger and plugin paths. Restore matching stores or choose fresh storage for the ledger and its indexes"
     );
     Ok(())
 }
@@ -330,6 +348,89 @@ pub(crate) fn log_startup_watermarks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fresh_ledger_refuses_each_reused_plugin_before_genesis_for_any_role() {
+        use neo_storage::persistence::providers::MemoryStore;
+
+        for populated in ["ApplicationLogs", "TokensTracker", "StateReads"] {
+            let settings = neo_protocol::ProtocolSettings::testnet();
+            let network = settings.network;
+            let system =
+                NeoSystem::new_with_state_service_deferring_genesis(settings, None, None, None)
+                    .unwrap();
+            prepare_required_indexes(&system, None).unwrap();
+            let logs = Arc::new(ApplicationLogsService::new(
+                neo_rpc_server::application_logs::ApplicationLogsSettings {
+                    enabled: true,
+                    network,
+                    ..Default::default()
+                },
+                Arc::new(MemoryStore::new()),
+            ));
+            let tokens = Arc::new(TokensTrackerService::new(
+                neo_rpc_server::tokens_tracker::TokensTrackerSettings {
+                    network,
+                    ..Default::default()
+                },
+                Arc::new(MemoryStore::new()),
+            ));
+            system
+                .add_service::<ApplicationLogsService, _>(logs.clone())
+                .unwrap();
+            system
+                .add_service::<TokensTrackerService, _>(tokens.clone())
+                .unwrap();
+            let reads = system.state_reads();
+            reads.set_enabled(true);
+            reads.set_persistent_store(Arc::new(MemoryStore::new()));
+            prepare_required_indexes(&system, Some(NodeRole::Exchange)).unwrap();
+
+            let mut block = neo_protocol::payloads::Block::new();
+            block.header.set_index(6);
+            let hash = block.hash();
+            match populated {
+                "ApplicationLogs" => {
+                    let records = logs.encode_block_logs(&block, &[]).unwrap();
+                    logs.commit_external_batch(records, (6, hash)).unwrap();
+                }
+                "TokensTracker" => tokens
+                    .commit_external_deltas_with_tip(Default::default(), 6, Some(hash))
+                    .unwrap(),
+                // No per-block records. The range table alone belongs to another ledger.
+                _ => reads.commit_range_batch(0, 6, vec![]).unwrap(),
+            }
+            for role in [
+                None,
+                Some(NodeRole::Full),
+                Some(NodeRole::Rpc),
+                Some(NodeRole::Exchange),
+                Some(NodeRole::Archive),
+            ] {
+                let err = prepare_required_indexes(&system, role).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(&format!("nonempty {populated}")),
+                    "{role:?}: {err:#}"
+                );
+            }
+            assert!(!LedgerContract::new().contains_block(
+                &system.try_read_snapshot().unwrap(),
+                &system.genesis_block().hash()
+            ));
+            assert_eq!(
+                logs.inspect_tip(6, &hash, &[]).unwrap().watermark,
+                (populated == "ApplicationLogs").then_some((6, hash))
+            );
+            assert_eq!(
+                tokens.try_persisted_height().unwrap(),
+                (populated == "TokensTracker").then_some(6)
+            );
+            assert_eq!(
+                reads.contiguous_completed_height(),
+                (populated == "StateReads").then_some(6)
+            );
+        }
+    }
 
     #[test]
     fn only_a_matching_ncsp_anchor_allows_a_missing_tip_log() {
