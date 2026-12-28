@@ -22,17 +22,15 @@ unconstrained for public containers and nothing secret is persisted.
 
 ## Enabling it
 
-Per run (env var `NEO_NEOFS_SYNC=1` works too):
-
-```bash
-neo-node --config neo_mainnet_node.toml --neofs-sync
-```
-
-Or permanently in the profile:
+This is an N3 block reader. To operate a storage node, follow the
+[NeoFS storage role](NODE_ROLES.md#neofs-storage) instead.
+Use a binary built with `neofs-sync` or `full`. Save the following
+section in a new `archive-reader.toml`, replacing the example address
+and container with a source for your chosen network.
 
 ```toml
 [neofs_sync]
-enabled = true
+enabled = false
 addresses = ["grpc://node1.frostfs.info:8080"]
 container_id = "C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc"
 # block_attribute = "Block"   # numeric height attribute name
@@ -41,7 +39,14 @@ container_id = "C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc"
 # stop_at = 0                 # stop height; 0 = archive tip
 ```
 
-Requirements (fail fast, before networking starts):
+For a single MainNet run, enable the reader on the command line. To keep
+it enabled on later boots, set `enabled = true` and omit `--neofs-sync`.
+
+```bash
+neo-node --network mainnet --config archive-reader.toml --storage ./data/archive-reader --neofs-sync
+```
+
+The reader requires the following.
 
 - the `mdbx` storage backend with a storage path (`--storage` or
   `[storage.path]`); archive sync cannot run in the in-memory backend;
@@ -51,8 +56,8 @@ Requirements (fail fast, before networking starts):
   enabled profile section aborts boot with instructions instead of silently
   skipping the bootstrap.
 
-An explicit `--import-acc PATH` takes precedence: the operator already
-supplied chain data, so the archive sync is skipped for that run.
+An explicit `--import-acc PATH` or `--import-ncsp PATH` takes precedence.
+The node skips archive sync for that run.
 
 ## What happens on boot
 
@@ -80,12 +85,11 @@ supplied chain data, so the archive sync is skipped for that run.
 
 Progress is logged every 500 applied blocks (height and rate).
 
-## Combining with NGD fast sync
+## Combining with package fast sync
 
-`[fast_sync]` and `[neofs_sync]` compose: when both are enabled, the NGD
-package import runs first and the archive sync then continues above the
-imported tip. That pairing gives the fastest boot (state import) plus a
-native, verifying block range for the remainder.
+Requesting NeoFS sync suppresses automatic package downloads. If you
+also request [package fast sync](fast-sync.md) explicitly, the package
+import runs first and the reader continues above the imported tip.
 
 ## Limitations
 

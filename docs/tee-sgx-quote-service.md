@@ -74,7 +74,7 @@ for every quote.
 
 - `sgx_quote_service` unit tests: request roundtrip, timeout when no quote,
   matching-quote acceptance, wrong-report-data rejection, stale-quote
-  rejection (run with `cargo test -p neo-tee --features tee-sgx`).
+  rejection (run with `cargo test --locked -p neo-keystore --features tee-sgx --lib sgx_quote_service`).
 - Fail-closed behavior without the service is asserted by
   `attestation/service/tests.rs` (strict mode never emits simulated reports).
 - DCAP verification itself requires SGX hardware and the QV library; without

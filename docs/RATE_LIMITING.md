@@ -57,7 +57,7 @@ Different RPC methods have different rate limit tiers based on their computation
 
 ### Basic Configuration
 
-In your configuration file (e.g., `config/mainnet.toml`):
+Set the limits in the `[rpc]` section of your [node profile](../config/config.example.toml).
 
 ```toml
 [rpc]
@@ -174,10 +174,10 @@ Rate limit events are logged at appropriate levels:
 
 ### Unit Tests
 
-Rate limiting behavior is covered by comprehensive tests in `neo-rpc/tests/rate_limiter_governor.rs`:
+Run the [governor integration tests](../neo-rpc-server/tests/rate_limiter_governor.rs) from the repository root.
 
 ```bash
-cargo test --package neo-rpc --test rate_limiter_governor --features server
+cargo test --locked -p neo-rpc-server --test rate_limiter_governor
 ```
 
 Tests cover:

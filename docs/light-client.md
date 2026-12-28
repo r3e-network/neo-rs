@@ -1,6 +1,8 @@
 # Light client in the browser
 
-`neo-web` runs a Neo N3 light client inside a web page as WebAssembly. The page
+`neo-web` runs a Neo N3 light client inside a web page as WebAssembly.
+For a downloaded bundle, use the [browser client instructions](../neo-web/README.md).
+The page
 `neo-web/web/index.html` connects, creates or imports an account, verifies block
 headers, proves balances and builds and signs a transfer: nothing is installed,
 no chain data is downloaded, and no key leaves the tab. The core is the
@@ -50,7 +52,7 @@ make serve-web      # http://127.0.0.1:8765
 # The same without make
 cargo build -p neo-web --release --target wasm32-unknown-unknown
 mkdir -p target/web
-cp target/wasm32-unknown-unknown/release/neo_web.wasm neo-web/web/neo-web.js neo-web/web/index.html target/web/
+cp target/wasm32-unknown-unknown/release/neo_web.wasm neo-web/web/neo-web.js neo-web/web/neo-web.d.ts neo-web/web/index.html target/web/
 python -m http.server 8765 --bind 127.0.0.1 --directory target/web
 ```
 
@@ -74,34 +76,32 @@ and uses:
 The peer has to answer cross-origin requests (`Access-Control-Allow-Origin`),
 which the public seed nodes do. For a neo-rs node that is `[rpc] cors_enabled = true`,
 with `allow_origins` set to the origin of the page, and the state service has
-to run (`[state_service]`, see `neo_mainnet_node.toml`) because `getstateroot`
+to run (see `[state_service]` in the [example profile](../config/config.example.toml)) because `getstateroot`
 and `getproof` read the trie it keeps.
 
-The state root the page verifies is signed by the state validators, so the peer
-has to serve signed roots. A validator node does (`[state_service] auto_verify = true`
-with its validator wallet and the signer service). A node that is not a state
-validator only computes roots of its own, without a witness; it serves them, and
-the page refuses them because no quorum signed them. Such a node is still a
-complete peer for the headers, and `getproof` / `verifyproof` / `getstate` work
-against its roots for anyone who trusts the node.
+The page needs a state root with a valid StateValidator witness at the
+requested height. Check `getstateheight` and inspect `getstateroot` at that
+height. A local root alone cannot satisfy the page's signature check.
+Even a [designated StateValidator](NODE_ROLES.md) needs enough signatures
+before it can serve a signed root. A peer with only local roots may still
+provide headers and proofs for clients that trust its roots.
 
 ## What is trusted
 
-- **The anchor header** the chain starts at, and the **state validators** of
-  that block, both read from the peer. Neither can be derived: a header does
-  not say whether it is on the main chain, and the designated validators are
-  governance state. Starting 20 blocks back means trusting the peer for those
-  20 blocks; starting at genesis trusts it for nothing but verifies every
-  header since.
+- **The anchor header and its StateValidator set** both come from the peer.
+  With an anchor 20 blocks back the client checks the 20 subsequent headers.
+  Choosing an earlier anchor extends that range. The peer still supplies the
+  starting point.
 - **The fees** come from the peer's VM. A peer that under-reports them makes
   the transaction fail on-chain (the fee is too low), one that over-reports
   makes it pay more; nothing is signed without the amount being on the page.
-- **Availability.** A peer can withhold headers or proofs, or serve stale
-  ones; the page then shows an older block, or nothing.
+- **Availability.** A peer can withhold headers and proofs or lag behind
+  the network. Missing proofs and unknown storage entries leave the balance
+  unknown. Only a verified entry can produce a balance, including zero.
+  Check the displayed height before relying on it.
 
-Everything else is checked: a header with one byte changed, a state root
-signed by the wrong keys or by too few of them, and a proof that does not
-resolve are all refused.
+The client rejects a state root returned for a different height, malformed
+proofs and roots without the required signatures for the trusted set.
 
 ## Limits
 

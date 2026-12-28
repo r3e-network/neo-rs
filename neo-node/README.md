@@ -1,120 +1,56 @@
-# Neo Node
+# neo-node
 
-AI-first Neo N3 blockchain full node with built-in RPC server.
+`neo-node` runs a Neo N3 node. It also generates role profiles, starts
+local dBFT networks and reports synchronisation progress.
 
-## Overview
+## Build from a source checkout
 
-`neo-node` is a standalone daemon that runs the Neo N3 blockchain node. It:
-- Synchronizes with the Neo network
-- Provides a JSON-RPC API for external clients
-- Manages the blockchain database
-- Supports built-in services (RpcServer, ApplicationLogs, TokensTracker, StateService when enabled). Consensus (dBFT) can be enabled via DBFTPlugin settings and a validator wallet.
+Run from the repository root with the [workspace toolchain](../docs/TOOLCHAIN.md).
 
-## Installation
-
-```bash
-cargo build -p neo-node --release
+```sh
+cargo build --release --locked -p neo-node
+./target/release/neo-node --version
+./target/release/neo-node roles
 ```
 
-## Usage
+On Windows, use `.\target\release\neo-node.exe`. The default build includes
+MDBX, the Web console and MCP support. The [crate features](Cargo.toml)
+include `full` for NeoFS archive sync and SQLite wallets, and `ai-diagnostics`
+for optional model integration. Use `--help` on your binary to check the
+available commands.
 
-```bash
-# Start with default configuration (mainnet)
-neo-node --config neo_mainnet_node.toml
+## Start a local network
 
-# Start with testnet configuration
-neo-node --config neo_testnet_node.toml
-
-# Run in daemon mode (minimal console output)
-neo-node --config neo_mainnet_node.toml --daemon
-
-# Override storage path
-neo-node --config neo_mainnet_node.toml --storage ./data/chain
-
-# Use RocksDB backend
-neo-node --config neo_mainnet_node.toml --backend rocksdb --storage ./data/chain
-
-# Enable state root calculation/validation (alias: --stateroot)
-neo-node --config neo_mainnet_node.toml --stateroot
+```sh
+./target/release/neo-node devnet --nodes 4 --web --explorer
 ```
 
-Notes:
-- When `--state-root-full-state` is disabled, `getproof`/`getstate`/`findstates` only support the current local root hash (older roots return RPC error `-606`, matching Neo's `StateService` plugin).
-- Validated state roots are only accepted when `RoleManagement` has designated `StateValidator` keys at the given index (also matches Neo's `StateService` rules).
-- When dBFT `auto_start` is disabled, open a wallet and call RPC `startconsensus` to begin consensus.
+Choose **1, 4 or 7** validators. [Devnet](../docs/DEVNET.md) provisions local
+test identities and starts the nodes. A standalone `--role dev` node does
+not produce its own blocks. Enable the [management console](../docs/admin-console.md)
+with `--web`, the read-only explorer with `--explorer`, or both. The
+[local Agent](../docs/AGENT_GUIDE.md) has a separate `--agent` switch and
+requires a dedicated token file.
 
-## Command-line Options
+## Configure a public network node
 
-| Option | Description | Default |
-|--------|-------------|--------|
-| `-c, --config <PATH>` | Path to TOML configuration file | `neo_mainnet_node.toml` |
-| `--storage <PATH>` | Override storage path | (from config) |
-| `--backend <NAME>` | Storage backend (memory, rocksdb) | (from config) |
-| `--network-magic <N>` | Override network magic | (from config) |
-| `--listen-port <PORT>` | P2P listening port | (from config) |
-| `--seed <HOST:PORT>` | Seed nodes (comma separated) | (from config) |
-| `--max-connections <N>` | Maximum connections | (from config) |
-| `--min-connections <N>` | Minimum desired peers | (from config) |
-| `-d, --daemon` | Daemon mode (no console output) | false |
-| `--state-root` / `--stateroot` | Enable state root calculation & validation | false |
-| `--state-root-path <PATH>` | StateRoot DB path (defaults to `<storage>/StateRoot`) | (derived) |
-| `--state-root-full-state` | Keep full historical state (enables old-root proofs; larger DB) | false |
+The built-in `mainnet` and `testnet` profiles work without a TOML file.
+For an editable profile, choose a new output path and run the configuration
+check with the same network and storage arguments you plan to use at startup.
 
-## Configuration
-
-See `neo_mainnet_node.toml` for a full configuration example. Key sections:
-
-```toml
-[network]
-network_type = "mainnet"  # or "testnet", "privatenet"
-
-[p2p]
-listen_port = 10333
-max_connections = 40
-seed_nodes = ["seed1.neo.org:10333", "seed2.neo.org:10333"]
-
-[storage]
-path = "./data/chain"
-backend = "rocksdb"
-
-[rpc]
-enabled = true
-bind_address = "127.0.0.1"
-port = 10332
-
-[logging]
-active = true
-level = "info"
-console_output = true
+```sh
+./target/release/neo-node init --role full --output testnet.toml
+./target/release/neo-node --network testnet --config testnet.toml --storage ./data/testnet --check-config
+./target/release/neo-node --network testnet --config testnet.toml --storage ./data/testnet
 ```
 
-## Architecture
+Keep each network in its own directory. To observe this node from another
+terminal in the same checkout, run
+`./target/release/neo-node sync-status --storage ./data/testnet --follow`.
+Before choosing an import source, review [history and snapshot coverage](../docs/fast-sync.md).
+A compact snapshot can omit original transaction bodies and witnesses.
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                      neo-node                            │
-│  ┌─────────────────────────────────────────────────────┐│
-│  │                   NeoSystem                         ││
-│  │  ┌────────────┐  ┌────────────┐  ┌────────────┐   ││
-│  │  │ Blockchain │  │ LocalNode  │  │TaskManager │   ││
-│  │  │   Actor    │  │   Actor    │  │   Actor    │   ││
-│  │  └────────────┘  └────────────┘  └────────────┘   ││
-│  └─────────────────────────────────────────────────────┘│
-│  ┌─────────────────────────────────────────────────────┐│
-│  │                    Plugins                          ││
-│  │  ┌────────────┐  ┌────────────┐  ┌────────────┐   ││
-│  │  │ RpcServer  │  │ AppLogs    │  │ TokenTrack │   ││
-│  │  └────────────┘  └────────────┘  └────────────┘   ││
-│  └─────────────────────────────────────────────────────┘│
-└─────────────────────────────────────────────────────────┘
-                           │
-                           │ JSON-RPC
-                           ▼
-                    ┌─────────────┐
-                    │   neo-cli   │
-                    └─────────────┘
-```
-
-## License
-
-MIT License - see LICENSE file in the repository root.
+See the [example configuration](../config/config.example.toml),
+[role requirements](../docs/NODE_ROLES.md), [CLI reference](../docs/CLI_USAGE.md)
+and [documentation index](../docs/README.md). See [LICENSE](../LICENSE) for
+the workspace licence.

@@ -71,7 +71,7 @@ A healthy exchange node reports the following fields on `/healthz`.
     "tokens_tracker_height": 15951200,
     "indexes_caught_up": true
   },
-  "version": "1.2.0",
+  "version": "1.3.0",
   "sample_status": "fresh",
   "sample_age_ms": 120,
   "draining": false,

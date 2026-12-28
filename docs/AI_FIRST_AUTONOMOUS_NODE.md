@@ -1,6 +1,10 @@
 # Neo-RS AI-First Autonomous Node Architecture
 
-Neo-RS ships a zero-trust, **AI-First** autonomous operations layer built for **Nous Research Hermes Agent** and MCP 2.0 integrations while strictly preserving **100% Neo N3 C# `v3.11.6` / `HF_Iara` consensus parity**.
+This guide describes the optional `neo-probe` diagnostics worker and the MCP
+gateway on the node's RPC listener. For an external monitor with its own
+local listener, token and tool catalog, see the [Agent guide](AGENT_GUIDE.md).
+For interactive analysis and signing approvals, see the [Web console](admin-console.md).
+Protocol comparisons are recorded in the [verification reports](protocol-consistency/STATUS.md).
 
 ## Core Design Principles
 
@@ -31,7 +35,13 @@ Build the complete AI-first autonomous node with:
 cargo build --release -p neo-node --features ai-first
 ```
 
-`ai-first` enables `mdbx`, `ai-diagnostics`, `mcp`, and `admin`. All active defense knobs default to safe `false`/`observe_only = true` (enable `[rpc] enable_mcp = true` or pass `--autopilot` to expose `POST /mcp` and `GET /llms.txt`):
+`ai-first` enables `mdbx`, `ai-diagnostics`, `mcp` and `admin`. On an
+enabled [RPC listener](RPC_HARDENING.md), set `[rpc] enable_mcp = true`
+for `POST /mcp` and `GET /llms.txt`. The example below starts in
+observation mode. Use your own model endpoint and model name.
+`--autopilot` enables active diagnostics and sets `enable_mcp` only when
+that RPC option is unset. It does not start the separate `--agent` or
+`--web` listeners.
 
 ```toml
 [rpc]
@@ -56,7 +66,11 @@ endpoint = "http://127.0.0.1:8000/v1/chat/completions"
 model = "hermes-3-llama-3.1-70b"
 ```
 
-## MCP 2.0 Gateway for Hermes Agent
+## RPC MCP gateway for Hermes Agent
+
+The [RPC handler](../neo-rpc-server/src/mcp.rs) currently advertises
+`2024-11-05` in its initialization response. Discover the tools on the
+listener you actually use.
 
 - **Resources**:
   - `neo://node/constitution`
@@ -73,7 +87,10 @@ model = "hermes-3-llama-3.1-70b"
   - Read-only: `neo_ai_get_constitution`, `neo_ai_perceive_node`, `neo_ai_query_episodic_memory`, `neo_ai_list_learned_skills`, `neo_ai_read_learned_skill`, `neo_ai_diagnose_node`, `neo_ai_active_defenses`, `neo_ai_self_heal_status`
   - Capability-gated (require matching `X-Neo-Agent-Capability` header verified in constant time against the SHA-256 digest of `NEO_AGENT_CAPABILITY_TOKEN`; unauthorized requests return `-32001`): `neo_ai_propose_defense`, `neo_ai_revoke_defense`, `neo_ai_block_target`, `neo_ai_throttle_traffic` (supports IP throttle, `cost_multiplier`, and `mempool_min_bump_bps`).
 
-`neo-node mcp` (stdio transport) always passes `defender_authorized = false` and remains strictly read-only.
+`neo-node mcp --rpc URL` is a read-only snapshot adapter. The separate
+`neo-node mcp --agent-url URL --token-file PATH` adapter uses the local
+Agent's permissions and tool list. Neither adapter grants RPC AI defense
+permissions.
 
 After `initialize`, clients can send `notifications/initialized` without an
 ID and then `ping` with an ID. HTTP accepts JSON-RPC 2.0 notifications in
@@ -135,4 +152,5 @@ echoed. Custom file-backed bridges can implement
 
 ## Bundled Hermes Skill
 
-Copy or point Hermes Agent at [SKILL.md](hermes-skill/neo-autonomous-guardian/SKILL.md) to operate Neo-RS safely via MCP 2.0.
+The [Hermes skill](hermes-skill/neo-autonomous-guardian/SKILL.md) targets
+the RPC gateway's AI tools.

@@ -1,10 +1,12 @@
 # Neo-rs Security Documentation
 
-> **Version**: 1.2.0
-> **Last Updated**: 2026-12-25
-> **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
+> Applies to neo-rs 1.3.0 targeting Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
 
-This document provides comprehensive security information for the neo-rs project, a professional Rust implementation of the Neo N3 blockchain node.
+For an installation, review [RPC policy](RPC_HARDENING.md),
+[Web access and manual signing](admin-console.md) and
+[local Agent permissions](AGENT_GUIDE.md) for each listener you enable.
+Before importing an indexed snapshot, check the [NCSP trust requirements](#ncsp-import-trust)
+and the [proof scope](NCSP_INDEX_PROOFS.md).
 
 > **v1.2.0 security and verification updates**
 > - **NCSP v3 stateful sync** verifies the detached `ML-DSA-65` package signature, reconstructs the cutoff state root and replays the included tail. State validators sign state roots. Consensus validators sign block headers. The importer checks each witness at its corresponding height and resolves non-native token holder hints through local NeoVM calls. A cutoff cannot supply earlier execution logs.

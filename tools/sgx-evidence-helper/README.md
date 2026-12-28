@@ -1,6 +1,7 @@
 # SGX Evidence Helper
 
-Generates real SGX quote evidence for `neo-node --features tee-sgx` strict mode.
+Generates initial SGX quote evidence for a build of `neo-node` with the
+`tee-sgx` Cargo feature.
 
 This helper:
 - Creates a random 32-byte sealing key.
@@ -11,7 +12,8 @@ This helper:
   - `sgx.quote`
   - `sgx.sealing_key`
 
-These outputs are compatible with the strict SGX evidence checks in `neo-tee`.
+The [keystore](../../neo-keystore/src/tee/) reads this startup evidence.
+Fresh attestations have a separate [quote service](../../docs/tee-sgx-quote-service.md).
 
 ## Prerequisites
 
@@ -22,35 +24,38 @@ These outputs are compatible with the strict SGX evidence checks in `neo-tee`.
 
 ## Build
 
+Run these commands from the repository root in the same shell.
+
 ```bash
-cd tools/sgx-evidence-helper
-make
+cargo build --locked -p neo-node --features tee-sgx
+make -C tools/sgx-evidence-helper
 ```
 
 Optional SDK override:
 
 ```bash
-make SGX_SDK=/path/to/sgxsdk
+make -C tools/sgx-evidence-helper SGX_SDK=/path/to/sgxsdk
 ```
 
 ## Generate Evidence
 
+Use a fresh directory for each exercise. Generating new evidence replaces
+the sealing key in the selected directory.
+
 ```bash
-cd tools/sgx-evidence-helper
-./sgx_evidence_helper /tmp/neo-tee-strict-test
+evidence=$(mktemp -d)
+./tools/sgx-evidence-helper/sgx_evidence_helper "$evidence"
 ```
 
-This writes:
-- `/tmp/neo-tee-strict-test/sgx.quote`
-- `/tmp/neo-tee-strict-test/sgx.sealing_key`
+This writes `sgx.quote` and `sgx.sealing_key` under `$evidence`.
 
 ## Run neo-node strict tee-sgx
 
 ```bash
-target/debug/neo-node \
-  --config neo_mainnet_node.toml \
+./target/debug/neo-node \
+  --network testnet \
   --tee \
-  --tee-data-path /tmp/neo-tee-strict-test \
+  --tee-data-path "$evidence" \
   --tee-ordering-policy batched
 ```
 
@@ -60,6 +65,6 @@ target/debug/neo-node \
 - If you need debug enclave output for troubleshooting:
 
 ```bash
-make SGX_DEBUG=1
-NEO_SGX_HELPER_DEBUG_ENCLAVE=1 ./sgx_evidence_helper /tmp/neo-tee-strict-test
+make -C tools/sgx-evidence-helper SGX_DEBUG=1
+NEO_SGX_HELPER_DEBUG_ENCLAVE=1 ./tools/sgx-evidence-helper/sgx_evidence_helper "$(mktemp -d)"
 ```

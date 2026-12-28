@@ -1,15 +1,13 @@
 # Neo-rs Code Style Guide
 
-> **Version**: 1.2.0
-> **Last Updated**: 2026-12-25
+> Applies to neo-rs 1.3.0
 
-This document defines the coding standards and conventions for the neo-rs project.
+This guide describes coding conventions for the neo-rs workspace.
 Language features and the compiler pin live in [TOOLCHAIN.md](TOOLCHAIN.md).
-The layer model below is the one `tests/tests/layer_boundary_tests.rs` enforces.
 
 ## Language and architecture baseline
 
-Dependencies point at the same layer or a lower one. `tests/tests/layer_boundary_tests.rs` fails the build on an upward edge, and every production crate has to appear in that map.
+Dependencies point at the same layer or a lower one. The [layer boundary tests](../tests/tests/layer_boundary_tests.rs) check for upward edges and require the layer map to cover every production crate.
 
 | Layer | Crates |
 |---|---|
@@ -286,7 +284,7 @@ All code examples in documentation must be testable:
 
 | Item | Convention | Example |
 |------|------------|---------|
-| Crates | `kebab-case` | `neo-core`, `neo-primitives` |
+| Crates | `kebab-case` | `neo-execution`, `neo-primitives` |
 | Modules | `snake_case` | `smart_contract`, `block_header` |
 | Types (structs, enums, traits) | `PascalCase` | `Block`, `Transaction`, `IVerifiable` |
 | Functions | `snake_case` | `get_block`, `verify_witness` |

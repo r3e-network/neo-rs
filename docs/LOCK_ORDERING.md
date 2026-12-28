@@ -1,12 +1,15 @@
 # Lock Ordering Guide
 
-This document defines the lock hierarchy across the Neo-rs codebase to prevent deadlocks.
+Use this guide when reviewing changes to shared state in neo-rs.
 
 ## Overview
 
-When multiple locks need to be acquired, they MUST be acquired in the order specified below. Violating this ordering can lead to deadlocks where two threads wait for each other indefinitely.
+Prefer independent scopes. Where a module specifies an acquisition order,
+follow it even for read access. The levels below identify the subsystems to
+review. A sequence of operations in different scopes does not imply that
+the guards can be held together.
 
-## Global Lock Hierarchy
+## Lock scopes and ordering
 
 ### Level 1: Storage Layer
 These locks must be acquired first as they represent the foundation of data access.
@@ -31,56 +34,38 @@ Locks that manage blockchain state and headers.
 ### Level 3: System Context
 System-wide state and registries.
 
-4. **ServiceRegistry locks** (in order):
-   - `services_by_name` (RwLock)
-   - `typed_services` (RwLock)
-   - `services` (RwLock)
+4. **Typed services**. Release the `context.extensions` write guard before
+   taking `self_ref`. See [service registration](../neo-system/src/neo_system/services.rs).
 
-5. **NeoSystemContext locks** (in order):
-   - `system` (RwLock)
-   - `current_wallet` (RwLock)
-   - `wallet_changed_handlers` (RwLock)
+5. **Wallet changes**. Access `current_wallet` and `wallet_changed_handlers`
+   in separate scopes. Release both before invoking wallet callbacks.
 
 ### Level 4: Consensus and Mempool
-Transaction and consensus state.
 
-6. **MemoryPool locks**
-   - `memory_pool` (Mutex)
+6. **Memory pool**. For post-persist updates, sample the header backlog
+   and obtain any required read view before acquiring `memory_pool`.
+   [Pool callbacks](../neo-system/src/neo_system/mempool.rs) can run under
+   this mutex. Avoid re-entering the pool from a callback.
 
 7. **RelayExtensibleCache locks**
    - Internal relay cache locks
 
 ### Level 5: Event Handlers
-Event notification locks (can be acquired in any order among themselves).
 
-8. **Event handler locks** (any order):
-   - `committing_handlers` (RwLock)
-   - `committed_handlers` (RwLock)
-   - `transaction_added_handlers` (RwLock)
-   - `transaction_removed_handlers` (RwLock)
-   - `log_handlers` (RwLock)
-   - `logging_handlers` (RwLock)
-   - `notify_handlers` (RwLock)
+Keep event handlers and the pool in separate lock scopes. Copy handles
+and release their guards before calling code that can access the pool.
+
+8. **Commit notifications**. When snapshotting both handler lists in
+   [NeoSystemContext](../neo-system/src/neo_system/context.rs), read
+   `committing_handlers` before `committed_handlers`. Clone the lists
+   before invoking callbacks.
 
 ### Level 6: P2P and Network
 Network-related locks should be acquired last.
 
-9. **LocalNode state locks** (in order):
-   - `peers_by_ip` (RwLock)
-   - `peers` (RwLock)
-   - `remote_nodes` (RwLock)
-   - `pending_connections` (RwLock)
-   - `broadcasts` (RwLock)
-   - `seed_list` (RwLock)
-   - `port` (RwLock)
-   - `system_context` (RwLock)
-   - `config` (RwLock)
-   - `capabilities` (RwLock)
-   - `ban_list` (RwLock)
-   - `inbound_rate_limiter` (RwLock)
-
-10. **NeoSystem locks**
-    - `self_ref` (Mutex)
+9. **Peer tracking**. [LocalNode](../neo-p2p/src/p2p/local_node/state.rs)
+   releases `peers` before updating `peers_by_ip` when recording a new peer.
+   Preserve the scope boundary when adding work to this path.
 
 ## Rules
 
@@ -97,7 +82,8 @@ Network-related locks should be acquired last.
    drop(guard);
    
    // CORRECT - clone and drop before await
-   let data = self.data.lock().clone();
+   let guard = self.data.lock();
+   let data = guard.clone();
    drop(guard);
    some_async_call().await;
    
@@ -108,9 +94,9 @@ Network-related locks should be acquired last.
    some_async_call().await;
    ```
 
-2. **Always acquire locks in the order specified above**
-   - If you need locks from levels 2 and 4, acquire level 2 first
-   - Within a level, acquire locks in the specified order
+2. **Observe the documented order within each subsystem**
+   - Finish ledger lookups before entering a pool update.
+   - Keep independent operations in separate scopes.
 
 3. **Minimize lock scope**
    - Hold locks for the shortest time possible
@@ -142,7 +128,7 @@ Network-related locks should be acquired last.
 
 #### Pattern 2: Read-Only Access
 ```rust
-// Multiple read locks are safe (no deadlock with other readers)
+// Follow the LedgerContext order even when both operations are reads.
 let hashes = self.ledger.hashes_by_index.read();
 let headers = self.ledger.headers_by_index.read();
 // ... read operations ...
@@ -187,31 +173,24 @@ fn update_state(&self) {
 
 ## Module-Specific Guidelines
 
-### LedgerContext (`neo-core/src/ledger/ledger_context.rs`)
+### [LedgerContext](../neo-execution/src/ledger/ledger_context.rs)
 
 The `LedgerContext` contains multiple independent `RwLock` fields. When multiple locks are needed:
 
 1. `hashes_by_index` first
 2. `headers_by_index` second
 3. `blocks_by_hash` third
-4. Other locks follow alphabetically
+4. `extensibles_by_hash`
+5. `transactions_by_hash`
 
 Most methods only acquire a single lock, which is safe.
 
-### ServiceRegistry (`neo-core/src/neo_system/registry.rs`)
+### [NeoSystem](../neo-system/src/neo_system/core.rs)
 
-Lock order is documented in the file:
-1. `services_by_name`
-2. `typed_services`
-3. `services`
+Follow the scope rules on the struct. During shutdown, take task handles
+out of `core_tasks` and release the guard before awaiting the joins.
 
-The `register()` method correctly follows this order.
-
-### NeoSystem (`neo-core/src/neo_system/core.rs`)
-
-Complex lock interactions documented at struct level. Follow the order specified in module documentation.
-
-### Blockchain Actor (`neo-core/src/ledger/blockchain/mod.rs`)
+### [Blockchain actor](../neo-system/src/blockchain/mod.rs)
 
 Uses async RwLocks from tokio. Same principles apply:
 - Never hold across message processing boundaries
@@ -219,14 +198,11 @@ Uses async RwLocks from tokio. Same principles apply:
 
 ## Testing for Deadlocks
 
-### Manual Testing
-1. Run stress tests with multiple concurrent operations
-2. Use thread sanitizer: `RUSTFLAGS="-Z sanitizer=thread" cargo test`
-
-### Runtime Detection
-Consider using these tools:
-- `parking_lot` (already in use) provides deadlock detection in debug builds
-- Enable with `RUST_BACKTRACE=1` and `PARKING_LOT_DEADLOCK_DETECTION=1`
+Exercise concurrent reads, writes and callbacks. The
+[ledger concurrency tests](../tests/lock_ordering_tests.rs) illustrate
+overlapping operations. A successful run covers only the schedules exercised.
+Runtime deadlock detection in `parking_lot` requires the `deadlock_detection`
+feature and an explicit check in the process.
 
 ### Code Review Checklist
 - [ ] All lock acquisitions follow hierarchy order
@@ -237,20 +213,20 @@ Consider using these tools:
 
 ## Violation Examples and Fixes
 
-### Example 1: Wrong Order in Service Registration
+### Example 1: Wrong Order in Ledger Access
 
 **Problem:**
 ```rust
 // Acquiring in wrong order
-let services = self.services.write();       // Level 3 (lowest)
-let typed = self.typed_services.write();    // Level 2 (higher)
+let headers = self.headers_by_index.read();
+let hashes = self.hashes_by_index.read();
 ```
 
 **Fix:**
 ```rust
 // Correct order
-let typed = self.typed_services.write();    // Level 2 first
-let services = self.services.write();       // Level 3 second
+let hashes = self.hashes_by_index.read();
+let headers = self.headers_by_index.read();
 ```
 
 ### Example 2: Lock Held Across Await
@@ -289,4 +265,4 @@ async fn process_block(&self, block: Block) {
 ## Changelog
 
 - 2024-01: Initial lock hierarchy documentation
-- Current: Documented all major subsystem lock orders
+- Current: Updated service registration, notifications and shutdown scopes.
