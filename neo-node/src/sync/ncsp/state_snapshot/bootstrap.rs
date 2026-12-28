@@ -373,6 +373,7 @@ fn preflight_validate_before_wipe(
         );
     }
 
+    crate::sync::ncsp::oracle::verify_original_transactions(&preflight_snapshot, anchor_blocks)?;
     let package_witness_verified = verify_tip_state_root_witness_with_snapshot(
         &preflight_snapshot,
         &manifest.state_root,

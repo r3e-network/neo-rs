@@ -173,6 +173,9 @@ pub(crate) fn export_ncsp_v3(
         .map_err(|e| anyhow::anyhow!("read MaxTraceableBlocks at cutoff: {e}"))?;
     let window_start =
         anchor_window_start(opts.cutoff_height, max_traceable, opts.traceable_window)?;
+    // Oracle callbacks can still depend on a signer before the normal window.
+    let window_start =
+        crate::sync::ncsp::oracle::required_window_start(cutoff_cache.data_cache(), window_start)?;
     let window_prev_hash = if window_start <= 1 {
         genesis_hash
     } else {
