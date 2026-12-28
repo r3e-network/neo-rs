@@ -230,6 +230,42 @@ def smoke(binary, work, agent=False):
                 raise
             assert status == 0, status
 
+    @contextlib.contextmanager
+    def watch_first_member():
+        # Keep one reader open across stops, atomic file replacements and rejoin.
+        path = work / "member-1.ndjson"
+        storage = manifest.parent / "node-1" / "data"
+        with path.open("xb") as out:
+            viewer = subprocess.Popen(
+                [binary, "sync-status", "--storage", str(storage), "--follow", "--json"],
+                stdin=subprocess.DEVNULL, stdout=out, **options,
+            )
+
+        def wait_for(state, minimum):
+            def latest():
+                assert viewer.poll() is None, ("sync-status exited", viewer.returncode)
+                # The reader may race the last write. Use only terminated lines.
+                lines = path.read_bytes().split(b"\n")
+                if len(lines) < 2:
+                    return None
+                sample = json.loads(lines[-2])
+                assert sample["network"] == magic and sample["kind"] == "p2p"
+                if sample["state"] == state and sample["done"] >= minimum:
+                    return sample
+            return until(process, f"member 1 {state} at height {minimum} or later", latest)
+
+        try:
+            yield wait_for
+        finally:
+            if viewer.poll() is None:
+                viewer.terminate()
+            try:
+                viewer.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                viewer.kill()
+                viewer.wait(timeout=5)
+                raise
+
     def view(path, minimum=0):
         def read():
             status, response, raw = request(explorer, "/chain/" + path)
@@ -496,10 +532,11 @@ def smoke(binary, work, agent=False):
     assert closed(admin)
     print("PASS explicit ports do not enable either UI and --web keeps the explorer off", flush=True)
 
-    with launch("devnet", *web, *mcp, "--explorer") as process:
+    with launch("devnet", *web, *mcp, "--explorer") as process, watch_first_member() as member:
         until(process, "management", lambda: request(admin, "/")[0] == 200)
         headers = session(admin, token)
         first = progressing(4, 1)
+        initial = member("running", first["common_height"])
         if agent:
             policy = access("off", configured=True)
             check_agent_catalog(False)
@@ -536,7 +573,12 @@ def smoke(binary, work, agent=False):
         assert restart["running"] == 4 and restart["revision"] != first["revision"]
         # Wait for the restarted member to rejoin before stopping one.
         live = stop_after_rejoin(progressing(4, first["height"] + 1))
-        remaining = progressing(3, max(8, live["height"] + 2))
+        stopped = member("stopped", max(initial["done"], live["common_height"]))
+        assert stopped["phase"] == "stopped"
+        assert all(stopped[key] is None for key in ("total", "target_height", "rate_per_second", "eta_seconds"))
+        # An advancing network must not advance the stopped member's ledger.
+        remaining = progressing(3, max(8, live["height"] + 2, stopped["done"] + 1))
+        assert member("stopped", stopped["done"])["done"] == stopped["done"]
         checkpoint = remaining["common_height"]
         status, _, raw = request(
             base + 13, "/", "POST", {"Content-Type": "application/json"},
@@ -578,6 +620,8 @@ def smoke(binary, work, agent=False):
             check_history()
         control("start_all")
         restored = progressing(4, height + 1)
+        member("running", restored["common_height"])
+        print("PASS one sync-status viewer followed member 1 through stop, network advance and rejoin", flush=True)
         check_history()
         print("PASS historical reads below quorum and after a failed start_all", flush=True)
 
