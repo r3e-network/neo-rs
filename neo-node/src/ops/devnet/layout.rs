@@ -5,12 +5,13 @@ use super::{DevnetArgs, NodeCli, reserve_ports};
 use anyhow::{Context, Result, ensure};
 use neo_cryptography::Hex;
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
+use neo_primitives::durable_fs::ExclusiveFileLock;
 use neo_protocol::ProtocolSettings;
 use neo_wallets::{Contract, KeyPair, Nep6Wallet, Wallet as _};
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -29,7 +30,7 @@ pub(super) struct Network {
 pub(super) struct Layout {
     pub root: PathBuf,
     pub network: Network,
-    _lock: File,
+    _lock: ExclusiveFileLock,
 }
 
 fn write_new(path: &Path, data: &[u8]) -> Result<()> {
@@ -129,7 +130,7 @@ impl Layout {
             .read(true)
             .write(true)
             .open(parent.join(".devnet.lock"))?;
-        lock.try_lock()
+        let lock = ExclusiveFileLock::try_acquire(lock)
             .context("another devnet is using this directory")?;
         let root = parent.join("chain");
         let (mut network, existing) = Network::resolve(&root, args, cli)?;

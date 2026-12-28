@@ -2,6 +2,7 @@
 //! or PID supplied by the child is ever used to signal another process.
 
 use super::CRASH_LOOP_WINDOW;
+use neo_primitives::durable_fs::ExclusiveFileLock;
 use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io;
@@ -16,7 +17,7 @@ const MAX_RESTARTS: usize = 3;
 /// A unique directory per spawn, with a live lease for this child only.
 /// Drop the handle before removing the directory (also on Windows).
 pub(super) struct Grant {
-    lock: Option<(u32, File)>,
+    lock: Option<(u32, ExclusiveFileLock)>,
     directory: tempfile::TempDir,
 }
 
@@ -40,7 +41,7 @@ impl Grant {
 
     pub(super) fn bind(&mut self, pid: u32) -> io::Result<()> {
         let lock = File::create_new(self.directory.path().join(format!("{pid}.live")))?;
-        lock.try_lock().map_err(io::Error::other)?;
+        let lock = ExclusiveFileLock::try_acquire(lock).map_err(io::Error::other)?;
         self.lock = Some((pid, lock));
         Ok(())
     }

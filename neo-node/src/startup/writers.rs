@@ -3,15 +3,16 @@
 //! need exclusive ownership of each writable directory for their lifetime.
 
 use anyhow::{Context, Result, ensure};
+use neo_primitives::durable_fs::ExclusiveFileLock;
 use parking_lot::Mutex;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::path::Path;
 
 pub(crate) const LOCK_NAME: &str = ".neo-rs-writer.lock";
 
 #[derive(Default)]
 pub(super) struct StorageWriters {
-    files: Mutex<Vec<File>>,
+    files: Mutex<Vec<ExclusiveFileLock>>,
 }
 
 impl StorageWriters {
@@ -32,8 +33,8 @@ impl StorageWriters {
             file.metadata()?.is_file(),
             "expected a regular {feature} lock file"
         );
-        match file.try_lock() {
-            Ok(()) => {}
+        let guard = match ExclusiveFileLock::try_acquire(file) {
+            Ok(guard) => guard,
             Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
                 "{feature} database is already in use at {}. Stop its writer and use separate directories for the ledger and each index",
                 path.display()
@@ -43,8 +44,8 @@ impl StorageWriters {
                     format!("cannot lock {feature} database at {}", path.display())
                 });
             }
-        }
-        self.files.lock().push(file);
+        };
+        self.files.lock().push(guard);
         Ok(())
     }
 }
