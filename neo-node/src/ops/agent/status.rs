@@ -39,7 +39,7 @@ const TOOLS: [(&str, &str); 4] = [
     ),
     (
         SYNC,
-        "Compare the committed tip with headers, peer reports, state roots and index cursors. Snapshot history describes import time only.",
+        "Read sync_progress for the sampled phase and estimated target. Compare the committed tip with headers, peer reports, state roots and index cursors. Snapshot history describes import time only.",
     ),
     (
         COUNT,
@@ -564,6 +564,7 @@ pub(super) async fn call(
         // Import facts are bound to the ledger snapshot above, independently
         // of the health sampler's observations of live indexers.
         out["snapshot_history"] = json!(tip.snapshot_history);
+        out["sync_progress"] = json!(crate::sync::progress::SyncProgress::of(system).snapshot());
         index_status(&mut out, system, &state, tip.height, fresh);
     }
     if name == SYNC {

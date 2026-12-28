@@ -1396,14 +1396,31 @@ async fn snapshot_history_reaches_roles_and_agent_without_claiming_live_coverage
     }
     save(&history);
     assert_eq!(roles(), history);
+    use crate::sync::progress::SyncProgress;
+    let progress = SyncProgress::node(system.settings().network);
+    system
+        .add_service::<SyncProgress, _>(progress.clone())
+        .unwrap();
+    // Current peer reports do not change a receipt's imported height.
+    progress.peers(1, 2, 4, Some(2));
     for tool in ["neo_get_node_status", "neo_get_sync_status"] {
         let result = agent.call(AgentScope::Read, tool, json!({})).await.unwrap();
         assert_eq!(result["snapshot_history"], history);
+        assert_eq!(result["sync_progress"]["kind"], "p2p");
+        assert_eq!(result["sync_progress"]["phase"], "catching_up");
+        assert_eq!(
+            result["sync_progress"]["network"],
+            system.settings().network
+        );
+        assert_eq!(result["sync_progress"]["done"], 1);
+        assert_eq!(result["sync_progress"]["target_height"], 4);
+        assert_eq!(result["sync_progress"]["percent"], 25.0);
         assert!(result["indexers"].is_null());
     }
     for tool in ["neo_get_consensus_status", "neo_get_block_count"] {
         let result = agent.call(AgentScope::Read, tool, json!({})).await.unwrap();
         assert!(result.get("snapshot_history").is_none());
+        assert!(result.get("sync_progress").is_none());
     }
 
     // Use the durable source record even without a live health sample. A bad

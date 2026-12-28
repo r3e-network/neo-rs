@@ -13,6 +13,7 @@ from pathlib import Path
 
 VERSION = "2026-07-28"
 NODE = "neo_get_node_status"
+SYNC = "neo_get_sync_status"
 INTEGRATIONS = "neo_get_integrations"
 CONSENSUS = "neo_get_consensus_status"
 VALIDATORS = "neo_get_validator_set"
@@ -42,6 +43,13 @@ VOTING_FLAGS = ("active", "synchronized", "signing_error")
 INDEX_ROLES = ("exchange", "archive")
 INDEXERS = ("application_logs", "tokens_tracker")
 WORKER_POOLS = ("witness_workers", "trial_workers")
+SYNC_PHASES = (
+    "resolving", "checking_cache", "cached", "downloading", "verifying_download", "extracting",
+    "verifying_signature", "verifying_policy", "verifying_proof", "checking_references",
+    "restoring_ledger", "restoring_state", "restoring_logs", "restoring_tokens", "restoring_reads",
+    "checking_ledger", "checking_indexes", "building_trie", "verifying_state", "scanning_prefix", "replaying", "flushing",
+    "connecting", "catching_up", "following", "completed",
+)
 
 
 class MonitorError(Exception):
@@ -157,7 +165,7 @@ class Agent:
         self.seq = 0
 
     def read(self, tool=None, **args):
-        if tool not in (None, NODE, INTEGRATIONS, CONSENSUS, VALIDATORS, COUNCIL, INSPECT,
+        if tool not in (None, NODE, SYNC, INTEGRATIONS, CONSENSUS, VALIDATORS, COUNCIL, INSPECT,
                         PENDING_COUNCIL, TRANSFERS, RANGE, TRANSACTIONS, DEVNET, TRANSACTION, NEOFS):
             raise MonitorError("unsupported_tool")
         method = "tools/call" if tool else "server/discover"
@@ -371,6 +379,62 @@ def expire_readiness(out, now, clock_changed):
         probe["same_height"] = probe["current_height"] == node["current_height"]
         if not probe["same_height"]:
             out["uncertain"].append("readiness_height_changed")
+
+
+def sync_progress(data, magic, height):
+    """Project only the counters and enums in neo-rs.sync.progress.v1."""
+    if data is None:
+        return None
+    if data["schema"] != "neo-rs.sync.progress.v1" or unsigned(data["network"], 32) != magic:
+        raise ValueError
+
+    def counts(sample):
+        done, total = unsigned(sample["done"]), sample["total"]
+        if total is not None and unsigned(total) < max(1, done):
+            raise ValueError
+        return {"done": done, "total": total}
+
+    row = counts(data)
+    done, total = row["done"], row["total"]
+    kind = choice(data["kind"], ("fast_sync", "ncsp_v2", "ncsp_v3", "ncsp_v4", "acc", "neofs",
+                                  "state_bundle", "neofs_snapshot", "state_sidecar", "p2p"))
+    phase = choice(data["phase"], SYNC_PHASES)
+    state = choice(data["state"], ("running", "completed", "failed"))
+    unit = choice(data["unit"], (None, "bytes", "blocks", "rows"))
+    target = data["target_height"]
+    if target is not None:
+        unsigned(target, 32)
+    if (unit is None and (done or total is not None)) or (state == "completed") != (phase == "completed"):
+        raise ValueError
+    if kind == "p2p":
+        # The peer target is an estimate. It is absent when following or still connecting.
+        choice(phase, ("connecting", "catching_up", "following"))
+        if (unit != "blocks" or total != target or (target is not None) != (phase == "catching_up")
+                or (target is not None and target <= done)):
+            raise ValueError
+        row["same_height"] = unsigned(done, 32) == height
+
+    percent, rate, eta = data["percent"], data["rate_per_second"], data["eta_seconds"]
+    expected_percent = None if total is None else done * 10_000 // total / 100
+    if percent != expected_percent or (percent is not None and type(percent) not in (int, float)):
+        raise ValueError
+    if rate is not None and (type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0
+                             or not done or state != "running" or phase in ("connecting", "following")):
+        raise ValueError
+    if eta is not None and (not unsigned(eta) or rate is None or total is None or total == done):
+        raise ValueError
+    download = None if data["download"] is None else counts(data["download"])
+    if phase == "downloading" and unit == "bytes" and download != row:
+        raise ValueError
+    if "unchanged_seconds" in data:
+        quiet = unsigned(data["unchanged_seconds"])
+        if quiet > unsigned(data["elapsed_seconds"]) or rate is not None or eta is not None:
+            raise ValueError
+        row["unchanged_seconds"] = quiet
+    return dict(row, schema=data["schema"], network=magic, kind=kind, phase=phase, state=state,
+                unit=unit, target_height=target, percent=percent, rate_per_second=rate,
+                eta_seconds=eta, elapsed_seconds=unsigned(data["elapsed_seconds"]),
+                updated_at_unix=unsigned(data["updated_at_unix"]), download=download)
 
 
 def worker_load(data):
@@ -880,6 +944,16 @@ def expire_samples(out, now, clock_changed):
     if "integrations" in out:
         expire_readiness(out, now, clock_changed)
     node, second = out.get("node"), out.get("consensus")
+    progress = (node or {}).get("sync_progress")
+    if progress is not None:
+        # Preserve the last counters even when the live rate can no longer be used.
+        stamp = progress["updated_at_unix"]
+        stale = stamp > out["observed_at_unix_ms"] // 1000 or now // 1000 - stamp > MAX_AGE_MS // 1000
+        progress["stale"] = stale or node["sample_status"] != "fresh"
+        if progress["stale"]:
+            progress.update(rate_per_second=None, eta_seconds=None)
+            if node["sample_status"] == "fresh":
+                out["uncertain"].append("sync_progress_sample")
     # A delayed response can expire the observation that explained this wait.
     for sample in (node, second):
         if (sample and sample.get("reason") == "initial_sync_peers"
@@ -1106,6 +1180,8 @@ def snapshot(agent, args, expected):
                 reason=label(data["reason"]), role_status=role_sample(data))
     if "snapshot_history" in data:
         node["snapshot_history"] = snapshot_history(data["snapshot_history"], magic, h, tip)
+    if "sync_progress" in data:
+        node["sync_progress"] = sync_progress(data["sync_progress"], magic, h)
     project_recovery(node, data)
     if node["role"] in INDEX_ROLES and node["role_status"] and data.get("indexers") is not None:
         node["indexers"] = indexer_sample(data["indexers"], node["role_status"])

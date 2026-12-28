@@ -326,6 +326,106 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertTrue(result[3]["local_policy"]["held"])
         self.assertEqual(result[4]["status"], "not_found")
 
+    def progress(self, **changes):
+        row = dict(schema="neo-rs.sync.progress.v1", network=42, kind="p2p", state="running",
+                   phase="catching_up", unit="blocks", done=8, total=20, target_height=20,
+                   percent=40.0, rate_per_second=2.5, eta_seconds=5, elapsed_seconds=12,
+                   updated_at_unix=NOW // 1000, download=None)
+        row.update(changes)
+        self.node["sync_progress"] = row
+        return row
+
+    def test_sync_progress_is_optional_and_uses_the_existing_node_request(self):
+        self.assertNotIn("sync_progress", self.run_cli()[0]["node"])
+        self.node["sync_progress"] = None
+        self.assertIsNone(self.run_cli()[0]["node"]["sync_progress"])
+        self.calls.clear()
+        row = self.progress()
+        self.node["sync_progress"] = dict(row, source=PRIVATE)
+        line, = self.run_cli()
+        self.assertEqual(self.calls, [(None, None), (monitor.NODE, {})])
+        self.assertEqual(line["node"]["sync_progress"], dict(row, same_height=False, stale=False))
+        self.assertEqual(line["node"]["current_height"], 10)
+        self.assertEqual(line["uncertain"], [])
+        self.tools[monitor.SYNC] = dict(self.tip, sync_progress=row)
+        agent = monitor.Agent(49342, TOKEN)
+        agent.read()
+        self.assertEqual(agent.read(monitor.SYNC)["sync_progress"], row)
+
+    def test_sync_progress_verification_counts_are_not_heights_or_installed_indexes(self):
+        for phase, unit, done, total in (("checking_ledger", "blocks", 20, 20),
+                                         ("checking_indexes", "rows", 2**64 - 2, 2**64 - 1)):
+            row = self.progress(kind="ncsp_v4", phase=phase, unit=unit, done=done, total=total,
+                                target_height=19, percent=100 if done == total else 99.99,
+                                rate_per_second=None, eta_seconds=None)
+            node = self.run_cli()[0]["node"]
+            self.assertEqual(node["sync_progress"], dict(row, stale=False))
+            self.assertEqual(node["current_height"], 10)
+            self.assertNotIn("indexers", node)
+
+    def test_sync_progress_handles_slow_prefix_and_state_only_tasks(self):
+        for kind, phase in (("acc", "scanning_prefix"), ("state_bundle", "restoring_state"),
+                            ("state_sidecar", "restoring_state"), ("neofs_snapshot", "restoring_state")):
+            frame = self.progress(kind=kind, phase=phase, unit="blocks" if kind == "acc" else "rows",
+                                  elapsed_seconds=32, unchanged_seconds=24, rate_per_second=None,
+                                  eta_seconds=None, target_height=None)
+            self.assertEqual(self.run_cli()[0]["node"]["sync_progress"], dict(frame, stale=False))
+        self.progress(unchanged_seconds=30, rate_per_second=None, eta_seconds=None)
+        self.run_cli(error="invalid_response")
+
+    def test_sync_progress_has_no_invented_target_or_eta(self):
+        for phase in ("connecting", "following"):
+            row = self.progress(phase=phase, done=10, total=None, target_height=None,
+                                percent=None, rate_per_second=None, eta_seconds=None)
+            result = self.run_cli()[0]["node"]["sync_progress"]
+            self.assertEqual(result, dict(row, same_height=True, stale=False))
+        # A completed file download says nothing about index restoration.
+        row = self.progress(kind="ncsp_v4", phase="restoring_logs", unit="rows", state="failed",
+                            download={"done": 2048, "total": 2048}, rate_per_second=None, eta_seconds=None)
+        self.node["sync_progress"] = dict(row, download=dict(row["download"], path=PRIVATE))
+        self.assertEqual(self.run_cli()[0]["node"]["sync_progress"], dict(row, stale=False))
+        self.progress(kind="fast_sync", phase="downloading", unit="bytes", total=None,
+                      percent=None, eta_seconds=None, download={"done": 8, "total": None})
+        row = self.run_cli()[0]["node"]["sync_progress"]
+        self.assertEqual(row["rate_per_second"], 2.5)
+        self.assertIsNone(row["eta_seconds"])
+        self.assertIsNone(row["percent"])
+
+    def test_sync_progress_keeps_counts_but_expires_estimates(self):
+        self.progress()
+        self.statuses(1)
+        for delay in (4990, 4991, -1):
+            row = self.delayed_cli(monitor.TRANSACTIONS, delay, "--tx", HASHES[0])["node"]["sync_progress"]
+            self.assertEqual(row["stale"], delay != 4990)
+            self.assertEqual((row["done"], row["target_height"]), (8, 20))
+            self.assertEqual((row["rate_per_second"], row["eta_seconds"]),
+                             (2.5, 5) if delay == 4990 else (None, None))
+        self.clock.return_value = NOW * 1_000_000
+        for stamp in (NOW // 1000 - 6, NOW // 1000 + 1):
+            self.progress(updated_at_unix=stamp)
+            line, = self.run_cli()
+            self.assertIn("sync_progress_sample", line["uncertain"])
+            self.assertIsNone(line["node"]["sync_progress"]["rate_per_second"])
+        self.node["sample_status"] = "unavailable"
+        self.progress()
+        row = self.run_cli()[0]["node"]["sync_progress"]
+        self.assertTrue(row["stale"])
+        self.assertIsNone(row["eta_seconds"])
+        self.assertEqual(row["done"], 8)
+
+    def test_sync_progress_rejects_invalid_or_unscoped_fields(self):
+        for key, invalid in (
+            ("schema", PRIVATE), ("network", 43), ("kind", PRIVATE), ("phase", PRIVATE),
+            ("state", PRIVATE), ("unit", PRIVATE), ("done", True), ("total", 7),
+            ("percent", 100), ("target_height", 19), ("elapsed_seconds", -1),
+            ("updated_at_unix", 2**64), ("rate_per_second", float("nan")),
+            ("rate_per_second", float("inf")), ("rate_per_second", True),
+            ("eta_seconds", PRIVATE), ("download", {"done": PRIVATE, "total": 10}),
+        ):
+            with self.subTest(key=key, invalid=invalid):
+                self.progress(**{key: invalid})
+                self.run_cli(error="invalid_response")
+
     def test_worker_load_uses_only_node_status_and_five_public_counters_per_pool(self):
         legacy = self.run_cli()[0]["node"]
         self.assertNotIn("witness_workers", legacy)
