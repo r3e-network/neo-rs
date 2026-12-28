@@ -2,6 +2,8 @@
 
 An upgrade takes effect when the serving process restarts. The built-in supervisor restarts it after a live swap. For manual installation or rollback, restart the service yourself. Plan for downtime and verify that you can restore your data and wallet backups before maintenance.
 
+**Upgrading from v1.2.0?** That binary lacks the `upgrade` commands and `--autoupgrade`. Download the [v1.3.0 release](https://github.com/r3e-network/neo-rs/releases/tag/v1.3.0) for your platform and check the archive against `SHA256SUMS.txt`. Extract it to a separate directory. Use the new executable for `--check-config` with your existing configuration and working directory. Follow [Before switching](#before-switching) and replace the stopped service's binary manually or through your deployment manager. Retain the old executable and a restorable backup.
+
 | Operation | Command or guide |
 | --- | --- |
 | Check only | `neo-node upgrade check --json` |
@@ -14,7 +16,9 @@ An upgrade takes effect when the serving process restarts. The built-in supervis
 
 ## Automatic release checks
 
-The default is off. Add `--autoupgrade` to the existing N3 launch command, either before or after `run`. It enables supervision. It does not start the Web console, explorer or Agent, and neither `--supervise` nor `--autopilot` enables release checks.
+If `neo-node upgrade check --json` reports a GitHub HTTP error, the release status is unknown. When the error shows a positive retry delay, wait at least that many seconds before checking again.
+
+Automatic updates are off by default. Add `--autoupgrade` to the existing N3 launch command, either before or after `run`. It enables supervision. It does not start the Web console, explorer or Agent, and neither `--supervise` nor `--autopilot` enables release checks.
 
 ```bash
 # Verify the current configuration and print one JSON compatibility report.
