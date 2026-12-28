@@ -202,6 +202,8 @@ async fn outcome(State(console): State<Console>, Path(raw): Path<String>) -> Res
             "confirmations",
             "vmstate",
             "execution_evidence",
+            "compact_history",
+            "witnesses_may_be_incomplete",
             "state_root_validated",
         ] {
             if let Some(value) = row.get_mut(field) {

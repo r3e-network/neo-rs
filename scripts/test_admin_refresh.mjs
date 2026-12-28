@@ -2187,6 +2187,47 @@ test('a slow session list cannot replace new input on the policy tab', async () 
   assert.equal(ui.root.innerHTML,'local draft');
 });
 
+for (const lang of ['en','zh']) {
+  test(lang+' role report separates NCSP import coverage from live indexes and enabled tracking', async () => {
+    const ui = open('config',lang), page = ui.module.roles(ui.root);
+    const report = {deployment:{role:'exchange',rpc:{},application_logs:true},editable:true,roles:[]};
+    ui.replies.set('/roles',report);
+    const heading = lang==='zh' ? /NCSP 导入时的历史范围/ : /History at NCSP import/;
+    await page.refresh();
+    assert.doesNotMatch(ui.root.innerHTML,heading);
+
+    const history = report.snapshot_history = {version:3,height:1250,ledger_from:23,compact_through:1200,
+      full_state:false,application_logs:{verified_from:1201,block_logs:null,transaction_logs:null},
+      tokens_tracker:{transfers:true,retention_blocks:60,max_transfers_per_account:500,seed:{height:1200}}};
+    await page.refresh();
+    const html = ui.root.innerHTML;
+    assert.match(html,heading);
+    assert.match(html,lang==='zh' ? /精简历史截止.*1,200/ : /Compact history through.*1,200/);
+    assert.match(html,/1,201 – 1,250/);
+    assert.match(html,lang==='zh' ? /每账户上限.*500/ : /Limit per account.*500/);
+    assert.match(html,lang==='zh' ? /不保证转账历史完整/ : /does not guarantee complete transfer history/);
+    assert.match(html,lang==='zh' ? /当前可查询范围/ : /current query coverage/);
+    assert.doesNotMatch(html,/Pending restart|等待重启/);
+
+    history.application_logs.verified_from = null;
+    history.tokens_tracker = null;
+    await page.refresh();
+    assert.match(ui.root.innerHTML,lang==='zh' ? /未核实区间/ : /No verified range/);
+    assert.doesNotMatch(ui.root.innerHTML,/1,201 – 1,250|每账户上限|Limit per account/);
+    history.version = 4;
+    history.compact_through = null;
+    history.application_logs = {verified_from:0,block_logs:1251,transaction_logs:0};
+    await page.refresh();
+    assert.match(ui.root.innerHTML,/0 – 1,250/);
+    assert.match(ui.root.innerHTML,/1,251 \/ 0/);
+    assert.doesNotMatch(ui.root.innerHTML,/精简历史截止|Compact history through/);
+    report.snapshot_history = null;
+    await page.refresh();
+    assert.doesNotMatch(ui.root.innerHTML,heading);
+    assert.deepEqual(ui.calls,Array(5).fill('/roles'));
+  });
+}
+
 test('pending service and wallet changes survive refresh with identical role summaries', async () => {
   const ui = open('config','en'), page = ui.module.roles(ui.root);
   const deployment = {role:'dev',rpc:{}};
@@ -3128,8 +3169,8 @@ test('an independent dBFT round on dev never replaces a named validator observat
   }
 });
 
-function outcomeFixture() {
-  const ui = open('outcome','en');
+function outcomeFixture(lang='en') {
+  const ui = open('outcome',lang);
   const txid = '0x'+'a2'.repeat(32);
   ui.S.overview.snapshot = {network_magic:'0x0000007b'};
   const path = '/transactions/'+txid, output = ui.element('[role="status"]');
@@ -3143,6 +3184,28 @@ function outcomeFixture() {
     return output.innerHTML;
   }
   return {ui,path,output,button,result,check};
+}
+
+for (const lang of ['en','zh']) {
+  test(lang+' compact receipt provenance never decides execution or asserts complete witnesses',async()=>{
+    const {check} = outcomeFixture(lang);
+    const compact = lang==='zh' ? /NCSP 精简历史/ : /Compact NCSP history/;
+    const warning = lang==='zh' ? /原始见证.*可能不完整/ : /Original witnesses.*May be incomplete/;
+    const reconstructed = await check({compact_history:true,witnesses_may_be_incomplete:true});
+    assert.match(reconstructed,compact);
+    assert.match(reconstructed,warning);
+    assert.match(reconstructed,/HALT/);
+    const inclusion = await check({compact_history:true,witnesses_may_be_incomplete:null,
+      blockhash:null,vmstate:null,execution_evidence:'unknown'});
+    assert.match(inclusion,compact);
+    assert.match(inclusion,lang==='zh' ? /原始见证.*未核实/ : /Original witnesses.*Unverified/);
+    assert.doesNotMatch(inclusion,/HALT/);
+    for (const compact_history of [null,false,undefined]) {
+      const ordinary = await check({compact_history,witnesses_may_be_incomplete:null});
+      assert.doesNotMatch(ordinary,compact);
+      assert.doesNotMatch(ordinary,/原始见证|Original witnesses/);
+    }
+  });
 }
 
 test('explicit local result checks separate execution from inclusion and never expose raw data',async()=>{

@@ -1315,6 +1315,99 @@ fn running_wallet_bindings_are_bounded_and_never_report_other_provider_selectors
     );
 }
 
+#[cfg(feature = "mcp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_history_reaches_roles_and_agent_without_claiming_live_coverage() {
+    use crate::cli::NodeCli;
+    use crate::ops::agent::{Server, Tools};
+    use crate::ops::health::HealthState;
+    use crate::ops::integrations::Integrations;
+    use neo_rpc_server::admin::api::{AgentAccess, AgentScope};
+    use neo_system::snapshot_history::SnapshotHistory;
+    use tokio::sync::RwLock;
+
+    let mut settings = ProtocolSettings::testnet();
+    settings.seed_list.clear();
+    let system = NeoSystem::new(settings, None, None).unwrap();
+    let config = NodeConfig::default();
+    let cli = Arc::new(NodeCli::parse_service_args(&[]).unwrap());
+    let roles = || {
+        let read = super::reports::roles_source(
+            std::path::Path::new(""),
+            None,
+            AdminNodeFacts::default(),
+            &config,
+            Arc::clone(&cli),
+            &system,
+        )
+        .unwrap();
+        read()["snapshot_history"].clone()
+    };
+    let agent = Server::new(
+        AgentAccess::new(Default::default(), &"a".repeat(32), None, None).unwrap(),
+        neo_rpc_server::admin::AdminMempool::new(system.clone(), None),
+        Arc::new(RwLock::new(HealthState::default())),
+        None,
+        &cli,
+        &config,
+        false,
+        Integrations::new(&cli, &config, None, false, &[], None),
+    );
+    let node = || agent.call(AgentScope::Read, "neo_get_node_status", json!({}));
+    assert!(roles().is_null());
+    assert!(node().await.unwrap()["snapshot_history"].is_null());
+
+    // Seed an in-memory ledger view. Its tip is readable even when the
+    // independent health sampler has not published any index observations.
+    let mut header = neo_protocol::payloads::Header::new();
+    header.set_index(1);
+    header.set_prev_hash(system.genesis_block().hash());
+    let hash = header.try_hash().unwrap();
+    let mut view = system.context().store_snapshot_cache();
+    neo_execution::LedgerContract::new()
+        .persist_empty_block_fast(view.data_cache(), &header, &hash)
+        .unwrap();
+    view.try_commit().unwrap();
+    drop(view);
+    let history = json!({
+        "version":3, "network":system.settings().network, "height":1,
+        "block_hash":hash.to_string(), "state_root":neo_primitives::UInt256::from([7;32]).to_string(),
+        "ledger_from":1, "compact_through":1, "full_state":false,
+        "application_logs":{"retention_blocks":100,"verified_from":null,
+            "block_logs":null,"transaction_logs":null},
+        "tokens_tracker":null, "state_reads":null
+    });
+    let save = |data: &JsonValue| {
+        let mut cache = system.context().store_snapshot_cache();
+        cache
+            .try_update(
+                SnapshotHistory::key(),
+                neo_storage::StorageItem::from_bytes(serde_json::to_vec(data).unwrap()),
+            )
+            .unwrap();
+        cache.try_commit().unwrap();
+    };
+    let mut foreign = history.clone();
+    foreign["network"] = json!(system.settings().network ^ 1);
+    for invalid in [json!({}), foreign] {
+        save(&invalid);
+        assert!(roles().is_null());
+        assert!(node().await.unwrap()["snapshot_history"].is_null());
+    }
+    save(&history);
+    assert_eq!(roles(), history);
+    for tool in ["neo_get_node_status", "neo_get_sync_status"] {
+        let result = agent.call(AgentScope::Read, tool, json!({})).await.unwrap();
+        assert_eq!(result["snapshot_history"], history);
+        assert!(result["indexers"].is_null());
+    }
+    for tool in ["neo_get_consensus_status", "neo_get_block_count"] {
+        let result = agent.call(AgentScope::Read, tool, json!({})).await.unwrap();
+        assert!(result.get("snapshot_history").is_none());
+    }
+    system.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn configured_services_are_not_necessarily_running_or_authorized_to_sign() {
     let system = NeoSystem::new(ProtocolSettings::default(), None, None).unwrap();

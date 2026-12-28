@@ -452,6 +452,21 @@ pub(super) fn roles_source(
         system.settings().address_version,
     );
     let deployment = active.role_preview();
+    // Offline imports finish before the console starts. Keep only the facts,
+    // never the read transaction or an inferred live index horizon.
+    let history = system.try_read_snapshot().ok().and_then(|view| {
+        let tip = neo_execution::LedgerContract::new()
+            .current_index(&view)
+            .ok()?;
+        neo_system::snapshot_history::SnapshotHistory::read_bound(
+            &view,
+            system.settings().network,
+            tip,
+        )
+        .ok()
+        .flatten()
+    });
+    let history = json!(history);
     // Legacy profiles may enable a dBFT service independently of a role.
     // A named validator must always use the role monitor's election evidence.
     let independent = !matches!(active.role, Some(NodeRole::Consensus | NodeRole::Candidate));
@@ -501,6 +516,7 @@ pub(super) fn roles_source(
         report["identity_locked"] = json!(identity_locked);
         report["local_signer_bindings"] = bindings.clone();
         report["deployment"] = deployment.clone();
+        report["snapshot_history"] = history.clone();
         report
     }))
 }

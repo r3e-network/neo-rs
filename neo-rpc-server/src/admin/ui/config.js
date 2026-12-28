@@ -418,6 +418,35 @@ function bootDetails(report) {
     ${summary(thisBoot,report.deployment)}${summary(nextBoot,report.next_boot || report.deployment)}</div></details>`;
 }
 
+function importedHistory(h) {
+  if (!h || !Number.isSafeInteger(h.height) || h.height < 1) return '';
+  const logs = h.application_logs, tokens = h.tokens_tracker;
+  const absent = t('未包含','Not included');
+  const rows = [
+    [t('导入高度','Imported height'),fmt(h.height) + ' · NCSP v' + fmt(h.version)],
+    [t('保留区块头起点（不含创世块）','First retained non-genesis header'),fmt(h.ledger_from)],
+  ];
+  if (h.compact_through != null) rows.push([t('精简历史截止（含）','Compact history through'),fmt(h.compact_through)]);
+  rows.push([t('已核对的应用日志','Verified application logs'),!logs ? absent :
+    Number.isSafeInteger(logs.verified_from) && logs.verified_from >= 0 && logs.verified_from <= h.height
+      ? fmt(logs.verified_from) + ' – ' + fmt(h.height) : t('未核实区间','No verified range')]);
+  if (logs?.block_logs != null || logs?.transaction_logs != null) {
+    rows.push([t('区块回执 / 交易回执','Block / transaction receipts'),fmt(logs.block_logs) + ' / ' + fmt(logs.transaction_logs)]);
+  }
+  rows.push([t('转账历史索引','Transfer history index'),tokens ? toggleLabel(tokens.transfers) : absent]);
+  if (tokens?.transfers && tokens.retention_blocks != null) {
+    rows.push([t('转账保留块数','Transfer retention in blocks'),fmt(tokens.retention_blocks)]);
+  }
+  if (tokens?.transfers && tokens.max_transfers_per_account != null) {
+    rows.push([t('每账户上限','Limit per account'),fmt(tokens.max_transfers_per_account)]);
+  }
+  rows.push([t('从起始状态保留历史树','Keep state history from the starting state'),toggleLabel(h.full_state)]);
+  const compact = h.compact_through == null ? '' : t('精简区间可能缺少交易原文或见证。','Compact history may omit transaction bodies or witnesses. ');
+  return section(t('NCSP 导入时的历史范围','History at NCSP import'),pairs(rows) + note(compact +
+    t('开启索引或核实余额不保证转账历史完整。当前可查询范围还取决于保留策略和索引进度。',
+      'An index or a verified balance does not guarantee complete transfer history. Retention and indexing progress affect current query coverage.')));
+}
+
 export function roles(root) {
   let report, timer;
   const dispose = () => clearTimeout(timer);
@@ -465,7 +494,8 @@ export function roles(root) {
     const started = performance.now();
     report = await read();
     if (!root.isConnected) return;
-    root.innerHTML = `<div id="role-state">${draw(report,started)}</div>` + (report.editable ? '' : profileRequired()) +
+    root.innerHTML = `<div id="role-state">${draw(report,started)}</div>` + importedHistory(report.snapshot_history) +
+      (report.editable ? '' : profileRequired()) +
       pendingSettings(report) + candidate(report) +
       (report.wallet_pinned ? note(t('启动时已指定钱包，配置文件中的钱包绑定不会替换它。',
         'The wallet was selected at startup. Profile settings cannot replace it.')) : '') +

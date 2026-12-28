@@ -42,6 +42,11 @@ function describe(result) {
     facts.push([t('所在区块','Included at'),fmt(block)],
       [t('确认数','Confirmations'),fmt(result.confirmations)]);
     if (result.blockhash) facts.push([t('区块哈希','Block hash'),copy(result.blockhash)]);
+    if (result.compact_history === true) {
+      facts.push([t('历史来源','History source'),t('NCSP 精简历史','Compact NCSP history')],
+        [t('原始见证','Original witnesses'),result.witnesses_may_be_incomplete === true
+          ? badge(t('可能不完整','May be incomplete'),'warn') : t('未核实','Unverified')]);
+    }
     if (supported && (vm === 'HALT' || vm === 'FAULT')) {
       tone = vm === 'HALT' ? 'ok' : 'err';
       label = (vm === 'HALT' ? t('已入块，执行成功','Included, execution succeeded')

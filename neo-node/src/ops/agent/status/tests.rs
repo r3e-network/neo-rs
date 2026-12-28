@@ -42,6 +42,7 @@ fn genesis_skew_or_unknown_interval_is_not_evidence_of_a_stalled_chain() {
         timestamp: 1_000,
         interval: Some(20_000),
         hash: UInt256::default(),
+        snapshot_history: None,
     };
     assert_eq!(tip.age_intervals(u64::MAX), None);
     assert_eq!(tip.count(), 1);

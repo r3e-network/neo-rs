@@ -15,6 +15,7 @@ use neo_execution::ledger::validation::transaction_workers::{
 use neo_execution::{LedgerContract, PolicyContract};
 use neo_primitives::UInt256;
 use neo_system::NeoSystem;
+use neo_system::snapshot_history::SnapshotHistory;
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -30,7 +31,7 @@ const COUNT: &str = "neo_get_block_count";
 const TOOLS: [(&str, &str); 4] = [
     (
         NODE,
-        "Read the ledger tip, role readiness, Oracle or state voter activity, indexes, pool counts, witness and simulation load, local block VM activity, rebroadcast worker, consensus progress and recovery. Queued work does not prove delivery. Local execution does not prove confirmation.",
+        "Read the ledger tip, role readiness, Oracle or state voter activity, indexes, pool counts, witness and simulation load, local block VM activity, rebroadcast worker, consensus progress and recovery. Snapshot history describes import time only. Queued work does not prove delivery. Local execution does not prove confirmation.",
     ),
     (
         CONSENSUS,
@@ -38,7 +39,7 @@ const TOOLS: [(&str, &str); 4] = [
     ),
     (
         SYNC,
-        "Compare the committed tip with headers, peer reports, state roots and index cursors.",
+        "Compare the committed tip with headers, peer reports, state roots and index cursors. Snapshot history describes import time only.",
     ),
     (
         COUNT,
@@ -63,12 +64,13 @@ struct Tip {
     hash: UInt256,
     timestamp: u64,
     interval: Option<u32>,
+    snapshot_history: Option<SnapshotHistory>,
 }
 
 impl Tip {
     // The health sampler publishes height before timestamp. Read the actual
     // header and the effective interval from the same short-lived snapshot.
-    fn read(system: &NeoSystem) -> Option<Self> {
+    fn read(system: &NeoSystem, with_history: bool) -> Option<Self> {
         let snap = system.try_read_snapshot().ok()?;
         let ledger = LedgerContract::new();
         let height = ledger.current_index(&snap).ok()?;
@@ -89,6 +91,13 @@ impl Tip {
             hash,
             timestamp: header.timestamp(),
             interval,
+            snapshot_history: if with_history {
+                SnapshotHistory::read_bound(&snap, settings.network, height)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            },
         })
     }
 
@@ -474,7 +483,8 @@ pub(super) async fn call(
         None
     };
     let reader = system.clone();
-    let Some(tip) = tokio::task::spawn_blocking(move || Tip::read(&reader))
+    let with_history = matches!(name, NODE | SYNC);
+    let Some(tip) = tokio::task::spawn_blocking(move || Tip::read(&reader, with_history))
         .await
         .ok()
         .flatten()
@@ -551,6 +561,9 @@ pub(super) async fn call(
         );
     }
     if name != CONSENSUS {
+        // Import facts are bound to the ledger snapshot above, independently
+        // of the health sampler's observations of live indexers.
+        out["snapshot_history"] = json!(tip.snapshot_history);
         index_status(&mut out, system, &state, tip.height, fresh);
     }
     if name == SYNC {
