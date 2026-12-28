@@ -34,7 +34,7 @@ use crate::sync::ncsp::format::{
     TAG_SECTION6_TOKEN_HINTS_FRAME, TAG_SECTION7_TAIL_BLOCKS_FRAME, read_manifest,
 };
 use crate::sync::ncsp::state_snapshot::bootstrap::{
-    apply_cutoff_import, clear_ncsp_import_in_progress, has_incomplete_ncsp_import,
+    apply_cutoff_import, finish_import, has_incomplete_ncsp_import,
     rollback_incomplete_ncsp_import, verify_next_block, verify_window,
 };
 use crate::sync::ncsp::state_snapshot::constants::PIPELINE_SHUTDOWN;
@@ -48,7 +48,6 @@ use crate::sync::ncsp::verify::{
 use anyhow::{Context, Result, bail};
 use neo_protocol::payloads::Block;
 use neo_rpc_server::application_logs::ApplicationLogsService;
-use neo_rpc_server::tokens_tracker::TokensTrackerService;
 use neo_storage::persistence::StoreCache;
 use neo_system::NeoSystem;
 use neo_system::state_service::commit_handlers::{
@@ -315,6 +314,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
     finish_stage(&mut stage, "verify_window");
     payload.sort_history_for_storage();
     finish_stage(&mut stage, "sort_history");
+    let mut hints_report = super::hints::VerifiedTokenHintsReport::default();
     let import_result: Result<(u64, u64)> = (|| {
         apply_cutoff_import(
             system,
@@ -331,7 +331,7 @@ pub(in crate::sync) fn import_downloaded_ncsp(
         drop((cutoff_state_entries, anchor_blocks, payload));
 
         // 4. Phase 2: Zero-trust NeoVM verification of Section 6 non-native token holder hints at cutoff.
-        let _hints_report =
+        hints_report =
             verify_and_seed_token_hints_at_cutoff(system, &manifest.cutoff_header, &token_hints)?;
         drop(token_hints);
         finish_stage(&mut stage, "release_cutoff_and_seed_hints");
@@ -344,9 +344,6 @@ pub(in crate::sync) fn import_downloaded_ncsp(
                 logs.record_ncsp_anchor(manifest.cutoff_height, &manifest.cutoff_header.hash())
                     .map_err(anyhow::Error::msg)
                     .context("persist verified NCSP cutoff in ApplicationLogs")?;
-            }
-            if let Ok(Some(tracker)) = system.get_service::<TokensTrackerService>() {
-                tracker.flush();
             }
             return Ok((0, 0));
         }
@@ -547,21 +544,20 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             .reanchor_runtime_caches_to_store_tip()
             .map_err(|e| anyhow::anyhow!("reanchor runtime caches after NCSP v3 import: {e}"))?;
 
-        if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
-            logs.flush();
-        }
-        if let Ok(Some(tracker)) = system.get_service::<TokensTrackerService>() {
-            tracker.flush();
-        }
-        match store.try_flush_durable() {
-            Ok(()) => {}
-            Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
-            Err(e) => bail!("durable flush after NCSP v3 import: {e}"),
-        }
-
         Ok((tail_empty_blocks, tail_tx_blocks))
     })();
 
+    let import_result = import_result.and_then(|counts| {
+        crate::sync::ncsp::history::flush_indexes(system)?;
+        let history = crate::sync::ncsp::history::compact_history(
+            system,
+            &manifest,
+            layout.version(),
+            &hints_report,
+        )?;
+        finish_import(&system.store(), Some(&history))?;
+        Ok(counts)
+    });
     let (tail_empty_blocks, tail_tx_blocks) = match import_result {
         Ok(counts) => counts,
         Err(err) => {
@@ -571,7 +567,6 @@ pub(in crate::sync) fn import_downloaded_ncsp(
             return Err(err);
         }
     };
-    clear_ncsp_import_in_progress(&system.store())?;
     finish_stage(&mut stage, "finalize_import");
     let elapsed_secs = started.elapsed().as_secs_f64();
     info!(

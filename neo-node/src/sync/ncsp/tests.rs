@@ -1523,6 +1523,22 @@ async fn ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_sta
     assert!(summary.tip_witness_verified);
     assert_eq!(summary.traceable_tx_blocks, 7);
     assert_eq!(summary.traceable_empty_blocks_folded, 8);
+    let read_history = || {
+        let cache = neo_storage::persistence::StoreCache::new_from_snapshot(dst.store().snapshot());
+        neo_system::snapshot_history::SnapshotHistory::read(&cache)
+            .unwrap()
+            .unwrap()
+    };
+    let history = read_history();
+    assert_eq!(
+        (history.version, history.compact_through, history.height),
+        (3, Some(15), 30)
+    );
+    assert_eq!(history.block_hash, blocks[29].hash().to_string());
+    assert_eq!(history.application_logs.unwrap().verified_from, Some(16));
+    let tokens = history.tokens_tracker.unwrap();
+    assert!(tokens.nep17 && tokens.transfers);
+    assert_eq!(tokens.seed.unwrap().holder_hints, 1);
     let cutoff_hash = blocks[14].hash();
     assert_eq!(
         reconcile_balance(&dst, recipient)["ncsp_balance_seed"],
@@ -1666,6 +1682,13 @@ async fn ncsp_v3_stateful_fast_sync_matches_full_replay_for_logs_tracker_and_sta
     .expect("export cutoff-only retry");
     super::state_snapshot::bootstrap::mark_ncsp_import_in_progress(&dst.store()).unwrap();
     import_ncsp_file(&dst, &retry).expect("retry interrupted import");
+    let history = read_history();
+    assert_eq!(history.height, 15);
+    assert_eq!(history.application_logs.unwrap().verified_from, None);
+    assert_eq!(
+        history.tokens_tracker.unwrap().seed.unwrap().holder_hints,
+        0
+    );
     assert!(!has_incomplete_ncsp_import(&dst.store()));
     assert_eq!(dst.current_block_index(), 15);
     assert!(dst_logs_svc.get_transaction_log(&tx).is_none());

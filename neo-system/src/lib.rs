@@ -24,6 +24,7 @@ pub mod mempool;
 /// Embeddable Node-as-a-Library SDK (`NeoNodeBuilder`).
 pub mod sdk;
 pub mod services;
+pub mod snapshot_history;
 pub mod state_reads;
 pub mod state_service;
 

@@ -199,7 +199,11 @@ pub(crate) fn has_incomplete_ncsp_import(store: &Arc<dyn Store>) -> bool {
 fn flush_store_durable_best_effort(store: &Arc<dyn Store>, context: &str) -> Result<()> {
     match store.try_flush_durable() {
         Ok(()) => Ok(()),
-        Err(neo_storage::error::StorageError::InvalidOperation { .. }) => Ok(()),
+        Err(neo_storage::error::StorageError::InvalidOperation { .. })
+            if !store.supports_durable_writes() =>
+        {
+            Ok(())
+        }
         Err(e) => bail!("{context}: {e}"),
     }
 }
@@ -216,8 +220,20 @@ pub(in crate::sync::ncsp) fn mark_ncsp_import_in_progress(store: &Arc<dyn Store>
     flush_store_durable_best_effort(store, "durable flush NCSP v3 in-progress sentinel")
 }
 
-pub(in crate::sync::ncsp) fn clear_ncsp_import_in_progress(store: &Arc<dyn Store>) -> Result<()> {
+pub(in crate::sync::ncsp) fn finish_import(
+    store: &Arc<dyn Store>,
+    history: Option<&neo_system::snapshot_history::SnapshotHistory>,
+) -> Result<()> {
     let mut cache = StoreCache::new_from_store(Arc::clone(store), false);
+    // The visibility of the provenance record and the completion of the
+    // import must change in the same primary store transaction.
+    if let Some(history) = history {
+        flush_store_durable_best_effort(store, "flush ledger before NCSP publication")?;
+        cache.try_update(
+            neo_system::snapshot_history::SnapshotHistory::key(),
+            StorageItem::from_bytes(serde_json::to_vec(history)?),
+        )?;
+    }
     cache.delete(ncsp_import_sentinel_key());
     cache
         .try_commit()
@@ -277,7 +293,7 @@ pub(in crate::sync::ncsp) fn rollback_incomplete_ncsp_import(system: &Arc<NeoSys
         );
         return;
     }
-    if let Err(err) = clear_ncsp_import_in_progress(&store) {
+    if let Err(err) = finish_import(&store, None) {
         tracing::error!(
             target: "neo::ncsp",
             error = %err,
@@ -549,15 +565,11 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
             target: "neo",
             cutoff_height = manifest.cutoff_height,
             native_balances = bootstrapped,
-            "bootstrapped TokensTracker native NEO/GAS balances after NCSP v3 cutoff import"
+            "bootstrapped TokensTracker native NEO/GAS balances after NCSP cutoff import"
         );
     }
     crate::sync::ncsp::finish_stage(&mut stage, "seed_native_balances");
-    match store.try_flush_durable() {
-        Ok(()) => {}
-        Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
-        Err(e) => bail!("durable flush after NCSP v3 cutoff import: {e}"),
-    }
+    flush_store_durable_best_effort(&store, "durable flush after NCSP cutoff import")?;
     crate::sync::ncsp::finish_stage(&mut stage, "flush_cutoff");
     Ok(())
 }

@@ -16,6 +16,7 @@
 pub(crate) mod detached_signature;
 pub(crate) mod external_roots;
 mod format;
+mod history;
 mod oracle;
 pub(crate) mod published_trust;
 pub(crate) mod signing_command;
