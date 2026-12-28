@@ -60,6 +60,9 @@ pub(in crate::sync) fn import_with_key(
     let started = Instant::now();
     let progress = SyncProgress::of(system);
     progress.begin(SyncKind::NcspV4, Phase::VerifyingPolicy);
+    if let Some(tip) = catalog_tip {
+        progress.target_height(tip);
+    }
     require_empty_ledger(system)?;
     let target = Stores::attached(system)?;
     if let Some(needed) = settings.require_history {

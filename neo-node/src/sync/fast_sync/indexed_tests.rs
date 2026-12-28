@@ -201,6 +201,72 @@ async fn indexed_catalog_restart_keeps_advanced_tip_without_a_download_key() {
     system.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_rotated_direct_package_replaces_stale_cache_before_import() {
+    let key = MlDsa65KeyPair::from_seed([0x43; 32]).unwrap();
+    if !in_child(
+        "indexed_rotated_direct_package_replaces_stale_cache_before_import",
+        Some(&key),
+    ) {
+        return;
+    }
+    let (source, target, _, path, temp) = ncsp::download_fixture();
+    target.persist_genesis_if_absent().unwrap();
+    let reads = target.state_reads();
+    reads.set_persistent_store(Arc::new(MemoryStore::new()));
+    reads.set_enabled(true);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/latest.ncsp", listener.local_addr().unwrap());
+    let mut package = fs::read(&path).unwrap();
+    let pin = Crypto::sha256(&package);
+    let sig = temp.path().join("latest.sig");
+    detached_signature::sign_ncsp_file(&path, &sig, &key).unwrap();
+    let routes = file(Router::new(), "/latest.ncsp", package.clone());
+    let server = serve(
+        listener,
+        file(routes, "/latest.ncsp.sig", fs::read(sig).unwrap()),
+    );
+
+    // Simulate a former revision in a shared download directory. Its header
+    // and the legacy URL/size marker agree, but it is not today's package.
+    *package.last_mut().unwrap() ^= 1;
+    let mut settings = profile();
+    settings.keep_package = true;
+    settings.url = Some(url.clone());
+    settings.package_sha256 = Some(Crypto::sha256(&package));
+    let cached = |s: &FastSyncSection| {
+        let super::DownloadTarget::DirectPackage { file_name, .. } =
+            super::resolve_download_target(s, TESTNET_MAGIC).unwrap()
+        else {
+            panic!("expected a direct package")
+        };
+        Path::new(&s.cache_dir).join(file_name)
+    };
+    let old = cached(&settings);
+    fs::create_dir_all(&settings.cache_dir).unwrap();
+    fs::write(&old, &package).unwrap();
+    super::write_verified_marker(&old, &url, package.len() as u64).unwrap();
+    assert!(super::check_verified_marker(&old, &url));
+
+    settings.package_sha256 = Some(pin);
+    // A pin isolates the cache, but does not silently disable the optional
+    // source MD5. Both digests must match before any store is populated.
+    settings.md5 = Some("00".repeat(16));
+    rejects(&target, &settings, "MD5 mismatch").await;
+    settings.md5 = Some(super::file_md5_hex(&path).unwrap());
+    download(&target, &settings, false).await.unwrap();
+    assert_eq!(target.current_block_index(), source.current_block_index());
+    let current = cached(&settings);
+    assert_ne!(old, current);
+    assert_eq!(Crypto::sha256(&fs::read(current).unwrap()), pin);
+    assert_eq!(fs::read(old).unwrap(), package);
+
+    server.abort();
+    target.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
 fn file(router: Router, path: &str, bytes: Vec<u8>) -> Router {
     let bytes = Bytes::from(bytes);
     router.route(path, get(move || std::future::ready(bytes.clone())))

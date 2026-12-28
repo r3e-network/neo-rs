@@ -607,7 +607,10 @@ fn ngd_package_is_usable_rejects_non_hex_or_path_traversal_md5() {
     };
     assert!(ncsp_pkg.is_usable());
     assert_eq!(
-        super::catalog_package_file_name(&ncsp_pkg, &reqwest::Url::parse(&ncsp_pkg.path).unwrap()),
+        super::catalog_package_file_name(
+            &ncsp_pkg.preferred_checksum(),
+            &reqwest::Url::parse(&ncsp_pkg.path).unwrap()
+        ),
         format!("{}.ncsp", "a".repeat(64))
     );
 }

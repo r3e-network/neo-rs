@@ -194,7 +194,7 @@ fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn catalog_package_file_name(package: &NgdPackage, url: &reqwest::Url) -> String {
+fn catalog_package_file_name(checksum: &str, url: &reqwest::Url) -> String {
     let lower_path = url.path().to_ascii_lowercase();
     let ext = if lower_path.ends_with(".ncsp") {
         "ncsp"
@@ -203,7 +203,7 @@ fn catalog_package_file_name(package: &NgdPackage, url: &reqwest::Url) -> String
     } else {
         "zip"
     };
-    format!("{}.{ext}", package.preferred_checksum())
+    format!("{checksum}.{ext}")
 }
 
 /// Production fast-sync HTTP uses the strict SSRF host policy (no loopback /
@@ -283,11 +283,7 @@ fn url_is_json_catalog(parsed: &reqwest::Url) -> bool {
     parsed.path().to_ascii_lowercase().ends_with(".json")
 }
 
-fn direct_package_file_name(
-    parsed: &reqwest::Url,
-    url: &str,
-    expected_md5: Option<&str>,
-) -> String {
+fn direct_package_file_name(parsed: &reqwest::Url, url: &str, checksum: Option<&str>) -> String {
     let lower_path = parsed.path().to_ascii_lowercase();
     let ext = if lower_path.ends_with(".zip") {
         "zip"
@@ -296,8 +292,8 @@ fn direct_package_file_name(
     } else {
         "acc"
     };
-    let stem = if let Some(md5) = expected_md5 {
-        md5.to_ascii_lowercase()
+    let stem = if let Some(digest) = checksum {
+        digest.to_ascii_lowercase()
     } else {
         let digest = Crypto::sha256(url.as_bytes());
         format!("custom-{}", Hex::encode(&digest[..16]))
@@ -344,7 +340,11 @@ fn resolve_download_target(settings: &FastSyncSection, network: u32) -> Result<D
         None => None,
     };
 
-    let file_name = direct_package_file_name(&parsed, raw_url, expected_md5.as_deref());
+    // A stable mirror URL may rotate to a new package while older files,
+    // markers and non-contiguous resume bitmaps are still in the cache.
+    let pin = settings.package_sha256.map(Hex::encode);
+    let file_name =
+        direct_package_file_name(&parsed, raw_url, pin.as_deref().or(expected_md5.as_deref()));
     Ok(DownloadTarget::DirectPackage {
         url: raw_url.to_string(),
         expected_md5,
@@ -616,7 +616,8 @@ pub(crate) async fn run_ngd_fast_sync(
     let opts = DownloadOptions::from_connections(settings.connections);
     let cache_dir = PathBuf::from(&settings.cache_dir);
 
-    let (download_url, package_path, expected_md5, layout, catalog_tip) = match target {
+    let pin = settings.package_sha256.map(Hex::encode);
+    let (download_url, package_path, source_checksum, layout, catalog_tip) = match target {
         DownloadTarget::Catalog { catalog_url } => {
             let network_key = ngd_network_key(network)?;
             let catalog = fetch_catalog(&catalog_url, operator.as_deref())
@@ -677,11 +678,21 @@ pub(crate) async fn run_ngd_fast_sync(
                     "the published compact MainNet v2 checkpoint is only accepted via the default catalog without index trust. Select a signed indexed package for execution history"
                 );
             }
-            let dest = cache_dir.join(catalog_package_file_name(package, &url));
+            let advertised = package.preferred_checksum();
+            if let Some(pin) = pin.as_deref()
+                && is_valid_sha256_hex(&advertised)
+            {
+                // Reject a conflicting signed catalog before fetching its payload.
+                check_digest(pin, &advertised)?;
+            }
+            let dest = cache_dir.join(catalog_package_file_name(
+                pin.as_deref().unwrap_or(&advertised),
+                &url,
+            ));
             (
                 package.path.clone(),
                 dest,
-                Some(package.preferred_checksum()),
+                Some(advertised),
                 selected,
                 Some(package.end),
             )
@@ -714,14 +725,16 @@ pub(crate) async fn run_ngd_fast_sync(
     }
     fs::create_dir_all(&cache_dir)
         .with_context(|| format!("fast sync: failed to create {}", cache_dir.display()))?;
-    download_package_with_options(
-        &download_url,
-        &package_path,
-        expected_md5.as_deref(),
-        opts,
-        &progress,
-    )
-    .await?;
+    let checksum = pin.as_deref().or(source_checksum.as_deref());
+    download_package_with_options(&download_url, &package_path, checksum, opts, &progress).await?;
+    // A caller can also supply the legacy transport checksum. The receiver's
+    // SHA-256 never weakens the source check, including on a cache hit.
+    if pin.is_some()
+        && let Some(md5) = source_checksum.as_deref().filter(|s| is_valid_md5_hex(s))
+    {
+        progress.phase(Phase::VerifyingDownload);
+        verify_downloaded_file(&package_path, Some(md5)).await?;
+    }
     if layout == ImportLayout::Mainnet15929943 || crate::sync::ncsp::is_ncsp_file(&package_path)? {
         let mut sig_path = package_path.as_os_str().to_os_string();
         sig_path.push(".sig");
@@ -756,7 +769,7 @@ pub(crate) async fn run_ngd_fast_sync(
         let require_pqc_sig = settings.trust_indexes
             || layout == ImportLayout::Mainnet15929943
             || fast_sync_requires_ncsp_pqc_sig(version, env_pqc_pin, cfg!(test));
-        if !require_pqc_sig && expected_md5.is_some() {
+        if !require_pqc_sig && checksum.is_some() {
             warn!(
                 target: "neo::fast_sync",
                 package = %package_path.display(),
@@ -1052,6 +1065,14 @@ fn verify_package_archive_header(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("fast sync package {label} mismatch: expected {expected}, got {actual}")]
+struct DigestMismatch {
+    label: &'static str,
+    expected: String,
+    actual: String,
+}
+
 fn check_digest(expected: &str, actual: &str) -> Result<()> {
     if !actual.eq_ignore_ascii_case(expected) {
         let label = if is_valid_sha256_hex(expected) {
@@ -1059,7 +1080,11 @@ fn check_digest(expected: &str, actual: &str) -> Result<()> {
         } else {
             "MD5"
         };
-        bail!("fast sync package {label} mismatch: expected {expected}, got {actual}");
+        bail!(DigestMismatch {
+            label,
+            expected: expected.into(),
+            actual: actual.into()
+        });
     }
     Ok(())
 }
@@ -1211,7 +1236,7 @@ async fn download_parallel_ranges(
     url: &str,
     dest: &Path,
     total_len: u64,
-    expected_md5: Option<&str>,
+    checksum: Option<&str>,
     opts: DownloadOptions,
     progress: &SyncProgress,
 ) -> Result<RangeDownload> {
@@ -1349,7 +1374,7 @@ async fn download_parallel_ranges(
     }
 
     progress.phase(Phase::VerifyingDownload);
-    if let Err(err) = verify_downloaded_file(&part_path, expected_md5).await {
+    if let Err(err) = verify_downloaded_file(&part_path, checksum).await {
         let _ = fs::remove_file(&part_path);
         let _ = fs::remove_file(&meta_path);
         return Err(err);
@@ -1364,7 +1389,7 @@ async fn download_parallel_ranges(
         )
     })?;
     let _ = fs::remove_file(&meta_path);
-    if expected_md5.is_none() {
+    if checksum.is_none() {
         let _ = write_verified_marker(dest, url, total_len);
     }
     Ok(RangeDownload::Complete)
@@ -1379,32 +1404,24 @@ async fn download_parallel_ranges(
 async fn download_package_with_options(
     url: &str,
     dest: &Path,
-    expected_md5: Option<&str>,
+    checksum: Option<&str>,
     opts: DownloadOptions,
     progress: &SyncProgress,
 ) -> Result<()> {
     progress.phase(Phase::CheckingCache);
     if dest.is_file() {
-        if let Some(expected) = expected_md5 {
-            let path = dest.to_path_buf();
-            let is_sha256 = is_valid_sha256_hex(expected);
-            let existing = tokio::task::spawn_blocking(move || {
-                if is_sha256 {
-                    file_sha256_hex(&path)
-                } else {
-                    file_md5_hex(&path)
+        if let Some(expected) = checksum {
+            match verify_downloaded_file(dest, Some(expected)).await {
+                Ok(()) => {
+                    progress.phase(Phase::Cached);
+                    return Ok(());
                 }
-            })
-            .await??;
-            if existing.eq_ignore_ascii_case(expected) {
-                progress.phase(Phase::Cached);
-                return Ok(());
+                Err(error) if error.is::<DigestMismatch>() => {
+                    warn!(target: "neo::fast_sync", %error,
+                        "fast sync: checking whether the local archive can be resumed");
+                }
+                Err(error) => return Err(error),
             }
-            warn!(
-                target: "neo::fast_sync",
-                digest = if is_sha256 { "SHA-256" } else { "MD5" },
-                "fast sync: local package archive does not match expected checksum; re-downloading"
-            );
         } else if check_verified_marker(dest, url) {
             progress.phase(Phase::Cached);
             return Ok(());
@@ -1421,6 +1438,7 @@ async fn download_package_with_options(
     // A prior run may have left non-contiguous segments. Honor that
     // checkpoint even if the operator now requests a single connection.
     let has_parts = part_meta_path(dest).is_file() && part_data_path(dest).is_file();
+    let pinned_sha = checksum.is_some_and(is_valid_sha256_hex);
     if opts.connections > 1 || has_parts {
         progress.phase(Phase::Downloading);
         match probe_range_total(&client, url).await {
@@ -1433,17 +1451,16 @@ async fn download_package_with_options(
                         ..opts
                     };
                     let err = match download_parallel_ranges(
-                        &client,
-                        url,
-                        dest,
-                        total_len,
-                        expected_md5,
-                        pass,
-                        progress,
+                        &client, url, dest, total_len, checksum, pass, progress,
                     )
                     .await
                     {
                         Ok(RangeDownload::Complete) => return Ok(()),
+                        // Retry a stale checkpoint from scratch, but do not
+                        // repeatedly download the same complete wrong file.
+                        Err(error) if pinned_sha && !has_parts && error.is::<DigestMismatch>() => {
+                            return Err(error);
+                        }
                         Ok(RangeDownload::Partial(err)) if connections > 1 => {
                             warn!(
                                 target: "neo::fast_sync",
@@ -1487,13 +1504,17 @@ async fn download_package_with_options(
     }
 
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        match download_attempt_single(&client, url, dest, expected_md5, progress).await {
+        let resumed = dest.is_file();
+        match download_attempt_single(&client, url, dest, checksum, progress).await {
             Ok(()) => {
                 if opts.connections > 1 || has_parts {
                     let _ = fs::remove_file(part_meta_path(dest));
                     let _ = fs::remove_file(part_data_path(dest));
                 }
                 return Ok(());
+            }
+            Err(error) if pinned_sha && !resumed && error.is::<DigestMismatch>() => {
+                return Err(error);
             }
             Err(error) => {
                 warn!(
