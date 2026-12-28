@@ -5,6 +5,7 @@ use super::Stores;
 use crate::config::{NodeConfig, NodeRole};
 use anyhow::{Context, Result, ensure};
 use neo_protocol::ProtocolSettings;
+use neo_rpc_server::application_logs::ApplicationLogsSettings;
 use neo_rpc_server::tokens_tracker::TokensTrackerSettings;
 use neo_system::snapshot_history::SnapshotHistory;
 use serde::Serialize;
@@ -54,19 +55,15 @@ struct Reads {
     retention_blocks: Option<u32>,
 }
 
-impl Requirements {
-    pub(in crate::sync::ncsp) fn from_config(
-        config: &NodeConfig,
-        settings: &ProtocolSettings,
-    ) -> Result<Self> {
-        ensure!(
-            config.role != Some(NodeRole::NeoFs),
-            "NeoFS storage nodes cannot import an N3 snapshot"
-        );
-        config.validate_role_indexes(settings)?;
+/// Match startup's optional plugin discovery before inspecting, exporting or
+/// restoring indexes. An explicit TOML section overrides its legacy file.
+pub(crate) struct PluginIndexes {
+    pub(crate) logs: Option<ApplicationLogsSettings>,
+    pub(crate) tracker: Option<TokensTrackerSettings>,
+}
 
-        // Startup rejects explicit network conflicts but skips optional
-        // ApplicationLogs and TokensTracker plugin files for other networks.
+impl PluginIndexes {
+    pub(crate) fn resolve(config: &NodeConfig, settings: &ProtocolSettings) -> Result<Self> {
         for (plugin, network) in [
             (
                 "StateService",
@@ -86,6 +83,28 @@ impl Requirements {
                 "{plugin} network does not match the target network"
             );
         }
+        Ok(Self {
+            logs: config
+                .application_logs_settings(settings)?
+                .filter(|s| s.network == settings.network),
+            tracker: config
+                .tokens_tracker_settings(settings)?
+                .filter(|s| s.network == settings.network),
+        })
+    }
+}
+
+impl Requirements {
+    pub(in crate::sync::ncsp) fn from_config(
+        config: &NodeConfig,
+        settings: &ProtocolSettings,
+    ) -> Result<Self> {
+        ensure!(
+            config.role != Some(NodeRole::NeoFs),
+            "NeoFS storage nodes cannot import an N3 snapshot"
+        );
+        config.validate_role_indexes(settings)?;
+        let indexes = PluginIndexes::resolve(config, settings)?;
         let state_reads = if let Some(reads) = config.state_reads.as_ref().filter(|s| s.enabled) {
             ensure!(
                 reads.network.is_none_or(|n| n == settings.network),
@@ -106,17 +125,10 @@ impl Requirements {
             full_state: config
                 .state_service_settings(settings)?
                 .is_some_and(|s| s.full_state),
-            application_logs: config
-                .application_logs_settings(settings)?
-                .filter(|s| s.network == settings.network)
-                .map(|s| Logs {
-                    retention_blocks: s.retention_blocks,
-                }),
-            tokens_tracker: config
-                .tokens_tracker_settings(settings)?
-                .filter(|s| s.network == settings.network)
-                .as_ref()
-                .map(Tokens::from),
+            application_logs: indexes.logs.map(|s| Logs {
+                retention_blocks: s.retention_blocks,
+            }),
+            tokens_tracker: indexes.tracker.as_ref().map(Tokens::from),
             state_reads,
         })
     }

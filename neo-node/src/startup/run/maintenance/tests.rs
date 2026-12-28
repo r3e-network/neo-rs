@@ -203,3 +203,77 @@ async fn indexed_full_node_refuses_skipped_legacy_tracker_without_touching_it() 
     assert!(has_genesis(&system));
     assert_eq!(std::fs::read(record).unwrap(), b"legacy");
 }
+
+#[cfg(feature = "mdbx")]
+#[tokio::test]
+async fn indexed_plugins_require_matching_legacy_tracker_before_genesis() {
+    use neo_storage::persistence::{providers::mdbx::MdbxStoreProvider, storage::StorageConfig};
+    use std::fs;
+
+    if !crate::sync::ncsp::indexed::isolated_plugin_test(
+        "startup::run::maintenance::tests::indexed_plugins_require_matching_legacy_tracker_before_genesis",
+        |root| {
+            let dir = root.join("TokensTracker");
+            fs::create_dir_all(dir.join("old")).unwrap();
+            fs::write(dir.join("old/mdbx.dat"), b"legacy").unwrap();
+            let plugin = serde_json::json!({"PluginConfiguration": {
+                "Network": ProtocolSettings::testnet().network, "DBPath": "old",
+                "EnabledTrackers": ["NEP-17"]
+            }});
+            fs::write(dir.join("TokensTracker.json"), plugin.to_string()).unwrap();
+        },
+    ) {
+        return;
+    }
+
+    let config = NodeConfig::parse_deployment(
+        "[fast_sync]\ntrust_indexes = true",
+        Some("testnet"),
+        Some(NodeRole::Full),
+    )
+    .unwrap();
+    let settings = config.protocol_settings();
+    assert!(config.tokens_tracker.is_none());
+    let tracker = config.tokens_tracker_settings(&settings).unwrap().unwrap();
+    assert_eq!(tracker.network, settings.network);
+    assert!(tracker.enabled_nep17());
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("primary");
+    let provider = MdbxStoreProvider::from_storage_config(StorageConfig {
+        path: path.clone(),
+        ..Default::default()
+    });
+    let system = NeoSystem::new_with_state_service_deferring_genesis(
+        settings.clone(),
+        Some(Arc::new(provider)),
+        Some(path.to_str().unwrap().to_owned()),
+        None,
+    )
+    .unwrap();
+    assert!(
+        maybe_enable_tokens_tracker(&config, &settings, &system)
+            .unwrap()
+            .is_none()
+    );
+    let cli = NodeCli::parse_from(["neo-node", "--fast-sync"]);
+    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("TokensTracker"), "{err:#}");
+    assert!(!has_genesis(&system));
+    assert_eq!(fs::read("TokensTracker/old/mdbx.dat").unwrap(), b"legacy");
+    // An explicitly disabled section takes precedence over plugin discovery.
+    let disabled = NodeConfig::parse_deployment(
+        "[fast_sync]\ntrust_indexes = true\n[tokens_tracker]\nenabled = false",
+        Some("testnet"),
+        Some(NodeRole::Full),
+    )
+    .unwrap();
+    assert!(
+        !initialize_chain_and_run_maintenance(&cli, &disabled, true, &system, None, None)
+            .await
+            .unwrap()
+    );
+    assert!(has_genesis(&system));
+    system.shutdown().await.unwrap();
+}

@@ -267,3 +267,70 @@ fn configured_policy_matches_the_attached_stores_before_restore() {
             .to_string()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_plugins_export_skips_only_other_network_legacy_indexes() {
+    use crate::sync::ncsp::{self, indexed};
+    use std::fs;
+
+    if !indexed::isolated_plugin_test(
+        "sync::ncsp::indexed::requirements::tests::indexed_plugins_export_skips_only_other_network_legacy_indexes",
+        |root| {
+            for plugin in ["ApplicationLogs", "TokensTracker"] {
+                let dir = root.join(plugin);
+                fs::create_dir(&dir).unwrap();
+                let config = json!({"PluginConfiguration": {
+                    "Network": 1, "EnabledTrackers": ["NEP-17"]
+                }});
+                fs::write(dir.join(format!("{plugin}.json")), config.to_string()).unwrap();
+            }
+        },
+    ) {
+        return;
+    }
+    let (source, target, _key, _package, temp) = ncsp::download_fixture();
+    let settings = source.settings();
+    assert_ne!(settings.network, 1);
+    let profile = |text: &str| {
+        NodeConfig::parse_deployment(text, Some("testnet"), Some(NodeRole::Full)).unwrap()
+    };
+    let config = profile("");
+    assert_eq!(
+        config
+            .application_logs_settings(settings)
+            .unwrap()
+            .unwrap()
+            .network,
+        1
+    );
+    assert_eq!(
+        config
+            .tokens_tracker_settings(settings)
+            .unwrap()
+            .unwrap()
+            .network,
+        1
+    );
+    let required = Requirements::from_config(&config, settings).unwrap();
+    assert!(required.application_logs.is_none() && required.tokens_tracker.is_none());
+    let path = temp.path().join("local.ncsp");
+    let export = |config: &NodeConfig| {
+        indexed::export(config, settings, source.store(), &path, 1, |_| {
+            panic!("must not open a store on another network")
+        })
+    };
+    for section in ["application_logs", "tokens_tracker"] {
+        let wrong = profile(&format!("[{section}]\nenabled=true\nnetwork=1"));
+        assert!(Requirements::from_config(&wrong, settings).is_err());
+        assert!(export(&wrong).is_err());
+        assert!(!path.exists());
+    }
+    export(&config).unwrap();
+    let (manifest, _) =
+        indexed::format::Manifest::read_header(&mut fs::File::open(&path).unwrap()).unwrap();
+    assert!(
+        manifest.history.application_logs.is_none() && manifest.history.tokens_tracker.is_none()
+    );
+    source.shutdown().await.unwrap();
+    target.shutdown().await.unwrap();
+}

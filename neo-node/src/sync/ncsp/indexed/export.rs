@@ -35,24 +35,17 @@ pub(crate) fn export(
         open(path.to_str().context("non-UTF8 index source")?)
             .with_context(|| format!("open index {} read-only", path.display()))
     };
-    let logs = config
-        .application_logs_settings(settings)?
+    let indexes = PluginIndexes::resolve(config, settings)?;
+    let logs = indexes
+        .logs
         .map(|cfg| -> Result<_> {
-            ensure!(
-                cfg.network == settings.network,
-                "wrong ApplicationLogs network"
-            );
             let store = open_plugin(&resolve_application_logs_store_path(&cfg))?;
             Ok(Arc::new(ApplicationLogsService::try_new(cfg, store)?))
         })
         .transpose()?;
-    let tracker = config
-        .tokens_tracker_settings(settings)?
+    let tracker = indexes
+        .tracker
         .map(|cfg| -> Result<_> {
-            ensure!(
-                cfg.network == settings.network,
-                "wrong TokensTracker network"
-            );
             let store = open_plugin(&resolve_tokens_tracker_store_path(&cfg)?)?;
             Ok(Arc::new(TokensTrackerService::new(cfg, store)))
         })

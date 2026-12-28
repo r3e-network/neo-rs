@@ -11,6 +11,7 @@ mod package;
 mod records;
 mod requirements;
 pub(super) use package::inspect;
+pub(crate) use requirements::PluginIndexes;
 pub(super) use requirements::Requirements;
 
 use super::state_snapshot::bootstrap::has_incomplete_ncsp_import;
@@ -34,6 +35,31 @@ pub(in crate::sync) use import::{import, import_with_key};
 #[cfg(test)]
 pub(super) fn export_attached(system: &NeoSystem, path: &Path, level: i32) -> Result<()> {
     export::export_stores(&Stores::attached(system)?, system.settings(), path, level)
+}
+
+/// Run plugin discovery in a child so no concurrent test sees its paths or settings.
+#[cfg(test)]
+pub(crate) fn isolated_plugin_test(name: &str, setup: impl FnOnce(&Path)) -> bool {
+    const CHILD: &str = "NEO_RS_TEST_INDEXED_PLUGINS";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return true;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    setup(temp.path());
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .current_dir(temp.path())
+        .env(CHILD, name)
+        .env("NEO_PLUGINS_DIR", temp.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
 }
 
 /// The package controls neither store names nor host paths. Each destination

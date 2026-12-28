@@ -10,12 +10,13 @@ mod tests;
 fn check_indexed_services(config: &NodeConfig, system: &NeoSystem) -> Result<()> {
     use neo_rpc_server::tokens_tracker::TokensTrackerService;
 
-    if config.application_logs.as_ref().is_some_and(|s| s.enabled) {
+    let indexes = crate::sync::ncsp::indexed::PluginIndexes::resolve(config, system.settings())?;
+    if indexes.logs.is_some() {
         system
             .get_service::<ApplicationLogsService>()?
             .context("ApplicationLogs is enabled but unavailable for indexed NCSP")?;
     }
-    if config.tokens_tracker.as_ref().is_some_and(|s| s.enabled) {
+    if indexes.tracker.is_some() {
         system.get_service::<TokensTrackerService>()?
             .context("TokensTracker is enabled but unavailable for indexed NCSP. Check the network and legacy index path")?;
     }
