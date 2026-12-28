@@ -1,7 +1,7 @@
 //! Live contract state collection, root computation, and store writes.
 
 use super::constants::{LEDGER_ID, STATE_BATCH, STATE_SERVICE_ID};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
 use neo_storage::persistence::providers::MemoryStore;
 use neo_storage::persistence::{SeekDirection, StoreCache, store::Store};
@@ -48,28 +48,34 @@ pub(super) fn write_state_entries(
     store: &Arc<dyn Store>,
     entries: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<()> {
-    let chunk_size = STATE_BATCH;
-    let total_chunks = entries.len().div_ceil(chunk_size);
+    // Section 4 already uses the store's serialized keys (LE contract ID + suffix).
+    // Keep the importer's exclusions on both write paths, before the first commit.
+    for (key, _) in entries {
+        let prefix = key
+            .first_chunk::<4>()
+            .context("NCSP v3 state entry key is shorter than 4 bytes")?;
+        let id = i32::from_le_bytes(*prefix);
+        if id == LEDGER_ID || id == STATE_SERVICE_ID {
+            bail!("NCSP v3 state entry uses excluded contract id {id}");
+        }
+    }
 
-    for chunk_idx in 0..total_chunks {
-        let start = chunk_idx * chunk_size;
-        let end = (start + chunk_size).min(entries.len());
-        let chunk = &entries[start..end];
+    for chunk in entries.chunks(STATE_BATCH) {
+        // Borrow the sorted rows intact, including empty values. Only None asks
+        // for a snapshot fallback. A rejected commit must reach import rollback.
+        if let Some(result) = store.commit_tracked_and_raw_entries(&mut [], chunk, None) {
+            result.context("commit state batch")?;
+            continue;
+        }
 
         let mut cache = StoreCache::new_from_store(Arc::clone(store), false);
         for (key, value) in chunk {
-            let storage_key = StorageKey::from_bytes(key);
-            if storage_key.id == LEDGER_ID || storage_key.id == STATE_SERVICE_ID {
-                bail!(
-                    "NCSP v3 state entry uses excluded contract id {}",
-                    storage_key.id
-                );
-            }
-            cache.update(storage_key, StorageItem::from_bytes(value.clone()));
+            cache.try_update(StorageKey::from_bytes(key), StorageItem::from_slice(value))?;
         }
-        cache
-            .try_commit()
-            .map_err(|e| anyhow::anyhow!("commit state batch: {e}"))?;
+        cache.try_commit().context("commit state batch")?;
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
