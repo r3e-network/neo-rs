@@ -612,6 +612,67 @@ class AgentMonitorTests(unittest.TestCase):
                 self.run_cli("--tx", HASHES[0], error="invalid_response")
         self.assertNotIn(monitor.TRANSACTIONS, [tool for tool, _ in self.calls])
 
+    def assured_source(self):
+        source = self.imported_history()["source"]
+        source["indexes"] = {k: {"rows": 2, "sha256": "ab" * 32}
+                             for k in ("application_logs", "state_reads")}
+        source["assurance"] = {
+            "root_authority": "pinned_checkpoint", "state_validator_witness": False,
+            "rpc_origins": 2, "matched_indexes": ["application_logs", "state_reads"],
+            "proof": {"mode": "shards", "scope": "contract_state_only",
+                      "vkey": "0x" + "ab" * 32, "verifier_sha256": "cd" * 32,
+                      "proven_rows": source["contract_state_rows"],
+                      "verified_shards": 300, "rows_per_shard": 8192},
+        }
+        return source
+
+    def test_snapshot_assurance_reports_import_only_and_preserves_optional_proof(self):
+        source = self.assured_source()
+        self.statuses(1)
+        delayed = self.delayed_cli(monitor.TRANSACTIONS, 5001, "--tx", HASHES[0])
+        self.assertEqual(delayed["node"]["snapshot_history"]["source"], source)
+        check = source["assurance"]
+        check.update(root_authority="state_validator", state_validator_witness=True,
+                     rpc_origins=1, matched_indexes=[])
+        del source["indexes"]
+        proof = check["proof"]
+        del proof["verified_shards"], proof["rows_per_shard"]
+        source["contract_state_rows"] = 8192
+        proof.update(mode="single", proven_rows=8192)
+        self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"]["source"], source)
+        check["proof"] = None
+        self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"]["source"], source)
+        source["assurance"] = None
+        self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"]["source"], source)
+
+    def test_snapshot_assurance_rejects_inconsistent_checkpoint_or_proof_before_tx_lookup(self):
+        source = self.assured_source()
+        check = source["assurance"]
+        self.statuses(1)
+        for field, values in {
+            "root_authority": ["state_validator", "unknown"],
+            "state_validator_witness": [None, 1],
+            "rpc_origins": [0, 1, 2.0, True, 2**32],
+            "matched_indexes": [None, "application_logs", ["other"], ["tokens_tracker"],
+                                ["state_reads", "application_logs"], ["state_reads"] * 2],
+            "proof": [False, {}], "unexpected": [PRIVATE],
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value), patch.dict(check, {field: value}):
+                    self.run_cli("--tx", HASHES[0], error="invalid_response")
+        for field, values in {
+            "scope": ["execution"], "mode": ["single", "native"], "unexpected": [PRIVATE],
+            "vkey": ["ab" * 32, "0x" + "AB" * 32, "0x" + "a" * 63],
+            "verifier_sha256": [PRIVATE, "CD" * 32, "0x" + "cd" * 32],
+            "proven_rows": [0, True, source["contract_state_rows"] - 1],
+            "verified_shards": [None, 0, True, 298, 131073],
+            "rows_per_shard": [1, 8193, False, 8192.0],
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value), patch.dict(check["proof"], {field: value}):
+                    self.run_cli("--tx", HASHES[0], error="invalid_response")
+        self.assertNotIn(monitor.TRANSACTIONS, [tool for tool, _ in self.calls])
+
     def test_snapshot_history_preserves_compact_cutoff_seed_and_unverified_logs(self):
         self.gateway()
         history = self.imported_history()

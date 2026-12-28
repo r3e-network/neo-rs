@@ -418,23 +418,67 @@ function bootDetails(report) {
     ${summary(thisBoot,report.deployment)}${summary(nextBoot,report.next_boot || report.deployment)}</div></details>`;
 }
 
+const sourceIndexes = [
+  ['application_logs',t('应用日志','Application logs')],
+  ['tokens_tracker',t('代币索引','Token tracker')],
+  ['state_reads',t('状态读取记录','State reads')],
+];
+const digest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const sourceIndex = item => Number.isSafeInteger(item?.rows) && item.rows > 0 && digest(item.sha256);
+const rowCount = count => fmt(count) + t(' 行',count === 1 ? ' row' : ' rows');
+
 function sourceIndexDetails(indexes) {
   if (!indexes) return '';
   const rows = [];
-  for (const [name,label] of [
-    ['application_logs',t('应用日志','Application logs')],
-    ['tokens_tracker',t('代币索引','Token tracker')],
-    ['state_reads',t('状态读取记录','State reads')],
-  ]) {
+  for (const [name,label] of sourceIndexes) {
     const item = indexes[name];
-    if (!Number.isSafeInteger(item?.rows) || item.rows < 1 ||
-        typeof item.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(item.sha256)) continue;
-    const count = fmt(item.rows) + t(' 行',item.rows === 1 ? ' row' : ' rows');
-    rows.push([label+' · '+count,copy(name+'='+item.sha256)]);
+    if (sourceIndex(item)) rows.push([label+' · '+rowCount(item.rows),copy(name+'='+item.sha256)]);
   }
   if (!rows.length) return '';
   return note(t('原包索引不代表本机已启用。复制校验值作为 neo-node ncsp inspect --expect-index 的参数。',
     'Source package indexes may be disabled locally. Copy a value for neo-node ncsp inspect --expect-index.')) + pairs(rows);
+}
+
+function checkpointChecks(source) {
+  const checks = source?.assurance;
+  if (!checks || Object.keys(checks).some(key =>
+    !['root_authority','state_validator_witness','rpc_origins','matched_indexes','proof'].includes(key))) return '';
+  const {root_authority:root,state_validator_witness:witness,rpc_origins:origins,matched_indexes:matched,proof} = checks;
+  const pinned = root === 'pinned_checkpoint';
+  if (typeof witness !== 'boolean' || (!pinned && (root !== 'state_validator' || !witness)) ||
+      !Number.isSafeInteger(origins) || origins < (pinned ? 2 : 1) || origins > 0xffffffff ||
+      !Array.isArray(matched)) return '';
+  const sections = sourceIndexes.filter(([name]) => matched.includes(name) && sourceIndex(source.indexes?.[name]));
+  if (matched.length !== sections.length || sections.some(([name],i) => name !== matched[i])) return '';
+  const rows = [
+    [t('状态根依据','Root authority'),pinned ? t('固定检查点','Pinned checkpoint') : t('状态验证人','State validator')],
+    [t('状态验证人见证','State validator witness'),witness ? t('已提供','Present') : t('未提供','Absent')],
+    [t('RPC 来源数','RPC origins'),fmt(origins)],
+    [t('已比对索引','Matched indexes'),sections.map(([,label]) => label).join(' · ') || t('无','None')],
+  ];
+  const label = t('合约状态证明','Contract-state proof');
+  if (proof == null) {
+    rows.push([label,t('未记录合约状态证明','No contract-state proof recorded')]);
+  } else {
+    if (Object.keys(proof).some(key =>
+      !['scope','mode','vkey','verifier_sha256','proven_rows','verified_shards','rows_per_shard'].includes(key))) return '';
+    const {mode,vkey,verifier_sha256:verifier,proven_rows:count,verified_shards:shards,rows_per_shard:limit} = proof;
+    if (proof.scope !== 'contract_state_only' || typeof vkey !== 'string' || !/^0x[0-9a-f]{64}$/.test(vkey) ||
+        !digest(verifier) || !Number.isSafeInteger(count) || count < 1 || count !== source.contract_state_rows) return '';
+    const details = [t('仅合约状态','Contract state only')];
+    if (mode === 'single') {
+      if (count > 8192 || shards != null || limit != null) return '';
+      details.push(t('单帧','Single frame'),rowCount(count));
+    } else {
+      if (mode !== 'shards' || !Number.isSafeInteger(shards) || shards < 1 || shards > Math.min(count,131072) ||
+          !Number.isSafeInteger(limit) || limit < 1 || limit > 8192 || count > shards * limit) return '';
+      details.push(rowCount(count),fmt(shards) + t(' 个分片',shards === 1 ? ' shard' : ' shards'),
+        t('每片最多 ','Limit per shard ')+rowCount(limit));
+    }
+    rows.push([label,details.join(' · ')],[t('程序验证键','Program verification key'),copy(vkey)],
+      [t('验证器 SHA-256','Verifier SHA-256'),copy(verifier)]);
+  }
+  return '<h3>'+t('导入时的校验','Checks at import')+'</h3>'+pairs(rows);
 }
 
 function checkpointDetails(h) {
@@ -451,12 +495,16 @@ function checkpointDetails(h) {
     [t('合约状态 SHA-256','Contract state SHA-256'), copy(source.contract_state_sha256)],
     [t('合约状态行数','Contract rows'), fmt(source.contract_state_rows)]
   );
+  const checks = h.version === 4 ? checkpointChecks(source) : '';
+  const scope = checks
+    ? t('此记录仅对应导入时的检查点，不代表当前链尖，也不证明主链归属、交易回执或转账历史。',
+        'These checks cover only the imported checkpoint, regardless of the current tip. This record does not prove chain membership, transaction receipts or transfer history.')
+    : t('此记录不代表已验证零知识证明，也不证明历史执行结果。','This record does not confirm a ZK proof or historical execution.');
   const message = source
-    ? t('用原包 SHA-256 对照离线批准的文件。此记录不代表已验证零知识证明，也不证明历史执行结果。',
-        'Compare the package SHA-256 with the file approved offline. This record does not confirm a ZK proof or historical execution.')
+    ? t('用原包 SHA-256 对照离线批准的文件。','Compare the package SHA-256 with the file approved offline. ') + scope
     : t('没有原包摘要，无法核对文件。','The original package digest is unavailable.');
   const indexes = h.version === 4 ? sourceIndexDetails(source?.indexes) : '';
-  return `<details><summary>${t('链上锚点与原包摘要','Checkpoint and package digests')}</summary>${pairs(rows)}${indexes}${note(message)}</details>`;
+  return `<details><summary>${t('链上锚点与原包摘要','Checkpoint and package digests')}</summary>${pairs(rows)}${indexes}${checks}${note(message)}</details>`;
 }
 
 function importedHistory(h) {

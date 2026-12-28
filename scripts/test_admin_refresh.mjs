@@ -2188,6 +2188,53 @@ test('a slow session list cannot replace new input on the policy tab', async () 
 });
 
 for (const lang of ['en','zh']) {
+  test(lang+' NCSP checkpoint checks distinguish pinned roots, validator witnesses and contract-only proofs', async () => {
+    const ui = open('config',lang), page = ui.module.roles(ui.root);
+    const proof = {scope:'contract_state_only',mode:'shards',proven_rows:8193,verified_shards:2,rows_per_shard:8192,
+      vkey:'0x'+'ab'.repeat(32),verifier_sha256:'cd'.repeat(32)};
+    const check = {root_authority:'pinned_checkpoint',state_validator_witness:false,rpc_origins:2,
+      matched_indexes:['application_logs'],proof};
+    const source = {contract_state_rows:8193,assurance:check,
+      indexes:{application_logs:{rows:7,sha256:'01'.repeat(32)}}};
+    const history = {version:4,height:1250,ledger_from:1,full_state:false,source};
+    ui.replies.set('/roles',{deployment:{role:'full',rpc:{}},editable:true,roles:[],snapshot_history:history});
+    const heading = lang==='zh' ? /导入时的校验/ : /Checks at import/;
+    await page.refresh();
+    const html = ui.root.innerHTML;
+    assert.match(html,heading);
+    assert.match(html,lang==='zh' ? /固定检查点/ : /Pinned checkpoint/);
+    assert.match(html,lang==='zh' ? /状态验证人见证.*未提供/ : /State validator witness.*Absent/);
+    assert.match(html,lang==='zh' ? /RPC 来源数.*>2</ : /RPC origins.*>2</);
+    assert.match(html,lang==='zh' ? /已比对索引.*应用日志/ : /Matched indexes.*Application logs/);
+    assert.match(html,lang==='zh' ? /仅合约状态.*8,193 行.*2 个分片/ : /Contract state only.*8,193 rows.*2 shards/);
+    assert.match(html,lang==='zh' ? /不证明.*交易回执/ : /does not prove.*receipts/i);
+    for (const pin of [proof.vkey,proof.verifier_sha256]) assert.ok(html.includes('data-copy="'+pin+'"'));
+    assert.doesNotMatch(html,/does not confirm a ZK proof|不代表已验证零知识证明/);
+
+    Object.assign(check,{root_authority:'state_validator',state_validator_witness:true,rpc_origins:1,
+      matched_indexes:[],proof:null});
+    await page.refresh();
+    assert.match(ui.root.innerHTML,lang==='zh' ? /状态验证人见证.*已提供/ : /State validator witness.*Present/);
+    assert.match(ui.root.innerHTML,lang==='zh' ? /未记录合约状态证明/ : /No contract-state proof recorded/);
+    assert.ok(!ui.root.innerHTML.includes(proof.vkey));
+    const single = {mode:'single',scope:proof.scope,proven_rows:8192,vkey:proof.vkey,verifier_sha256:proof.verifier_sha256};
+    source.contract_state_rows = single.proven_rows;
+    check.proof = single;
+    await page.refresh();
+    assert.match(ui.root.innerHTML,lang==='zh' ? /单帧.*8,192 行/ : /Single frame.*8,192 rows/);
+    for (const invalid of [null,{...check,state_validator_witness:false},{...check,matched_indexes:['state_reads']},
+      {...check,root_authority:'pinned_checkpoint'},{...check,rpc_origins:true},{...check,extra:'unexpected'},
+      {...check,proof},{...check,proof:{...single,scope:'execution'}},{...check,proof:{...single,vkey:'not-a-key'}},
+      {...check,proof:{...single,extra:'unexpected'}},{...check,proof:{...single,verified_shards:1}},
+      {...check,proof:{...proof,proven_rows:8192,rows_per_shard:4095}}]) {
+      source.assurance = invalid;
+      await page.refresh();
+      assert.doesNotMatch(ui.root.innerHTML,heading);
+      assert.ok(!ui.root.innerHTML.includes(proof.verifier_sha256));
+    }
+    assert.ok(ui.calls.every(path=>path==='/roles'));
+  });
+
   test(lang+' NCSP source index rows and inspect values stay separate from mounted indexes', async () => {
     const ui = open('config',lang), page = ui.module.roles(ui.root);
     const source = {snapshot_id:'11'.repeat(32),package_sha256:'22'.repeat(32)};

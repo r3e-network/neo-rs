@@ -68,13 +68,105 @@ pub struct SnapshotIndexDigest {
 
 impl SnapshotIndexDigest {
     fn is_valid(&self) -> bool {
-        self.rows > 0
-            && self.sha256.len() == 64
-            && self
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        self.rows > 0 && canonical_digest(&self.sha256)
     }
+}
+
+fn canonical_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Authority selected by the receiver to authenticate the imported state root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotRootAuthority {
+    /// The receiver required a verified StateValidator witness.
+    StateValidator,
+    /// The receiver supplied a checkpoint and checked independent RPC origins.
+    PinnedCheckpoint,
+}
+
+/// Scope accepted for a local snapshot proof. Historical execution is excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotProofScope {
+    /// Plain contract rows reconstruct the imported state root.
+    ContractStateOnly,
+}
+
+/// How the complete contract-state proof was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotProofMode {
+    /// One bounded frame.
+    Single,
+    /// Every required subtree, followed by root recomposition.
+    Shards,
+}
+
+/// Receiver's proof summary at import time, separate from signed package data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotProof {
+    /// What the proof covers.
+    pub scope: SnapshotProofScope,
+    /// Whole frame or complete subtree proofs.
+    pub mode: SnapshotProofMode,
+    /// Approved program key in lowercase hexadecimal with a `0x` prefix.
+    pub vkey: String,
+    /// Lowercase SHA-256 of the verifier executable.
+    pub verifier_sha256: String,
+    /// Number of proven contract-state rows across all frames.
+    pub proven_rows: u64,
+    /// Number of verified subtrees in sharded mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_shards: Option<u64>,
+    /// Maximum rows allowed in each subtree frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_per_shard: Option<u64>,
+}
+
+impl SnapshotProof {
+    fn covers(&self, rows: u64) -> bool {
+        const MAX_ROWS: u64 = 8192;
+        const MAX_SHARDS: u64 = 131_072;
+        if rows == 0
+            || self.proven_rows != rows
+            || !self.vkey.strip_prefix("0x").is_some_and(canonical_digest)
+            || !canonical_digest(&self.verifier_sha256)
+        {
+            return false;
+        }
+        match (self.mode, self.verified_shards, self.rows_per_shard) {
+            (SnapshotProofMode::Single, None, None) => rows <= MAX_ROWS,
+            (SnapshotProofMode::Shards, Some(count), Some(limit)) => {
+                (1..=rows.min(MAX_SHARDS)).contains(&count)
+                    && (1..=MAX_ROWS).contains(&limit)
+                    && rows <= count * limit
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Local acceptance evidence for one imported checkpoint. This does not
+/// assert current chain readiness or prove transaction logs and transfers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotAssurance {
+    /// How the imported root was authenticated.
+    pub root_authority: SnapshotRootAuthority,
+    /// Whether a StateValidator witness was verified at the checkpoint.
+    pub state_validator_witness: bool,
+    /// Number of distinct RPC origins counted by the importer.
+    pub rpc_origins: u32,
+    /// Nonempty source sections matched against approved digests, in tag order.
+    pub matched_indexes: Vec<SnapshotIndex>,
+    /// Optional proof covering contract state only.
+    pub proof: Option<SnapshotProof>,
 }
 
 /// Identifies the signed checkpoint. These values do not attest to execution
@@ -97,6 +189,64 @@ pub struct SnapshotSource {
     /// restored locally. Older installed v4 checkpoints lack this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes: Option<BTreeMap<SnapshotIndex, SnapshotIndexDigest>>,
+    /// Optional checks recorded by this receiver when applying its import policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance: Option<SnapshotAssurance>,
+}
+
+impl SnapshotSource {
+    /// Check recorded evidence against its own package metadata. Re-reading
+    /// this summary does not rerun RPC requests or verify a proof again.
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .indexes
+            .as_ref()
+            .is_some_and(|indexes| indexes.values().any(|s| !s.is_valid()))
+        {
+            return Err("invalid source index digest in snapshot history".into());
+        }
+        let Some(checks) = &self.assurance else {
+            return Ok(());
+        };
+        if self.contract_state_rows == 0
+            || [
+                &self.snapshot_id,
+                &self.package_sha256,
+                &self.operator_key_sha256,
+                &self.contract_state_sha256,
+            ]
+            .iter()
+            .any(|v| !canonical_digest(v))
+        {
+            return Err("invalid package identity in snapshot history".into());
+        }
+        let authorized = match checks.root_authority {
+            SnapshotRootAuthority::StateValidator => {
+                checks.state_validator_witness && checks.rpc_origins >= 1
+            }
+            SnapshotRootAuthority::PinnedCheckpoint => checks.rpc_origins >= 2,
+        };
+        if !authorized {
+            return Err("insufficient root authority evidence in snapshot history".into());
+        }
+        if !checks.matched_indexes.is_sorted_by(|a, b| a < b)
+            || checks.matched_indexes.iter().any(|name| {
+                self.indexes
+                    .as_ref()
+                    .is_none_or(|indexes| !indexes.contains_key(name))
+            })
+        {
+            return Err("invalid matched source indexes in snapshot history".into());
+        }
+        if checks
+            .proof
+            .as_ref()
+            .is_some_and(|proof| !proof.covers(self.contract_state_rows))
+        {
+            return Err("inconsistent contract-state proof in snapshot history".into());
+        }
+        Ok(())
+    }
 }
 
 /// ApplicationLogs receipts at import.
@@ -190,10 +340,8 @@ impl SnapshotHistory {
         {
             return Err("snapshot history is inconsistent with this ledger".into());
         }
-        if let Some(indexes) = history.source.as_ref().and_then(|s| s.indexes.as_ref())
-            && indexes.values().any(|section| !section.is_valid())
-        {
-            return Err("invalid source index digest in snapshot history".into());
+        if let Some(source) = &history.source {
+            source.validate()?;
         }
         let checkpoint = neo_execution::LedgerContract::new()
             .get_block_hash_by_index(cache, history.height)
@@ -233,6 +381,145 @@ mod tests {
             "á".repeat(32),
         ] {
             assert!(!valid(3, hash));
+        }
+    }
+
+    fn source_record() -> serde_json::Value {
+        serde_json::json!({
+            "snapshot_id":"11".repeat(32), "package_sha256":"22".repeat(32),
+            "operator_key_sha256":"33".repeat(32), "contract_state_sha256":"44".repeat(32),
+            "contract_state_rows":8192,
+            "indexes":{"application_logs":{"rows":1,"sha256":"ab".repeat(32)},
+                       "state_reads":{"rows":2,"sha256":"cd".repeat(32)}}
+        })
+    }
+
+    fn validated(record: &serde_json::Value) -> Option<SnapshotSource> {
+        let source: SnapshotSource = serde_json::from_value(record.clone()).ok()?;
+        source.validate().ok()?;
+        Some(source)
+    }
+
+    fn assured_record() -> serde_json::Value {
+        let mut record = source_record();
+        record["assurance"] = serde_json::json!({
+            "root_authority":"state_validator", "state_validator_witness":true,
+            "rpc_origins":1, "matched_indexes":["application_logs","state_reads"],
+            "proof":{"scope":"contract_state_only", "mode":"single", "proven_rows":8192,
+                     "vkey":format!("0x{}", "ab".repeat(32)), "verifier_sha256":"cd".repeat(32)}
+        });
+        record
+    }
+
+    #[test]
+    fn snapshot_assurance_roundtrips_without_upgrading_legacy_records() {
+        for record in [source_record(), assured_record()] {
+            let source = validated(&record).unwrap();
+            assert_eq!(serde_json::to_value(source).unwrap(), record);
+        }
+        let mut record = assured_record();
+        record["assurance"]["proof"] = serde_json::Value::Null;
+        assert!(validated(&record).is_some());
+        for field in [
+            "snapshot_id",
+            "package_sha256",
+            "operator_key_sha256",
+            "contract_state_sha256",
+        ] {
+            let mut invalid = record.clone();
+            invalid[field] = "not-a-digest".into();
+            assert!(validated(&invalid).is_none());
+        }
+        for path in ["/assurance", "/assurance/proof"] {
+            let mut record = assured_record();
+            record.pointer_mut(path).unwrap()["extra"] = true.into();
+            assert!(serde_json::from_value::<SnapshotSource>(record).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_assurance_needs_the_selected_authority_and_ordered_source_sections() {
+        use serde_json::json;
+        let mut record = assured_record();
+        for (authority, origins, witness, valid) in [
+            ("state_validator", 0, true, false),
+            ("state_validator", 1, true, true),
+            ("state_validator", 2, false, false),
+            ("pinned_checkpoint", 1, true, false),
+            ("pinned_checkpoint", 2, false, true),
+            ("pinned_checkpoint", 2, true, true),
+            ("unknown", 3, true, false),
+        ] {
+            let check = &mut record["assurance"];
+            check["root_authority"] = json!(authority);
+            check["rpc_origins"] = json!(origins);
+            check["state_validator_witness"] = json!(witness);
+            assert_eq!(validated(&record).is_some(), valid);
+        }
+        let mut record = assured_record();
+        for indexes in [
+            json!(["state_reads", "application_logs"]),
+            json!(["state_reads", "state_reads"]),
+            json!(["tokens_tracker"]),
+            json!(["unknown"]),
+        ] {
+            record["assurance"]["matched_indexes"] = indexes;
+            assert!(validated(&record).is_none());
+        }
+        record["indexes"] = serde_json::Value::Null;
+        record["assurance"]["matched_indexes"] = json!(["application_logs"]);
+        assert!(validated(&record).is_none());
+        record["assurance"]["matched_indexes"] = json!([]);
+        assert!(validated(&record).is_some());
+    }
+
+    #[test]
+    fn snapshot_assurance_checks_proof_scope_keys_and_exact_row_coverage() {
+        use serde_json::json;
+        for (field, value) in [
+            ("scope", json!("execution")),
+            ("mode", json!("native")),
+            ("vkey", json!("ab".repeat(32))),
+            ("vkey", json!(format!("0x{}", "AB".repeat(32)))),
+            ("verifier_sha256", json!("Ab".repeat(32))),
+            ("proven_rows", json!(8191)),
+            ("verified_shards", json!(1)),
+            ("rows_per_shard", json!(8192)),
+        ] {
+            let mut record = assured_record();
+            record["assurance"]["proof"][field] = value;
+            assert!(validated(&record).is_none(), "{field}");
+        }
+        for rows in [0, 8193, u64::MAX] {
+            let mut record = assured_record();
+            record["contract_state_rows"] = json!(rows);
+            record["assurance"]["proof"]["proven_rows"] = json!(rows);
+            assert!(validated(&record).is_none());
+        }
+        for (rows, count, limit, valid) in [
+            (1, 1, 1, true),
+            (1, 0, 1, false),
+            (1, 2, 1, false),
+            (1, 1, 0, false),
+            (8193, 1, 8192, false),
+            (8193, 2, 8192, true),
+            (8193, 1, 8193, false),
+            (131072, 131072, 1, true),
+            (131073, 131073, 1, false),
+            (u64::MAX, u64::MAX, u64::MAX, false),
+        ] {
+            let mut record = assured_record();
+            record["contract_state_rows"] = json!(rows);
+            let proof = &mut record["assurance"]["proof"];
+            proof["mode"] = json!("shards");
+            proof["proven_rows"] = json!(rows);
+            proof["verified_shards"] = json!(count);
+            proof["rows_per_shard"] = json!(limit);
+            assert_eq!(
+                validated(&record).is_some(),
+                valid,
+                "{rows} {count} {limit}"
+            );
         }
     }
 }

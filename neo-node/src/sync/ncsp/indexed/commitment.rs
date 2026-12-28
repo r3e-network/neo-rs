@@ -121,6 +121,7 @@ impl Contents {
             contract_state_sha256: self.contract_state.sha256.clone(),
             contract_state_rows: self.contract_state.rows,
             indexes: Some(self.index_digests()),
+            assurance: None,
         }
     }
 

@@ -518,6 +518,9 @@ def read_set_coverage(data, end):
     return {"continuous_from": start, "covered_blocks": blocks, "ranges": runs}
 
 
+SNAPSHOT_INDEXES = ("application_logs", "tokens_tracker", "state_reads")
+
+
 def snapshot_source_indexes(data):
     """Sections in the signed package, even if the recipient did not restore them."""
     if data is None:
@@ -525,7 +528,7 @@ def snapshot_source_indexes(data):
     if not isinstance(data, dict):
         raise ValueError
     result = {}
-    for name in ("application_logs", "tokens_tracker", "state_reads"):
+    for name in SNAPSHOT_INDEXES:
         if name not in data:
             continue
         section = data[name]
@@ -536,6 +539,56 @@ def snapshot_source_indexes(data):
                 raise ValueError
             section = {"rows": rows, "sha256": digest}
         result[name] = section
+    return result
+
+
+def snapshot_proof(data, rows):
+    """At import the verifier may have checked all contract rows, never receipts."""
+    if data is None:
+        return None
+    if not isinstance(data, dict) or data.keys() - {
+        "scope", "mode", "vkey", "verifier_sha256", "proven_rows", "verified_shards", "rows_per_shard"
+    }:
+        raise ValueError
+    mode = choice(data["mode"], ("single", "shards"))
+    if (data["scope"] != "contract_state_only" or not rows or unsigned(data["proven_rows"]) != rows
+            or not re.fullmatch("0x[0-9a-f]{64}", data["vkey"])
+            or not re.fullmatch("[0-9a-f]{64}", data["verifier_sha256"])):
+        raise ValueError
+    if mode == "single":
+        if rows > 8192 or data.get("verified_shards") is not None or data.get("rows_per_shard") is not None:
+            raise ValueError
+    else:
+        count = unsigned(data["verified_shards"])
+        limit = unsigned(data["rows_per_shard"])
+        if not 1 <= count <= min(rows, 131072) or not 1 <= limit <= 8192 or rows > count * limit:
+            raise ValueError
+    return data.copy()
+
+
+def snapshot_assurance(data, source):
+    """Report only the receiver's checks for this checkpoint, independent of the live tip."""
+    if data is None:
+        return None
+    if not isinstance(data, dict) or data.keys() - {
+        "root_authority", "state_validator_witness", "rpc_origins", "matched_indexes", "proof"
+    }:
+        raise ValueError
+    authority = choice(data["root_authority"], ("state_validator", "pinned_checkpoint"))
+    witness = flag(data["state_validator_witness"])
+    origins = unsigned(data["rpc_origins"], 32)
+    if ((authority == "state_validator" and (not witness or origins < 1))
+            or (authority == "pinned_checkpoint" and origins < 2)):
+        raise ValueError
+    matched = data["matched_indexes"]
+    indexes = source.get("indexes") or {}
+    if (not isinstance(matched, list)
+            or matched != [name for name in SNAPSHOT_INDEXES if name in matched and indexes.get(name)]):
+        raise ValueError
+    result = {"root_authority": authority, "state_validator_witness": witness,
+              "rpc_origins": origins, "matched_indexes": matched}
+    if "proof" in data:
+        result["proof"] = snapshot_proof(data["proof"], source.get("contract_state_rows"))
     return result
 
 
@@ -572,6 +625,8 @@ def snapshot_history(data, magic, tip, tip_hash):
                     record[key] = source[key].lower()
             if "indexes" in source:
                 record["indexes"] = snapshot_source_indexes(source["indexes"])
+            if "assurance" in source:
+                record["assurance"] = snapshot_assurance(source["assurance"], record)
             out["source"] = record
 
     for name, flags in (("application_logs", ()), ("tokens_tracker", ("nep17", "nep11", "transfers")),

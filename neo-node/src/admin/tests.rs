@@ -1405,6 +1405,32 @@ async fn snapshot_history_reaches_roles_and_agent_without_claiming_live_coverage
         let result = agent.call(AgentScope::Read, tool, json!({})).await.unwrap();
         assert!(result.get("snapshot_history").is_none());
     }
+
+    // Use the durable source record even without a live health sample. A bad
+    // receipt must never be presented as successful verification on either API.
+    let mut indexed = history.clone();
+    indexed["version"] = json!(4);
+    indexed["compact_through"] = JsonValue::Null;
+    indexed["application_logs"] = JsonValue::Null;
+    indexed["source"] = json!({
+        "snapshot_id":"01".repeat(32), "package_sha256":"02".repeat(32),
+        "operator_key_sha256":"03".repeat(32), "contract_state_sha256":"04".repeat(32),
+        "contract_state_rows":59,
+        "indexes":{"application_logs":{"rows":3,"sha256":"05".repeat(32)}},
+        "assurance":{
+            "root_authority":"pinned_checkpoint","rpc_origins":2,
+            "state_validator_witness":false,"matched_indexes":["application_logs"],
+            "proof":{"scope":"contract_state_only","mode":"single","proven_rows":59,
+                     "vkey":format!("0x{}", "06".repeat(32)),"verifier_sha256":"07".repeat(32)}
+        }
+    });
+    save(&indexed);
+    assert_eq!(roles(), indexed);
+    assert_eq!(node().await.unwrap()["snapshot_history"], indexed);
+    indexed["source"]["assurance"]["proof"]["proven_rows"] = json!(58);
+    save(&indexed);
+    assert!(roles().is_null());
+    assert!(node().await.unwrap()["snapshot_history"].is_null());
     system.shutdown().await.unwrap();
 }
 
