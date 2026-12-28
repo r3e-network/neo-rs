@@ -42,4 +42,4 @@ pub(crate) use config::{NETWORK_METADATA_FILE, VERSION_METADATA_FILE};
 #[cfg(all(test, feature = "full"))]
 pub(crate) use config::{check_storage_network, select_store_provider};
 
-pub(crate) use run::{StartupOutcome, run};
+pub(crate) use run::{StartupOutcome, run, stage_ncsp};

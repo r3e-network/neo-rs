@@ -87,6 +87,31 @@ pub(crate) const fn rpc_wallet_disabled(cli: &NodeCli) -> bool {
         )
 }
 
+/// A one-shot bootstrap cannot silently replace an administrator's pins.
+pub(super) fn check_ncsp_overrides(
+    config: &NodeConfig,
+    package: Option<[u8; 32]>,
+    policy: Option<&Path>,
+    trusted_state_root: Option<&str>,
+) -> Result<()> {
+    if let (Some(cli_pin), Some(profile_pin)) = (package, config.fast_sync.package_sha256)
+        && cli_pin != profile_pin
+    {
+        anyhow::bail!("--ncsp-package-sha256 conflicts with fast_sync.package_sha256");
+    }
+    if let (Some(cli_policy), Some(profile_policy)) =
+        (policy, config.fast_sync.ncsp_policy.as_deref())
+        && cli_policy != profile_policy
+    {
+        anyhow::bail!("--ncsp-policy conflicts with fast_sync.ncsp_policy");
+    }
+    crate::sync::ncsp::resolve_trusted_state_root(
+        trusted_state_root,
+        config.fast_sync.trusted_state_root.as_deref(),
+    )?;
+    Ok(())
+}
+
 /// Resolve role-implied flags before applying the same overrides as legacy CLI users.
 pub(crate) fn apply_deployment_overrides(cli: &mut NodeCli, config: &mut NodeConfig) -> Result<()> {
     if config.role != Some(NodeRole::NeoFs)
@@ -127,21 +152,11 @@ pub(crate) fn apply_deployment_overrides(cli: &mut NodeCli, config: &mut NodeCon
     {
         anyhow::bail!("--rpc-exchange cannot be combined with this role");
     }
-    if let (Some(cli_pin), Some(profile_pin)) =
-        (cli.ncsp_package_sha256, config.fast_sync.package_sha256)
-        && cli_pin != profile_pin
-    {
-        anyhow::bail!("--ncsp-package-sha256 conflicts with fast_sync.package_sha256");
-    }
-    if let (Some(cli_policy), Some(profile_policy)) =
-        (&cli.ncsp_policy, &config.fast_sync.ncsp_policy)
-        && cli_policy != profile_policy
-    {
-        anyhow::bail!("--ncsp-policy conflicts with fast_sync.ncsp_policy");
-    }
-    crate::sync::ncsp::resolve_trusted_state_root(
+    check_ncsp_overrides(
+        config,
+        cli.ncsp_package_sha256,
+        cli.ncsp_policy.as_deref(),
         cli.trusted_state_root.as_deref(),
-        config.fast_sync.trusted_state_root.as_deref(),
     )?;
     apply_cli_overrides(cli, config);
     config.fast_sync.validate_package_pin()?;

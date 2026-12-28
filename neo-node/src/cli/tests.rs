@@ -182,6 +182,204 @@ fn ncsp_inspect_applies_only_explicit_target_arguments_in_either_position() {
 }
 
 #[test]
+fn ncsp_stage_merges_only_matching_explicit_targets() {
+    let digest = "aB".repeat(32);
+    let root = format!("21:0x{}", "cd".repeat(32));
+    let base = ["ncsp", "--role", "exchange", "stage", "--package", "a.ncsp"];
+    let flags = [
+        "--config",
+        "receiver.toml",
+        "--role",
+        "exchange",
+        "--network",
+        "testnet",
+        "--network-magic",
+        "894710606",
+        "--backend",
+        "mdbx",
+        "--storage",
+        "fresh",
+        "--state-root-full-state",
+        "--trusted-state-root",
+        &root,
+        "--trust-ncsp-indexes",
+        "--ncsp-package-sha256",
+        &digest,
+        "--ncsp-policy",
+        "signed.json",
+    ];
+    for args in [
+        [flags.as_slice(), &base].concat(),
+        [base.as_slice(), &flags].concat(),
+        [flags.as_slice(), &base, &flags].concat(),
+    ] {
+        let Some(NcspCommand::Stage(stage)) = parse_startup_args(&args).unwrap().ncsp_command
+        else {
+            panic!("expected stage")
+        };
+        assert_eq!(stage.package, PathBuf::from("a.ncsp"));
+        assert_eq!(stage.storage, Some("fresh".into()));
+        assert!(stage.trust_ncsp_indexes);
+        assert_eq!(stage.ncsp_package_sha256, Some([0xab; 32]));
+        assert_eq!(stage.ncsp_policy, Some("signed.json".into()));
+        assert_eq!(
+            stage.target,
+            InspectTarget {
+                config: Some("receiver.toml".into()),
+                role: Some(crate::config::NodeRole::Exchange),
+                network: Some("testnet".into()),
+                network_magic: Some(894_710_606),
+                backend: Some("mdbx".into()),
+                state_root_full_state: true,
+                trusted_state_root: Some(root.clone()),
+            }
+        );
+    }
+    for other in [
+        ["--role", "archive"],
+        ["--network", "mainnet"],
+        ["--network-magic", "860833102"],
+        ["--config", "other.toml"],
+        ["--backend", "memory"],
+        ["--storage", "used"],
+        ["--trusted-state-root", &format!("22:0x{}", "cd".repeat(32))],
+        ["--ncsp-package-sha256", &"12".repeat(32)],
+        ["--ncsp-policy", "other.json"],
+    ] {
+        let args = [other.as_slice(), &base, &flags].concat();
+        let error = parse_startup_args(&args).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(error.to_string().contains(other[0]), "{error}");
+    }
+    assert!(parse_startup_args(&[base.as_slice(), &["--role", "full"]].concat()).is_err());
+}
+
+#[test]
+fn ncsp_stage_disallows_unrelated_node_options_before_writing() {
+    let base = ["ncsp", "stage", "--package", "a.ncsp"];
+    for other in [
+        &["--check-config"][..],
+        &["--check-storage"],
+        &["--check-all"],
+        &["--show-role"],
+        &["--doctor"],
+        &["--storage-read-only"],
+        &["--supervise"],
+        &["--autoupgrade"],
+        &["--stop-on-eof"],
+        &["--explorer"],
+        &["--role-public-key", "02"],
+        &["--wallet", "test.json"],
+        &["--wallet-password-file", "file"],
+        &["--backup-dir", "copy"],
+        &["--export-ncsp", "out.ncsp"],
+        &["--import-acc", "a.acc"],
+        &["--import-ncsp", "a.ncsp"],
+        &["--import-only"],
+        &["--fast-sync"],
+        &["--no-fast-sync"],
+        #[cfg(feature = "admin")]
+        &["--web"],
+        #[cfg(feature = "admin")]
+        &["--web", "--admin-signing"],
+        #[cfg(all(feature = "admin", feature = "mcp"))]
+        &["--agent-port", "5555"],
+    ] {
+        let error = parse_startup_args(&[other, &base].concat()).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{error}"
+        );
+        assert!(parse_startup_args(&[base.as_slice(), other].concat()).is_err());
+    }
+    for middle in [&["--role-public-key", "02"][..], &["--show-role"]] {
+        let args = [&base[..1], middle, &base[1..]].concat();
+        assert_eq!(
+            parse_startup_args(&args).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+    assert!(parse_startup_args(&["ncsp", "stage"]).is_err());
+    assert!(
+        parse_startup_args(&[base.as_slice(), &["--ncsp-package-sha256", "abc"]].concat()).is_err()
+    );
+    assert!(NodeCli::parse_service_args(&base.map(String::from)).is_err());
+}
+
+#[test]
+fn ncsp_stage_ignores_environment_targets() {
+    const CHILD: &str = "NEO_NCSP_STAGE_CLI_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::ncsp_stage_ignores_environment_targets",
+            ])
+            .env(CHILD, "1")
+            .env("NEO_CONFIG", "unrelated.toml")
+            .env("NEO_NETWORK", "mainnet")
+            .env("NEO_NETWORK_MAGIC", "860833102")
+            .env("NEO_ROLE", "exchange")
+            .env("NEO_STORAGE", "existing")
+            .env("NEO_BACKEND", "memory")
+            .env("NEO_STATE_ROOT_FULL_STATE", "true")
+            .env("NEO_TRUSTED_STATE_ROOT", format!("7:0x{}", "ab".repeat(32)))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let cli = parse_startup_args(&["ncsp", "stage", "--package", "a.ncsp"]).unwrap();
+    assert_eq!(cli.storage, Some("existing".into()));
+    let Some(NcspCommand::Stage(stage)) = cli.ncsp_command else {
+        panic!("expected stage")
+    };
+    assert_eq!(stage.target, InspectTarget::default());
+    assert_eq!(stage.storage, None);
+    assert!(!stage.trust_ncsp_indexes);
+    assert_eq!(stage.ncsp_package_sha256, None);
+    assert_eq!(stage.ncsp_policy, None);
+}
+
+#[test]
+fn ncsp_stage_help_describes_offline_writes_only() {
+    let error = parse_startup_args(&["ncsp", "stage", "--help"]).unwrap_err();
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    let help = error.to_string();
+    for required in [
+        "MDBX",
+        "StateValidator",
+        "--storage",
+        "--package",
+        "--role",
+        "--trusted-state-root",
+        "--trust-ncsp-indexes",
+        "--ncsp-package-sha256",
+        "--ncsp-policy",
+    ] {
+        assert!(help.contains(required), "{required}");
+    }
+    for hidden in [
+        "NEO_ROLE",
+        "--role-public-key",
+        "--web",
+        "--agent",
+        "--explorer",
+        "--wallet",
+        "--show-role",
+        "--autoupgrade",
+    ] {
+        assert!(!help.contains(hidden), "{hidden}");
+    }
+}
+
+#[test]
 fn ncsp_inspect_byte_pin_does_not_require_a_receiving_role() {
     let digest = "aB".repeat(32);
     let args = ["ncsp", "inspect", "--package", "a.ncsp", "--expect-sha256"];

@@ -48,6 +48,9 @@ pub(crate) fn run_ncsp_signing_command(command: &crate::cli::NcspCommand) -> Res
     use crate::sync::ncsp::signing_key::{generate_key_file, load_key_file, load_signing_password};
 
     match command {
+        NcspCommand::Stage(_) => {
+            anyhow::bail!("ncsp stage requires the dedicated storage bootstrap")
+        }
         NcspCommand::Keygen {
             out,
             password_file,

@@ -249,7 +249,7 @@ pub(crate) enum NodeCommand {
         #[command(subcommand)]
         action: WalletCommand,
     },
-    /// Create, sign, and verify NCSP `ML-DSA-65` keys and detached signatures.
+    /// Manage NCSP signatures, inspect packages, or stage a signed indexed snapshot.
     Ncsp {
         #[command(subcommand)]
         action: NcspCommand,
@@ -614,8 +614,8 @@ fn parse_index_pin(raw: &str) -> Result<(SnapshotIndex, String), &'static str> {
     Ok((index, hash.to_ascii_lowercase()))
 }
 
-/// Opt-in, offline deployment checks for "ncsp inspect". Do not inherit
-/// environment defaults for an otherwise target-independent inspection.
+/// Explicit offline receiver settings for NCSP inspection and staging.
+/// Never inherit the running node's environment as a deployment target.
 #[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct InspectTarget {
     // The CLI builder adds --role at each command depth and merges explicit values.
@@ -636,14 +636,45 @@ pub(crate) struct InspectTarget {
     /// Require historical trie nodes, as with --state-root-full-state at startup.
     #[arg(long)]
     pub state_root_full_state: bool,
-    /// Select the storage backend for the in-memory storage warning.
+    /// Receiver storage backend. Staging requires persistent MDBX.
     #[arg(long, value_name = "BACKEND")]
     pub backend: Option<String>,
 }
 
-/// NCSP signing commands (`neo-node ncsp <ACTION>`).
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct StageArgs {
+    /// Signed indexed NCSP v4 package with an adjacent .sig and a pinned NEO_NCSP_ML_DSA_PUBKEY.
+    #[arg(long, value_name = "PATH")]
+    pub package: PathBuf,
+    #[command(flatten)]
+    pub target: InspectTarget,
+    /// Empty MDBX destination. Specify explicitly or set the storage path in the receiver TOML.
+    #[arg(long, value_name = "PATH")]
+    pub storage: Option<PathBuf>,
+    /// Trust the operator's signed indexes. Required here or in the receiver TOML.
+    #[arg(long)]
+    pub trust_ncsp_indexes: bool,
+    /// Require this exact package SHA-256 (64 hex digits). Required here or in the receiver TOML.
+    #[arg(long, value_name = "HEX", value_parser = crate::config::parse_ncsp_package_sha256)]
+    pub ncsp_package_sha256: Option<[u8; 32]>,
+    #[arg(long, value_name = "FILE", help = NCSP_POLICY_HELP)]
+    pub ncsp_policy: Option<PathBuf>,
+}
+
+/// NCSP commands (`neo-node ncsp <ACTION>`).
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum NcspCommand {
+    /// Restore a signed indexed NCSP v4 package into an empty persistent MDBX target.
+    ///
+    /// Specify --storage explicitly when possible. An interrupted import can be retried
+    /// in the same marked directory. Set --trust-ncsp-indexes and --ncsp-package-sha256
+    /// on the command line or in TOML. Without a StateValidator witness, provide an
+    /// independently verified --trusted-state-root and --ncsp-policy (pinned_checkpoint).
+    /// With a StateValidator witness the policy is optional.
+    ///
+    /// Staging writes data without starting the node or reading a wallet. Check the
+    /// receiver configuration and start the node separately after staging.
+    Stage(Box<StageArgs>),
     /// Generate an `ML-DSA-65` signing key file.
     Keygen {
         /// Destination key file.

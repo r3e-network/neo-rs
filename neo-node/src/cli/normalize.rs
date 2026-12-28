@@ -166,11 +166,29 @@ fn normalize_upgrade_paths(
     Ok(())
 }
 
-/// Check explicit target selectors in both positions. Neither NEO_CONFIG
-/// nor the machine's default role opts an inspection into a deployment.
-fn normalize_inspect_target(
+fn ncsp_stage_accepts_parent_arg(id: &str) -> bool {
+    matches!(
+        id,
+        "role"
+            | "config"
+            | "network"
+            | "network_magic"
+            | "trusted_state_root"
+            | "state_root_full_state"
+            | "backend"
+            | "storage"
+            | "trust_ncsp_indexes"
+            | "ncsp_package_sha256"
+            | "ncsp_policy"
+    )
+}
+
+/// Only explicitly supplied targets belong to the offline receiver. In
+/// particular, NEO_CONFIG and the machine's default role are not selectors.
+fn normalize_ncsp_target(
+    command: &clap::Command,
     root: &clap::ArgMatches,
-    target: &mut super::InspectTarget,
+    action: &mut super::NcspCommand,
 ) -> clap::error::Result<()> {
     use clap::parser::ValueSource::CommandLine;
     let ncsp = root.subcommand_matches("ncsp").expect("parsed ncsp action");
@@ -185,7 +203,7 @@ fn normalize_inspect_target(
                 return Err(clap::Error::raw(
                     clap::error::ErrorKind::ArgumentConflict,
                     format!(
-                        "conflicting --{} values for ncsp inspect\n",
+                        "conflicting --{} values for the ncsp target\n",
                         id.replace('_', "-")
                     ),
                 ));
@@ -194,10 +212,37 @@ fn normalize_inspect_target(
         }
         Ok(())
     }
-    let inspect = ncsp
-        .subcommand_matches("inspect")
-        .expect("parsed inspect action");
-    inherit(inspect, "role", &mut target.role)?;
+    let (_, leaf) = ncsp.subcommand().expect("parsed ncsp action");
+    let target = match action {
+        super::NcspCommand::Inspect { target, .. } => target.as_mut(),
+        super::NcspCommand::Stage(stage) => {
+            // Staging writes before normal node startup. Never silently turn a
+            // check, export or unrelated command-line option into a restore.
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                if !ncsp_stage_accepts_parent_arg(id)
+                    && [root, ncsp, leaf].into_iter().any(|args| {
+                        args.try_contains_id(id).unwrap_or(false)
+                            && args.value_source(id) == Some(CommandLine)
+                    })
+                {
+                    let flag = arg.get_long().unwrap_or(id);
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        format!("--{flag} cannot be combined with ncsp stage\n"),
+                    ));
+                }
+            }
+            inherit(root, "storage", &mut stage.storage)?;
+            inherit(root, "ncsp_package_sha256", &mut stage.ncsp_package_sha256)?;
+            inherit(root, "ncsp_policy", &mut stage.ncsp_policy)?;
+            stage.trust_ncsp_indexes |=
+                root.value_source("trust_ncsp_indexes") == Some(CommandLine);
+            &mut stage.target
+        }
+        _ => return Ok(()),
+    };
+    inherit(leaf, "role", &mut target.role)?;
     inherit(ncsp, "role", &mut target.role)?;
     inherit(root, "role", &mut target.role)?;
     inherit(root, "config", &mut target.config)?;
@@ -356,6 +401,18 @@ impl NodeCli {
             .cloned()
             .map(|arg| arg.hide(true))
             .collect::<Vec<_>>();
+        // Keep the explicit role visible on stage, with no environment
+        // default. Accept the other globals only to diagnose conflicts.
+        let stage_options = command
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .chain(inherited.iter())
+            .cloned()
+            .map(|arg| {
+                let hidden = !ncsp_stage_accepts_parent_arg(arg.get_id().as_str());
+                arg.env(None::<&'static str>).global(false).hide(hidden)
+            })
+            .collect::<Vec<_>>();
         // Keep explicit conflicts in both argument positions. Only the root
         // and run start an N3 node. In particular, mcp is a client.
         let hidden_node_options = command
@@ -378,11 +435,17 @@ impl NodeCli {
             "init" => cmd.args(hidden_node_options.iter().cloned()),
             "devnet" => cmd.args(devnet_hidden.iter().cloned()),
             // Separate matches let us reject conflicting roles supplied
-            // before ncsp, between ncsp and inspect, or after inspect.
+            // before ncsp, between ncsp and its action, or after the action.
             "ncsp" => {
                 let local = || inherited.iter().cloned().map(|a| a.global(false));
                 cmd.args(local())
-                    .mut_subcommands(|action| action.args(local()))
+                    .mut_subcommands(|action| {
+                        if action.get_name() == "stage" {
+                            action.args(stage_options.iter().cloned())
+                        } else {
+                            action.args(local())
+                        }
+                    })
                     .args(hidden_node_options.iter().cloned())
             }
             _ => cmd
@@ -490,6 +553,14 @@ impl NodeCli {
         }
         let parent_export = cli.export_ncsp.is_some();
         cli.normalize_subcommand();
+        if let Some(action) = cli.ncsp_command.as_mut() {
+            normalize_ncsp_target(&command, &matches, action)?;
+            if matches!(action, super::NcspCommand::Stage(_)) {
+                // Stage accepts its own explicit pins and already checked all
+                // node options. Its remaining requirements can come from TOML.
+                return Ok(cli);
+            }
+        }
         if (cli.ncsp_package_sha256.is_some() || cli.ncsp_policy.is_some())
             && (cli.list_roles
                 || cli.incompatible_operation(false, true).is_some()
@@ -530,9 +601,6 @@ impl NodeCli {
                 clap::error::ErrorKind::ArgumentConflict,
                 "indexed NCSP export cannot be combined with an import or another command\n",
             ));
-        }
-        if let Some(super::NcspCommand::Inspect { target, .. }) = cli.ncsp_command.as_mut() {
-            normalize_inspect_target(&matches, target)?;
         }
         if let Some(action) = cli.upgrade_command.as_mut() {
             normalize_upgrade_paths(&matches, action)?;

@@ -68,6 +68,14 @@ fn run_main() -> Result<()> {
     if let Some(command) = cli.service_command {
         return ops::service::execute(command);
     }
+    if let Some(cli::NcspCommand::Stage(args)) = cli.ncsp_command.as_ref() {
+        return tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(4 * 1024 * 1024)
+            .enable_all()
+            .build()?
+            .block_on(startup::stage_ncsp(args));
+    }
     if let Some(command) = cli.ncsp_command.as_ref() {
         return sync::ncsp::signing_command::run_ncsp_signing_command(command);
     }

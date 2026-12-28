@@ -3,6 +3,7 @@
 //! again before publishing any output or clearing the import sentinel.
 
 mod receiver;
+pub(crate) use receiver::load_target;
 
 use super::commitment::Contents;
 use super::format::{FrameState, Manifest, Rows, STORE_COUNT, Section};
@@ -60,6 +61,15 @@ impl Package {
             key_sha256: Hex::encode(Sha256::digest(key)),
             reader,
         })
+    }
+
+    pub(super) fn check_chain(&self, network: u32, genesis: UInt256) -> Result<()> {
+        ensure!(
+            self.manifest.genesis == genesis.to_string()
+                && self.manifest.history.network == network,
+            "wrong network or genesis for indexed NCSP"
+        );
+        Ok(())
     }
 
     fn decode(&mut self, audit: Audit) -> Result<(SnapshotHistory, Contents)> {

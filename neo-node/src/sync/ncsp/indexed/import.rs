@@ -1,5 +1,5 @@
 use super::{format::Section, package::Package, policy::Policy, *};
-use crate::config::FastSyncSection;
+use crate::config::{FastSyncSection, NodeConfig};
 use crate::sync::ncsp::{
     ImportNcspSummary, detached_signature,
     external_roots::{ExternalTipAnchor, fetch_matching_anchors, fetch_policy_anchors},
@@ -12,6 +12,7 @@ use crate::sync::ncsp::{
     },
     verify::verify_tip_state_root_witness_with_snapshot,
 };
+use neo_cryptography::pqc::ML_DSA_65_PUBLIC_KEY_LEN;
 use neo_storage::persistence::store_snapshot::with_exclusive_snapshot;
 use neo_system::snapshot_history::{SnapshotProof, SnapshotRootAuthority};
 use neo_system::state_service::record_schema::{
@@ -29,88 +30,39 @@ pub(in crate::sync) fn import(
     path: &Path,
     settings: &FastSyncSection,
 ) -> Result<ImportNcspSummary> {
+    import_with_key(system, path, operator_key()?.as_ref(), None, settings)
+}
+
+fn operator_key() -> Result<Box<[u8; ML_DSA_65_PUBLIC_KEY_LEN]>> {
     // Never implicitly authorize the published state-snapshot key to attest
     // to transaction receipts and transfer indexes.
-    let key = detached_signature::pinned_pubkey_from_env()?.context(
-        "set NEO_NCSP_ML_DSA_PUBKEY to a trusted operator's public key for indexed NCSP",
-    )?;
-    import_with_key(system, path, &key, None, settings)
+    detached_signature::pinned_pubkey_from_env()?
+        .context("set NEO_NCSP_ML_DSA_PUBKEY to a trusted operator's public key for indexed NCSP")
+}
+
+fn require_empty_ledger(system: &NeoSystem) -> Result<()> {
+    ensure!(
+        system.current_block_index() == 0 || has_incomplete_ncsp_import(&system.store()),
+        "an indexed NCSP requires an empty primary store"
+    );
+    Ok(())
 }
 
 pub(in crate::sync) fn import_with_key(
     system: &Arc<NeoSystem>,
     path: &Path,
-    key: &[u8; neo_cryptography::pqc::ML_DSA_65_PUBLIC_KEY_LEN],
+    key: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
     catalog_tip: Option<u32>,
     settings: &FastSyncSection,
 ) -> Result<ImportNcspSummary> {
     let started = Instant::now();
-    settings.validate_package_pin()?;
-    let policy = Policy::load(settings, Path::new(""))?;
-    ensure!(
-        system.current_block_index() == 0 || has_incomplete_ncsp_import(&system.store()),
-        "an indexed NCSP requires an empty primary store"
-    );
-    let mut sig = path.as_os_str().to_os_string();
-    sig.push(".sig");
-    let mut package = Package::open(path, Path::new(&sig), key)?;
-    ensure!(
-        settings
-            .package_sha256
-            .is_none_or(|pin| pin == package.digest),
-        "indexed NCSP package SHA-256 does not match the required file"
-    );
-    let manifest = &package.manifest;
-    let h = &manifest.history;
-    ensure!(
-        catalog_tip.is_none_or(|end| end == h.height),
-        "indexed NCSP height does not match catalog"
-    );
-    let genesis = system.genesis_block().hash();
-    ensure!(
-        manifest.genesis == genesis.to_string() && system.settings().network == h.network,
-        "wrong network or genesis for indexed NCSP"
-    );
-    let hash = h.block_hash.parse()?;
-    let root_hash = h.state_root.parse()?;
-    if let Some(anchor) = trusted_state_root_from_env()? {
-        ensure!(
-            anchor == (h.height, root_hash),
-            "indexed NCSP tip does not match the trusted state root"
-        );
-    }
+    require_empty_ledger(system)?;
     let target = Stores::attached(system)?;
-    target.check_destination(h, genesis)?;
-    let expected = EpochRootAnchor {
-        height: h.height,
-        root_hash,
-        witness: None,
-    };
-    let height = h.height;
-    let (anchors, evidence) = if let Some(policy) = policy {
-        let mut stage = Instant::now();
-        let proof = policy.verify(&mut package, system.settings())?;
-        crate::sync::ncsp::finish_stage(&mut stage, "indexed_policy");
-        let (anchors, rpc_origins) = fetch_policy_anchors(
-            &expected,
-            hash,
-            policy.root_authority,
-            system.settings().network,
-        )?;
-        (
-            anchors,
-            Some(Evidence {
-                policy,
-                rpc_origins,
-                proof,
-            }),
-        )
-    } else {
-        (fetch_matching_anchors(&expected, hash)?, None)
-    };
-    tracing::info!(target: "neo::ncsp", height, package_sha256 = %neo_cryptography::Hex::encode(package.digest),
-        "verified indexed NCSP operator signature and external commitments");
-    let (history, tip_witness_verified) = restore(system, &target, package, &anchors, evidence)?;
+    let checked =
+        CheckedImport::verify(system.settings(), path, key, catalog_tip, settings, |h| {
+            target.check_destination(h, system.genesis_block().hash())
+        })?;
+    let (history, tip_witness_verified) = checked.apply(system, &target)?;
     let elapsed_secs = started.elapsed().as_secs_f64();
     tracing::info!(target: "neo::ncsp", height = history.height, ?history, elapsed_secs,
         "restored indexed NCSP v4 with operator-attested history");
@@ -124,6 +76,126 @@ pub(in crate::sync) fn import_with_key(
         tip_witness_verified,
         elapsed_secs,
     })
+}
+
+/// The detached signature, required proofs and external commitments have
+/// been checked. Ledger, witness and state verification still run on restore.
+/// Keep this handle open through the second, independently measured read.
+pub(crate) struct CheckedImport {
+    package: Package,
+    anchors: Vec<ExternalTipAnchor>,
+    evidence: Option<Evidence>,
+}
+
+impl CheckedImport {
+    pub(crate) fn for_stage(
+        config: &NodeConfig,
+        settings: &ProtocolSettings,
+        path: &Path,
+    ) -> Result<Self> {
+        let required = Requirements::from_config(config, settings)?;
+        ensure!(
+            config.fast_sync.trust_indexes && config.fast_sync.package_sha256.is_some(),
+            "ncsp stage requires --trust-ncsp-indexes and --ncsp-package-sha256 or their [fast_sync] equivalents"
+        );
+        Self::verify(
+            settings,
+            path,
+            operator_key()?.as_ref(),
+            None,
+            &config.fast_sync,
+            |h| required.check(h),
+        )
+    }
+
+    pub(crate) fn stage(self, system: &Arc<NeoSystem>) -> Result<SnapshotHistory> {
+        require_empty_ledger(system)?;
+        let target = Stores::attached(system)?;
+        let manifest = &self.package.manifest;
+        let genesis = system.genesis_block().hash();
+        self.package
+            .check_chain(system.settings().network, genesis)?;
+        target.check_destination(&manifest.history, genesis)?;
+        self.apply(system, &target).map(|(history, _)| history)
+    }
+
+    fn apply(self, system: &Arc<NeoSystem>, target: &Stores) -> Result<(SnapshotHistory, bool)> {
+        restore(system, target, self.package, &self.anchors, self.evidence)
+    }
+
+    fn verify(
+        protocol: &ProtocolSettings,
+        path: &Path,
+        key: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
+        catalog_tip: Option<u32>,
+        settings: &FastSyncSection,
+        check_target: impl FnOnce(&SnapshotHistory) -> Result<()>,
+    ) -> Result<Self> {
+        settings.validate_package_pin()?;
+        let policy = Policy::load(settings, Path::new(""))?;
+        let mut sig = path.as_os_str().to_os_string();
+        sig.push(".sig");
+        let mut package = Package::open(path, Path::new(&sig), key)?;
+        ensure!(
+            settings
+                .package_sha256
+                .is_none_or(|pin| pin == package.digest),
+            "indexed NCSP package SHA-256 does not match the required file"
+        );
+        let manifest = &package.manifest;
+        let h = &manifest.history;
+        ensure!(
+            catalog_tip.is_none_or(|end| end == h.height),
+            "indexed NCSP height does not match catalog"
+        );
+        package.check_chain(
+            protocol.network,
+            neo_execution::ledger::create_genesis_block(protocol).hash(),
+        )?;
+        let hash = h.block_hash.parse()?;
+        let root_hash = h.state_root.parse()?;
+        let anchor = match settings.trusted_state_root.as_deref() {
+            Some(root) => crate::sync::ncsp::resolve_trusted_state_root(None, Some(root))?,
+            None => trusted_state_root_from_env()?,
+        };
+        if let Some(anchor) = anchor {
+            ensure!(
+                anchor == (h.height, root_hash),
+                "indexed NCSP tip does not match the trusted state root"
+            );
+        }
+        check_target(h)?;
+        let expected = EpochRootAnchor {
+            height: h.height,
+            root_hash,
+            witness: None,
+        };
+        let height = h.height;
+        let (anchors, evidence) = if let Some(policy) = policy {
+            let mut stage = Instant::now();
+            let proof = policy.verify(&mut package, protocol)?;
+            crate::sync::ncsp::finish_stage(&mut stage, "indexed_policy");
+            let (anchors, rpc_origins) =
+                fetch_policy_anchors(&expected, hash, policy.root_authority, protocol.network)?;
+            (
+                anchors,
+                Some(Evidence {
+                    policy,
+                    rpc_origins,
+                    proof,
+                }),
+            )
+        } else {
+            (fetch_matching_anchors(&expected, hash)?, None)
+        };
+        tracing::info!(target: "neo::ncsp", height, package_sha256 = %neo_cryptography::Hex::encode(package.digest),
+        "verified indexed NCSP operator signature and external commitments");
+        Ok(Self {
+            package,
+            anchors,
+            evidence,
+        })
+    }
 }
 
 struct Evidence {

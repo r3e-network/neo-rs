@@ -153,7 +153,21 @@ pub(super) fn prepare_storage_provider(
     Ok(store_provider.map(Arc::from))
 }
 
-pub(super) fn initialize_neo_system(
+pub(super) fn temporary_state_service(path: Option<&str>, network: u32) -> StateServiceSettings {
+    StateServiceSettings {
+        full_state: false,
+        path: std::path::Path::new(path.unwrap_or_default())
+            .join("state_root_verify")
+            .to_string_lossy()
+            .into_owned(),
+        network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: neo_primitives::UnhandledExceptionPolicy::StopPlugin,
+    }
+}
+
+pub(super) fn open_neo_system(
     node_config: &NodeConfig,
     protocol_settings: &ProtocolSettings,
     store_provider: Option<Arc<dyn StoreProvider>>,
@@ -218,6 +232,23 @@ pub(super) fn initialize_neo_system(
         unclean_marker,
         "ledger hydration mode selected"
     );
+    Ok(system)
+}
+
+pub(super) fn initialize_neo_system(
+    node_config: &NodeConfig,
+    protocol_settings: &ProtocolSettings,
+    store_provider: Option<Arc<dyn StoreProvider>>,
+    storage_path: Option<String>,
+    state_service_settings: Option<StateServiceSettings>,
+) -> Result<Arc<NeoSystem>> {
+    let system = open_neo_system(
+        node_config,
+        protocol_settings,
+        store_provider,
+        storage_path,
+        state_service_settings,
+    )?;
     let execution_mode: ExecutionMode = node_config
         .execution
         .mode

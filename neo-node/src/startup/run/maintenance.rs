@@ -5,9 +5,39 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+pub(super) struct IndexServices {
+    pub(super) logs: Option<Arc<ApplicationLogsService>>,
+    pub(super) tokens: Option<Arc<neo_rpc_server::tokens_tracker::TokensTrackerService>>,
+}
+
+/// Attach the receiving profile's indexes before genesis, replay or a raw
+/// restore. A cold replacement must resolve the same plugins as a live boot.
+pub(super) fn attach_index_services(
+    config: &NodeConfig,
+    system: &Arc<NeoSystem>,
+) -> Result<IndexServices> {
+    let settings = system.settings();
+    let logs = maybe_enable_application_logs(config, settings, system)
+        .context("failed to initialise ApplicationLogs")?;
+    let tokens = maybe_enable_tokens_tracker(config, settings, system)
+        .context("failed to initialise TokensTracker")?;
+    maybe_enable_state_reads(config, settings, system)
+        .context("failed to initialise StateReads")?;
+    Ok(IndexServices { logs, tokens })
+}
+
+/// Check the destination without persisting genesis or repairing any indexes.
+pub(super) fn check_pinned_destination(
+    system: &Arc<NeoSystem>,
+    role: Option<NodeRole>,
+) -> Result<()> {
+    crate::keystore::watermark_reconcile::check_required_indexes(system, role)?;
+    crate::keystore::watermark_reconcile::prepare_required_indexes(system, None)
+}
+
 /// The indexed importer restores only attached services. Do not silently
 /// drop a requested index if startup skipped it (e.g. a legacy token store).
-fn check_indexed_services(config: &NodeConfig, system: &NeoSystem) -> Result<()> {
+pub(super) fn check_indexed_services(config: &NodeConfig, system: &NeoSystem) -> Result<()> {
     use neo_rpc_server::tokens_tracker::TokensTrackerService;
 
     let indexes = crate::sync::ncsp::indexed::PluginIndexes::resolve(config, system.settings())?;
@@ -112,10 +142,7 @@ pub(super) async fn initialize_chain_and_run_maintenance(
     // Only the NCSP importer may replace a marked ledger and its indexes.
     // Genesis handlers would otherwise overwrite cursors before verification.
     if !interrupted_ncsp && pinned_restore {
-        // Retain the read-only destination checks without writing genesis or
-        // repairing its indexes before the exact signed file has been verified.
-        crate::keystore::watermark_reconcile::check_required_indexes(system, config.role)?;
-        crate::keystore::watermark_reconcile::prepare_required_indexes(system, None)?;
+        check_pinned_destination(system, config.role)?;
     } else if !interrupted_ncsp {
         // Maintenance tools may repair an existing ledger, but a fresh ledger
         // still must not initialize against populated optional stores.

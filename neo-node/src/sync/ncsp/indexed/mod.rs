@@ -11,7 +11,9 @@ mod package;
 mod policy;
 mod records;
 mod requirements;
+pub(crate) use import::CheckedImport;
 pub(super) use package::inspect;
+pub(crate) use package::load_target;
 pub(crate) use requirements::PluginIndexes;
 pub(super) use requirements::Requirements;
 

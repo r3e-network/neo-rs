@@ -355,22 +355,10 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
             || fast_sync_targets_ncsp
             || (fast_sync_requested && node_config.fast_sync.trust_indexes));
     if state_verifier_is_temporary {
-        let default_mpt_path = storage_path
-            .as_deref()
-            .map_or_else(
-                || std::path::PathBuf::from("state_root_verify"),
-                |p| std::path::Path::new(p).join("state_root_verify"),
-            )
-            .to_string_lossy()
-            .into_owned();
-        state_service_settings = Some(neo_system::state_service::StateServiceSettings {
-            full_state: false,
-            path: default_mpt_path,
-            network: protocol_settings.network,
-            auto_verify: false,
-            max_find_result_items: 100,
-            exception_policy: neo_primitives::UnhandledExceptionPolicy::StopPlugin,
-        });
+        state_service_settings = Some(bootstrap::temporary_state_service(
+            storage_path.as_deref(),
+            protocol_settings.network,
+        ));
         info!(
             target: "neo::ncsp",
             "auto-enabled pruned StateService for sync StateRoot anchor verification"
@@ -571,20 +559,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         );
     }
 
-    // Like neo-cli, imported blocks pass through the plugins, so ApplicationLogs and
-    // TokensTracker must be registered before the .acc import starts.
-    let application_logs_service =
-        maybe_enable_application_logs(&node_config, &protocol_settings, &system)
-            .context("failed to initialise ApplicationLogs")?;
-
-    let tokens_tracker_service =
-        maybe_enable_tokens_tracker(&node_config, &protocol_settings, &system)
-            .context("failed to initialise TokensTracker")?;
-
-    // Must be enabled before .acc import, block sync, and RPC startup so every
-    // canonical non-fast-sync block executed locally captures its state reads.
-    maybe_enable_state_reads(&node_config, &protocol_settings, &system)
-        .context("failed to initialise StateReads")?;
+    let indexes = maintenance::attach_index_services(&node_config, &system)?;
 
     maybe_enable_cold_segment_height_tracker(&system)
         .context("failed to initialise cold segment height tracker")?;
@@ -638,7 +613,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         importing_ncsp || fast_sync_requested,
         &system,
         storage_path.as_deref(),
-        application_logs_service.as_deref(),
+        indexes.logs.as_deref(),
     )
     .await?
     {
@@ -1091,8 +1066,8 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         background_tasks,
         rpc_server,
         health_state: Some(health_state),
-        application_logs_service: application_logs_service.as_deref(),
-        tokens_tracker_service: tokens_tracker_service.as_deref(),
+        application_logs_service: indexes.logs.as_deref(),
+        tokens_tracker_service: indexes.tokens.as_deref(),
         oracle_service: oracle_service.as_ref(),
         #[cfg(feature = "tee")]
         tee_runtime: tee_runtime.as_ref(),
@@ -1106,6 +1081,7 @@ mod maintenance;
 mod offline;
 mod offline_commands;
 mod runtime_flags;
+mod stage;
 pub(crate) use crate::sync::ncsp::signing_command::run_ncsp_signing_command;
 use bootstrap::{
     initialize_neo_system, log_startup_banner, prepare_storage_provider,
@@ -1115,6 +1091,7 @@ use early_checks::handle_early_cli_checks;
 use maintenance::{initialize_chain_and_run_maintenance, run_pre_p2p_bootstrap_syncs};
 use offline_commands::handle_offline_cli_commands;
 use runtime_flags::configure_library_runtime_flags;
+pub(crate) use stage::run as stage_ncsp;
 
 #[cfg(test)]
 mod sentinel_decode_tests {

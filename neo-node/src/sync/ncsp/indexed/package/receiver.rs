@@ -26,14 +26,7 @@ pub(super) struct Receiver {
     requirements: Requirements,
 }
 
-pub(super) fn check(
-    target: &InspectTarget,
-    package: &Package,
-    expected_file: Option<[u8; 32]>,
-) -> Result<(Audit, Option<Receiver>)> {
-    if target == &InspectTarget::default() {
-        return Ok((Audit::default(), None));
-    }
+pub(crate) fn load_target(target: &InspectTarget) -> Result<NodeConfig> {
     let mut config = NodeConfig::load_deployment_with_profile(
         target.network.as_deref(),
         target.config.as_deref(),
@@ -44,7 +37,7 @@ pub(super) fn check(
     .map_err(|error| {
         // TOML errors can contain an entire line from the receiving profile.
         if error.is::<toml::de::Error>() {
-            anyhow::anyhow!("invalid target TOML for ncsp inspect")
+            anyhow::anyhow!("invalid target TOML for NCSP")
         } else {
             error
         }
@@ -75,15 +68,27 @@ pub(super) fn check(
             "private role {role} requires a target TOML with its standby committee"
         );
     }
+    if let Some(backend) = &target.backend {
+        config.storage.backend = Some(backend.clone());
+    }
+    Ok(config)
+}
+
+pub(super) fn check(
+    target: &InspectTarget,
+    package: &Package,
+    expected_file: Option<[u8; 32]>,
+) -> Result<(Audit, Option<Receiver>)> {
+    if target == &InspectTarget::default() {
+        return Ok((Audit::default(), None));
+    }
+    let mut config = load_target(target)?;
+    let settings = config.protocol_settings();
     let history = &package.manifest.history;
-    ensure!(
-        settings.network == history.network
-            && neo_execution::ledger::create_genesis_block(&settings)
-                .hash()
-                .to_string()
-                == package.manifest.genesis,
-        "wrong network or genesis for indexed NCSP"
-    );
+    package.check_chain(
+        settings.network,
+        neo_execution::ledger::create_genesis_block(&settings).hash(),
+    )?;
     let pin = config.fast_sync.package_sha256;
     ensure!(
         pin.is_none_or(|p| p == package.digest),
@@ -108,10 +113,7 @@ pub(super) fn check(
     }
     let requirements = Requirements::from_config(&config, &settings)?;
     requirements.check(history)?;
-    let backend = target
-        .backend
-        .as_deref()
-        .or(config.storage.backend.as_deref());
+    let backend = config.storage.backend.as_deref();
     Ok((
         Audit::for_chain(&settings, history.height),
         Some(Receiver {
