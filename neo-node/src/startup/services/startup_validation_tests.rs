@@ -758,11 +758,44 @@ fn rpc_transport_legacy_json_uses_the_selected_server_and_loaded_tls() {
 }
 
 #[tokio::test]
+async fn only_live_rpc_prepares_its_selected_wallet_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("ledger");
+    let custom = temp.path().join("custom");
+    let mut cfg = NodeConfig::built_in_profile("testnet").unwrap();
+    cfg.storage.path = Some(storage.display().to_string());
+    let protocol = cfg.protocol_settings();
+    for (directory, expected) in [
+        (Some(String::new()), None),
+        (Some(custom.display().to_string()), Some(custom)),
+        (None, Some(storage.join("wallets"))),
+    ] {
+        cfg.rpc.wallet_directory = directory;
+        preflight_rpc_tls(&cfg, &protocol).await.unwrap();
+        let plugin = cfg.build_rpc_server_plugin_config_value(&protocol).unwrap();
+        let settings = parse_rpc_server_config(plugin, protocol.network).unwrap();
+        assert!(!storage.exists());
+        if let Some(path) = &expected {
+            assert!(!path.exists());
+        }
+        prepare_rpc_wallet_directory(&settings);
+        if let Some(path) = expected {
+            assert!(path.is_dir());
+        } else {
+            assert!(settings.wallet_directory.is_empty());
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn rpc_transport_preflight_loads_pem_only_for_enabled_rpc() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("server.pem");
     let mut cfg = NodeConfig::default();
     cfg.rpc.tls_cert_file = Some(format!("  {}  ", path.display()));
+    let wallet_directory = dir.path().join("missing-wallets");
+    cfg.rpc.wallet_directory = Some(wallet_directory.display().to_string());
     let settings = ProtocolSettings::testnet();
     preflight_rpc_tls(&cfg, &settings).await.unwrap();
 
@@ -789,6 +822,7 @@ async fn rpc_transport_preflight_loads_pem_only_for_enabled_rpc() {
             "{err}"
         );
         assert!(!err.contains("fixture-"));
+        assert!(!wallet_directory.exists());
     }
     cfg.rpc.tls_cert_file = None;
     cfg.rpc.bind_address = Some("[::1]".into());

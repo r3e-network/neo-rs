@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use neo_protocol::ProtocolSettings;
+use std::io::Write;
 use std::path::Path;
 use tracing::{info, warn};
 
@@ -60,15 +61,11 @@ pub(crate) fn check_storage_access(
 
         // Check write permissions with actual file operation
         if !read_only {
-            let test_file = path.join(".write_test");
-            if let Err(e) = std::fs::write(&test_file, b"test") {
-                anyhow::bail!("Storage directory is not writable: {path_str} - {e}");
-            }
-
-            // Clean up test file
-            if let Err(e) = std::fs::remove_file(&test_file) {
-                warn!("Failed to remove test file: {e}");
-            }
+            // Never overwrite a file owned by the operator. The temporary
+            // handle also cleans up on a short write or an early return.
+            tempfile::tempfile_in(path)
+                .and_then(|mut probe| probe.write_all(b"test"))
+                .with_context(|| format!("Storage directory is not writable: {path_str}"))?;
         }
 
         info!("Storage path validated: {path_str}");

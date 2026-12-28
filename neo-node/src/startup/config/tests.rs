@@ -132,6 +132,15 @@ fn a_read_only_store_is_neither_created_nor_written() {
     check_storage_access(None, Some(&existing), false).expect("writable check");
     assert_eq!(std::fs::read_dir(&existing).expect("entries").count(), 0);
 
+    // Existing operator files must survive both kinds of check.
+    let marker = Path::new(&existing).join(".write_test");
+    std::fs::write(&marker, b"keep").unwrap();
+    for read_only in [true, false] {
+        check_storage_access(None, Some(&existing), read_only).unwrap();
+        assert_eq!(std::fs::read(&marker).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&existing).unwrap().count(), 1);
+    }
+
     let created = text("created");
     check_storage_access(None, Some(&created), false).expect("created check");
     assert!(Path::new(&created).is_dir());

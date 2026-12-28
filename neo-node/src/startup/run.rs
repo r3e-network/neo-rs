@@ -145,10 +145,14 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     configure_library_runtime_flags();
     apply_rpc_secret_files(&cli, &mut node_config)?;
 
-    // A candidate checks the live profile, which can point at the active
-    // node's rotating log. Do not open or rotate that file in the probe.
+    // Preflight must not rotate a live log or populate a fresh storage path.
+    // The upgrade probe also reserves stdout for its compatibility report.
     let _log_guard = if checking_upgrade {
         None
+    } else if cli.check_config || cli.check_all || cli.check_storage {
+        let mut preview = node_config.logging.clone();
+        preview.file_enabled = false;
+        crate::ops::logging::init_tracing(&preview, false)?.guard
     } else {
         crate::ops::logging::init_tracing(&node_config.logging, cli.daemon)?.guard
     };

@@ -146,6 +146,11 @@ configure the provider and enable the policy in the console.
 ./target/release/neo-node --network mainnet --check-all
 ```
 
+The checks skip opening the live log file and creating the RPC wallet
+directory. Storage checks may create a missing writable directory and use
+a temporary file to probe an existing one. A read-only storage path must
+already exist. See [first boot and fast sync](fast-sync.md).
+
 ## TEE Modes
 
 `neo-node` supports three runtime modes:

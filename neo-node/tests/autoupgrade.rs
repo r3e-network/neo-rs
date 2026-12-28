@@ -116,6 +116,70 @@ fn isolated_command(dir: &Path) -> Command {
     command
 }
 
+#[cfg(feature = "mdbx")]
+#[tokio::test]
+async fn config_checks_leave_first_boot_eligible_for_fast_sync() -> Result<()> {
+    for network in ["mainnet", "testnet"] {
+        let directory = tempfile::tempdir()?;
+        let ledger = directory.path().join("ledger");
+        for mode in [
+            "--show-role",
+            "--check-config",
+            "--check-all",
+            "--check-storage",
+        ] {
+            let mut cmd = isolated_command(directory.path());
+            cmd.args([
+                "--network",
+                network,
+                "--role",
+                "full",
+                "--storage",
+                "ledger",
+                mode,
+            ]);
+            let output = timeout(Duration::from_secs(15), cmd.output()).await??;
+            ensure!(
+                output.status.success(),
+                "{network} {mode} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if matches!(mode, "--check-storage" | "--check-all") {
+                // Write probes are allowed, but the store must still be empty.
+                assert_eq!(fs::read_dir(&ledger)?.count(), 0, "{network} {mode}");
+            } else {
+                assert!(!ledger.exists(), "{network} {mode} created ledger data");
+            }
+        }
+        fs::write(ledger.join(".write_test"), b"operator file")?;
+        let mut cmd = isolated_command(directory.path());
+        cmd.args([
+            "--network",
+            network,
+            "--role",
+            "full",
+            "--storage",
+            "ledger",
+            "--check-all",
+        ]);
+        let output = timeout(Duration::from_secs(15), cmd.output()).await??;
+        ensure!(output.status.success(), "repeat check failed on {network}");
+        assert_eq!(fs::read(ledger.join(".write_test"))?, b"operator file");
+        assert_eq!(fs::read_dir(&ledger)?.count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn preflight_does_not_open_live_log_or_create_wallet_directories() -> Result<()> {
+    let profile = format!("{PROFILE}\n[rpc]\nenabled = true\nwallet_directory = \"private\"\n");
+    for args in [&[][..], &["--autoupgrade"][..]] {
+        let out = probe(&profile, args).await?;
+        ensure!(out.status.success(), "preflight failed: {out:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn supervised_fixed_ncsp_stops_on_the_first_configuration_error() -> Result<()> {
     for (mode, import) in [

@@ -185,8 +185,8 @@ fn rpc_wallet_directory_defaults_under_storage_path() {
     let expected = storage.join("wallets");
     assert_eq!(wallet_dir, expected.to_string_lossy());
     assert!(
-        expected.is_dir(),
-        "default wallet jail directory must be created for canonicalize"
+        !expected.exists(),
+        "building settings must keep storage empty"
     );
 
     config.rpc.wallet_directory = Some(tmp.path().join("custom-wallets").display().to_string());
@@ -199,6 +199,19 @@ fn rpc_wallet_directory_defaults_under_storage_path() {
         .and_then(|v| v.as_str())
         .expect("explicit wallet_directory");
     assert!(wallet_dir.ends_with("custom-wallets"));
+    assert!(!std::path::Path::new(wallet_dir).exists());
+
+    config.rpc.wallet_directory = Some("  ".to_owned());
+    let value = config
+        .build_rpc_server_plugin_config_value(&ProtocolSettings::mainnet())
+        .unwrap()
+        .unwrap();
+    assert!(
+        value
+            .pointer("/PluginConfiguration/Servers/0/wallet_directory")
+            .is_none()
+    );
+    assert!(!expected.exists());
 }
 
 /// The canonical shipped example configuration and built-in zero-config

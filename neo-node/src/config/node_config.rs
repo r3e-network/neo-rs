@@ -398,20 +398,15 @@ impl NodeConfig {
 
     /// Resolves the `openwallet` jail directory for the RPC plugin JSON.
     ///
-    /// Explicit `[rpc] wallet_directory` wins. Otherwise defaults to
-    /// `{storage.path}/wallets`, creating the directory when needed so the
-    /// RPC jail can canonicalize. Returns `None` only when neither is set
-    /// (RPC then refuses `openwallet` outside unit tests).
+    /// An explicit path wins. An empty override disables `openwallet`.
+    /// Resolution is read-only because TLS preflight runs before the next
+    /// boot decides whether the store is empty enough for fast sync.
     fn resolve_rpc_wallet_directory(&self) -> Option<String> {
         match self.rpc.wallet_directory.as_deref().map(str::trim) {
             // Explicit `wallet_directory = ""` permanently jails off `openwallet`
             // (used by `--rpc-exchange` and zero-wallet custody profiles).
             Some("") => return None,
-            Some(configured) => {
-                let path = PathBuf::from(configured);
-                let _ = fs::create_dir_all(&path);
-                return Some(configured.to_string());
-            }
+            Some(configured) => return Some(configured.to_owned()),
             None => {}
         }
 
@@ -420,7 +415,6 @@ impl NodeConfig {
             return None;
         }
         let wallet_dir = PathBuf::from(storage).join("wallets");
-        let _ = fs::create_dir_all(&wallet_dir);
         Some(wallet_dir.to_string_lossy().into_owned())
     }
 

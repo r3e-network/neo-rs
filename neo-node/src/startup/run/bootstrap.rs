@@ -379,6 +379,32 @@ mod tests {
     }
 
     #[test]
+    fn building_rpc_settings_preserves_fast_sync_selection_on_a_new_store() {
+        for network in ["mainnet", "testnet"] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = dir.path().join("ledger");
+            let mut cli = NodeCli::try_parse_from(["neo-node"]).unwrap();
+            let mut config = NodeConfig::built_in_profile(network).unwrap();
+            config.storage.path = Some(storage.display().to_string());
+            config
+                .build_rpc_server_plugin_config_value(&config.protocol_settings())
+                .unwrap()
+                .expect("built-in RPC settings");
+            let resolve = |cli: &NodeCli| {
+                resolve_bootstrap_sync_modes(cli, &config, Some("mdbx"), storage.to_str()).unwrap()
+            };
+            assert_eq!(resolve(&cli), (true, false));
+            std::fs::create_dir(&storage).unwrap();
+            assert_eq!(resolve(&cli), (true, false));
+            // Never ignore an existing operator directory, even if it looks empty.
+            std::fs::create_dir(storage.join("wallets")).unwrap();
+            assert_eq!(resolve(&cli), (false, false));
+            cli.fast_sync = true;
+            assert_eq!(resolve(&cli), (true, false));
+        }
+    }
+
+    #[test]
     fn fresh_storage_prefers_the_explicit_source_over_automatic_download() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str();

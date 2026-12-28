@@ -123,6 +123,17 @@ pub(super) async fn preflight_rpc_tls(
     Ok(())
 }
 
+/// A running RPC server needs an existing root to canonicalize wallet paths.
+/// Preserve best-effort creation. If it fails, openwallet rejects the path.
+fn prepare_rpc_wallet_directory(settings: &neo_rpc_server::RpcServerConfig) {
+    let path = settings.wallet_directory.trim();
+    if !path.is_empty()
+        && let Err(error) = std::fs::create_dir_all(path)
+    {
+        tracing::warn!(target: "neo::rpc", %error, "could not prepare RPC wallet directory");
+    }
+}
+
 pub(crate) async fn start_rpc_server_if_enabled(
     background_tasks: &crate::startup::tasks::BackgroundTasks,
     node_config: &NodeConfig,
@@ -273,6 +284,7 @@ pub(crate) async fn start_rpc_server_if_enabled(
         .await
         .map_err(|err| anyhow::anyhow!("RPC TLS configuration error: {err}"))?;
 
+    prepare_rpc_wallet_directory(server.settings());
     let handle = Arc::new(ParkingRwLock::new(server));
     handle
         .write()

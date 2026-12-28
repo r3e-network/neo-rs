@@ -32,6 +32,13 @@ the memory backend, or passing
 `--no-fast-sync` disables the automatic download. A local NCSP still needs
 independent RPC evidence.
 
+Run `--check-config` with the same profile before the first start. It leaves
+the RPC wallet directory and file log unopened. Writable `--check-storage`
+and `--check-all` probes can create the directory but leave a fresh store
+empty. Keep live logs outside the ledger. An existing `wallets/` or a log
+inside the store disables automatic selection. Preserve these files and
+choose a separate, empty destination for a new restore.
+
 | Effective source | Selection |
 | --- | --- |
 | MainNet default | Signed NCSP catalog `https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev/config.json` |
