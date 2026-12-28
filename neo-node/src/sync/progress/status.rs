@@ -90,20 +90,24 @@ impl Report {
 
     fn changed(&self, previous: &Self) -> bool {
         // A phase transition or height can arrive in the same clock second.
-        // Advancing the reader clock alone is not a new observation.
-        self.stale != previous.stale || self.event != previous.event
+        // Ignore changes to age unless they change the freshness diagnosis.
+        self.stale != previous.stale
+            || self.sample_age_seconds.is_none() != previous.sample_age_seconds.is_none()
+            || self.event != previous.event
     }
 
     fn line(&self, json: bool) -> Result<String> {
         if json {
             Ok(serde_json::to_string(self)?)
         } else {
-            let last = if self.stale {
-                "Last sample (stale)"
-            } else {
-                "Last sample"
-            };
-            Ok(format!("{last}  {}", self.event))
+            let event = &self.event;
+            Ok(match (self.stale, self.sample_age_seconds) {
+                (false, _) => format!("Last sample  {event}"),
+                (true, None) => {
+                    format!("Last sample (stale)  timestamp ahead of local clock  {event}")
+                }
+                (true, Some(_)) => format!("Last sample (stale)  over {STALE_AFTER}s old  {event}"),
+            })
         }
     }
 }
@@ -192,6 +196,12 @@ mod tests {
         let future = Report::new(sample.clone(), 99);
         assert!(future.stale && future.sample_age_seconds.is_none());
         assert_eq!(future.event.rate_per_second, None);
+        assert!(future.line(false).unwrap().contains("ahead of local clock"));
+        assert!(!Report::new(sample.clone(), 98).changed(&future));
+        // A large forward step can jump straight from a future time to an
+        // old sample. The viewer must report the new reason even if both are stale.
+        assert!(stale.changed(&future));
+        assert!(stale.line(false).unwrap().contains("over 30s old"));
         assert_eq!(future.event.eta_seconds, None);
         sample.phase = Phase::VerifyingDownload;
         assert!(Report::new(sample, 100).changed(&first));

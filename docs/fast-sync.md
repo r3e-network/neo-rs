@@ -90,7 +90,7 @@ neo-node sync-status --storage ./data/mainnet --json
 neo-node sync-status --storage ./data/mainnet --follow
 ```
 
-加 `--follow` 可持续显示新样本和过期状态变化，按 Ctrl+C 只结束查看。加 `--follow --json` 可逐行读取 JSON。持续查看不会因为一次导入完成就退出，之后还能看到 P2P 追块。节点正常关闭后，`stopped` 和高度表示停止时最后一次提交。查看命令保持运行，使用同一目录重启后会继续更新。进程突然中断可能只留下最后一次运行样本，请结合过期标记和进程状态判断。
+加 `--follow` 可持续显示新样本和过期状态变化，按 Ctrl+C 只结束查看。加 `--follow --json` 可逐行读取 JSON。持续查看不会因为一次导入完成就退出，之后还能看到 P2P 追块。节点正常关闭后，`stopped` 和高度表示停止时最后一次提交。查看命令保持运行，使用同一目录重启后会继续更新。进程突然中断可能只留下最后一次运行样本，请结合过期标记和进程状态判断。若提示 `timestamp ahead of local clock`，先核对系统时钟。`over 30s old` 表示上次样本距今超过 30 秒。
 
 下载到 100% 后还需要验包、恢复数据、核对状态根、回放尾部区块和追赶同伴。节点只显示当前路径实际执行的步骤。百分比和剩余时间只属于当前阶段。若连续 15 秒计数未变，先看阶段和节点日志。等待参考节点、写入磁盘或重建状态树可能耗时，单次读数不足以判断卡死。共识节点恢复签名前，还要单独核对就绪检查、当选状态和签名服务。
 
@@ -110,7 +110,10 @@ peer session starts mark the last phase `failed`. Offline imports and
 staging still report `completed` on success. A restart replaces the sample
 once the new writer publishes. A crash may leave the last running sample.
 A sample older than 30 seconds or dated in the future has `stale=true`
-and no rate or ETA. Check the process and its logs before intervening.
+and no rate or ETA. If `sample_age_seconds` is `null` the timestamp is ahead
+of the reader's clock. Otherwise the age is the elapsed number of wall-clock
+seconds at the time of the observation. Check the process and its logs before
+intervening.
 
 | Field in `neo-rs.sync.progress.v1` | Meaning |
 | --- | --- |
