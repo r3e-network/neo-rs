@@ -15,7 +15,7 @@ description = "P2P networking actors and wire protocol for neo-rs"
 
 [features]
 default = []
-# Task W3-C2: moved P2P peer discovery UPnP transport support.
+# Optional UPnP discovery and port mapping.
 upnp = ["dep:quick-xml", "dep:reqwest", "dep:url"]
 
 [dependencies]

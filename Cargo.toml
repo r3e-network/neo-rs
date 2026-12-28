@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    # === Foundation Layer (no neo-* dependencies) ===
+    # === L0: Foundation ===
     # Primitive types (UInt160, UInt256, BigDecimal)
     "neo-primitives",
 
@@ -14,7 +14,7 @@ members = [
     # Storage traits and abstractions
     "neo-storage",
 
-    # === Core Layer ===
+    # === L1: Protocol and execution ===
     # NeoVM runtime (execution engine, stack items, jump tables)
     "neo-vm",
 
@@ -24,8 +24,8 @@ members = [
     # Unified execution engine (smart contracts + native contracts + ledger)
     "neo-execution",
 
-    # === Application Layer ===
-    # P2P networking actors and wire protocol (Phase 1 S1 extraction)
+    # === L2: Runtime and integrations ===
+    # P2P networking actors and wire protocol
     "neo-p2p",
     # NeoFS storage-network URI, ID, signer, pool, and optional gRPC client
     "neo-neofs",
@@ -35,9 +35,9 @@ members = [
     "neo-light-client",
     # WebAssembly light client for the browser, over neo-light-client
     "neo-web",
-    # RPC server, client, application logs, and token tracker (Phase 2 S5 consolidated)
+    # RPC server, operator interfaces, application logs and token tracker
     "neo-rpc-server",
-    # System runtime, state-root service, oracle service, and NeoFS client
+    # System runtime, persistence, mempool and state-root service
     "neo-system",
     # Wallet primitives, NEP-2/NEP-6/SQLite wallets, and signing contracts
     "neo-wallets",
@@ -48,7 +48,8 @@ members = [
     "neo-consensus",
     # Isolated transaction prevalidation probe worker and AI diagnostics runtime
     "neo-probe",
-    # Node daemon
+
+    # === L3: Node assembly ===
     "neo-node",
 
     # === Integration Tests ===
@@ -88,7 +89,7 @@ authors = [
 ]
 homepage = "https://neo.org"
 repository = "https://github.com/r3e-network/neo-rs"
-documentation = "https://docs.rs/neo-rs"
+documentation = "https://github.com/r3e-network/neo-rs/tree/main/docs"
 license = "MIT"
 keywords = ["blockchain", "neo", "smart-contracts", "cryptocurrency", "consensus"]
 categories = ["cryptography", "network-programming", "database", "development-tools"]
@@ -184,12 +185,12 @@ neo-cryptography = { path = "neo-cryptography", version = "1.3.0", default-featu
 neo-mpt = { path = "neo-mpt", version = "1.3.0", default-features = false }
 neo-storage = { path = "neo-storage", version = "1.3.0" }
 
-# Core layer
+# Protocol and execution
 neo-vm = { path = "neo-vm", version = "1.3.0" }
 neo-protocol = { path = "neo-protocol", version = "1.3.0" }
 neo-execution = { path = "neo-execution", version = "1.3.0", default-features = false }
 
-# Application layer crates (task 89).
+# Runtime and integrations
 neo-p2p = { path = "neo-p2p", version = "1.3.0" }
 neo-neofs = { path = "neo-neofs", version = "1.3.0" }
 neo-oracle = { path = "neo-oracle", version = "1.3.0" }
@@ -201,9 +202,6 @@ neo-light-client = { path = "neo-light-client", version = "1.3.0" }
 neo-rpc-server = { path = "neo-rpc-server", version = "1.3.0" }
 neo-probe = { path = "neo-probe", version = "1.3.0" }
 neo-validator = { path = "tools/neo-validator", version = "1.3.0", default-features = false }
-
-# Application layer
-# neo-cli removed: functionality merged into neo-node
 
 # === Core dependencies ===
 # Async runtime
@@ -353,7 +351,7 @@ proptest = "=1.7.0"
 # Compression and metrics (always enabled)
 # lz4_flex 0.10.0 is affected by RUSTSEC-2026-0041 (CVSS 8.2: decompression can
 # leak uninitialized memory). 0.12.1 fixes it and keeps the same
-# compress_prepend_size / decompress_size_prepended API used by neo-codec & neo-core.
+# length-prefixed block format used by neo-primitives.
 lz4_flex = "0.12.1"
 prometheus = "0.14"
 sysinfo = "0.29"

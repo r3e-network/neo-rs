@@ -11,7 +11,6 @@ neo-cryptography.workspace = true
 neo-execution.workspace = true
 neo-p2p.workspace = true
 neo-system.workspace = true
-# Phase 1 S3: state-service surface bound directly from the extracted crate.
 neo-primitives.workspace = true
 neo-protocol.workspace = true
 neo-validator = { workspace = true, default-features = false, features = ["mdbx"] }
@@ -42,7 +41,7 @@ path = "mainnet_state_verifier.rs"
 name = "transfer-pattern-profiler"
 path = "transfer_pattern_profiler.rs"
 
-# Task 59: strictly read-only state-root sweep for external replay audits.
+# Read-only state-root sweep for external replay audits.
 [[bin]]
 name = "state-root-sweep"
 path = "state_root_sweep.rs"

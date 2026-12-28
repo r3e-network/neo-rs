@@ -61,30 +61,18 @@ enterprise = ["mdbx", "admin", "tee", "hsm", "tss", "signclient-grpc"]
 
 [dependencies]
 neo-consensus = { workspace = true }
-# Task 177: bind directly to neo-smart-contract instead of neo-core::smart_contract re-exports.
 neo-execution = { workspace = true, features = ["ledger"] }
 neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes", "pqc"] }
 neo-mpt = { workspace = true, features = ["parallel"] }
 neo-vm = { workspace = true }
-# Task 156: bind directly to the canonical foundation crates instead of the
-# neo-core compatibility re-exports (pure `pub use` paths only).
 neo-primitives = { workspace = true, features = ["std", "zstd", "time", "random"] }
 neo-protocol = { workspace = true }
 neo-storage = { workspace = true }
 neo-rpc-server = { workspace = true }
-# System runtime (task 157): consumers bind to neo-system, not neo-core::neo_system.
-# The neo-system crate re-exports the identical canonical types (TypeId-preserving).
-# Task 208: enable the state root verification service moved from neo-core.
 neo-system = { workspace = true, features = ["state-verifier"] }
-# Phase 1 S1: P2P surface bound directly from the extracted crate.
 neo-p2p = { workspace = true }
 neo-neofs = { workspace = true, optional = true }
 neo-oracle = { workspace = true }
-# Phase 1 S3: state-service surface bound directly from the extracted crate.
-# Wallet primitives (task D4): consumers bind to neo-wallets directly.
-# Phase 9 (F14): the assembly registers `MtlsRemoteSignerTransport` /
-# `RemoteSignerProvider`, so it activates the wallet's `remote` feature
-# explicitly instead of relying on that crate's default.
 neo-wallets = { workspace = true }
 neo-keystore = { workspace = true, features = ["remote", "securesign-grpc"] }
 neo-probe = { workspace = true, optional = true }
