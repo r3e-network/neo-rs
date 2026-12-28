@@ -621,6 +621,9 @@ pub(crate) enum NcspCommand {
         /// Write a new NCSI proof input for up to 8192 complete state rows (8 MiB).
         #[arg(long, value_name = "NEW_PATH")]
         state_input: Option<PathBuf>,
+        /// Stream all contract rows to a new NCSR v1 file for offline sharding.
+        #[arg(long, value_name = "NEW_PATH", conflicts_with = "state_input")]
+        state_stream: Option<PathBuf>,
     },
     /// Sign a fast-sync catalog JSON file and write `<catalog>.sig`.
     SignCatalog {

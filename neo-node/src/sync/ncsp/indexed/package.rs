@@ -100,11 +100,18 @@ pub(in crate::sync::ncsp) fn inspect(
     key: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
     expected_id: Option<&str>,
     state_input: Option<&Path>,
+    state_stream: Option<&Path>,
 ) -> Result<serde_json::Value> {
+    ensure!(
+        state_input.is_none() || state_stream.is_none(),
+        "--state-input and --state-stream cannot be combined"
+    );
     let mut package = Package::open(path, sig, key)?;
     let mut audit = Audit::default();
     if state_input.is_some() {
         audit.digests.capture_state();
+    } else if let Some(path) = state_stream {
+        audit.digests.stream_state(path)?;
     }
     let audit = package.scan(audit, |_, _| Ok(()))?;
     let mut history = package.manifest.history.clone();
@@ -135,7 +142,7 @@ pub(in crate::sync::ncsp) fn inspect(
         }),
     };
     let result = serde_json::to_value(report)?;
-    if let Some(path) = state_input {
+    if let Some(path) = state_input.or(state_stream) {
         contents.write_input(path)?;
     }
     Ok(result)

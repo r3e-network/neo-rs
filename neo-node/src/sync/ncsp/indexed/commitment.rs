@@ -8,20 +8,35 @@ use neo_cryptography::Hex;
 use neo_system::snapshot_history::SnapshotSource;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::io::{BufWriter, Seek, Write};
+use tempfile::NamedTempFile;
 
 const HEADER: usize = 120;
-const MAX_INPUT: usize = 8 * 1024 * 1024;
+const MAX_INPUT: u64 = 8 * 1024 * 1024;
 const MAX_ROWS: u64 = 8192;
 const STATE_DOMAIN: &[u8] = b"neo-rs:NCSP:contract-state:v1\0";
 const SECTION_DOMAIN: &[u8] = b"neo-rs:NCSP:section:v4\0";
 const SNAPSHOT_DOMAIN: &[u8] = b"neo-rs:NCSP:contents:v4\0";
 
+enum Capture {
+    Input(Vec<u8>),
+    Stream(BufWriter<NamedTempFile>),
+}
+
+fn stage(path: &Path) -> Result<NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(NamedTempFile::new_in(parent)?)
+}
+
 pub(super) struct Commitments {
     sections: [Sha256; STORE_COUNT],
     state: Sha256,
     state_rows: u64,
-    input_size: usize,
-    capture: Option<Vec<u8>>,
+    input_size: u64,
+    capture: Option<Capture>,
     supported: bool,
 }
 
@@ -35,7 +50,7 @@ impl Default for Commitments {
             }),
             state: Sha256::new().chain_update(STATE_DOMAIN),
             state_rows: 0,
-            input_size: HEADER,
+            input_size: HEADER as u64,
             capture: None,
             supported: true,
         }
@@ -64,7 +79,7 @@ pub(super) struct Contents {
     sections: [SectionDigest; STORE_COUNT],
     contract_state: StateDigest,
     #[serde(skip)]
-    input: Option<Vec<u8>>,
+    input: Option<Capture>,
 }
 
 impl Contents {
@@ -82,58 +97,97 @@ impl Contents {
         }
     }
 
-    pub(super) fn write_input(&self, path: &Path) -> Result<()> {
-        use std::io::Write;
-        let input = self.input.as_ref().context(
+    pub(super) fn write_input(self, path: &Path) -> Result<()> {
+        let input = self.input.context(
             "state proof input requires 1..=8192 complete contract rows and at most 8 MiB",
         )?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        staged.write_all(input)?;
+        let staged = match input {
+            Capture::Input(bytes) => {
+                let mut file = stage(path)?;
+                file.write_all(&bytes)?;
+                file
+            }
+            Capture::Stream(out) => out
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?,
+        };
         staged.as_file().sync_all()?;
         staged
             .persist_noclobber(path)
-            .context("publish new NCSP state proof input without replacing an existing file")?;
-        neo_primitives::durable_fs::sync_parent_directory(path)?;
+            .context("publish new NCSP state file without replacing an existing file")?;
+        // The complete file is now public. A directory sync failure cannot
+        // safely be undone by unlinking a path that may have changed owners.
+        neo_primitives::durable_fs::sync_parent_directory(path)
+            .context("state file published, but syncing the containing directory failed")?;
         Ok(())
     }
 }
 
 impl Commitments {
     pub(super) fn capture_state(&mut self) {
-        self.capture = Some(vec![0; HEADER]);
+        self.capture = Some(Capture::Input(vec![0; HEADER]));
     }
 
-    pub(super) fn observe(&mut self, section: Section, key: &[u8], value: &[u8], is_state: bool) {
-        // Row limits are enforced by the bounded frame codec.
-        let k = (key.len() as u32).to_le_bytes();
-        let v = (value.len() as u32).to_le_bytes();
+    pub(super) fn stream_state(&mut self, path: &Path) -> Result<()> {
+        ensure!(
+            !path.try_exists()?,
+            "NCSP state stream output already exists"
+        );
+        let mut out = BufWriter::with_capacity(256 * 1024, stage(path)?);
+        // The package only declares the total chain count. The exact contract
+        // count is known once all frames and section boundaries have passed.
+        out.write_all(&[0; HEADER])?;
+        self.capture = Some(Capture::Stream(out));
+        Ok(())
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        section: Section,
+        key: &[u8],
+        value: &[u8],
+        is_state: bool,
+    ) -> Result<()> {
+        let key_len = u32::try_from(key.len())?;
+        let value_len = u32::try_from(value.len())?;
+        let k = key_len.to_le_bytes();
+        let v = value_len.to_le_bytes();
         let bytes = [k.as_slice(), v.as_slice(), key, value];
         let digest = &mut self.sections[section.index()];
         for part in bytes {
             digest.update(part);
         }
         if is_state {
-            self.state_rows += 1;
-            self.input_size = self.input_size.saturating_add(8 + key.len() + value.len());
-            if self.state_rows > MAX_ROWS
-                || self.input_size > MAX_INPUT
-                || key.len() > neo_mpt::MAX_KEY_LENGTH / 2
-                || value.len() > neo_mpt::MAX_VALUE_LENGTH
-            {
-                self.supported = false;
+            self.state_rows = self
+                .state_rows
+                .checked_add(1)
+                .context("NCSP state count overflow")?;
+            self.input_size = self
+                .input_size
+                .checked_add(8 + u64::from(key_len) + u64::from(value_len))
+                .context("NCSP state size overflow")?;
+            let valid_row = (4..=neo_mpt::MAX_KEY_LENGTH / 2).contains(&key.len())
+                && value.len() <= neo_mpt::MAX_VALUE_LENGTH;
+            self.supported &=
+                valid_row && self.state_rows <= MAX_ROWS && self.input_size <= MAX_INPUT;
+            if !self.supported && matches!(self.capture, Some(Capture::Input(_))) {
                 self.capture = None;
+            }
+            // FrameState already enforces strict key order within and across
+            // frames. Preserve the exact subset and bytes fed to the digest.
+            if matches!(self.capture, Some(Capture::Stream(_))) {
+                ensure!(valid_row, "contract row exceeds NCSR v1 limits");
             }
             for part in bytes {
                 self.state.update(part);
-                if let Some(out) = &mut self.capture {
-                    out.extend_from_slice(part);
+                match &mut self.capture {
+                    Some(Capture::Input(out)) => out.extend_from_slice(part),
+                    Some(Capture::Stream(out)) => out.write_all(part)?,
+                    None => {}
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) fn finish(
@@ -169,7 +223,12 @@ impl Commitments {
             .state
             .chain_update(self.state_rows.to_le_bytes())
             .finalize();
-        let journal = if self.supported && self.state_rows != 0 {
+        let streaming = matches!(self.capture, Some(Capture::Stream(_)));
+        ensure!(
+            !streaming || self.state_rows != 0,
+            "NCSR requires contract state rows"
+        );
+        let journal = if (self.supported || streaming) && self.state_rows != 0 {
             let mut bytes = Vec::with_capacity(HEADER + 32);
             bytes.extend_from_slice(b"NCSI\x01\0\0\0");
             bytes.extend_from_slice(&h.network.to_le_bytes());
@@ -178,12 +237,20 @@ impl Commitments {
             bytes.extend_from_slice(&h.block_hash.parse::<UInt256>()?.to_array());
             bytes.extend_from_slice(&h.state_root.parse::<UInt256>()?.to_array());
             bytes.extend_from_slice(&self.state_rows.to_le_bytes());
-            if let Some(input) = self.capture.as_mut() {
-                input[..HEADER].copy_from_slice(&bytes);
+            match &mut self.capture {
+                Some(Capture::Input(out)) => out[..HEADER].copy_from_slice(&bytes),
+                Some(Capture::Stream(out)) => {
+                    out.rewind()?;
+                    out.write_all(b"NCSR")?;
+                    out.write_all(&bytes[4..])?;
+                }
+                None => {}
             }
-            bytes[..4].copy_from_slice(b"NCSJ");
-            bytes.extend_from_slice(&digest);
-            Some(Hex::encode(bytes))
+            self.supported.then(|| {
+                bytes[..4].copy_from_slice(b"NCSJ");
+                bytes.extend_from_slice(&digest);
+                Hex::encode(bytes)
+            })
         } else {
             self.capture = None;
             None
@@ -228,9 +295,13 @@ mod tests {
         let digest = |log: &[u8], ledger: &[u8], state: &[u8], network: u32| {
             let mut digests = Commitments::default();
             digests.capture_state();
-            digests.observe(Section::Chain, &[1, 0, 0, 0], state, true);
-            digests.observe(Section::Chain, &(-4i32).to_le_bytes(), ledger, false);
-            digests.observe(Section::Logs, &[1], log, false);
+            digests
+                .observe(Section::Chain, &[1, 0, 0, 0], state, true)
+                .unwrap();
+            digests
+                .observe(Section::Chain, &(-4i32).to_le_bytes(), ledger, false)
+                .unwrap();
+            digests.observe(Section::Logs, &[1], log, false).unwrap();
             let mut m = manifest();
             m.history.network = network;
             digests.finish(&m, [2, 1, 0, 0]).unwrap()
@@ -267,7 +338,8 @@ mod tests {
             let mut key = vec![1; key_len];
             key[..4].copy_from_slice(&(-12i32).to_le_bytes());
             key[4] = if value_len == 65_543 { 1 } else { 2 };
-            d.observe(Section::Chain, &key, &vec![1; value_len], true);
+            d.observe(Section::Chain, &key, &vec![1; value_len], true)
+                .unwrap();
             let report = d.finish(&manifest(), [1, 0, 0, 0]).unwrap();
             assert_eq!(report.contract_state.journal.is_some(), ok);
             assert_eq!(report.input.is_some(), ok);
@@ -280,7 +352,8 @@ mod tests {
             let mut d = Commitments::default();
             d.capture_state();
             for k in 0..n {
-                d.observe(Section::Chain, &k.to_be_bytes(), &[], true);
+                d.observe(Section::Chain, &k.to_be_bytes(), &[], true)
+                    .unwrap();
             }
             let result = d.finish(&manifest(), [n, 0, 0, 0]).unwrap();
             assert_eq!(result.contract_state.rows, n);
@@ -293,5 +366,91 @@ mod tests {
                 result.contract_state.journal.is_some()
             );
         }
+    }
+
+    #[test]
+    fn state_stream_preserves_all_rows_beyond_each_proof_limit() {
+        use std::io::{BufReader, Read};
+        let dir = tempfile::tempdir().unwrap();
+        for (count, size) in [(MAX_ROWS + 1, 0), (64, neo_mpt::MAX_VALUE_LENGTH)] {
+            let path = dir.path().join(format!("{count}.ncsr"));
+            let mut streamed = Commitments::default();
+            streamed.stream_state(&path).unwrap();
+            let mut bounded = Commitments::default();
+            bounded.capture_state();
+            let value = vec![7; size];
+            for row in 0..count {
+                let key = row.to_be_bytes();
+                for digest in [&mut streamed, &mut bounded] {
+                    digest.observe(Section::Chain, &key, &value, true).unwrap();
+                }
+            }
+            let finish = |d: Commitments| d.finish(&manifest(), [count, 0, 0, 0]).unwrap();
+            let streamed = finish(streamed);
+            let bounded = finish(bounded);
+            assert!(bounded.input.is_none());
+            assert!(streamed.contract_state.journal.is_none());
+            assert_eq!(
+                serde_json::to_value(&streamed).unwrap(),
+                serde_json::to_value(&bounded).unwrap()
+            );
+            assert!(!path.exists());
+            streamed.write_input(&path).unwrap();
+
+            let mut input = BufReader::new(File::open(path).unwrap());
+            let mut header = [0; HEADER];
+            input.read_exact(&mut header).unwrap();
+            assert_eq!(&header[..8], b"NCSR\x01\0\0\0");
+            assert_eq!(&header[112..], &count.to_le_bytes());
+            let mut body = vec![0; size];
+            for row in 0..count {
+                let mut prefix = [0; 16];
+                input.read_exact(&mut prefix).unwrap();
+                assert_eq!(&prefix[..4], &8u32.to_le_bytes());
+                assert_eq!(&prefix[4..8], &(size as u32).to_le_bytes());
+                assert_eq!(&prefix[8..], &row.to_be_bytes());
+                input.read_exact(&mut body).unwrap();
+                assert_eq!(body, value);
+            }
+            assert_eq!(input.read(&mut [0]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn state_stream_rejects_unrepresentable_rows_and_never_replaces_a_late_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.ncsr");
+        let begin = || {
+            let mut d = Commitments::default();
+            d.stream_state(&path).unwrap();
+            d
+        };
+        for (key_len, value_len) in [(0, 0), (3, 1), (82, 0), (4, 131_077)] {
+            assert!(
+                begin()
+                    .observe(Section::Chain, &vec![0; key_len], &vec![0; value_len], true)
+                    .is_err()
+            );
+        }
+        for (count, bytes) in [(u64::MAX, HEADER as u64), (1, u64::MAX)] {
+            let mut overflow = begin();
+            overflow.state_rows = count;
+            overflow.input_size = bytes;
+            assert!(
+                overflow
+                    .observe(Section::Chain, &[1; 4], &[], true)
+                    .is_err()
+            );
+        }
+        assert!(begin().finish(&manifest(), [0; 4]).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let mut d = begin();
+        d.observe(Section::Chain, &[1; 81], &[], true).unwrap();
+        let contents = d.finish(&manifest(), [1, 0, 0, 0]).unwrap();
+        std::fs::write(&path, b"existing").unwrap();
+        assert!(contents.write_input(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

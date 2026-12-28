@@ -484,18 +484,20 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
     let capture = fixture.path.with_file_name("state.ncsi");
     indexed::export_attached(&fixture.source, &compressed, 12).unwrap();
     fixture.sign(&compressed);
-    let inspect = |path: &Path, expected: Option<&str>, input: Option<&Path>| {
-        indexed::inspect(
-            path,
-            &path.with_extension("ncsp.sig"),
-            fixture.key.public_key(),
-            expected,
-            input,
-        )
-    };
-    let one = inspect(&fixture.path, None, Some(&capture)).unwrap();
+    let inspect =
+        |path: &Path, expected: Option<&str>, input: Option<&Path>, stream: Option<&Path>| {
+            indexed::inspect(
+                path,
+                &path.with_extension("ncsp.sig"),
+                fixture.key.public_key(),
+                expected,
+                input,
+                stream,
+            )
+        };
+    let one = inspect(&fixture.path, None, Some(&capture), None).unwrap();
     let id = one["snapshot_id"].as_str().unwrap();
-    let second = inspect(&compressed, Some(id), None).unwrap();
+    let second = inspect(&compressed, Some(id), None, None).unwrap();
     assert_ne!(one["package_sha256"], second["package_sha256"]);
     assert_eq!(one["sections"], second["sections"]);
     assert_eq!(one["contract_state"], second["contract_state"]);
@@ -506,11 +508,25 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
     assert_eq!(one["history"]["application_logs"]["transaction_logs"], 3);
     let input = std::fs::read(&capture).unwrap();
     assert_eq!(&input[..8], b"NCSI\x01\0\0\0");
-    assert!(inspect(&fixture.path, None, Some(&capture)).is_err());
+    assert!(inspect(&fixture.path, None, Some(&capture), None).is_err());
     assert_eq!(std::fs::read(&capture).unwrap(), input);
     let missing = capture.with_extension("bad");
-    assert!(inspect(&fixture.path, Some(&"a".repeat(64)), Some(&missing)).is_err());
+    assert!(inspect(&fixture.path, Some(&"a".repeat(64)), Some(&missing), None).is_err());
     assert!(!missing.exists());
+    let stream = capture.with_extension("ncsr");
+    assert!(inspect(&fixture.path, None, Some(&missing), Some(&stream)).is_err());
+    assert!(!missing.exists() && !stream.exists());
+    let wrong = "a".repeat(64);
+    let err = inspect(&fixture.path, Some(&wrong), None, Some(&stream)).unwrap_err();
+    assert!(err.to_string().contains("snapshot ID mismatch"), "{err:#}");
+    assert!(!stream.exists());
+    let streamed = inspect(&compressed, Some(id), None, Some(&stream)).unwrap();
+    assert_eq!(second, streamed);
+    let rows = std::fs::read(&stream).unwrap();
+    assert_eq!(&rows[..4], b"NCSR");
+    assert_eq!(&rows[4..], &input[4..]);
+    assert!(inspect(&fixture.path, None, None, Some(&capture)).is_err());
+    assert_eq!(std::fs::read(&capture).unwrap(), input);
     let target = fixture.target(false);
     fixture.restore(&target).unwrap();
     let source = SnapshotHistory::read(&target.store_cache())

@@ -12,6 +12,25 @@ fn parse_startup_args(args: &[&str]) -> clap::error::Result<NodeCli> {
 }
 
 #[test]
+fn ncsp_inspect_state_outputs_are_mutually_exclusive() {
+    let base = ["ncsp", "inspect", "--package", "role.ncsp"];
+    let args = [base.as_slice(), &["--state-stream", "rows.ncsr"]].concat();
+    assert!(matches!(
+        parse_startup_args(&args).unwrap().ncsp_command,
+        Some(NcspCommand::Inspect {
+            state_input: None,
+            state_stream: Some(path),
+            ..
+        }) if path == std::path::Path::new("rows.ncsr")
+    ));
+    let both = [args.as_slice(), &["--state-input", "proof.ncsi"]].concat();
+    assert_eq!(
+        parse_startup_args(&both).unwrap_err().kind(),
+        clap::error::ErrorKind::ArgumentConflict
+    );
+}
+
+#[test]
 fn indexed_ncsp_export_rejects_partial_ranges_and_storage_overrides() {
     let plain = parse_startup_args(&["--export-ncsp", "plain.ncsp"]).unwrap();
     assert!(!plain.export_ncsp_indexes && !plain.trust_ncsp_indexes);

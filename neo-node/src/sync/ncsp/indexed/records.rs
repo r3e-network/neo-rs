@@ -112,8 +112,7 @@ impl Audit {
                 .map_err(anyhow::Error::msg)?,
         }
         let is_state = section == Section::Chain && !matches!(id(key)?, -4 | STATE_ROOT_STORAGE_ID);
-        self.digests.observe(section, key, value, is_state);
-        Ok(())
+        self.digests.observe(section, key, value, is_state)
     }
 
     fn check_primary(&mut self, h: &SnapshotHistory, key: &[u8], value: &[u8]) -> Result<()> {
