@@ -21,6 +21,8 @@ use tokio::time::{sleep, timeout};
 
 #[path = "indexed/nft.rs"]
 mod nft;
+#[path = "indexed/stage.rs"]
+mod stage;
 
 struct Confirmed {
     hash: String,
@@ -180,6 +182,10 @@ async fn reject_pin(mut cmd: Command, expected: &str) -> Result<()> {
         "--ncsp-package-sha256",
         &"ab".repeat(32),
     ]);
+    reject(cmd, expected).await
+}
+
+async fn reject(cmd: Command, expected: &str) -> Result<()> {
     let output = timeout(
         Duration::from_secs(45),
         tokio::process::Command::from(cmd)
@@ -190,8 +196,11 @@ async fn reject_pin(mut cmd: Command, expected: &str) -> Result<()> {
             .output(),
     )
     .await
-    .context("timed out waiting for NCSP file pin rejection")??;
-    ensure!(!output.status.success(), "accepted a different NCSP file");
+    .with_context(|| format!("timed out waiting for {expected}"))??;
+    ensure!(
+        !output.status.success(),
+        "unexpected success instead of {expected}"
+    );
     ensure!(
         [&output.stderr, &output.stdout]
             .iter()
@@ -199,6 +208,16 @@ async fn reject_pin(mut cmd: Command, expected: &str) -> Result<()> {
         "unexpected failure instead of {expected}"
     );
     Ok(())
+}
+
+fn set_reference(cmd: &mut Command, net: &Network, public: &str) {
+    cmd.env("NEO_NCSP_ML_DSA_PUBKEY", public.trim())
+        .env(
+            "NEO_NCSP_STATE_ROOT_RPC",
+            format!("http://127.0.0.1:{}/", net.base + 11),
+        )
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1");
 }
 
 // The chain continues while the source shuts down. Wait for a witness at
@@ -318,7 +337,11 @@ async fn check_policy_receipt(
     assert_eq!(status["network_magic"], history.network);
     assert_eq!(status["current_height"], history.height);
     assert_eq!(status["tip_hash"], history.block_hash);
-    let installed = &status["snapshot_history"];
+    check_policy_history(&status["snapshot_history"], history, report);
+    Ok(())
+}
+
+fn check_policy_history(installed: &Value, history: &SnapshotHistory, report: &Value) {
     assert_eq!(installed["height"], history.height);
     assert_eq!(installed["block_hash"], history.block_hash);
     assert_eq!(installed["state_root"], history.state_root);
@@ -336,7 +359,6 @@ async fn check_policy_receipt(
             "proof": null,
         })
     );
-    Ok(())
 }
 
 #[tokio::test]
@@ -448,14 +470,8 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
         import
             .arg("--import-ncsp")
             .arg(&package)
-            .arg("--import-only")
-            .env("NEO_NCSP_ML_DSA_PUBKEY", public.trim())
-            .env(
-                "NEO_NCSP_STATE_ROOT_RPC",
-                format!("http://127.0.0.1:{}/", net.base + 11),
-            )
-            .env("NO_PROXY", "127.0.0.1")
-            .env("no_proxy", "127.0.0.1");
+            .arg("--import-only");
+        set_reference(&mut import, &net, &public);
         Ok(import)
     };
     // The separate archive uses CLI pins only. The independent node above
@@ -643,6 +659,7 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
         maintenance(import, role).await?;
     }
     maintenance(policy_import, "archive with StateValidator policy").await?;
+    stage::consensus(&net, &package, &policy_path, &history, &report, &public).await?;
     voter.shutdown()?;
     producer.shutdown()?;
 
