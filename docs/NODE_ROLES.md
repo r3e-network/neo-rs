@@ -230,7 +230,7 @@ neo-node --config ./storage/node.toml --neofs-wallet-pass-file ./storage/wallet.
 - 监控使用明确的数值 IP。建议分别配置 `127.0.0.1` 上的明文 gRPC 和 Prometheus 监听，外部 gRPC 继续使用 TLS。缺少任一探测结果会使 `/readyz` 返回 503。启用 `--web` 时，预检还会核对管理端与全部 gRPC（含 TLS）、控制端、已启用的 Prometheus 和 pprof 的监听冲突。预检不查询 DNS，域名实际解析和端口占用仍需在启动时确认。
 - `not_listed` 表示尚未进入当前成员列表。`online`、`maintenance` 和 `offline` 分别表示在线、维护和离线。缺测或周期冲突时不会沿用之前的在线结果。`/readyz` 需要新鲜采样、本地服务就绪且成员在线。此处反映本机的网络视图，不能代替外部读写验收。
 
-在隔离的 Linux 环境可运行[存储节点验收](../scripts/test_neofs_storage.py)。准备 Python 3.11 或更高版本和 v0.59.0 配套的 `neofs-adm`、`neofs-ir`、`neofs-node` 和 `neofs-cli`，只使用脚本临时创建的 FS 链、钱包和存储。
+在隔离的 Linux 环境下，从对应版本的源码根目录运行存储节点验收。`scripts/test_neofs_storage.py` 仅随源码提供。准备 Python 3.11 或更高版本和 v0.59.0 配套的 `neofs-adm`、`neofs-ir`、`neofs-node` 和 `neofs-cli`，只使用脚本临时创建的 FS 链、钱包和存储。
 
 ```sh
 python3 scripts/test_neofs_storage.py ./target/release/neo-node ./neofs-bin

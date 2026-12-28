@@ -257,8 +257,8 @@
 | N110 | 容器入口向私网和 NeoFS 错加普通 N3 参数 | 独立模式保留本身的启动语义。 | [实测](#开发阶段实测) · [回归](../scripts/tests/test_docker_entrypoint.py#L148) · [复审 121](OPTIMIZATION_REVIEW.md#L121) |
 | N111 | 切换主网后仍可能打开测试网数据目录 | 统一网络选择、魔数与存储目录，冲突时提前退出。 | [旧版](#逐项复测观察) · [复审 121](OPTIMIZATION_REVIEW.md#L121) |
 | N112 | 构建上下文默认未排除常见的本地管理凭据和测试钱包路径 | 补齐常见路径的排除规则并用临时文件核对。未据此推断真实凭据已入镜像。 | [旧版](#逐项复测观察) · [定位](../.dockerignore) · [复审 252](OPTIMIZATION_REVIEW.md#L252) |
-| N113 | 原生包缺少文档所用的客户端、服务模板、恢复工具或重放配置 | 按公开文件清单打包，核对脚本入口、配置、配套说明和完整归档。排除本地令牌、钱包及部署密钥。 | [前后](../scripts/test_release_workflow.py#L113) · [复审 281](OPTIMIZATION_REVIEW.md#L281) |
-| N114 | 以稳定版本标签手工补构建时也可能推送 latest | 仅允许稳定版本标签的推送事件更新 latest。 | [旧版](#逐项复测观察) · [前后](../scripts/test_release_workflow.py#L97) |
+| N113 | 原生包缺少文档所用的客户端、服务模板、恢复工具或重放配置 | 按公开文件清单打包，核对脚本入口、配置、配套说明和完整归档。排除本地令牌、钱包及部署密钥。 | [前后](../scripts/test_release_workflow.py#L115) · [复审 281](OPTIMIZATION_REVIEW.md#L281) |
+| N114 | 以稳定版本标签手工补构建时也可能推送 latest | 仅允许稳定版本标签的推送事件更新 latest。 | [旧版](#逐项复测观察) · [前后](../scripts/test_release_workflow.py#L99) |
 
 ## 离线校验、差分与验收工具
 
@@ -364,7 +364,7 @@
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N186 | 发布汇总接受错配或含多份记录的校验文件，自动升级器随后拒绝该包 | 核对唯一记录、平台文件名和实际 SHA-256，兼容 Git Bash 的星号标记。Windows、Linux 各 8 项离线发布测试通过。 | [前后](../scripts/test_release_workflow.py#L245) |
+| N186 | 发布汇总接受错配或含多份记录的校验文件，自动升级器随后拒绝该包 | 核对唯一记录、平台文件名和实际 SHA-256，兼容 Git Bash 的星号标记。Windows、Linux 各 8 项离线发布测试通过。 | [前后](../scripts/test_release_workflow.py#L287) |
 
 ## 后续复核 · 校验工具
 
@@ -565,7 +565,7 @@
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
 | N268 | 系统联测没有沿用 Agent 的显式配置参数，健康端口占用用例在启动节点前就异常退出 | 共用带配置文件的参数构造入口。默认节点和占用端口的 MDBX 实例各选一份配置，连续调用保留原始命令行。 | [前后](../scripts/tests/test_listener_probe.py#L16) |
-| N269 | 在文档支持的 Python 3.8 中，旧版无角色共识验收和原生包校验调用尚不可用的 removeprefix，测试提前退出 | 从同一份模板生成两种共识配置，精确识别两种校验文件名。两个入口均以 Python 3.8.20 实测。 | [前后](../scripts/test_release_workflow.py#L113) |
+| N269 | 在文档支持的 Python 3.8 中，旧版无角色共识验收和原生包校验调用尚不可用的 removeprefix，测试提前退出 | 从同一份模板生成两种共识配置，精确识别两种校验文件名。两个入口均以 Python 3.8.20 实测。 | [前后](../scripts/test_release_workflow.py#L115) |
 | N270 | 指定 --prepared 后，Rust 仍可能使用构建目录里的旧节点，Python 则使用交付目录里的节点 | 运行前检查两份程序，统一传递所选节点的绝对路径。保留直接使用 Cargo 时的默认入口。 | [前后](../scripts/tests/test_role_entrypoints.py#L20) |
 | N271 | 独立运行 SDK 和升级验收时，开启 Python 优化会跳过断言，未核对结果仍可能打印通过 | 缺少断言时两个入口提前退出。回归覆盖优化模式和缺失程序，私网工作流也运行进度、监听及入口回归。 | [前后](../scripts/tests/test_role_entrypoints.py#L69) |
 
@@ -578,7 +578,7 @@
 | N038 | 快照补种来源和覆盖信息 | 额外给出已验证行数和提示数。零提示时空余额仍可能被标记为当前索引读取完整，不能证明历史完整。 | [前后](../neo-rpc-server/src/rpc_server_tokens_tracker/tests.rs#L720) · [复审 45](OPTIMIZATION_REVIEW.md#L45) |
 | N071 | 新增网关角色告警 | 网关仍可抓取但角色缺失或持续未就绪时，按网关告警。已与抓取失败分开测试。 | [定位](../deployment/exchange/monitoring/alerts.test.yml#L43) · [复审 118](OPTIMIZATION_REVIEW.md#L118) |
 | N080 | 足签委员会交易的只读复核 | 支持已达到门槛的二进制、JSON 和签名上下文，拒绝再追加签名。按扩展输入能力单列。 | [前后](../neo-rpc-server/src/rpc_server_wallet/context_signing/council/packet/complete_tests.rs#L88) |
-| N125 | 归档测试按实际打包输入快照进行校验 | 防止后续工作树变动污染比较。未找到旧判断的独立失败记录，按测试加固单列。 | [定位](../scripts/test_release_workflow.py#L148) |
+| N125 | 归档测试按实际打包输入快照进行校验 | 防止后续工作树变动污染比较。未找到旧判断的独立失败记录，按测试加固单列。 | [定位](../scripts/test_release_workflow.py#L160) |
 
 ## 开发阶段实测
 

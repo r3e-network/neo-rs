@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ import textwrap
 import unittest
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
@@ -111,12 +113,18 @@ class ReleaseWorkflow(unittest.TestCase):
         self.step(step, TAG_INPUT="latest", PRERELEASE="true", success=False)
 
     def test_native_package_includes_standalone_agent_clients(self):
-        self.check_native_package(with_verifier=True)
+        self.check_native_package(with_verifier=True, native_readme=True)
 
     def test_native_package_backfills_tags_without_ncsp_verifier(self):
-        self.check_native_package(with_verifier=False)
+        self.check_native_package(with_verifier=False, native_readme=False)
 
-    def check_native_package(self, *, with_verifier):
+    def test_native_package_backfills_tags_with_only_source_readme(self):
+        self.check_native_package(with_verifier=True, native_readme=False)
+
+    def test_native_readme_selection_does_not_depend_on_sp1(self):
+        self.check_native_package(with_verifier=False, native_readme=True)
+
+    def check_native_package(self, *, with_verifier, native_readme):
         # Exercise the actual native archive command with disposable binaries.
         # Only copy listed public files from the checkout into the isolated staging area.
         windows = os.name == "nt"
@@ -153,6 +161,9 @@ class ReleaseWorkflow(unittest.TestCase):
         for path, contents in inputs.items():
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_bytes(contents)
+        if native_readme:
+            inputs["README.md"] = (src / "README.native.md").read_bytes()
+            (self.root / "README.native.md").write_bytes(inputs["README.md"])
         sp1 = self.root / "zkvm/sp1"
         (sp1 / "target/release").mkdir(parents=True)
         (sp1 / "target/release" / ("neo-zk-ncsp-host" + ext)).write_bytes(b"fixture only")
@@ -190,6 +201,9 @@ class ReleaseWorkflow(unittest.TestCase):
                 files = {k.name: t.extractfile(k).read() for k in t if k.isfile()}
         self.assertEqual(set(files), {f"{pkg}/{path}" for path in
                                       [*assets, *[f"{name}{ext}" for name in ("neo-node", "neo-anvil", "neo-validator")]]})
+        self.assertEqual(files[f"{pkg}/README.md"], inputs["README.md"])
+        if native_readme:
+            self.check_manual_links(files, pkg)
         if not with_verifier:
             return
         standalone = self.root / "extracted"
@@ -215,6 +229,34 @@ class ReleaseWorkflow(unittest.TestCase):
                                   capture_output=True, timeout=30)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(b"--network-magic", proc.stdout)
+
+    def check_manual_links(self, files, pkg):
+        # Resolve inline Markdown links against the archive, not the source tree.
+        missing = []
+        for name, body in files.items():
+            if not name.endswith(".md"):
+                continue
+            source = body.decode("utf-8").replace("\r\n", "\n")
+            prose = re.sub(r"(?ms)^ *```.*?^ *``` *$", "", source)
+            for link in re.findall(r"\[[^\]\n]*\]\(([^()\s]+)\)", prose):
+                dest = urlsplit(link)
+                if dest.scheme or dest.netloc or not dest.path:
+                    continue
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(name), unquote(dest.path)))
+                if target not in files and not any(path.startswith(target + "/") for path in files):
+                    missing.append((name[len(pkg) + 1:], link))
+        self.assertFalse(missing, f"Unresolved native package links: {sorted(missing)}")
+
+    def test_manual_links_resolve_inside_the_unpacked_directory(self):
+        files = {
+            "pkg/README.md": b"[Docs](docs/) [Guide](docs/sync.md#watch) [Online](https://example.org/)",
+            "pkg/docs/sync.md": b"[Home](../README.md) [Watch](#watch)\r\n```\r\n[Example](absent)\r\n```\r\n",
+        }
+        self.check_manual_links(files, "pkg")
+        # An installed directory cannot stand in for an absent document.
+        files["pkg/docs/sync.md"] += b"[Missing](../docs/absent.md)"
+        with self.assertRaisesRegex(AssertionError, "docs/absent.md"):
+            self.check_manual_links(files, "pkg")
 
     def write_release_archives(self):
         targets = ["x86_64-unknown-linux-gnu.tar.gz", "aarch64-unknown-linux-gnu.tar.gz",

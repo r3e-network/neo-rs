@@ -71,7 +71,7 @@ Practical checks and routines for running the `neo-node` daemon in production.
   - On interruption or failed rollback, keep all writers stopped and inspect
     every target, `.pre-restore-<timestamp>` directory and log. Resume one
     instance only after checking the stores and signing history.
-  - The manual [backup drill](../.github/workflows/backup-drill.yml)
+  - The manual backup drill in the source tree (`.github/workflows/backup-drill.yml`)
     exercises the console gate, extra backup directory, restore and reboot.
 - Disk space: keep at least 20% free where MDBX data and StaticFiles reside; monitor SSD space and inode usage.
 - Network markers: on first boot the node writes `network.meta` (the network magic) into the storage directory; a later boot refuses a directory that is marked for another network, so use a matching directory per network. A directory without a marker is not trusted: before the marker is written, the node opens the store read-only and refuses to start when its block 0 is not the genesis block of the configured network (`Storage genesis mismatch ... holds the chain of another network`). Nothing is written in that case. Fix it by starting with the network the store belongs to, or by moving the store aside; deleting a marker does not turn a store into a first boot. An empty directory is still a first boot.

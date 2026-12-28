@@ -272,7 +272,13 @@ jobs:
           if [ "${RUNNER_OS}" != "Windows" ]; then
             chmod 0755 "${STAGE_DIR}/neo-node${EXT}" "${STAGE_DIR}/neo-anvil${EXT}" "${STAGE_DIR}/neo-validator${EXT}"
           fi
-          cp LICENSE README.md "${STAGE_DIR}/"
+          cp LICENSE "${STAGE_DIR}/"
+          # Older tags only have the source-tree README.
+          if [[ -f README.native.md ]]; then
+            cp README.native.md "${STAGE_DIR}/README.md"
+          else
+            cp README.md "${STAGE_DIR}/"
+          fi
           cp config/config.example.toml "${STAGE_DIR}/config/config.example.toml"
           # Historical backfills can predate Agent or system integration.
           # Keep the client, service scripts and operator documentation in sync.

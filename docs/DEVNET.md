@@ -2,7 +2,7 @@
 
 使用[原生发布包](https://github.com/r3e-network/neo-rs/releases)时，进入解压后同时含节点程序和 `scripts/` 的子目录即可，无需 Rust。以下命令假定 `neo-node` 已加入 `PATH`。直接运行包内程序时，Linux 用 `./neo-node`，Windows PowerShell 用 `.\neo-node.exe`。请在可写的本地目录中运行，或用 `--directory` 指定可写的私网目录。
 
-若从源码构建，在仓库根目录使用[项目锁定的 Rust 工具链](TOOLCHAIN.md)运行 `cargo build --release --locked -p neo-node`。默认的 MDBX 后端需要 C 编译器和 libclang。Windows 上若构建提示找不到 libclang，请将 `LIBCLANG_PATH` 指向包含 `libclang.dll` 的目录。构建后使用 `./target/release/neo-node` 或 `.\target\release\neo-node.exe`。
+若从源码构建，按源码中的 `docs/TOOLCHAIN.md` 准备 Rust 工具链，在仓库根目录运行 `cargo build --release --locked -p neo-node`。默认的 MDBX 后端需要 C 编译器和 libclang。Windows 上若构建提示找不到 libclang，请将 `LIBCLANG_PATH` 指向包含 `libclang.dll` 的目录。构建后使用 `./target/release/neo-node` 或 `.\target\release\neo-node.exe`。
 
 任选一条命令在前台启动。
 
@@ -51,7 +51,7 @@ neo-node devnet --nodes 4 --directory ./lab-a --web --admin-port 49440 --explore
 - 新建并直接启动时，成员端口被占用会在生成钱包前报错，可在同一目录调整 `--base-port`。一旦生成 `chain/network.json`，下次启动应保持相同的 `--nodes`。省略端口基数与出块间隔即可沿用保存值。若只有管理进程的端口被占用，按需调整 `--admin-port`、`--explorer-port` 或 `--agent-port`，无需改动成员端口。
 - `chain/network.json` 保存网络参数，`chain/node-i/` 包含 `node.toml`、`wallet.json` 和 `wallet.password`。启动成员时才会生成 `node.log` 和各自的账本及恢复记录。密码与钱包存放在同一测试目录。Unix 下新建的成员目录权限为 `0700`，Windows 下请用文件系统 ACL 限制目录访问。严禁把这些身份用于公共网络、提交到 Git 或分发包含密钥的备份。
 - 按 Ctrl+C 请求关闭管理服务和验证人。同批成员并行退出，每个成员最多获得 120 秒用于关闭服务和写入账本，超时后管理进程会强制终止该成员并报告失败。再次指定相同规模与目录会复用网络。自动化测试可传 `--stop-on-eof` 并保持父进程的输入管道打开。已有目录加锁，参数不匹配、节点模板被改动或钱包身份不符都会拒绝启动。要重建请改用新目录。
-- 创世资产由该私网的委员会多签控制。普通钱包地址初始没有这笔余额。签名、转账和投票的可运行示例在 [私网验收测试](../neo-node/tests/devnet_smoke.rs)，只使用临时生成的测试身份。
+- 创世资产由该私网的委员会多签控制。普通钱包地址初始没有这笔余额。源码中的 `neo-node/tests/devnet_smoke.rs` 是私网验收入口，`neo-node/tests/devnet/` 下的签名、转账和投票示例只使用临时生成的测试身份。
 
 ## 观察和控制网络
 
@@ -74,6 +74,14 @@ neo-node devnet --nodes 4 --directory ./lab-a --web --admin-port 49440 --explore
 共同高度取自有新鲜状态的成员中最低的已提交高度。除了显示该高度的哈希，系统还会在每个成员自己的高度与最高成员逐一对照，避免落后成员掩盖较新位置的分歧。当只有一个节点或证据不全时，一致性可显示未知。出现哈希分歧时停止从成员读取浏览器数据，先核对日志和网络号。
 
 点击节点的「详情」，可查看它距最高已观测节点的区块数、区块头领先本地账本的数量、交易池用量与容量、已验证和待复验的交易数。弹窗跟随网络页刷新。网络未确认出块时，先看签名门槛，再根据提示核对各节点的连接、同步进度、区块时间和日志。交易池已满本身不能说明出块中断的原因。
+
+不用开启 Web 也能在本机查看单个成员的[同步进度](fast-sync.md#observe-sync-progress)。成员首次启动并创建账本目录后，在另一个终端运行以下命令。示例使用默认四节点网络的第一席。若使用上面的 `--directory ./lab-a`，请把目录换成 `./lab-a/chain/node-1/data`。
+
+```sh
+neo-node sync-status --storage ./.neo-devnet/4/chain/node-1/data --follow --json
+```
+
+在 `kind=p2p` 的样本中，`done` 是本机已提交高度。`catching_up` 表示已观察到更高的目标，`following` 表示已连接同伴且暂未发现更高目标。单席没有同伴时，即使正在出块也可能显示 `connecting`。判断能否出块还要看高度变化和共识状态。正常停机后可看到 `state=stopped`，同目录重启后继续更新。若 `stale=true`，请核对进程和系统时钟。按 Ctrl+C 只退出当前查看命令。
 
 <a id="round-progress"></a>
 ### 首次启动时显示「等待连接」
@@ -153,7 +161,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:49341/chain/lookup/0
 
 ## 重跑验收
 
-以下验收脚本与测试夹具仅随源码提供。在仓库根目录任选一条命令。需要 Rust、MDBX 的构建依赖和 Python 3.11 及以上版本，无需安装 Python 第三方包。
+以下验收脚本、测试夹具和工作流仅随源码提供。请使用与节点版本匹配的源码，以下路径均相对仓库根目录。准备好 Rust、MDBX 的构建依赖和 Python 3.11 及以上版本后，任选一条命令。无需安装 Python 第三方包。
 
 ```powershell
 ./scripts/verify-local.ps1 roles
@@ -163,20 +171,23 @@ Invoke-RestMethod -Uri http://127.0.0.1:49341/chain/lookup/0
 bash scripts/verify-local.sh roles
 ```
 
-两个入口共用 [verify_roles.py](../scripts/verify_roles.py)，也可直接运行 `python3 scripts/verify_roles.py`。使用 `verify-local` 时请确认输出中有 `roles passed`。缺少工具时入口可能显示 `skipped` 并正常退出，此时验收尚未运行。
+两个入口共用 `scripts/verify_roles.py`，也可直接运行 `python3 scripts/verify_roles.py`。使用 `verify-local` 时请确认输出中有 `roles passed`。缺少工具时入口可能显示 `skipped` 并正常退出，此时验收尚未运行。
 
-请保持 Python 断言开启。用 Linux 分步验收时，先执行 `python3 -B scripts/verify_roles.py --stage /tmp/neo-programs`，目录应当尚未创建。把生成的 `neo-node` 和 `devnet_smoke` 放在同一目录并保留执行权限，再运行 `python3 -B scripts/verify_roles.py --prepared /tmp/neo-programs --group network`。允许换目录，Rust 与 Python 都使用指定目录内的节点。
+请保持 Python 断言开启。在 Linux 上分步验收时，先执行 `python3 -B scripts/verify_roles.py --stage /tmp/neo-programs`。脚本会新建该目录并复制 `neo-node` 和 `devnet_smoke`，请选用尚不存在的目录。再运行 `python3 -B scripts/verify_roles.py --prepared /tmp/neo-programs --group network`。也可将两个程序一起移到其他目录，保留执行权限并相应调整 `--prepared` 路径。
 
 脚本使用锁定依赖和 `mdbx,admin,ai-diagnostics,mcp` 编译一次，从 Cargo 输出定位本次的节点与测试程序。首次准备工具链和依赖可能需要联网。依赖已缓存时可设 `CARGO_NET_OFFLINE=true`，需要限制编译并发时可设 `CARGO_BUILD_JOBS=4`。
 
-- [私网验收](../neo-node/tests/devnet_smoke.rs)的 14 项 Rust 测试分为下表三组。脚本先核对测试清单与分组，再串行运行。覆盖 1、4、7 个验证人出块、签名转账、应用日志、重启恢复、候选人投票与角色变更、交易所中继和交易隔离复验。手动审批测试会等待真实动态验证码周期。
-- [四席换届测试](../neo-node/tests/devnet/committee.rs)让一名留任验证人离线，这样每轮都必须由另外三人签名。投票和撤票后逐块核对 `NextConsensus` 与见证，确认换届块仍由上届验证人签名，新一届从下一块起接手。候选人和被替换的验证人均保持运行，两次交接结束后离线成员重新加入。
-- [出块间隔测试](../neo-node/tests/devnet/interval.rs)用四席委员会的三方签名把间隔从 2 秒调到 20 秒。在共同区块年龄超过原来的 12 秒窗口后，核对四个成员报告的间隔、管理台状态和 `/readyz`，再调回 2 秒并确认继续出块。
-- [模型建议测试](../neo-node/tests/devnet/operator.rs)使用本机模拟服务，核对授权前后和撤销后的行为，无需配置模型或 API 密钥。
-- [Agent 测试](../scripts/test_agent.py)使用无对等节点的内存节点和临时令牌，核对独立监听、HTTP 与 stdio 调用、就绪探针暂停和恢复、Web 侧撤销与重新授权。
-- [升级测试](../scripts/test_autoupgrade.py)使用节点程序的临时副本，核对手动升级计划优先于自动检查。Linux 还检查新版本启动失败时的回滚和 systemd 通知转发。测试不下载发布包。
-- [独立监听测试](../scripts/test_admin_console.py)用无对等节点的内存节点覆盖两个开关的四种组合，检查登录、策略持久化、退出和浏览器只读访问。另用两份临时生成的加密账户检查签名器选择、拒绝时保留配置和备份、明确选择后重启加载。
-- [浏览器恢复测试](../scripts/test_devnet_explorer.py)停掉四席中的两席，核对同高度、同视图的两份本地进度。至少一席报告本机换视图请求及对应票数即可。若两席均未请求换视图，则要求双方都持续观察到本高度的未决提交记录，时间至少六秒且不少于两个出块间隔，监控采样时钟也必须推进。测试还会恢复成员并复核原有历史。
+脚本先核对 `neo-node/tests/devnet_smoke.rs` 注册的 15 项 Rust 私网测试与分组清单，再串行运行所选测试。下表前三组包含这些 Rust 测试，`recovery` 由 Python 单独驱动。手动审批测试会等待真实动态验证码周期。
+
+- `neo-node/tests/devnet/committee.rs` 让一名留任验证人离线，另外三人必须全部签名。投票和撤票后逐块核对 `NextConsensus` 与见证，确认换届块仍由上届验证人签名，新一届从下一块起接手。两次交接结束后离线成员重新加入。
+- `neo-node/tests/devnet/interval.rs` 用四席委员会的三方签名把间隔从 2 秒调到 20 秒。在共同区块年龄超过原来的 12 秒窗口后，核对四个成员报告的间隔、管理台状态和 `/readyz`，再调回 2 秒并确认继续出块。
+- `neo-node/tests/devnet/exchange/indexed.rs` 用签名的 NCSP v4 快照恢复归档和交易所节点。关闭出块和状态根签名节点后，离线重启接收端，复核交易回执、余额、历史记录及归档状态证明。
+- `neo-node/tests/devnet/exchange/indexed/stage.rs` 是同一测试的一部分。它用 `ncsp stage` 将快照预装到共识节点的空库，核对落盘记录，确认没有启动签名或监听，并检查摘要错误、历史要求不满足、目标占用和重复预装时的拒绝行为。
+- `neo-node/tests/devnet/operator.rs` 使用本机模拟服务，核对模型建议授权前后和撤销后的行为，无需配置模型或 API 密钥。
+- `scripts/test_node_system.py` 检查服务计划与运行中的系统集成报告，不注册系统服务。`scripts/test_agent.py` 使用临时令牌核对独立监听、HTTP 与 stdio 调用、就绪探针暂停和恢复、Web 侧撤销与重新授权。
+- `scripts/test_autoupgrade.py` 使用节点程序的临时副本，核对手动升级计划优先于自动检查。Linux 还检查新版本启动失败时的回滚和 systemd 通知转发。测试不下载发布包。
+- `scripts/test_admin_console.py` 覆盖 Web 和浏览器开关的四种组合、登录、访问策略和签名账户选择。加 `--check-busy-ports` 后还会用临时 MDBX 目录检查 `sync-status`，确认端口占用导致启动失败、释放端口后重启、正常退出分别报告 `failed`、`running`、`stopped`。
+- `scripts/test_devnet_explorer.py` 停掉四席中的两席，核对同高度、同视图的两份本地进度。至少一席报告本机换视图请求及对应票数即可。若两席均未请求换视图，则要求双方都持续观察到本高度的未决提交记录，时间至少六秒且不少于两个出块间隔，监控采样时钟也必须推进。测试还会恢复成员并复核原有历史。
 
 也可直接使用本文开头构建的 `target/release/neo-node` 运行两项监听检查。若只运行过 `verify-local` 的 `roles` 验收，默认构建目录为 `target/debug`。Windows 请使用对应的 `neo-node.exe` 路径，并按安装方式将 `python3` 换为 `python` 或 `py -3`。
 
@@ -193,13 +204,13 @@ python3 -B scripts/test_devnet_explorer.py target/release/neo-node --agent
 node --test scripts/test_admin_refresh.mjs scripts/test_explorer_refresh.mjs
 ```
 
-GitHub Actions 的 [Private network acceptance](../.github/workflows/private-network.yml) 只接受手动调度。先运行上述两组页面测试、Agent 监控脚本和发布计划的离线测试以及 Docker 入口参数检查，再编译两份程序并保留一天。随后在只允许回环通信的独立容器内并行验收以下四组，组内各私网按顺序运行。这四项作业各限时 15 分钟。测试只使用临时生成的身份，不读取线上密钥或上传测试数据。该流程不覆盖公共网络或真实模型。
+GitHub Actions 的 `Private network acceptance` 工作流由 `.github/workflows/private-network.yml` 定义，只接受手动调度。构建作业先检查页面刷新、私网进度、监听端口、Agent、升级和 Docker 入口，再编译两份程序、验证生成的 systemd 服务计划，并保留程序一天。随后在只允许回环通信的独立容器内并行验收以下四组，组内各私网按顺序运行。这四项作业各限时 15 分钟。测试只使用临时生成的身份，不读取线上密钥或上传测试数据。该流程不覆盖公共网络或真实模型。
 
 | 分组 | Rust 集成测试数 | 验收范围 |
 | --- | ---: | --- |
 | `network` | 3 | 单、四、七节点出块，委员会调整及恢复出块间隔，成员切换，独立候选人从单个锚点重连，浏览器分页及失败恢复 |
 | `roles` | 6 | 单席和四席候选人交接、Oracle 指定和回调、状态根签名与多签门槛 |
-| `operations` | 5 | 交易所重启与重播、Webhook 通知、交易审核、人工转账审批、多账户绑定、Agent、升级与独立服务开关 |
+| `operations` | 6 | 交易所重启与重播、快照预装与恢复、Webhook 通知、交易审核、人工转账审批、多账户绑定、Agent、升级、系统集成与独立服务开关 |
 | `recovery` | 0 | 两个 Python 驱动的 Rust 节点进程演练，覆盖单席自动拉起、四席失去法定人数及重入 |
 
 本地默认串行运行全部四组。单独复核时可运行 `python3 scripts/verify_roles.py --group network` 等命令。
@@ -217,8 +228,11 @@ python3 -B scripts/test_consensus_quorum.py --binary target/release/neo-node --p
 
 ### 与官方 C# 验证人共同出块
 
-另有可选的[跨客户端验收](../tools/parity-oracle/README.md#live-dbft-interoperability)。需要 .NET 10 和本地构建的 Neo v3.11.6 参考程序，不属于上述验收分组。工具在临时目录创建全新的私网，四席只开两名 Rust 验证人与一名 C# 验证人，七席只开四名 Rust 验证人与一名 C# 验证人。每块都必须收到所有在线成员的签名。验收核对完整区块、主节点轮换、测试 GAS 转账执行结果与余额，结束时关闭进程并移除这次的测试目录。
+本地跨客户端验收需要 .NET 10 SDK 和从源码构建的 Neo v3.11.6 参考程序。构建和运行命令见源码 `tools/parity-oracle/README.md` 的「Live dBFT interoperability」一节。`scripts/verify_roles.py` 不依赖 .NET，也不运行这组测试。
 
-手动工作流的独立 `mixed` 作业按顺序运行四席和七席 `--rejoin`，限时 30 分钟。它分别构建固定版本的参考实现，在禁用外部网络的容器里推迟启动 C# 共识插件，保留其 P2P 连接。Rust 成员先进入视图 1，再退出一席。剩余成员缺一票、没有提交，且都要求换视图。C# 恢复签名后必须复核 Rust 返回的换视图证据，首块只能在视图 2 或更高视图提交。随后核对四席链前 5 块和七席链前 8 块，确认第一笔转账只执行一次。本地 `verify_roles.py` 不依赖 .NET，也不会启动 `mixed` 作业。
+默认模式在临时私网上只生成 v0 区块。四席运行两名 Rust 验证人与一名 C# 验证人，七席运行四名 Rust 验证人与一名 C# 验证人，恰好达到签名门槛。验收核对完整区块、主节点轮换、测试 GAS 转账执行结果与余额。
 
-默认混合验收只生成 v0 区块。给 C# 验收程序追加 `--iara` 可在临时链上用委员会多签安排升级。程序检查激活前一块、首个 v1 区块以及后续省略验证脚本的区块。重启一名 Rust 成员后，程序核对原有区块哈希，提交第二笔测试转账，并在所有在线成员比对交易结果和最终余额。这个选项只供混合共识验收程序使用。
+手动工作流的 `mixed` 作业将以下两种模式分开并行验收。每种模式限时 30 分钟，在禁用外部网络的容器中依次运行四席和七席测试。两个选项只供 C# 验收程序使用。
+
+- `--rejoin` 保持 C# 的 P2P 连接，推迟启动其共识插件。Rust 成员先进入视图 1，再退出一席。剩余成员缺一票、没有提交，且都要求换视图。C# 启动签名后必须复核 Rust 返回的换视图证据，首块只能在视图 2 或更高视图提交。随后核对四席链前 5 块和七席链前 8 块，确认第一笔转账只执行一次。
+- `--iara` 用委员会多签安排升级。程序检查激活前一块、首个 v1 区块以及后续省略验证脚本的区块。重启一名 Rust 成员后，程序核对原有区块哈希，提交第二笔测试转账，并在所有在线成员比对交易结果和最终余额。

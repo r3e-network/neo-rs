@@ -53,7 +53,7 @@ The supervisor checks the child's private handoff, original executable and candi
 
 ### Publication and backfills
 
-The [release workflow](../.github/workflows/release.yml) checks the tag against the package version. For a release tag, `docker-release` waits for `publish-assets` to succeed after the native and WASM builds. A failed publication blocks the image job. A completed GitHub release can still precede a delayed or failed image push. Confirm the `linux/amd64` image is available and record its digest before scheduling a rollout.
+The release workflow in the source tree (`.github/workflows/release.yml`) checks the tag against the package version. For a release tag, `docker-release` waits for `publish-assets` to succeed after the native and WASM builds. A failed publication blocks the image job. A completed GitHub release can still precede a delayed or failed image push. Confirm the `linux/amd64` image is available and record its digest before scheduling a rollout.
 
 Only a stable tag push can promote the Docker `latest` tag or request GitHub's [latest release designation](https://docs.github.com/en/rest/releases/releases#update-a-release). The default versioned image tag replaces `+` with `_` in build metadata. A manual backfill can skip Docker or specify another image tag without moving `latest`. A manual branch build without a release tag skips asset publication and defaults to `dev-<short commit>`. Prereleases stay outside automatic upgrade selection.
 
