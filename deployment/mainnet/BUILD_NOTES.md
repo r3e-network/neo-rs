@@ -1,83 +1,71 @@
-# Neo-RS Mainnet Deployment Package - Build Instructions
+# Build the Neo N3 MainNet deployment
 
-## Build options
+The [Compose stack](README.md#docker-compose) and installer in this directory
+are source-checkout examples. The official native archive has its own
+`neo-node` at the archive root, `config/config.example.toml` and service
+templates. Use its [integration guide](../../docs/SYSTEM_INTEGRATION.md) for
+a native installation without this source tree.
 
-The binary is a single stripped executable with `libmdbx` (`MDBX + StaticFiles`) linked
-statically; the host only needs the compression and TLS shared libraries at
-run time. Use the pinned toolchain: `rust-toolchain.toml` selects 1.100.0.
+## Build a MainNet image
 
-### Option 1: Docker build (recommended)
-
-Both paths use `deployment/mainnet/Dockerfile`. Before running the Compose
-stack, prepare the [RPC password, PEM and environment](README.md#docker-compose).
-Building only the image requires none of those files.
-
-```bash
-docker compose up -d --build          # from deployment/mainnet/
-
-# Binary only, without running the stack
-docker build -f deployment/mainnet/Dockerfile -t neo-node:mainnet .   # from the repository root
-docker create --name neo-temp neo-node:mainnet
-docker cp neo-temp:/opt/neo-node/bin/neo-node ./bin/
-docker rm neo-temp
-```
-
-### Option 2: Linux build
+Run from the repository root. This image uses `/opt/neo-node` and starts
+the MainNet binary directly. The root Dockerfile uses a different entrypoint.
 
 ```bash
-# Ubuntu/Debian
-sudo apt-get install -y build-essential clang cmake liblz4-dev libzstd-dev libssl-dev
-cargo build --profile production --features full --package neo-node
-
-# Binary location
-./target/production/neo-node
+docker build -f deployment/mainnet/Dockerfile -t neo-node:mainnet .
+docker run --rm --network none --no-healthcheck neo-node:mainnet --version
 ```
 
-### Option 3: Windows build (MSVC)
+Use the matching Compose file and [RPC setup](README.md#docker-compose)
+to start the monitored stack.
+
+## Build a native binary
+
+Run these commands from the repository root. The build uses Rust 1.100.0
+from `rust-toolchain.toml`. For compiler, libclang and library requirements
+see [build prerequisites](../../docs/DEPLOYMENT.md#dependencies).
+The release profile uses fat LTO, one codegen unit, panic unwinding and
+`strip = "none"`. It links libmdbx statically.
+
+On Linux, prepare the file expected by the installer.
 
 ```bash
-# Visual Studio Build Tools with the "Desktop development with C++" workload
-rustup default stable-x86_64-pc-windows-msvc
-cargo build --profile production --features full --package neo-node
-
-# Binary location
-.\target\production\neo-node.exe
+cargo build --release --locked -p neo-node --features full,ai-first,tee &&
+  ./target/release/neo-node --version &&
+  ./target/release/neo-node --network mainnet --config config/config.example.toml --check-config &&
+  install -D -m 0755 ./target/release/neo-node deployment/mainnet/bin/neo-node
 ```
 
-A Windows MSVC-built binary is supported for development and local nodes; Linux is recommended for production MainNet validators.
+A local Windows build uses the MSVC toolchain and the Windows service
+[adapter](../windows/install-service.ps1). The Bash installer below targets Linux.
 
-## Package
+```powershell
+cargo build --release --locked -p neo-node --features full,ai-first,tee,windows-tpm --target x86_64-pc-windows-msvc
+.\target\x86_64-pc-windows-msvc\release\neo-node.exe --version
+```
+
+## Optional private Linux bundle
+
+To transfer only the install inputs, create a fresh archive outside the
+checkout. Use the binary built above and the public example. Include only
+these files. A working checkout may contain local configuration or credentials.
 
 ```bash
-mkdir -p ./deployment/mainnet/bin
-cp ./target/production/neo-node ./deployment/mainnet/bin/
-cd deployment
-tar -czf neo-rs-mainnet-$(git describe --tags --always).tar.gz mainnet/
+(
+  set -eu
+  stage=$(mktemp -d)
+  mkdir -p "$stage/mainnet"/{bin,config,scripts}
+  cp deployment/mainnet/bin/neo-node "$stage/mainnet/bin/"
+  cp config/config.example.toml "$stage/mainnet/config/config.toml"
+  cp deployment/mainnet/scripts/{install,healthcheck,backup}.sh "$stage/mainnet/scripts/"
+  tar -C "$stage" -czf "$stage/mainnet.tar.gz" mainnet
+  cd "$stage"
+  sha256sum mainnet.tar.gz > mainnet.tar.gz.sha256
+  printf 'Archive and checksum in %s\n' "$stage"
+)
 ```
 
-`scripts/install.sh` copies `./bin/neo-node` and `./config/mainnet-production.toml`
-from the package, so keep that layout.
-
-## Verify the binary
-
-```bash
-./target/production/neo-node --version
-file ./target/production/neo-node          # "stripped"
-ldd ./target/production/neo-node           # libmdbx is linked statically
-./target/production/neo-node --config deployment/mainnet/config/mainnet-production.toml --check-config
-```
-
-`--check-config` reports the shipped `CHANGE_ME` RPC credentials until they are
-replaced; the node refuses to start with them.
-
-## Deploy
-
-```bash
-scp neo-rs-mainnet-<ref>.tar.gz user@server:/tmp/
-ssh user@server
-cd /tmp && tar -xzf neo-rs-mainnet-<ref>.tar.gz && cd mainnet
-sudo ./scripts/install.sh
-sudo nano /opt/neo-node/config/mainnet-production.toml    # rpc_user / rpc_pass
-sudo systemctl start neo-node
-./scripts/healthcheck.sh
-```
+Verify the expected digest through an independent channel. On the destination
+extract into a fresh directory, enter `mainnet` and follow the
+[native steps](README.md#native-deployment-steps). Offline backup is available
+in this bundle. Online backup also needs the matching repository helper.
