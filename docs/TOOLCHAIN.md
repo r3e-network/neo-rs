@@ -32,9 +32,8 @@ then run the verification steps at the end of this document.
 
 ```bash
 # rustup reads rust-toolchain.toml and installs 1.100.0 + rustfmt + clippy on first use.
-# `rustc -vV` inside the repo must report 1.100.0. A standalone Rust install earlier
-# on PATH (this machine has one at "C:\Program Files\Rust stable LLVM 1.95") ignores
-# the pin; use %USERPROFILE%\.cargo\bin\cargo.exe in that case.
+# Check that `rustc -vV` in the repo reports 1.100.0. If a standalone compiler
+# takes precedence, put rustup's bin directory first on PATH.
 cargo build --workspace
 
 # Fuzzing: fuzz/rust-toolchain.toml selects nightly automatically.
@@ -51,6 +50,19 @@ CI installs the pinned toolchain via `dtolnay/rust-toolchain@master` with
 `toolchain: "1.100.0"`; `rust-toolchain.toml` would override any other choice
 anyway. The `stable-forward` CI lane deliberately runs `cargo +stable` so a new
 stable release that breaks the build is noticed before the pin is moved.
+
+## GitHub Actions runners
+
+The workflows use JavaScript actions built for Node.js 24. Keep the
+`neo-mainnet-data` self-hosted runner up to date. The
+[checkout action](https://github.com/actions/checkout#whats-new) requires
+runner 2.327.1 or later for this workflow. The runner supplies the action
+runtime independently of the `node` executable used by browser client tests.
+
+When upgrading an action, check `runs.using` in its published `action.yml`
+and follow nested `uses` entries for composite actions. Keep the default
+archive and extraction behavior for the private network and release jobs.
+The release job merges the downloaded archives and checksums into one directory.
 
 ## Cargo manifest lints
 

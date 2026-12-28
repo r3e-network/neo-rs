@@ -24,7 +24,7 @@ jobs:
     outputs:
       bin-dir: ${{ steps.stage.outputs.bin-dir }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Check admin and explorer refresh behavior
@@ -40,7 +40,7 @@ jobs:
         run: |
           bash -n scripts/docker-entrypoint.sh
           python3 -B -m unittest scripts/tests/test_docker_entrypoint.py
-      - uses: awalsh128/cache-apt-pkgs-action@latest
+      - uses: awalsh128/cache-apt-pkgs-action@v1.6.3
         with:
           packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
             libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
@@ -76,7 +76,7 @@ jobs:
               System(Path(sys.argv[1]).resolve(strict=True), Path(folder).resolve()).plans()
           PY
       # No node has been started. Only compiled programs cross the job boundary.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: private-network-programs
           path: ${{ runner.temp }}/private-network/
@@ -93,10 +93,10 @@ jobs:
       matrix:
         group: [network, roles, operations, recovery]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: private-network-programs
           path: ${{ runner.temp }}/private-network
@@ -136,27 +136,27 @@ jobs:
     env:
       RUNTIME: mcr.microsoft.com/dotnet/aspnet:10.0@sha256:482bca7e7729e4a3231f67968b91a9ae167943e8d9f1c9b3e8f4ec0216c3afeb
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Build the reference plugin from the two v3.11.6 source trees.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: neo-project/neo
           ref: 475c814673e1067e52bd7e96c085e795c10dfe7c
           path: neo-core
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: neo-project/neo-node
           ref: 8183b517e203f58645940976c8bf3ae4d8f52855
           path: reference-node
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: private-network-programs
           path: ${{ runner.temp }}/private-network
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
       - name: Build C# runner and prepare the isolated network
@@ -193,10 +193,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: private-network-programs
           path: ${{ runner.temp }}/private-network

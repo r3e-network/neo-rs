@@ -35,13 +35,13 @@ jobs:
     # About five minutes on a warm cargo cache; fifteen is the cap.
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Reclaim runner disk space
         run: |
           sudo rm -rf /usr/lib/android /opt/ghc /usr/share/dotnet
           sudo docker image prune -af || true
       - name: Cache APT packages
-        uses: awalsh128/cache-apt-pkgs-action@latest
+        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
         with:
           packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
             libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
@@ -254,7 +254,7 @@ jobs:
           grep -q "no BACKUP_MANIFEST" drill/notabackup.log
       - name: Drill logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backup-drill-logs
           path: drill/*.log

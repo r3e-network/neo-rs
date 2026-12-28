@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@master
       with:
         toolchain: "1.100.0"
@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@master
@@ -65,9 +65,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Cache APT packages
-      uses: awalsh128/cache-apt-pkgs-action@latest
+      uses: awalsh128/cache-apt-pkgs-action@v1.6.3
       with:
         packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
           libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
@@ -77,7 +77,7 @@ jobs:
         toolchain: "1.100.0"
         components: clippy
     - name: Setup sccache
-      uses: mozilla-actions/sccache-action@v0.0.7
+      uses: mozilla-actions/sccache-action@v0.0.11
       continue-on-error: true
     - name: Enable sccache (best-effort)
       run: "if sccache --start-server 2>/dev/null && sccache --show-stats 2>/dev/null;\
@@ -99,9 +99,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Cache APT packages
-      uses: awalsh128/cache-apt-pkgs-action@latest
+      uses: awalsh128/cache-apt-pkgs-action@v1.6.3
       with:
         packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
           libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
@@ -125,7 +125,7 @@ jobs:
     # to compile. Allow time for nextest and doctests after a slow build.
     timeout-minutes: 25
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Reclaim runner disk space
       run: 'sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
 
@@ -133,7 +133,7 @@ jobs:
 
         '
     - name: Cache APT packages
-      uses: awalsh128/cache-apt-pkgs-action@latest
+      uses: awalsh128/cache-apt-pkgs-action@v1.6.3
       with:
         packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
           libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
@@ -142,7 +142,7 @@ jobs:
       with:
         toolchain: "1.100.0"
     - name: Setup sccache
-      uses: mozilla-actions/sccache-action@v0.0.7
+      uses: mozilla-actions/sccache-action@v0.0.11
       continue-on-error: true
     - name: Enable sccache (best-effort)
       run: "if sccache --start-server 2>/dev/null && sccache --show-stats 2>/dev/null;\
@@ -167,9 +167,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Cache APT packages
-      uses: awalsh128/cache-apt-pkgs-action@latest
+      uses: awalsh128/cache-apt-pkgs-action@v1.6.3
       with:
         packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
           libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
@@ -191,7 +191,7 @@ jobs:
     env:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@master
@@ -211,7 +211,7 @@ jobs:
     env:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@master
@@ -228,9 +228,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Cache APT packages
-      uses: awalsh128/cache-apt-pkgs-action@latest
+      uses: awalsh128/cache-apt-pkgs-action@v1.6.3
       with:
         packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
           libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
@@ -250,7 +250,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     # Pin cargo-deny instead of using EmbarkStudios/cargo-deny-action. The action is a
     # Docker action that assembles its command line with `arguments` BEFORE `command`
     # (see its action.yml `runs.args`), producing `... licenses bans sources check`,
@@ -286,10 +286,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@v7
       with:
         python-version: "3.12"
     - name: Render the single-node example and check exchange monitoring offline
@@ -339,8 +339,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
         python-version: "3.12"
     - name: Test offline import, recovery, comparisons and parity runners
@@ -358,8 +358,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
         python-version: "3.12"
     # Hard gate on the completeness question. Test suites cannot answer it -- they only
@@ -378,7 +378,7 @@ jobs:
       run: python scripts/verify-p2p-parity.py --json reports/p2p-parity.json
     - name: Upload parity reports
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: surface-parity-reports
         path: reports/

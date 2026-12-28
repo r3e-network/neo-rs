@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Migrated GitHub Actions to Node.js 24 across all seven workflows. The manual benchmark job keeps its report and threshold check and drops an unreachable pull request comment step.
+
 ## [1.3.0] - 2026-12-28
 
 See the [operator release notes](docs/releases/v1.3.0.md) for installation and upgrade steps. The protocol targets remain Neo N3 v3.11.6 through HF_Iara and NeoVM v3.11.5.
