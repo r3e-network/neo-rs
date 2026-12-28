@@ -468,16 +468,16 @@ mod tests {
     fn signer_journal_path_cannot_share_the_lock_file() {
         let directory = tempdir().unwrap();
         let parent = directory.path().join("new");
-        for name in [
-            "signing.lock",
-            #[cfg(windows)]
-            "signing.LoCk",
-        ] {
+        let assert_reserved = |name: &str| {
             let error = DurableSigningStore::open(parent.join(name)).unwrap_err();
             assert_eq!(error.code, SignErrorCode::StorageFailure);
             assert!(error.message.contains(".lock"), "{error}");
             assert!(!parent.exists());
-        }
+        };
+        assert_reserved("signing.lock");
+        #[cfg(windows)]
+        assert_reserved("signing.LoCk");
+
         let journal = parent.join("signing.jsonl");
         let lock = parent.join("signing.lock");
         let store = DurableSigningStore::open(&journal).unwrap();
