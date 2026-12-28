@@ -1979,7 +1979,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "neo-primitives"
-version = "0.26.0"
+version = "1.2.0"
 dependencies = [
  "bitflags",
  "bs58",
@@ -2003,6 +2003,31 @@ dependencies = [
  "num-bigint 0.4.8",
  "num-traits",
  "sha2",
+]
+
+[[package]]
+name = "neo-zk-ncsp-guest"
+version = "0.1.0"
+dependencies = [
+ "neo-zk-guest",
+ "sha2",
+ "sp1-zkvm",
+]
+
+[[package]]
+name = "neo-zk-ncsp-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bincode",
+ "clap",
+ "hex",
+ "neo-primitives",
+ "neo-zk-ncsp-guest",
+ "serde_json",
+ "sp1-build",
+ "sp1-sdk",
+ "tempfile",
 ]
 
 [[package]]
