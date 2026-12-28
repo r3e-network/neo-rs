@@ -134,7 +134,7 @@
 | N017 | 同一对等连接无法再公告或取回同一交易 | 修正旧发送记录对新请求的阻挡。 | [前后](../neo-p2p/src/p2p/remote_node/inventory/tests.rs#L441) · [复审 78](OPTIMIZATION_REVIEW.md#L78) |
 | N018 | 过期提现仍显示待广播 | 按查询高度和交易有效期过滤。 | [旧版](#逐项复测观察) · [前后](../neo-rpc-server/src/exchange_api.rs#L2638) · [复审 79](OPTIMIZATION_REVIEW.md#L79) |
 | N019 | 重播总取队首，后续提现长期轮不到 | 按到期高度和哈希分批轮转。 | [旧版](#逐项复测观察) · [前后](../neo-rpc-server/src/exchange_api.rs#L2817) · [复审 79](OPTIMIZATION_REVIEW.md#L79) |
-| N020 | 暂扣或释放后页面仍显示旧结果 | 撤销旧结果并刷新交易池，管理员可重新查账。晚返回的旧请求不能回填。 | [前后](../scripts/test_admin_refresh.mjs#L3424) · [复审 262](OPTIMIZATION_REVIEW.md#L262) |
+| N020 | 暂扣或释放后页面仍显示旧结果 | 撤销旧结果并刷新交易池，管理员可重新查账。晚返回的旧请求不能回填。 | [前后](../scripts/test_admin_refresh.mjs#L3776) · [复审 262](OPTIMIZATION_REVIEW.md#L262) |
 
 ## 交易所收款、回执与日志
 
@@ -180,15 +180,15 @@
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
 | N050 | 乱序块被拒或批量入链后，中间高度的已验证副本未清理 | 按处理结果清理，成功时保留应保留的链尖副本。 | [旧版](#逐项复测观察) · [前后](../neo-system/src/blockchain/tests/part_2.rs#L627) · [复审 89](OPTIMIZATION_REVIEW.md#L89) |
-| N051 | NCSP 再导出丢失仅有哈希的确认记录 | 保留哈希与收录高度，缺失的交易体保持未知。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L493) · [复审 92](OPTIMIZATION_REVIEW.md#L92) |
-| N052 | 失败的 NCSP 导入重试时沿用旧索引 | 按未完成标记清理派生状态，保护正常非空链。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L1435) · [复审 92](OPTIMIZATION_REVIEW.md#L92) |
-| N053 | NCSP 恢复省略验证脚本的区块头时，最后携带脚本的高度记录错误 | 按同一签名者回溯到窗口内可核实的脚本。用例从 H3 回到 H2。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L384) · [复审 145](OPTIMIZATION_REVIEW.md#L145) |
-| N054 | NCSP 接受区块头版本回退 | 在头序列和尾部执行使用前序版本检查。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L342) · [复审 145](OPTIMIZATION_REVIEW.md#L145) |
-| N055 | 最大高度下锚点窗口多保留一块 | 修正高度边界计算。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L281) · [复审 145](OPTIMIZATION_REVIEW.md#L145) |
-| N056 | NCSP 接受与 Huyao 高度不符的交易状态 | 导入与导出逐高度检查终态。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L294) · [复审 145](OPTIMIZATION_REVIEW.md#L145) |
+| N051 | NCSP 再导出丢失仅有哈希的确认记录 | 保留哈希与收录高度，缺失的交易体保持未知。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L505) · [复审 92](OPTIMIZATION_REVIEW.md#L92) |
+| N052 | 失败的 NCSP 导入重试时沿用旧索引 | 按未完成标记清理派生状态，保护正常非空链。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L1454) · [复审 92](OPTIMIZATION_REVIEW.md#L92) |
+| N053 | NCSP 恢复省略验证脚本的区块头时，最后携带脚本的高度记录错误 | 按同一签名者回溯到窗口内可核实的脚本。用例从 H3 回到 H2。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L396) · [复审 145](OPTIMIZATION_REVIEW.md#L145) |
+| N054 | NCSP 接受区块头版本回退 | 在头序列和尾部执行使用前序版本检查。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L354) · [复审 145](OPTIMIZATION_REVIEW.md#L145) |
+| N055 | 最大高度下锚点窗口多保留一块 | 修正高度边界计算。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L293) · [复审 145](OPTIMIZATION_REVIEW.md#L145) |
+| N056 | NCSP 接受与 Huyao 高度不符的交易状态 | 导入与导出逐高度检查终态。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/sync/ncsp/tests.rs#L306) · [复审 145](OPTIMIZATION_REVIEW.md#L145) |
 | N057 | 仅哈希交易记录带多余尾字节仍可通过 | 严格核对记录形状，区分冲突占位和真实收录。 | [前后](../neo-execution/src/native/ledger_contract/storage.rs#L1132) · [复审 145](OPTIMIZATION_REVIEW.md#L145) |
-| N058 | 内存节点错误选中自动同步，启动被持久化要求阻断 | 内存后端跳过自动下载，显式快速同步仍要求持久存储。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/startup/run/bootstrap.rs#L278) · [复审 93](OPTIMIZATION_REVIEW.md#L93) |
-| N059 | 新持久库指定 NeoFS 归档同步时同时选中自动快速同步 | 显式来源优先，只开启指定的 NeoFS 同步。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/startup/run/bootstrap.rs#L322) · [复审 93](OPTIMIZATION_REVIEW.md#L93) |
+| N058 | 内存节点错误选中自动同步，启动被持久化要求阻断 | 内存后端跳过自动下载，显式快速同步仍要求持久存储。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/startup/run/bootstrap.rs#L338) · [复审 93](OPTIMIZATION_REVIEW.md#L93) |
+| N059 | 新持久库指定 NeoFS 归档同步时同时选中自动快速同步 | 显式来源优先，只开启指定的 NeoFS 同步。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/startup/run/bootstrap.rs#L382) · [复审 93](OPTIMIZATION_REVIEW.md#L93) |
 | N060 | 内存后端导入普通 ACC 直到需要持久化检查点才失败 | 预检在产生启动副作用之前拒绝。对应回归和所在的 7 项预检通过。 | [前后](../neo-node/tests/autoupgrade.rs#L353) |
 
 ## 共识、Oracle 与节点状态
@@ -217,12 +217,12 @@
 | N076 | 多账户钱包未明确选择时按遍历顺序保存账户 | 有歧义时拒绝，明确选择后复核完整脚本哈希。 | [前后](../neo-node/src/admin/actions/wallet_tests.rs#L18) · [复审 224](OPTIMIZATION_REVIEW.md#L224) |
 | N077 | 钱包预览限 50 条，却把 51 个账户的总数也报成 50 | 总数与前 50 条预览独立计算。 | [前后](../neo-node/src/admin/actions/wallet_tests.rs#L178) · [复审 224](OPTIMIZATION_REVIEW.md#L224) |
 | N078 | RPC 钱包已加载，管理台没有显示对应的公开账户信息 | 读取实际挂接状态，对照有钱包和无钱包两种启动。 | [实测](#开发阶段实测) · [定位](../scripts/test_admin_console.py#L383) |
-| N079 | Neo3Scan 同编号的列表与详情哈希不同，页面仍能继续预览 | 同时核对提案编号与交易哈希，变化后停止使用旧选择。 | [前后](../scripts/test_admin_refresh.mjs#L1807) |
-| N081 | 区块头领先两块时仍报告零滞后，阈值为一块的就绪检查通过 | 按可见区块头计算，超过阈值返回 503。 | [旧版](#逐项复测观察) · [回归](../neo-node/src/admin/snapshot.rs#L232) |
-| N082 | H1 曾继承创世块时间，导致错误的块龄 | 时间与观测高度绑定，切换高度不沿用旧时间。 | [旧版](#逐项复测观察) · [回归](../neo-node/src/startup/health_metrics.rs#L768) |
-| N083 | Agent 脚本只在请求开始确认采样年龄，输出时样本可能已过期 | 输出前重新计算采样年龄。 | [前后](../scripts/test_agent_monitor.py#L966) · [复审 274](OPTIMIZATION_REVIEW.md#L274) |
-| N084 | 候选人同高度开始签名时，监控合并了旧身份与新轮次 | 检测状态变化，报告 role_changed。 | [前后](../scripts/test_agent_monitor.py#L952) · [复审 278](OPTIMIZATION_REVIEW.md#L278) |
-| N085 | 未就绪席位仍有效的提交和换视图记录在诊断中消失 | 保留同轮诊断，停机决策仍不计入该席位。 | [前后](../scripts/test_agent_monitor.py#L1209) · [复审 278](OPTIMIZATION_REVIEW.md#L278) |
+| N079 | Neo3Scan 同编号的列表与详情哈希不同，页面仍能继续预览 | 同时核对提案编号与交易哈希，变化后停止使用旧选择。 | [前后](../scripts/test_admin_refresh.mjs#L2112) |
+| N081 | 区块头领先两块时仍报告零滞后，阈值为一块的就绪检查通过 | 按可见区块头计算，超过阈值返回 503。 | [旧版](#逐项复测观察) · [回归](../neo-node/src/admin/snapshot.rs#L241) |
+| N082 | H1 曾继承创世块时间，导致错误的块龄 | 时间与观测高度绑定，切换高度不沿用旧时间。 | [旧版](#逐项复测观察) · [回归](../neo-node/src/startup/health_metrics.rs#L776) |
+| N083 | Agent 脚本只在请求开始确认采样年龄，输出时样本可能已过期 | 输出前重新计算采样年龄。 | [前后](../scripts/test_agent_monitor.py#L1127) · [复审 274](OPTIMIZATION_REVIEW.md#L274) |
+| N084 | 候选人同高度开始签名时，监控合并了旧身份与新轮次 | 检测状态变化，报告 role_changed。 | [前后](../scripts/test_agent_monitor.py#L1113) · [复审 278](OPTIMIZATION_REVIEW.md#L278) |
+| N085 | 未就绪席位仍有效的提交和换视图记录在诊断中消失 | 保留同轮诊断，停机决策仍不计入该席位。 | [前后](../scripts/test_agent_monitor.py#L1370) · [复审 278](OPTIMIZATION_REVIEW.md#L278) |
 | N086 | 交易所 Agent 响应过大时被归为普通服务器错误 | 包括请求 ID 和协议元数据在内，完整响应等于 1 MiB 时照常交付。超限返回 -32050 和 result_too_large，客户端可缩小查询。 | [前后](../neo-rpc-server/src/agent_exchange/tests.rs#L431) |
 | N087 | 私网估算可用票数时使用了成员上一高度的角色资格 | 核对每个成员本机高度 H 与签名目标 H+1，并检查是否已落后于法定高度。 | [前后](../neo-node/src/ops/devnet/monitor.rs#L1119) |
 | N088 | Huyao 前交易行中非法的 VM 状态字节 3 曾被解作 NONE | 拒绝非法状态，查询返回错误并保留跟踪。避免按合法旧记录回退日志。 | [旧版](#逐项复测观察) · [定位](../neo-rpc-server/src/exchange_api.rs#L3431) |
@@ -242,7 +242,7 @@
 | N095 | 升级候选包校验失败破坏了旧计划引用的暂存程序 | 分离候选文件和生效文件，校验失败保留原文件与计划。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/ops/upgrade.rs#L1360) · [复审 100](OPTIMIZATION_REVIEW.md#L100) |
 | N096 | 节点排空期间已改期仍执行旧计划 | 替换前复查当前计划。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/ops/upgrade.rs#L1437) · [复审 100](OPTIMIZATION_REVIEW.md#L100) |
 | N097 | 备份轮换删除无关文件 | 清理仅匹配受管备份。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/ops/upgrade.rs#L1393) · [复审 100](OPTIMIZATION_REVIEW.md#L100) |
-| N098 | 远程 upgrade stage 接受仅适用于本地程序的 --sha256 却不使用 | 摘要参数必须与本地 --binary 一起提供。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/cli/tests.rs#L278) |
+| N098 | 远程 upgrade stage 接受仅适用于本地程序的 --sha256 却不使用 | 摘要参数必须与本地 --binary 一起提供。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/cli/tests.rs#L763) |
 | N099 | 回退可能向另一安装的程序路径写入 | 按受管安装路径核对回退目标，拒绝无关目标。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/ops/upgrade.rs#L1531) |
 | N100 | 观察期已通过，取消后续计划却触发旧版本回退 | 每次退出先复核当前观察期。 | [旧版](#逐项复测观察) · [回归](../neo-node/src/ops/supervisor.rs#L811) · [复审 110](OPTIMIZATION_REVIEW.md#L110) |
 | N101 | 重复安排相同摘要的程序可能造成额外重启 | 用实际二进制摘要判断，避免无效的重复替换。 | [旧版](#逐项复测观察) · [复审 111](OPTIMIZATION_REVIEW.md#L111) |
@@ -254,7 +254,7 @@
 | N107 | 日志轮换移位失败后未归档内容可能被覆盖 | 保留暂存文件并优先恢复，遇到序号空位停止外移。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/ops/logging.rs#L611) · [复审 117](OPTIMIZATION_REVIEW.md#L117) |
 | N108 | 交易所容器缺少独立 TLS 配置，两台网关都无法启动 | 提供分开的证书和受保护挂载，验证可信 TLS 与认证 RPC。 | [旧版](#逐项复测观察) · [复审 119](OPTIMIZATION_REVIEW.md#L119) |
 | N109 | 两套镜像的编译上下文缺少内嵌 NeoFS 模板 | 补齐两个 Dockerfile 的构建输入。 | [前后](../neo-node/src/config/tests/part_2.rs#L190) · [复审 120](OPTIMIZATION_REVIEW.md#L120) |
-| N110 | 容器入口向私网和 NeoFS 错加普通 N3 参数 | 独立模式保留本身的启动语义。 | [实测](#开发阶段实测) · [回归](../scripts/tests/test_docker_entrypoint.py#L146) · [复审 121](OPTIMIZATION_REVIEW.md#L121) |
+| N110 | 容器入口向私网和 NeoFS 错加普通 N3 参数 | 独立模式保留本身的启动语义。 | [实测](#开发阶段实测) · [回归](../scripts/tests/test_docker_entrypoint.py#L148) · [复审 121](OPTIMIZATION_REVIEW.md#L121) |
 | N111 | 切换主网后仍可能打开测试网数据目录 | 统一网络选择、魔数与存储目录，冲突时提前退出。 | [旧版](#逐项复测观察) · [复审 121](OPTIMIZATION_REVIEW.md#L121) |
 | N112 | 构建上下文默认未排除常见的本地管理凭据和测试钱包路径 | 补齐常见路径的排除规则并用临时文件核对。未据此推断真实凭据已入镜像。 | [旧版](#逐项复测观察) · [定位](../.dockerignore) · [复审 252](OPTIMIZATION_REVIEW.md#L252) |
 | N113 | 原生包缺少文档所用的客户端、服务模板、恢复工具或重放配置 | 按公开文件清单打包，核对脚本入口、配置、配套说明和完整归档。排除本地令牌、钱包及部署密钥。 | [前后](../scripts/test_release_workflow.py#L113) · [复审 281](OPTIMIZATION_REVIEW.md#L281) |
@@ -321,7 +321,7 @@
 | N155 | 自定义私网网络号沿用公共网络的初始委员会或种子节点 | 为私网采用独立默认值，保留显式指定的委员会。 | [前后](../neo-node/src/startup/config/role/tests.rs#L558) |
 | N156 | 显式空种子列表仍被当作未配置并填入默认值 | 区分未指定与主动清空。 | [前后](../neo-node/src/startup/config/role/tests.rs#L459) |
 | N157 | 缺应用日志、代币索引或转账历史的归档配置也能通过预检 | 检查所需插件、两种代币标准和历史模式。 | [前后](../neo-node/src/startup/config/role/tests.rs#L613) |
-| N158 | run 后单独设置 --network-magic 会报未知参数 | 两侧均识别，同值兼容，冲突时报错。 | [前后](../neo-node/src/cli/tests.rs#L782) |
+| N158 | run 后单独设置 --network-magic 会报未知参数 | 两侧均识别，同值兼容，冲突时报错。 | [前后](../neo-node/src/cli/tests.rs#L1267) |
 | N159 | 旧版 [consensus] 配置的 dBFT 启用预览与实际加载结果不同 | 预览复用运行时启用逻辑，兼容旧段和 [dbft] 的优先级。 | [前后](../neo-node/src/startup/config/role/tests.rs#L433) |
 | N160 | 账户绑定不支持直接签名的远程提供方时，默认本地提供方令预检误过 | 按选定账户所属的签名提供方核验。 | [前后](../neo-node/src/startup/config/role/tests.rs#L703) |
 | N161 | 存在非默认本地签名提供方时，缺钱包配置仍通过预检 | 逐项核对启用的本地提供方所需的钱包。 | [前后](../neo-node/src/startup/config/role/tests.rs#L658) |
@@ -343,7 +343,7 @@
 | N172 | 空签名服务可以覆盖尚可使用的旧配置 | 保存前拒绝空配置，不写入备份和配置文件。 | [前后](../neo-node/src/admin/tests.rs#L277) |
 | N173 | 浮点配置接受了超出浏览器安全整数范围的值 | 限制整数绝对值不超过 2⁵³ − 1，保留浮点类型和注释。 | [前后](../neo-rpc-server/src/admin/config_api/tests.rs#L57) |
 | N174 | 编辑已有 P2P 或 RPC 字段别名时配置解析失败 | 复用原有键名，仅替换目标值。 | [前后](../neo-node/src/admin/tests.rs#L577) |
-| N175 | 主机既有采样间隔超出编辑范围时，移除模型也被输入框校验阻止 | 只在编辑间隔时应用限制，移除模型保留原值。 | [前后](../scripts/test_admin_refresh.mjs#L214) |
+| N175 | 主机既有采样间隔超出编辑范围时，移除模型也被输入框校验阻止 | 只在编辑间隔时应用限制，移除模型保留原值。 | [前后](../scripts/test_admin_refresh.mjs#L215) |
 | N176 | 升级安装可把目录当作待替换程序 | 目录目标在替换前被拒绝。 | [前后](../neo-node/src/ops/upgrade.rs#L1520) |
 | N177 | 升级预写状态文件失败后，实际程序已经被替换 | 升级或回退预写状态失败时保留原程序以便重试。测试以目录占位模拟失败。 | [前后](../neo-node/src/ops/upgrade.rs#L1487) |
 | N178 | 新版 MCP SDK 无法读取缺少缓存范围和有效期的工具目录 | 声明私有且有效期为零，两版 SDK 的 HTTP 和 stdio 均通过。 | [实测](#开发阶段实测) · [复审 271](OPTIMIZATION_REVIEW.md#L271) |
@@ -364,7 +364,7 @@
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N186 | 发布汇总接受错配或含多份记录的校验文件，自动升级器随后拒绝该包 | 核对唯一记录、平台文件名和实际 SHA-256，兼容 Git Bash 的星号标记。Windows、Linux 各 8 项离线发布测试通过。 | [前后](../scripts/test_release_workflow.py#L222) |
+| N186 | 发布汇总接受错配或含多份记录的校验文件，自动升级器随后拒绝该包 | 核对唯一记录、平台文件名和实际 SHA-256，兼容 Git Bash 的星号标记。Windows、Linux 各 8 项离线发布测试通过。 | [前后](../scripts/test_release_workflow.py#L245) |
 
 ## 后续复核 · 校验工具
 
@@ -376,7 +376,7 @@
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N188 | 索引已追平，但在等待对等连接信息时交易所仍暂时返回未就绪 | 先发布同一高度的索引和角色样本，过期或落后的观察仍返回 503。原用例在 Exchange 分支收到 503，修复后 Exchange、Archive 均通过。 | [前后](../neo-node/src/startup/health_metrics.rs#L821) |
+| N188 | 索引已追平，但在等待对等连接信息时交易所仍暂时返回未就绪 | 先发布同一高度的索引和角色样本，过期或落后的观察仍返回 503。原用例在 Exchange 分支收到 503，修复后 Exchange、Archive 均通过。 | [前后](../neo-node/src/startup/health_metrics.rs#L840) |
 | N189 | 签名日志位置填入目录仍通过配置校验，管理台可保存无效路径 | 验证日志文件及已有父路径。配置无效时保留原配置和备份，允许将来才创建的正常日志文件。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/admin/actions/wallet_tests.rs#L212) |
 | N190 | 签名日志有效时，已有目录占据配套水位文件路径仍通过预检 | 同时检查防重复签名水位文件路径，预检不创建文件。 | [旧版](#逐项复测观察) · [前后](../neo-node/src/keystore/signing_provider/tests.rs#L76) |
 | N191 | 以 .lock 作为签名日志扩展名时，日志和自身的锁文件可指向同一位置 | 预检及打开存储时都拒绝同路径，允许锁与日志不同的正常配置。测试仅操作临时文件。 | [旧版](#逐项复测观察) · [前后](../neo-keystore/src/signing/durable_store.rs#L468) |
@@ -454,7 +454,7 @@
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N226 | 网络总体仍新鲜时，过期的共识票数和处理建议仍留在私网详情 | 管理进程、Web 和 Agent 分别累计采集、持有及本地等待时间。超过 5000 毫秒隐藏失效轮次，保留成员健康信息，不改变停机条件。 | [前后](../scripts/test_admin_refresh.mjs#L830) |
+| N226 | 网络总体仍新鲜时，过期的共识票数和处理建议仍留在私网详情 | 管理进程、Web 和 Agent 分别累计采集、持有及本地等待时间。超过 5000 毫秒隐藏失效轮次，保留成员健康信息，不改变停机条件。 | [前后](../scripts/test_admin_refresh.mjs#L1135) |
 
 ## 校验终点 · 校验工具
 
@@ -480,28 +480,28 @@
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N237 | 浏览器拒绝写剪贴板时，签名人无法取出上下文或签后交易 | 可展开只读 JSON 或 Base64 并全选。收起清空文本框，关闭清除结果。验证手动和 Neo3Scan 这两种来源的部分签名和完整交易。 | [前后](../scripts/test_admin_refresh.mjs#L1842) |
-| N238 | 治理解读期间节点状态失效，窗口一直显示分析中或点击无反应 | 同一会话的当前窗口提示刷新，清空分析验证码并停用提交。关闭、注销和交易离池保留各自处理。 | [前后](../scripts/test_admin_refresh.mjs#L1362) |
+| N237 | 浏览器拒绝写剪贴板时，签名人无法取出上下文或签后交易 | 可展开只读 JSON 或 Base64 并全选。收起清空文本框，关闭清除结果。验证手动和 Neo3Scan 这两种来源的部分签名和完整交易。 | [前后](../scripts/test_admin_refresh.mjs#L2147) |
+| N238 | 治理解读期间节点状态失效，窗口一直显示分析中或点击无反应 | 同一会话的当前窗口提示刷新，清空分析验证码并停用提交。关闭、注销和交易离池保留各自处理。 | [前后](../scripts/test_admin_refresh.mjs#L1667) |
 
 ## NeoFS 服务配置
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N239 | 未提供原生配置路径时，服务计划仍可通过 | 计划和安装复用启动时的路径选择规则，支持 TOML 和显式覆盖。--show-role 可独立预览。 | [前后](../neo-node/src/ops/service/tests.rs#L433) |
-| N240 | 只读的 NeoFS Agent 误配控制令牌后仍可注册服务 | 注册前拒绝控制令牌，保留独立只读 Agent。无需以安装者身份调用外部程序。 | [前后](../neo-node/src/ops/service/tests.rs#L462) |
-| N241 | NeoFS 服务计划忽略已启用的错误 Web 监听地址 | 共用实际启动的监听地址和端口解析。未启用 --web 时不会创建监听。 | [前后](../neo-node/src/ops/service/tests.rs#L488) |
-| N242 | NeoFS 服务计划接受 Web 和 Agent 的重叠监听地址 | 同时打开两个入口时检查地址和端口冲突。不同回环地址族沿用原本规则。 | [前后](../neo-node/src/ops/service/tests.rs#L507) |
+| N239 | 未提供原生配置路径时，服务计划仍可通过 | 计划和安装复用启动时的路径选择规则，支持 TOML 和显式覆盖。--show-role 可独立预览。 | [前后](../neo-node/src/ops/service/tests.rs#L502) |
+| N240 | 只读的 NeoFS Agent 误配控制令牌后仍可注册服务 | 注册前拒绝控制令牌，保留独立只读 Agent。无需以安装者身份调用外部程序。 | [前后](../neo-node/src/ops/service/tests.rs#L531) |
+| N241 | NeoFS 服务计划忽略已启用的错误 Web 监听地址 | 共用实际启动的监听地址和端口解析。未启用 --web 时不会创建监听。 | [前后](../neo-node/src/ops/service/tests.rs#L557) |
+| N242 | NeoFS 服务计划接受 Web 和 Agent 的重叠监听地址 | 同时打开两个入口时检查地址和端口冲突。不同回环地址族沿用原本规则。 | [前后](../neo-node/src/ops/service/tests.rs#L576) |
 
 ## 服务计划和启动参数
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N243 | 测试网注册前遗漏浏览器与成员监听端口冲突 | 用实际端口表检查 1、4、7 节点及自选目录中的已有网络。单设端口不启用服务。 | [前后](../neo-node/src/ops/service/tests.rs#L361) |
-| N244 | 改变已有私网的成员数、基础端口或出块间隔，服务计划仍可通过 | 从工作目录解析公开网络清单，沿用启动时的链参数检查，不写入锁或钱包。独立命令行复测覆盖三项参数。 | [前后](../neo-node/src/ops/service/tests.rs#L389) |
-| N245 | N3 的服务计划未用最终生效的监听参数检查冲突 | 注册前合并配置文件、角色和命令行参数，核对健康检查、RPC、Web 和浏览器等入口。允许命令行将原端口移开。 | [前后](../neo-node/src/ops/service/tests.rs#L294) |
-| N246 | 交易所服务选用互斥的 RPC 策略仍能登记 | 执行与实际启动相同的策略合并检查，拒绝互斥配置并保留正常角色默认值。 | [前后](../neo-node/src/ops/service/tests.rs#L322) |
-| N247 | 普通 N3 服务接受仅适用于 NeoFS 存储节点的配置节 | 解析角色后统一检查原生存储设置，避免注册成功后在节点启动时退出。 | [前后](../neo-node/src/ops/service/tests.rs#L338) |
-| N266 | 服务预览可能接受缺少固定令牌、HTTPS 来源的 Web 代理，或接受当前角色及 RPC 模式不支持的手动签名，实际启动失败 | 计划与启动共用代理、来源、签名身份和 RPC 模式校验，按实际角色和配置判断。预览不读取令牌或钱包，未开启 Web 时忽略代理设置。 | [前后](../neo-node/src/ops/service/tests.rs#L283) |
+| N243 | 测试网注册前遗漏浏览器与成员监听端口冲突 | 用实际端口表检查 1、4、7 节点及自选目录中的已有网络。单设端口不启用服务。 | [前后](../neo-node/src/ops/service/tests.rs#L430) |
+| N244 | 改变已有私网的成员数、基础端口或出块间隔，服务计划仍可通过 | 从工作目录解析公开网络清单，沿用启动时的链参数检查，不写入锁或钱包。独立命令行复测覆盖三项参数。 | [前后](../neo-node/src/ops/service/tests.rs#L458) |
+| N245 | N3 的服务计划未用最终生效的监听参数检查冲突 | 注册前合并配置文件、角色和命令行参数，核对健康检查、RPC、Web 和浏览器等入口。允许命令行将原端口移开。 | [前后](../neo-node/src/ops/service/tests.rs#L363) |
+| N246 | 交易所服务选用互斥的 RPC 策略仍能登记 | 执行与实际启动相同的策略合并检查，拒绝互斥配置并保留正常角色默认值。 | [前后](../neo-node/src/ops/service/tests.rs#L391) |
+| N247 | 普通 N3 服务接受仅适用于 NeoFS 存储节点的配置节 | 解析角色后统一检查原生存储设置，避免注册成功后在节点启动时退出。 | [前后](../neo-node/src/ops/service/tests.rs#L407) |
+| N266 | 服务预览可能接受缺少固定令牌、HTTPS 来源的 Web 代理，或接受当前角色及 RPC 模式不支持的手动签名，实际启动失败 | 计划与启动共用代理、来源、签名身份和 RPC 模式校验，按实际角色和配置判断。预览不读取令牌或钱包，未开启 Web 时忽略代理设置。 | [前后](../neo-node/src/ops/service/tests.rs#L352) |
 
 ## RPC 诊断回执
 
@@ -514,7 +514,7 @@
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N250 | 快速出块时私网健康采样跨过落盘，管理进程可能持续看不到已恢复的出块 | 仅受管成员在落盘后合并唤醒，并从当前账本重新采样。覆盖等待时和采样期间的新区块，保留原有签名门槛、进度和停机检查。 | [前后](../neo-node/src/startup/health_metrics.rs#L724) |
+| N250 | 快速出块时私网健康采样跨过落盘，管理进程可能持续看不到已恢复的出块 | 仅受管成员在落盘后合并唤醒，并从当前账本重新采样。覆盖等待时和采样期间的新区块，保留原有签名门槛、进度和停机检查。 | [前后](../neo-node/src/startup/health_metrics.rs#L732) |
 | N255 | 成员在选举采样之后开始签名，同一高度的探针还返回 503 | 仅在受管成员的选举高度和健康高度一致且样本新鲜时，结合实时轮次判定就绪。保持原采样时间和门槛。 | [前后](../neo-node/src/startup/services/startup_validation_tests.rs#L187) |
 | N256 | 同一高度下签名任务已停，私网成员探针仍把该席报为可验证 | 读取实时签名任务和同一轮投票，已停止时撤销签名高度与就绪。查询不改写缓存的选举样本。 | [前后](../neo-node/src/startup/services/startup_validation_tests.rs#L192) |
 
@@ -522,7 +522,7 @@
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N251 | 未绑定固定公钥的共识节点已经参与 H+1，集成页仍显示等待下一轮 | 按有效采样显示共识任务正在签名的高度，不推断个人席位。候选人、明确落选、停签、过期或高度不齐仍隐藏。 | [前后](../scripts/test_admin_refresh.mjs#L470) |
+| N251 | 未绑定固定公钥的共识节点已经参与 H+1，集成页仍显示等待下一轮 | 按有效采样显示共识任务正在签名的高度，不推断个人席位。候选人、明确落选、停签、过期或高度不齐仍隐藏。 | [前后](../scripts/test_admin_refresh.mjs#L775) |
 
 ## 服务监督
 
@@ -551,7 +551,7 @@
 
 | 编号 | 故障现象 | 修复与验证范围 | 证据 |
 | --- | --- | --- | --- |
-| N261 | 成功回滚后文件仍在，Web 却把没有其他版本的候选显示为回滚文件不可用 | 区分找到其他摘要的候选、未找到候选、未确认。中英文均提示检查文件和空间。 | [前后](../scripts/test_admin_refresh.mjs#L317) |
+| N261 | 成功回滚后文件仍在，Web 却把没有其他版本的候选显示为回滚文件不可用 | 区分找到其他摘要的候选、未找到候选、未确认。中英文均提示检查文件和空间。 | [前后](../scripts/test_admin_refresh.mjs#L622) |
 
 ## 共识与监控
 
@@ -578,7 +578,7 @@
 | N038 | 快照补种来源和覆盖信息 | 额外给出已验证行数和提示数。零提示时空余额仍可能被标记为当前索引读取完整，不能证明历史完整。 | [前后](../neo-rpc-server/src/rpc_server_tokens_tracker/tests.rs#L720) · [复审 45](OPTIMIZATION_REVIEW.md#L45) |
 | N071 | 新增网关角色告警 | 网关仍可抓取但角色缺失或持续未就绪时，按网关告警。已与抓取失败分开测试。 | [定位](../deployment/exchange/monitoring/alerts.test.yml#L43) · [复审 118](OPTIMIZATION_REVIEW.md#L118) |
 | N080 | 足签委员会交易的只读复核 | 支持已达到门槛的二进制、JSON 和签名上下文，拒绝再追加签名。按扩展输入能力单列。 | [前后](../neo-rpc-server/src/rpc_server_wallet/context_signing/council/packet/complete_tests.rs#L88) |
-| N125 | 归档测试按实际打包输入快照进行校验 | 防止后续工作树变动污染比较。未找到旧判断的独立失败记录，按测试加固单列。 | [定位](../scripts/test_release_workflow.py#L142) |
+| N125 | 归档测试按实际打包输入快照进行校验 | 防止后续工作树变动污染比较。未找到旧判断的独立失败记录，按测试加固单列。 | [定位](../scripts/test_release_workflow.py#L148) |
 
 ## 开发阶段实测
 

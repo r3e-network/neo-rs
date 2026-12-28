@@ -43,35 +43,35 @@
 
 | 编号 | 修复前的行为 | 修复后 | 提交与核对入口 |
 | --- | --- | --- | --- |
-| S001 | 并行 Range 的一个分段耗尽重试后，整文件回退会重复下载已经成功的段。 | 先落盘已完成分段及进度，再单连接补齐缺段。服务器不支持 Range 时仍可回退，并核对完整文件。 | `59c7881de` · [回归](../neo-node/src/sync/fast_sync/tests.rs#L693) |
-| S002 | 主网默认目录指向 H15929943 的 NCSP v2 包，客户端只支持 v3，默认引导失败。 | 仅兼容默认签名目录中匹配发布者、长度和摘要的这一份包，继续核对签名、窗口与状态根。 | `38018216a` · [回归](../neo-node/src/sync/fast_sync/tests.rs#L25) |
-| S003 | 正常非空链显式指定 NCSP 直连地址会先创建缓存并请求整包，直到下载后才拒绝覆盖。 | 直连和目录均按 URL 路径识别扩展名，在下载前检查本地链高。保留中断重试及按文件内容复核。 | `928a6283a` · [回归](../neo-node/src/sync/fast_sync/tests.rs#L1146) |
-| S004 | 原 v3 导入在清除未完成标记前记录成功，最后一步失败时会留下误导性完成日志。 | 无尾和包含重放尾部的两条分支均在完成标记提交后记录成功。 | `6a4dde8dd` · [回归](../neo-node/src/sync/ncsp/tests/publication.rs#L185) |
+| S001 | 并行 Range 的一个分段耗尽重试后，整文件回退会重复下载已经成功的段。 | 先落盘已完成分段及进度，再单连接补齐缺段。服务器不支持 Range 时仍可回退，并核对完整文件。 | `59c7881de` · [回归](../neo-node/src/sync/fast_sync/tests.rs#L835) |
+| S002 | 主网默认目录指向 H15929943 的 NCSP v2 包，客户端只支持 v3，默认引导失败。 | 仅兼容默认签名目录中匹配发布者、长度和摘要的这一份包，继续核对签名、窗口与状态根。 | `38018216a` · [回归](../neo-node/src/sync/fast_sync/tests.rs#L32) |
+| S003 | 正常非空链显式指定 NCSP 直连地址会先创建缓存并请求整包，直到下载后才拒绝覆盖。 | 直连和目录均按 URL 路径识别扩展名，在下载前检查本地链高。保留中断重试及按文件内容复核。 | `928a6283a` · [回归](../neo-node/src/sync/fast_sync/tests.rs#L1373) |
+| S004 | 原 v3 导入在清除未完成标记前记录成功，最后一步失败时会留下误导性完成日志。 | 无尾和包含重放尾部的两条分支均在完成标记提交后记录成功。 | `6a4dde8dd` · [回归](../neo-node/src/sync/ncsp/tests/publication.rs#L187) |
 | S005 | `service plan` 接受固定 NCSP 引导参数，服务重启时却不能再次导入。 | 服务注册前按工作目录、解析后的下载配置和本地包类型检查是否可重复运行。普通增量及自动目录保留。 | `99ddc7bfd` · [回归](../neo-node/src/ops/service/tests.rs#L104) |
-| S006 | 带重放尾部的 v3 包未内嵌截点 StateRoot 见证时，导入器只查询链尖，无法利用可用的独立截点见证。 | 截点不同于链尖且无内嵌见证时另取该高度证据，核对状态根、区块哈希并按截点委员会验证见证。 | `8d8360122` · [实现](../neo-node/src/sync/ncsp/v3/import.rs#L168) |
+| S006 | 带重放尾部的 v3 包未内嵌截点 StateRoot 见证时，导入器只查询链尖，无法利用可用的独立截点见证。 | 截点不同于链尖且无内嵌见证时另取该高度证据，核对状态根、区块哈希并按截点委员会验证见证。 | `8d8360122` · [实现](../neo-node/src/sync/ncsp/v3/import.rs#L195) |
 | S007 | 固定 NCSP 配置错误被监督器当作崩溃反复重试，普通 `--supervise` 还会先打开存储。 | 受监督子进程在开库前判定不可重复引导，并对该配置错误返回 78，父进程立即停止。 | `5da101ddb` · [回归](../neo-node/tests/autoupgrade.rs#L120) |
-| S008 | v3 重新导出写至尾部失败时，原路径上最后一份可用快照也被删除。 | 在同目录临时文件中完成写入、同步和原子发布，失败时保留已有包。 | `c5a12a50c` · [回归](../neo-node/src/sync/ncsp/tests.rs#L184) |
+| S008 | v3 重新导出写至尾部失败时，原路径上最后一份可用快照也被删除。 | 在同目录临时文件中完成写入、同步和原子发布，失败时保留已有包。 | `c5a12a50c` · [回归](../neo-node/src/sync/ncsp/tests.rs#L196) |
 | S009 | 紧凑快照可能仅保留待处理 Oracle 请求的原交易哈希，恢复后无法取得回调需要的原始签名者。 | 按待处理请求所需的最早原交易扩大保留窗口，导入前核对原交易确实可用，单独处理创世交易。 | `51cae74f7` · [回归](../neo-node/src/sync/ncsp/tests/pending_oracle.rs#L12) |
 | S010 | 旧 v3 导入使用不返回失败的索引刷新路径，插件未正常落盘仍可能清除未完成标记。 | 发布前检查已启用的日志及代币索引进度，传播持久化存储的刷新错误，完成记录与标记清除同步提交。 | `560b9b655` · [回归](../neo-node/src/sync/ncsp/tests/publication.rs#L137) |
-| S011 · 迭代 | v4 开发中间版导出只要求存在状态根，历史非链尖的归档根缺失仍可成功。 | 全状态归档要求创世至链尖的根完整，并核对引用。新增断言位于 `1e65b4c2b`。 | `b6c135789` · [回归](../neo-node/src/sync/ncsp/tests/indexed.rs#L302) |
-| S012 · 迭代 | v4 开发中间版把紧凑账本保留的窗口前驱哈希索引判为越界，合法来源无法重导。 | 允许窗口前紧邻的一个仅含哈希的前驱索引并校验总数，保持原历史覆盖。回归见 `1e65b4c2b`。 | `b6c135789` · [回归](../neo-node/src/sync/ncsp/tests/indexed.rs#L408) |
-| S013 | Huyao 的临时存储会给用户键附加元数据。按普通合约键的 68 字节上限核对 v4 包，使合法的临时记录或到期索引无法导出、恢复。 | 按快照高度和链的 Huyao 配置识别临时存储，允许记录和到期索引各自的封装长度，普通合约的上限不变。 | `8b41437d9` · [回归](../neo-node/src/sync/ncsp/indexed/records.rs#L406) |
-| S014 | v4 快照把截短的临时存储记录当作一般短键接受，不能判别缺少合约编号或时间字段的记录。 | 分别核对记录与到期索引的前缀、长度及值形态。有链配置时还要求 Huyao 已在快照高度激活。 | `8b41437d9` · [回归](../neo-node/src/sync/ncsp/indexed/records.rs#L425) |
-| S015 · 工具 | 离线 inspect 按普通存储值上限决定能否生成 NCSI，带原生元数据的合法状态行可能使小包也没有完整输入与预期 journal。 | 按 MPT 可容纳的键值长度判断，保留单帧 8192 行、8 MiB 总限制。 | `8b41437d9` · [回归](../neo-node/src/sync/ncsp/indexed/commitment.rs#L354) |
+| S011 · 迭代 | v4 开发中间版导出只要求存在状态根，历史非链尖的归档根缺失仍可成功。 | 全状态归档要求创世至链尖的根完整，并核对引用。新增断言位于 `1e65b4c2b`。 | `b6c135789` · [回归](../neo-node/src/sync/ncsp/tests/indexed.rs#L322) |
+| S012 · 迭代 | v4 开发中间版把紧凑账本保留的窗口前驱哈希索引判为越界，合法来源无法重导。 | 允许窗口前紧邻的一个仅含哈希的前驱索引并校验总数，保持原历史覆盖。回归见 `1e65b4c2b`。 | `b6c135789` · [回归](../neo-node/src/sync/ncsp/tests/indexed.rs#L428) |
+| S013 | Huyao 的临时存储会给用户键附加元数据。按普通合约键的 68 字节上限核对 v4 包，使合法的临时记录或到期索引无法导出、恢复。 | 按快照高度和链的 Huyao 配置识别临时存储，允许记录和到期索引各自的封装长度，普通合约的上限不变。 | `8b41437d9` · [回归](../neo-node/src/sync/ncsp/indexed/records.rs#L417) |
+| S014 | v4 快照把截短的临时存储记录当作一般短键接受，不能判别缺少合约编号或时间字段的记录。 | 分别核对记录与到期索引的前缀、长度及值形态。有链配置时还要求 Huyao 已在快照高度激活。 | `8b41437d9` · [回归](../neo-node/src/sync/ncsp/indexed/records.rs#L436) |
+| S015 · 工具 | 离线 inspect 按普通存储值上限决定能否生成 NCSI，带原生元数据的合法状态行可能使小包也没有完整输入与预期 journal。 | 按 MPT 可容纳的键值长度判断，保留单帧 8192 行、8 MiB 总限制。 | `8b41437d9` · [回归](../neo-node/src/sync/ncsp/indexed/commitment.rs#L355) |
 | S016 · 迭代 | SP1 单帧 guest 在首次交付前的实现不能处理部分合法的原生内部路径和完整 MPT 叶值。 | 独立的 NCSP guest 支持这些路径和值，沿用原区块 guest 的约束。 | `7250bf638` · [回归](../zkvm/sp1/ncsp-guest/src/lib.rs#L196) |
-| S017 | 保留区间内同一块重复引用同一交易时，旧的 v4 链核对可能接受重复项。 | 逐块检查交易引用唯一性，导出与恢复共享同一检查。 | `efe1d8163` · [回归](../neo-node/src/sync/ncsp/indexed/transaction_tests.rs#L113) |
-| S018 | v4 快照保留了区块从未引用的多余完整交易体时，导出与恢复都可宣告成功。 | 先核对引用，再比对保留窗口及创世块的引用数与完整交易体数。排除窗口前的历史记录和冲突占位。 | `efe1d8163` · [回归](../neo-node/src/sync/ncsp/indexed/transaction_tests.rs#L49) |
-| S019 | 新建主库仍挂载旧的可选索引时，普通节点在创世写入前未拒绝不匹配的库，交易所和归档角色也漏检独立的 StateReads 库。 | 未写创世块时逐个检查已挂载的应用日志、代币和持久化读取索引。保留已有创世块的必要索引修复流程。 | `4ff88722d` · [回归](../neo-node/src/keystore/watermark_reconcile.rs#L353) |
-| S020 | 恢复中断后改用别的插件库，重试或失败回滚仍可能清空新挂载的库。旧单字节中断标记也不能确认原库归属。 | 将标记绑定到网络、创世块、主库和实际插件库，准备与回滚均复核。旧标记仅在插件库为空时允许恢复。 | `4b3610475` · [回归 1](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery_tests.rs#L32) · [回归 2](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery_tests.rs#L54) |
-| S021 | 已完成 v4 恢复并保留目录源的节点，在远端目录更新或不再提供下载公钥时，普通重启仍尝试新导入，无法转入 P2P 追块。 | 核实已安装来源、账本高度及保留的锚点后恢复普通同步。首次下载、显式文件和仅导入模式仍执行各自的校验。 | `cf8529023` · [回归 1](../neo-node/src/sync/fast_sync/indexed_tests.rs#L111) · [回归 2](../neo-node/src/sync/fast_sync/indexed_tests.rs#L189) |
-| S022 | 存在未完成的 NCSP 标记时，下载的 ACC 仍会被交给区块归档导入器，失败只提示普通导入出错。 | 在 ACC 导入前确认无中断标记，否则拒绝该恢复源并明确要求使用 NCSP。 | `cf8529023` · [回归](../neo-node/src/sync/fast_sync/tests.rs#L1110) |
+| S017 | 保留区间内同一块重复引用同一交易时，旧的 v4 链核对可能接受重复项。 | 逐块检查交易引用唯一性，导出与恢复共享同一检查。 | `efe1d8163` · [回归](../neo-node/src/sync/ncsp/indexed/transaction_tests.rs#L248) |
+| S018 | v4 快照保留了区块从未引用的多余完整交易体时，导出与恢复都可宣告成功。 | 先核对引用，再比对保留窗口及创世块的引用数与完整交易体数。排除窗口前的历史记录和冲突占位。 | `efe1d8163` · [回归](../neo-node/src/sync/ncsp/indexed/transaction_tests.rs#L177) |
+| S019 | 新建主库仍挂载旧的可选索引时，普通节点在创世写入前未拒绝不匹配的库，交易所和归档角色也漏检独立的 StateReads 库。 | 未写创世块时逐个检查已挂载的应用日志、代币和持久化读取索引。保留已有创世块的必要索引修复流程。 | `4ff88722d` · [回归](../neo-node/src/keystore/watermark_reconcile.rs#L478) |
+| S020 | 恢复中断后改用别的插件库，重试或失败回滚仍可能清空新挂载的库。旧单字节中断标记也不能确认原库归属。 | 将标记绑定到网络、创世块、主库和实际插件库，准备与回滚均复核。旧标记仅在插件库为空时允许恢复。 | `4b3610475` · [回归 1](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery_tests.rs#L194) · [回归 2](../neo-node/src/sync/ncsp/state_snapshot/bootstrap/recovery_tests.rs#L216) |
+| S021 | 已完成 v4 恢复并保留目录源的节点，在远端目录更新或不再提供下载公钥时，普通重启仍尝试新导入，无法转入 P2P 追块。 | 核实已安装来源、账本高度及保留的锚点后恢复普通同步。首次下载、显式文件和仅导入模式仍执行各自的校验。 | `cf8529023` · [回归 1](../neo-node/src/sync/fast_sync/indexed_tests.rs#L141) · [回归 2](../neo-node/src/sync/fast_sync/indexed_tests.rs#L302) |
+| S022 | 存在未完成的 NCSP 标记时，下载的 ACC 仍会被交给区块归档导入器，失败只提示普通导入出错。 | 在 ACC 导入前确认无中断标记，否则拒绝该恢复源并明确要求使用 NCSP。 | `cf8529023` · [回归](../neo-node/src/sync/fast_sync/tests.rs#L1335) |
 | S023 | 恢复分支尚未核对重试所用的快照，启动代码就可能先写创世块及其索引。带恢复参数时维护操作也可能提前进入。 | 在初始化与维护的共同入口核对中断状态。仅允许进入专用恢复流程，保留原有中断标记及索引，跳过创世写入和普通维护。 | `cf8529023` · [回归](../neo-node/src/startup/run/maintenance/tests.rs#L76) |
 | S024 | 显式启用索引但服务未挂载时，信任索引的首次启动可跳过所需索引。普通 full 节点遇到旧版未按网络分目录的代币库即属此类。 | 在创世前检查显式要求的应用日志、代币跟踪与持久化读取服务是否可用。没有索引恢复请求时保留普通启动行为。 | `cf8529023` · [回归](../neo-node/src/startup/run/maintenance/tests.rs#L122) |
-| S025 | StateReads 逐行合法并不代表该高度已建立索引。v4 检查可接受落在已完成区间之外的读取行，未挂载该插件的接收端也会漏检。 | 根据区间表逐条核对高度并确认末段覆盖快照高度。保留区间内的空读取集，将区间外的缺口单独统计。 | `acbf2d284` · [回归](../neo-node/src/sync/ncsp/indexed/records.rs#L313) |
-| S026 · 迭代 | 新开发的 `ncsp inspect` 接收方预检在不同参数位置遇到冲突的目标设置时，曾静默选取一组继续检查。 | 分别读取显式目标参数并比较，角色、网络或配置不一致时返回 `ArgumentConflict`。 | `ddf4712fa` · [回归](../neo-node/src/cli/tests.rs#L62) |
+| S025 | StateReads 逐行合法并不代表该高度已建立索引。v4 检查可接受落在已完成区间之外的读取行，未挂载该插件的接收端也会漏检。 | 根据区间表逐条核对高度并确认末段覆盖快照高度。保留区间内的空读取集，将区间外的缺口单独统计。 | `acbf2d284` · [回归](../neo-node/src/sync/ncsp/indexed/records.rs#L324) |
+| S026 · 迭代 | 新开发的 `ncsp inspect` 接收方预检在不同参数位置遇到冲突的目标设置时，曾静默选取一组继续检查。 | 分别读取显式目标参数并比较，角色、网络或配置不一致时返回 `ArgumentConflict`。 | `ddf4712fa` · [回归](../neo-node/src/cli/tests.rs#L217) |
 | S027 · 工具 | SP1 冒烟工具对单份和分片程序键的解析与离线校验工具不一致，畸形输入未及时中止，混合大小写也未统一。 | 对两个参数共用格式检查和小写规范化，在读取夹具或调用证明程序前完成。 | `970aef5ca` · [回归 1](../zkvm/sp1/tests/test_ncsp_smoke.py#L32) · [回归 2](../zkvm/sp1/tests/test_ncsp_smoke.py#L40) |
-| S028 | 启动时 `--trusted-state-root` 可以覆盖配置文件中不同的 `fast_sync.trusted_state_root`，掩盖预设高度或状态根冲突。 | 覆盖配置前解析两处高度和根，拒绝格式错误或值不同的锚，允许同一根的等价十六进制表示。 | `745452300` · [回归](../neo-node/src/startup/cli.rs#L585) |
-| S029 · 迭代 | 新增的 `ncsp inspect` 目标报告把未选择后端的独立配置误报为持久化，单独给出存储路径仍会实际使用内存。 | 离线预检和启动共用后端解析，未指定或空后端标为内存，按显式覆盖与构建能力判断其他后端。 | `745452300` · [回归](../neo-node/tests/devnet/exchange/indexed.rs#L298) |
+| S028 | 启动时 `--trusted-state-root` 可以覆盖配置文件中不同的 `fast_sync.trusted_state_root`，掩盖预设高度或状态根冲突。 | 覆盖配置前解析两处高度和根，拒绝格式错误或值不同的锚，允许同一根的等价十六进制表示。 | `745452300` · [回归](../neo-node/src/startup/cli.rs#L652) |
+| S029 · 迭代 | 新增的 `ncsp inspect` 目标报告把未选择后端的独立配置误报为持久化，单独给出存储路径仍会实际使用内存。 | 离线预检和启动共用后端解析，未指定或空后端标为内存，按显式覆盖与构建能力判断其他后端。 | `745452300` · [回归](../neo-node/tests/devnet/exchange/indexed.rs#L371) |
 | S030 | 导出索引版 NCSP 时，自动发现的其他网络旧版 ApplicationLogs 或 TokensTracker 配置会阻断本网络导出，和普通启动的选择规则不同。 | 导出、预检和恢复共用插件选择，跳过异网旧配置，显式声明的网络冲突仍报错。 | `6e5243cd0` · [回归](../neo-node/src/sync/ncsp/indexed/requirements/tests.rs#L272) |
 | S031 | 仅经同网旧版插件文件启用 TokensTracker 时，如果旧数据库布局使服务未挂载，索引恢复的创世前检查仍会放行。 | 按实际解析的同网插件配置检查服务是否已挂载，缺失时在初始化创世前停止，显式禁用仍优先。 | `6e5243cd0` · [回归](../neo-node/src/startup/run/maintenance/tests.rs#L209) |
 | S032 · 工具 | 关闭 admin 的最小构建仍编译仅供管理台调用的 `simulate_application`，启用 `-D dead-code` 时构建失败。 | 以 admin 特性限定管理预览入口，保留公开交易所模拟使用的共享超时函数。 | `f4ce6881a` · [实现](../neo-rpc-server/src/exchange_api.rs#L1303) |
