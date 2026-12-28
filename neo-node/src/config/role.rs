@@ -1,10 +1,11 @@
 //! Deployment roles are local operating profiles. Only the chain elects or designates a node.
 
 use super::{DbftSection, NodeConfig, SignerProviderSection, TelemetryMetricsSection};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use neo_cryptography::{ECPoint, Hex};
 use neo_keystore::signing::{ALGORITHM_ECDSA_P256_SHA256, SignPurpose};
+use neo_protocol::ProtocolSettings;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 
@@ -278,6 +279,48 @@ impl NodeConfig {
                 }
             }
             Candidate | Council | Full | NeoFs => {}
+        }
+        Ok(())
+    }
+
+    /// Index requirements shared by startup and offline snapshot inspection.
+    /// Neither credentials nor an open ledger are needed to check these.
+    pub(crate) fn validate_role_indexes(&self, settings: &ProtocolSettings) -> Result<()> {
+        let Some(role @ (NodeRole::Exchange | NodeRole::Archive)) = self.role else {
+            return Ok(());
+        };
+        let state = self.state_service.as_ref().filter(|s| s.enabled);
+        ensure!(
+            state.is_some() && self.application_logs.as_ref().is_some_and(|s| s.enabled),
+            "{role} requires state_service and application_logs"
+        );
+        let tracker = self
+            .tokens_tracker
+            .as_ref()
+            .filter(|s| s.enabled)
+            .with_context(|| format!("{role} requires tokens_tracker"))?;
+        // Resolve only the explicitly enabled section above, never a
+        // fallback plugin file. Match the actual runtime's standard gates.
+        let runtime = self
+            .tokens_tracker_settings(settings)?
+            .context("enabled TokensTracker has no runtime settings")?;
+        ensure!(
+            runtime.enabled_nep17(),
+            "{role} requires the NEP-17 token tracker"
+        );
+        if role == NodeRole::Archive {
+            ensure!(
+                state.is_some_and(|s| s.full_state == Some(true)),
+                "archive requires [state_service] enabled = true and full_state = true"
+            );
+            ensure!(
+                runtime.enabled_nep11(),
+                "archive requires the NEP-11 token tracker"
+            );
+            ensure!(
+                tracker.track_history == Some(true),
+                "archive requires [tokens_tracker] track_history = true"
+            );
         }
         Ok(())
     }

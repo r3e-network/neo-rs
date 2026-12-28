@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
 
-pub(super) fn parse_trusted_state_root(raw: &str) -> Result<(u32, UInt256)> {
+pub(in crate::sync::ncsp) fn parse_trusted_state_root(raw: &str) -> Result<(u32, UInt256)> {
     let raw = raw.trim();
     let Some((height, hash_hex)) = raw.split_once(':') else {
         bail!("trusted state root must be HEIGHT:ROOT");

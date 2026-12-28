@@ -562,6 +562,33 @@ pub(crate) enum SnapshotCommand {
     },
 }
 
+/// Opt-in, offline deployment checks for "ncsp inspect". Do not inherit
+/// environment defaults for an otherwise target-independent inspection.
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InspectTarget {
+    // The CLI builder adds --role at each command depth and merges explicit values.
+    #[arg(skip)]
+    pub role: Option<crate::config::NodeRole>,
+    /// Compare against the receiver's TOML profile without starting its services.
+    #[arg(long, short = 'c', value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Compare against a built-in network profile (mainnet or testnet).
+    #[arg(long, value_name = "NETWORK")]
+    pub network: Option<String>,
+    /// Network magic override, subject to the same role and committee constraints as startup.
+    #[arg(long)]
+    pub network_magic: Option<u32>,
+    /// Check that the checkpoint matches this independently pinned height and root.
+    #[arg(long, value_name = "HEIGHT:ROOT")]
+    pub trusted_state_root: Option<String>,
+    /// Require historical trie nodes, as with --state-root-full-state at startup.
+    #[arg(long)]
+    pub state_root_full_state: bool,
+    /// Select the storage backend for the in-memory storage warning.
+    #[arg(long, value_name = "BACKEND")]
+    pub backend: Option<String>,
+}
+
 /// NCSP signing commands (`neo-node ncsp <ACTION>`).
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum NcspCommand {
@@ -613,7 +640,8 @@ pub(crate) enum NcspCommand {
         #[arg(long, value_name = "HEX")]
         pubkey: Option<String>,
     },
-    /// Inspect signed v4 records offline. Does not verify consensus or execution.
+    /// Inspect signed v4 records offline. Add --role or --config to check recipient requirements.
+    /// Does not verify consensus or replay execution.
     Inspect {
         /// Signed indexed NCSP v4 package.
         #[arg(long, value_name = "PATH")]
@@ -633,6 +661,8 @@ pub(crate) enum NcspCommand {
         /// Stream all contract rows to a new NCSR v1 file for offline sharding.
         #[arg(long, value_name = "NEW_PATH", conflicts_with = "state_input")]
         state_stream: Option<PathBuf>,
+        #[command(flatten)]
+        target: Box<InspectTarget>,
     },
     /// Sign a fast-sync catalog JSON file and write `<catalog>.sig`.
     SignCatalog {

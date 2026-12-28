@@ -413,6 +413,41 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
             )
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1");
+        // Ask the package reader about the very profile the receiver will
+        // use, before opening a second database or asking the external RPC.
+        let dir = import.get_current_dir().context("receiver directory")?;
+        let mut preflight = signing(&[
+            "inspect",
+            "--package",
+            "archive.ncsp",
+            "--pubkey",
+            public.trim(),
+            "--expect-id",
+            report["snapshot_id"].as_str().unwrap(),
+            "--role",
+            role,
+            "--trusted-state-root",
+            &format!("{}:{}", history.height, history.state_root),
+        ]);
+        preflight.arg("--config").arg(dir.join("node.toml"));
+        let raw = maintenance(preflight, "offline recipient check").await?;
+        ensure!(!String::from_utf8_lossy(&raw).contains(api.password.as_str()));
+        let inspected: Value = serde_json::from_slice(&raw)?;
+        let target = &inspected["target"];
+        assert_eq!(target["role"], role);
+        assert_eq!(target["package_compatible"], true);
+        assert_eq!(target["network"], net.magic);
+        assert_eq!(target["state_root_pin_checked"], true);
+        assert_eq!(target["package_pin_checked"], role == "archive");
+        assert_eq!(target["requirements"]["full_state"], role == "archive");
+        assert_eq!(
+            target["requirements"]["state_reads"].is_object(),
+            role == "archive"
+        );
+        assert_eq!(target["requirements"]["tokens_tracker"]["nep17"], true);
+        assert_eq!(inspected["history"], report["history"]);
+        assert_eq!(inspected["checks"]["proof_verified"], false);
+        assert_eq!(inspected["snapshot_id"], report["snapshot_id"]);
         if role == "exchange" {
             // A failed first import must leave the same target usable.
             let mut mismatch = member::command_at(&net, role, None, profile, slot)?;

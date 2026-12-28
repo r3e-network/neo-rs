@@ -9,7 +9,9 @@ mod format;
 mod import;
 mod package;
 mod records;
+mod requirements;
 pub(super) use package::inspect;
+pub(super) use requirements::Requirements;
 
 use super::state_snapshot::bootstrap::has_incomplete_ncsp_import;
 use anyhow::{Context, Result, bail, ensure};
@@ -90,23 +92,13 @@ impl Stores {
     }
 
     fn check_destination(&self, h: &SnapshotHistory, genesis: UInt256) -> Result<()> {
-        if self.full {
-            ensure!(
-                h.full_state && h.compact_through.is_none(),
-                "a full-state node requires a complete archive snapshot"
-            );
-        }
+        Requirements::from_stores(self).check(h)?;
         let interrupted = has_incomplete_ncsp_import(&self.primary);
         if let Some(logs) = &self.logs {
-            let src = h
-                .application_logs
-                .as_ref()
-                .context("indexed NCSP lacks required ApplicationLogs")?;
             ensure!(
                 logs.settings().enabled
                     && !logs.is_disabled()
-                    && logs.settings().network == h.network
-                    && logs.retention_blocks() == src.retention_blocks,
+                    && logs.settings().network == h.network,
                 "ApplicationLogs configuration differs from the signed source"
             );
             if !interrupted && !empty(&logs.store())? {
@@ -118,20 +110,9 @@ impl Stores {
             }
         }
         if let Some(tracker) = &self.tracker {
-            let src = h
-                .tokens_tracker
-                .as_ref()
-                .context("indexed NCSP lacks required TokensTracker")?;
-            let local = tracker.settings();
             ensure!(
-                !tracker.is_disabled()
-                    && local.network == h.network
-                    && (!local.enabled_nep11() || src.nep11)
-                    && (!local.enabled_nep17() || src.nep17)
-                    && (!local.track_history || src.transfers)
-                    && local.retention_blocks == src.retention_blocks
-                    && local.max_transfers_per_account == src.max_transfers_per_account,
-                "signed TokensTracker history does not match the configured trackers or retention"
+                !tracker.is_disabled() && tracker.settings().network == h.network,
+                "TokensTracker is disabled or configured for a different network"
             );
             if !interrupted && !empty(&tracker.store())? {
                 let checkpoint = tracker
@@ -144,17 +125,9 @@ impl Stores {
             }
         }
         if let Some(reads) = &self.reads {
-            let src = h
-                .state_reads
-                .as_ref()
-                .context("indexed NCSP lacks required StateReads")?;
             let store = reads
                 .persistent_store()
                 .context("enable persistent StateReads before importing an indexed NCSP")?;
-            ensure!(
-                reads.retention_blocks() == src.retention_blocks,
-                "StateReads retention differs from the signed source"
-            );
             if !interrupted && !empty(&store)? {
                 reads
                     .reload_snapshot(0)

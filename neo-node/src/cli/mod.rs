@@ -7,4 +7,4 @@ mod normalize;
 mod tests;
 
 pub(crate) use args::NodeCli;
-pub(crate) use commands::{NcspCommand, UpgradeCommand};
+pub(crate) use commands::{InspectTarget, NcspCommand, UpgradeCommand};

@@ -2,6 +2,8 @@
 //! Compare the bytes consumed by the decoder with the signed file digest
 //! again before publishing any output or clearing the import sentinel.
 
+mod receiver;
+
 use super::commitment::Contents;
 use super::format::{FrameState, Manifest, Rows, STORE_COUNT, Section};
 use super::records::Audit;
@@ -92,6 +94,8 @@ struct Inspection<'a> {
     #[serde(flatten)]
     contents: &'a Contents,
     checks: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<receiver::Receiver>,
 }
 
 pub(in crate::sync::ncsp) fn inspect(
@@ -101,13 +105,14 @@ pub(in crate::sync::ncsp) fn inspect(
     expected_id: Option<&str>,
     state_input: Option<&Path>,
     state_stream: Option<&Path>,
+    target: &crate::cli::InspectTarget,
 ) -> Result<serde_json::Value> {
     ensure!(
         state_input.is_none() || state_stream.is_none(),
         "--state-input and --state-stream cannot be combined"
     );
     let mut package = Package::open(path, sig, key)?;
-    let mut audit = Audit::default();
+    let (mut audit, receiver) = receiver::check(target, &package)?;
     if state_input.is_some() {
         audit.digests.capture_state();
     } else if let Some(path) = state_stream {
@@ -131,6 +136,7 @@ pub(in crate::sync::ncsp) fn inspect(
         genesis: &package.manifest.genesis,
         history: &history,
         contents: &contents,
+        target: receiver,
         checks: serde_json::json!({
             "operator_signature":"ML-DSA-65",
             "records_checked":true,

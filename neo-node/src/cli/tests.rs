@@ -59,6 +59,71 @@ fn ncsp_package_pin_is_strict_and_agrees_across_command_positions() {
 }
 
 #[test]
+fn ncsp_inspect_applies_only_explicit_target_arguments_in_either_position() {
+    let base = ["ncsp", "inspect", "--package", "a.ncsp"];
+    let flags = [
+        "--config",
+        "node.toml",
+        "--role",
+        "exchange",
+        "--network",
+        "testnet",
+        "--state-root-full-state",
+    ];
+    let parse = |args: &[&str]| {
+        let Some(NcspCommand::Inspect { target, .. }) =
+            parse_startup_args(args).unwrap().ncsp_command
+        else {
+            panic!("expected inspect")
+        };
+        *target
+    };
+    assert_eq!(parse(&base), InspectTarget::default());
+    let between = [
+        "ncsp",
+        "--role",
+        "archive",
+        "inspect",
+        "--package",
+        "a.ncsp",
+    ];
+    assert_eq!(parse(&between).role, Some(crate::config::NodeRole::Archive));
+    for args in [
+        [between.as_slice(), &["--role", "exchange"]].concat(),
+        [&["--role", "full"][..], &between].concat(),
+    ] {
+        assert_eq!(
+            parse_startup_args(&args).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+    let expected = InspectTarget {
+        config: Some("node.toml".into()),
+        role: Some(crate::config::NodeRole::Exchange),
+        network: Some("testnet".into()),
+        state_root_full_state: true,
+        ..Default::default()
+    };
+    for args in [
+        [flags.as_slice(), &base].concat(),
+        [base.as_slice(), &flags].concat(),
+    ] {
+        assert_eq!(parse(&args), expected);
+    }
+    for other in [
+        ["--network", "mainnet"],
+        ["--role", "archive"],
+        ["--config", "b.toml"],
+    ] {
+        let args = [other.as_slice(), &base, &flags].concat();
+        assert_eq!(
+            parse_startup_args(&args).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+}
+
+#[test]
 fn ncsp_inspect_state_outputs_are_mutually_exclusive() {
     let base = ["ncsp", "inspect", "--package", "role.ncsp"];
     let args = [base.as_slice(), &["--state-stream", "rows.ncsr"]].concat();

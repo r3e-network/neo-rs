@@ -498,9 +498,39 @@ async fn logical_id_is_independent_of_ncsp_compression_and_pinned_on_inspection(
                 expected,
                 input,
                 stream,
+                &Default::default(),
             )
         };
     let one = inspect(&fixture.path, None, Some(&capture), None).unwrap();
+    assert!(one.get("target").is_none());
+    let target = crate::cli::InspectTarget {
+        role: Some(crate::config::NodeRole::Exchange),
+        network: Some(
+            if fixture.source.settings().network == neo_primitives::constants::MAINNET_MAGIC {
+                "testnet"
+            } else {
+                "mainnet"
+            }
+            .into(),
+        ),
+        ..Default::default()
+    };
+    let rejected = capture.with_extension("wrong-chain.ncsr");
+    let err = indexed::inspect(
+        &fixture.path,
+        &fixture.path.with_extension("ncsp.sig"),
+        fixture.key.public_key(),
+        None,
+        None,
+        Some(&rejected),
+        &target,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("wrong network or genesis"),
+        "{err:#}"
+    );
+    assert!(!rejected.exists());
     let id = one["snapshot_id"].as_str().unwrap();
     let second = inspect(&compressed, Some(id), None, None).unwrap();
     assert_ne!(one["package_sha256"], second["package_sha256"]);

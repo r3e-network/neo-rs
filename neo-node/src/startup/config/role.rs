@@ -76,40 +76,7 @@ pub(super) fn validate_role(
             "role {role} requires a zero-wallet node without signing services"
         );
     }
-    if matches!(role, Exchange | Archive) {
-        ensure!(
-            state.is_some() && config.application_logs.as_ref().is_some_and(|s| s.enabled),
-            "{role} requires state_service and application_logs"
-        );
-        let tracker = config
-            .tokens_tracker
-            .as_ref()
-            .filter(|s| s.enabled)
-            .with_context(|| format!("{role} requires tokens_tracker"))?;
-        // Resolve only the explicitly enabled section above, never a
-        // fallback plugin file. Match the actual runtime's standard gates.
-        let runtime = config
-            .tokens_tracker_settings(settings)?
-            .context("enabled TokensTracker has no runtime settings")?;
-        ensure!(
-            runtime.enabled_nep17(),
-            "{role} requires the NEP-17 token tracker"
-        );
-        if role == Archive {
-            ensure!(
-                state.is_some_and(|s| s.full_state == Some(true)),
-                "archive requires [state_service] enabled = true and full_state = true"
-            );
-            ensure!(
-                runtime.enabled_nep11(),
-                "archive requires the NEP-11 token tracker"
-            );
-            ensure!(
-                tracker.track_history == Some(true),
-                "archive requires [tokens_tracker] track_history = true"
-            );
-        }
-    }
+    config.validate_role_indexes(settings)?;
     if role == Exchange {
         ensure!(
             !config

@@ -74,7 +74,16 @@ async fn unreferenced_retained_transaction_fails_export_and_restore() {
     let sig = input.with_extension("ncsp.sig");
     write_chain(&stores, manifest, &input).unwrap();
     detached_signature::sign_ncsp_file(&input, &sig, &key).unwrap();
-    let report = inspect(&input, &sig, key.public_key(), None, None, None).unwrap();
+    let report = inspect(
+        &input,
+        &sig,
+        key.public_key(),
+        None,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(report["checks"]["ledger_checked"], false);
     let package = Package::open(&input, &sig, key.public_key()).unwrap();
     let restored = restore(&target, &Stores::attached(&target).unwrap(), package, &[]);

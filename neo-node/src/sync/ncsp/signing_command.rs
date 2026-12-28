@@ -103,6 +103,7 @@ pub(crate) fn run_ncsp_signing_command(command: &crate::cli::NcspCommand) -> Res
             expect_id,
             state_input,
             state_stream,
+            target,
         } => {
             let pinned = resolve_ncsp_verify_pubkey(pubkey.as_deref())?;
             let sig = sig
@@ -115,6 +116,7 @@ pub(crate) fn run_ncsp_signing_command(command: &crate::cli::NcspCommand) -> Res
                 expect_id.as_deref(),
                 state_input.as_deref(),
                 state_stream.as_deref(),
+                target,
             )?;
             println!("{report}");
             Ok(())

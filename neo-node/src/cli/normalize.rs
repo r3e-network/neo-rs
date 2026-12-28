@@ -140,6 +140,51 @@ fn normalize_upgrade_paths(
     Ok(())
 }
 
+/// Check explicit target selectors in both positions. Neither NEO_CONFIG
+/// nor the machine's default role opts an inspection into a deployment.
+fn normalize_inspect_target(
+    root: &clap::ArgMatches,
+    target: &mut super::InspectTarget,
+) -> clap::error::Result<()> {
+    use clap::parser::ValueSource::CommandLine;
+    let ncsp = root.subcommand_matches("ncsp").expect("parsed ncsp action");
+    fn inherit<T: Send + Sync + Clone + PartialEq + 'static>(
+        args: &clap::ArgMatches,
+        id: &str,
+        field: &mut Option<T>,
+    ) -> clap::error::Result<()> {
+        if args.value_source(id) == Some(CommandLine) {
+            let value = args.get_one::<T>(id).expect("explicit target value");
+            if field.as_ref().is_some_and(|v| v != value) {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!(
+                        "conflicting --{} values for ncsp inspect\n",
+                        id.replace('_', "-")
+                    ),
+                ));
+            }
+            *field = Some(value.clone());
+        }
+        Ok(())
+    }
+    let inspect = ncsp
+        .subcommand_matches("inspect")
+        .expect("parsed inspect action");
+    inherit(inspect, "role", &mut target.role)?;
+    inherit(ncsp, "role", &mut target.role)?;
+    inherit(root, "role", &mut target.role)?;
+    inherit(root, "config", &mut target.config)?;
+    inherit(root, "network", &mut target.network)?;
+    inherit(root, "network_magic", &mut target.network_magic)?;
+    inherit(root, "backend", &mut target.backend)?;
+    inherit(root, "trusted_state_root", &mut target.trusted_state_root)?;
+    if root.value_source("state_root_full_state") == Some(CommandLine) {
+        target.state_root_full_state = true;
+    }
+    Ok(())
+}
+
 impl NodeCli {
     /// Called again after the startup profile has resolved a role from TOML.
     pub(crate) fn check_autoupgrade_role(
@@ -306,6 +351,14 @@ impl NodeCli {
             "run" => cmd,
             "init" => cmd.args(hidden_node_options.iter().cloned()),
             "devnet" => cmd.args(devnet_hidden.iter().cloned()),
+            // Separate matches let us reject conflicting roles supplied
+            // before ncsp, between ncsp and inspect, or after inspect.
+            "ncsp" => {
+                let local = || inherited.iter().cloned().map(|a| a.global(false));
+                cmd.args(local())
+                    .mut_subcommands(|action| action.args(local()))
+                    .args(hidden_node_options.iter().cloned())
+            }
             _ => cmd
                 .args(inherited.iter().cloned())
                 .args(hidden_node_options.iter().cloned()),
@@ -458,6 +511,9 @@ impl NodeCli {
                 clap::error::ErrorKind::ArgumentConflict,
                 "indexed NCSP export cannot be combined with an import or another command\n",
             ));
+        }
+        if let Some(super::NcspCommand::Inspect { target, .. }) = cli.ncsp_command.as_mut() {
+            normalize_inspect_target(&matches, target)?;
         }
         if let Some(action) = cli.upgrade_command.as_mut() {
             normalize_upgrade_paths(&matches, action)?;
