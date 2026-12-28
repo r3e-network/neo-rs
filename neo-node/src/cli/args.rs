@@ -689,7 +689,8 @@ pub(crate) struct NodeCli {
     )]
     pub export_ncsp_tokens_storage: Option<String>,
 
-    /// Trusted NCSP state root (`HEIGHT:ROOT`) at the v3 cutoff or indexed v4 tip.
+    /// Trusted NCSP state root (`HEIGHT:ROOT`) at the v3 or indexed v4 package tip.
+    /// Must match any configured fast_sync.trusted_state_root.
     #[arg(
         long,
         value_name = "HEIGHT:ROOT",

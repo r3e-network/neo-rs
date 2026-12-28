@@ -202,9 +202,7 @@ impl AdminSetup {
 }
 
 fn persistent_storage(config: &NodeConfig) -> bool {
-    config
-        .storage_backend()
-        .is_some_and(|backend| !backend.is_empty() && !backend.eq_ignore_ascii_case("memory"))
+    !crate::config::uses_memory(config.storage_backend())
 }
 
 fn policy_path(cli: &NodeCli, config: &NodeConfig, storage: Option<&str>) -> std::path::PathBuf {

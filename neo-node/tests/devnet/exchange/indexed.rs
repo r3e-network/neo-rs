@@ -449,6 +449,45 @@ async fn signed_archive_snapshot_restores_history_and_proofs() -> Result<()> {
         assert_eq!(inspected["checks"]["proof_verified"], false);
         assert_eq!(inspected["snapshot_id"], report["snapshot_id"]);
         if role == "exchange" {
+            // A standalone profile can name a path without selecting a persistent
+            // engine. Test it without role defaults, with and without a CLI override.
+            let check_path = dir.join("standalone.toml");
+            let mut cfg: toml::Value =
+                toml::from_str(&std::fs::read_to_string(dir.join("node.toml"))?)?;
+            cfg.as_table_mut().unwrap().remove("role");
+            for (file, flag, expected) in [
+                (None, None, true),
+                (Some(""), None, true),
+                (Some("mdbx"), Some("MeMoRy"), true),
+                (Some("memory"), Some("hybrid"), false),
+                (None, Some("mdbx"), false),
+            ] {
+                let storage = cfg["storage"].as_table_mut().unwrap();
+                storage.remove("backend");
+                if let Some(value) = file {
+                    storage.insert("backend".into(), value.into());
+                }
+                std::fs::write(&check_path, toml::to_string(&cfg)?)?;
+                let mut standalone = signing(&[
+                    "inspect",
+                    "--package",
+                    "archive.ncsp",
+                    "--pubkey",
+                    public.trim(),
+                ]);
+                standalone.arg("--config").arg(&check_path);
+                if let Some(value) = flag {
+                    standalone.args(["--backend", value]);
+                }
+                let checked: Value =
+                    serde_json::from_slice(&maintenance(standalone, "standalone receiver").await?)?;
+                assert_eq!(
+                    checked["target"]["in_memory"], expected,
+                    "file={file:?} flag={flag:?}"
+                );
+            }
+        }
+        if role == "exchange" {
             // A failed first import must leave the same target usable.
             let mut mismatch = member::command_at(&net, role, None, profile, slot)?;
             mismatch

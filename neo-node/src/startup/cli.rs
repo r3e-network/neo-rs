@@ -133,6 +133,10 @@ pub(crate) fn apply_deployment_overrides(cli: &mut NodeCli, config: &mut NodeCon
     {
         anyhow::bail!("--ncsp-package-sha256 conflicts with fast_sync.package_sha256");
     }
+    crate::sync::ncsp::resolve_trusted_state_root(
+        cli.trusted_state_root.as_deref(),
+        config.fast_sync.trusted_state_root.as_deref(),
+    )?;
     apply_cli_overrides(cli, config);
     config.fast_sync.validate_package_pin()?;
     if config.fast_sync.package_sha256.is_some() && config.role == Some(NodeRole::NeoFs) {
@@ -576,6 +580,27 @@ mod tests {
         RpcServerUtilities, RpcServerWallet,
     };
     use std::collections::HashSet;
+
+    #[test]
+    fn conflicting_trusted_state_root_does_not_replace_the_profile_pin() {
+        let original = format!("123:0x{}", "ab".repeat(32));
+        let mut config = NodeConfig::default();
+        config.fast_sync.trusted_state_root = Some(original.clone());
+        for other in [
+            format!("124:0x{}", "ab".repeat(32)),
+            format!("123:0x{}", "ac".repeat(32)),
+            "123:invalid".into(),
+            String::new(),
+        ] {
+            let mut cli = NodeCli::parse_from(["neo-node", "--trusted-state-root", &other]);
+            let err = apply_deployment_overrides(&mut cli, &mut config).unwrap_err();
+            assert!(format!("{err:#}").contains("trusted"), "{err:#}");
+            assert_eq!(config.fast_sync.trusted_state_root, Some(original.clone()));
+        }
+        let equivalent = format!("123:{}", "AB".repeat(32));
+        let mut cli = NodeCli::parse_from(["neo-node", "--trusted-state-root", &equivalent]);
+        apply_deployment_overrides(&mut cli, &mut config).unwrap();
+    }
 
     #[test]
     fn package_pin_requires_index_trust_and_never_overrides_a_conflicting_profile() {

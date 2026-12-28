@@ -2,6 +2,7 @@
 
 use super::offline::check_onchain_hardfork_sentinel;
 use super::*;
+use crate::config::uses_memory;
 
 pub(super) fn log_startup_banner(
     protocol_settings: &ProtocolSettings,
@@ -23,12 +24,6 @@ pub(super) fn log_startup_banner(
         build = %build_feature_summary(),
         "build profile"
     );
-}
-
-// Match the provider selection in startup::config. A storage path by itself
-// does not change the default in-memory store into a durable one.
-fn uses_memory(backend: Option<&str>) -> bool {
-    backend.is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("memory"))
 }
 
 /// Ordinary ACC checkpoints must flush the chain before committing dependent
@@ -60,6 +55,12 @@ pub(super) fn resolve_bootstrap_sync_modes(
         .unwrap_or("memory");
     let persistent = !uses_memory(backend_name);
     let local_import = cli.import_acc.is_some() || cli.import_ncsp.is_some();
+    if cli.import_only && local_import && !persistent {
+        tracing::warn!(
+            target: "neo::fast_sync",
+            "one-shot memory import discards the in-memory ledger on exit. For a durable restore, use --backend mdbx --storage <directory>"
+        );
+    }
     let neofs_sync_requested = !local_import && (cli.neofs_sync || node_config.neofs_sync.enabled);
     let explicit_fast_sync = crate::startup::cli::explicit_fast_sync(cli, node_config);
     let auto_fast_sync = node_config.fast_sync.auto

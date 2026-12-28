@@ -38,7 +38,9 @@ pub(crate) use format::{
     DEFAULT_ZSTD_LEVEL, is_ncsp_file, peek_ncsp_version, verify_ncsp_file_header,
 };
 pub(in crate::sync) use state_snapshot::trusted_state_root_from_env;
-pub(crate) use state_snapshot::{has_incomplete_ncsp_import, set_trusted_state_root};
+pub(crate) use state_snapshot::{
+    has_incomplete_ncsp_import, resolve_trusted_state_root, set_trusted_state_root,
+};
 pub(crate) use v3::ImportNcspSummary;
 pub(in crate::sync) use v3::import_downloaded_ncsp;
 pub(crate) use v3::{ExportNcspV3Options, export_ncsp_v3, import_ncsp_v3 as import_ncsp_file};

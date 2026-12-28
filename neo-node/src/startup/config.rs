@@ -127,27 +127,20 @@ pub(crate) fn select_store_provider_with_profile(
     storage_config: StorageConfig,
     prefer_high_throughput: bool,
 ) -> Result<Option<Box<dyn StoreProvider>>> {
-    let backend_name = backend.unwrap_or("memory");
+    use crate::config::StorageBackend;
     #[cfg(not(feature = "mdbx"))]
     let _ = (&storage_config, prefer_high_throughput);
 
-    match backend_name.to_ascii_lowercase().as_str() {
-        "memory" | "" => {
+    match StorageBackend::resolve(backend)? {
+        StorageBackend::Memory => {
             info!("Selected memory storage backend (ephemeral, no persistence)");
             // `None` is the delegation contract, not a silent skip: NeoSystem
             // construction resolves `None` to the `MemoryStoreProvider` that
             // `StoreFactory` registers by default.
             Ok(None)
         }
-        "rocksdb" => {
-            anyhow::bail!(
-                "storage backend 'rocksdb' has been retired in favor of the hybrid \
-                 MDBX + StaticFileStore backend (`mdbx`). Select 'mdbx' or 'memory'; \
-                 refusing to silently fall back to an ephemeral memory store"
-            );
-        }
         #[cfg(feature = "mdbx")]
-        "mdbx" | "hybrid" | "tiered-mdbx" => {
+        StorageBackend::Mdbx => {
             let (sync_profile, profile_name) = mdbx_sync_profile(prefer_high_throughput);
             let (tiering, tiering_name) = mdbx_tiering_policy();
             info!(
@@ -162,26 +155,6 @@ pub(crate) fn select_store_provider_with_profile(
                     .with_tiering(tiering),
             );
             Ok(Some(Box::new(provider)))
-        }
-        #[cfg(not(feature = "mdbx"))]
-        "mdbx" | "hybrid" | "tiered-mdbx" => {
-            anyhow::bail!(
-                "storage backend '{backend_name}' is unavailable: this binary was built without the \
-                 'mdbx' (or 'full') feature. Rebuild with `--features mdbx` or `--features full` or \
-                 select another supported backend; refusing to silently fall back to memory"
-            );
-        }
-        "leveldb" => {
-            anyhow::bail!(
-                "storage backend 'leveldb' is not supported: neo-storage ships no LevelDB \
-                 StoreProvider implementation. Supported backends: memory, mdbx/hybrid (mdbx or full)"
-            );
-        }
-        other => {
-            anyhow::bail!(
-                "unknown storage backend: '{other}'. Supported backends: memory, \
-                 mdbx/hybrid (mdbx or full)"
-            );
         }
     }
 }

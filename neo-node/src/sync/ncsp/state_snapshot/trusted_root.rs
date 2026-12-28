@@ -1,9 +1,9 @@
-//! Operator-pinned `HEIGHT:ROOT` trust anchor for `NCSP v3` import.
+//! Operator-pinned `HEIGHT:ROOT` trust anchor for NCSP imports.
 
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
 
-pub(in crate::sync::ncsp) fn parse_trusted_state_root(raw: &str) -> Result<(u32, UInt256)> {
+fn parse_trusted_state_root(raw: &str) -> Result<(u32, UInt256)> {
     let raw = raw.trim();
     let Some((height, hash_hex)) = raw.split_once(':') else {
         bail!("trusted state root must be HEIGHT:ROOT");
@@ -17,9 +17,25 @@ pub(in crate::sync::ncsp) fn parse_trusted_state_root(raw: &str) -> Result<(u32,
     Ok((height, hash))
 }
 
+/// Keep configured trust anchors binding. Two representations of the same
+/// RPC hash are equivalent, but neither source can replace a different pin.
+pub(crate) fn resolve_trusted_state_root(
+    argument: Option<&str>,
+    profile: Option<&str>,
+) -> Result<Option<(u32, UInt256)>> {
+    let argument = argument.map(parse_trusted_state_root).transpose()?;
+    let profile = profile.map(parse_trusted_state_root).transpose()?;
+    if let (Some(requested), Some(configured)) = (argument, profile)
+        && requested != configured
+    {
+        bail!("--trusted-state-root conflicts with fast_sync.trusted_state_root");
+    }
+    Ok(argument.or(profile))
+}
+
 static TRUSTED_STATE_ROOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Records the operator-pinned state root used by `NCSP v3` import.
+/// Records the operator-pinned state root used by NCSP import.
 pub(crate) fn set_trusted_state_root(value: &str) {
     let trimmed = value.trim();
     if !trimmed.is_empty() {

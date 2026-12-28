@@ -2,9 +2,9 @@
 //! its stores, provisioning a wallet, fetching anchors or starting services.
 use super::{Audit, Package};
 use crate::cli::InspectTarget;
-use crate::config::{NodeConfig, NodeRole};
+use crate::config::{NodeConfig, NodeRole, StorageBackend};
 use crate::sync::ncsp::indexed::Requirements;
-use crate::sync::ncsp::state_snapshot::trusted_root::parse_trusted_state_root;
+use crate::sync::ncsp::resolve_trusted_state_root;
 use anyhow::{Result, ensure};
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 
@@ -81,20 +81,15 @@ pub(super) fn check(
         pin.is_none_or(|p| p == package.digest),
         "indexed NCSP package SHA-256 does not match the target profile"
     );
-    let mut root_checked = false;
-    for anchor in [
+    let anchor = resolve_trusted_state_root(
         target.trusted_state_root.as_deref(),
         config.fast_sync.trusted_state_root.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let (height, root) = parse_trusted_state_root(anchor)?;
+    )?;
+    if let Some((height, root)) = anchor {
         ensure!(
             height == history.height && root.to_string() == history.state_root,
             "indexed NCSP tip does not match the trusted state root"
         );
-        root_checked = true;
     }
     let requirements = Requirements::from_config(&config, &settings)?;
     requirements.check(history)?;
@@ -107,10 +102,10 @@ pub(super) fn check(
         Some(Receiver {
             role: config.role,
             network: settings.network,
-            in_memory: backend.is_some_and(|s| s.eq_ignore_ascii_case("memory")),
+            in_memory: StorageBackend::resolve(backend)? == StorageBackend::Memory,
             package_compatible: true,
             package_pin_checked: pin.is_some(),
-            state_root_pin_checked: root_checked,
+            state_root_pin_checked: anchor.is_some(),
             requirements,
         }),
     ))
