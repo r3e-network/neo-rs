@@ -67,6 +67,14 @@ flag pins an NCSP checkpoint. For production, prefer a
 [verified NCSP package](fast-sync.md#choose-a-source) that covers the role's
 required history. Preserve the existing store and restore into fresh directories.
 
+To build a new NCSP v4 export source with the exchange indexes, use
+[`--indexed-source`](../tools/state-root-diff/README.md#indexed-source)
+in the source tree. This separate offline replay requires a pinned archive
+from genesis and checks header witnesses after genesis, state roots and
+execution receipts through the package tip. It preserves the block history
+and prunes the state trie. See the [restore checks](releases/v1.3.0-validation.md#indexed-replay)
+for the heights and receipt fields exercised.
+
 ### Compare a MainNet prefix offline
 
 Use the source tree, Bash and Python 3.11 or later. The native release does

@@ -17,6 +17,7 @@ See the [operator release notes](docs/releases/v1.3.0.md) for installation and u
 
 - Added [indexed NCSP v4](docs/fast-sync.md#restore-role-indexes-with-ncsp-v4) with explicit operator trust, package pins, offline inspection and staging before a signer is provisioned. Downloads can resume. Retrying an interrupted installation on the same stores clears partial imports and restores the data again. Restores can include retained ApplicationLogs, TokensTracker and persistent StateReads sections. Check coverage for the required data before switching traffic.
 - Added [independent checks](docs/NCSP_INDEX_PROOFS.md) and optional SP1 verification for supported state proofs. Keep index provenance separate from state-root evidence. [Acceptance results](docs/NCSP_SYNC_ACCEPTANCE.md) specify the covered heights and limits.
+- Added a source-only [indexed replay](tools/state-root-diff/README.md#indexed-source) for building NCSP v4 export stores from pinned MainNet history, reference state roots and complete receipts. Direct `--import-acc` still enforces [strict admission at H5,209](docs/PROTOCOL_CONSISTENCY.md#mainnet-acc-imports).
 - Added [live sync progress](docs/fast-sync.md#observe-sync-progress) with source, phase, bytes, heights and freshness. `neo-node sync-status --storage PATH --follow --json` works before the normal RPC and Agent services start.
 - Configuration checks leave the RPC wallet path and rotating logs untouched. Storage checks use a temporary probe, preserving an existing `.write_test` file and keeping empty stores eligible for automatic sync.
 

@@ -162,6 +162,49 @@ cargo run --release --locked -p state-root-diff --bin mainnet-state-verifier -- 
 
 该选项与 `--receipt-samples` 互斥，其他运行限制和比对字段与抽查相同。成功时查看 `last-run.json` 中的 `receipt_archive_compared`。`heights` 必须等于区块数，`system_receipts` 等于区块数的两倍，`transaction_receipts` 等于区间交易总数。单一来源的离线收据比对保留 `receipts_verified = false`。省略 `--reference-roots` 时不会进行跨实现状态根校验。
 
+<a id="indexed-source"></a>
+
+### 从独立重放构建交易所快照源库
+
+主网 [H5,209 的历史交易](../../docs/PROTOCOL_CONSISTENCY.md#mainnet-acc-imports)可以在已确认区块内执行，但未通过严格节点导入的独立交易准入检查。要从创世生成包含应用日志、代币历史和 StateReads 的 NCSP v4，使用源码工具的 `--indexed-source`。常规 `neo-node --import-acc`、P2P 和交易池的验证规则保持不变。普通离线审计不会自动建立这些索引。
+
+先准备以下材料。输入来源决定证据强度。请独立核实区块包和参考数据，避免把同一次执行生成的结果当成交叉验证。
+
+1. 从创世开始、至少含高度 1 的完整未压缩主网 `.acc` 文件，以及从可信渠道独立确认的整包 SHA-256。该摘要覆盖文件头、长度和含见证的区块原始字节。只计算待检查文件自身的摘要无法确认其来源。
+2. 从高度 0 连续覆盖至包尾的参考根文件。另用 [C# 参考实现](../csharp-receipt-runner/README.md)导出相同区间的完整执行收据。仅有部分收据或只有历史状态根时，请使用上面的审计命令。
+3. 一个存在的父目录和全新的输出目录名。给主库、历史变更、三个索引、审计记录和导出包预留空间。以下示例假设已在仓库根目录设置输入路径及摘要。
+
+```bash
+set -euo pipefail
+cargo build --release --locked -p state-root-diff --bin mainnet-state-verifier
+cargo build --release --locked -p neo-node --features full,ai-first,tee
+bin="${CARGO_TARGET_DIR:-target}/release"
+node="$(cd "$bin" && pwd)/neo-node"
+"$bin/mainnet-state-verifier" \
+  --offline-package "${ACC_FILE:?}" --package-sha256 "${ACC_SHA256:?}" \
+  --reference-roots "${REFERENCE_FILE:?}" --receipt-archive "${RECEIPTS_FILE:?}" \
+  --indexed-source ./exchange-build --batch-durable --batch-size 256
+```
+
+校验器在创建工作目录前检查整包摘要，再对执行时读到的字节重新计算。创世块必须逐字节匹配主网配置。后续每块均检查规范编码、区块体、Merkle 根、前块链接、区块头和共识见证，逐高度对照状态根和收据。这里核对的是已确认区块的执行结果。应分别核实索引来源、见证来源及收据未涵盖的事件、栈和异常原文。
+
+该模式执行至包尾。不要另行指定 `--data-path`、`--audit-path` 或提前停止。启用 `--batch-durable` 后，按块比较，按批同步存储再发布该批审计行。失败时保留的 `.building` 仅供排查。不要启动、导出或续写这个目录。下一次选择新目录。
+
+成功后检查 `exchange-build/source/last-run.json` 的完成标记、根与收据计数，以及 `indexed_source` 中的摘要、区块哈希、状态根和区块头见证数量。对于截止高度 H，见证数应为 H，状态根数和收据覆盖高度数都应为 H+1。单份离线收据仍记录 `receipts_verified=false`。比较第二份独立重放时，将两端的 `source` 目录传给 [compare_offline_runs.py](compare_offline_runs.py)。
+
+导出配置仅用于这份停止写入的源库，默认关闭 RPC。源库保留完整账本、ApplicationLogs、NEP-11 和 NEP-17 历史及 StateReads，使用裁剪的状态树，不能为归档角色提供所有历史状态证明。
+
+```bash
+(
+  cd ./exchange-build/source
+  export NEO_PLUGINS_DIR="$PWD/data/Plugins"
+  "$node" --network mainnet --config ./export.toml \
+    --export-ncsp ../exchange.ncsp --export-ncsp-indexes
+)
+```
+
+按[签名说明](../../docs/ncsp-signing.md)签署导出文件，使用另一份独立重放结果[比对三个索引摘要](../../docs/NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes)。发布前按[接收角色要求](../../docs/fast-sync.md#restore-role-indexes-with-ncsp-v4)在新目录演练恢复。区块包的 SHA-256 与生成的 NCSP 文件摘要分别使用。没有 StateValidator 见证时，仍需满足[显式检查点策略](../../docs/fast-sync.md#recover-without-a-statevalidator-witness)。
+
 ### 离线批边界耐久同步
 
 离线验证器可显式添加 `--batch-durable`，在批次边界同步 MDBX 并刷新审计缓冲。应使用独立实验目录，与正式证据目录分开。
@@ -210,6 +253,8 @@ batch 512 已在高度 18,001–20,000 的 A/B 和正式目录 16,001–20,000 �
 不能假定“收据数 = 交易数 + 2”后直接查询块日志；真实高度 105 已证明交易 Application 收据需要按交易哈希获取。带收据和不带收据的审计不能混合续跑。收据 parity 目前覆盖上述字段，不等同于完整 VM 指令 trace 或所有 JSON 通知／结果栈字段的逐字节比较。
 
 ## 当前真实验证范围
+
+[v1.3.0 的快照验收](../../docs/releases/v1.3.0-validation.md#indexed-replay)另外覆盖了主网高度 0–30,000 的收据核对和恢复查询。该次复测使用独立目录，未改写下表的历史审计数据。
 
 独立摘要生成时，双上游共同链高为 **14,778,998**；这是历史摘要水位。以下数字只代表已完成区段，**全 MainNet 尚未完成**。
 
