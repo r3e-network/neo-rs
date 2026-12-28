@@ -25,7 +25,7 @@ set -eu
 root=$PWD
 export HOME="$root/home" XDG_CONFIG_HOME="$root/home/.config" TMPDIR="$root/tmp"
 export NEO_RS_INSTALL_DIR="$root/install dir" CARGO_TARGET_DIR="$root/other build"
-uname() { if [[ $1 = -s ]]; then echo Linux; else echo x86_64; fi; }
+uname() { if [[ $1 = -s ]]; then echo Linux; else echo "$MACHINE"; fi; }
 curl() {
   local out=
   while (( $# > 1 )); do
@@ -39,14 +39,22 @@ curl() {
     *) return 1 ;;
   esac
 }
+rustc() {
+  [[ $1 = -vV && -f config/config.example.toml && $RUST_HOST != unavailable ]] || return 1
+  printf 'rustc 1.100.0\r\nhost: %s\r\n' "$RUST_HOST"
+}
 cargo() {
-  local dir="$CARGO_TARGET_DIR"
+  local dir="$CARGO_TARGET_DIR" target="$CARGO_BUILD_TARGET"
   while (( $# )); do
-    if [[ $1 = --target-dir ]]; then dir=$2; shift 2; else shift; fi
+    case "$1" in
+      --target-dir) dir=$2; shift 2 ;;
+      --target) target=$2; shift 2 ;;
+      *) shift ;;
+    esac
   done
-  mkdir -p "$dir/release"
-  cp neo-node neo-anvil neo-validator "$dir/release/"
-  echo built >> "$root/builds"
+  mkdir -p "$dir/$target/release"
+  cp neo-node neo-anvil neo-validator "$dir/$target/release/"
+  echo "$target" >> "$root/builds"
 }
 source ./install.sh "$@"
 """
@@ -86,7 +94,8 @@ class Installer(unittest.TestCase):
         (self.root / "home").mkdir()
 
     def install(self, *, windows=False, version="1.2.3", code=0, source=False,
-                fallback=False, missing=False, empty=False, bad_digest=False):
+                fallback=False, missing=False, empty=False, bad_digest=False,
+                host="x86_64-unknown-linux-gnu", machine="x86_64"):
         target = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-gnu"
         pkg = "neo-rs-v1.2.3-" + target
         archive = self.root / (pkg + (".zip" if windows else ".tar.gz"))
@@ -119,6 +128,7 @@ class Installer(unittest.TestCase):
         temp = str(self.root / "tmp")
         env.update(HOME=str(self.root / "home"), TMP=temp, TEMP=temp, TMPDIR=temp,
                    NEO_RS_VERSION="1.2.3", NEO_RS_INSTALL_DIR=str(self.dest), ARCHIVE=archive.name,
+                   CARGO_BUILD_TARGET="wasm32-unknown-unknown", MACHINE=machine, RUST_HOST=host,
                    FALLBACK=str(int(fallback)), REPORTED=version, EXIT_CODE=str(code))
         if windows:
             # A portable pwsh may depend on a non-system .NET runtime.
@@ -138,13 +148,13 @@ class Installer(unittest.TestCase):
                 command.append("--from-source")
         return subprocess.run(command, cwd=self.root, env=env, capture_output=True, timeout=90)
 
-    def assert_rejected(self, *, windows=False, **kwargs):
+    def assert_rejected(self, *, windows=False, reason=None, **kwargs):
         result = self.install(windows=windows, **kwargs)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         expected = (b"missing or empty binary" if kwargs.get("missing") or kwargs.get("empty") else
                     b"sha-256 verification failed" if kwargs.get("bad_digest") else
                     b"version failed" if kwargs.get("code") else b"version does not match")
-        self.assertIn(expected, result.stderr.lower())
+        self.assertIn(reason or expected, result.stderr.lower())
         self.assertEqual(len(list(self.dest.iterdir())), len(TOOLS))
         for tool in TOOLS:
             self.assertEqual((self.dest / (tool + (".exe" if windows else ""))).read_bytes(), b"original")
@@ -157,14 +167,32 @@ class Installer(unittest.TestCase):
         result = self.install(source=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.root / "other build").exists())
-        self.assertEqual((self.root / "builds").read_text().splitlines(), ["built"] * 2)
+        self.assertEqual((self.root / "builds").read_text().splitlines(), ["x86_64-unknown-linux-gnu"] * 2)
         self.assertEqual((self.root / "home/.config/neo-rs/config.example.toml").read_bytes(), b"example")
 
     @unittest.skipUnless(BASH, "Bash required")
     def test_fallback_checks_built_version(self):
-        self.assert_rejected(fallback=True, version="1.2.2")
-        self.assertEqual((self.root / "builds").read_text().splitlines(), ["built"] * 2)
+        host = "x86_64-unknown-linux-musl"
+        self.assert_rejected(fallback=True, version="1.2.2", host=host)
+        self.assertEqual((self.root / "builds").read_text().splitlines(), [host] * 2)
         self.assertFalse((self.root / "other build").exists())
+
+    @unittest.skipUnless(BASH, "Bash required")
+    def test_source_accepts_host_outside_prebuilt_matrix(self):
+        host = "riscv64gc-unknown-linux-gnu"
+        result = self.install(source=True, host=host, machine="riscv64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "builds").read_text().splitlines(), [host] * 2)
+
+    @unittest.skipUnless(BASH, "Bash required")
+    def test_source_requires_working_rustc_before_build(self):
+        self.assert_rejected(source=True, host="unavailable", reason=b"rustc -vv")
+        self.assertFalse((self.root / "builds").exists())
+
+    @unittest.skipUnless(BASH, "Bash required")
+    def test_source_rejects_missing_host_before_build(self):
+        self.assert_rejected(source=True, host="", reason=b"rustc -vv")
+        self.assertFalse((self.root / "builds").exists())
 
     @unittest.skipUnless(BASH, "Bash required")
     def test_prebuilt_preserves_configuration_and_accepts_crlf(self):

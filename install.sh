@@ -44,7 +44,7 @@ OPTIONS:
   --version <tag>       Release version/tag to install (default: latest, e.g. v1.3.0)
   --install-dir <path>  Directory to install binaries into
   --no-modify-path      Do not append install directory to shell profile PATH
-  --from-source         Force building from source using cargo
+  --from-source         Build from source for the local Rust host using cargo
   -h, --help            Show this help message
 
 ENVIRONMENT:
@@ -190,7 +190,7 @@ detect_platform() {
   case "$raw_arch" in
     x86_64|amd64) ARCH="x86_64" ;;
     aarch64|arm64) ARCH="aarch64" ;;
-    *) err "unsupported CPU architecture: ${raw_arch}" ;;
+    *) err "no prebuilt archive for ${raw_arch}. Try --from-source with a native Rust toolchain" ;;
   esac
 
   case "$raw_os" in
@@ -274,13 +274,14 @@ install_from_source() {
   local dest="$2"
   if ! need_cmd cargo; then
     cat >&2 <<EOF
-neo-rs-install: no prebuilt archive is available for ${TARGET} (${tag}), and cargo is not installed.
+neo-rs-install: building ${tag} from source requires cargo.
 Install Rust first, then re-run this installer:
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | bash -s -- --from-source
 EOF
     exit 1
   fi
+  need_cmd rustc || err "source installation requires rustc -vV to identify the local Rust host"
 
   local src_url="https://github.com/${REPO}/archive/refs/tags/${tag}.tar.gz"
   local src_tar="${TMP_DIR}/neo-rs-src.tar.gz"
@@ -291,19 +292,30 @@ EOF
   download_file "$src_url" "$src_tar"
   tar -xzf "$src_tar" -C "$src_dir" --strip-components=1
 
-  say "building neo-node (full,ai-first,tee), neo-anvil, and neo-validator from source..."
+  # Query the checkout's selected toolchain, including its rust-toolchain.toml.
+  # A user Cargo target may be a cross build. The installer needs runnable tools.
+  local host node_features="full,ai-first,tee"
+  host="$(cd "$src_dir" && rustc -vV | sed -n 's/^host: //p')" ||
+    err "rustc -vV failed. Check the Rust toolchain required by ${tag}."
+  host="${host%$'\r'}"
+  [[ "$host" =~ ^[a-zA-Z0-9_]+(-[a-zA-Z0-9_.]+){2,}$ ]] ||
+    err "rustc -vV did not report a valid host triple"
+  case "$host" in
+    *-windows-*) BIN_EXT=".exe" ;;
+    *) BIN_EXT="" ;;
+  esac
+  if [ "$host" = "x86_64-pc-windows-msvc" ]; then
+    node_features="full,ai-first,tee,windows-tpm"
+  fi
+  say "building neo-node (${node_features}), neo-anvil and neo-validator for ${host}..."
   (
     cd "$src_dir"
-    local node_features="full,ai-first,tee"
-    if [ "${TARGET}" = "x86_64-pc-windows-msvc" ]; then
-      node_features="full,ai-first,tee,windows-tpm"
-    fi
     # Keep both builds in this temporary checkout even with CARGO_TARGET_DIR.
-    cargo build --release --locked --target-dir target -p neo-node --features "${node_features}"
-    cargo build --release --locked --target-dir target -p neo-anvil -p neo-validator
+    cargo build --release --locked --target "$host" --target-dir target -p neo-node --features "${node_features}"
+    cargo build --release --locked --target "$host" --target-dir target -p neo-anvil -p neo-validator
   )
 
-  install_tools "${src_dir}/target/release" "$dest" "$tag"
+  install_tools "${src_dir}/target/${host}/release" "$dest" "$tag"
 
   local cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/neo-rs"
   if [ -f "${src_dir}/config/config.example.toml" ] && [ ! -f "${cfg_dir}/config.example.toml" ]; then
@@ -364,14 +376,13 @@ else
   esac
 fi
 
-detect_platform
 INSTALL_DIR="$(default_install_dir)"
-
-say "installing neo-rs ${TAG} (${TARGET}) -> ${INSTALL_DIR}"
 
 if [ "$FROM_SOURCE" = "1" ]; then
   install_from_source "$TAG" "$INSTALL_DIR"
 else
+  detect_platform
+  say "installing neo-rs ${TAG} (${TARGET}) -> ${INSTALL_DIR}"
   ASSET="neo-rs-${TAG}-${TARGET}.${ARCHIVE_EXT}"
   PKG_NAME="neo-rs-${TAG}-${TARGET}"
   BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
