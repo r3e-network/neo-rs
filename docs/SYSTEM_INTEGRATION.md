@@ -64,7 +64,9 @@ python3 -B scripts/agent_monitor.py --token-file "$work/agent/read.token" --inte
 
 **从 NCSP 快照启动服务** 前，先在服务工作目录核对目标实例的网络、角色和配置。以主网交易所为例，准备好 v4 包 `exchange.ncsp` 和签名 `exchange.ncsp.sig`，将独立核准的运营方公钥设为当前终端的 `NEO_NCSP_ML_DSA_PUBKEY`。执行 `neo-node ncsp inspect --package ./exchange.ncsp --network mainnet --role exchange --config ./exchange.toml` 做[离线预检](CLI_USAGE.md#choose-an-ncsp-package)。私链使用实际创世配置，省略 `--network`。核对 `target.package_compatible` 与 `target.requirements`。若 `target.in_memory=true`，程序退出后不会保留账本。
 
-在空的账本和插件目录上，沿用目标配置和所需的 RPC 凭据，单独执行 `--import-ncsp PATH --import-only`，确保服务账号可写。导入 v4 还需 `--trust-ncsp-indexes`、显式公钥和同网络的独立参考 RPC。用 `NEO_NCSP_STATE_ROOT_RPC` 指定逗号分隔的地址。不要假定服务会继承交互终端中的环境变量。
+准备服务账号可写的空账本和独立插件目录。已有角色凭据时可单独执行 `--import-ncsp PATH --import-only`。尚未配置钱包或 RPC 凭据时，可先用 [`neo-node ncsp stage --package PATH`](fast-sync.md#stage-a-cold-replacement) 冷恢复到持久 MDBX，必须指定核准的 `package_sha256`。两种方式都需要索引授权、显式公钥和同网络的独立参考 RPC。用 `NEO_NCSP_STATE_ROOT_RPC` 指定逗号分隔的地址。
+
+在服务的 `--work-dir` 中执行恢复，核对 `--storage` 和 `NEO_PLUGINS_DIR`。更换账本路径不会迁移插件目录。不要假定服务会继承终端环境变量。遇到写锁冲突，先检查是否重复使用了同一目录，确认占用进程后再安排停机。进程退出后系统释放锁，请保留 `.neo-rs-writer.lock` 文件。恢复中断且留下导入标记时，用原命令、配置和原数据库重试。
 
 若启用本地接收策略，**首次导入时**就要传入 `--ncsp-policy FILE --ncsp-package-sha256 HEX --trusted-state-root HEIGHT:ROOT`，并保留索引授权。也可在 `[fast_sync]` 设置 `ncsp_policy`、`package_sha256`、`trusted_state_root` 和 `trust_indexes = true`。
 
@@ -72,7 +74,7 @@ python3 -B scripts/agent_monitor.py --token-file "$work/agent/read.token" --inte
 - `ncsp_policy` 的相对路径从服务 `--work-dir` 解析。例如配置在 `profiles/exchange.toml`，策略写作 `policies/approved.json` 时，服务会读取工作目录下的 `policies/approved.json`。`sp1.proof` 或 `sp1.proofs` 的相对路径则从该 JSON 所在目录解析。
 - 仅当策略要求 SP1 时，导入进程才需另行准备证明和核准的 `neo-zk-ncsp-host`（Windows 文件名带 `.exe`）。验证器放在 `neo-node` 旁，或用 `NEO_NCSP_SP1_HOST` 指向绝对路径。导入时需能在私有临时目录写入并执行验证器副本。`service plan` 和 `--check-config` 不执行证明验证。
 
-按[角色快照迁移步骤](fast-sync.md#restore-role-indexes-with-ncsp-v4)完成后，保留原存储路径，移除一次性导入参数和固定包 URL，再执行 `service plan` 或使用 `--supervise`、`--autoupgrade`。若要每次启动核对导入记录，可在 `[fast_sync]` 保留 `trust_indexes = true` 和[经审核的 `package_sha256`](fast-sync.md#pin-the-approved-v4-file)。无需保留原包。即使使用 `--no-fast-sync`，已同步账本缺少该来源记录或摘要不符时也会拒绝启动。
+按[角色快照迁移步骤](fast-sync.md#restore-role-indexes-with-ncsp-v4)完成后，保留原工作目录和存储路径，移除一次性导入参数和固定包 URL。使用实际凭据和启动参数运行 `--check-config`，通过后再执行 `service plan` 或使用 `--supervise`、`--autoupgrade`。若要每次启动核对导入记录，可在 `[fast_sync]` 保留 `trust_indexes = true` 和[经审核的 `package_sha256`](fast-sync.md#pin-the-approved-v4-file)。无需保留原包。即使使用 `--no-fast-sync`，已同步账本缺少该来源记录或摘要不符时也会拒绝启动。
 
 使用策略的服务还应保留 `trusted_state_root`、`ncsp_policy` 和可读的策略文件。重启时按原导入高度核对[已保存的校验记录](admin-console.md#ncsp-import-history)，无需重新请求参考 RPC 或保留验证器和证明文件。若旧库没有对应记录，或新策略要求导入时未做的核验，启动会失败。请核对实例目录与原策略，需补验时改用新的空目录重新导入。
 

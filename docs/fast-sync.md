@@ -114,8 +114,9 @@ This example moves one MainNet exchange node to a fresh instance. Run the
 source and destination steps in **different working directories**. Each has
 its own `exchange.toml` and a private, single-line `./secrets/rpc.pass`.
 The commands assume the same RPC user on both systems. Match each instance's
-actual credentials and paths. The exchange profile is validated even during
-offline maintenance.
+actual credentials and paths. Normal export and import validate the exchange
+profile. To prepare a replacement before provisioning service credentials,
+use [cold staging](#stage-a-cold-replacement) instead of the destination import.
 
 ### Source
 
@@ -219,8 +220,10 @@ neo-node --network mainnet --config ./exchange.toml \
 
 ### Pin the approved v4 file
 
-The optional `--ncsp-package-sha256 HEX` applies to a local import or an
-explicit v4 download. To keep checking the recorded source on restart,
+On an ordinary node command without a policy, `--ncsp-package-sha256 HEX`
+is optional for a local import or an explicit v4 download. Cold staging and
+policy-based imports require a pin.
+To keep checking the recorded source on restart,
 set `trust_indexes = true` and `package_sha256 = "…"` in `[fast_sync]`.
 Replace the ellipsis with exactly 64 hex digits, without `0x` or spaces.
 A CLI value must match the profile. The pin does not enable downloads,
@@ -238,6 +241,74 @@ network restored from a local file. The original file need not stay on disk.
 | CLI pin conflicts with the profile | Check the service arguments and profile together. Neither value takes precedence. |
 | Package SHA-256 does not match the required file | Compare the reviewed `package_sha256` with the actual package. Recompression can change it while preserving the logical `snapshot_id`. |
 | Installed SHA-256 is missing or mismatched | Check the network, working directory, data path and original inspection report. Use fresh stores to install a different checkpoint. |
+
+### Stage a cold replacement
+
+`neo-node ncsp stage` restores a signed **local v4** package into fresh,
+writable MDBX stores and exits. It opens no listeners, reads no wallet
+and starts no signer or local StateValidator voting session. It contacts reference
+RPCs. Use `ncsp inspect` for an offline check without installing anything.
+
+Run from the replacement's future working directory. This MainNet example
+uses a prepared `consensus.toml`, `chain.ncsp`, its adjacent `chain.ncsp.sig`
+and the independently approved `operator.pub`. In Bash, set `PACKAGE_SHA256`
+to the approved file digest and `REF_RPC` to an independent reference RPC
+that supplies a valid StateValidator witness at the checkpoint.
+
+```bash
+export NEO_NCSP_ML_DSA_PUBKEY="$(cat ./operator.pub)"
+export NEO_NCSP_STATE_ROOT_RPC="${REF_RPC:?}"
+target=(--network mainnet --role consensus --config ./consensus.toml
+        --backend mdbx --storage ./data/replacement)
+accept=(--trust-ncsp-indexes --ncsp-package-sha256 "${PACKAGE_SHA256:?}")
+neo-node ncsp stage --package ./chain.ncsp "${target[@]}" "${accept[@]}"
+```
+
+The default check and a `state_validator` policy both require the witness.
+If it is absent, follow the [independent checkpoint procedure](#recover-without-a-statevalidator-witness)
+**before** staging. Only `pinned_checkpoint` permits this, with an approved
+block hash and state root and at least two distinct reference hosts.
+
+- Pass the receiving profile and network explicitly. For a private chain,
+  use its actual genesis configuration and omit `--network`. The role must
+  agree with the profile. `--storage` overrides the ledger path only.
+- Mix CLI and `[fast_sync]` settings as needed. For example, with
+  `trust_indexes = true` in TOML you can omit `--trust-ncsp-indexes` and
+  pass the pin on the command line. A policy also requires `ncsp_policy` and
+  `trusted_state_root` or their CLI equivalents. Duplicate pins, policy paths
+  and roots must agree. Staging leaves the TOML unchanged. `inspect` and
+  `stage` use explicit options and TOML for the receiver. A normal startup
+  can also use `NEO_TRUSTED_STATE_ROOT` and other node variables. Clear
+  stale overrides before checking the replacement service.
+- Resolve relative arguments, ledger and policy paths from the working
+  directory. Relative plugin stores use their own directories under
+  `NEO_PLUGINS_DIR` (default `data/Plugins`). Relative proof paths inside
+  the policy start at the policy file's directory.
+
+Save the one-line `neo-rs.ncsp.stage.v1` JSON receipt on success. Check
+`role`, `network`, `height`, `local_root_index` (equal to `height`) and
+`history.source.package_sha256`. With a policy, check `history.source.assurance`.
+`validated_root_index` can be lower or null without a verified witness at
+the tip. `signing_started` and `listeners_started` are both false. The
+receipt records installation only. Check [retained history](#match-role-and-history)
+separately before relying on transaction receipts.
+
+Both staging and a running node take an OS lock on `.neo-rs-writer.lock`
+in the ledger directory and each enabled ApplicationLogs, TokensTracker
+and StateReads directory. The lock coordinates processes that honor it.
+On `database is already in use`, check for reused paths and identify the
+writer before stopping it.
+**Leave the lock files in place.** The OS releases locks even after a crash.
+For a marked interruption, [retry with the same stores](#what-happens-on-boot).
+A completed ledger cannot be staged again.
+
+Before activating a signing replacement, isolate the previous signer and
+disable its automatic restarts. Preserve the latest signing watermarks and
+dBFT recovery files separately. A local database lock cannot prevent another
+host from signing. Run the normal node command with the same `target` and
+`accept` arguments, working directory and plugin paths, the actual role
+credentials and `--check-config`. Only after that succeeds, start without
+`--check-config`. Omit `ncsp stage` and `--package` from both commands.
 
 ### Recover without a StateValidator witness
 
@@ -284,6 +355,18 @@ neo-node ncsp inspect --package ./exchange.ncsp "${target[@]}" \
 
 accept=(--trust-ncsp-indexes --ncsp-package-sha256 "$PACKAGE_SHA256"
         --trusted-state-root "$root" --ncsp-policy ./approved.json)
+```
+
+Choose **one** installation method in the same shell. For a cold replacement
+with the destination ledger path in `exchange.toml`, run the following.
+
+```bash
+neo-node ncsp stage --package ./exchange.ncsp "${target[@]}" "${accept[@]}"
+```
+
+For an ordinary import with the exchange credentials in place, use this instead.
+
+```bash
 rpc=(--rpc-user exchange-custody --rpc-pass-file ./secrets/rpc.pass)
 neo-node "${target[@]}" "${rpc[@]}" "${accept[@]}" --check-config
 neo-node "${target[@]}" "${rpc[@]}" "${accept[@]}" \
@@ -299,7 +382,9 @@ index checks all remain mandatory. For a proof requirement, create a
 [proof-backed policy](NCSP_INDEX_PROOFS.md#require-proof-verification-at-import)
 instead. A proof does not identify the canonical checkpoint.
 
-For repeated starts, retain the same `target`, `rpc` and `accept` arguments
+After cold staging, provision the credentials, define `rpc` as above and run
+the `--check-config` command before activation. For repeated starts, retain
+the same `target`, `rpc` and `accept` arguments
 or their profile equivalents. Remove the import path and `--import-only`.
 
 ```bash
@@ -380,10 +465,10 @@ require the explicit operator key to consult the indexed catalog. A
 nonempty ledger. Without that pin, a catalog ahead of a completed ledger
 cannot replace it. Remove the download request and catch up over P2P.
 
-For an interrupted restore, rerun the NCSP import explicitly with
-`--import-ncsp PATH` or `--fast-sync` and the original source and trust
-settings. Keep the same network, data directory, plugin configuration
-and databases. Current markers bind the original primary and index
+For an interrupted restore, repeat the original `ncsp stage` command or
+explicit import (`--import-ncsp PATH` or `--fast-sync`) with the original
+source and trust settings. Keep the same network, data directory, plugin
+configuration and databases. Current markers bind the original primary and index
 databases. Copying files back to the same paths can change their identities.
 Legacy one-byte markers lack that binding and require empty plugin stores.
 An ACC import cannot complete a marked restore. A fresh primary

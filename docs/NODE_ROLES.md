@@ -118,6 +118,8 @@ neo-node --role consensus --config ./validator.toml --supervise
 
 [Neo dBFT 的签名规则](https://developers.neo.org/docs/n3/foundation/consensus/consensus_algorithm)要求四席至少三席、七席至少五席。恢复消息补齐已有证据，无法替代缺席成员投票。机器恢复后请检查新高度、同高度区块哈希和实际签名席位。迁移前先隔离旧主机及其自动启动项，保留最新签名水位。切勿用旧链库覆盖较新的投票记录。参见[备份恢复](DEPLOYMENT.md#restore-from-backup)。
 
+备机可先用 [`neo-node ncsp stage`](fast-sync.md#stage-a-cold-replacement) 安装已签名且核准文件摘要的 v4 快照，无需启用钱包。快照不含签名水位或 dBFT 恢复记录。`.neo-rs-writer.lock` 只协调本机数据库写入，不能隔离两台主机上的同一签名身份。
+
 <a id="proposal-witness"></a>
 ### 主节点如何处理提案中的慢交易
 

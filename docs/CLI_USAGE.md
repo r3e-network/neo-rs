@@ -198,7 +198,7 @@ Subcommands:
 | `snapshot` | Snapshot export/import and NeoFS snap-sync |
 | `export-ncsp` / `db export-ncsp` | Write a compact v3 package with `--output PATH`. Add `--indexes` to export indexed v4 at the current tip. |
 | `import-ncsp` | Read a signed package with `--input PATH`. Add `--trust-indexes` to require v4 and optionally `--ncsp-package-sha256 HEX` to pin the file. Place top-level options such as `--import-only` before the subcommand. |
-| `ncsp` | `ML-DSA-65` operator signing (`keygen`, `pubkey`, `sign`, `verify`, `sign-catalog`, `verify-catalog`) and [offline v4 inspection](NCSP_INDEX_PROOFS.md#inspect-a-package-locally) (`inspect`) |
+| `ncsp` | `ML-DSA-65` operator signing (`keygen`, `pubkey`, `sign`, `verify`, `sign-catalog`, `verify-catalog`), [offline v4 inspection](NCSP_INDEX_PROOFS.md#inspect-a-package-locally) (`inspect`) and [cold v4 restore](fast-sync.md#stage-a-cold-replacement) (`stage`) |
 | `wallet` | Offline wallet creation/inspection utilities |
 | `tui` / `attach` | Live terminal dashboard attached to a running node's RPC |
 | `service` | Plan, install, query, start, stop, restart or uninstall an OS-managed instance |
@@ -227,7 +227,7 @@ Key options:
 | RPC | `--rpc-bind`, `--rpc-port`, `--rpc-disable-cors`, `--rpc-user`, `--rpc-pass`, `--rpc-pass-file`, `--rpc-tls-cert`, `--rpc-tls-cert-password`, `--rpc-allow-origins`, `--rpc-allowed-ips`, `--rpc-disabled-methods`, `--rpc-hardened`, `--rpc-exchange` |
 | Logging | `--logging-path`, `--logging-level`, `--logging-format`, `--daemon` |
 | Health & SRE | `--health-port`, `--health-bind` (default `127.0.0.1`), `--health-max-header-lag`, `--health-min-peers`, `--health-max-block-age-secs`, `--shutdown-drain-secs`, `--upgrade-dir`, `--supervise`, `--autoupgrade`, `--autopilot`, `--stop-on-eof` |
-| Import / Export | `--import-acc`, `--import-ncsp`, `--trust-ncsp-indexes`, `--ncsp-package-sha256`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-indexes`, `--export-ncsp-cutoff-storage`, `--export-ncsp-tokens-storage`, `--trusted-state-root` |
+| Import / Export | `--import-acc`, `--import-ncsp`, `--trust-ncsp-indexes`, `--ncsp-package-sha256`, `--ncsp-policy`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-indexes`, `--export-ncsp-cutoff-storage`, `--export-ncsp-tokens-storage`, `--trusted-state-root` |
 | Validation checks | `--check-config`, `--check-storage`, `--check-all` |
 | State root | `--state-root`, `--state-root-path`, `--state-root-full-state` |
 | Wallet & signing | `--wallet`, `--wallet-password`, `--wallet-password-file`, `--hsm*` |
@@ -280,13 +280,29 @@ in the package. `continuous_from` starts the last uninterrupted run through
 recorded empty sets. `ranges` counts the runs. See [imported coverage](admin-console.md#ncsp-import-history)
 for the corresponding Web fields.
 
-For v4, use `--import-ncsp PATH --trust-ncsp-indexes --import-only` on
+For ordinary v4 import, use `--import-ncsp PATH --trust-ncsp-indexes --import-only` on
 fresh stores. `[fast_sync] trust_indexes = true` is the persistent equivalent
 of the trust flag. It requires v4 for local package imports and fast sync,
 with no fallback to v3 or ACC. Explicitly pin the operator's public key in
 `NEO_NCSP_ML_DSA_PUBKEY`. Use `NEO_NCSP_STATE_ROOT_RPC` for independent
 reference RPCs on the same network. `--trusted-state-root` adds a tip check
 and leaves the RPC checks in force.
+
+To [prepare a cold replacement](fast-sync.md#stage-a-cold-replacement) before
+provisioning role credentials, use `ncsp stage` instead. It writes to fresh
+persistent MDBX stores and exits. Supply the operator key and reference RPCs
+as above. This Bash example assumes a valid StateValidator witness, an
+approved `PACKAGE_SHA256` and the destination storage paths in `exchange.toml`.
+Run it from the service working directory.
+
+```bash
+neo-node ncsp stage --package ./exchange.ncsp --network mainnet \
+  --role exchange --config ./exchange.toml --trust-ncsp-indexes \
+  --ncsp-package-sha256 "${PACKAGE_SHA256:?}"
+```
+
+Staging requires both index trust and a file pin via CLI or TOML.
+Run `--check-config` separately with the normal startup credentials.
 
 To [pin the reviewed v4 file](fast-sync.md#pin-the-approved-v4-file), pass
 `--ncsp-package-sha256 HEX` at import or startup, or set `package_sha256`
