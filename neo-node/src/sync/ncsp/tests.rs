@@ -3,6 +3,7 @@
 #[path = "tests/indexed.rs"]
 pub(super) mod indexed_cases;
 mod pending_oracle;
+mod publication;
 
 use super::*;
 use neo_execution::LedgerContract;
@@ -67,7 +68,14 @@ fn make_test_system(settings: ProtocolSettings) -> Arc<NeoSystem> {
 }
 
 fn test_system_with_history(settings: ProtocolSettings, full_state: bool) -> Arc<NeoSystem> {
-    let provider: Arc<dyn StoreProvider> = Arc::new(MemoryStoreProvider::new());
+    test_system_with_provider(settings, full_state, Arc::new(MemoryStoreProvider::new()))
+}
+
+fn test_system_with_provider(
+    settings: ProtocolSettings,
+    full_state: bool,
+    provider: Arc<dyn StoreProvider>,
+) -> Arc<NeoSystem> {
     let state_settings = StateServiceSettings {
         full_state,
         path: String::new(),
