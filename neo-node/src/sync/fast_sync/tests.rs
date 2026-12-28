@@ -1,4 +1,4 @@
-//! Unit tests for the NGD data-package fast sync.
+//! Unit tests for NCSP and block archive downloads.
 
 use std::{
     io::{Read, Write},
@@ -1325,7 +1325,7 @@ async fn expect_bootstrap_error(
     settings: &FastSyncSection,
     expected: &str,
 ) {
-    let error = super::run_ngd_fast_sync(system, settings, TESTNET_MAGIC, None, false, false)
+    let error = super::run_fast_sync(system, settings, TESTNET_MAGIC, None, false, false)
         .await
         .unwrap_err();
     assert!(error.to_string().contains(expected), "{error}");

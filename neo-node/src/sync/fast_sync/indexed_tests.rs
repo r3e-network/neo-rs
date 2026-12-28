@@ -1,5 +1,5 @@
 //! Exercise the actual download path with a signed, loopback-only operator mirror.
-use super::{FastSyncSection, MAINNET_MAGIC, NeoSystem, TESTNET_MAGIC, run_ngd_fast_sync};
+use super::{FastSyncSection, MAINNET_MAGIC, NeoSystem, TESTNET_MAGIC, run_fast_sync};
 use crate::sync::ncsp::{self, detached_signature};
 use axum::{Router, body::Bytes, routing::get};
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
@@ -72,7 +72,7 @@ async fn download(
 ) -> anyhow::Result<()> {
     tokio::time::timeout(
         Duration::from_secs(15),
-        run_ngd_fast_sync(
+        run_fast_sync(
             system,
             settings,
             system.settings().network,

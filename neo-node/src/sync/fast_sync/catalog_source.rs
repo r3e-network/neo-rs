@@ -1,8 +1,7 @@
 //! Catalog and package URL selection for fast sync.
 //!
-//! A fresh MainNet node uses the signed `NCSP v3` catalog unless the operator
-//! names the NGD catalog, an NGD host, or an `.acc` package. TestNet keeps the
-//! NGD catalog as its default because no TestNet `NCSP v3` catalog is published.
+//! In the absence of an explicit source, MainNet uses the signed NCSP
+//! catalog and TestNet uses the NGD catalog.
 
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 
@@ -10,7 +9,7 @@ use crate::config::FastSyncSection;
 
 /// Official NGD sync catalog. Serves `.acc` packages.
 pub(crate) const NGD_CATALOG_URL: &str = "https://sync.ngd.network/config.json";
-/// Published MainNet `NCSP v3` catalog.
+/// Published MainNet NCSP catalog.
 pub(crate) const NCSP_MAINNET_CATALOG_URL: &str =
     "https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev/config.json";
 
@@ -37,7 +36,7 @@ pub(crate) fn url_selects_ngd_package(url: &str) -> bool {
     })
 }
 
-/// Returns true when `url` is the published MainNet `NCSP v3` catalog.
+/// Returns true when `url` is the published MainNet NCSP catalog.
 pub(crate) fn url_is_published_ncsp_catalog(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.eq_ignore_ascii_case(NCSP_MAINNET_CATALOG_URL) {
@@ -78,7 +77,7 @@ pub(crate) enum CatalogSignaturePolicy {
     None,
     /// Custom catalogs verify a sidecar signature only when a key is pinned.
     IfPubkeyPresent,
-    /// The published `NCSP v3` catalog always requires `config.json.sig`.
+    /// The published NCSP catalog always requires `config.json.sig`.
     Required,
 }
 

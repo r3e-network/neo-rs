@@ -11,6 +11,43 @@ fn has_genesis(system: &NeoSystem) -> bool {
 }
 
 #[tokio::test]
+async fn bootstrap_errors_identify_the_selected_source_without_the_package_path() {
+    let system = NeoSystem::new_with_state_service_deferring_genesis(
+        ProtocolSettings::mainnet(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut config = NodeConfig::default();
+    // Reject the inconsistent pin before any network access.
+    config.fast_sync.package_sha256 = Some([0x42; 32]);
+    for (url, expected) in [
+        (None, "https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev"),
+        (
+            Some("https://mirror.example:8443/private/chain.ncsp?ticket=example"),
+            "https://mirror.example:8443",
+        ),
+    ] {
+        config.fast_sync.url = url.map(str::to_owned);
+        let err = run_pre_p2p_bootstrap_syncs(&system, &config, true, None, true, false, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("fast sync bootstrap failed for {expected}")
+        );
+        assert!(
+            err.root_cause()
+                .to_string()
+                .contains("--trust-ncsp-indexes")
+        );
+        assert!(!has_genesis(&system));
+    }
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn package_pin_requires_a_verified_source_before_writing_genesis() {
     let system = NeoSystem::new_with_state_service_deferring_genesis(
         ProtocolSettings::testnet(),

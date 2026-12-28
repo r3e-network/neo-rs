@@ -3,7 +3,7 @@
 // Consistent storage backups (MDBX + StaticFiles checkpoints of every open store).
 pub(crate) mod backup;
 pub(crate) mod export_acc;
-// NGD data-package fast sync (automatic bootstrap before P2P start).
+// NCSP and block archive downloads before P2P starts.
 pub(crate) mod fast_sync;
 pub(crate) mod import_acc;
 // Empty-block write-back planning is pure arithmetic, so it is compiled and

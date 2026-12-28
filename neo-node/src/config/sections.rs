@@ -128,7 +128,7 @@ pub(crate) struct NodeConfig {
     pub privacy: Option<PrivacySection>,
     /// Optional TEE hardware/software backend configuration.
     pub tee: Option<TeeSection>,
-    /// One-shot bootstrap from an NGD data package (see `fast_sync.rs`).
+    /// Bootstrap from a block archive or NCSP package (see `fast_sync.rs`).
     pub fast_sync: FastSyncSection,
     /// One-shot bootstrap from a NeoFS archive container (see
     /// `neofs_sync.rs`; requires the `neofs-sync` build feature).
@@ -903,7 +903,7 @@ impl RequiredHistory {
     }
 }
 
-/// One-shot chain bootstrap from an NGD data package or custom package URL.
+/// Chain bootstrap from an NCSP snapshot or block archive.
 ///
 /// When enabled, the node downloads either:
 /// - a user-specified direct package URL (`.acc.zip` / `.acc` / `.ncsp`) via `url`,

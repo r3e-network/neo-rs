@@ -114,6 +114,8 @@ neo-node sync-status --storage ./data/mainnet --follow
 
 下载到 100% 后还需要验包、恢复数据、核对状态根、回放尾部区块和追赶同伴。节点只显示当前路径实际执行的步骤。百分比和剩余时间只属于当前阶段。若连续 15 秒计数未变，先看阶段和节点日志。等待参考节点、写入磁盘或重建状态树可能耗时，单次读数不足以判断卡死。共识节点恢复签名前，还要单独核对就绪检查、当选状态和签名服务。
 
+如果 `resolving` 阶段显示 `failed`，先检查启动错误中的来源域名和具体原因。默认主网使用签名 NCSP 目录，测试网使用 NGD。若提示 `resolved to disallowed IP`，请核对本机 DNS 和代理配置。下载地址解析到受限网段时，节点会停止请求。也可以使用符合本机信任策略的[本地快照](#stage-a-cold-replacement)，恢复时仍要核对参考节点。
+
 ### Reading the last sample
 
 Use a second terminal and supply the same storage directory as the writer.

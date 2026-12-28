@@ -1,32 +1,15 @@
-//! NGD data-package and custom-URL fast sync.
+//! Download and restore a snapshot or replay a block archive before P2P starts.
 //!
-//! One-shot chain bootstrap driven either by a user-specified package/catalog
-//! URL (`--fast-sync-url` / `[fast_sync] url`) or, by default, the signed
-//! MainNet `NCSP v3` catalog. An explicit NGD catalog or `.acc` URL keeps the
-//! NGD package path. When enabled
-//! (via `[fast_sync]` in the profile, `--fast-sync`, or `--fast-sync-url`),
-//! before joining the P2P network the node:
+//! Local `--import-acc` and `--import-ncsp` take precedence. Downloaded
+//! packages use `url`, then `source_url`, then the network default. MainNet
+//! selects a signed NCSP catalog and TestNet selects the NGD catalog. A
+//! direct package URL skips catalog selection.
 //!
-//! 1. resolves the download target:
-//!    - if `url` points directly to a package archive (path does not end in
-//!      `.json`), downloads that package directly (optional `md5` verification
-//!      or archive-header sanity check when `md5` is omitted);
-//!    - otherwise fetches the catalog JSON (`url` if `.json`, else `source_url`,
-//!      else the MainNet `NCSP v3` catalog or the TestNet NGD catalog), maps
-//!      the network magic to `n3mainnet` / `n3testnet`,
-//!      and picks the smallest package the local chain can resume from;
-//! 2. downloads the package with multi-connection HTTP `Range` segments (8 MiB
-//!    chunks, crash-resumable `.part` + `.part.meta` bitmap, automatic fallback
-//!    to single-stream resume if the server does not support ranged reads),
-//!    retries, and MD5 / archive verification;
-//! 3. streams the `.acc` payload directly from the `.zip` archive (or raw
-//!    `.acc` file) into the accelerated importer;
-//! 4. removes the downloaded archive unless `[fast_sync] keep_package` (or
-//!    `--fast-sync-keep-package`) is set, then continues into normal P2P start
-//!    for the tail sync (or exits when `--import-only` is set).
-//!
-//! An explicit `--import-acc` path takes precedence: the operator already
-//! supplied a local package, so no automatic download runs.
+//! Range downloads track completed chunks for resumption and fall back to a
+//! single stream when needed. Package verification depends on the source and
+//! format. NCSP snapshots go through the snapshot verifier. The block importer
+//! streams raw ACC or ZIP input. A trusted indexed restore cannot fall back
+//! to ACC. After a successful import, `keep_package` controls cache retention.
 
 use std::{
     fs,
@@ -386,7 +369,7 @@ fn ngd_network_key(network: u32) -> Result<&'static str> {
         MAINNET_MAGIC => Ok("n3mainnet"),
         TESTNET_MAGIC => Ok("n3testnet"),
         other => bail!(
-            "NGD data-package fast sync supports MainNet and TestNet only \
+            "fast sync catalogs support MainNet and TestNet only \
              (network magic 0x{other:08x})"
         ),
     }
@@ -565,11 +548,11 @@ fn installed_indexed_snapshot(
     Ok(true)
 }
 
-/// Runs the automatic NGD or custom-URL package bootstrap on the live system.
+/// Runs the selected package bootstrap on the live system.
 ///
 /// Ordinary indexed restarts can reuse a completed local import. Explicit
 /// import-only runs still resolve the catalog and enforce its height checks.
-pub(crate) async fn run_ngd_fast_sync(
+pub(crate) async fn run_fast_sync(
     system: &Arc<NeoSystem>,
     settings: &FastSyncSection,
     network: u32,

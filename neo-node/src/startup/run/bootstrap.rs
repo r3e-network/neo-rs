@@ -47,10 +47,7 @@ pub(super) fn resolve_bootstrap_sync_modes(
     backend_name: Option<&str>,
     storage_path: Option<&str>,
 ) -> Result<(bool, bool)> {
-    // NGD data-package fast sync (`--fast-sync` or `[fast_sync] enabled`):
-    // an automatic fetch → verify → import bootstrap that runs before P2P
-    // starts. An explicit `--import-acc` path takes precedence (the operator
-    // already supplied a package).
+    // Local ACC and NCSP imports take precedence over automatic downloads.
     let persistent = !uses_memory(backend_name);
     let local_import = cli.import_acc.is_some() || cli.import_ncsp.is_some();
     if cli.import_only && local_import && !persistent {

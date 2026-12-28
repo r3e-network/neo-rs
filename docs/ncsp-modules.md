@@ -9,7 +9,7 @@ the default. Index restoration requires a separate, explicit decision.
 | Input | Entry point | Acceptance rule |
 | --- | --- | --- |
 | Local compact v3 | `--import-ncsp PATH` → `import_local` → `import_ncsp_file` | Verify a signed v3 package with independent RPC evidence. The `import_ncsp_file` re-export remains the v3 reader. |
-| Downloaded compact package | `run_ngd_fast_sync` → `import_downloaded_ncsp` | Normally v3. Only the default signed MainNet catalog can select `ImportLayout::Mainnet15929943` for the [pinned v2 cutoff](fast-sync.md#single-mainnet-v2-exception). |
+| Downloaded compact package | `run_fast_sync` → `import_downloaded_ncsp` | Normally v3. Only the default signed MainNet catalog can select `ImportLayout::Mainnet15929943` for the [pinned v2 cutoff](fast-sync.md#single-mainnet-v2-exception). |
 | Indexed v4 | `--trust-ncsp-indexes` or `[fast_sync] trust_indexes = true` → `indexed::import` | Require the explicitly supplied operator key, signature, RPC commitments and compatible enabled stores. A v4 file cannot enable this option itself. |
 | Offline v4 inspection | `neo-node ncsp inspect` → `indexed::inspect` | Check signature and record structure. `--expect-id` checks logical content. The optional `--state-input` and `--state-stream` outputs are mutually exclusive. |
 | Export | `--export-ncsp PATH` → `export_ncsp_v3` or, with `--export-ncsp-indexes`, `indexed::export` | v3 accepts a cutoff and optional replay tail. v4 exports the current source tip and its configured logical stores. Both write the finished package before a separate signing step. |

@@ -275,7 +275,9 @@ pub(super) async fn run_pre_p2p_bootstrap_syncs(
 ) -> Result<()> {
     let network = system.settings().network;
     if fast_sync_requested {
-        crate::sync::fast_sync::run_ngd_fast_sync(
+        use crate::sync::fast_sync::{download_origin, effective_fast_sync_url, run_fast_sync};
+
+        run_fast_sync(
             system,
             &node_config.fast_sync,
             network,
@@ -284,7 +286,10 @@ pub(super) async fn run_pre_p2p_bootstrap_syncs(
             import_only,
         )
         .await
-        .context("NGD data-package fast sync failed")?;
+        .with_context(|| {
+            let source = effective_fast_sync_url(&node_config.fast_sync, network);
+            format!("fast sync bootstrap failed for {}", download_origin(source))
+        })?;
         info!(
             target: "neo",
             "fast sync bootstrap complete"
