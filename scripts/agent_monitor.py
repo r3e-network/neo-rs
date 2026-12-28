@@ -503,6 +503,21 @@ def service_fields(data, counts, flags=()):
     return result
 
 
+def read_set_coverage(data, end):
+    """Earlier disjoint runs each require at least one block and one gap."""
+    if not isinstance(data, dict):
+        raise ValueError
+    start = unsigned(data["continuous_from"], 32)
+    blocks = unsigned(data["covered_blocks"])
+    runs = unsigned(data["ranges"])
+    tail = end - start + 1
+    earlier = runs - 1
+    if (tail < 1 or earlier < 0 or not tail + earlier <= blocks <= end + 1 - earlier
+            or (not earlier and blocks != tail)):
+        raise ValueError
+    return {"continuous_from": start, "covered_blocks": blocks, "ranges": runs}
+
+
 def snapshot_history(data, magic, tip, tip_hash):
     """Project durable facts at import. They do not establish today's index coverage."""
     if data is None:
@@ -571,6 +586,13 @@ def snapshot_history(data, magic, tip, tip_hash):
                 if seed["height"] != cutoff:
                     raise ValueError
                 record["seed"] = seed
+        elif name == "state_reads" and "coverage" in section:
+            coverage = section["coverage"]
+            record["coverage"] = None
+            if coverage is not None:
+                if version != 4 or not record.get("persistent"):
+                    raise ValueError
+                record["coverage"] = read_set_coverage(coverage, end)
         out[name] = record
     return out
 

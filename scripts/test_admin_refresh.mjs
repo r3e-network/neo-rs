@@ -2226,14 +2226,19 @@ for (const lang of ['en','zh']) {
     assert.doesNotMatch(ui.root.innerHTML,/1,201 – 1,250|每账户上限|Limit per account/);
     history.version = 4;
     history.compact_through = null;
-    history.application_logs = {verified_from:0,block_logs:1251,transaction_logs:0};
+    history.application_logs = {verified_from:1,block_logs:1251,transaction_logs:0};
+    history.state_reads = {persistent:true,retention_blocks:null,
+      coverage:{continuous_from:810,covered_blocks:1046,ranges:3}};
     history.source = {snapshot_id:'11'.repeat(32),package_sha256:'22'.repeat(32),
       operator_key_sha256:'ab'.repeat(32),contract_state_sha256:'cd'.repeat(32),contract_state_rows:10250,
       extra:'never-print-this'};
     history.state_root = '0x' + '34'.repeat(32);
     history.block_hash = '0x' + '56'.repeat(32);
     await page.refresh();
-    assert.match(ui.root.innerHTML,/0 – 1,250/);
+    assert.match(ui.root.innerHTML,/1 – 1,250/);
+    assert.match(ui.root.innerHTML,/810 – 1,250/);
+    assert.match(ui.root.innerHTML,/1,046 \/ 3/);
+    assert.match(ui.root.innerHTML,lang==='zh' ? /较早的读取记录存在缺口/ : /Earlier read sets have gaps/);
     assert.match(ui.root.innerHTML,/1,251 \/ 0/);
     assert.doesNotMatch(ui.root.innerHTML,/精简历史截止|Compact history through/);
     for (const key of ['11','22','ab','cd','34','56']) assert.ok(ui.root.innerHTML.includes(key.repeat(32)));

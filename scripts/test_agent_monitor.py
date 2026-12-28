@@ -598,6 +598,23 @@ class AgentMonitorTests(unittest.TestCase):
                        application_logs={"retention_blocks": None})
         self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"], history)
 
+    def test_snapshot_history_read_ranges_preserve_gaps_and_ignore_unknown_fields(self):
+        history = self.imported_history()
+        reads = history["state_reads"]
+        coverage = reads["coverage"] = {"continuous_from": 6, "covered_blocks": 5, "ranges": 2}
+        with patch.dict(coverage, {"debug": PRIVATE}):
+            result = self.run_cli()[0]["node"]["snapshot_history"]
+        self.assertEqual(result, history)
+        for changes in (dict(continuous_from=9), dict(continuous_from=1), dict(covered_blocks=3),
+                        dict(covered_blocks=9), dict(ranges=0), dict(ranges=1),
+                        dict(ranges=4), dict(ranges=True)):
+            with self.subTest(changes=changes), patch.dict(coverage, changes):
+                self.run_cli(error="invalid_response")
+        reads["coverage"] = {"continuous_from": 0, "covered_blocks": 9, "ranges": 1}
+        self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"], history)
+        reads["coverage"] = None
+        self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"], history)
+
     def test_snapshot_history_rejects_inconsistent_checkpoints_before_tx_lookup(self):
         history = self.imported_history()
         for changes in (dict(network=1), dict(height=11), dict(height=10), dict(height=True),

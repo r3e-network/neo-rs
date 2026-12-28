@@ -449,7 +449,7 @@ function importedHistory(h) {
   ];
   if (h.compact_through != null) rows.push([t('精简历史截止（含）','Compact history through'),fmt(h.compact_through)]);
   rows.push([t('已核对的应用日志','Verified application logs'),!logs ? absent :
-    Number.isSafeInteger(logs.verified_from) && logs.verified_from >= 0 && logs.verified_from <= h.height
+    Number.isSafeInteger(logs.verified_from) && logs.verified_from > (h.compact_through ?? 0) && logs.verified_from <= h.height
       ? fmt(logs.verified_from) + ' – ' + fmt(h.height) : t('未核实区间','No verified range')]);
   if (logs?.block_logs != null || logs?.transaction_logs != null) {
     rows.push([t('区块回执 / 交易回执','Block / transaction receipts'),fmt(logs.block_logs) + ' / ' + fmt(logs.transaction_logs)]);
@@ -477,10 +477,18 @@ function importedHistory(h) {
   if (reads?.retention_blocks != null) {
     rows.push([t('读取记录保留块数','Read-set retention in blocks'),fmt(reads.retention_blocks)]);
   }
+  const coverage = reads?.coverage;
+  const from = coverage?.continuous_from;
+  if (Number.isSafeInteger(from) && from >= 0 && from <= h.height) {
+    rows.push([t('连续读取记录区间','Continuous read sets'),fmt(from) + ' – ' + fmt(h.height)],
+      [t('已记录块数 / 区间数','Recorded blocks / ranges'),fmt(coverage.covered_blocks) + ' / ' + fmt(coverage.ranges)]);
+  }
   rows.push([t('从起始状态保留历史树','Keep state history from the starting state'),toggleLabel(h.full_state)]);
   const compact = h.compact_through == null ? '' : t('精简区间可能缺少交易原文或见证。','Compact history may omit transaction bodies or witnesses. ');
   const seed = tokens?.seed ? t('余额核对只覆盖已知持有人。','The balance check only covers known holders. ') : '';
-  return section(t('NCSP 导入时的历史范围','History at NCSP import'),pairs(rows) + note(compact + seed +
+  const gaps = coverage?.ranges > 1
+    ? t('较早的读取记录存在缺口。','Earlier read sets have gaps. ') : '';
+  return section(t('NCSP 导入时的历史范围','History at NCSP import'),pairs(rows) + note(compact + gaps + seed +
     t('开启索引或核实余额不保证转账历史完整。当前可查询范围还取决于保留策略和索引进度。',
       'An index or a verified balance does not guarantee complete transfer history. Retention and indexing progress affect current query coverage.')) +
     checkpointDetails(h));
