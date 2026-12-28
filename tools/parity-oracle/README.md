@@ -104,7 +104,9 @@ their votes for view 2. Only then does C# start signing.
 
 The runner requires an accepted Rust recovery reply carrying the full
 change-of-view proof for view 1 without abandoned preparations or commits.
-It checks the reference plugin's own re-verification results and first
+The reply may be a broadcast answering another validator. The runner
+starts collecting after confirming the stall, matches the sender to the
+reference plugin's successful re-verification and requires the first
 commit at view 2 or later. It compares all 5 or 8 blocks including witnesses
 and checks the only transfer in block 1. This test does not restart the
 C# process. The separate `--iara` mode covers a Rust process restart.

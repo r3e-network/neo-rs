@@ -311,6 +311,99 @@ fn lagging_view_rejoins_without_committing_the_abandoned_intermediate_proposal()
 }
 
 #[test]
+fn seven_seat_rejoin_uses_a_recovery_broadcast_for_another_requester() {
+    // Mirror the mixed-client H1 schedule. Seat 1 misses the first transition,
+    // and seat 4 leaves after voting. The v1 primary is seat 0.
+    let mut harness = PersistCompletedHarness::new(1234, 7);
+    harness
+        .persist_completed_all(0, UInt256::zero(), 1_000)
+        .unwrap();
+    let (nodes, queues) = harness.into_parts();
+    let mut net = Network {
+        quorum: nodes[0].context.m(),
+        nodes,
+        queues,
+        finalized: vec![0; 7],
+    };
+    let live = [0, 2, 3, 6];
+    let relay = |net: &mut Network| {
+        let messages = net.take(0..7);
+        for i in live {
+            net.deliver(&messages, i..i + 1);
+        }
+        messages
+    };
+    for i in [0, 2, 3, 4, 6] {
+        net.nodes[i]
+            .request_change_view(ChangeViewReason::Timeout, 42_000)
+            .unwrap();
+    }
+    let votes = relay(&mut net);
+    assert_eq!(votes.len(), net.quorum);
+    assert!(net.nodes[0].context.is_primary());
+    net.nodes[0].on_timer_tick(u64::MAX).unwrap();
+    relay(&mut net); // PrepareRequest
+    relay(&mut net); // PrepareResponses
+    for i in live {
+        let node = &mut net.nodes[i];
+        node.request_change_view(ChangeViewReason::Timeout, node.now_ms())
+            .unwrap();
+    }
+    relay(&mut net);
+    for i in live {
+        let ctx = &net.nodes[i].context;
+        assert_eq!(ctx.view_number, 1);
+        assert_eq!(ctx.count_preparations(), net.quorum - 1);
+        assert_eq!(ctx.count_change_views(2), 4);
+        assert!(ctx.not_accepting_payloads_due_to_view_changing());
+        assert_eq!(ctx.count_committed(), 0);
+    }
+
+    // Deliver concurrent requests to 0 in a fixed order. Its index is outside
+    // 1's responder set [2,3,4], but inside 6's wraparound set [0,1,2].
+    for i in [1, 6] {
+        net.nodes[i].request_recovery().unwrap();
+        let request = net.take(i..i + 1);
+        assert_eq!(request.len(), 1);
+        assert_eq!(
+            request[0].message_type,
+            ConsensusMessageType::RecoveryRequest
+        );
+        net.deliver(&request, 0..1);
+        if i == 1 {
+            assert!(net.take(0..1).is_empty());
+        }
+    }
+    let [reply]: [ConsensusPayload; 1] = net.take(0..1).try_into().unwrap();
+    assert_eq!(reply.message_type, ConsensusMessageType::RecoveryMessage);
+    assert_eq!(
+        (reply.block_index, reply.view_number, reply.validator_index),
+        (1, 1, 0)
+    );
+    let proof = RecoveryMessage::deserialize(&reply.data, 1, 1, 0).unwrap();
+    assert!(proof.prepare_request_message.is_none() && proof.preparation_hash.is_none());
+    assert!(proof.preparation_messages.is_empty() && proof.commit_messages.is_empty());
+    assert_eq!(proof.change_view_messages.len(), net.quorum);
+    for vote in votes {
+        assert!(proof.change_view_messages.iter().any(|cv| {
+            cv.validator_index == vote.validator_index
+                && cv.original_view_number == 0
+                && cv.invocation_script == invocation_script(&vote.witness)
+        }));
+    }
+
+    // The broadcast has no recipient field. Seat 1 can verify the signed
+    // transition without adopting the abandoned proposal or voting to commit.
+    assert_eq!(net.nodes[1].context.view_number, 0);
+    net.nodes[1].process_message(reply).unwrap();
+    let ctx = &net.nodes[1].context;
+    assert_eq!(ctx.view_number, 1);
+    assert_eq!(ctx.count_preparations(), 0);
+    assert_eq!(ctx.count_change_views(2), 0);
+    assert!(!ctx.has_sent_commit());
+}
+
+#[test]
 fn lagging_view_can_still_use_preparations_at_f_timeouts() {
     for n in [4, 7] {
         let (mut net, _) = lagging_view(n, crate::context::fault_tolerance(n));

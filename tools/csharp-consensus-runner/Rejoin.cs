@@ -20,7 +20,7 @@ internal sealed class Rejoin(int seats)
     private int[] survivors = [];
     private int spare;
     private UInt256 payment = null!;
-    private bool proposed, started, requested, advanced;
+    private bool proposed, collectReplies, started, requested, advanced;
     private int incoming = -1, recoveredBy = -1, commitView = -1;
     private readonly HashSet<int> cleanReplies = [];
 
@@ -61,9 +61,11 @@ internal sealed class Rejoin(int seats)
         {
             if (message is PrepareRequest { ViewNumber: 1, ValidatorIndex: 0 } proposal)
                 proposed = proposal.TransactionHashes.Length == 1 && proposal.TransactionHashes[0] == payment;
-            if (requested && message is RecoveryMessage { ViewNumber: 1 } reply &&
-                survivors.Contains(reply.ValidatorIndex) && reply.ValidatorIndex >= 2 &&
-                reply.ValidatorIndex <= 2 + seats - quorum &&
+            // F+1 responders are selected per requester, but replies are broadcast.
+            // For example, in a seven-seat network Rust 0 can answer Rust 6 and
+            // C# 1 can use that same proof. The message has no requester field.
+            if (collectReplies && message is RecoveryMessage { ViewNumber: 1 } reply &&
+                survivors.Contains(reply.ValidatorIndex) &&
                 reply.ChangeViewMessages.Keys.Select(i => (int)i).Order().SequenceEqual(survivors.Append(spare).Order()) &&
                 reply.ChangeViewMessages.Values.All(c => c.OriginalViewNumber == 0) &&
                 reply.PrepareRequestMessage == null && reply.PreparationHash == null &&
@@ -106,6 +108,10 @@ internal sealed class Rejoin(int seats)
             if (seen && stalled == survivors.Length && peers.SetEquals(net.RustSlots.Select(i => net.BasePort + i))) break;
             await Poll($"H1 v1 evidence (transfer proposal={seen}, peers={peers.Count}, stalled seats={stalled}/{survivors.Length})");
         }
+        // The P2P observer and dBFT plugin run on different actors. Start
+        // collecting before the plugin starts, then require its own request
+        // and re-verification from the same sender in ObservePlugin and Verify.
+        lock (gate) collectReplies = true;
         Console.WriteLine($"Each Rust seat observed {quorum - 1}/{quorum} preparations, {quorum - 1} CVs for v2 > F={seats - quorum}, 0 commits. Starting C# index 1");
 
         async Task Poll(string evidence, int ms = 250)
@@ -184,7 +190,7 @@ internal sealed class Rejoin(int seats)
         {
             if (!cleanReplies.Contains(recoveredBy) || commitView < 2 ||
                 blocks[0].PrimaryIndex != (1 + seats - commitView % seats) % seats)
-                throw new InvalidDataException($"Missing Rust to C# recovery proof at H1 (sender {recoveredBy}, Commit v{commitView})");
+                throw new InvalidDataException($"Missing Rust to C# recovery proof at H1 (sender {recoveredBy}, clean replies [{string.Join(',', cleanReplies.Order())}], Commit v{commitView}, primary {blocks[0].PrimaryIndex})");
             if (blocks[0].Transactions.Length != 1 || blocks[0].Transactions[0].Hash != payment ||
                 blocks.Skip(1).Any(b => b.Transactions.Length != 0))
                 throw new InvalidDataException("Expected exactly one nonempty block containing the original H1 transfer");
