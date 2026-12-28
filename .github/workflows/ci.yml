@@ -278,6 +278,10 @@ jobs:
         python -B -m unittest scripts.test_agent_monitor scripts.test_agent_consensus scripts.test_agent_receipt scripts.test_agent_scan scripts.test_agent_outbox scripts.test_agent_council
         python -B -m unittest scripts.tests.test_rolling_upgrade scripts.tests.test_docker_entrypoint
         python -B scripts/test_release_workflow.py
+    - name: Test offline snapshot verification and import benchmark contracts
+      run: |
+        python -B -m unittest discover -s zkvm/sp1/tests -p test_verify_ncsp.py
+        python -B -m unittest scripts.tests.test_bench_ncsp_import
     - name: Test service templates, private test selection and offline recovery
       run: |
         command -v pwsh
