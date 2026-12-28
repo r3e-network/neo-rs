@@ -219,6 +219,9 @@ json_list() {
   printf '%s' "${rest//\"/}"
 }
 
+# Measure elapsed time locally. The server's Unix timestamp below identifies
+# the job and may come from a host with a different clock.
+copy_started=$SECONDS
 reply="$(api POST /api/backup/start "{\"target\":\"$(json_escape "$node_target")\"}")"
 split_reply "$reply"
 response="$BODY"
@@ -248,7 +251,7 @@ while :; do
   state="$(json_field "$status" state)" || die "unexpected status reply: $status"
   case "$state" in
     running)
-      echo "  copying for $((SECONDS - started))s ..."
+      echo "  copying for $((SECONDS - copy_started))s ..."
       ;;
     done)
       stores="$(json_list "$status" stores)" || stores="?"

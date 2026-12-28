@@ -1,6 +1,7 @@
-"""Exercise restore planning with synthetic store files and local advisory locks."""
+"""Exercise online backup polling and offline restore planning with local fixtures."""
 
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +16,70 @@ LINUX_FLOCK = sys.platform.startswith("linux") and shutil.which("flock")
 SCRIPT = Path(__file__).resolve().parents[1] / "restore-backup.sh"
 WATERMARK = "consensus-watermark-00000007.jsonl"
 LEASE = b"neo-rs journal lease v1\n"
+
+
+@unittest.skipUnless(os.name == "posix" and BASH, "requires POSIX Bash")
+class OnlineBackupTests(unittest.TestCase):
+    def poll(self, *states):
+        # The node's Unix timestamp identifies a job, independently of the
+        # client's local elapsed time. No real console, token or sleep is used.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = {"target": "/snapshots/example", "started_at_unix": 1750000000}
+            replies = [{"ok": True, **job}, *({**job, **state} for state in states)]
+            for index, body in enumerate(replies):
+                (root / str(index)).write_text(json.dumps(body), encoding="utf8")
+            (root / "poll").write_text("0\n")
+            curl = root / "curl"
+            curl.write_text(f"#!{BASH}\n" + r'''
+set -eu
+read -r header
+[[ "$header" == "Authorization: Bearer test" ]]
+index=$(<poll)
+if ((index == 0)); then
+    [[ ${!#} == */api/backup/start ]]
+else
+    [[ ${!#} == */api/backup ]]
+fi
+[[ -e "$index" ]]
+printf '%s\n200' "$(<"$index")"
+echo "$((index+1))" >poll
+''')
+            curl.chmod(0o700)
+            pause = root / "sleep"
+            pause.write_text('#!/bin/sh\ntest "$1" = 1\n')
+            pause.chmod(0o700)
+            result = subprocess.run(
+                [BASH, SCRIPT.with_name("backup-rocksdb.sh"), "--target", "copy", "--poll", "1"],
+                cwd=root, text=True, capture_output=True, timeout=10,
+                env={"PATH": tmp, "NEO_ADMIN_TOKEN": "test"},
+            )
+            self.assertEqual(int((root / "poll").read_text()), len(replies), result.stderr)
+            return result
+
+    def test_immediate_and_delayed_completion(self):
+        done = {"state": "done", "stores": ["live"], "block_height_at_start": 3,
+                "block_height_at_end": 5}
+        for count in (0, 2):
+            with self.subTest(polls=count):
+                result = self.poll(*([{"state": "running"}] * count), done)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count("copying for "), count)
+                self.assertNotIn("copying for -", result.stdout)
+                self.assertIn("backup complete:", result.stdout)
+                self.assertIn("height 3 when the copy started, 5 when it ended", result.stdout)
+
+    def test_running_copy_must_finish_as_the_same_job(self):
+        for final, reason in (
+            ({"state": "done", "started_at_unix": 1750000001}, "no longer identifies"),
+            ({"state": "done", "target": "/snapshots/other"}, "no longer identifies"),
+            ({"state": "failed", "error": "copy interrupted"}, "copy interrupted"),
+        ):
+            with self.subTest(final=final):
+                result = self.poll({"state": "running"}, final)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertNotIn("backup complete:", result.stdout)
 
 
 @unittest.skipUnless(os.name == "posix" and BASH, "requires POSIX Bash")
