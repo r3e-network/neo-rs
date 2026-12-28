@@ -48,21 +48,26 @@ pub(super) async fn consensus(
     reject(check, "requires --wallet").await?;
     ensure!(!storage.try_exists()?);
 
-    let stage = |pin: &str, policy_path: &Path| {
+    let stage = |pin: &str, policy_path: Option<&Path>| {
         let mut cmd = isolated_command();
         cmd.current_dir(&dir)
             .args(["ncsp", "stage", "--package"])
             .arg(package)
             .args(["--role", "consensus", "--config", "node.toml", "--storage"])
             .arg(&storage)
-            .args([
-                "--ncsp-package-sha256",
-                pin,
+            .args(["--ncsp-package-sha256", pin]);
+        if let Some(policy_path) = policy_path {
+            cmd.args([
                 "--trusted-state-root",
                 &format!("{}:{}", history.height, history.state_root),
                 "--ncsp-policy",
             ])
             .arg(policy_path);
+        } else {
+            // A stale pin for another node in the same terminal is not part
+            // of this explicitly selected, witnessed receiver profile.
+            cmd.env("NEO_TRUSTED_STATE_ROOT", format!("0:0x{}", "ab".repeat(32)));
+        }
         set_reference(&mut cmd, net, public);
         cmd
     };
@@ -79,7 +84,7 @@ pub(super) async fn consensus(
     let bad_policy = net.root.path().join("wrong-package-policy.json");
     fs::write(&bad_policy, serde_json::to_vec(&mismatch)?)?;
     reject(
-        stage(&wrong, &bad_policy),
+        stage(&wrong, Some(&bad_policy)),
         "package SHA-256 does not match the required file",
     )
     .await?;
@@ -93,14 +98,15 @@ pub(super) async fn consensus(
     fs::create_dir(&storage)?;
     let owner = fs::File::create_new(storage.join(".neo-rs-writer.lock"))?;
     owner.try_lock()?;
-    reject(stage(pin, policy), "database is already in use").await?;
+    reject(stage(pin, None), "database is already in use").await?;
+    reject(stage(pin, Some(policy)), "database is already in use").await?;
     ensure!(
         !storage.join("mdbx.dat").exists(),
         "busy database was initialized"
     );
     drop(owner);
 
-    let bytes = maintenance(stage(pin, policy), "keyless consensus staging").await?;
+    let bytes = maintenance(stage(pin, Some(policy)), "keyless consensus staging").await?;
     assert_eq!(std::str::from_utf8(&bytes)?.lines().count(), 1);
     let result: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(result["schema"], "neo-rs.ncsp.stage.v1");
@@ -113,7 +119,7 @@ pub(super) async fn consensus(
     assert_eq!(result["history"], installed);
     check_policy_history(&installed, history, report);
 
-    reject(stage(pin, policy), "requires an empty primary store").await?;
+    reject(stage(pin, Some(policy)), "requires an empty primary store").await?;
     assert_eq!(installed_history(&storage, net.magic)?, installed);
     assert_eq!(fs::read(dir.join("node.toml"))?, profile);
     for name in ["data", "identity.json", "identity.password", "wallet.json"] {

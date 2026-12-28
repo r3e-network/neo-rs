@@ -5,6 +5,7 @@ use crate::sync::ncsp::{
     external_roots::{ExternalTipAnchor, fetch_matching_anchors, fetch_policy_anchors},
     format::EpochRootAnchor,
     history::flush_indexes,
+    resolve_trusted_state_root,
     state_snapshot::{
         bootstrap::{prepare_import, rollback_incomplete_ncsp_import},
         live_state::{collect_state_entries, compute_state_root},
@@ -58,10 +59,19 @@ pub(in crate::sync) fn import_with_key(
     let started = Instant::now();
     require_empty_ledger(system)?;
     let target = Stores::attached(system)?;
-    let checked =
-        CheckedImport::verify(system.settings(), path, key, catalog_tip, settings, |h| {
-            target.check_destination(h, system.genesis_block().hash())
-        })?;
+    let trusted_root = match settings.trusted_state_root.as_deref() {
+        Some(root) => resolve_trusted_state_root(None, Some(root))?,
+        None => trusted_state_root_from_env()?,
+    };
+    let checked = CheckedImport::verify(
+        system.settings(),
+        path,
+        key,
+        catalog_tip,
+        settings,
+        trusted_root,
+        |h| target.check_destination(h, system.genesis_block().hash()),
+    )?;
     let (history, tip_witness_verified) = checked.apply(system, &target)?;
     let elapsed_secs = started.elapsed().as_secs_f64();
     tracing::info!(target: "neo::ncsp", height = history.height, ?history, elapsed_secs,
@@ -104,6 +114,9 @@ impl CheckedImport {
             operator_key()?.as_ref(),
             None,
             &config.fast_sync,
+            // Only explicit stage arguments and the receiver TOML select a
+            // target. The running node may have an unrelated environment pin.
+            resolve_trusted_state_root(None, config.fast_sync.trusted_state_root.as_deref())?,
             |h| required.check(h),
         )
     }
@@ -129,6 +142,7 @@ impl CheckedImport {
         key: &[u8; ML_DSA_65_PUBLIC_KEY_LEN],
         catalog_tip: Option<u32>,
         settings: &FastSyncSection,
+        trusted_root: Option<(u32, UInt256)>,
         check_target: impl FnOnce(&SnapshotHistory) -> Result<()>,
     ) -> Result<Self> {
         settings.validate_package_pin()?;
@@ -154,11 +168,7 @@ impl CheckedImport {
         )?;
         let hash = h.block_hash.parse()?;
         let root_hash = h.state_root.parse()?;
-        let anchor = match settings.trusted_state_root.as_deref() {
-            Some(root) => crate::sync::ncsp::resolve_trusted_state_root(None, Some(root))?,
-            None => trusted_state_root_from_env()?,
-        };
-        if let Some(anchor) = anchor {
+        if let Some(anchor) = trusted_root {
             ensure!(
                 anchor == (h.height, root_hash),
                 "indexed NCSP tip does not match the trusted state root"
