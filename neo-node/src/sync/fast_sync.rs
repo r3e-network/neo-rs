@@ -193,8 +193,8 @@ fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn catalog_package_file_name(package: &NgdPackage) -> String {
-    let lower_path = package.path.to_ascii_lowercase();
+fn catalog_package_file_name(package: &NgdPackage, url: &reqwest::Url) -> String {
+    let lower_path = url.path().to_ascii_lowercase();
     let ext = if lower_path.ends_with(".ncsp") {
         "ncsp"
     } else if lower_path.ends_with(".acc") {
@@ -427,6 +427,25 @@ fn catalog_layout(
     }
 }
 
+/// A marked import may have committed part of the tail. Retry from the snapshot.
+fn bootstrap_height(system: &NeoSystem) -> u32 {
+    if crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
+        0
+    } else {
+        system.current_block_index()
+    }
+}
+
+fn require_fresh_ncsp_destination(local_height: u32) -> Result<()> {
+    if local_height > 0 {
+        bail!(
+            "fast sync: refusing to overwrite existing chain at height {local_height} with an NCSP snapshot; \
+             use --no-fast-sync to continue over P2P or choose a fresh --storage directory"
+        );
+    }
+    Ok(())
+}
+
 /// Rejects fast-sync bootstrap of a full-chain `.ncsp` package (`start == 0`)
 /// when the local store already has blocks above genesis, preventing accidental
 /// store wipes of a lagging chain.
@@ -435,14 +454,8 @@ fn ensure_ncsp_bootstrap_allowed_for_height(
     package_start: u32,
     local_height: u32,
 ) -> Result<()> {
-    if local_height > 0
-        && package_start == 0
-        && package_path.to_ascii_lowercase().ends_with(".ncsp")
-    {
-        bail!(
-            "fast sync: refusing to overwrite existing chain at height {local_height} with full NCSP snapshot '{package_path}'; \
-             use a fresh --storage directory or remove existing chain data first"
-        );
+    if package_start == 0 && package_path.to_ascii_lowercase().ends_with(".ncsp") {
+        require_fresh_ncsp_destination(local_height)?;
     }
     Ok(())
 }
@@ -463,8 +476,6 @@ pub(crate) async fn run_ngd_fast_sync(
     let target = resolve_download_target(settings, network)?;
     let opts = DownloadOptions::from_connections(settings.connections);
     let cache_dir = PathBuf::from(&settings.cache_dir);
-    fs::create_dir_all(&cache_dir)
-        .with_context(|| format!("fast sync: failed to create {}", cache_dir.display()))?;
 
     let (download_url, package_path, expected_md5, layout) = match target {
         DownloadTarget::Catalog { catalog_url } => {
@@ -476,12 +487,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 .network(network_key)
                 .with_context(|| format!("fast sync: catalog has no '{network_key}' packages"))?;
 
-            let incomplete_ncsp = crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
-            let local_height = if incomplete_ncsp {
-                0
-            } else {
-                system.current_block_index()
-            };
+            let local_height = bootstrap_height(system);
             let tip = packages.tip();
             if local_height >= tip {
                 info!(
@@ -499,8 +505,8 @@ pub(crate) async fn run_ngd_fast_sync(
                      (catalog tip {tip})"
                 );
             };
-            validate_http_url(&package.path, "fast sync catalog package")?;
-            ensure_ncsp_bootstrap_allowed_for_height(&package.path, package.start, local_height)?;
+            let url = validate_http_url(&package.path, "fast sync catalog package")?;
+            ensure_ncsp_bootstrap_allowed_for_height(url.path(), package.start, local_height)?;
             info!(
                 target: "neo::fast_sync",
                 catalog = %catalog_url,
@@ -511,7 +517,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 connections = opts.connections,
                 "fast sync: selected data package from catalog"
             );
-            let dest = cache_dir.join(catalog_package_file_name(package));
+            let dest = cache_dir.join(catalog_package_file_name(package, &url));
             (
                 package.path.clone(),
                 dest,
@@ -524,6 +530,10 @@ pub(crate) async fn run_ngd_fast_sync(
             expected_md5,
             file_name,
         } => {
+            // The cache name uses only the parsed URL path for its extension.
+            if file_name.ends_with(".ncsp") {
+                require_fresh_ncsp_destination(bootstrap_height(system))?;
+            }
             info!(
                 target: "neo::fast_sync",
                 url = %url,
@@ -536,6 +546,8 @@ pub(crate) async fn run_ngd_fast_sync(
         }
     };
 
+    fs::create_dir_all(&cache_dir)
+        .with_context(|| format!("fast sync: failed to create {}", cache_dir.display()))?;
     download_package_with_options(&download_url, &package_path, expected_md5.as_deref(), opts)
         .await?;
 
@@ -561,14 +573,8 @@ pub(crate) async fn run_ngd_fast_sync(
                 layout.version()
             );
         }
-        let incomplete_ncsp = crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
-        if system.current_block_index() > 0 && !incomplete_ncsp {
-            bail!(
-                "fast sync: refusing to wipe existing chain at height {} for NCSP v3 import; \
-                 use a fresh --storage directory or remove existing chain data first",
-                system.current_block_index()
-            );
-        }
+        // An extensionless URL can also deliver an NCSP. Recheck the live store.
+        require_fresh_ncsp_destination(bootstrap_height(system))?;
         let require_pqc_sig = layout == ImportLayout::Mainnet15929943
             || fast_sync_requires_ncsp_pqc_sig(version, env_pqc_pin, cfg!(test));
         if !require_pqc_sig && expected_md5.is_some() {

@@ -513,7 +513,7 @@ fn ngd_package_is_usable_rejects_non_hex_or_path_traversal_md5() {
     };
     assert!(ncsp_pkg.is_usable());
     assert_eq!(
-        super::catalog_package_file_name(&ncsp_pkg),
+        super::catalog_package_file_name(&ncsp_pkg, &reqwest::Url::parse(&ncsp_pkg.path).unwrap()),
         format!("{}.ncsp", "a".repeat(64))
     );
 }
@@ -1054,4 +1054,148 @@ async fn fast_sync_client_follows_redirect_to_allowed_loopback_in_tests() {
         .expect("allowed redirect should succeed under test policy");
     assert!(response.status().is_success());
     assert_eq!(response.bytes().await.expect("body"), body);
+}
+
+fn direct_ncsp_source(
+    version: u8,
+    requests: usize,
+    dir: &Path,
+) -> (TestHttpServer, FastSyncSection) {
+    // A digest-checked header is sufficient to exercise download and layout checks.
+    let mut header = vec![0; 20];
+    header[..4].copy_from_slice(b"NCSP");
+    header[4] = version;
+    let md5 = md5_hex(&header);
+    let server = TestHttpServer::serve(Arc::new(header), requests);
+    let settings = FastSyncSection {
+        url: Some(format!("{}/tip.NcSp?download=1#latest", server.url)),
+        md5: Some(md5),
+        connections: 1,
+        cache_dir: dir.to_str().unwrap().into(),
+        ..Default::default()
+    };
+    (server, settings)
+}
+
+fn persist_first_block(system: &neo_system::NeoSystem) {
+    let genesis = system.genesis_block();
+    let mut block = neo_protocol::payloads::Block::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(genesis.hash());
+    block
+        .header
+        .set_timestamp(genesis.header.timestamp() + 15_000);
+    block
+        .header
+        .set_next_consensus(*genesis.header.next_consensus());
+    block.rebuild_merkle_root();
+    system.persist_block(block).unwrap();
+    assert_eq!(system.current_block_index(), 1);
+}
+
+fn mark_interrupted_ncsp(system: &neo_system::NeoSystem) {
+    use neo_storage::{StorageItem, StorageKey, persistence::StoreCache};
+
+    // Reproduce the durable in-progress marker from ncsp/state_snapshot/bootstrap.rs.
+    let mut cache = StoreCache::new_from_store(system.store(), false);
+    cache.update(
+        StorageKey::create(i32::MIN, 0xfd),
+        StorageItem::from_bytes(vec![1]),
+    );
+    cache.try_commit().unwrap();
+    drop(cache);
+    assert!(crate::sync::ncsp::has_incomplete_ncsp_import(
+        &system.store()
+    ));
+}
+
+async fn expect_bootstrap_error(
+    system: &Arc<neo_system::NeoSystem>,
+    settings: &FastSyncSection,
+    expected: &str,
+) {
+    let error = super::run_ngd_fast_sync(system, settings, TESTNET_MAGIC, None, false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(expected), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_ncsp_refuses_existing_chain_before_cache_or_download() {
+    let system =
+        neo_system::NeoSystem::new(neo_protocol::ProtocolSettings::testnet(), None, None).unwrap();
+    persist_first_block(&system);
+    let ledger = neo_execution::LedgerContract::new();
+    let tip = ledger.current_hash(&system.store_cache()).unwrap();
+    let dir = TempDir::new().unwrap();
+    let cache = dir.path().join("bootstrap");
+    let (server, mut settings) = direct_ncsp_source(3, 1, &cache);
+    expect_bootstrap_error(&system, &settings, "existing chain at height 1").await;
+    assert_eq!(server.request_count.load(Ordering::Relaxed), 0);
+    assert!(!cache.exists());
+
+    // The query alone cannot identify a snapshot. Detect NCSP bytes after GET.
+    settings.url = Some(format!("{}/download?name=tip.ncsp", server.url));
+    expect_bootstrap_error(&system, &settings, "existing chain at height 1").await;
+    assert_eq!(server.request_count.load(Ordering::Relaxed), 1);
+    assert_eq!(system.current_block_index(), 1);
+    assert_eq!(ledger.current_hash(&system.store_cache()).unwrap(), tip);
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_ncsp_downloads_at_genesis_and_during_interrupted_import() {
+    let system =
+        neo_system::NeoSystem::new(neo_protocol::ProtocolSettings::testnet(), None, None).unwrap();
+    system.persist_genesis_if_absent().unwrap();
+    let dir = TempDir::new().unwrap();
+    // An unsupported version stops both downloads before signature or anchor lookup.
+    let (server, mut settings) = direct_ncsp_source(2, 2, &dir.path().join("fresh"));
+    expect_bootstrap_error(&system, &settings, "unsupported NCSP version 2").await;
+    assert_eq!(server.request_count.load(Ordering::Relaxed), 1);
+    assert_eq!(system.current_block_index(), 0);
+
+    persist_first_block(&system);
+    mark_interrupted_ncsp(&system);
+    settings.cache_dir = dir.path().join("retry").to_str().unwrap().into();
+    expect_bootstrap_error(&system, &settings, "unsupported NCSP version 2").await;
+    assert_eq!(server.request_count.load(Ordering::Relaxed), 2);
+    assert_eq!(system.current_block_index(), 1);
+    assert!(crate::sync::ncsp::has_incomplete_ncsp_import(
+        &system.store()
+    ));
+    system.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_ncsp_checks_the_package_path_and_allows_interrupted_recovery() {
+    let system =
+        neo_system::NeoSystem::new(neo_protocol::ProtocolSettings::testnet(), None, None).unwrap();
+    persist_first_block(&system);
+    let dir = TempDir::new().unwrap();
+    let cache = dir.path().join("bootstrap");
+    let (package, mut settings) = direct_ncsp_source(2, 1, &cache);
+    let digest = settings.md5.take().unwrap();
+    let catalog = serde_json::json!({
+        "n3testnet": { "full": {
+            "path": settings.url.take().unwrap(), "md5": digest, "start": 0, "end": 2
+        }}
+    });
+    let index = TestHttpServer::serve(Arc::new(serde_json::to_vec(&catalog).unwrap()), 2);
+    settings.url = Some(format!("{}/config.json?name=tip.ncsp", index.url));
+
+    expect_bootstrap_error(&system, &settings, "existing chain at height 1").await;
+    assert_eq!(index.request_count.load(Ordering::Relaxed), 1);
+    assert_eq!(package.request_count.load(Ordering::Relaxed), 0);
+    assert!(!cache.exists());
+
+    mark_interrupted_ncsp(&system);
+    expect_bootstrap_error(&system, &settings, "unsupported NCSP version 2").await;
+    assert_eq!(index.request_count.load(Ordering::Relaxed), 2);
+    assert_eq!(package.request_count.load(Ordering::Relaxed), 1);
+    assert!(cache.join(format!("{digest}.ncsp")).is_file());
+    assert!(crate::sync::ncsp::has_incomplete_ncsp_import(
+        &system.store()
+    ));
+    system.shutdown().await.unwrap();
 }
