@@ -38,7 +38,7 @@ fn read_frames(mut reader: impl Read, frames: SyncSender<(u8, u8, Vec<u8>)>) -> 
 }
 
 /// Call after manifest and trust checks. Only the reader crosses a thread boundary.
-pub(super) fn for_each_frame<R: Read + Send>(
+pub(in crate::sync::ncsp) fn for_each_frame<R: Read + Send>(
     reader: R,
     mut visit: impl FnMut(u8, u8, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
@@ -47,7 +47,7 @@ pub(super) fn for_each_frame<R: Read + Send>(
         // producer can prepare one frame, with the existing compressed and raw caps.
         let (tx, rx) = sync_channel(0);
         let producer = thread::Builder::new()
-            .name("ncsp-v3-reader".into())
+            .name("ncsp-reader".into())
             .spawn_scoped(scope, move || read_frames(reader, tx))
             .context("start NCSP v3 frame reader")?;
 

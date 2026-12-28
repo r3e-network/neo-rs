@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) async fn initialize_chain_and_run_maintenance(
     cli: &NodeCli,
+    trust_indexes: bool,
     role_for_index_check: Option<NodeRole>,
     system: &Arc<NeoSystem>,
     storage_path: Option<&str>,
@@ -113,44 +114,27 @@ pub(super) async fn initialize_chain_and_run_maintenance(
         return Ok(true);
     }
 
-    if let Some(import_path) = cli.import_ncsp.as_ref() {
-        let summary = crate::sync::ncsp::import_ncsp_file(system, import_path)
-            .context("failed to verify and import NCSP v3 package")?;
-        info!(
-            target: "neo",
-            start_height = summary.start_height,
-            final_height = summary.final_height,
-            traceable_window_start = summary.traceable_window_start,
-            traceable_empty_blocks_folded = summary.traceable_empty_blocks_folded,
-            traceable_tx_blocks = summary.traceable_tx_blocks,
-            epoch_roots_verified = summary.epoch_roots_verified,
-            tip_witness_verified = summary.tip_witness_verified,
-            elapsed_secs = format_args!("{:.2}", summary.elapsed_secs),
-            "NCSP v3 import completed"
-        );
-        if cli.import_only {
+    if let Some(import_path) = cli.import_ncsp.as_ref().or(cli.import_acc.as_ref()) {
+        // Even if an auto-detected file changed after preflight, a trusted
+        // import must go through NCSP verification and never the ACC importer.
+        if cli.import_ncsp.is_some()
+            || trust_indexes
+            || crate::sync::ncsp::is_ncsp_file(import_path)?
+        {
+            let summary = crate::sync::ncsp::import_local(system, import_path, trust_indexes)
+                .context("failed to verify and import NCSP package")?;
             info!(
                 target: "neo",
-                "NCSP v3 import completed and --import-only is set; shutting down"
-            );
-            shut_down(Arc::clone(system), "after NCSP v3 import").await?;
-            return Ok(true);
-        }
-    }
-
-    if let Some(import_path) = cli.import_acc.as_ref() {
-        if crate::sync::ncsp::is_ncsp_file(import_path)? {
-            let summary = crate::sync::ncsp::import_ncsp_file(system, import_path)
-                .context("failed to verify and import NCSP v3 package")?;
-            info!(
-                target: "neo",
+                via_import_acc = cli.import_acc.is_some(),
+                start_height = summary.start_height,
                 final_height = summary.final_height,
+                traceable_window_start = summary.traceable_window_start,
                 traceable_empty_blocks_folded = summary.traceable_empty_blocks_folded,
                 traceable_tx_blocks = summary.traceable_tx_blocks,
                 epoch_roots_verified = summary.epoch_roots_verified,
                 tip_witness_verified = summary.tip_witness_verified,
                 elapsed_secs = format_args!("{:.2}", summary.elapsed_secs),
-                "NCSP v3 import completed (auto-detected via --import-acc)"
+                "NCSP import completed"
             );
         } else {
             let summary =
@@ -192,7 +176,7 @@ pub(super) async fn run_pre_p2p_bootstrap_syncs(
         .context("NGD data-package fast sync failed")?;
         info!(
             target: "neo",
-            "fast sync bootstrap complete; joining the network for the tail sync"
+            "fast sync bootstrap complete"
         );
     }
 
@@ -204,7 +188,7 @@ pub(super) async fn run_pre_p2p_bootstrap_syncs(
                 .context("NeoFS archive sync failed")?;
             info!(
                 target: "neo",
-                "NeoFS archive bootstrap complete; joining the network for the tail sync"
+                "NeoFS archive bootstrap complete"
             );
         }
         #[cfg(not(feature = "neofs-sync"))]

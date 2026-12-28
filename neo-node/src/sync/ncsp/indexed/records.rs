@@ -1,0 +1,232 @@
+//! Strict logical store whitelist. A snapshot does not carry host files,
+//! signing or recovery records, in-progress flags, or asynchronous journals.
+
+use super::format::{Manifest, Section};
+use super::*;
+use crate::sync::ncsp::state_snapshot::constants::PREFIX_NCSP_IMPORT_IN_PROGRESS;
+use neo_execution::native::ledger_contract::{
+    PREFIX_BLOCK, PREFIX_BLOCK_HASH, PREFIX_CURRENT_BLOCK, PREFIX_LAST_HEADER_WITH_SCRIPT,
+    PREFIX_TRANSACTION,
+};
+use neo_execution::stateless::STATE_ROOT_STORAGE_ID;
+use neo_system::StateReadsService;
+use neo_system::state_service::record_schema;
+
+fn read_height(raw: &[u8]) -> Result<u32> {
+    Ok(u32::from_be_bytes(
+        raw.try_into().context("invalid stored height")?,
+    ))
+}
+
+fn id(key: &[u8]) -> Result<i32> {
+    Ok(i32::from_le_bytes(
+        *key.first_chunk().context("short primary store key")?,
+    ))
+}
+
+/// The path-based trie is derived anew on a pruned receiver. An archive
+/// receiver needs the complete hash-addressed node set from an archive.
+pub(super) fn trie_key(key: &[u8]) -> bool {
+    key.starts_with(&STATE_ROOT_STORAGE_ID.to_le_bytes()) && key.get(4) == Some(&0xf1)
+}
+
+pub(super) fn skip_export(key: &[u8], full: bool) -> bool {
+    (!full && trie_key(key)) || (key.len() == 5 && key == SnapshotHistory::key().to_array())
+}
+
+#[derive(Default)]
+pub(super) struct Audit {
+    blocks: u64,
+    block_indexes: u64,
+    receipts: u64,
+    tx_receipts: u64,
+    archive: archive::Coverage,
+}
+
+impl Audit {
+    pub(super) fn observe(
+        &mut self,
+        manifest: &Manifest,
+        section: Section,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            (1..=1024).contains(&key.len()),
+            "invalid indexed NCSP key length"
+        );
+        let h = &manifest.history;
+        match section {
+            Section::Chain => self.check_primary(h, key, value)?,
+            Section::Logs => {
+                ApplicationLogsService::verify_snapshot_record(key, value, h.height)
+                    .map_err(anyhow::Error::msg)?;
+                self.receipts +=
+                    u64::from(ApplicationLogsService::snapshot_block_hash(key).is_some());
+                self.tx_receipts +=
+                    u64::from(ApplicationLogsService::snapshot_transaction_hash(key).is_some());
+                if let Some((height, _)) = ApplicationLogsService::snapshot_anchor(key, value) {
+                    ensure!(
+                        h.compact_through.is_some_and(|cutoff| height <= cutoff),
+                        "unreported compact history in ApplicationLogs"
+                    );
+                }
+            }
+            Section::Tokens => TokensTrackerService::verify_snapshot_record(key, value, h.height)
+                .map_err(anyhow::Error::msg)?,
+            Section::Reads => StateReadsService::verify_snapshot_record(key, value, h.height)
+                .map_err(anyhow::Error::msg)?,
+        }
+        Ok(())
+    }
+
+    fn check_primary(&mut self, h: &SnapshotHistory, key: &[u8], value: &[u8]) -> Result<()> {
+        let tip = h.height;
+        match id(key)? {
+            -4 => {
+                let (&kind, suffix) = key[4..].split_first().context("empty Ledger key")?;
+                match kind {
+                    PREFIX_BLOCK if suffix.len() == 32 => self.blocks += 1,
+                    PREFIX_BLOCK_HASH if value.len() == 32 => {
+                        let index = read_height(suffix)?;
+                        ensure!(
+                            index == 0 || (h.ledger_from - 1..=tip).contains(&index),
+                            "ledger height {index} outside declared NCSP range"
+                        );
+                        self.block_indexes += 1;
+                    }
+                    PREFIX_TRANSACTION if matches!(suffix.len(), 32 | 52) => {
+                        if suffix.len() == 32 {
+                            if let Some(record) =
+                                LedgerContract::decode_transaction_confirmation(value)?
+                            {
+                                ensure!(record.block_index <= tip, "future NCSP transaction");
+                                if let Some(tx) = record.state {
+                                    ensure!(
+                                        tx.try_transaction_hash()?.as_ref() == suffix,
+                                        "NCSP transaction key mismatch"
+                                    );
+                                } else {
+                                    ensure!(
+                                        record.block_index < h.ledger_from
+                                            && h.compact_through.is_some(),
+                                        "missing transaction body within indexed NCSP history"
+                                    );
+                                }
+                            }
+                        } else {
+                            ensure!(
+                                crate::sync::ncsp::state_snapshot::ledger_records::stub_height(
+                                    value
+                                )? <= tip,
+                                "future conflict stub"
+                            );
+                        }
+                    }
+                    PREFIX_CURRENT_BLOCK | PREFIX_LAST_HEADER_WITH_SCRIPT if suffix.is_empty() => {}
+                    _ => bail!("unexpected ledger key in indexed NCSP"),
+                }
+            }
+            STATE_ROOT_STORAGE_ID => {
+                let (&kind, suffix) = key[4..].split_first().context("empty StateService key")?;
+                match kind {
+                    0xf0 | 0xf4 => {
+                        let height = read_height(suffix)?;
+                        ensure!(height <= tip, "state record beyond indexed NCSP tip");
+                        let state = record_schema::decode_state_root_record(height, value)
+                            .context("malformed indexed state root")?;
+                        if height == tip {
+                            ensure!(
+                                state.root_hash.to_string() == h.state_root,
+                                "indexed tip root mismatch"
+                            );
+                        }
+                        if kind == 0xf0 {
+                            self.archive.roots += 1;
+                        } else {
+                            ensure!(
+                                state.witness.is_some(),
+                                "signed state record lacks a witness"
+                            );
+                            self.archive.signed += 1;
+                        }
+                    }
+                    0xf1 if h.full_state
+                        && suffix.len() == 33
+                        && suffix[0] == neo_mpt::NODE_KEY_PREFIX =>
+                    {
+                        self.archive.nodes += 1;
+                    }
+                    0xf2 | 0xf3 if suffix.is_empty() => {
+                        let cursor =
+                            record_schema::decode_cursor(value).context("invalid state cursor")?;
+                        ensure!(
+                            cursor <= tip && (kind != 0xf2 || cursor == tip),
+                            "stale NCSP state cursor"
+                        );
+                    }
+                    0xf6 if suffix.len() == 32 => {
+                        ensure!(read_height(value)? <= tip, "invalid root height");
+                    }
+                    neo_execution::ledger::PREFIX_TRACEABLE_LEDGER_FLOOR if suffix.is_empty() => {
+                        ensure!(
+                            read_height(value)? == h.ledger_from,
+                            "invalid NCSP ledger floor"
+                        );
+                    }
+                    PREFIX_NCSP_IMPORT_IN_PROGRESS => {
+                        bail!("cannot copy an unfinished NCSP restore")
+                    }
+                    _ => bail!("unknown or uncommitted StateService key {kind:#x} in indexed NCSP"),
+                }
+            }
+            _ => {
+                ensure!(
+                    key.len() <= 4 + neo_primitives::constants::MAX_STORAGE_KEY_SIZE,
+                    "indexed contract key exceeds the storage limit"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        self,
+        history: &mut SnapshotHistory,
+        archive: Option<&dyn neo_storage::persistence::StoreSnapshot>,
+    ) -> Result<()> {
+        let expected = u64::from(history.height - history.ledger_from) + 2;
+        // The clipped v3 ledger also has one hash-only predecessor.
+        // It authenticates the link into the first retained header.
+        let expected_indexes = expected + u64::from(history.ledger_from > 1);
+        ensure!(
+            self.blocks == expected && self.block_indexes == expected_indexes,
+            "indexed ledger is not complete for the specified window"
+        );
+        ensure!(
+            self.archive.roots > 0,
+            "indexed NCSP needs durable StateService records"
+        );
+        if history.full_state {
+            // Unique ordered u32 height keys, all <= tip. A complete set
+            // must include every height from genesis through the tip.
+            ensure!(
+                self.archive.roots == u64::from(history.height) + 1,
+                "missing historical archive StateRoot"
+            );
+            ensure!(
+                self.archive.nodes != 0,
+                "indexed NCSP has no archive trie nodes"
+            );
+            if let Some(view) = archive {
+                self.archive.verify(view)?;
+            }
+        }
+        if let Some(logs) = history.application_logs.as_mut() {
+            ensure!(self.receipts > 0, "indexed NCSP has no block logs");
+            logs.block_logs = Some(self.receipts);
+            logs.transaction_logs = Some(self.tx_receipts);
+        }
+        Ok(())
+    }
+}

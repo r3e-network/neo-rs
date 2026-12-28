@@ -30,6 +30,8 @@ pub(super) fn open_read_only_store(
 
 pub(super) fn handle_early_cli_checks(
     cli: &NodeCli,
+    #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
+    node_config: &NodeConfig,
     backend_name: Option<&str>,
     storage_path: Option<&str>,
     read_only_storage: bool,
@@ -437,6 +439,17 @@ pub(super) fn handle_early_cli_checks(
                 );
             };
             let store = open_read_only_store(path)?;
+            if cli.export_ncsp_indexes {
+                crate::sync::ncsp::indexed::export(
+                    node_config,
+                    protocol_settings,
+                    store,
+                    out_path,
+                    cli.export_ncsp_zstd_level,
+                    open_read_only_store,
+                )?;
+                return Ok(true);
+            }
             let (start, end) = if let Some(range_str) = cli.export_ncsp_range.as_deref() {
                 let (start_s, end_s) = range_str.split_once("..=").ok_or_else(|| {
                     anyhow::anyhow!(

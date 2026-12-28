@@ -464,6 +464,29 @@ fn restore_cutoff_witness(blocks: &mut [(Block, Vec<u8>)], verified: Witness) {
         .set_verification_script(script);
 }
 
+pub(in crate::sync::ncsp) fn prepare_import(
+    system: &Arc<NeoSystem>,
+    replace_indexes: bool,
+) -> Result<()> {
+    if let Some(handlers) = system.state_commit_handlers()
+        && handlers.is_async_pipeline_enabled()
+    {
+        handlers
+            .shutdown_async_pipeline(PIPELINE_SHUTDOWN)
+            .map_err(|e| anyhow::anyhow!("stop async state-root pipeline: {e}"))?;
+    }
+    let store = system.store();
+    let interrupted = has_incomplete_ncsp_import(&store);
+    if system.current_block_index() > 0 && !interrupted {
+        bail!("NCSP refuses to overwrite a non-empty chain");
+    }
+    mark_ncsp_import_in_progress(&store)?;
+    if interrupted || replace_indexes {
+        reset_import_indexes(system)?;
+    }
+    wipe_store_preserving_sentinel(&store)
+}
+
 pub(in crate::sync::ncsp) fn apply_cutoff_import(
     system: &Arc<NeoSystem>,
     settings: &ProtocolSettings,
@@ -485,24 +508,8 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
     )?;
     restore_cutoff_witness(anchor_blocks, verified_witness);
     crate::sync::ncsp::finish_stage(&mut stage, "preflight");
-
-    if let Some(handlers) = system.state_commit_handlers()
-        && handlers.is_async_pipeline_enabled()
-    {
-        handlers
-            .shutdown_async_pipeline(PIPELINE_SHUTDOWN)
-            .map_err(|e| anyhow::anyhow!("stop async state-root pipeline: {e}"))?;
-    }
-
+    prepare_import(system, false)?;
     let store = system.store();
-    // Persist the crash-recovery sentinel before mutating the store; `import_ncsp_v3`
-    // clears it only after Phase 4 cryptographic verification and durable flush succeed.
-    let interrupted = has_incomplete_ncsp_import(&store);
-    mark_ncsp_import_in_progress(&store)?;
-    if interrupted {
-        reset_import_indexes(system)?;
-    }
-    wipe_store_preserving_sentinel(&store)?;
     crate::sync::ncsp::finish_stage(&mut stage, "prepare_store");
     write_state_entries(&store, state_entries)?;
     crate::sync::ncsp::finish_stage(&mut stage, "write_state");

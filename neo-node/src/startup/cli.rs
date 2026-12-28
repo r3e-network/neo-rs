@@ -154,6 +154,53 @@ pub(super) fn local_ncsp_import(cli: &NodeCli, work_dir: &Path) -> bool {
         })
 }
 
+/// A trusted index import must not silently take the ACC/NeoFS archive path.
+/// The importer verifies the actual version and operator signature.
+pub(super) fn validate_indexed_bootstrap(
+    cli: &NodeCli,
+    config: &NodeConfig,
+    work_dir: &Path,
+) -> Result<()> {
+    if !config.fast_sync.trust_indexes {
+        return Ok(());
+    }
+    if cli.import_ncsp.is_none() && cli.import_acc.is_none() {
+        if cli.neofs_sync || config.neofs_sync.enabled {
+            anyhow::bail!("trusted NCSP indexes cannot be imported from a NeoFS block archive");
+        }
+        // Preserve a dormant TOML policy when downloads are disabled. A local
+        // package still requires its configured indexes with --no-fast-sync.
+        if !config.fast_sync.auto && !explicit_fast_sync(cli, config) {
+            if cli.trust_ncsp_indexes {
+                anyhow::bail!("--trust-ncsp-indexes requires a local NCSP import or fast sync");
+            }
+            return Ok(());
+        }
+    }
+    // Index restoration uses the services actually attached to the system.
+    // A network mismatch would silently omit explicitly requested StateReads.
+    if let Some(reads) = config.state_reads.as_ref().filter(|s| s.enabled) {
+        if reads.persist == Some(false) {
+            anyhow::bail!(
+                "indexed NCSP requires state_reads.persist = true when StateReads is enabled"
+            );
+        }
+        if let Some(network) = reads.network
+            && network != config.protocol_settings().network
+        {
+            anyhow::bail!("state_reads.network must match the target network for indexed NCSP");
+        }
+    }
+    if let Some(path) = cli.import_acc.as_deref()
+        && !crate::sync::ncsp::is_ncsp_file(&work_dir.join(path))?
+    {
+        anyhow::bail!(
+            "trusted indexes require an operator-signed NCSP v4 package, not a regular .acc file"
+        );
+    }
+    Ok(())
+}
+
 /// A repeated launch cannot complete this bootstrap after its first success.
 /// Keep this distinct from transient storage or download errors.
 #[derive(Debug, thiserror::Error)]
@@ -162,12 +209,25 @@ pub(super) fn local_ncsp_import(cli: &NodeCli, work_dir: &Path) -> bool {
 )]
 pub(crate) struct FixedNcspBootstrap;
 
-pub(super) fn check_restartable_bootstrap(local_ncsp: bool, url: Option<&str>) -> Result<()> {
+pub(super) fn check_restartable_bootstrap(
+    local_ncsp: bool,
+    url: Option<&str>,
+    trust_indexes: bool,
+) -> Result<()> {
     if local_ncsp
         || url.is_some_and(|url| {
-            url.split(['?', '#'])
-                .next()
-                .is_some_and(|path| path.to_ascii_lowercase().ends_with(".ncsp"))
+            // Match fast_sync::resolve_download_target. Catalogs can skip an
+            // already imported tip. All other trusted URLs are fixed NCSP inputs.
+            let path = url::Url::parse(url).map_or_else(
+                |_| {
+                    url.split(['?', '#'])
+                        .next()
+                        .unwrap_or(url)
+                        .to_ascii_lowercase()
+                },
+                |parsed| parsed.path().to_ascii_lowercase(),
+            );
+            path.ends_with(".ncsp") || (trust_indexes && !path.ends_with(".json"))
         })
     {
         anyhow::bail!(FixedNcspBootstrap);
@@ -181,6 +241,7 @@ pub(crate) fn validate_service_bootstrap(
     config: &NodeConfig,
     work_dir: &Path,
 ) -> Result<()> {
+    validate_indexed_bootstrap(cli, config, work_dir)?;
     let url = explicit_fast_sync(cli, config).then(|| {
         crate::sync::fast_sync::effective_fast_sync_url(
             &config.fast_sync,
@@ -190,7 +251,11 @@ pub(crate) fn validate_service_bootstrap(
                 .unwrap_or(neo_primitives::constants::MAINNET_MAGIC),
         )
     });
-    check_restartable_bootstrap(local_ncsp_import(cli, work_dir), url)
+    check_restartable_bootstrap(
+        local_ncsp_import(cli, work_dir),
+        url,
+        config.fast_sync.trust_indexes,
+    )
 }
 
 pub(crate) fn resolve_role_paths(config: &mut NodeConfig) {
@@ -353,6 +418,7 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
             }
         }
     }
+    node_config.fast_sync.trust_indexes |= cli.trust_ncsp_indexes;
     if cli.fast_sync && !cli.no_fast_sync {
         node_config.fast_sync.enabled = true;
     }
@@ -493,6 +559,139 @@ mod tests {
         RpcServerUtilities, RpcServerWallet,
     };
     use std::collections::HashSet;
+
+    #[test]
+    fn indexed_ncsp_policy_rejects_acc_without_disabling_magic_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("chain.acc");
+        let mut cli = NodeCli::parse_from(["neo-node", "--import-acc", "chain.acc"]);
+        let mut config = NodeConfig::default();
+        apply_cli_overrides(&cli, &mut config);
+        assert!(!config.fast_sync.trust_indexes);
+        std::fs::write(&package, [0, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+        validate_indexed_bootstrap(&cli, &config, dir.path()).unwrap();
+        for flag in [false, true] {
+            cli.trust_ncsp_indexes = flag;
+            let mut config: NodeConfig =
+                toml::from_str(&format!("[fast_sync]\ntrust_indexes = {}", !flag)).unwrap();
+            apply_cli_overrides(&cli, &mut config);
+            assert!(config.fast_sync.trust_indexes);
+            std::fs::write(&package, [0, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+            let err = validate_indexed_bootstrap(&cli, &config, dir.path()).unwrap_err();
+            assert!(err.to_string().contains("NCSP v4"));
+            assert!(validate_service_bootstrap(&cli, &config, dir.path()).is_err());
+            std::fs::write(&package, b"NCSP").unwrap();
+            validate_indexed_bootstrap(&cli, &config, dir.path()).unwrap();
+            // A fixed local NCSP is still a one-shot import, even under an ACC name.
+            assert!(
+                validate_service_bootstrap(&cli, &config, dir.path())
+                    .unwrap_err()
+                    .is::<FixedNcspBootstrap>()
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_ncsp_preserves_the_receiving_roles_enabled_indexes() {
+        for role in [NodeRole::Exchange, NodeRole::Archive, NodeRole::Consensus] {
+            let mut cli = NodeCli::parse_from([
+                "neo-node",
+                "--import-ncsp",
+                "signed.ncsp",
+                "--trust-ncsp-indexes",
+            ]);
+            let mut config = NodeConfig::parse_deployment("", Some("testnet"), Some(role)).unwrap();
+            apply_deployment_overrides(&mut cli, &mut config).unwrap();
+            validate_indexed_bootstrap(&cli, &config, Path::new("")).unwrap();
+            let indexes = role != NodeRole::Consensus;
+            assert_eq!(
+                config.application_logs.as_ref().is_some_and(|s| s.enabled),
+                indexes
+            );
+            assert_eq!(
+                config.tokens_tracker.as_ref().is_some_and(|s| s.enabled),
+                indexes
+            );
+            assert!(config.state_reads.as_ref().is_none_or(|s| !s.enabled));
+        }
+    }
+
+    #[test]
+    fn indexed_ncsp_requires_matching_persistent_state_reads_when_requested() {
+        let dir = Path::new("");
+        for (source, problem) in [("network = 1", "network"), ("persist = false", "persist")] {
+            let profile = format!("[state_reads]\nenabled = true\n{source}");
+            let mut config = NodeConfig::parse_deployment(&profile, Some("testnet"), None).unwrap();
+            let cli = NodeCli::parse_from(["neo-node", "--import-ncsp", "signed.ncsp"]);
+            // Ordinary NCSP imports keep their existing StateReads behavior.
+            validate_indexed_bootstrap(&cli, &config, dir).unwrap();
+            config.fast_sync.trust_indexes = true;
+            let error = validate_indexed_bootstrap(&cli, &config, dir).unwrap_err();
+            assert!(error.to_string().contains(problem), "{error}");
+            let fast = NodeCli::parse_from(["neo-node", "--fast-sync"]);
+            let error = validate_service_bootstrap(&fast, &config, dir).unwrap_err();
+            assert!(error.to_string().contains(problem), "{error}");
+            // The policy may stay in the profile while downloads are disabled.
+            let offline = NodeCli::parse_from(["neo-node", "--no-fast-sync"]);
+            apply_cli_overrides(&offline, &mut config);
+            validate_indexed_bootstrap(&offline, &config, dir).unwrap();
+            assert!(validate_indexed_bootstrap(&cli, &config, dir).is_err());
+            config.state_reads.as_mut().unwrap().enabled = false;
+            validate_indexed_bootstrap(&cli, &config, dir).unwrap();
+        }
+        let mut config = NodeConfig::parse_deployment(
+            "[state_reads]\nenabled = true\n[fast_sync]\ntrust_indexes = true",
+            Some("testnet"),
+            None,
+        )
+        .unwrap();
+        let network = config.protocol_settings().network;
+        config.state_reads.as_mut().unwrap().network = Some(network);
+        let cli = NodeCli::parse_from(["neo-node", "--fast-sync"]);
+        validate_indexed_bootstrap(&cli, &config, dir).unwrap();
+    }
+
+    #[test]
+    fn indexed_ncsp_policy_preserves_auto_and_no_fast_sync_local_imports() {
+        let mut cli = NodeCli::parse_from(["neo-node", "--trust-ncsp-indexes"]);
+        let mut config = NodeConfig::built_in_profile("mainnet").unwrap();
+        apply_cli_overrides(&cli, &mut config);
+        let dir = Path::new("");
+        validate_indexed_bootstrap(&cli, &config, dir).unwrap();
+        cli.no_fast_sync = true;
+        apply_cli_overrides(&cli, &mut config);
+        assert!(validate_indexed_bootstrap(&cli, &config, dir).is_err());
+        cli.import_ncsp = Some("local.ncsp".into());
+        validate_indexed_bootstrap(&cli, &config, dir).unwrap();
+        assert!(config.fast_sync.trust_indexes);
+    }
+
+    #[test]
+    fn indexed_ncsp_service_allows_catalogs_and_auto_but_not_fixed_packages() {
+        let cli = NodeCli::parse_from(["neo-node", "--trust-ncsp-indexes"]);
+        let mut config = NodeConfig::built_in_profile("mainnet").unwrap();
+        apply_cli_overrides(&cli, &mut config);
+        let dir = Path::new("");
+        config.fast_sync.source_url = Some("https://example.invalid/tip.acc".into());
+        validate_service_bootstrap(&cli, &config, dir).unwrap();
+        config.fast_sync.url = Some("https://example.invalid/catalog.JSON?file=tip.acc".into());
+        validate_service_bootstrap(&cli, &config, dir).unwrap();
+        // Only a URL path identifies a catalog, never a hostname or query.
+        config.fast_sync.url = Some("https://files.json?path=tip.ncsp".into());
+        assert!(
+            validate_service_bootstrap(&cli, &config, dir)
+                .unwrap_err()
+                .is::<FixedNcspBootstrap>()
+        );
+        for path in ["tip.acc?mode=json", "tip.NCSP", "download#x.json"] {
+            config.fast_sync.url = Some(format!("https://example.invalid/{path}"));
+            assert!(
+                validate_service_bootstrap(&cli, &config, dir)
+                    .unwrap_err()
+                    .is::<FixedNcspBootstrap>()
+            );
+        }
+    }
 
     /// Names of every handler the node can register on its RPC server: the sets
     /// of `start_rpc_server_if_enabled` and `install_privacy_rpc_endpoint`, plus

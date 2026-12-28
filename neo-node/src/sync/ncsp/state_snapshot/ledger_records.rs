@@ -75,7 +75,7 @@ pub(in crate::sync::ncsp) fn collect_compact_ledger(
     Ok((historical, stubs))
 }
 
-pub(super) fn stub_height(bytes: &[u8]) -> Result<u32> {
+pub(in crate::sync::ncsp) fn stub_height(bytes: &[u8]) -> Result<u32> {
     if bytes.first().copied() == Some(0x02) && bytes.len() >= 5 {
         return Ok(u32::from_le_bytes(bytes[1..5].try_into().unwrap()));
     }

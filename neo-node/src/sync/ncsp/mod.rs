@@ -1,6 +1,7 @@
-//! `NCSP v3` (`Neo Compact Verifiable Sync Package`, `.ncsp`) format, exporter, and importer.
+//! NCSP compact v3 and opt-in indexed v4 checkpoints. See `indexed` for the
+//! separate signed history import path.
 //!
-//! Combines:
+//! The v3 format combines:
 //! - **Section 1**: `NcspV3Manifest` with cutoff and tip headers, committee-signed
 //!   `StateRoot` anchors, traceable ledger anchor bounds, and record counts;
 //! - **Section 4**: Prefix-delta + Zstd frames of live plain contract state at
@@ -17,6 +18,7 @@ pub(crate) mod detached_signature;
 pub(crate) mod external_roots;
 mod format;
 mod history;
+pub(crate) mod indexed;
 mod oracle;
 pub(crate) mod published_trust;
 pub(crate) mod signing_command;
@@ -34,12 +36,57 @@ pub(crate) use format::{
     DEFAULT_ZSTD_LEVEL, is_ncsp_file, peek_ncsp_version, verify_ncsp_file_header,
 };
 pub(crate) use state_snapshot::{has_incomplete_ncsp_import, set_trusted_state_root};
-#[cfg(test)]
 pub(crate) use v3::ImportNcspSummary;
 pub(in crate::sync) use v3::import_downloaded_ncsp;
 pub(crate) use v3::{ExportNcspV3Options, export_ncsp_v3, import_ncsp_v3 as import_ncsp_file};
 #[cfg(test)]
 pub(crate) use v3::{TokenHintStandard, TokenHolderHint};
+
+/// Both formats require a completed, durable sibling before replacing a
+/// previously usable package. Failed exports leave the old file intact.
+fn publish<T>(
+    output_path: &std::path::Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use anyhow::Context;
+    use std::io::Write;
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let (file, staged) = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("stage NCSP export in {}", parent.display()))?
+        .into_parts();
+    let result = {
+        let mut writer = std::io::BufWriter::new(file);
+        let result = write(&mut writer)?;
+        writer.flush()?;
+        writer.get_ref().sync_all().context("sync NCSP export")?;
+        result
+    };
+    staged
+        .persist(output_path)
+        .with_context(|| format!("publish NCSP export at {}", output_path.display()))?;
+    neo_primitives::durable_fs::sync_parent_directory(output_path)
+        .context("sync NCSP directory after publishing the package")?;
+    Ok(result)
+}
+
+pub(crate) fn import_local(
+    system: &std::sync::Arc<neo_system::NeoSystem>,
+    path: &std::path::Path,
+    trust_indexes: bool,
+) -> anyhow::Result<ImportNcspSummary> {
+    if trust_indexes {
+        return indexed::import(system, path);
+    }
+    if peek_ncsp_version(path)? == Some(indexed::VERSION) {
+        anyhow::bail!(
+            "indexed NCSP requires --trust-ncsp-indexes and an explicitly pinned operator signing key"
+        );
+    }
+    import_ncsp_file(system, path)
+}
 
 /// Emit completed phases before RPC or the admin server starts. These fields
 /// contain no paths, URLs or transaction data and can be compared across runs.

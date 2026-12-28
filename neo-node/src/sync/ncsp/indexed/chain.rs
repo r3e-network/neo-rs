@@ -1,0 +1,206 @@
+//! The signer attests to execution history. We still check ledger continuity,
+//! receipt coverage, the consensus header and the state commitment ourselves.
+
+use super::{format::Manifest, *};
+use crate::sync::ncsp::format::EpochRootAnchor;
+use crate::sync::ncsp::state_snapshot::bootstrap::{anchor_window_start, verify_ledger_vm_states};
+use crate::sync::ncsp::verify::{
+    verify_tip_header_witness_with_prev, verify_tip_state_root_witness_with_snapshot,
+};
+use neo_execution::ledger::validation::header::validate_header_against_previous_versioned;
+use neo_execution::ledger::{
+    read_traceable_ledger_floor, validate_block_version, validate_primary_index,
+};
+use neo_protocol::payloads::Witness;
+use neo_system::state_service::commit_handlers::{
+    read_state_root_record, read_validated_state_root_record,
+};
+
+pub(super) struct Tip {
+    pub hash: UInt256,
+    pub transactions: Vec<UInt256>,
+    pub witness: Option<Witness>,
+    pub logs_from: Option<u32>,
+}
+
+pub(super) fn source_anchor(cache: &StoreCache) -> Result<(u32, UInt256, UInt256)> {
+    let ledger = LedgerContract::new();
+    let tip = ledger.current_index(cache)?;
+    ensure!(tip > 0, "an indexed NCSP requires a non-genesis tip");
+    let hash = ledger.current_hash(cache)?;
+    let root = read_state_root_record(cache, tip)
+        .map_err(anyhow::Error::msg)?
+        .context("enable StateService and wait for the tip root before exporting indexes")?;
+    Ok((tip, hash, root.root_hash))
+}
+
+/// Compare every retained height to the chain of trimmed headers and the
+/// transaction bodies. Only the genesis-to-window gap of an explicitly
+/// compact source is allowed. Verify logs at or after the retained horizon.
+pub(super) fn check(
+    cache: &StoreCache,
+    settings: &ProtocolSettings,
+    manifest: &Manifest,
+    logs: Option<&ApplicationLogsService>,
+) -> Result<Tip> {
+    let h = &manifest.history;
+    let ledger = LedgerContract::new();
+    let (tip, hash, root_hash) = source_anchor(cache)?;
+    ensure!(
+        tip == h.height
+            && hash.to_string() == h.block_hash
+            && root_hash.to_string() == h.state_root,
+        "indexed NCSP commitments disagree with the restored tip"
+    );
+    let genesis = neo_execution::ledger::create_genesis_block(settings).hash();
+    ensure!(
+        manifest.genesis == genesis.to_string() && h.network == settings.network,
+        "indexed NCSP network or genesis mismatch"
+    );
+    ensure!(
+        read_traceable_ledger_floor(cache).unwrap_or(1) == h.ledger_from,
+        "indexed NCSP has an inconsistent traceable floor"
+    );
+    let window = ledger.max_traceable_blocks_snapshot(cache, settings)?;
+    ensure!(
+        h.ledger_from <= anchor_window_start(tip, window, None)?,
+        "indexed NCSP lacks the required traceable window"
+    );
+    crate::sync::ncsp::oracle::required_window_start(cache.data_cache(), h.ledger_from)?;
+
+    let receipts = logs.map(|l| l.store().try_snapshot()).transpose()?;
+    let logs_from = if receipts.is_some() {
+        let policy = h
+            .application_logs
+            .as_ref()
+            .context("missing NCSP logs policy")?;
+        let first = h
+            .compact_through
+            .unwrap_or(0)
+            .checked_add(1)
+            .context("no height after compact cutoff")?;
+        ensure!(
+            first <= tip,
+            "cannot label an unexecuted tip as an indexed log"
+        );
+        Some(
+            first.max(
+                policy
+                    .retention_blocks
+                    .map_or(1, |n| tip.saturating_sub(n - 1)),
+            ),
+        )
+    } else {
+        None
+    };
+    let mut previous: Option<neo_protocol::payloads::Header> = None;
+    let mut signer = None;
+    let mut transactions = Vec::new();
+    for height in std::iter::once(0).chain(h.ledger_from..=tip) {
+        let block_hash = ledger
+            .get_block_hash_by_index(cache, height)?
+            .with_context(|| format!("missing NCSP block hash at {height}"))?;
+        let block = ledger
+            .get_trimmed_block(cache, &block_hash)?
+            .with_context(|| format!("missing NCSP block {height}"))?;
+        let header = block.header;
+        ensure!(
+            header.index() == height && header.hash() == block_hash,
+            "inconsistent NCSP header at {height}"
+        );
+        let merkle =
+            neo_cryptography::MerkleTree::compute_root(&block.hashes).unwrap_or_else(UInt256::zero);
+        ensure!(
+            header.merkle_root() == &merkle,
+            "invalid NCSP Merkle root at {height}"
+        );
+        if height == 0 {
+            ensure!(block_hash == genesis, "incorrect indexed NCSP genesis");
+        } else if let Some(prev) = &previous
+            && prev.index().checked_add(1) == Some(height)
+        {
+            validate_header_against_previous_versioned(
+                &header,
+                settings,
+                prev.version(),
+                prev.index(),
+                &prev.hash(),
+                prev.timestamp(),
+            )
+            .map_err(|why| anyhow::anyhow!("invalid NCSP header at {height}: {why}"))?;
+            signer = Some(*prev.next_consensus());
+        } else {
+            ensure!(
+                height == h.ledger_from
+                    && height > 1
+                    && ledger.get_block_hash_by_index(cache, height - 1)?.as_ref()
+                        == Some(header.prev_hash()),
+                "missing or inconsistent NCSP window predecessor at {height}"
+            );
+            validate_block_version(header.version())?;
+            validate_primary_index(header.primary_index(), settings.validators_count)?;
+        }
+        for tx in &block.hashes {
+            let state = ledger
+                .get_transaction_state(cache, tx)?
+                .with_context(|| format!("missing NCSP transaction {tx} at {height}"))?;
+            ensure!(
+                state.block_index() == height && state.try_transaction_hash()? == *tx,
+                "NCSP transaction height or hash mismatch at {height}"
+            );
+            verify_ledger_vm_states(settings, height, &[state.vm_state_raw()])?;
+        }
+        if let (Some(view), Some(first)) = (&receipts, logs_from)
+            && height >= first
+        {
+            ApplicationLogsService::check_snapshot_block(
+                view.as_ref(),
+                height,
+                &block_hash,
+                &block.hashes,
+            )
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("incomplete NCSP receipts at {height}"))?;
+        }
+        if height == tip {
+            ensure!(
+                block_hash == hash,
+                "NCSP tip pointer disagrees with height index"
+            );
+            transactions = block.hashes;
+        }
+        previous = Some(header);
+    }
+
+    let header = previous.context("missing NCSP tip header")?;
+    verify_tip_header_witness_with_prev(cache.data_cache(), &header, signer, settings)?;
+    let witness = match read_validated_state_root_record(cache, tip).map_err(anyhow::Error::msg)? {
+        Some(state) => {
+            ensure!(
+                state.root_hash == root_hash,
+                "validated state root differs from NCSP tip"
+            );
+            state.witness
+        }
+        None => read_state_root_record(cache, tip)
+            .map_err(anyhow::Error::msg)?
+            .and_then(|r| r.witness),
+    };
+    if let Some(signature) = &witness {
+        verify_tip_state_root_witness_with_snapshot(
+            cache.data_cache(),
+            &EpochRootAnchor {
+                height: tip,
+                root_hash,
+                witness: Some(signature.clone()),
+            },
+            settings,
+        )?;
+    }
+    Ok(Tip {
+        hash,
+        transactions,
+        witness,
+        logs_from,
+    })
+}

@@ -13,7 +13,7 @@
 //!   is a single-store state-first `NCSP v3` snapshot.
 
 mod export;
-mod frame_reader;
+pub(super) mod frame_reader;
 pub(crate) mod hints;
 mod import;
 mod options;
@@ -22,7 +22,6 @@ mod tail_blocks;
 pub(crate) use export::export_ncsp_v3;
 #[cfg(test)]
 pub(crate) use hints::{TokenHintStandard, TokenHolderHint};
-#[cfg(test)]
 pub(crate) use import::ImportNcspSummary;
 pub(in crate::sync) use import::import_downloaded_ncsp;
 pub(crate) use import::import_ncsp_v3;

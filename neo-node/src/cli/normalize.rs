@@ -401,7 +401,37 @@ impl NodeCli {
                 "--agent is a node listener. Connect with neo-node mcp --agent-url URL --token-file PATH\n",
             ));
         }
+        let parent_export = cli.export_ncsp.is_some();
         cli.normalize_subcommand();
+        // Clap checks conflicts within each command. Check both positions
+        // before a subcommand can silently replace the operator's package mode.
+        if cli.import_ncsp.is_some() && cli.import_acc.is_some() {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--import-ncsp cannot be combined with --import-acc\n",
+            ));
+        }
+        if cli.trust_ncsp_indexes
+            && (cli.export_ncsp.is_some()
+                || matches
+                    .subcommand_name()
+                    .is_some_and(|name| !matches!(name, "run" | "import-ncsp")))
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--trust-ncsp-indexes applies only to local imports or fast sync\n",
+            ));
+        }
+        if cli.export_ncsp_indexes
+            && (cli.import_ncsp.is_some()
+                || cli.import_acc.is_some()
+                || (parent_export && matches.subcommand_name().is_some_and(|name| name != "run")))
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "indexed NCSP export cannot be combined with an import or another command\n",
+            ));
+        }
         if let Some(action) = cli.upgrade_command.as_mut() {
             normalize_upgrade_paths(&matches, action)?;
         }
@@ -521,6 +551,7 @@ impl NodeCli {
             }
             NodeCommand::ExportNcsp {
                 output,
+                indexes,
                 range,
                 traceable_window,
                 cutoff_storage,
@@ -528,14 +559,19 @@ impl NodeCli {
                 zstd_level,
             } => {
                 self.export_ncsp = Some(output);
+                self.export_ncsp_indexes |= indexes;
                 self.export_ncsp_range = range;
                 self.export_ncsp_traceable_window = traceable_window;
                 self.export_ncsp_cutoff_storage = cutoff_storage;
                 self.export_ncsp_tokens_storage = tokens_storage;
                 self.export_ncsp_zstd_level = zstd_level;
             }
-            NodeCommand::ImportNcsp { input } => {
+            NodeCommand::ImportNcsp {
+                input,
+                trust_indexes,
+            } => {
                 self.import_ncsp = Some(input);
+                self.trust_ncsp_indexes |= trust_indexes;
             }
             NodeCommand::Ncsp { action } => {
                 self.ncsp_command = Some(action);
@@ -585,6 +621,7 @@ impl NodeCli {
                 }
                 DbCommand::ExportNcsp {
                     output,
+                    indexes,
                     range,
                     traceable_window,
                     cutoff_storage,
@@ -592,6 +629,7 @@ impl NodeCli {
                     zstd_level,
                 } => {
                     self.export_ncsp = Some(output);
+                    self.export_ncsp_indexes |= indexes;
                     self.export_ncsp_range = range;
                     self.export_ncsp_traceable_window = traceable_window;
                     self.export_ncsp_cutoff_storage = cutoff_storage;

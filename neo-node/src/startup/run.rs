@@ -130,6 +130,8 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         && !cli.check_storage
     {
         super::cli::validate_service_bootstrap(&cli, &node_config, std::path::Path::new(""))?;
+    } else {
+        super::cli::validate_indexed_bootstrap(&cli, &node_config, std::path::Path::new(""))?;
     }
     // Reject incompatible package storage before opening logs, reading wallet
     // material or starting any service, including during --check-config.
@@ -257,6 +259,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     if !checking_upgrade
         && handle_early_cli_checks(
             &cli,
+            &node_config,
             backend_name.as_deref(),
             storage_path.as_deref(),
             read_only_storage,
@@ -299,7 +302,8 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     if cli.autoupgrade {
         super::cli::check_restartable_bootstrap(
             importing_ncsp,
-            fast_sync_requested.then_some(effective_fast_sync_url),
+            super::cli::explicit_fast_sync(&cli, &node_config).then_some(effective_fast_sync_url),
+            node_config.fast_sync.trust_indexes,
         )?;
     }
     // The same bootstrap and storage constraints apply to the installed node
@@ -344,8 +348,12 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
             // disables it with zero MPT overhead if the downloaded file is `.acc`.
             !path_part.ends_with(".acc") && !path_part.ends_with(".zip")
         };
-    let state_verifier_is_temporary =
-        state_service_settings.is_none() && (importing_ncsp || fast_sync_targets_ncsp);
+    // A trusted index source is always NCSP, even behind a custom URL whose
+    // suffix would normally select a different package format.
+    let state_verifier_is_temporary = state_service_settings.is_none()
+        && (importing_ncsp
+            || fast_sync_targets_ncsp
+            || (fast_sync_requested && node_config.fast_sync.trust_indexes));
     if state_verifier_is_temporary {
         let default_mpt_path = storage_path
             .as_deref()
@@ -627,13 +635,14 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     let interrupted_ncsp = crate::sync::ncsp::has_incomplete_ncsp_import(&system.store());
     if interrupted_ncsp && !importing_ncsp && !fast_sync_requested {
         anyhow::bail!(
-            "storage contains an incomplete or cryptographically rejected NCSP v3 import; \
+            "storage contains an incomplete or cryptographically rejected NCSP import; \
              wipe --storage or re-run with --import-ncsp / --fast-sync before booting"
         );
     }
 
     if initialize_chain_and_run_maintenance(
         &cli,
+        node_config.fast_sync.trust_indexes,
         // An interrupted NCSP recovery must replace its indexes first.
         node_config.role.filter(|_| !interrupted_ncsp),
         &system,
@@ -660,7 +669,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
 
     if crate::sync::ncsp::has_incomplete_ncsp_import(&system.store()) {
         anyhow::bail!(
-            "storage still contains an incomplete NCSP v3 import after bootstrap; \
+            "storage still contains an incomplete NCSP import after bootstrap; \
              refusing to enter live P2P/RPC mode"
         );
     }

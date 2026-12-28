@@ -592,7 +592,7 @@ pub(crate) struct NodeCli {
     )]
     pub import_acc: Option<PathBuf>,
 
-    /// Verify and import an `NCSP v3` verifiable sync package (`.ncsp`) before networking.
+    /// Verify and import an NCSP package before networking (v3 by default).
     #[arg(
         long,
         value_name = "PATH",
@@ -602,7 +602,16 @@ pub(crate) struct NodeCli {
     )]
     pub import_ncsp: Option<PathBuf>,
 
-    /// Export an `NCSP v3` verifiable sync package (`.ncsp`) — single-store state snapshot by default, or two-store stateful tail package with `--export-ncsp-cutoff-storage` — then exit.
+    /// Require an indexed NCSP v4 package signed by the operator key in
+    /// NEO_NCSP_ML_DSA_PUBKEY for local imports and fast sync. No v3 or ACC fallback.
+    #[arg(
+        long,
+        conflicts_with = "export_ncsp",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub trust_ncsp_indexes: bool,
+
+    /// Export an NCSP package and exit (v3 by default, v4 with --export-ncsp-indexes).
     #[arg(
         long,
         value_name = "PATH",
@@ -610,6 +619,20 @@ pub(crate) struct NodeCli {
         help_heading = "Sync & Maintenance"
     )]
     pub export_ncsp: Option<PathBuf>,
+
+    /// Export available history and enabled ApplicationLogs, TokensTracker and
+    /// StateReads at the current tip in NCSP v4. A known compact source retains
+    /// its history limits.
+    #[arg(
+        long,
+        requires = "export_ncsp",
+        conflicts_with_all = [
+            "export_ncsp_range", "export_ncsp_traceable_window",
+            "export_ncsp_cutoff_storage", "export_ncsp_tokens_storage"
+        ],
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_ncsp_indexes: bool,
 
     /// Optional inclusive height range `0..=TIP` for `--export-ncsp` (defaults to `0..=tip`).
     #[arg(
@@ -660,7 +683,7 @@ pub(crate) struct NodeCli {
     )]
     pub export_ncsp_tokens_storage: Option<String>,
 
-    /// Pinned state root accepted by `NCSP v3` import (`HEIGHT:ROOT`).
+    /// Trusted NCSP state root (`HEIGHT:ROOT`) at the v3 cutoff or indexed v4 tip.
     #[arg(
         long,
         value_name = "HEIGHT:ROOT",
@@ -669,7 +692,7 @@ pub(crate) struct NodeCli {
     )]
     pub trusted_state_root: Option<String>,
 
-    /// Exit after finishing `--import-acc`, `--fast-sync`, `--fast-sync-url`, or `--neofs-sync` instead of starting the node.
+    /// Exit after a local ACC/NCSP import, fast sync or NeoFS archive sync.
     #[arg(long, help_heading = "Sync & Maintenance")]
     pub import_only: bool,
 
@@ -838,9 +861,9 @@ pub(crate) struct NodeCli {
     ///
     /// Equivalent to `[fast_sync] enabled = true` in the profile: when
     /// `--fast-sync-url` is omitted, a MainNet node downloads the signed
-    /// `NCSP v3` catalog and a TestNet node downloads the NGD catalog.
+    /// NCSP catalog and a TestNet node downloads the NGD catalog.
     /// Pass `--fast-sync-url https://sync.ngd.network/config.json` to use the
-    /// NGD package. An explicit `--import-acc` path takes precedence.
+    /// NGD package. An explicit local import takes precedence.
     #[arg(long, env = "NEO_FAST_SYNC", help_heading = "Sync & Maintenance")]
     pub fast_sync: bool,
 
@@ -852,7 +875,7 @@ pub(crate) struct NodeCli {
     ///
     /// Passing this flag automatically enables fast sync. An NGD catalog or
     /// `.acc` URL selects the NGD package. Leave unset to use the default
-    /// MainNet `NCSP v3` catalog or the TestNet NGD catalog.
+    /// MainNet NCSP catalog or the TestNet NGD catalog.
     #[arg(
         long,
         value_name = "URL",

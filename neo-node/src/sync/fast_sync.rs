@@ -398,7 +398,7 @@ fn fast_sync_requires_ncsp_pqc_sig(version: u8, env_pqc_pin: bool, is_test: bool
 }
 
 /// The signed catalog still publishes one single-height checkpoint from before
-/// v3. Keep every explicit source and every future object on the v3-only path.
+/// v3. Keep this exception independent from explicitly trusted v4 indexes.
 /// The importer independently verifies the original bytes, signer and anchors.
 fn catalog_layout(
     settings: &FastSyncSection,
@@ -474,6 +474,11 @@ pub(crate) async fn run_ngd_fast_sync(
     temp_state_verifier: bool,
 ) -> Result<()> {
     let target = resolve_download_target(settings, network)?;
+    if settings.trust_indexes
+        && crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?.is_none()
+    {
+        bail!("indexed NCSP requires an explicit operator key in NEO_NCSP_ML_DSA_PUBKEY");
+    }
     let opts = DownloadOptions::from_connections(settings.connections);
     let cache_dir = PathBuf::from(&settings.cache_dir);
 
@@ -517,12 +522,22 @@ pub(crate) async fn run_ngd_fast_sync(
                 connections = opts.connections,
                 "fast sync: selected data package from catalog"
             );
+            let selected = catalog_layout(settings, network, &catalog_url, package);
+            if package
+                .sha256
+                .eq_ignore_ascii_case(ImportLayout::CUTOFF_SHA256)
+                && (settings.trust_indexes || selected != ImportLayout::Mainnet15929943)
+            {
+                bail!(
+                    "the published compact MainNet v2 checkpoint is only accepted via the default catalog without index trust. Select a signed indexed package for execution history"
+                );
+            }
             let dest = cache_dir.join(catalog_package_file_name(package, &url));
             (
                 package.path.clone(),
                 dest,
                 Some(package.preferred_checksum()),
-                catalog_layout(settings, network, &catalog_url, package),
+                selected,
             )
         }
         DownloadTarget::DirectPackage {
@@ -568,7 +583,16 @@ pub(crate) async fn run_ngd_fast_sync(
             .ok()
             .flatten()
             .unwrap_or(0);
-        if version != layout.version() {
+        let indexed = crate::sync::ncsp::indexed::VERSION;
+        if settings.trust_indexes && version != indexed {
+            bail!("--trust-ncsp-indexes requires an indexed NCSP v{indexed} package");
+        }
+        if !settings.trust_indexes && version == indexed {
+            bail!(
+                "indexed NCSP requires --trust-ncsp-indexes and an explicitly pinned operator key"
+            );
+        }
+        if !settings.trust_indexes && version != layout.version() {
             bail!(
                 "fast sync: unsupported NCSP version {version} in '{}' (expected v{} for this source)",
                 package_path.display(),
@@ -577,7 +601,8 @@ pub(crate) async fn run_ngd_fast_sync(
         }
         // An extensionless URL can also deliver an NCSP. Recheck the live store.
         require_fresh_ncsp_destination(bootstrap_height(system))?;
-        let require_pqc_sig = layout == ImportLayout::Mainnet15929943
+        let require_pqc_sig = settings.trust_indexes
+            || layout == ImportLayout::Mainnet15929943
             || fast_sync_requires_ncsp_pqc_sig(version, env_pqc_pin, cfg!(test));
         if !require_pqc_sig && expected_md5.is_some() {
             warn!(
@@ -604,8 +629,12 @@ pub(crate) async fn run_ngd_fast_sync(
             fs::write(&sig_path, &sig_bytes)
                 .with_context(|| format!("write NCSP package signature {}", sig_path.display()))?;
         }
-        let summary = crate::sync::ncsp::import_downloaded_ncsp(system, &package_path, layout)
-            .context("fast sync: failed to verify and import the NCSP package")?;
+        let summary = if settings.trust_indexes {
+            crate::sync::ncsp::indexed::import(system, &package_path)
+        } else {
+            crate::sync::ncsp::import_downloaded_ncsp(system, &package_path, layout)
+        }
+        .context("fast sync: failed to verify and import the NCSP package")?;
         if !settings.keep_package {
             let _ = fs::remove_file(&sig_path);
         }
@@ -620,6 +649,9 @@ pub(crate) async fn run_ngd_fast_sync(
             "fast sync: NCSP v{version} import complete"
         );
     } else {
+        if settings.trust_indexes {
+            bail!("--trust-ncsp-indexes cannot fall back to a block archive");
+        }
         if temp_state_verifier && let Some(handlers) = system.state_commit_handlers() {
             // Downloaded package is a legacy `.acc` archive, not `.ncsp`: silence
             // the temporary StateService verifier so `.acc` import pays zero MPT cost.
@@ -817,6 +849,10 @@ fn verify_package_archive_header(path: &Path) -> Result<()> {
     file.seek(SeekFrom::Start(0))?;
 
     if magic == *b"NCSP" {
+        if crate::sync::ncsp::peek_ncsp_version(path)? == Some(crate::sync::ncsp::indexed::VERSION)
+        {
+            return crate::sync::ncsp::indexed::check_header(path);
+        }
         return crate::sync::ncsp::verify_ncsp_file_header(path);
     }
 

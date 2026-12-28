@@ -114,11 +114,15 @@ pub(crate) enum NodeCommand {
         #[arg(long, value_name = "START..=END")]
         range: String,
     },
-    /// Export an `NCSP v3` verifiable sync package (`.ncsp`).
+    /// Export an NCSP package (v3 by default, v4 with --indexes).
     ExportNcsp {
         /// Output `.ncsp` file path.
         #[arg(long, value_name = "PATH")]
         output: PathBuf,
+        /// Include available history and enabled indexes at the tip.
+        /// A known compact source retains its history limits.
+        #[arg(long, alias = "export-ncsp-indexes", conflicts_with_all = ["range", "traceable_window", "cutoff_storage", "tokens_storage"])]
+        indexes: bool,
         /// Optional inclusive height range `0..=TIP` (defaults to `0..=tip`).
         #[arg(long, value_name = "START..=END")]
         range: Option<String>,
@@ -135,11 +139,14 @@ pub(crate) enum NodeCommand {
         #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_ZSTD_LEVEL, value_name = "LEVEL")]
         zstd_level: i32,
     },
-    /// Verify and import an `NCSP v3` verifiable sync package (`.ncsp`).
+    /// Verify and import an NCSP package (v3 by default).
     ImportNcsp {
         /// Input `.ncsp` file path.
         #[arg(long, value_name = "PATH")]
         input: PathBuf,
+        /// Require indexed NCSP v4 signed by the operator key in NEO_NCSP_ML_DSA_PUBKEY.
+        #[arg(long, alias = "trust-ncsp-indexes")]
+        trust_indexes: bool,
     },
     /// Stream live contract storage entries to JSONL or CSV.
     DumpStorage {
@@ -358,11 +365,15 @@ pub(crate) enum DbCommand {
         #[arg(long, value_name = "START..=END")]
         range: String,
     },
-    /// Export an `NCSP v3` verifiable sync package (`.ncsp`).
+    /// Export an NCSP package (v3 by default, v4 with --indexes).
     ExportNcsp {
         /// Output `.ncsp` file path.
         #[arg(long, value_name = "PATH")]
         output: PathBuf,
+        /// Include available history and enabled indexes at the tip.
+        /// A known compact source retains its history limits.
+        #[arg(long, alias = "export-ncsp-indexes", conflicts_with_all = ["range", "traceable_window", "cutoff_storage", "tokens_storage"])]
+        indexes: bool,
         /// Optional inclusive height range `0..=TIP` (defaults to `0..=tip`).
         #[arg(long, value_name = "START..=END")]
         range: Option<String>,

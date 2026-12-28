@@ -850,15 +850,13 @@ pub(crate) struct MempoolSection {
 /// One-shot chain bootstrap from an NGD data package or custom package URL.
 ///
 /// When enabled, the node downloads either:
-/// - a user-specified direct package URL (`.acc.zip` / `.acc`) via `url`,
+/// - a user-specified direct package URL (`.acc.zip` / `.acc` / `.ncsp`) via `url`,
 /// - a custom NGD-compatible catalog JSON when `url` ends with `.json`, or
 /// - by default (when `url` and `source_url` are unset), the signed MainNet
-///   `NCSP v2` catalog, or the NGD catalog on TestNet.
+///   NCSP catalog, or the NGD catalog on TestNet.
 ///
-/// Downloads use concurrent HTTP `Range` segments with crash-safe resumption
-/// and MD5 verification (or archive-header validation for custom URLs without
-/// an explicit `md5`), then stream directly into the accelerated `.acc`
-/// importer before joining the P2P network for tail sync.
+/// Downloads use concurrent HTTP `Range` segments with crash-safe resumption.
+/// Indexed NCSP packages additionally require explicit trust in the signing key.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct FastSyncSection {
@@ -878,7 +876,7 @@ pub(crate) struct FastSyncSection {
     /// Concurrent HTTP `Range` connections for fast download (clamped to `1..=64`).
     pub connections: usize,
     /// Catalog URL used when `url` is unset. Leave unset to select the signed
-    /// MainNet `NCSP v2` catalog or the TestNet NGD catalog. Set this to
+    /// MainNet NCSP catalog or the TestNet NGD catalog. Set this to
     /// `https://sync.ngd.network/config.json` to use NGD packages on MainNet.
     pub source_url: Option<String>,
     /// Directory the package archive lands in.
@@ -886,7 +884,10 @@ pub(crate) struct FastSyncSection {
     /// Keep the package archive after a successful import instead of
     /// deleting it. The full mainnet package is several GiB.
     pub keep_package: bool,
-    /// Pinned `NCSP v2` state root (`HEIGHT:ROOT`).
+    /// Require operator-signed NCSP v4 indexes for local imports and fast sync.
+    /// The operator's public key must be supplied via NEO_NCSP_ML_DSA_PUBKEY.
+    pub trust_indexes: bool,
+    /// Pinned NCSP state root (`HEIGHT:ROOT`).
     pub trusted_state_root: Option<String>,
 }
 
@@ -903,6 +904,7 @@ impl Default for FastSyncSection {
             source_url: None,
             cache_dir: "./data/bootstrap".to_string(),
             keep_package: false,
+            trust_indexes: false,
             trusted_state_root: None,
         }
     }

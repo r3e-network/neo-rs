@@ -27,7 +27,7 @@ use neo_system::state_service::commit_handlers::{
     read_state_root_record, read_validated_state_root_record,
 };
 use std::collections::BTreeSet;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 use tracing::info;
@@ -279,22 +279,12 @@ pub(crate) fn export_ncsp_v3(
         tail_block_count,
     };
 
-    // The tail is still being checked while frames are written. Keep the
-    // previous package available until the entire replacement is durable.
-    let parent = output_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let (file, staged) = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("stage NCSP export in {}", parent.display()))?
-        .into_parts();
-    let written = (|| -> Result<u64> {
-        let mut writer = BufWriter::new(file);
-        let mut written = write_v3_manifest(&mut writer, &manifest, opts.zstd_level)?;
+    let written = crate::sync::ncsp::publish(output_path, |writer| {
+        let mut written = write_v3_manifest(writer, &manifest, opts.zstd_level)?;
 
         // Section 4: cutoff plain state.
         written += write_kv_frames(
-            &mut writer,
+            writer,
             TAG_SECTION4_STATE_FRAME,
             0,
             &cutoff_state_entries,
@@ -307,7 +297,7 @@ pub(crate) fn export_ncsp_v3(
             &window_hashes[..1],
         )?;
         written += write_frame(
-            &mut writer,
+            writer,
             TAG_SECTION5_ANCHOR_FRAME,
             ANCHOR_KIND_BLOCKS,
             &genesis_raw,
@@ -332,7 +322,7 @@ pub(crate) fn export_ncsp_v3(
                 &window_hashes[offset..end],
             )?;
             written += write_frame(
-                &mut writer,
+                writer,
                 TAG_SECTION5_ANCHOR_FRAME,
                 ANCHOR_KIND_BLOCKS,
                 &raw,
@@ -357,7 +347,7 @@ pub(crate) fn export_ncsp_v3(
             let raw =
                 crate::sync::ncsp::window_codec::encode_window_txs(&window_txs[tx_start..tx_end])?;
             written += write_frame(
-                &mut writer,
+                writer,
                 TAG_SECTION5_ANCHOR_FRAME,
                 ANCHOR_KIND_WINDOW_TX,
                 &raw,
@@ -368,7 +358,7 @@ pub(crate) fn export_ncsp_v3(
         for chunk in historical.chunks(WINDOW_FRAME_BLOCKS) {
             let raw = crate::sync::ncsp::window_codec::encode_historical_hashes(chunk)?;
             written += write_frame(
-                &mut writer,
+                writer,
                 TAG_SECTION5_ANCHOR_FRAME,
                 ANCHOR_KIND_HISTORY,
                 &raw,
@@ -378,7 +368,7 @@ pub(crate) fn export_ncsp_v3(
         for chunk in stubs.chunks(WINDOW_FRAME_BLOCKS) {
             let raw = crate::sync::ncsp::window_codec::encode_conflict_stubs(chunk)?;
             written += write_frame(
-                &mut writer,
+                writer,
                 TAG_SECTION5_ANCHOR_FRAME,
                 ANCHOR_KIND_STUB,
                 &raw,
@@ -390,7 +380,7 @@ pub(crate) fn export_ncsp_v3(
         for chunk in hints.chunks(V3_HINTS_FRAME_RECORDS) {
             let raw = encode_token_hints(chunk)?;
             written += write_frame(
-                &mut writer,
+                writer,
                 TAG_SECTION6_TOKEN_HINTS_FRAME,
                 0,
                 &raw,
@@ -422,7 +412,7 @@ pub(crate) fn export_ncsp_v3(
             {
                 let raw = encode_tail_blocks(&pending_blocks)?;
                 written += write_frame(
-                    &mut writer,
+                    writer,
                     TAG_SECTION7_TAIL_BLOCKS_FRAME,
                     0,
                     &raw,
@@ -438,7 +428,7 @@ pub(crate) fn export_ncsp_v3(
             {
                 let raw = encode_tail_blocks(&pending_blocks)?;
                 written += write_frame(
-                    &mut writer,
+                    writer,
                     TAG_SECTION7_TAIL_BLOCKS_FRAME,
                     0,
                     &raw,
@@ -451,7 +441,7 @@ pub(crate) fn export_ncsp_v3(
         if !pending_blocks.is_empty() {
             let raw = encode_tail_blocks(&pending_blocks)?;
             written += write_frame(
-                &mut writer,
+                writer,
                 TAG_SECTION7_TAIL_BLOCKS_FRAME,
                 0,
                 &raw,
@@ -464,15 +454,8 @@ pub(crate) fn export_ncsp_v3(
 
         writer.write_all(&[TAG_EOF])?;
         written += 1;
-        writer.flush()?;
-        writer.get_ref().sync_all().context("sync NCSP export")?;
         Ok(written)
-    })()?;
-    staged
-        .persist(output_path)
-        .with_context(|| format!("publish NCSP export at {}", output_path.display()))?;
-    neo_primitives::durable_fs::sync_parent_directory(output_path)
-        .context("sync NCSP directory after publishing the package")?;
+    })?;
 
     info!(
         target: "neo::ncsp",

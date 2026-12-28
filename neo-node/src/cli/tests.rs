@@ -12,6 +12,122 @@ fn parse_startup_args(args: &[&str]) -> clap::error::Result<NodeCli> {
 }
 
 #[test]
+fn indexed_ncsp_export_rejects_partial_ranges_and_storage_overrides() {
+    let plain = parse_startup_args(&["--export-ncsp", "plain.ncsp"]).unwrap();
+    assert!(!plain.export_ncsp_indexes && !plain.trust_ncsp_indexes);
+    assert_eq!(
+        parse_startup_args(&["--export-ncsp-indexes"])
+            .unwrap_err()
+            .kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    for (base, prefix) in [
+        (
+            &["--export-ncsp", "role.ncsp", "--export-ncsp-indexes"][..],
+            "--export-ncsp-",
+        ),
+        (
+            &["export-ncsp", "--output", "role.ncsp", "--indexes"][..],
+            "--",
+        ),
+        (
+            &["db", "export-ncsp", "--output", "role.ncsp", "--indexes"][..],
+            "--",
+        ),
+    ] {
+        let level = format!("{prefix}zstd-level");
+        let args = [base, &[&level, "7"]].concat();
+        let cli = parse_startup_args(&args).unwrap();
+        assert!(cli.export_ncsp_indexes);
+        assert_eq!(cli.export_ncsp, Some(PathBuf::from("role.ncsp")));
+        assert_eq!(cli.export_ncsp_zstd_level, 7);
+        for (arg, value) in [
+            ("range", "0..=100"),
+            ("traceable-window", "100"),
+            ("cutoff-storage", "cutoff"),
+            ("tokens-storage", "tokens"),
+        ] {
+            let flag = format!("{prefix}{arg}");
+            let args = [base, &[&flag, value]].concat();
+            assert_eq!(
+                parse_startup_args(&args).unwrap_err().kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_ncsp_export_help_describes_compact_history_limits() {
+    for args in [
+        &["--help"][..],
+        &["export-ncsp", "--help"],
+        &["db", "export-ncsp", "--help"],
+    ] {
+        let help = parse_startup_args(args).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = help.to_string().to_ascii_lowercase();
+        assert!(
+            text.contains("compact") && text.contains("history"),
+            "{text}"
+        );
+        assert!(!text.contains("complete ledger history"));
+    }
+}
+
+#[test]
+fn indexed_ncsp_trust_is_explicit_for_local_and_downloaded_packages() {
+    for args in [
+        &["--trust-ncsp-indexes"][..],
+        &["--trust-ncsp-indexes", "--fast-sync"],
+        &["--trust-ncsp-indexes", "--import-ncsp", "signed.ncsp"],
+        &["--trust-ncsp-indexes", "--import-acc", "alias.acc"],
+        &["import-ncsp", "--input", "signed.ncsp", "--trust-indexes"],
+        &[
+            "import-ncsp",
+            "--input",
+            "signed.ncsp",
+            "--trust-ncsp-indexes",
+        ],
+    ] {
+        assert!(parse_startup_args(args).unwrap().trust_ncsp_indexes);
+    }
+    for args in [
+        &["--trust-ncsp-indexes", "--export-ncsp", "out.ncsp"][..],
+        &[
+            "--trust-ncsp-indexes",
+            "db",
+            "export-ncsp",
+            "--output",
+            "out.ncsp",
+        ],
+        &[
+            "--import-acc",
+            "other.acc",
+            "import-ncsp",
+            "--input",
+            "in.ncsp",
+            "--trust-indexes",
+        ],
+        &[
+            "--import-acc",
+            "other.acc",
+            "export-ncsp",
+            "--output",
+            "out.ncsp",
+            "--indexes",
+        ],
+    ] {
+        assert_eq!(
+            parse_startup_args(args).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn stage_sha256_is_only_valid_for_a_local_binary() {
     let digest = "a".repeat(64);
     for source in [&[][..], &["--version", "v1.2.3"]] {
