@@ -10,6 +10,140 @@ fn has_genesis(system: &NeoSystem) -> bool {
     )
 }
 
+#[cfg(feature = "mdbx")]
+mod offline_backup {
+    use super::*;
+    use crate::sync::backup::{BACKUP_MANIFEST, read_manifest, restore_backup};
+    use neo_storage::persistence::providers::mdbx::MdbxStoreProvider;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    fn ledger(root: &Path) -> (Arc<NeoSystem>, NodeConfig, PathBuf) {
+        let primary = root.join("ledger");
+        let mut config =
+            NodeConfig::parse_deployment("", Some("testnet"), Some(NodeRole::Consensus)).unwrap();
+        config.storage.path = Some(primary.to_str().unwrap().to_owned());
+        crate::startup::cli::resolve_role_paths(&mut config);
+        let provider = MdbxStoreProvider::from_storage_config(StorageConfig {
+            path: primary.clone(),
+            ..Default::default()
+        });
+        let system = NeoSystem::new(
+            config.protocol_settings(),
+            Some(Arc::new(provider)),
+            config.storage.path.clone(),
+        )
+        .unwrap();
+        (system, config, primary.join("ConsensusState"))
+    }
+
+    fn save_context(system: &NeoSystem, path: &Path) {
+        let store = system
+            .store_provider()
+            .get_store(path.to_str().unwrap())
+            .unwrap();
+        let mut snapshot = store.snapshot();
+        let writer = Arc::get_mut(&mut snapshot).unwrap();
+        writer
+            .put_sync(vec![0xf4], b"test context".to_vec())
+            .unwrap();
+        writer.try_commit_durable().unwrap();
+        // Leave no strong handle for checkpoint_all to find on its own.
+    }
+
+    async fn backup(system: &Arc<NeoSystem>, config: &NodeConfig, target: &Path) -> Result<bool> {
+        let mut cli = NodeCli::parse_from(["neo-node"]);
+        cli.backup_dir = Some(target.to_path_buf());
+        let dbft_settings = config.dbft_settings(system.settings())?;
+        let result = initialize_chain_and_run_maintenance(
+            &cli,
+            config,
+            false,
+            system,
+            config.storage.path.as_deref(),
+            None,
+            dbft_settings.as_ref(),
+        )
+        .await;
+        assert!(system.local_node_handle().is_closed());
+        assert!(
+            system
+                .get_service::<crate::consensus::DbftConsensusController>()
+                .unwrap()
+                .is_none()
+        );
+        result
+    }
+
+    #[tokio::test]
+    async fn restores_existing_dbft_context_without_starting_consensus() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (system, config, recovery) = ledger(tmp.path());
+        save_context(&system, &recovery);
+        let target = tmp.path().join("backup");
+        assert!(backup(&system, &config, &target).await.unwrap());
+        let manifest = read_manifest(&target.join(BACKUP_MANIFEST)).unwrap();
+        assert_eq!(manifest["stores"], "ledger,ConsensusState");
+        assert_eq!(manifest["store.ConsensusState"], recovery.to_str().unwrap());
+        let out = tmp.path().join("restored");
+        restore_backup(&target, Some(&out), false).unwrap();
+        let copy = system
+            .store_provider()
+            .get_store(out.join("ConsensusState").to_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            copy.snapshot().try_get(&vec![0xf4]),
+            Some(b"test context".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn skips_disabled_ignored_and_never_created_recovery_stores() {
+        for (enabled, ignored, existing) in [
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (system, mut config, path) = ledger(tmp.path());
+            let dbft = config.dbft.as_mut().unwrap();
+            dbft.enabled = enabled;
+            dbft.ignore_recovery_logs = Some(ignored);
+            if existing {
+                save_context(&system, &path);
+            }
+            let target = tmp.path().join("backup");
+            assert!(backup(&system, &config, &target).await.unwrap());
+            let manifest = read_manifest(&target.join(BACKUP_MANIFEST)).unwrap();
+            assert_eq!(manifest["stores"], "ledger");
+            assert_eq!(path.exists(), existing);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_file_recovery_without_creating_an_empty_database() {
+        for nested in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (system, config, path) = ledger(tmp.path());
+            let file = if nested {
+                fs::create_dir(&path).unwrap();
+                path.join("consensus.context")
+            } else {
+                path.clone()
+            };
+            fs::write(&file, b"test context").unwrap();
+            let target = tmp.path().join("backup");
+            let err = backup(&system, &config, &target).await.unwrap_err();
+            assert!(format!("{err:#}").contains("dBFT"), "{err:#}");
+            assert_eq!(fs::read(file).unwrap(), b"test context");
+            assert!(!path.join("mdbx.dat").exists());
+            assert!(!target.exists());
+        }
+    }
+}
+
 #[tokio::test]
 async fn bootstrap_errors_identify_the_selected_source_without_the_package_path() {
     let system = NeoSystem::new_with_state_service_deferring_genesis(
@@ -62,7 +196,7 @@ async fn package_pin_requires_a_verified_source_before_writing_genesis() {
     ))
     .unwrap();
     let mut cli = NodeCli::parse_from(["neo-node", "--no-fast-sync"]);
-    let err = initialize_chain_and_run_maintenance(&cli, &config, false, &system, None, None)
+    let err = initialize_chain_and_run_maintenance(&cli, &config, false, &system, None, None, None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("package SHA-256"), "{err:#}");
@@ -72,7 +206,7 @@ async fn package_pin_requires_a_verified_source_before_writing_genesis() {
     cli.no_fast_sync = false;
     cli.fast_sync = true;
     assert!(
-        !initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+        !initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None, None)
             .await
             .unwrap()
     );
@@ -82,7 +216,7 @@ async fn package_pin_requires_a_verified_source_before_writing_genesis() {
     cli.fast_sync = false;
     cli.import_only = true;
     cli.import_ncsp = Some(tmp.path().join("missing.ncsp"));
-    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None, None)
         .await
         .unwrap_err();
     assert!(
@@ -100,7 +234,7 @@ async fn package_pin_requires_a_verified_source_before_writing_genesis() {
     cli.import_only = false;
     let backup = tmp.path().join("backup");
     cli.backup_dir = Some(backup.clone());
-    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None, None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("package SHA-256"), "{err:#}");
@@ -124,7 +258,7 @@ async fn interrupted_ncsp_defers_genesis_only_for_recovery() {
     reads.commit_range_batch(1, 6, vec![]).unwrap();
     let config = NodeConfig::default();
     let mut cli = NodeCli::parse_from(["neo-node"]);
-    let err = initialize_chain_and_run_maintenance(&cli, &config, false, &system, None, None)
+    let err = initialize_chain_and_run_maintenance(&cli, &config, false, &system, None, None, None)
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("nonempty StateReads"));
@@ -133,9 +267,10 @@ async fn interrupted_ncsp_defers_genesis_only_for_recovery() {
     crate::sync::ncsp::mark_test_import_interrupted(&system);
     for source in [None, Some("blocks.acc".into())] {
         cli.import_acc = source;
-        let err = initialize_chain_and_run_maintenance(&cli, &config, false, &system, None, None)
-            .await
-            .unwrap_err();
+        let err =
+            initialize_chain_and_run_maintenance(&cli, &config, false, &system, None, None, None)
+                .await
+                .unwrap_err();
         assert!(err.to_string().contains("incomplete"));
     }
     cli.import_acc = None;
@@ -143,7 +278,7 @@ async fn interrupted_ncsp_defers_genesis_only_for_recovery() {
     // Only advance to the download phase. No network, and no writes until
     // the importer verifies the package and its destination.
     assert!(
-        !initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+        !initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None, None)
             .await
             .unwrap()
     );
@@ -174,15 +309,16 @@ async fn indexed_bootstrap_requires_explicitly_enabled_services_before_genesis()
             "[fast_sync]\ntrust_indexes = true\n[{section}]\nenabled = true"
         ))
         .unwrap();
-        let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
-            .await
-            .unwrap_err();
+        let err =
+            initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None, None)
+                .await
+                .unwrap_err();
         assert!(err.to_string().contains(service), "{err:#}");
         assert!(!has_genesis(&system));
     }
     let config: NodeConfig = toml::from_str("[fast_sync]\ntrust_indexes = true").unwrap();
     assert!(
-        !initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+        !initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None, None)
             .await
             .unwrap()
     );
@@ -225,7 +361,7 @@ async fn indexed_full_node_refuses_skipped_legacy_tracker_without_touching_it() 
     );
 
     let cli = NodeCli::parse_from(["neo-node", "--fast-sync"]);
-    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None, None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("TokensTracker"), "{err:#}");
@@ -233,7 +369,7 @@ async fn indexed_full_node_refuses_skipped_legacy_tracker_without_touching_it() 
     // An inactive policy must not change ordinary boot with an optional tracker.
     let offline = NodeCli::parse_from(["neo-node", "--no-fast-sync"]);
     assert!(
-        !initialize_chain_and_run_maintenance(&offline, &config, false, &system, None, None)
+        !initialize_chain_and_run_maintenance(&offline, &config, false, &system, None, None, None)
             .await
             .unwrap()
     );
@@ -293,7 +429,7 @@ async fn indexed_plugins_require_matching_legacy_tracker_before_genesis() {
             .is_none()
     );
     let cli = NodeCli::parse_from(["neo-node", "--fast-sync"]);
-    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None)
+    let err = initialize_chain_and_run_maintenance(&cli, &config, true, &system, None, None, None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("TokensTracker"), "{err:#}");
@@ -307,7 +443,7 @@ async fn indexed_plugins_require_matching_legacy_tracker_before_genesis() {
     )
     .unwrap();
     assert!(
-        !initialize_chain_and_run_maintenance(&cli, &disabled, true, &system, None, None)
+        !initialize_chain_and_run_maintenance(&cli, &disabled, true, &system, None, None, None)
             .await
             .unwrap()
     );

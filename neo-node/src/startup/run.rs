@@ -661,6 +661,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         &system,
         storage_path.as_deref(),
         indexes.logs.as_deref(),
+        dbft_settings.as_ref(),
     )
     .await?
     {

@@ -1,6 +1,8 @@
 //! Genesis, offline maintenance, imports and pre-P2P bootstrap sync.
 
 use super::*;
+use crate::config::DbftSettings;
+use neo_storage::persistence::Store;
 
 #[cfg(test)]
 mod tests;
@@ -66,6 +68,44 @@ pub(super) fn offline_maintenance(cli: &NodeCli) -> bool {
         || crate::env::is_set("NEO_EXIT_AFTER_GENESIS")
 }
 
+/// Offline maintenance runs before the consensus actor opens its recovery store.
+/// Never create a fresh database over a file-mode recovery context.
+fn open_backup_recovery_store(
+    system: &NeoSystem,
+    settings: Option<&DbftSettings>,
+) -> Result<Option<Arc<dyn Store>>> {
+    let Some(settings) = settings.filter(|s| !s.ignore_recovery_logs) else {
+        return Ok(None);
+    };
+    let path = settings.recovery_logs.trim();
+    let dir = std::path::Path::new(path);
+    if path.is_empty() || !dir.try_exists()? {
+        return Ok(None);
+    }
+    let data = dir.join("mdbx.dat");
+    let is_dir = dir.is_dir();
+    if !is_dir || !data.try_exists()? {
+        if !is_dir || dir.join("consensus.context").try_exists()? {
+            bail!(
+                "file-based dBFT recovery cannot be included in an MDBX backup; preserve the context separately"
+            );
+        }
+        return Ok(None);
+    }
+    if settings.network != system.settings().network {
+        bail!("dBFT recovery network does not match the ledger");
+    }
+    let metadata = data.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        bail!("invalid dBFT recovery mdbx.dat");
+    }
+    let store = system.store_provider().get_store(path)?;
+    if !store.supports_durable_writes() {
+        bail!("dBFT recovery requires a durable store");
+    }
+    Ok(Some(store))
+}
+
 pub(super) async fn initialize_chain_and_run_maintenance(
     cli: &NodeCli,
     config: &NodeConfig,
@@ -73,6 +113,7 @@ pub(super) async fn initialize_chain_and_run_maintenance(
     system: &Arc<NeoSystem>,
     storage_path: Option<&str>,
     application_logs_service: Option<&ApplicationLogsService>,
+    dbft_settings: Option<&DbftSettings>,
 ) -> Result<bool> {
     let rewrite_vmstate = crate::env::is_set("NEO_REWRITE_PERSIST_VMSTATE");
     let rewrite_gas_exception = crate::env::is_set("NEO_REWRITE_GAS_EXCEPTION");
@@ -124,8 +165,13 @@ pub(super) async fn initialize_chain_and_run_maintenance(
                 );
             }
         }
-        let backup =
-            crate::sync::backup::create_backup(system, storage_path, backup_dir).map(|report| {
+        let backup = open_backup_recovery_store(system, dbft_settings)
+            .context("failed to open dBFT recovery store for offline backup")
+            // The provider holds only weak references. Keep this handle alive
+            // until create_backup has checkpointed all of the open stores.
+            .and_then(|_recovery| {
+                let report = crate::sync::backup::create_backup(system, storage_path, backup_dir)
+                    .map_err(anyhow::Error::msg)?;
                 info!(
                     target: "neo",
                     backup = %report.target.display(),
@@ -134,9 +180,10 @@ pub(super) async fn initialize_chain_and_run_maintenance(
                     block_height_at_end = report.block_height_at_end,
                     "storage backup written; shutting down"
                 );
+                Ok(())
             });
         shut_down(Arc::clone(system), "after storage backup").await?;
-        backup.map_err(anyhow::Error::msg)?;
+        backup?;
         return Ok(true);
     }
 
