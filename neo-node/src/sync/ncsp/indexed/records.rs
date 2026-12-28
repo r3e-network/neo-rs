@@ -276,6 +276,13 @@ impl Audit {
                 self.archive.verify(view)?;
             }
         }
+        self.finish_indexes(history)
+    }
+
+    pub(super) fn finish_indexes(
+        self,
+        history: &mut SnapshotHistory,
+    ) -> Result<commitment::Commitments> {
         if let Some(logs) = history.application_logs.as_mut() {
             ensure!(self.receipts > 0, "indexed NCSP has no block logs");
             logs.block_logs = Some(self.receipts);

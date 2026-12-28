@@ -220,8 +220,7 @@ impl Policy {
             return required.verify(package, settings, self).map(Some);
         }
         if !self.expected_indexes.is_empty() {
-            let (_, contents) = package.preflight(settings, None)?;
-            self.check_indexes(&contents.index_digests())?;
+            self.check_indexes(&package.preflight_indexes(settings)?)?;
         }
         Ok(None)
     }

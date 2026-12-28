@@ -50,8 +50,16 @@ pub(in crate::sync::ncsp) fn anchor_window_start(
 
 pub(in crate::sync::ncsp) fn read_frame_after_tag(
     reader: &mut impl Read,
-    tag: u8,
+    _tag: u8,
 ) -> Result<(u8, Vec<u8>)> {
+    let (kind, size, compressed) = read_compressed_frame(reader)?;
+    Ok((kind, decompress_payload(&compressed, size)?))
+}
+
+/// Check the bounded frame envelope and compressed byte tag before decoding.
+pub(in crate::sync::ncsp) fn read_compressed_frame(
+    reader: &mut impl Read,
+) -> Result<(u8, usize, Vec<u8>)> {
     let mut kind = [0u8; 1];
     reader.read_exact(&mut kind)?;
     let mut lens = [0u8; 8];
@@ -68,9 +76,7 @@ pub(in crate::sync::ncsp) fn read_frame_after_tag(
     if sha256_prefix4(&compressed) != digest {
         bail!("NCSP v3 frame SHA-256 tag mismatch");
     }
-    let _ = tag;
-    let raw = decompress_payload(&compressed, uncomp)?;
-    Ok((kind[0], raw))
+    Ok((kind[0], uncomp, compressed))
 }
 
 fn verify_block_merkle(block: &Block) -> Result<()> {

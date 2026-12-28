@@ -10,7 +10,9 @@ use super::records::Audit;
 use super::*;
 use crate::sync::ncsp::{detached_signature, v3::frame_reader::for_each_frame};
 use neo_cryptography::{Hex, pqc::ML_DSA_65_PUBLIC_KEY_LEN};
+use neo_system::snapshot_history::{SnapshotIndex, SnapshotIndexDigest};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{self, BufReader, Read, Seek};
 
 struct MeasuredFile {
@@ -69,6 +71,44 @@ impl Package {
         Ok((history, contents))
     }
 
+    /// Native policy pins cover secondary indexes only. Consume the signed
+    /// chain bytes and frame tags without allocating millions of decoded rows
+    /// twice. The normal restore still decodes and audits every primary row.
+    pub(super) fn preflight_indexes(
+        &mut self,
+        settings: &ProtocolSettings,
+    ) -> Result<BTreeMap<SnapshotIndex, SnapshotIndexDigest>> {
+        use crate::sync::ncsp::state_snapshot::bootstrap::read_compressed_frame;
+        use std::io::BufRead;
+
+        let mut saw_chain = false;
+        while self.reader.fill_buf()?.first() == Some(&(Section::Chain as u8)) {
+            self.reader.consume(1);
+            let (kind, size, data) = read_compressed_frame(&mut self.reader)?;
+            ensure!(
+                kind == 0 && size > 0 && !data.is_empty(),
+                "invalid indexed NCSP chain frame"
+            );
+            saw_chain = true;
+        }
+        ensure!(saw_chain, "missing indexed NCSP chain frames");
+        let mut counts = self.counts;
+        counts[Section::Chain.index()] = 0;
+        let audit = self.scan_sections(
+            counts,
+            Audit::for_chain(settings, self.manifest.history.height),
+            |_, _| Ok(()),
+        )?;
+        let mut history = self.manifest.history.clone();
+        // Do not expose a snapshot ID or state digest from this partial decode.
+        let indexes = audit
+            .finish_indexes(&mut history)?
+            .finish(&self.manifest, counts)?
+            .index_digests();
+        self.rewind_after_preflight()?;
+        Ok(indexes)
+    }
+
     /// Verify before any store can be changed. Keep the signed handle open.
     /// Re-read and measure the complete package again during actual restore.
     pub(super) fn preflight(
@@ -81,6 +121,11 @@ impl Package {
             audit.digests.stream_state(path)?;
         }
         let checked = self.decode(audit)?;
+        self.rewind_after_preflight()?;
+        Ok(checked)
+    }
+
+    fn rewind_after_preflight(&mut self) -> Result<()> {
         // scan consumed the complete frame stream and checked EOF. Do not
         // seek through a live read-ahead buffer or hash prefetched bytes twice.
         ensure!(self.reader.buffer().is_empty(), "unconsumed NCSP input");
@@ -92,15 +137,24 @@ impl Package {
             self.manifest == manifest && self.counts == counts,
             "NCSP header changed after preflight"
         );
-        Ok(checked)
+        Ok(())
     }
 
     pub(super) fn scan(
         &mut self,
+        audit: Audit,
+        apply: impl FnMut(Section, Rows) -> Result<()>,
+    ) -> Result<Audit> {
+        self.scan_sections(self.counts, audit, apply)
+    }
+
+    fn scan_sections(
+        &mut self,
+        counts: [u64; STORE_COUNT],
         mut audit: Audit,
         mut apply: impl FnMut(Section, Rows) -> Result<()>,
     ) -> Result<Audit> {
-        let mut frames = FrameState::new(self.counts);
+        let mut frames = FrameState::new(counts);
         for_each_frame(&mut self.reader, |tag, kind, raw| {
             let (section, rows) = frames.decode(tag, kind, &raw)?;
             drop(raw);
@@ -247,4 +301,53 @@ pub(in crate::sync::ncsp) fn inspect(
         policy::write_checkpoint(path, &package.manifest, pins, target, &package.key_sha256)?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_preflight_matches_full_scan_and_rechecks_the_complete_file() {
+        let (source, unused, key, path, _dir) = crate::sync::ncsp::download_fixture();
+        let settings = source.settings();
+        let open =
+            || Package::open(&path, &path.with_extension("ncsp.sig"), key.public_key()).unwrap();
+        let mut package = open();
+        let (_, full) = package.preflight(settings, None).unwrap();
+        let indexes = package.preflight_indexes(settings).unwrap();
+        assert_eq!(indexes.len(), 3);
+        assert_eq!(indexes, full.index_digests());
+        // Both preflights rewind the same handle. The restore must still see
+        // every chain row and the original logical checkpoint.
+        let audit = Audit::for_chain(settings, package.manifest.history.height);
+        let (_, restored) = package.decode(audit).unwrap();
+        assert_eq!(restored.snapshot_id, full.snapshot_id);
+        assert_eq!(restored.contract_state.sha256, full.contract_state.sha256);
+        assert_ne!(restored.contract_state.rows, 0);
+
+        let mut changed = open();
+        changed.digest[0] ^= 1;
+        let error = changed.preflight_indexes(settings).unwrap_err();
+        assert!(
+            error.to_string().contains("changed during verification"),
+            "{error:#}"
+        );
+        let mut incomplete = open();
+        incomplete.counts[Section::Reads.index()] += 1;
+        let error = incomplete.preflight_indexes(settings).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("incomplete indexed NCSP sections"),
+            "{error:#}"
+        );
+        let mut different_header = open();
+        different_header.counts[Section::Chain.index()] += 1;
+        let error = different_header.preflight_indexes(settings).unwrap_err();
+        assert!(error.to_string().contains("header changed"), "{error:#}");
+        for system in [source, unused] {
+            system.shutdown().await.unwrap();
+        }
+    }
 }
