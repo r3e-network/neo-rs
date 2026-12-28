@@ -1,8 +1,14 @@
 # Neo N3 v3.10.2 protocol delta
 
+> Historical compatibility note. The API and test names below refer to
+> the former `neo-core` layout. The current code lives in
+> [neo-protocol](../../neo-protocol/src/contract_scripts.rs) and
+> [neo-execution](../../neo-execution/src/helper.rs).
+> See the [protocol guide](../PROTOCOL_CONSISTENCY.md) for current targets.
+
 ## Overview
 
-neo-rs targets C# [Neo v3.10.2](https://github.com/neo-project/neo/releases/tag/v3.10.2)
+This note records the transition to C# [Neo v3.10.2](https://github.com/neo-project/neo/releases/tag/v3.10.2)
 (`9ca0203`, 2026-10-23). That release is a security patch on top of v3.10.1.
 It does not add a hardfork, a native method, an opcode, or a P2P message.
 
@@ -59,4 +65,7 @@ the only parser is what keeps them on the v3.10.2 rule.
 | `TestIsSignatureContract_WrongCurve` | `test_is_signature_contract_does_not_decode_public_key` |
 | `Test_Verify_MalformedMultiSigWitness` | `test_malformed_multisig_witness_is_not_standard` |
 
-`cargo test -p neo-core --test smart_contract_helper_tests` covers the four.
+The four test names above were recorded at the time of the transition.
+For the current parser and script construction checks run
+`cargo test --locked -p neo-execution --lib helper::tests`.
+The historical integration target was retired with `neo-core`.

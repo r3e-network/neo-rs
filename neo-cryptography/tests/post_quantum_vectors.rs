@@ -10,7 +10,7 @@ use neo_cryptography::post_quantum::{
     verify_falcon_padded_1024, verify_sqisign_i, verify_uov_is_pkc,
 };
 use serde_json::Value;
-use std::path::Path;
+use std::path::PathBuf;
 
 const OFFICIAL_VECTORS_JSON: &str = include_str!("fixtures/post-quantum.json");
 
@@ -127,11 +127,22 @@ fn official_post_quantum_vectors_all_three_algorithms() {
 
 #[test]
 fn official_v3116_full_sweeps_if_present() {
-    let base =
-        Path::new(r"d:\Git\neo-core-v3.11.6\tests\Neo.UnitTests\SmartContract\Native\TestFile");
-    if !base.exists() {
+    // Use the same reference checkout as tools/parity-oracle. An explicit
+    // override must be usable, even when the default checkout is absent.
+    let configured = std::env::var_os("NeoCoreSrc");
+    let checkout = configured.as_ref().map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../neo-core-v3.11.6"),
+        PathBuf::from,
+    );
+    let base = checkout.join("tests/Neo.UnitTests/SmartContract/Native/TestFile");
+    if configured.is_none() && !base.exists() {
         return;
     }
+    assert!(
+        base.is_dir(),
+        "missing NeoCoreSrc reference fixtures at {}",
+        base.display()
+    );
 
     // 1. Boundary 4096 / 4097 byte signatures
     let boundary: Value = serde_json::from_str(

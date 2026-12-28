@@ -9,8 +9,8 @@
     <RootNamespace>CSharpParityOracle</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
-    <NeoCoreSrc Condition="'$(NeoCoreSrc)' == ''">d:\Git\neo-core-v3.11.6</NeoCoreSrc>
-    <NeoNodeSrc Condition="'$(NeoNodeSrc)' == ''">d:\Git\neo-node-v3.11.6</NeoNodeSrc>
+    <NeoCoreSrc Condition="'$(NeoCoreSrc)' == ''">$(MSBuildThisFileDirectory)../../../../neo-core-v3.11.6</NeoCoreSrc>
+    <NeoNodeSrc Condition="'$(NeoNodeSrc)' == ''">$(MSBuildThisFileDirectory)../../../../neo-node-v3.11.6</NeoNodeSrc>
   </PropertyGroup>
 
   <ItemGroup>

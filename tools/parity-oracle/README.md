@@ -1,6 +1,6 @@
 # Neo C# v3.11.6 vs `neo-rs` Differential Parity Oracle
 
-Runs a persistent dual-worker differential harness comparing official **Neo C# `v3.11.6`** (`d:\Git\neo-core-v3.11.6` + `d:\Git\neo-node-v3.11.6`) against **`neo-rs`** across the protocol suites below. The reference uses Neo.VM `v3.11.5`.
+Runs a persistent dual-worker differential harness comparing official **Neo C# `v3.11.6`** against **`neo-rs`** across the protocol suites below. The reference uses Neo.VM `v3.11.5`.
 
 - **`native-surface`**: All 12 native contract hashes, IDs, methods, events, and standards across every hardfork.
 - **`opcodes`**: All **196/196** Neo.VM `v3.11.5` opcodes, edge semantics, `TRY`/`CATCH`/`FINALLY`, `CALLT`, and slot indexing.
@@ -118,7 +118,17 @@ The [block fixture](../state-root-diff/tests/fixtures/test_blocks.json) only spa
 
 ## Build and run
 
-The C# project targets .NET 10. Its `NeoCoreSrc` and `NeoNodeSrc` properties default to `D:\Git\neo-core-v3.11.6` and `D:\Git\neo-node-v3.11.6`. Override both properties when building against different checkouts. Run these commands at the repository root on Windows.
+The C# project targets .NET 10. Check out the `v3.11.6` tags of
+[neo](https://github.com/neo-project/neo/tree/v3.11.6) and
+[neo-node](https://github.com/neo-project/neo-node/tree/v3.11.6) next to
+the neo-rs checkout as `../neo-core-v3.11.6` and `../neo-node-v3.11.6`.
+For other locations, set `NeoCoreSrc` and `NeoNodeSrc` to absolute paths
+in the environment or pass `-p:NeoCoreSrc=... -p:NeoNodeSrc=...` to
+`dotnet build`. The optional full vector test in `neo-cryptography` also
+uses the `NeoCoreSrc` environment variable. Its built-in fixture remains
+available without either checkout.
+
+Run these commands at the repository root on Windows.
 
 ```powershell
 $env:PATH = "C:\Program Files\LLVM\bin;$env:USERPROFILE\.cargo\bin;$env:PATH"
