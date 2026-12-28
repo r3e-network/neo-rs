@@ -129,6 +129,90 @@ fn index_objects_without_stop_at_keeps_everything_above_the_tip() {
     assert_eq!(targets.len(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn neofs_progress_advances_only_for_applied_objects_and_preserves_an_unknown_tip() {
+    use super::{apply_downloaded_block, start_archive_progress};
+    use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
+
+    let validator = neo_wallets::KeyPair::generate().unwrap();
+    let key = validator.get_public_key_point().unwrap();
+    let consensus =
+        neo_execution::Contract::create_multi_sig_contract(1, std::slice::from_ref(&key))
+            .script_hash();
+    let mut settings = neo_protocol::ProtocolSettings::testnet();
+    settings.standby_committee = vec![key];
+    settings.validators_count = 1;
+    let system = neo_system::NeoSystem::new(settings, None, None).unwrap();
+    let recorder = SyncProgress::recording();
+    system
+        .add_service::<SyncProgress, _>(recorder.clone())
+        .unwrap();
+    // An empty address list fails before any dial.
+    assert!(
+        super::run_neofs_block_sync(
+            &system,
+            &settings_with(&[], CONTAINER_ID),
+            system.settings().network
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(recorder.snapshot().unwrap().phase, Phase::Resolving);
+    let mut progress = start_archive_progress(&system, 0);
+    progress.downloading();
+
+    let block = crate::sync::import_acc::signed_empty_block(
+        &validator,
+        system.settings().network,
+        consensus,
+        1,
+        system.genesis_block().hash(),
+    );
+    let mut writer = BinaryWriter::new();
+    block.serialize(&mut writer).unwrap();
+    let bytes = writer.into_bytes();
+    let object = || NeoFsObject {
+        object_id: None,
+        signature: None,
+        header: None,
+        payload: bytes.clone(),
+    };
+    apply_downloaded_block(&system, &mut progress, 1, object())
+        .await
+        .unwrap();
+    assert!(
+        apply_downloaded_block(&system, &mut progress, 2, object())
+            .await
+            .is_err()
+    );
+    drop(progress);
+    let events = recorder.events();
+    assert!(events.iter().all(|event| {
+        event.kind == SyncKind::Neofs
+            && event.total.is_none()
+            && event.target_height.is_none()
+            && event.done <= 1
+    }));
+    assert!(events.iter().any(|event| {
+        event.phase == Phase::Replaying && event.unit == Some(Unit::Blocks) && event.done == 1
+    }));
+    assert_eq!(system.current_block_index(), 1);
+    drop(start_archive_progress(&system, 4));
+    let resumed = recorder.events();
+    let event = resumed.last().unwrap();
+    assert_eq!(event.phase, Phase::Resolving);
+    assert_eq!(event.done, 1);
+    assert_eq!(event.total, Some(4));
+    assert_eq!(event.target_height, Some(4));
+    drop(start_archive_progress(&system, 0));
+    let fresh = recorder.events();
+    let event = fresh.last().unwrap();
+    assert_eq!(event.done, 1);
+    assert_eq!(event.total, None);
+    assert_eq!(event.target_height, None);
+    system.shutdown().await.unwrap();
+}
+
 fn serialized_block(index: u32, prev_hash: [u8; 32]) -> Vec<u8> {
     let mut block = Block::new();
     block.header.set_index(index);

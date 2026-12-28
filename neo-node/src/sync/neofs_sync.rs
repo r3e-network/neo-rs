@@ -54,6 +54,7 @@ use neo_system::state_service::snapshot_manifest::verify_and_apply_manifest_chun
 use tracing::{info, warn};
 
 use crate::config::NeoFsSyncSection;
+use crate::sync::progress::{BlockProgress, Phase, SyncKind, SyncProgress};
 
 /// Container attribute that must carry the decimal network magic (the
 /// fetchers' fail-fast gate, neo-go `containerMagic` check).
@@ -85,6 +86,19 @@ fn validate_config(settings: &NeoFsSyncSection) -> Result<ContainerId> {
     Ok(container)
 }
 
+fn start_archive_progress(system: &NeoSystem, stop_at: u32) -> BlockProgress {
+    let progress = SyncProgress::of(system);
+    progress.begin(SyncKind::Neofs, Phase::Resolving);
+    // The search API returns a page, not the archive's final height.
+    let target = (stop_at != 0).then_some(stop_at);
+    BlockProgress::new(
+        progress,
+        Phase::Resolving,
+        system.current_block_index(),
+        target,
+    )
+}
+
 /// Runs the NeoFS archive bootstrap on the live system.
 ///
 /// No-op when the archive has no object above the local height; fails when
@@ -96,6 +110,7 @@ pub(crate) async fn run_neofs_block_sync(
     settings: &NeoFsSyncSection,
     network: u32,
 ) -> Result<()> {
+    let mut progress = start_archive_progress(system, settings.stop_at);
     let container = validate_config(settings)?;
     let pool = Pool::new(settings.addresses.clone())
         .context("neofs sync: failed to build the storage node pool")?;
@@ -176,6 +191,10 @@ pub(crate) async fn run_neofs_block_sync(
 
         // Download concurrently, apply in height order (`buffered` keeps
         // the output ordered, so no reorder buffer is needed).
+        // Page boundaries must not reset the rate or force a log per object.
+        if applied_total == 0 {
+            progress.downloading();
+        }
         let mut fetched = stream::iter(targets.into_iter().map(|(index, object)| {
             let address = ObjectAddress { container, object };
             let pool = &pool;
@@ -188,15 +207,7 @@ pub(crate) async fn run_neofs_block_sync(
             let object = result.with_context(|| {
                 format!("neofs sync: failed to download the block object for height {index}")
             })?;
-            let system_for_apply = Arc::clone(system);
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let block = decode_block_object(&object).with_context(|| {
-                    format!("neofs sync: failed to decode the block object for height {index}")
-                })?;
-                apply_block_object(&system_for_apply, index, block)
-            })
-            .await
-            .context("neofs sync: apply block task failed")??;
+            apply_downloaded_block(system, &mut progress, index, object).await?;
             applied_in_page += 1;
             applied_total += 1;
             if applied_total.is_multiple_of(PROGRESS_INTERVAL) {
@@ -230,6 +241,25 @@ pub(crate) async fn run_neofs_block_sync(
         elapsed_secs = started.elapsed().as_secs_f64(),
         "neofs sync: archive bootstrap complete"
     );
+    Ok(())
+}
+
+async fn apply_downloaded_block(
+    system: &Arc<NeoSystem>,
+    progress: &mut BlockProgress,
+    index: u32,
+    object: NeoFsObject,
+) -> Result<()> {
+    let system_for_apply = Arc::clone(system);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let block = decode_block_object(&object).with_context(|| {
+            format!("neofs sync: failed to decode the block object for height {index}")
+        })?;
+        apply_block_object(&system_for_apply, index, block)
+    })
+    .await
+    .context("neofs sync: apply block task failed")??;
+    progress.accepted(index);
     Ok(())
 }
 

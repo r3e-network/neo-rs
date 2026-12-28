@@ -22,6 +22,8 @@ mod session;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "neofs-sync"))]
+pub(super) use tests::signed_empty_block;
 
 pub(crate) use crate::sync::import_telemetry::ImportSummary;
 

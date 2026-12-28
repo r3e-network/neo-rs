@@ -3,6 +3,7 @@ use super::logs::*;
 use super::parallel_replay::ParallelReplayCoordinator;
 use crate::sync::import_batching::{BlockMeta, DrainTrigger, ImportDrainPolicy};
 use crate::sync::import_telemetry::ImportCounters;
+use crate::sync::progress::BlockProgress;
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
 use neo_primitives::codec::{MemoryReader, Serializable};
@@ -115,6 +116,7 @@ pub(super) struct ImportRun<'a> {
     pub(super) progress_window_height: u32,
     pub(super) progress_window_counters: ImportCounters,
     pub(super) progress_emissions: u64,
+    pub(super) progress: BlockProgress,
     pub(super) parallel_replay: Option<ParallelReplayCoordinator>,
 }
 
@@ -125,6 +127,7 @@ impl<'a> ImportRun<'a> {
         started_at: Instant,
         policy: ImportDrainPolicy,
         stop_height: Option<u32>,
+        progress: BlockProgress,
     ) -> Result<Self> {
         // The parent of the first decoded block is the tip this process starts
         // from. It is only unknown for a store that has no current block, in
@@ -156,6 +159,7 @@ impl<'a> ImportRun<'a> {
             progress_window_height: current_height,
             progress_window_counters: ImportCounters::default(),
             progress_emissions: 0,
+            progress,
             parallel_replay: None,
         })
     }
@@ -269,19 +273,23 @@ impl<'a> ImportRun<'a> {
         self.last_accepted_hash = outcome.hash;
         self.chain_parent = Some(outcome.hash);
         self.imported = self.imported.saturating_add(outcome.accepted);
+        self.progress.accepted(self.current_height);
     }
 
     /// Runs the checkpoint, stop-height and progress steps of an accepted unit.
     pub(super) fn after_unit(&mut self) -> Result<bool> {
+        let stopping = self
+            .stop_height
+            .is_some_and(|limit| self.current_height >= limit);
+        if stopping {
+            self.progress.flushing();
+        }
         let periodic_flush_due = self.imported.is_multiple_of(self.policy.flush_interval);
         if periodic_flush_due {
             self.checkpoint("periodic")?;
         }
 
-        if self
-            .stop_height
-            .is_some_and(|limit| self.current_height >= limit)
-        {
+        if stopping {
             if !periodic_flush_due {
                 self.checkpoint("stop-height")?;
             }

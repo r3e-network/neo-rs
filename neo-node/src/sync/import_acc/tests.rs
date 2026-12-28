@@ -472,7 +472,7 @@ fn empty_block(index: u32, prev_hash: UInt256) -> Block {
 ///
 /// `consensus` is the multisig address the predecessor names as its next
 /// consensus, which is the address the header witness is checked against.
-fn signed_empty_block(
+pub(in crate::sync) fn signed_empty_block(
     signer: &KeyPair,
     network: u32,
     consensus: UInt160,
@@ -679,3 +679,4 @@ fn stage_block(logs: &ApplicationLogsService, system: &Arc<NeoSystem>, block: &B
 
 mod part_1;
 mod part_2;
+mod progress;

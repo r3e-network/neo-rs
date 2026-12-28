@@ -12,6 +12,7 @@ use crate::sync::import_telemetry::{
     FastPathDeltas, ImportCounters, LogsDeltas, ParallelDeltas, PersistenceProfileDeltas,
     nanos_to_millis,
 };
+use crate::sync::progress::{BlockProgress, Phase, SyncKind, SyncProgress};
 use anyhow::{Context, Result, bail};
 use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_system::{NeoSystem, PERSISTENCE_STAGE_NESTING};
@@ -105,11 +106,13 @@ fn is_zip_archive(path: &Path, file: &mut File) -> Result<bool> {
 /// `.acc.zip` archive with an 8 MiB buffered reader. Zero `unsafe`.
 fn with_acc_stream<T>(
     path: &Path,
-    f: impl FnOnce(&mut AccByteStream<'_>, bool) -> Result<T>,
+    progress: SyncProgress,
+    f: impl FnOnce(&mut AccByteStream<'_>, SyncProgress) -> Result<T>,
 ) -> Result<T> {
     let mut file = File::open(path)
         .with_context(|| format!("failed to open import file {}", path.display()))?;
     if is_zip_archive(path, &mut file)? {
+        progress.begin(SyncKind::Acc, Phase::Extracting);
         let mut archive = zip::ZipArchive::new(file)
             .with_context(|| format!("failed to open zip archive {}", path.display()))?;
         let entry_name = archive
@@ -136,11 +139,12 @@ fn with_acc_stream<T>(
             ACC_STREAM_BUFFER_BYTES,
             entry_read,
         ));
-        f(&mut stream, true)
+        f(&mut stream, progress)
     } else {
+        progress.begin(SyncKind::Acc, Phase::Replaying);
         let mut stream =
             AccByteStream::File(BufReader::with_capacity(ACC_STREAM_BUFFER_BYTES, file));
-        f(&mut stream, false)
+        f(&mut stream, progress)
     }
 }
 
@@ -204,12 +208,12 @@ fn import_acc_file_inner(
         bail!("import file does not exist: {}", path.display());
     }
 
-    with_acc_stream(path, |reader, is_zip| {
+    with_acc_stream(path, SyncProgress::of(system), |reader, progress| {
         import_acc_stream_inner(
             system,
             path,
             reader,
-            is_zip,
+            progress,
             storage_path,
             stop_height,
             policy_override,
@@ -329,7 +333,7 @@ fn import_acc_stream_inner(
     system: &Arc<NeoSystem>,
     path: &Path,
     reader: &mut AccByteStream<'_>,
-    is_zip: bool,
+    progress: SyncProgress,
     storage_path: Option<&str>,
     stop_height: Option<u32>,
     policy_override: Option<ImportDrainPolicy>,
@@ -344,6 +348,13 @@ fn import_acc_stream_inner(
 
     let current_height = system.current_block_index();
     let started_at = Instant::now();
+    // ZIP entries are inflated as we read them. Once the header is known,
+    // report the ledger frontier rather than compressed or decoded bytes.
+    let target = declared_count
+        .checked_sub(1)
+        .and_then(|offset| declared_start.checked_add(offset))
+        .map(|end| end.min(stop_height.unwrap_or(u32::MAX)));
+    let progress = BlockProgress::new(progress, Phase::Replaying, current_height, target);
 
     // Stop-height boundary. A resumed import whose local height already meets
     // the limit must not read or import another archive record, so this returns
@@ -421,11 +432,18 @@ fn import_acc_stream_inner(
 
     // Run state. `imported` counts accepted blocks only, and `run` owns every
     // frontier so a failed unit can never advance the imported count.
-    let mut run = ImportRun::new(system, storage_path, started_at, policy, stop_height)?;
+    let mut run = ImportRun::new(
+        system,
+        storage_path,
+        started_at,
+        policy,
+        stop_height,
+        progress,
+    )?;
 
     // Validate and seek before opening import sessions or switching write
     // modes. An invalid index must leave the node ready for a retry.
-    let first_item = if !is_zip
+    let first_item = if matches!(reader, AccByteStream::File(_))
         && let Some(resume) =
             indexed_resume_position(path, declared_start, declared_count, current_height)?
     {
@@ -783,6 +801,7 @@ fn import_acc_stream_inner(
     // snapshot pins and all handlers/state_reads flags are restored cleanly.
     let mut loop_result = match loop_result {
         Ok(()) => {
+            run.progress.flushing();
             if let Some(replay) = run.parallel_replay.take() {
                 replay.finish(run.current_height)
             } else {
