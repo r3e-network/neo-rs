@@ -1,22 +1,33 @@
-#![allow(dead_code, unused_imports)]
-
 use super::*;
 use neo_cryptography::Hex;
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 
 #[test]
 fn test_metadata_unknown_production_fails_closed_even_under_tools() {
-    for name in ["neo-new-production", "unprefixed-production"] {
+    for name in [
+        "neo-new-production",
+        "unprefixed-production",
+        "neo-config",
+        "neo-telemetry",
+    ] {
         let error = WorkspaceGraph::from_metadata(&fixture_metadata(vec![fixture_package(
             name,
             "tools/unknown",
         )]))
         .unwrap_err();
         assert!(error.contains("Unclassified workspace member"));
+    }
+}
+
+#[test]
+fn test_dev_only_edges_reject_normal_and_build_dependencies() {
+    for &(from, to) in DEV_ONLY_EDGES {
+        for kind in [Value::Null, serde_json::json!("build")] {
+            let mut dependency = fixture_dependency(to, to);
+            dependency["kind"] = kind;
+            let graph = fixture_pair(from, to, dependency);
+            let error = graph.validate_edges(ALLOWED_EDGES).unwrap_err();
+            assert!(error.contains("Dev-only edge promoted"), "{error}");
+        }
     }
 }
 

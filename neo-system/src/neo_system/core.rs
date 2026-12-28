@@ -3,52 +3,10 @@
 //! This module contains the main `NeoSystem` and `NeoSystemContext` types that form
 //! the heart of the Neo N3 blockchain node implementation.
 //!
-//! # Architecture
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                       NeoSystem                              │
-//! │  ┌─────────────────────────────────────────────────────────┐│
-//! │  │                  NeoSystemContext                        ││
-//! │  │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌─────────────┐ ││
-//! │  │  │ Ledger   │ │ MemPool  │ │ StateStore│ │ LocalNode   │ ││
-//! │  │  │ Service  │ │ Service  │ │ Service   │ │ (P2P)       │ ││
-//! │  │  └──────────┘ └──────────┘ └──────────┘ └─────────────┘ ││
-//! │  │  ┌──────────┐ ┌──────────┐ ┌──────────────────────────┐ ││
-//! │  │  │ Plugin   │ │ Service  │ │ Event Handlers           │ ││
-//! │  │  │ Manager  │ │ Registry │ │ (Commit, Notify, Log)    │ ││
-//! │  │  └──────────┘ └──────────┘ └──────────────────────────┘ ││
-//! │  └─────────────────────────────────────────────────────────┘│
-//! │  ┌─────────────────────────────────────────────────────────┐│
-//! │  │                    Actor System                          ││
-//! │  │  ┌──────────┐ ┌──────────┐ ┌──────────┐                 ││
-//! │  │  │Blockchain│ │TaskManager│ │TxRouter  │                 ││
-//! │  │  │  Actor   │ │  Actor   │ │  Actor   │                 ││
-//! │  │  └──────────┘ └──────────┘ └──────────┘                 ││
-//! │  └─────────────────────────────────────────────────────────┘│
-//! └─────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! # Key Components
-//!
-//! - [`NeoSystem`]: Main entry point, owns the actor system and provides public API
-//! - [`NeoSystemContext`]: Internal context holding services, event handlers, and state
-//! - [`ServiceRegistry`]: Type-safe service discovery (see [`super::registry`])
-//! # Thread Safety
-//!
-//! Both `NeoSystem` and `NeoSystemContext` are designed for concurrent access:
-//! - Services are wrapped in `Arc` for shared ownership
-//! - Event handlers use `RwLock` for safe concurrent registration
-//! - Actor communication is message-based and inherently thread-safe
-//!
-//! # Lock Ordering
-//!
-//! To prevent deadlocks, locks must be acquired in this order:
-//! 1. `store_cache` (persistence layer)
-//! 2. `header_cache` (block headers)
-//! 3. `mempool` (transaction pool)
-//! 4. `relay_cache` (extensible payloads)
-//! 5. Event handler locks (any order among themselves)
+//! [`NeoSystem`] owns the runtime and actor tasks. Actors share a
+//! [`NeoSystemContext`] with a typed extension map, handler lists and handles
+//! to the blockchain, local node, task manager and transaction router.
+//! See [`NeoSystem`] for the locking rules.
 
 use parking_lot::{Mutex, RwLock};
 
@@ -106,26 +64,16 @@ static TEST_SYSTEM_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()))
 ///
 /// # Lock Ordering
 ///
-/// To prevent deadlocks, locks must be acquired in the following order:
-///
-/// 1. `context.extensions` (RwLock)
-/// 2. `self_ref` (Mutex)
-///
-/// For `NeoSystemContext`:
-/// 1. `system` (RwLock)
-/// 2. `current_wallet` (RwLock)
-/// 3. `wallet_changed_handlers` (RwLock)
-/// 4. `committing_handlers` (RwLock)
-/// 5. `committed_handlers` (RwLock)
-/// 6. `transaction_added_handlers` (RwLock)
-/// 7. `transaction_removed_handlers` (RwLock)
-/// 8. `log_handlers` (RwLock)
-/// 9. `logging_handlers` (RwLock)
-/// 10. `notify_handlers` (RwLock)
-/// 11. `memory_pool` (Mutex)
-///
-/// **Important**: Never hold a lock across an `.await` point. If async operations
-/// are needed, clone the data or drop the lock before awaiting.
+/// - Release `context.extensions` before taking `self_ref` in service registration.
+/// - Access `current_wallet` and `wallet_changed_handlers` in separate scopes.
+///   Invoke wallet callbacks after releasing both guards.
+/// - When snapshotting both commit handler lists together, read
+///   `committing_handlers` before `committed_handlers`. Clone the lists before
+///   invoking callbacks.
+/// - For post-persist pool updates, sample the header backlog and obtain any
+///   required read view before locking `memory_pool` for the update.
+/// - Release synchronous guards before `.await`. Shutdown takes task handles
+///   out of `core_tasks` before joining them.
 pub struct NeoSystem {
     settings: ProtocolSettings,
     event_bus: SystemEventBus,

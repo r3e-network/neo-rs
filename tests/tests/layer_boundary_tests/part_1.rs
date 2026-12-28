@@ -1,24 +1,34 @@
-#![allow(dead_code, unused_imports)]
-
 use super::*;
-use neo_cryptography::Hex;
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 
 #[test]
-fn test_layer_0_has_no_neo_dependencies() {
-    let name = "neo-primitives";
-    assert!(
-        workspace_graph().dependencies(name).is_empty(),
-        "Strict foundation {name} has internal dependencies"
-    );
+fn test_policy_matches_workspace_declarations() {
+    let graph = workspace_graph();
+    // One pair can have both normal and dev declarations, e.g. the node's
+    // keystore dependency. Only pairs without any normal/build use are dev-only.
+    let mut declared = BTreeSet::new();
+    let mut compiled = BTreeSet::new();
+    for edge in &graph.edges {
+        let from = &graph.members[&edge.from];
+        if from.kind.is_production() {
+            let pair = (from.name.as_str(), graph.members[&edge.to].name.as_str());
+            declared.insert(pair);
+            if edge.kind != "dev" {
+                compiled.insert(pair);
+            }
+        }
+    }
+    for &pair in ALLOWED_EDGES {
+        assert!(declared.contains(&pair), "Stale policy edge {pair:?}");
+        assert_eq!(
+            DEV_ONLY_EDGES.contains(&pair),
+            !compiled.contains(&pair),
+            "Wrong dev-only classification for {pair:?}"
+        );
+    }
 }
 
 #[test]
-fn test_storage_only_depends_on_primitives_and_neutral_io() {
+fn test_storage_only_depends_on_primitives() {
     let dependencies: BTreeSet<_> = workspace_graph()
         .dependencies("neo-storage")
         .into_iter()
@@ -31,7 +41,7 @@ fn test_storage_only_depends_on_primitives_and_neutral_io() {
 }
 
 #[test]
-fn test_storage_to_io_is_an_exact_one_way_neutral_edge() {
+fn test_storage_to_primitives_is_an_exact_one_way_edge() {
     let graph = fixture_pair(
         "neo-storage",
         "neo-primitives",
@@ -84,10 +94,8 @@ fn test_rocksdb_is_removed_and_mdbx_is_opt_in_at_the_storage_owner() {
     );
 }
 
-// Phase 9 (F14/F17): optional transports and non-protocol extensions stay behind
-// explicit features. Default-on for the transports keeps existing consumers
-// working; the native-contract extension stays opt-in so nothing can depend on
-// it implicitly.
+// The node chooses its default feature profile. Library users select transports
+// and optional extensions independently.
 #[test]
 fn test_optional_transports_and_extensions_are_feature_gated() {
     // Ship both operator interfaces in the standard executable. The runtime
@@ -168,8 +176,7 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
             .contains("optional = true"),
         "neo-node must keep neo-probe optional behind ai-diagnostics"
     );
-    // F14 neo-node: the RocksDB backend is owned by neo-storage, so the assembly
-    // must not resurrect a direct edge on the crate itself.
+    // The retired backend must also stay out of the assembly crate.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let node = std::fs::read_to_string(root.join("neo-node/Cargo.toml")).unwrap();
     let mut section = "";
@@ -182,7 +189,7 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
         if section.contains("dependencies") {
             assert!(
                 !trimmed.starts_with("rocksdb =") && !trimmed.starts_with("rocksdb."),
-                "neo-node/Cargo.toml ({section}): RocksDB is reached through neo-storage/rocksdb, not a direct dependency"
+                "neo-node/Cargo.toml ({section}): RocksDB has been removed"
             );
         }
     }
@@ -207,7 +214,7 @@ fn test_crypto_only_depends_on_layer_0() {
 }
 
 #[test]
-fn test_strict_l0_l1_l3_production_invariants() {
+fn test_strict_production_invariants() {
     let graph = workspace_graph();
     assert_eq!(
         graph.production_dependencies("neo-protocol"),
@@ -374,7 +381,7 @@ fn test_metadata_combined_alias_build_optional_target_declaration_is_retained() 
 }
 
 #[test]
-fn test_metadata_nested_members_and_signer_server_are_classified() {
+fn test_metadata_nested_tool_and_assembly_are_classified() {
     let mut tool = fixture_package("state-root-diff", "tools/state-root-diff");
     tool["publish"] = Value::Null;
     tool["dependencies"] = serde_json::json!([fixture_dependency("neo-primitives", "primitives")]);

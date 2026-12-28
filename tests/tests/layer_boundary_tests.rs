@@ -1,9 +1,7 @@
-#![allow(dead_code, unused_imports)]
 //! Four-layer architecture guard using Cargo's complete dependency declarations.
 //! L0: foundations; L1: protocol/execution; L2: services; L3: assembly.
 //! Numeric layer order never grants an edge. Every production edge is reviewed.
 
-use neo_cryptography::Hex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -36,18 +34,11 @@ impl MemberKind {
 fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<MemberKind, String> {
     use Layer::*;
     let production = match name {
-        "neo-primitives" | "neo-cryptography" | "neo-mpt" | "neo-config"
-        | "neo-storage" => Some(Foundation),
-        "neo-vm"
-        | "neo-protocol"
-        | "neo-execution" => Some(ProtocolExecution),
-        "neo-p2p" | "neo-consensus" | "neo-rpc-server"
-        | "neo-telemetry" | "neo-neofs" | "neo-oracle"
-        | "neo-wallets" | "neo-keystore" | "neo-probe" | "neo-system"
-        // Browser light client and its WebAssembly shell: header chain, state
-        // proofs and transaction signing over the execution vocabulary and the
-        // core wallet; no node, storage backend or sockets.
-        | "neo-light-client" | "neo-web" => Some(Services),
+        "neo-primitives" | "neo-cryptography" | "neo-mpt" | "neo-storage" => Some(Foundation),
+        "neo-vm" | "neo-protocol" | "neo-execution" => Some(ProtocolExecution),
+        "neo-p2p" | "neo-consensus" | "neo-rpc-server" | "neo-neofs" | "neo-oracle"
+        | "neo-wallets" | "neo-keystore" | "neo-probe" | "neo-system" | "neo-light-client"
+        | "neo-web" => Some(Services),
         "neo-node" => Some(Assembly),
         _ => None,
     };
@@ -74,8 +65,7 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
             ));
         }
     };
-    // Existing tools/bench have no publish restriction in their manifests;
-    // their exemption is the exact reviewed name/path, not a publish heuristic.
+    // Tests and the separate fuzz workspace also require publish = false.
     if matches!(kind, MemberKind::Tests | MemberKind::Fuzz)
         && package["publish"] != serde_json::json!([])
     {
@@ -84,8 +74,8 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
     Ok(kind)
 }
 
-// Reviewed production edges, including explicit same-layer edges. Planned names
-// above reserve ownership only; no new crates/manifests are created by this test.
+// All declared pairs between production members, including optional, target,
+// build and test dependencies. DEV_ONLY_EDGES further limits test-only pairs.
 const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-storage", "neo-primitives"),
     ("neo-cryptography", "neo-primitives"),
@@ -93,7 +83,6 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-mpt", "neo-primitives"),
     ("neo-vm", "neo-cryptography"),
     ("neo-vm", "neo-primitives"),
-    ("neo-protocol", "neo-config"),
     ("neo-protocol", "neo-cryptography"),
     ("neo-protocol", "neo-primitives"),
     ("neo-p2p", "neo-cryptography"),
@@ -120,8 +109,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-consensus", "neo-vm"),
     // Test-only edge (kind dev): mempool/consensus tests use wallet fixtures.
     ("neo-consensus", "neo-wallets"),
-    // Phase 2 S5: neo-rpc-client merged into neo-rpc-server::client;
-    // neo-rpc-server keeps the shared client + server surface.
+    // The RPC server also owns ApplicationLogs and TokensTracker.
     ("neo-rpc-server", "neo-primitives"),
     ("neo-rpc-server", "neo-cryptography"),
     ("neo-rpc-server", "neo-mpt"),
@@ -133,24 +121,16 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-rpc-server", "neo-wallets"),
     ("neo-rpc-server", "neo-keystore"),
     ("neo-rpc-server", "neo-system"),
-    // Phase 1 S1: RPC server relay/session bind the extracted P2P surface.
     ("neo-rpc-server", "neo-p2p"),
-    // Phase 1 S3: RPC server state endpoints bind the extracted state service.
-    // neo-tee, neo-hsm, and neo-signer-server merged into neo-wallets.
-    // neo-probe merged into neo-node; neo-validator extracted to tools/neo-validator.
-    // Optional `admin` feature: dependency-free web console mounted by the
-    // daemon; the console itself has no internal dependencies.
+    // Assembly selects the runtime integrations, including optional NeoFS and AI.
     ("neo-node", "neo-consensus"),
     ("neo-node", "neo-cryptography"),
     ("neo-node", "neo-mpt"),
-    // Optional `neofs-sync` feature lives in neo-system::oracle.
     ("neo-node", "neo-p2p"),
     ("neo-node", "neo-neofs"),
     ("neo-node", "neo-oracle"),
     ("neo-node", "neo-rpc-server"),
-    ("neo-node", "neo-telemetry"),
     ("neo-node", "neo-vm"),
-    // Assembly composes lower layers directly; reviewed downward edges.
     ("neo-node", "neo-primitives"),
     ("neo-node", "neo-protocol"),
     ("neo-node", "neo-wallets"),
@@ -158,19 +138,13 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-node", "neo-probe"),
     ("neo-node", "neo-storage"),
     ("neo-node", "neo-system"),
-    // Wave B/C consumer repoints: direct deps on authoritative crates.
     ("neo-node", "neo-execution"),
-    ("neo-node", "neo-config"),
-    // Native implementations may use the engine, never the reverse direction.
-    // Decomposed protocol/execution crates (Phase 2), verified one by one
-    // against locked `cargo metadata` declarations; downward edges only.
     ("neo-execution", "neo-cryptography"),
     ("neo-execution", "neo-mpt"),
     ("neo-execution", "neo-primitives"),
     ("neo-execution", "neo-protocol"),
     ("neo-execution", "neo-storage"),
     ("neo-execution", "neo-vm"),
-    ("neo-execution", "neo-config"),
     ("neo-wallets", "neo-cryptography"),
     ("neo-wallets", "neo-primitives"),
     ("neo-wallets", "neo-protocol"),
@@ -188,29 +162,13 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-system", "neo-mpt"),
     ("neo-system", "neo-execution"),
     ("neo-system", "neo-storage"),
-    // Task W3-C2: the moved converters (and NeoSystem unit tests) build
-    // execution payload types directly.
     ("neo-system", "neo-protocol"),
-    // Task W3-C2: the P2P actors moved in and bind to the shared caches
-    // (HashSetCache/RelayCache) exposed by the neutral codec crate.
-    // Task W3-C2: `oracle_service` composes neo_oracle.
     ("neo-system", "neo-p2p"),
-    // Phase 1 S3: the state-service shim (`pub use neo_state_service as
-    // state_service`) binds the extracted service; same-layer service edge,
-    // same pattern as neo-p2p/neo-mempool.
     ("neo-system", "neo-primitives"),
-    // Task 208: state verification service moved from neo-core into
-    // neo-system; it binds directly to the unified signing service (now in
-    // neo-wallets) and builds witness invocation scripts with VM opcodes.
     ("neo-system", "neo-wallets"),
     ("neo-system", "neo-keystore"),
     ("neo-system", "neo-vm"),
-    // Task 230 (D2 phase 1): authoritative CoreError/CoreResult live in
-    // neo-smart-contract; neo-system binds them directly instead of the
-    // neo-core error re-export shim.
-    // Browser light client: header chain, state proofs and transaction signing
-    // over the execution vocabulary and the core wallet (same-layer edge, same
-    // pattern as neo-rpc-client -> neo-wallets).
+    // Light-client tests can use the full engine to check the client's results.
     ("neo-light-client", "neo-cryptography"),
     ("neo-light-client", "neo-mpt"),
     ("neo-light-client", "neo-execution"),
@@ -229,20 +187,14 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-web", "neo-wallets"),
 ];
 
-// Policy edges that exist ONLY as Cargo dev-dependencies (test-only). Cargo
-// permits a dev-dependency cycle, so the acyclic guard ignores dev edges. The
-// static-policy fixture must mark these kind=dev as well; otherwise it flattens
-// them into normal edges and fabricates a cycle that cannot occur in the real
-// metadata graph (e.g. neo-mempool <-> neo-wallets).
+// Cargo permits dev-dependency cycles. Preserve the declaration kind both
+// when validating metadata and when building the static cycle fixture.
 const DEV_ONLY_EDGES: &[(&str, &str)] = &[
     ("neo-consensus", "neo-wallets"),
     ("neo-consensus", "neo-vm"),
     ("neo-light-client", "neo-execution"),
     ("neo-light-client", "neo-vm"),
     ("neo-web", "neo-execution"),
-    // Phase 1 S1: OpCode is used only by remote_node/bloom_filter unit tests.
-    // Scheduling tests use a local in-memory P2PContext stub, so no dev edge
-    // back to neo-system exists (a dev cycle would duplicate the trait).
     ("neo-p2p", "neo-vm"),
 ];
 

@@ -1,716 +1,121 @@
-# Neo-rs Architecture
+# Neo-rs architecture
 
-> **Version**: 1.2.0
-> **Last Updated**: 2026-12-25
-> **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5). CI surface-parity jobs verify native methods (131/131), syscalls (43/43), P2P commands (23/23), and opcodes (196/196) against C# `v3.11.6` and NeoVM `v3.11.5`.
+Start at [neo-node/src/main.rs](neo-node/src/main.rs) for process dispatch and
+[neo-system/src/neo_system/core.rs](neo-system/src/neo_system/core.rs) for a running N3 node.
+The protocol compatibility targets are Neo N3 v3.11.6, including HF_Iara, and NeoVM v3.11.5.
+Each network's [protocol settings](neo-protocol/src/config.rs) determine activation heights.
 
-This document describes the architecture of the `neo-rs` project, an AI-driven Rust implementation of the Neo N3 blockchain full node. The workspace follows an acyclic **5-layer architecture** across 19 production/runtime crates plus `tests`, `benches-package`, and 5 tooling crates (26 workspace members in root `Cargo.toml`, enforced by `tests/tests/layer_boundary_tests`):
+## Workspace map
 
-- **L0 Foundation (`#![no_std]` + `alloc`)**: `neo-primitives`, `neo-cryptography` (including NIST FIPS 203 `ML-KEM-768`, FIPS 204 `ML-DSA-65`, and Neo `v3.11.6` post-quantum signature verifiers)
-- **L1 Protocol**: `neo-protocol`
-- **L2 Deterministic Core Kernel**: `neo-mpt`, `neo-storage` (`MDBX + StaticFiles`), `neo-vm`, `neo-execution` (12 native contracts + ledger)
-- **L3 Services, Networking & Security**: `neo-p2p`, `neo-neofs`, `neo-oracle`, `neo-light-client`, `neo-web` (WASM), `neo-rpc-server`, `neo-system`, `neo-wallets`, `neo-keystore` (HSM/TEE/TPM/TSS/SecureSign), `neo-consensus`
-- **L4 Daemon, AI Runtime & Tooling**: `neo-probe`, `neo-node`, `tools/{neo-anvil, neo-validator, state-root-diff, parity-oracle, parity-fuzz}`
+The root [Cargo manifest](Cargo.toml) selects `neo-node` as its default member.
+The [boundary tests](tests/tests/layer_boundary_tests.rs) classify 19 production
+packages in four layers. Arrows below show selected direct dependencies.
+The full set of allowed pairs lives in the tests.
 
-## Table of Contents
-
-- [Architecture Overview](#architecture-overview)
-- [Layered Architecture](#layered-architecture)
-- [Dependency Rules](#dependency-rules)
-- [Crate Organization](#crate-organization)
-- [API Design Principles](#api-design-principles)
-- [Error Handling Strategy](#error-handling-strategy)
-- [Module Organization Guidelines](#module-organization-guidelines)
-- [C# Compatibility Matrix](#c-compatibility-matrix)
-
----
-
-## Architecture Overview
-
-Neo-rs follows a **strict layered architecture** with clear dependency boundaries. The architecture is designed to:
-
-1. **Maintain C# compatibility**: Byte-for-byte serialization parity with the official Neo C# implementation
-2. **Enable modularity**: Each layer can be tested and developed independently
-3. **Support multiple deployment scenarios**: From lightweight clients to full consensus nodes
-4. **Ensure type safety**: Leverage Rust's type system for compile-time correctness guarantees
-
-### High-Level Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                   L4 DAEMON, AI RUNTIME & TOOLING                           │
-│  neo-node (default: mdbx) · neo-probe (opt-in) · tools/* · zkvm             │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                  L3 SERVICES, NETWORKING & SECURITY                         │
-│  neo-rpc-server · neo-system · neo-consensus · neo-p2p · neo-oracle         │
-│  neo-neofs · neo-wallets · neo-keystore · neo-light-client · neo-web        │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                   L2 DETERMINISTIC CORE KERNEL                              │
-│  neo-execution (12 natives + ledger) · neo-vm (32B StackItem, 0 unsafe)     │
-│  neo-storage (MDBX + StaticFiles) · neo-mpt (StateRoot & Proofs, 0 unsafe)  │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                        L1 PROTOCOL LAYER                                    │
-│  neo-protocol (Block/Tx/Header/Witness/Hardfork/Scripts, zero neo-vm dep)   │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                   L0 FOUNDATION (#![no_std] + alloc)                        │
-│  neo-primitives (UInt160/UInt256/Codec) · neo-cryptography (ECC/BLS/PQC)    │
-└─────────────────────────────────────────────────────────────────────────────┘
+```text
+L3            L2                                 L1                    L0
+neo-node ───► neo-rpc-server ──► neo-system ───► neo-execution ──────► neo-storage
+    ├───────► neo-oracle ──────► neo-p2p ──────► neo-protocol ───────► neo-primitives
+    └───────► neo-consensus ───────────────────► neo-protocol ───────► neo-cryptography
 ```
 
----
+| Layer | Packages and ownership |
+| --- | --- |
+| L0 · Foundation | [neo-primitives](neo-primitives/src/lib.rs) owns byte codecs and shared types. [neo-cryptography](neo-cryptography/src/lib.rs) supplies cryptographic operations. [neo-mpt](neo-mpt/src/lib.rs) implements tries and proofs. [neo-storage](neo-storage/src/lib.rs) provides stores, snapshots and caches. |
+| L1 · Protocol and execution | [neo-protocol](neo-protocol/src/lib.rs) defines wire payloads and network rules. [neo-vm](neo-vm/src/lib.rs) runs bytecode. [neo-execution](neo-execution/src/lib.rs) provides the application engine, native contracts and ledger validation. |
+| L2 · Runtime | [neo-system](neo-system/src/lib.rs) coordinates persistence, the pool and actors. [neo-p2p](neo-p2p/src/lib.rs) handles peers and inventory. [neo-consensus](neo-consensus/src/lib.rs) runs dBFT rounds. [neo-rpc-server](neo-rpc-server/src/lib.rs) serves queries and owns the log and token indexes. |
+| L2 · Integrations | [neo-wallets](neo-wallets/src/lib.rs) provides wallet types. [neo-keystore](neo-keystore/src/lib.rs) supplies signing providers. [neo-oracle](neo-oracle/src/lib.rs) processes requests. [neo-neofs](neo-neofs/src/lib.rs) provides the storage network client. [neo-probe](neo-probe/src/lib.rs) provides isolated prevalidation and optional diagnostics. |
+| L2 · Light client | [neo-light-client](neo-light-client/src/lib.rs) tracks headers and checks proofs. [neo-web](neo-web/src/lib.rs) exposes the client through WebAssembly. The node administration UI lives in [neo-rpc-server](neo-rpc-server/src/admin/ui/). |
+| L3 · Assembly | [neo-node](neo-node/src/main.rs) selects operating roles, storage, plug-ins, signers and listeners. |
 
-## Layered Architecture
+The seven other workspace members are [integration tests](tests/), [benchmarks](benches-package/),
+[neo-anvil](tools/neo-anvil/), [neo-validator](tools/neo-validator/),
+[state-root-diff](tools/state-root-diff/), [parity-oracle](tools/parity-oracle/) and
+[parity-fuzz](tools/parity-fuzz/). The root manifest excludes [fuzz](fuzz/) and
+[zkvm](zkvm/) from the workspace.
 
-The workspace dependency guard (`tests/tests/layer_boundary_tests.rs`) enforces an acyclic DAG across the 19 production/runtime crates with explicitly reviewed edges:
+## Process entry points
 
-### Layer 0: Foundation (`#![no_std] + alloc`)
+| Request | Where to follow it |
+| --- | --- |
+| Run a node | [CLI normalization](neo-node/src/cli/normalize.rs) and [startup](neo-node/src/startup/run.rs) load the deployment and apply [role defaults](neo-node/src/config/role.rs) and [explicit overrides](neo-node/src/startup/cli.rs). The resulting network settings and storage identity are checked before joining peers. |
+| Operate a service | [Service commands](neo-node/src/ops/service.rs) manage the host service definition. The optional [process supervisor](neo-node/src/ops/supervisor.rs) handles child exits, restart limits and staged [upgrades](neo-node/src/ops/upgrade.rs). See [system integration](docs/SYSTEM_INTEGRATION.md). |
+| Run a private network | [devnet](neo-node/src/ops/devnet.rs) uses a [network supervisor](neo-node/src/ops/devnet/supervisor.rs) to manage one, four or seven separate validator processes. Its monitoring and control state belong to the supervisor. See [private networks](docs/DEVNET.md). |
+| Serve NeoFS objects | [The NeoFS role](neo-node/src/ops/neofs_node.rs) runs the native storage engine instead of starting an N3 ledger. Importing archived N3 blocks through the NeoFS client is a separate path. |
+| Inspect or stage snapshots | [NCSP dispatch](neo-node/src/sync/ncsp/signing_command.rs) handles inspection. [Stage](neo-node/src/startup/run/stage.rs) restores into a persistent destination. [Sync status](neo-node/src/sync/progress.rs) reads the local progress record without opening a second node. |
 
-| Crate | Purpose | Key Types |
-|-------|---------|-----------|
-| `neo-primitives` | Core primitives & binary codec | `UInt160`, `UInt256`, `BigDecimal`, `Hardfork`, `BinaryWriter`, `MemoryReader` |
-| `neo-cryptography` | Hashing, ECC, BLS12-381, NIST PQC (zero `unsafe`) | `ECPoint`, `MerkleTree`, `ML-KEM-768`, `ML-DSA-65`, `Falcon`/`SQIsign`/`UOV` |
+The [node feature list](neo-node/Cargo.toml) selects `mdbx`, `admin` and `mcp`
+by default. Operators enable the [administration console](neo-node/src/admin.rs)
+with `--web`, the [local Agent](neo-node/src/ops/agent.rs) with `--agent` and the
+[read-only Explorer](neo-node/src/ops/explorer.rs) with `--explorer` independently.
+During a supported bootstrap the console can expose a reduced progress view.
+[Health and metrics](neo-node/src/startup/health_metrics.rs) report process and
+role observations separately. A live process may still be syncing or waiting for a round.
 
-### Layer 1: Protocol
+## From transaction to persisted state
 
-| Crate | Purpose | Key Types |
-|-------|---------|-----------|
-| `neo-protocol` | Network protocol payloads & settings (no `neo-vm` dep) | `ProtocolSettings`, `Block`, `Header`, `Transaction`, `Witness`, `Signer` |
+1. **Admission.** The [transaction router](neo-system/src/mempool/transaction_router.rs)
+   can batch state-independent checks. [Blockchain admission](neo-system/src/blockchain/transaction.rs)
+   applies the results in order and checks local [memory pool](neo-system/src/mempool/memory_pool/mod.rs) eligibility.
+   A local hold, timeout or diagnostic result cannot invalidate an accepted block.
+2. **Selection.** For an explicit consensus role or an opted-in candidate,
+   [election](neo-node/src/consensus/election.rs) uses the committed state at H to
+   check the validator set for H+1. The [controller](neo-node/src/consensus/controller.rs)
+   manages the worker, [proposal selection](neo-node/src/consensus/proposal.rs)
+   uses eligible entries, and the [signer factory](neo-node/src/consensus/signer_factory.rs)
+   binds the configured signer. Registration, election and active signing are separate
+   observations. See [node roles](docs/NODE_ROLES.md).
+3. **Execution.** Received and locally proposed blocks pass through [blockchain handling](neo-system/src/blockchain/mod.rs).
+   [Persistence](neo-system/src/neo_system/persistence/block_flow.rs) uses the
+   [application engine](neo-execution/src/application_engine/mod.rs) and
+   [native contracts](neo-execution/src/native/mod.rs). Optimized paths must preserve
+   the applicable header rules, transaction order, fees, notifications and state changes.
+4. **Commit.** A [store cache](neo-storage/src/persistence/store_cache.rs) stages
+   changes against a [snapshot](neo-storage/src/persistence/store_snapshot.rs).
+   [MDBX](neo-storage/src/persistence/providers/mdbx/) supplies the default persistent
+   backend. The [state service](neo-system/src/state_service/mod.rs) maintains local
+   roots and tracks validated roots separately. [Post-persist handling](neo-system/src/blockchain/handlers/persistence.rs)
+   removes included and conflicting transactions before further pool verification.
+5. **Readback.** [Index setup](neo-node/src/startup/run/maintenance.rs) attaches
+   [ApplicationLogs](neo-rpc-server/src/application_logs/mod.rs),
+   [TokensTracker](neo-rpc-server/src/tokens_tracker/runtime.rs) and
+   [StateReads](neo-system/src/state_reads.rs) as configured before genesis or import.
+   A ledger height alone cannot establish an index's historical coverage.
 
-### Layer 2: Deterministic Core Kernel
+[ACC replay](neo-node/src/sync/import_acc.rs) executes blocks. [NCSP](neo-node/src/sync/ncsp/mod.rs)
+can restore state directly. Indexed snapshots add explicit trust, package and
+coverage checks for the receiving profile. See [fast sync](docs/fast-sync.md)
+for the evidence each import mode retains.
 
-| Crate | Purpose | Key Types |
-|-------|---------|-----------|
-| `neo-mpt` | Merkle Patricia Trie & proofs (zero `unsafe`) | `Trie`, `PathTrie`, `StateProof`, `GlobalNodeCache` |
-| `neo-storage` | Storage traits, `StoreCache`, `MDBX + StaticFiles` | `IStore`, `StoreCache`, `MdbxStore`, `StaticFileStore`, `RangeOverlayStore` |
-| `neo-vm` | NeoVM execution engine (zero `unsafe`) | `ExecutionEngine`, `StackItem`, `OpCode`, `Script`, `BinarySerializer`, `JsonSerializer` |
-| `neo-execution` | Smart contracts, 12 native contracts & ledger | `ApplicationEngine`, `LedgerContract`, `NeoToken`, `GasToken`, `PolicyContract` |
+## Concurrency and shutdown
 
-### Layer 3: Services, Networking & Security
+[NeoSystemContext](neo-system/src/neo_system/context.rs) shares actor handles and
+typed extensions. [Service registration](neo-system/src/neo_system/services.rs)
+releases the extension map before taking `self_ref`. When reading both commit
+handler lists, acquire `committing_handlers` before `committed_handlers` and
+clone the handles before dispatch. Keep callback registration and pool updates
+in separate lock scopes. Release synchronous guards before awaiting work.
 
-| Crate | Purpose | Key Types |
-|-------|---------|-----------|
-| `neo-p2p` | P2P framing, peer management & UPnP | `LocalNode`, `RemoteNode`, `ProtocolMessage`, `MemoryPressureController` |
-| `neo-consensus` | Pure dBFT 2.0 consensus engine | `ConsensusService`, `ConsensusContext`, `ConsensusMessage` |
-| `neo-system` | Node runtime, mempool, Block-STM, state/log services | `NeoSystem`, `MemoryPool`, `StateService`, `StateReadsService` |
-| `neo-rpc-server` | JSON-RPC, REST/OpenAPI, WebSocket, MCP, indexers | `RpcServer`, `ApplicationLogsService`, `TokensTrackerService` |
-| `neo-wallets` | NEP-2/NEP-6/SQLite wallets & signing helpers | `Wallet`, `KeyPair`, `Nep6Wallet`, `SqliteWallet` |
-| `neo-keystore` | Unified HSM, multi-TEE, TPM 2.0, MPC-TSS & SecureSign | `KeystoreSigner`, `TeeRuntime`, `TeeMempool`, `SecureSignClient` |
-| `neo-oracle` | Host-agnostic Oracle HTTPS/NeoFS client & SSRF guards | `OracleService`, `SsrfGuardDnsResolver` |
-| `neo-neofs` | NeoFS URI, signer & bounded gRPC object client | `NeoFsUri`, `NeoFsClient` |
-| `neo-light-client` / `neo-web` | Browser-ready header/proof verifier & WASM shell | `HeaderChain`, `LightClient` |
+[Shutdown](neo-system/src/neo_system/core/services.rs) cancels actor work, moves
+task handles out of `core_tasks` before joining them, then drains pending
+asynchronous state-root work. See [lock ordering](docs/LOCK_ORDERING.md) for the
+scope-specific rules.
 
-### Layer 4: Daemon, AI Runtime & Tooling
+## Reviewing a change
 
-| Crate | Purpose | Key Types |
-|-------|---------|-----------|
-| `neo-probe` | Opt-in isolated OODA diagnostics & constitutional guardrails | `AiConstitution`, `DecisionEngine`, `TxAnomalyFirewall` |
-| `neo-node` | Full-node daemon, CLI, admin console, `NCSP v1/v2/v3` sync, TUI | `NeoNode`, `NodeConfig`, `NcspV3Manifest` |
-| `tools/*` | `neo-anvil`, `neo-validator`, `state-root-diff`, `parity-oracle`, `parity-fuzz` | Local fork sandbox, online validator gateway & parity suites |
+- The boundary tests read locked, offline Cargo metadata. They check package
+  identity, renamed dependencies, optional and target-specific declarations,
+  and explicit production pairs even within one layer. Normal and build edges
+  must be acyclic. A dev-only edge needs separate review before production use.
+  A production package cannot depend on a tool or test package.
+- Keep transaction validation and execution independent of node deployment
+  options. For a protocol change, check the block before activation, the
+  activation block and its successor, including header version, execution and
+  persisted results. Compare replay and live behavior using the
+  [protocol consistency guide](docs/PROTOCOL_CONSISTENCY.md).
+- To review a workspace change, inspect the declarations, then run the guard.
 
----
-
-## Dependency Rules
-
-### The Golden Rule
-
-> **Dependencies only point downward (or across explicitly reviewed same-layer edges in `tests/tests/layer_boundary_tests.rs`). Never introduce cycles or upward dependencies.**
-
-### Allowed Dependencies
-
+```sh
+cargo metadata --locked --offline --format-version 1 --no-deps
+cargo test --locked -p neo-tests --test layer_boundary_tests
 ```
-L4 (Daemon & Tooling)  ───────────────────► L3, L2, L1, L0
-L3 (Services)          ───────────────────► L2, L1, L0
-L2 (Core Kernel)       ───────────────────► L1, L0
-L1 (Protocol)          ───────────────────► L0
-L0 (Foundation)        ───────────────────► No neo-* dependencies
-```
-
-### Forbidden Patterns
-
-```rust
-// ❌ WRONG: Foundation depending on higher layers
-// neo-primitives/Cargo.toml:
-[dependencies]
-neo-execution = { path = "../neo-execution" }  // FORBIDDEN
-
-// ❌ WRONG: Circular dependencies
-// neo-p2p/Cargo.toml <-> neo-system/Cargo.toml  // FORBIDDEN - creates cycle
-
-// ❌ WRONG: neo-probe depending on wallets or keystore
-// neo-probe/Cargo.toml:
-neo-keystore = { path = "../neo-keystore" }    // FORBIDDEN - key isolation invariant
-```
-
-### Correct Patterns
-
-```rust
-// ✅ CORRECT: Foundation layer is dependency-free
-// neo-primitives/Cargo.toml:
-[dependencies]
-serde = "1.0"  // External crates only
-
-// ✅ CORRECT: Core layer depends on Foundation
-// neo-ledger/Cargo.toml:
-[dependencies]
-neo-primitives = { path = "../neo-primitives" }
-neo-crypto = { path = "../neo-crypto" }
-neo-io = { path = "../neo-io" }
-
-// ✅ CORRECT: Service layer depends on Core and Foundation
-// neo-system/Cargo.toml:
-[dependencies]
-neo-ledger = { path = "../neo-ledger" }
-neo-protocol = { path = "../neo-protocol" }
-neo-primitives = { path = "../neo-primitives" }
-```
-
----
-
-## Crate Organization
-
-### Foundation Crates
-
-#### neo-primitives
-
-Core primitive types used throughout the Neo ecosystem.
-
-```rust
-// Key types
-pub struct UInt160([u8; 20]);  // Script hashes, addresses
-pub struct UInt256([u8; 32]);  // Transaction/block hashes
-pub struct BigDecimal { ... }   // Financial calculations
-pub enum Hardfork { ... }       // Protocol upgrades
-
-// Zero external neo-* dependencies
-```
-
-#### neo-crypto
-
-Cryptographic primitives with CSPRNG requirements.
-
-```rust
-// Hash functions
-pub struct Crypto;
-impl Crypto {
-    pub fn sha256(data: &[u8]) -> [u8; 32];
-    pub fn hash160(data: &[u8]) -> [u8; 20];
-    pub fn hash256(data: &[u8]) -> [u8; 32];
-}
-
-// Elliptic curve types
-pub enum ECCurve { Secp256r1, Secp256k1, Ed25519 }
-pub struct ECPoint { ... }
-
-// MPT Trie for state storage
-pub struct Trie { ... }
-```
-
-#### neo-storage
-
-Storage abstractions that break circular dependencies.
-
-```rust
-// Core traits
-pub trait IReadOnlyStore { ... }
-pub trait IWriteStore { ... }
-pub trait IStore: IReadOnlyStore + IWriteStore { ... }
-
-// Storage primitives
-pub struct StorageKey { ... }
-pub struct StorageItem { ... }
-pub enum SeekDirection { Forward, Backward }
-```
-
-### Core Crates
-
-#### neo-protocol
-
-Protocol types and network payload definitions.
-
-```rust
-// Protocol settings and configuration
-pub struct ProtocolSettings { ... }
-
-// Network payload types
-pub enum Payload { ... }
-pub struct NetworkMessage { ... }
-```
-
-#### neo-ledger
-
-Blockchain ledger primitives.
-
-```rust
-// Core ledger types
-pub struct Block { ... }
-pub struct Transaction { ... }
-pub struct Witness { ... }
-pub struct Header { ... }
-```
-
-#### neo-smart-contract
-
-Smart contract types and native contract definitions.
-
-```rust
-// Contract types
-pub struct Contract { ... }
-pub struct ContractManifest { ... }
-
-// Native contracts
-pub mod native {
-    pub struct NeoToken { ... }
-    pub struct GasToken { ... }
-}
-```
-
-#### neo-wallets
-
-Wallet and key management.
-
-```rust
-// Wallet types
-pub struct Wallet { ... }
-pub struct KeyPair { ... }
-pub struct Account { ... }
-
-// NEP-6 wallet format
-pub struct NEP6Wallet { ... }
-```
-
-#### neo-vm
-
-Neo Virtual Machine implementation.
-
-```rust
-// Core VM types
-pub struct ExecutionEngine { ... }
-pub struct EvaluationStack { ... }
-pub struct ExecutionContext { ... }
-
-// Script handling
-pub struct Script { ... }
-pub struct ScriptBuilder { ... }
-
-// VM values
-pub enum StackItem { ... }
-pub enum VMState { HALT, FAULT, BREAK, ... }
-pub enum OpCode { ... }
-```
-
-#### neo-p2p
-
-P2P networking protocol types.
-
-```rust
-// P2P message types
-pub enum MessageCommand { ... }
-pub enum InventoryType { ... }
-pub enum VerifyResult { ... }
-
-// Protocol messages
-pub struct VersionPayload { ... }
-pub struct AddrPayload { ... }
-```
-
-#### neo-consensus
-
-dBFT 2.0 consensus implementation.
-
-```rust
-// Consensus service
-pub struct ConsensusService { ... }
-pub struct ConsensusContext { ... }
-
-// Consensus messages
-pub enum ConsensusMessage { ... }
-```
-
-#### neo-rpc
-
-JSON-RPC client and server.
-
-```rust
-// RPC server
-pub struct RpcServer { ... }
-
-// RPC client
-pub struct RpcClient { ... }
-
-// Error codes
-pub enum RpcErrorCode { ... }
-```
-
-### Service Crates
-
-#### neo-system
-
-Node runtime providing blockchain orchestration, mempool, state management, and P2P networking.
-
-```rust
-// Core system
-pub struct NeoSystem { ... }
-pub struct Blockchain { ... }
-
-// Memory pool
-pub struct MemoryPool { ... }
-
-// P2P networking
-pub struct LocalNode { ... }
-pub struct RemoteNode { ... }
-
-// Services
-pub struct StateService { ... }
-pub struct OracleService { ... }
-```
-
----
-
-## API Design Principles
-
-### 1. Type Safety First
-
-Use newtypes to prevent unit confusion and ensure compile-time correctness.
-
-```rust
-// ✅ GOOD: Type-safe wrappers
-pub struct BlockHeight(pub u32);
-pub struct TimestampMs(pub u64);
-pub struct Gas(pub i64);
-
-// Usage prevents mixing incompatible values
-fn process_block(height: BlockHeight, timestamp: TimestampMs) { ... }
-
-process_block(BlockHeight(1000), Gas(500));  // Compile error!
-```
-
-### 2. Explicit Error Types
-
-Each crate defines its own error enum using `thiserror`.
-
-```rust
-use thiserror::Error;
-
-#[derive(Error, Debug)]
-pub enum LedgerError {
-    #[error("Invalid block: {0}")]
-    InvalidBlock(String),
-    
-    #[error("Verification failed: {0}")]
-    VerificationFailed(String),
-    
-    #[error(transparent)]
-    Crypto(#[from] neo_crypto::CryptoError),
-    
-    #[error(transparent)]
-    Io(#[from] neo_io::IoError),
-}
-
-pub type LedgerResult<T> = Result<T, LedgerError>;
-```
-
-### 3. Feature-Gated Complexity
-
-Keep protocol crates lightweight and feature-gate heavy dependencies.
-
-```rust
-// In Cargo.toml
-[features]
-default = []
-runtime = ["tokio", "async-trait"]  // Async runtime
-monitoring = ["prometheus"]          // Metrics
-storage = ["mdbx"]                   // Storage backends
-
-// In lib.rs
-#[cfg(feature = "runtime")]
-pub mod async_api;
-
-#[cfg(feature = "storage")]
-pub mod storage_providers;
-```
-
-### 4. Trait-Based Abstractions
-
-Define clear interfaces for pluggable components.
-
-```rust
-// Service trait pattern
-#[async_trait]
-pub trait LedgerService: Send + Sync {
-    async fn get_block(&self, hash: &UInt256) -> Option<Block>;
-    async fn get_block_by_height(&self, height: u32) -> Option<Block>;
-    async fn get_current_height(&self) -> u32;
-    async fn contains_block(&self, hash: &UInt256) -> bool;
-}
-
-// Implementation can be swapped for testing
-pub struct MdbxLedger { ... }
-pub struct InMemoryLedger { ... }
-```
-
-### 5. Builder Pattern for Complex Types
-
-```rust
-// Complex construction
-let transaction = TransactionBuilder::new()
-    .version(0)
-    .nonce(12345)
-    .sender(sender_hash)
-    .script(invocation_script)
-    .witness_scope(WitnessScope::CALLED_BY_ENTRY)
-    .build()?;
-```
-
----
-
-## Error Handling Strategy
-
-### Layer-Specific Error Types
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    Error Hierarchy                               │
-├─────────────────────────────────────────────────────────────────┤
-│  Application (neo-node)                                         │
-│  └── NodeError                                                  │
-│                                                                 │
-│  Service (neo-system, neo-config, neo-tee, neo-hsm)             │
-│  └── SystemError, ConfigError, TeeError, HsmError               │
-│                                                                 │
-│  Core (neo-ledger, neo-protocol, neo-p2p, neo-rpc, etc.)        │
-│  └── LedgerError, ProtocolError, VmError, P2PError, RpcError    │
-│                                                                 │
-│  Foundation (neo-primitives, neo-crypto, neo-storage, neo-io)   │
-│  └── PrimitiveError, CryptoError, StorageError, IoError         │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-### Error Conversion
-
-```rust
-// At layer boundaries, convert errors explicitly
-impl From<CryptoError> for LedgerError {
-    fn from(err: CryptoError) -> Self {
-        LedgerError::Crypto(err)
-    }
-}
-
-// RPC layer maps to JSON-RPC error codes
-impl From<LedgerError> for RpcError {
-    fn from(err: LedgerError) -> Self {
-        match err {
-            LedgerError::InvalidBlock(_) => RpcError::invalid_params(),
-            LedgerError::VerificationFailed(_) => RpcError::internal_error(),
-            _ => RpcError::internal_error(),
-        }
-    }
-}
-```
-
-### Avoid Stringly-Typed Errors
-
-```rust
-// ❌ BAD: Vague error
-return Err("something went wrong".into());
-
-// ✅ GOOD: Structured error
-return Err(LedgerError::VerificationFailed {
-    hash: block_hash,
-    reason: VerificationFailureReason::InvalidWitness,
-});
-```
-
----
-
-## Module Organization Guidelines
-
-### Module Naming
-
-```rust
-// Use snake_case for modules
-pub mod smart_contract;  // ✅ GOOD
-pub mod smartContract;   // ❌ BAD
-pub mod SmartContract;   // ❌ BAD
-
-// Module content organization
-pub mod ledger {
-    // Public API
-    pub use block::Block;
-    pub use transaction::Transaction;
-    
-    // Internal modules
-    mod block;
-    mod transaction;
-    mod validation;
-}
-```
-
-### Visibility Guidelines
-
-```rust
-// Default to private, expose intentionally
-pub mod contracts {
-    // Public types
-    pub struct Contract { ... }
-    pub struct ContractManifest { ... }
-    
-    // Implementation details - private
-    mod parser {
-        pub(super) fn parse_manifest(bytes: &[u8]) -> ContractManifest;
-    }
-    
-    // Internal API - pub(crate)
-    pub(crate) fn validate_contract(contract: &Contract) -> bool;
-}
-```
-
-### Documentation Requirements
-
-```rust
-//! # Module Level Documentation
-//!
-//! One-sentence summary of the module's purpose.
-//!
-//! ## Detailed Description
-//!
-//! Longer explanation of what this module does and why it exists.
-//!
-//! ## Examples
-//!
-//! ```rust
-//! use neo_ledger::Block;
-//!
-//! let block = Block::new(...);
-//! ```
-
-/// Short description of the item.
-///
-/// # Examples
-///
-/// ```rust
-/// let value = my_function();
-/// ```
-///
-/// # Errors
-///
-/// Returns an error if...
-///
-/// # Panics
-///
-/// Panics if...
-pub fn my_function() -> Result<(), Error> { ... }
-```
-
----
-
-## C# Compatibility Matrix
-
-### Namespace to Crate Mapping
-
-| C# Namespace | Rust Crate | Rust Module |
-|--------------|------------|-------------|
-| `Neo` | `neo-protocol` | `neo_protocol` |
-| `Neo.Cryptography` | `neo-crypto` | `neo_crypto` |
-| `Neo.IO` | `neo-io` | `neo_io` |
-| `Neo.Json` | `neo-json` | `neo_json` |
-| `Neo.Ledger` | `neo-ledger` | `neo_ledger` |
-| `Neo.Network.P2P` | `neo-p2p` | `neo_p2p` |
-| `Neo.Network.P2P.Payloads` | `neo-protocol` | `neo_protocol::payloads` |
-| `Neo.SmartContract` | `neo-smart-contract` | `neo_smart_contract` |
-| `Neo.SmartContract.Native` | `neo-smart-contract` | `neo_smart_contract::native` |
-| `Neo.VM` | `neo-vm` | `neo_vm` |
-| `Neo.Wallets` | `neo-wallets` | `neo_wallets` |
-| `Neo.Plugins.RpcServer` | `neo-rpc` | `neo_rpc::server` |
-| `Neo.Plugins.DBFTPlugin` | `neo-consensus` | `neo_consensus` |
-| `Neo` (node runtime) | `neo-system` | `neo_system` |
-
-### Type Name Conversions
-
-| C# Convention | Rust Convention |
-|---------------|-----------------|
-| `PascalCase` types | `PascalCase` types |
-| `PascalCase` interfaces (`IVerifiable`) | `PascalCase` traits (`IVerifiable`) |
-| `PascalCase` methods | `snake_case` methods |
-| `PascalCase` properties | `snake_case` methods or fields |
-| `PascalCase` enum variants | `PascalCase` enum variants |
-
-### Protocol consistency (state roots)
-
-Crate/API naming parity is not enough for node interoperability. Authoritative
-rules for claiming Neo N3 state equivalence live in
-[`docs/PROTOCOL_CONSISTENCY.md`](docs/PROTOCOL_CONSISTENCY.md). Current verified
-range and open divergences:
-[`docs/protocol-consistency/STATUS.md`](docs/protocol-consistency/STATUS.md).
-
-Orchestrator: `scripts/verify-protocol-consistency.py`  
-Goldens: `tests/fixtures/protocol_consistency/csharp_stateroot_goldens.jsonl`
-
----
-
-## Testing Architecture
-
-### Test Organization
-
-```
-neo-ledger/
-├── src/
-│   └── ...
-└── tests/
-    ├── unit/           # Unit tests
-    ├── integration/    # Integration tests
-    └── compatibility/  # C# parity tests
-```
-
-### Testing Layers
-
-| Layer | Test Focus | Examples |
-|-------|------------|----------|
-| Foundation | Serialization, math correctness | `UInt256` parsing, hash functions |
-| Core | State transitions, VM execution | Contract execution, block validation |
-| Service | Component interaction | Mempool + chain integration |
-| Application | End-to-end scenarios | Full node sync, CLI commands |
-
----
-
-## Lock Ordering (Deadlock Prevention)
-
-When multiple locks are needed, always acquire them in this order:
-
-### NeoSystem Locks
-
-1. `service_registry.services_by_name` (RwLock)
-2. `service_registry.typed_services` (RwLock)
-3. `service_registry.services` (RwLock)
-4. `service_added_handlers` (RwLock)
-5. `plugin_manager` (RwLock)
-6. `self_ref` (Mutex)
-
-### NeoSystemContext Locks
-
-1. `system` (RwLock)
-2. `current_wallet` (RwLock)
-3. `wallet_changed_handlers` (RwLock)
-4. `committing_handlers` (RwLock)
-5. `committed_handlers` (RwLock)
-6. `transaction_added_handlers` (RwLock)
-7. `transaction_removed_handlers` (RwLock)
-8. `log_handlers` (RwLock)
-9. `logging_handlers` (RwLock)
-10. `notify_handlers` (RwLock)
-11. `memory_pool` (Mutex)
-
-> **Critical**: Never hold a lock across an `.await` point.
-
----
-
-## Conclusion
-
-This architecture enables:
-
-- **Modularity**: Each layer can be developed, tested, and deployed independently
-- **Safety**: Rust's type system prevents common blockchain implementation errors
-- **Compatibility**: Byte-for-byte parity with C# Neo N3 implementation
-- **Performance**: Zero-cost abstractions and efficient data structures
-- **Maintainability**: Clear boundaries and comprehensive documentation
-
-For questions or clarifications, refer to the crate-specific documentation in each `lib.rs` file or the `/docs` directory.
