@@ -1,12 +1,14 @@
 # Neo-rs Deployment Guide
 
-> **Version**: 1.2.0
-> **Last Updated**: 2026-12-25
+> **Version**: 1.3.0
+> **Last Updated**: 2026-12-28
 > **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
 
 The native archive includes the backup and restore scripts, the operations
-runbook and the exchange templates. Use a matching source checkout for the
-Docker build, the full monitoring stack and the toolchain notes.
+runbook and the [exchange](EXCHANGE_DEPLOYMENT.md) and
+[Kubernetes](../deployment/k8s/README.md) templates. Use a matching source
+checkout for the Docker build, the full monitoring stack, the separate
+`deployment/mainnet` installer and the toolchain notes.
 
 ## Table of Contents
 
@@ -380,7 +382,7 @@ to start their respective listeners.
 | `NEO_ADMIN_POLICY_FILE` | Private, writable file for access rules and TOTP state | `/var/lib/neo/admin.json` |
 | `NEO_ADMIN_BACKUP_ROOT` | Existing extra directory reserved for online backup targets | `/backups` |
 | `NEO_HEALTH_MAX_HEADER_LAG` | Maximum tolerated header lag. `0` disables the header lag check | `300` |
-| `NEO_STATE_ROOT` | Enable state root calculation | `1` |
+| `NEO_STATE_ROOT` | Enable state root calculation | `true` |
 | `NEO_STATE_ROOT_PATH` | State root DB path | `/var/neo/stateroot` |
 | `NEO_NCSP_ML_DSA_PUBKEY` | Independently approved snapshot operator public key, required for indexed v4 imports | Raw public key in hex |
 | `NEO_NCSP_STATE_ROOT_RPC` | Comma-separated reference RPC URLs for the target network | `http://127.0.0.1:30332` for a local signed-root reference |
@@ -474,7 +476,7 @@ Validate configuration without starting the node:
 # Check the profile created above without opening a listener
 ./target/release/neo-node --config ./node.toml --network testnet --check-config
 
-# The storage checks open the configured store. Stop any other writer first.
+# Check storage directory permissions and available space without opening MDBX.
 ./target/release/neo-node --config ./node.toml --network testnet --check-storage
 
 # Run all checks
@@ -482,13 +484,20 @@ Validate configuration without starting the node:
 
 # Or use make targets
 NEO_NETWORK=testnet make check-config CONFIG=./node.toml
-make preflight  # Checks both built-in networks and opens their stores
+make preflight  # Check both built-in profiles and their storage directories
 ```
 
 ### NCSP service bootstrap
 
+Before first boot, [choose a source](fast-sync.md#choose-a-source) that retains
+the required history. A fresh MainNet full node can use the signed catalog
+automatically. A compact snapshot can omit earlier receipts, balances and proofs.
+An archive defaults to replay from genesis.
+
 Run the [v4 import](fast-sync.md#restore-role-indexes-with-ncsp-v4) once
-with `--import-only` on fresh ledger and index paths. Use the service's
+with `--import-only` on fresh ledger and index paths. For an unprovisioned
+signing replacement, [stage the local v4 file](fast-sync.md#stage-a-cold-replacement)
+with `neo-node ncsp stage` before loading credentials. Use the service's
 working directory and effective profile. Set the public key and reference
 RPCs in the import shell. All references must agree at the checkpoint.
 The default requires a state-validator witness. An explicitly approved
@@ -500,9 +509,18 @@ For [policy-based imports](SYSTEM_INTEGRATION.md#ncsp-service-policy), keep
 in `[fast_sync]`. Resolve the policy path from the service working directory
 and its proof paths from the policy's directory. `--check-config` checks
 the local policy and pins. Only an actual import runs a required verifier.
-Remove the fixed import path or package URL before starting a supervised
-service. Retain the policy file with the deployment configuration. On
+Remove the one-shot import flags and fixed NCSP path or URL before
+`service plan`, `--supervise` or `--autoupgrade`. Retain the policy file
+with the deployment configuration. On
 restart, the node compares it with [recorded import checks](admin-console.md#ncsp-import-history).
+
+During startup [follow the local sync sample](fast-sync.md#observe-sync-progress)
+even before ordinary RPC and health probes respond. The command reads the
+stored progress separately from the ledger. Run it as the service account
+with the actual storage directory. For example, the manual unit below uses
+`sudo -u neo /opt/neo/neo-node sync-status --storage /var/neo/data --follow`.
+After startup check `/readyz`, the role and actual historical queries before
+admitting traffic.
 
 ---
 
@@ -947,6 +965,11 @@ curl -fsS http://127.0.0.1:9090/live
 curl -fsS http://127.0.0.1:9090/healthz
 ```
 
+For the two examples above, check the download, import or P2P phase with
+`docker exec neo-testnet neo-node sync-status --storage /data/testnet`
+or `docker compose exec -T neo-node neo-node sync-status --storage /data/testnet`.
+Replace the path with the configured ledger directory on a different profile.
+
 The private network supervisor and NeoFS storage role skip this N3
 listener. With `--web` enabled, their management `/readyz` checks
 block production and storage readiness respectively.
@@ -1009,12 +1032,18 @@ ReadWritePaths=/var/neo/data /var/neo/Plugins /var/log/neo
 # Environment
 Environment=RUST_LOG=info
 Environment=NEO_PLUGINS_DIR=/var/neo/Plugins
+Environment=NEO_RS_SERVICE_MANAGER=systemd
+Environment=NEO_RS_SERVICE_SCOPE=system
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-This service starts without a console. To enable it, add the
+This standalone `Type=simple` unit starts without a console. Check
+`/readyz` separately. For `Type=notify` and watchdog support use the
+[packaged unit](../deployment/systemd/neo-node.service) with its own
+paths, or [generate a service](SYSTEM_INTEGRATION.md). Install only one
+unit for this ledger. To enable the console, add the
 [console options](#console-deployment) to `ExecStart` and add the policy
 directory to `ReadWritePaths`, for example `ReadWritePaths=/var/lib/neo`.
 Create the directory with private access for the service account. With
@@ -1026,7 +1055,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable neo-node
 sudo systemctl start neo-node
 
-# Liveness and readiness (loopback only; 503 while the header lag is over the limit)
+# Liveness and readiness after bootstrap, on loopback
 curl -sf http://127.0.0.1:8080/live
 curl -sf http://127.0.0.1:8080/healthz
 ```
@@ -1205,15 +1234,11 @@ For nodes participating in dBFT consensus:
 
 ### Storage Requirements
 
-| Network | Current Size | Growth Rate |
-|---------|-------------|-------------|
-| MainNet | ~50 GB | ~2 GB/month |
-| TestNet | ~30 GB | ~1 GB/month |
-
-Storage breakdown:
-- MDBX hot state + StaticFiles cold blocks/headers: ~90% of storage
-- Logs: ~5-10% (with rotation)
-- State caches: ~5%
+Size each volume from a representative node with the same network, history
+and retention settings. Include MDBX, StaticFiles, plugin stores, logs,
+download cache, extraction space and staged backup or restore copies.
+An archive retaining historic trie nodes can need substantially more space
+than a pruned node. See [storage measurements](OPERATIONS.md#data-and-storage).
 
 **Important:** MDBX memory-mapped I/O requires fast, local durable storage. Avoid:
 - Network-attached storage (NAS/NFS/SMB — incompatible with MDBX `mmap` locking)
@@ -1523,8 +1548,8 @@ grep -A5 '\[rpc\]' /etc/neo/config.toml
 
 ## Security Checklist
 
-- [ ] Use production profile for builds
-- [ ] Enable RPC authentication (`auth_enabled = true`)
+- [ ] Use a verified native release or build with `--release --locked`
+- [ ] Configure RPC authentication with both a username and a password file
 - [ ] Disable CORS in production (`cors_enabled = false`)
 - [ ] Run as non-root user
 - [ ] Configure firewall (P2P port, RPC port)

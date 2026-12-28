@@ -1,6 +1,9 @@
 # Operations Runbook
 
-Practical checks and routines for running the `neo-node` daemon in production.
+This runbook covers `neo-node`. The native archive includes the Agent
+clients, backup tools and [deployment guide](DEPLOYMENT.md). Make targets,
+the MainNet installer, the full monitoring stack and continuous state-root
+validation scripts require a matching source checkout.
 
 ## Management access
 
@@ -27,16 +30,25 @@ Practical checks and routines for running the `neo-node` daemon in production.
   listener separately. This role has no N3 explorer or transaction pool.
 
 ## Daily/regular checks
-- Verify RPC health: `curl -sf -X POST -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","id":1,"method":"getversion","params":[]}' http://127.0.0.1:20332`
-- When piping RPC output to `jq`, prefer `curl --compressed` so gzipped responses are decoded correctly.
-- Check sync status with RPC `getblockcount` and compare header height to trusted explorers/seeds.
+- Run `neo-node sync-status --storage /path/to/ledger --follow` as the node
+  account to inspect [sync progress](fast-sync.md#observe-sync-progress)
+  before the normal listeners open. A stale sample or a completed download
+  does not establish that the ledger has caught up.
+- Where RPC is enabled, verify `getversion` and `getblockcount`. The block
+  height is the count minus one. Compare hashes with an independent node on
+  the same network at the same height. See [TestNet checks](#testnet-checks).
 - Inspect peers with RPC `getpeers` for connected peer counts and connection churn.
 - Review logs: `journalctl -u neo-node -p warning..alert --since "1 hour ago"` (or tail the configured `neo-node` log path).
 
 ## Service control (systemd example)
-- Restart: `sudo systemctl restart neo-node`
-- Status: `sudo systemctl status neo-node`
-- Logs: `journalctl -u neo-node -f`
+These commands use the standalone `neo-node.service` unit. For a unit created
+with `neo-node service install`, check the [name and scope](SYSTEM_INTEGRATION.md)
+first. A generated system unit for `--name node` is `neo-rs-node.service`.
+A generated user unit also needs `systemctl --user`.
+
+- Restart with `sudo systemctl restart neo-node`.
+- Inspect the unit with `sudo systemctl status neo-node`.
+- Follow its logs with `journalctl -u neo-node -f`.
 
 ## Data and storage
 - Location: see `--storage` or TOML `storage.path` (`/var/neo/...` recommended; `/data/...` in Docker).
@@ -112,34 +124,80 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - A clean MainNet sync that dies at block 21373 with `GasToken burn failed ... Insufficient balance for burn` is not a bad database. Block 10550's Proxy deploy (`0x385501cb0288b2953db767b0dc971478539456cb`) faults when `_deploy` calls `System.Storage.GetContext` from inside `System.Contract.Call`, so the later cross-chain credit at block 21288 never lands. Resync only after the nested-syscall fix, from a clean directory. The same burn on an already-diverged store still means that store cannot be repaired in place.
 - Neo N3 manifest compatibility: `manifest.permissions = []` is valid and means "cannot call other contracts". Nodes that reject empty permissions can diverge during contract deployment replay.
 - Native return-value compatibility: for `System.Contract.CallNative` methods returning `Array`/`Map`/`Any`, an empty payload must map to VM `null` (not empty byte string). Incorrect handling can flip valid deployment flows from `HALT` to `FAULT`.
-- Before deploying changes, run `neo-node --check-config --config <path>` to catch schema/credential/storage issues without starting the daemon.
-- To verify the MDBX backend is reachable/writable, run `neo-node --check-storage --config <path>`; it will open the configured backend and exit.
-- Shortcut: `neo-node --check-all --config <path>` runs both checks.
-- `make preflight` runs `--check-all` against both built-in network profiles
-  and opens their stores. Stop any other writer first.
-- A missing or empty MainNet/TestNet storage directory starts fast sync automatically. `--fast-sync` (or `[fast_sync] enabled = true`) requests the same bootstrap on a later start. `NCSP v3` import refuses to wipe a store that already has chain data. See [fast-sync.md](fast-sync.md).
+- Before deployment, run `neo-node --check-config --config <path>` with the
+  same role, network, entry flags and credentials as the service. This
+  preflight does not open the live ledger or prove that ports are free.
+- Run `neo-node --check-storage --config <path>` for directory access and
+  the available-space check on writable MDBX paths. It can create a missing
+  writable directory. It does not open the database or check its contents.
+- `neo-node --check-all --config <path>` combines the two checks.
+- `make preflight` runs `--check-all` against both built-in network profiles.
+- Decide [history coverage](fast-sync.md#choose-a-source) before the first
+  boot. With automatic fast sync enabled, a fresh persistent MainNet node
+  normally uses the signed NCSP catalog and TestNet uses the NGD block
+  archive. The `archive` and `dev` roles default to automatic bootstrap off.
+  Local imports take precedence. A compact snapshot may have no old
+  receipts even after the node reports ready.
+- Complete [v4 staging or import](DEPLOYMENT.md#ncsp-service-bootstrap) once.
+  Remove the fixed package path or URL before service startup. Keep the
+  actual ledger and index paths and any restart policy. For a marked
+  interruption, retry the original import with the same stores.
 - Control import durability checkpoints with `NEO_IMPORT_FLUSH_INTERVAL` (default `1,000,000` blocks for `.acc` imports). Lower values reduce recovery loss window after crashes at the cost of throughput.
 - With `--storage <path>`, each import checkpoint flush verifies persisted height/hash from on-disk storage; import aborts immediately on mismatch.
 - During import progress logs, `local_view_height` is the in-process view and can be ahead of on-disk state between flush checkpoints.
-- To auto-verify stop-height parity after an import-only run exits: `scripts/wait-import-and-verify-testnet.sh <importer_pid> <storage_path> <target_height> [rpc_url]`.
-- To verify stop-height storage parity for a specific key (block hash + `getstateroot/getstate` vs local storage): `scripts/verify-testnet-storage-parity.sh <storage_path> <height> <script_hash> <contract_id> <key_suffix_hex> [rpc_url]`.
-- Example (GAS totalSupply at TestNet height `128955`): `scripts/verify-testnet-storage-parity.sh data/repro-diverge-fixed-run 128955 0xd2a4cff31913016155e38e474a2c06d08be276cf -6 0b http://seed1t5.neo.org:20332`.
-- For keys that do not exist at a given root, the parity script treats both remote `unknown storage item` and local missing key as `<none>` and reports parity success.
-- Run storage-parity checks against a quiesced DB (for example after `--import-only` exits). The script now blocks when a live `neo-node` writer is detected on the same storage path; override only for debugging with `NEO_VERIFY_ALLOW_LIVE_DB=1`.
-- When exposing RPC, prefer `--rpc-hardened` with `NEO_RPC_USER/NEO_RPC_PASS` to enforce auth, disable CORS, and keep risky methods disabled.
+- For a TestNet import, check the [reopened ledger](#testnet-checks).
+- On read-only RPC deployments use `--role rpc` and both `--rpc-user` and
+  `--rpc-pass-file`. A gateway that relays signed withdrawals needs the
+  [exchange profile](EXCHANGE_DEPLOYMENT.md). A non-loopback RPC listener
+  also requires [native TLS and rate limiting](RPC_HARDENING.md).
 - Start with `--health-port` (or `NEO_HEALTH_PORT`) to open the loopback health and metrics listener; the bind is `127.0.0.1` unless `--health-bind`/`NEO_HEALTH_BIND` says otherwise (the node warns on a non-loopback bind — the routes are unauthenticated).
-- On the health listener, use `GET /live` (alias `/livez`) for restart checks. It returns 503 during shutdown or a fatal error. Use `GET /healthz` (aliases `/health`, `/ready`, `/readyz`) for readiness. With the lag check enabled, readiness also returns 503 before the first height sample, when the sample is older than five seconds or when header lag exceeds `--health-max-header-lag` / `NEO_HEALTH_MAX_HEADER_LAG` (default 300). Setting the limit to 0 disables the age and lag checks.
+- On the health listener, use `GET /live` (alias `/livez`) for restart checks. It returns 503 during shutdown or a fatal error. Use `GET /healthz` (aliases `/health`, `/ready`, `/readyz`) for readiness. With the lag check enabled, readiness also returns 503 before the first height sample, when the sample is older than five seconds or when header lag exceeds `--health-max-header-lag` / `NEO_HEALTH_MAX_HEADER_LAG` (default 300). Setting this limit to 0 disables the header-lag check only. Freshness still matters for configured minimum peers, block age and role readiness. Inspect `role_sample_current`, `role_status` and `indexers` where present.
 - On the RPC listener, `/livez` and `/readyz` follow RPC authentication and rate limits. Both report 503 for `persistence_poisoned` or `rpc_server_unavailable`. Use the health listener to check the current header lag.
-- For offline verification, you can open storage in read-only mode with `NEO_STORAGE_READONLY=1` and `--check-storage/--check-all`; the node will not start normally in read-only mode.
-- For continuous state-root parity against official Neo RPC seeds, run:
-  `python3 scripts/continuous-stateroot-validation.py --local-config /etc/neo/config.toml`
-- Override the local RPC explicitly when needed:
-  `python3 scripts/continuous-stateroot-validation.py --local http://127.0.0.1:20332 --local-user "$NEO_RPC_USER" --local-pass "$NEO_RPC_PASS"`
-- Override reference RPCs with repeated or comma-separated `--reference` flags. By default the validator rotates across `seed1` through `seed5`.
-- The validator persists the last fully compared block to `/tmp/stateroot-last-validated` and writes structured status JSON to `/tmp/stateroot-validation.json` unless `--resume-file` / `--status-file` are overridden.
-- Use `--once` to validate only up to the current local state-root height and exit, or `--stop-at <height>` for a bounded replay window.
-- The compatibility shell entrypoint delegates to the Python validator and accepts environment overrides such as `LOCAL_CONFIG`, `LOCAL_RPC`, `REFERENCE_RPCS`, `STATUS_FILE`, and `RESUME_FILE`:
-  `scripts/validate-stateroot-continuous.sh 500 5`
+- For a stopped node, use `--storage-read-only` with `--check-storage`
+  or `--check-all`. Serving a node in read-only storage mode is unsupported.
+
+### TestNet checks
+
+After a bounded `--import-only` run, check the exit status and the final
+verified checkpoint. Then reopen the same MDBX ledger under its original
+working directory, plugin paths and TestNet profile. Remove the one-shot
+import options. The node may advance, so compare the original target height
+on both nodes. These checks use the running RPC. They cannot validate a raw
+storage key offline.
+
+This example uses an unauthenticated loopback TestNet listener and a
+separate TestNet reference. Set the reference to your approved endpoint
+and the height to the one you imported. For Basic authentication add
+`--user USERNAME` to the appropriate curl invocation to prompt locally.
+Keep local credentials separate from the reference.
+
+```bash
+(
+  set -euo pipefail
+  local_rpc=http://127.0.0.1:20332
+  reference_rpc=http://seed1t5.neo.org:20332
+  height=128955
+  for url in "$local_rpc" "$reference_rpc"; do
+    printf '%s\n' "$url"
+    for method in getversion getblockcount getblockhash getstateroot; do
+      case "$method" in
+        getversion|getblockcount) params='[]' ;;
+        *) params="[$height]" ;;
+      esac
+      curl -qfsS --max-time 15 --compressed -H 'Content-Type: application/json' \
+        --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}" \
+        "$url" | jq -e '.result // error("RPC result unavailable")'
+    done
+  done
+)
+```
+
+Require `protocol.network = 894710606` on both nodes, counts greater
+than the requested height and identical block hashes and state roots.
+For a storage comparison, both nodes must serve the same historical root.
+Call `getstate` with that root, the contract hash and a Base64 key.
+A missing historical state or RPC error leaves the comparison unresolved.
+For a range, use the [continuous checker](#continuous-state-root-validation).
 
 ## Configuration changes
 
@@ -233,7 +291,11 @@ Practical checks and routines for running the `neo-node` daemon in production.
 
 ### TokensTracker upgrades
 
-New archive templates select both NEP-11 and NEP-17. Existing configurations keep their selected standards. Set `enabled_trackers = ["NEP-11", "NEP-17"]` in `[tokens_tracker]` to select both. An empty list tracks neither.
+The `archive` and `exchange` roles select NEP-11 and NEP-17 when omitted.
+An explicit list overrides the default. Archive requires both standards,
+transfer history and full state. Exchange requires at least NEP-17.
+Changing the list cannot reconstruct missing history. Check the existing
+watermark and [coverage limits](EXCHANGE_DEPLOYMENT.md) before switching roles.
 
 The default index is `TokensBalanceData_{0}`. The Neo v3.11.6 sample JSON explicitly uses the singular `TokenBalanceData`. Each `{0}` expands to the eight-digit uppercase network ID, such as `334F454E` for mainnet. Paths without a placeholder gain the network suffix automatically. Use separate physical directories for each network.
 
@@ -306,28 +368,57 @@ With MDBX, the node prefers the network-specific index. If only an older unsuffi
    A hold temporarily removes one transaction from this node's pool.
    Release runs normal checks again. An expired hold discards the local
    copy. Clearing an automatic proposal label is a separate action.
-4. Refresh the transaction, then check whether heights advance and the
-   pool drains. After a timeout, read the latest state before retrying.
+4. Inspect **Mempool → Witness timeouts** separately. A timeout is a local
+   observation about one witness version. Releasing its isolation neither
+   resubmits the transaction nor signs it. Another version with the same
+   transaction hash still undergoes normal validation. Check the
+   [timeout counters](admin-console.md#witness-timeouts).
+5. Refresh the transaction, then check whether heights advance and the pool
+   drains. After a timeout, read the latest state before retrying.
    [Optional model advice](admin-console.md#optional-ai-review) needs an
    approved provider and an explicit access setting. It takes no action.
 
 ## Continuous State Root Validation
-Continuous state root validation is handled by the scripts in `scripts/`. The Python validator `scripts/continuous-stateroot-validation.py` continuously compares every local root returned by `getstateroot` to an official Neo RPC snapshot (defaults to `http://seed1.neo.org:10332`) and writes a JSON status file (default `--output /tmp/stateroot-validation.json`) containing `total_compared`, `total_mismatched`, `rate_per_second`, and the last 100 mismatches. Run it with `python3 scripts/continuous-stateroot-validation.py --local http://127.0.0.1:10332 --reference http://seed1.neo.org:10332 --batch 500 --workers 8 --output /tmp/stateroot-validation.json`. The validator will pause when the local node lags, report progress to stdout, and stop automatically if more than 10 mismatches are detected so you can inspect the JSON and log output for the first divergence.
+Run the checker from a matching source checkout. It defaults to local
+MainNet RPC on `127.0.0.1:10332` and the five MainNet seed RPCs. Select
+references for the same network with repeated or comma-separated
+`--reference` arguments. Use separate status and resume files for each
+ledger and network. For example, start a bounded TestNet comparison from
+a height both servers retain.
 
-If the node is running with RPC authentication (`--rpc-hardened` / `NEO_RPC_USER` + `NEO_RPC_PASS`), keep the validator on the node host so it can reach `http://127.0.0.1:10332` without a proxy. You can either allow an unauthenticated loopback interface or wrap the validator in a helper that injects the `Authorization: Basic` header before each request; the script itself uses `http.client` so it must see the same request headers you would hit the RPC with manually.
+```bash
+python3 scripts/continuous-stateroot-validation.py \
+  --local http://127.0.0.1:20332 --reference http://seed1t5.neo.org:20332 \
+  --start 128955 --stop-at 129000 --batch 50 --workers 2 \
+  --status-file ./testnet-validation.json --resume-file ./testnet-last-compared
+```
 
-For an operator-friendly long-lived process, use `scripts/validate-stateroot-continuous.sh`. It batches a range of heights (default 1,000 blocks per iteration), compares each local root to `http://seed1.neo.org:10332`, and writes progress to `/tmp/stateroot-validation.log` while storing the next block to validate in `/tmp/stateroot-last-validated`. Export `LOCAL_RPC="http://127.0.0.1:20332"` and `REF_RPC="http://seed1.neo.org:10332"` before running `./scripts/validate-stateroot-continuous.sh [batch_size] [sleep_seconds]`. The script shells out to `curl -s --compressed` for each RPC call, so enable Basic auth by adding `-u "$NEO_RPC_USER:$NEO_RPC_PASS"` to the `curl` command inside the helper if your local node enforces credentials on loopback.
-
-The shell wrapper logs every mismatch (first one is kept in `FIRST_MISMATCH` and the loop aborts if there are 10+ mismatches) and appends JSON-friendly status information to the log file. The resume file lets you restart the validator without rechecking previously validated blocks; read `/tmp/stateroot-last-validated` after a restart to confirm where the next batch begins. For post-mortem analysis, check both `stateroot-validation.log` and the JSON summary from the Python validator, and keep the official Neo seed list (`seed1`–`seed5`) handy in case you need to rotate the reference RPC to avoid throttling.
+- `--local-config PATH` infers local RPC settings from TOML.
+  `NEO_RPC_USER` and `NEO_RPC_PASS` can supply local Basic auth. Keep
+  credentials out of shell history. Use a separate reference configuration.
+- Omit `--start` to resume after the last compared height. That height
+  **can include mismatches**. Inspect `total_mismatched`, `total_errors` and
+  `recent_mismatches` in the status file. Set `--start` explicitly to repeat
+  an affected interval. By default the checker keeps 50 recent mismatches
+  and stops when it observes 10 in one run.
+- `--once` limits the run to the local state-root height observed at startup.
+  Without `--once` or `--stop-at` it continues polling.
+- `bash scripts/validate-stateroot-continuous.sh 500 5` delegates to the Python
+  checker with a batch size of 500 and a five-second poll interval. Override
+  `LOCAL_CONFIG`, `LOCAL_RPC`, `REFERENCE_RPCS`, `STATUS_FILE` and `RESUME_FILE`
+  for your installation.
 
 ## Incident response basics
 - If out of sync: restart, then check peers/ports and compare network magic/seed list. If the DB is corrupt, restore from the latest good backup and resync.
 - If startup fails with a ContractManagement integrity error, do not keep restarting the same data directory. Move the corrupted directory aside, restore a backup, or re-bootstrap/resync.
-- If RPC is overloaded: raise `rpc.max_connections` / `NEO_RPC_PORT` and place a reverse proxy with rate limits; consider moving RPC to a dedicated instance.
+- If RPC is overloaded, review request limits, active connections and
+  [worker pressure](METRICS.md) before changing capacity. Consider a
+  dedicated `rpc` node for read-only traffic.
 - If disk is full: expand the volume, prune old backups/logs, and keep MDBX + StaticFiles on fast, durable storage.
 - If plugin state looks off: check loaded plugins via the `listplugins` RPC (enable it behind auth/proxy only when you need remote visibility; it is disabled by default in production).
 
 ## Upgrades
-- Backup data and configs.
-- Deploy new binaries (or rebuild Docker image), then restart the service.
+- Follow the [upgrade and rollback procedure](UPGRADE_GUIDE.md), including a
+  verified backup of the data, profiles and current signing history.
+- Use the deployment manager for read-only installations and containers.
 - Watch logs during catch-up; verify RPC health and height parity after upgrade.

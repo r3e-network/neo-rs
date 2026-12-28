@@ -25,10 +25,10 @@ TimeoutStopSec=180s
 KillMode=mixed
 KillSignal=SIGTERM
 
-# Prefer LoadCredential for wallet/RPC secrets instead of CLI flags:
+# For RPC Basic auth set rpc_user in [rpc] and supply a password file.
+# The server PEM for TLS must use an unencrypted key. Leave TLS passwords unset.
 # LoadCredential=neo_wallet_password:/etc/neo/secrets/wallet.pass
 # LoadCredential=neo_rpc_pass:/etc/neo/secrets/rpc.pass
-# LoadCredential=neo_rpc_tls_cert_password:/etc/neo/secrets/rpc_tls.pass
 
 # The program directory stays read-only. Replace the binary externally while stopped.
 NoNewPrivileges=true

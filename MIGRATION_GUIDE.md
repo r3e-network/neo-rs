@@ -1,58 +1,84 @@
 # Neo Node Migration Guide
 
-This guide covers migrating an existing **neo-cli (C#)** or **neo-go** Neo N3 node deployment to **neo-rs** (`v1.2.0+`, aligned with Neo N3 `v3.11.6` / `HF_Iara`).
+Use this checklist when moving from Neo N3 `neo-cli` or `neo-go` to
+neo-rs v1.3. For an existing neo-rs installation, use the
+[upgrade and rollback guide](docs/UPGRADE_GUIDE.md).
 
-## Storage Engine Compatibility
+## Prepare the destination
 
-`neo-rs` uses **MDBX + StaticFiles** (`backend = "mdbx"`) as its persistent storage engine. Direct on-disk database copying from `neo-cli` (RocksDB/LevelDB) or `neo-go` (BoltDB/LevelDB) is **not** supported.
+Keep the source database and backups intact. neo-rs uses MDBX and
+StaticFiles. A direct copy of another client's database cannot be opened
+as a neo-rs ledger. Use a fresh working directory, separate storage and
+plugin paths, and free ports. Keep the source available for comparison.
 
-Instead, bootstrap chain state cleanly via one of four verified paths:
+Use `neo-node` on `PATH` and inspect the intended [role](docs/NODE_ROLES.md)
+before starting. These commands only show the effective profile.
 
-1. **Signed NCSP v2 compact fast sync (recommended for MainNet full/RPC/validator nodes)**:
-   ```bash
-   neo-node --network mainnet --storage /var/lib/neo/mainnet
-   ```
-   A fresh MainNet storage directory automatically downloads the signed `NCSP v2` catalog, verifies `ML-DSA-65` signatures and state-root anchors, imports the compact package, and catches up over P2P.
-2. **Signed NCSP v3 verifiable stateful fast sync (recommended for `ApplicationLogs` / `TokensTracker` indexers)**:
-   ```bash
-   neo-node --config /etc/neo/config.toml --storage /var/lib/neo/mainnet --import-ncsp /path/to/chain-v3.ncsp --import-only
-   ```
-   Combines a verified cutoff MPT snapshot with zero-trust NeoVM token holder verification and dual-lane parallel tail replay so recent `ApplicationLogs`, `TokensTracker` balances/transfers, and `StateRoot` are locally proven; see [docs/ncsp-v3.md](./docs/ncsp-v3.md).
-3. **NGD `.acc.zip` / `.acc` bootstrap (MainNet / TestNet)**:
-   ```bash
-   neo-node --network testnet --fast-sync --storage /var/lib/neo/testnet
-   # Or import a pre-downloaded .acc / .acc.zip file:
-   neo-node --network mainnet --storage /var/lib/neo/mainnet --import-acc /path/to/chain.0.acc.zip
-   ```
-4. **Full P2P sync from genesis**:
-   ```bash
-   neo-node --network mainnet --no-fast-sync --storage /var/lib/neo/mainnet
-   ```
+```sh
+neo-node --network mainnet --role full --show-role
+neo-node --network mainnet --role exchange --show-role
+neo-node --network mainnet --role archive --show-role
+```
 
-## Neo N3 Network Magic Reference
-
-| Network | Magic (Dec) | Magic (Hex) | Default P2P | Default RPC |
+| Network | Magic | Full node storage | P2P | RPC |
 | --- | --- | --- | --- | --- |
-| **MainNet** | `860833102` | `0x334F454E` | `10333` | `10332` |
-| **TestNet T5** | `894710606` | `0x3554334E` | `20333` | `20332` |
+| MainNet | `860833102` | `./data/mainnet` | 10333 | 10332 |
+| [TestNet](TESTNET-DEPLOYMENT-GUIDE.md) | `894710606` | `./data/testnet` | 20333 | 20332 |
 
-## Wallet Migration
+Other roles select their own defaults. For example, `exchange` uses
+`./data/exchange` on MainNet and `./data/exchange-testnet` on TestNet.
+Set up RPC authentication and choose [receipt and transfer coverage](docs/EXCHANGE_DEPLOYMENT.md#choose-the-history-your-scanner-needs)
+before the first exchange sync. Keep custody keys outside the node.
 
-`neo-rs` supports standard Neo N3 wallets byte-for-byte:
+## Choose the history to migrate
 
-- **NEP-6 JSON wallets (`.json`)**: Copy directly and open via `[unlock_wallet]` or `--wallet-password-file`.
-- **C# SQLiteWallet (`.db3`)**: Supported natively when built with `--features full` (or `sqlite`), using lazy per-account decryption compatible with Neo C# `SQLiteWallet`.
-- **Validator Remote Signer (SecureSign)**: For validators migrating from `neo-go` + SecureSign, configure `[dbft.remote_signer]` (see [config/config.example.toml](./config/config.example.toml) and [docs/OPERATIONS.md](./docs/OPERATIONS.md)). Never run two consensus signers for the same validator key simultaneously.
+| Source | What to check |
+| --- | --- |
+| P2P from genesis or a complete block archive | Enable the required indexes before replay. Choose `archive` for historical state proofs and review retention. |
+| [Compact NCSP v3](docs/ncsp-v3.md) | Compact history can omit original bodies and witnesses. A replay tail executes blocks after the cutoff, so earlier receipts cannot be reconstructed from it. |
+| [Legacy NCSP v2](docs/fast-sync.md#single-mainnet-v2-exception) | Only one pinned MainNet package on the default signed catalog is accepted. An explicit URL, mirror or local v2 file cannot use this exception. |
+| [Indexed NCSP v4](docs/fast-sync.md#restore-role-indexes-with-ncsp-v4) | Use `--trust-ncsp-indexes` with an independently approved operator key and reference RPCs. Restored indexes reflect the source's retained history. A pruned source cannot supply discarded trie nodes. |
 
-## Configuration Migration
+NCSP checks the package signature and independent chain evidence. A
+StateValidator witness is normally required. The [explicit v4 checkpoint
+policy](docs/fast-sync.md#recover-without-a-statevalidator-witness) handles
+a missing witness under separate trust requirements. Neither a signed root
+nor a contract-state proof establishes execution receipts. Use
+[offline inspection](docs/NCSP_INDEX_PROOFS.md#inspect-a-package-locally)
+and [receiver history requirements](docs/fast-sync.md#require-history-at-installation)
+to check the proposed v4 input before installation.
 
-1. Generate a minimal role-tailored TOML override:
-   ```bash
-   neo-node init --role <full|rpc|validator|archive|dev> --output /etc/neo/config.toml
-   ```
-2. Validate config and storage without starting the daemon:
-   ```bash
-   neo-node --config /etc/neo/config.toml --check-all
-   ```
-3. Enable optional indexing plugins (`[state_service]`, `[application_logs]`, `[tokens_tracker]`, `[state_reads]`) as needed, using `retention_blocks` on `application_logs`/`tokens_tracker` and `max_transfers_per_account` on `tokens_tracker` to bound disk usage while preserving live balances.
-4. Before cutting over RPC traffic from `neo-cli` or `neo-go`, verify tip parity (`getblockcount`, `getstateroot`, `getapplicationlog`, `getnep17balances`).
+For a MainNet archive built locally from genesis, start with empty ledger
+and index stores and omit all package and NeoFS import options.
+
+```sh
+neo-node --network mainnet --role archive --no-fast-sync --check-all
+neo-node --network mainnet --role archive --no-fast-sync
+```
+
+`--check-all` combines configuration validation with a storage directory
+probe. It can create a missing writable directory. It does not open MDBX,
+verify existing chain data or measure history coverage.
+
+## Cut over
+
+The standard wallet loader accepts NEP-6 JSON. For C# SQLiteWallet
+(`.db3`) use a build with `sqlite-wallet` or `full` and confirm that the
+role accepts this wallet. [Council approvals](docs/COUNCIL.md) require
+a locked NEP-6 wallet and no startup password.
+
+1. Compare heights and block hashes at the same heights on both systems.
+   Check state roots and their witnesses where required. Test known
+   transactions, application logs, balances and transfers on both sides
+   of any cutoff. A healthy node may still lack older receipts.
+2. After an NCSP import check `snapshot_history` in the
+   [Web console](docs/admin-console.md) or [Agent](docs/AGENT_GUIDE.md).
+   `compact_through` is inclusive. The record describes the installation.
+   Check live retention separately.
+3. For a signing node, migrate the authorized signer, signing watermarks
+   and recovery state separately. NCSP excludes wallets and local signing
+   state. Stop the old signer before authorizing the replacement. Check
+   the current election or designation and follow the
+   [role-specific setup](docs/NODE_ROLES.md).
+4. Switch clients only after the required checks pass. Keep a tested way
+   to route them back to the source.

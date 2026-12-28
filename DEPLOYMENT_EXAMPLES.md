@@ -1,140 +1,96 @@
 # Deployment examples
 
-Choose a node deployment and then its monitoring setup. See the
-[deployment guide](docs/DEPLOYMENT.md) for details. For native systemd,
-launchd and Windows services, start with the read-only
-[`neo-node service plan` preview](docs/SYSTEM_INTEGRATION.md).
+Choose one deployment at a time. The native examples use neo-rs v1.3
+with `neo-node` on `PATH` and a writable working directory. For source
+builds see the [node README](neo-node/README.md).
 
-## Option 1: Docker Compose, node only (testnet by default)
+## Local private network
 
-`docker-compose.yml` at the repository root builds the image and starts one
-container with persistent volumes, a memory limit and a liveness probe.
+```sh
+neo-node devnet --nodes 4 --web --explorer
+```
 
-```bash
-cp -n .env.example .env         # Review the network and ports before startup.
+Use `1`, `4` or `7` validators. The default network directory is
+`.neo-devnet/<nodes>`. Restart with the same directory to reuse the chain.
+[`--web`](docs/admin-console.md) starts the authenticated management
+console. `--explorer` independently starts the read-only block browser.
+See [private networks](docs/DEVNET.md) for ports, login and node controls.
+Keep generated test identities separate from production.
+
+## Public full node
+
+For [TestNet](TESTNET-DEPLOYMENT-GUIDE.md), use its built-in profile and
+`./data/testnet`. To run a MainNet full node instead, use the following
+commands in a separate working directory.
+
+```sh
+neo-node --network mainnet --role full --storage ./data/mainnet --health-port 8080 --check-config
+neo-node --network mainnet --role full --storage ./data/mainnet --health-port 8080
+```
+
+For a directory probe, replace `--check-config` with `--check-storage`.
+Use `--check-all` for both checks. A writable probe can create a missing
+directory or test an existing one with a temporary file. With
+`--storage-read-only` the directory must already exist. These checks
+leave the database closed. See [CLI preflight](docs/CLI_USAGE.md#preflight-checks-without-starting-networking).
+
+Fresh MainNet storage normally selects a signed compact snapshot.
+Choose [history and index coverage](docs/fast-sync.md#choose-a-source)
+before the first boot. To watch progress from a second terminal in the
+same directory, run `neo-node sync-status --storage ./data/mainnet --follow`.
+
+## Preview an operating system service
+
+Use an existing directory dedicated to this instance. The plan below
+shows how the service would run with TestNet data under `./data/testnet`.
+It leaves the service manager unchanged.
+
+```sh
+neo-node service plan --name testnet --work-dir . -- --network testnet --role full --health-port 8080
+```
+
+Check the executable, account, working directory and ports. Stop a
+foreground copy before handing the directory to a service. See
+[systemd, launchd and Windows services](docs/SYSTEM_INTEGRATION.md)
+for installation, startup and status checks. Each instance needs its
+own writable storage and non-conflicting listeners.
+
+## Docker Compose
+
+From the repository root on a Docker host, review the
+[Compose file](docker-compose.yml) and [environment options](.env.example).
+With no overrides the root project starts one TestNet node using
+`/data/testnet` on a named volume. Check any existing `.env` and volumes
+before starting.
+
+```sh
+docker compose config --quiet
 docker compose up -d --build neo-node
 docker compose logs --tail 50 neo-node
 ```
 
-| Endpoint | Address | Notes |
-|----------|---------|-------|
-| P2P | `0.0.0.0:20333` / `10333` | The only port reachable from other hosts |
-| RPC | `127.0.0.1:20332` / `10332` | The built-in listener uses container loopback. Use the [HTTPS override](docs/DEPLOYMENT.md#authenticated-rpc-from-the-host) for host access. |
-| Health and metrics | `127.0.0.1:9090` | `/live`, `/healthz`, `/readyz`, `/metrics` |
+The root project publishes both networks' P2P ports on the host.
+It publishes health and metrics at `127.0.0.1:9090` by default.
+The built-in RPC listener uses container loopback. For access from the
+host follow [authenticated RPC](docs/DEPLOYMENT.md#authenticated-rpc-from-the-host).
 
-Choose a scraper that can reach the node's loopback publication (Option 4).
+The [MainNet deployment](deployment/mainnet/README.md#docker-compose)
+has a separate Compose project with TLS, RPC credentials, Prometheus
+and Grafana. Prepare its files before launch. For an exchange, use
+[the exchange deployment](docs/EXCHANGE_DEPLOYMENT.md) and keep signing
+outside the node.
 
-## Option 2: Docker Compose, mainnet deployment package
+## Verify and monitor
 
-The [mainnet package](deployment/mainnet/README.md#docker-compose) runs the
-node, Prometheus and Grafana together. Prepare its own `.env` with
-`GRAFANA_ADMIN_PASSWORD` and `NEO_RPC_USER`. The service also needs a
-password file and a server PEM, both readable only by UID 10001. Their
-default host paths are `/etc/neo/rpc.password` and `/etc/neo/rpc.pem`.
+Once the native listener is available, check liveness and readiness.
+For the root Compose project substitute port `9090`.
 
-```bash
-cd deployment/mainnet
-docker compose config --quiet
-docker compose up -d --build
-docker compose ps
-```
-
-| Endpoint | Address |
-|----------|---------|
-| P2P | `0.0.0.0:10333` |
-| RPC | `https://127.0.0.1:10332` with Basic authentication |
-| Node metrics and health | `http://127.0.0.1:9090` serves `/metrics`, `/live` and `/healthz` |
-| Prometheus | `127.0.0.1:9091` |
-| Grafana | `127.0.0.1:3000`, folder `Neo-RS` |
-
-## Option 3: Native install under systemd
-
-This example uses the MainNet package's `neo-node.service` on a fresh
-Linux host. The installer writes a system unit, enables it at boot and
-updates supported firewalls. Review it before use. Start at the repository
-root and use the profile path the installer copies.
-
-```bash
-cargo build --release --locked --features full,ai-first,tee --package neo-node
-mkdir -p deployment/mainnet/bin deployment/mainnet/config
-cp target/release/neo-node deployment/mainnet/bin/
-./target/release/neo-node init --role full --output deployment/mainnet/config/config.toml
-
-cd deployment/mainnet
-sudo bash scripts/install.sh
-sudoedit /opt/neo-node/config/config.toml
-(
-  cd /opt/neo-node &&
-  sudo -u neo ./bin/neo-node --network mainnet --config config/config.toml \
-    --storage data/mainnet --health-port 8080 --check-config
-) && sudo systemctl start neo-node
+```sh
 curl -fsS http://127.0.0.1:8080/live
-curl -isS http://127.0.0.1:8080/readyz
+curl -i http://127.0.0.1:8080/readyz
 ```
 
-Keep the RPC listener on loopback and review [authentication and TLS](docs/RPC_HARDENING.md)
-before starting. The generated `full` profile has no separate metrics
-listener. The installed unit serves `/metrics`, `/live` and `/readyz` on
-`127.0.0.1:8080`. Allow for initial sync before expecting readiness.
-
-## Option 4: Monitoring
-
-| Where the node runs | Use |
-|---------------------|-----|
-| Node reachable from the monitoring containers at `host.docker.internal:9090` | [Standalone monitoring stack](monitoring/) |
-| `deployment/mainnet/docker-compose.yml` | its own `prometheus` and `grafana` services (scrape `neo-node:9090`) |
-| Exchange gateway pair | [Exchange monitoring overlay](docs/EXCHANGE_DEPLOYMENT.md#7-monitor-both-exchange-gateways) scrapes both nodes over the Compose network |
-| Linux host with loopback-only metrics | Run the scraper on the host. See the native example below. |
-
-From the repository root, use the following commands for the standalone
-stack only. On Linux the Docker host gateway cannot normally reach the
-loopback-only publication in Option 1. Check the scrape target before
-relying on alerts.
-
-```bash
-cp -n monitoring/.env.example monitoring/.env
-# Set GRAFANA_ADMIN_PASSWORD in the private monitoring/.env file.
-docker compose --env-file monitoring/.env -f monitoring/docker-compose.yml up -d
-bash scripts/verify-monitoring.sh
-```
-
-Prometheus `127.0.0.1:9091`, Alertmanager `127.0.0.1:9093`, Grafana
-`127.0.0.1:3000`. [Alert delivery needs a receiver](docs/MONITORING.md#routing-and-receivers).
-
-For a fresh Linux monitoring installation on the same host as Option 3,
-use the native installer from the repository root. For Option 1, substitute
-`9090` for `8080` in both commands. The verifier expects the full stack,
-including Alertmanager. The MainNet and exchange bundles have separate
-checks.
-
-```bash
-sudo env NODE_METRICS_TARGET=127.0.0.1:8080 bash scripts/setup-monitoring.sh
-NODE_URL=http://127.0.0.1:8080 bash scripts/verify-monitoring.sh
-```
-
-## Verifying a running node
-
-Use port `8080` for Option 3. The following examples use the Compose defaults.
-
-```bash
-# Liveness and readiness
-curl -sf http://127.0.0.1:9090/live
-curl -s  http://127.0.0.1:9090/healthz | jq .      # "healthy", heights, "lag", "max_lag"
-
-# Key series
-curl -s http://127.0.0.1:9090/metrics | grep -E '^neo_(block_height|header_height|connections) '
-
-# Useful PromQL once Prometheus is up
-#   neo_header_height - neo_block_height                sync lag
-#   deriv(neo_block_height[5m]) * 60                     blocks per minute
-```
-
-## Checklist
-
-- [ ] RPC credentials set (the node refuses `CHANGE_ME` and similar placeholders)
-- [ ] RPC and metrics host ports bound to loopback, only P2P exposed externally
-- [ ] Liveness probe on `/live`, readiness on `/healthz` (not the other way round)
-- [ ] Grafana password set; no `admin/admin`
-- [ ] Alertmanager webhooks point at a running receiver
-- [ ] `[execution] profiling = true` if you want the latency panels and rules
-- [ ] Backups scheduled (`neo-node db backup` / `deployment/mainnet/scripts/backup.sh`: consistent MDBX backup) and a restore rehearsed with `scripts/restore-backup.sh`
+Inspect the readiness response before routing clients. Keep these
+unauthenticated endpoints on a trusted network. Choose a
+[monitoring setup](docs/MONITORING.md) whose scraper can reach the node.
+For authenticated local tools see [Agent setup](docs/AGENT_GUIDE.md).

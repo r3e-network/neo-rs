@@ -29,8 +29,8 @@ the files private to the service account. For Docker, see
   from the OS certificate store. The node must read each specified bundle
   and load at least one trusted certificate. A CA list alone leaves TLS off.
 - With RPC enabled, run `--check-config` as the service account to load the
-  configured TLS files without binding a port. `--check-all` also opens
-  storage. Stop any other writer before that check. Web profile validation
+  configured TLS files without binding a port. `--check-all` also checks the
+  storage directory without opening the database. Web profile validation
   checks for a configured certificate path on a non-loopback listener
   without reading the private key. Check server identity and trust from the
   client after startup.

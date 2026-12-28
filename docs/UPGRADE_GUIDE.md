@@ -31,6 +31,7 @@ neo-node upgrade status --upgrade-dir /var/lib/neo-node/upgrades --json
 - Run as the service account. It must be able to execute staged binaries and write the managed upgrade directory and installation directory. Allow space for the archive, scratch files, installation copy, backups and rollback. A running supervisor can keep the old executable's disk space in use after replacement. The Unix build uses `tar` with gzip support. The [packaged systemd example](../deployment/systemd/neo-node.service) intentionally protects `/usr/local/bin`. For a read-only container, a managed package or that service as shipped, use a rollout by the deployment manager.
 - Use explicit private paths on the same volume. With `--autoupgrade`, `--check-config` checks the directory and existing ancestors without creating missing directories or testing write access. The default is `NEO_UPGRADE_DIR` or `~/.neo-node/upgrades`. Do not share one upgrade directory between unrelated installations or run a second supervisor for the same service. On Windows, a running supervisor image can remain mapped until the service exits. Check warnings about displaced files if the directories are on different volumes.
 - Automatic updates apply to a live N3 node. Run one-shot commands, local `devnet` launchers, the NeoFS storage process and fixed NCSP imports separately. The native NeoFS executable has its own release cycle.
+- For a [snapshot replacement](DEPLOYMENT.md#ncsp-service-bootstrap), complete `ncsp stage` or a one-shot `--import-only` run before starting the supervised service. Remove the fixed NCSP file or URL, including a profile's explicit `[fast_sync] url`. Retain any required policy, pins and store paths. A supervised child can exit 78 on a conflicting fixed snapshot. The default automatic catalog on eligible fresh storage is compatible with supervision.
 - Regular nodes check at startup and then every six hours. Consensus, candidate, Oracle and state-validator roles wait 30–929 seconds before the first check. The same delay applies when a legacy configuration or plugin enables dBFT, Oracle or state signing, including a dBFT controller awaiting manual activation. This spreads requests across a fleet but cannot guarantee quorum. Coordinate upgrades of validators and redundant gateways one at a time.
 - A failed check keeps the process running. Retries start at 15 minutes and double to six hours. A longer [GitHub rate-limit delay](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) takes precedence. After a swap attempt the same supervisor defers automatic checks for six hours. A manual plan can still trigger during this interval.
 - `upgrade status --json` reports the last check under `autoupgrade`. `current` means no newer stable version was found. `manual_plan`, `manual_upgrade_required` and `rolled_back` identify deferrals. `rate_limited` and `failed` identify retries. `next_check_at_ms` gives the scheduled Unix time in milliseconds when available. `staged` records a handoff. Confirm installation using `state.active_version`, the running node's health report and recent rollback times. Top-level `current_version` identifies the CLI you invoked. An [Agent](AGENT_GUIDE.md) can read a limited view with `neo_get_upgrade_status`. In `neo_get_runtime_config`, `autoupgrade` reports operator intent and `autoupgrade_active` indicates whether the supervisor provisioned the checker for this run. For example, if the working directory cannot be allocated, the node can serve with the checker disabled. Historical status remains on disk.
@@ -57,7 +58,7 @@ The release workflow in the source tree (`.github/workflows/release.yml`) checks
 
 Only a stable tag push can promote the Docker `latest` tag or request GitHub's [latest release designation](https://docs.github.com/en/rest/releases/releases#update-a-release). The default versioned image tag replaces `+` with `_` in build metadata. A manual backfill can skip Docker or specify another image tag without moving `latest`. A manual branch build without a release tag skips asset publication and defaults to `dev-<short commit>`. Prereleases stay outside automatic upgrade selection.
 
-The native archive includes the [Agent guide](AGENT_GUIDE.md), five read-only Python clients (monitor, consensus, receipt, scan and council), the [outbox connector](EXCHANGE_INTEGRATION.md) and the [rolling upgrade script](../scripts/rolling-upgrade.sh). Extract the archive to get these files. The one-line installers install binaries and an example configuration. Automatic upgrades replace only the `neo-node` executable. Update the scripts and guides separately when changing protocol versions.
+The native archive includes the [Agent guide](AGENT_GUIDE.md), five read-only Python clients (monitor, consensus, receipt, scan and council), the [outbox connector](EXCHANGE_INTEGRATION.md) and the [rolling upgrade script](../scripts/rolling-upgrade.sh). It also includes the offline `scripts/verify_ncsp.py` client. Supply any [SP1 host and proofs](fast-sync.md#restore-role-indexes-with-ncsp-v4) separately. Extract the archive to get these files. The one-line installers install binaries and an example configuration. Automatic upgrades replace only the `neo-node` executable. Update the scripts and guides separately when changing protocol versions.
 
 New releases stay in draft until the platform bundles, checksums and any included installers are uploaded. Re-run the same workflow after a partial failure to resume its own draft. When manually replacing published assets, allow for temporarily inconsistent metadata while the upload is in progress. Nodes defer an inconsistent download. A published artifact obtained earlier may differ even when its version is unchanged.
 
@@ -135,6 +136,12 @@ bash scripts/rolling-upgrade.sh docker \
 
 For an existing Compose project with overrides, **pass every file in its original order**, including any automatically loaded override. The script uses explicit `-f` arguments, so omitted files can drop webhook settings or mounts during recreation. Use the existing project name to retain the same volumes. Without `--project-name`, Compose resolves it as usual, including `COMPOSE_PROJECT_NAME`.
 
+If you use the [Agent overlay](EXCHANGE_INTEGRATION.md), include
+`compose.agent.yml` in the same position in every preview and rollout.
+Keep the deployed script paths and token mounts together. Start a new
+one-shot client after replacing the corresponding gateway so that it
+uses the new container's network namespace.
+
 This example starts in the live `deployment/exchange` directory and assumes the project is named `exchange` with both the [webhook override](EXCHANGE_DEPLOYMENT.md#webhook-override) and [monitoring](EXCHANGE_DEPLOYMENT.md#7-monitor-both-exchange-gateways). Adapt the project and files in both commands. Check that `ps` shows both existing gateways and that each gateway resolves to the approved image.
 
 ```bash
@@ -182,12 +189,12 @@ bash scripts/rolling-upgrade.sh systemd \
 
 The [rolling upgrade script](../scripts/rolling-upgrade.sh) follows this sequence.
 
-1. Require HTTP 200 and a top-level `healthy: true` in each health response. Check both peers before preparation and again after the image pull or binary download.
+1. Require HTTP 200 and a top-level `healthy: true` in each health response. When present, `rpc_enabled` must be true and `role` must be `exchange`, `archive` or `full`. Older probes can omit these fields. Check both peers before preparation and again after the image pull or binary download.
 2. In systemd mode, apply the staged version and check both running services again before restarting A. Without `--version` the script only restarts the two units.
 3. Restart A. Wait for three consecutive readiness checks on A, including the top-level `version` when selected. For systemd installations this defaults to the staged version, including when using `--version latest`. For Docker images pass `--expect-version`. Verify both gateways again before restarting B.
 4. Restart B. Wait for three consecutive checks on B and recheck both gateways with the expected version. A failed transition stops the script. Inspect both services before retrying or rolling back.
 
-The probes sample points in time. Monitor the serving peer and the load balancer throughout. Health thresholds and drain times come from the service configuration.
+The probes sample points in time. Monitor the serving peer and the load balancer throughout. Health thresholds and drain times come from the service configuration. Check authenticated RPC and an existing receipt on each gateway after restart. A passing probe cannot establish which exchange methods or historical indexes the installation provides.
 
 ---
 
