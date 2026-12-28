@@ -330,19 +330,16 @@ export class LightClient {
   /**
    * The NEP-17 balance of `account` (an address or `0x…` script hash) in
    * `token`, proven against a validator-signed state root. Returns the balance
-   * as an integer in the smallest unit and the block it holds at.
+   * as an integer in the smallest unit and the block it holds at. Missing
+   * proofs cannot establish a zero balance and are reported as errors.
    */
   async balance(account, token) {
     const { index } = await this.tip();
     const stateRoot = await this.#validatedStateRoot(index);
     const key = await this.#balanceKey(account);
-    const proof = await this.rpc.proof(stateRoot.roothash, token.scriptHash, key).catch((error) => {
-      // An account the token has never seen has no entry to prove.
-      if (/unknown (storage item|contract)/i.test(error.message)) return null;
-      throw error;
-    });
-    if (proof === null) {
-      return { balance: "0", index: stateRoot.index };
+    const proof = await this.rpc.proof(stateRoot.roothash, token.scriptHash, key);
+    if (typeof proof !== "string" || !proof.trim()) {
+      throw new NeoWebError("state", "The peer returned no proof for this balance.");
     }
     const { balance } = this.neoWeb.request("balance", {
       chain: this.#chain,
@@ -373,6 +370,9 @@ export class LightClient {
       candidate--
     ) {
       const root = await this.rpc.stateRoot(candidate);
+      if (root.index !== candidate) {
+        throw new NeoWebError("state", "The peer returned a state root for a different height.");
+      }
       if (root.witnesses?.length > 0) {
         return root;
       }

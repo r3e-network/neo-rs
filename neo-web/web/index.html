@@ -155,6 +155,15 @@
       $("valid-until").placeholder = `tip + ${VALID_FOR_BLOCKS} (${index + VALID_FOR_BLOCKS})`;
     };
 
+    let balanceQuery = 0;
+    function clearBalance() {
+      balanceQuery++;
+      $("balance").textContent = "–";
+      if ($("status").textContent.startsWith("Balance proven at block ")) show("");
+    }
+    $("balance-account").addEventListener("input", clearBalance);
+    $("balance-token").addEventListener("change", clearBalance);
+
     const showAccount = (found) => {
       account = { ...found, key: $("key").value.trim() };
       $("address").textContent = found.address;
@@ -166,6 +175,9 @@
 
     $("connect").addEventListener("submit", act(async () => {
       neoWeb ??= await loadNeoWeb();
+      clearInterval(follow);
+      $("follow").checked = false;
+      clearBalance();
       client?.close();
       client = new LightClient(neoWeb, new NeoRpc($("rpc").value.trim()), $("network").value);
       // The chain of the peer before is not this one's.
@@ -198,6 +210,7 @@
     }));
 
     $("start").addEventListener("click", act(async () => {
+      clearBalance();
       client.close();
       clearInterval(follow);
       $("follow").checked = false;
@@ -225,10 +238,18 @@
     });
 
     $("check").addEventListener("click", act(async () => {
+      clearBalance();
+      const query = balanceQuery;
       const name = $("balance-token").value;
-      const { balance, index } = await client.balance($("balance-account").value.trim(), token("balance-token"));
-      $("balance").textContent = `${formatAmount(balance, NATIVE_TOKENS[name].decimals)} ${name}`;
-      show(`Balance proven at block ${index}.`);
+      const address = $("balance-account").value.trim();
+      try {
+        const { balance, index } = await client.balance(address, NATIVE_TOKENS[name]);
+        if (query !== balanceQuery) return;
+        $("balance").textContent = `${formatAmount(balance, NATIVE_TOKENS[name].decimals)} ${name}`;
+        show(`Balance proven at block ${index}.`);
+      } catch (error) {
+        if (query === balanceQuery) throw error;
+      }
     }));
 
     const transferRequest = async () => ({

@@ -1,0 +1,117 @@
+// Offline state and display checks. Cryptographic proof verification runs in Rust.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { LightClient, NATIVE_TOKENS, formatAmount } from "../web/neo-web.js";
+
+const account = "0x" + "23".repeat(20);
+
+function balanceClient(proof, expected, rootIndex = 12) {
+  const verified = [];
+  const client = new LightClient({
+    request(method, payload) {
+      if (method === "chain_tip") return { index: 12 };
+      if (method === "script_hash") return { scriptHash: account };
+      assert.equal(method, "balance");
+      verified.push(payload.proof);
+      if (expected instanceof Error) throw expected;
+      return { balance: expected };
+    },
+  }, {
+    async stateRoot() { return { index: rootIndex, witnesses: [{}], roothash: "root" }; },
+    async proof() {
+      if (proof instanceof Error) throw proof;
+      return proof;
+    },
+  });
+  return { query: () => client.balance(account, NATIVE_TOKENS.NEO), verified };
+}
+
+test("no proof or missing contract cannot report a proven zero", async () => {
+  for (const proof of [null, undefined, "", " ", new Error("Unknown storage item"), new Error("Unknown contract")]) {
+    const { query, verified } = balanceClient(proof, "0");
+    await assert.rejects(query, /proof|unknown/i);
+    assert.deepEqual(verified, []);
+  }
+});
+
+test("verified zero and nonzero results reach the caller only after module acceptance", async () => {
+  for (const balance of ["0", "7"]) {
+    const { query, verified } = balanceClient("AQ==", balance);
+    assert.deepEqual(await query(), { balance, index: 12 });
+    assert.deepEqual(verified, ["AQ=="]);
+  }
+  const failure = new Error("invalid proof");
+  const { query, verified } = balanceClient("Ag==", failure);
+  await assert.rejects(query, failure);
+  assert.deepEqual(verified, ["Ag=="]);
+});
+
+test("reject a state root for a different height", async () => {
+  for (const index of [11, 13]) {
+    const { query, verified } = balanceClient("AQ==", "7", index);
+    await assert.rejects(query, /height/);
+    assert.deepEqual(verified, []);
+  }
+});
+
+// Run the page's actual event handlers with controlled RPC delays.
+function openPage() {
+  const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+  const script = html.split('from "./neo-web.js";')[1].split("</script>")[0];
+  const elements = Object.fromEntries(
+    [...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, {
+      value: "", textContent: "", classList: { toggle() {} },
+      addEventListener(action, handler) { this[action] = handler; },
+    }]),
+  );
+  const lookups = [];
+  class Client {
+    rpc = { async blockCount() { return 16; } };
+    close() {}
+    balance() { return new Promise((resolve, reject) => lookups.push({ resolve, reject })); }
+  }
+  runInNewContext(script, {
+    document: { getElementById: (id) => elements[id] },
+    loadNeoWeb: async () => ({}), clearInterval,
+    NeoRpc: class {}, LightClient: Client, NATIVE_TOKENS, formatAmount,
+  });
+  elements["balance-account"].value = account;
+  elements["balance-token"].value = "NEO";
+  const fire = (id, event = "click") => elements[id][event]({ preventDefault() {} });
+  return { fire, lookups, elements };
+}
+
+test("a previous proof cannot be displayed for a failed or changed query", async () => {
+  const { fire, lookups, elements } = openPage();
+  await fire("connect", "submit");
+  const first = fire("check");
+  lookups[0].resolve({ balance: "7", index: 12 });
+  await first;
+  assert.equal(elements.balance.textContent, "7 NEO");
+  const second = fire("check");
+  lookups[1].reject(new Error("no proof"));
+  await second;
+  assert.equal(elements.balance.textContent, "–");
+  assert.equal(elements.status.textContent, "no proof");
+
+  const late = fire("check");
+  elements["balance-account"].value = "other";
+  await fire("balance-account", "input");
+  lookups[2].resolve({ balance: "9", index: 10 });
+  await late;
+  assert.equal(elements.balance.textContent, "–");
+  assert.doesNotMatch(elements.status.textContent, /proven/);
+
+  const pending = fire("check");
+  const latest = fire("check");
+  lookups[4].resolve({ balance: "11", index: 14 });
+  await latest;
+  lookups[3].reject(new Error("stale"));
+  await pending;
+  assert.equal(elements.balance.textContent, "11 NEO");
+  assert.match(elements.status.textContent, /block 14/);
+  await fire("connect", "submit");
+  assert.equal(elements.balance.textContent, "–");
+});
