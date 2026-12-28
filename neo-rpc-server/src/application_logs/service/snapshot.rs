@@ -103,6 +103,28 @@ impl ApplicationLogsService {
                 "ApplicationLogs watermark does not match tip {height}"
             ));
         }
+        Self::verify_snapshot_receipts(snapshot.as_ref(), height, hash, transactions, true)
+    }
+
+    /// Check the receipts required by a block in a quiescent store. The
+    /// indexed snapshot visitor has already decoded every log individually,
+    /// so a range scan only needs to verify references and height indexes.
+    pub fn check_snapshot_block(
+        snapshot: &dyn neo_storage::persistence::StoreSnapshot,
+        height: u32,
+        hash: &UInt256,
+        transactions: &[UInt256],
+    ) -> Result<(), String> {
+        Self::verify_snapshot_receipts(snapshot, height, hash, transactions, false)
+    }
+
+    fn verify_snapshot_receipts(
+        snapshot: &dyn neo_storage::persistence::StoreSnapshot,
+        height: u32,
+        hash: &UInt256,
+        transactions: &[UInt256],
+        decode: bool,
+    ) -> Result<(), String> {
         if let Some(value) = snapshot.try_get_bytes(&Self::height_index_key(height))
             && Self::decode_height_index(&value)
                 .is_none_or(|(block, txs)| block != *hash || txs != transactions)
@@ -119,7 +141,9 @@ impl ApplicationLogsService {
             let value = snapshot
                 .try_get_bytes(&key)
                 .ok_or_else(|| format!("missing ApplicationLogs receipt for {id}"))?;
-            Self::verify_snapshot_record(&key, &value, height)?;
+            if decode {
+                Self::verify_snapshot_record(&key, &value, height)?;
+            }
         }
         Ok(())
     }
