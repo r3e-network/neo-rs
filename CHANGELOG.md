@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-28
+
+See the [operator release notes](docs/releases/v1.3.0.md) for installation and upgrade steps. The protocol targets remain Neo N3 v3.11.6 through HF_Iara and NeoVM v3.11.5.
+
 ### Node operations
 
 - Added [deployment roles](docs/NODE_ROLES.md) for exchanges, validators, candidates, council, Oracle, state voting, archive, RPC, development and NeoFS storage alongside the full node. NeoFS storage uses a separately installed native node.
@@ -9,11 +13,25 @@
 - Added [Council governance](docs/COUNCIL.md) with N3 transaction import, Neo3Scan lookup, local simulation, optional AI review and manual multisignature handoff. Signing, returning a signature to a site and on-chain confirmation are separate steps.
 - Added [service management](docs/SYSTEM_INTEGRATION.md), [Agent clients](docs/AGENT_GUIDE.md) and [opt-in upgrades](docs/UPGRADE_GUIDE.md). The control token has separate permissions. The read-only clients can check validator rounds, worker readiness, transaction outcomes and deposit evidence.
 
+### Fast sync and recovery
+
+- Added [indexed NCSP v4](docs/fast-sync.md#restore-role-indexes-with-ncsp-v4) with explicit operator trust, package pins, offline inspection and staging before a signer is provisioned. Downloads can resume. Retrying an interrupted installation on the same stores clears partial imports and restores the data again. Restores can include retained ApplicationLogs, TokensTracker and persistent StateReads sections. Check coverage for the required data before switching traffic.
+- Added [independent checks](docs/NCSP_INDEX_PROOFS.md) and optional SP1 verification for supported state proofs. Keep index provenance separate from state-root evidence. [Acceptance results](docs/NCSP_SYNC_ACCEPTANCE.md) specify the covered heights and limits.
+- Added [live sync progress](docs/fast-sync.md#observe-sync-progress) with source, phase, bytes, heights and freshness. `neo-node sync-status --storage PATH --follow --json` works before the normal RPC and Agent services start.
+- Configuration checks leave the RPC wallet path and rotating logs untouched. Storage checks use a temporary probe, preserving an existing `.write_test` file and keeping empty stores eligible for automatic sync.
+
 ### Correctness and compatibility
 
 - Fixed snapshot isolation, replay and recovery boundaries, hardfork-specific persistence and transaction tracking. See the [review and validation limits](docs/OPTIMIZATION_REVIEW.md).
 - Aligned exchange, Web and Agent results with committed transaction state. A conflicting execution record cannot establish a successful deposit. Reads leave pending transaction tracking intact.
-- The root [container entrypoint](docs/DEPLOYMENT.md) honors network, storage and backend declarations and rejects conflicting explicit networks. Verify the old volume path and `network.meta` before upgrading an existing deployment.
+- The root [container entrypoint](docs/DEPLOYMENT.md) honors network, storage and backend declarations and rejects a selected network that conflicts with an explicit network magic. Verify the old volume path and `network.meta` before upgrading an existing deployment.
+
+### Distribution and maintenance
+
+- Fixed the [browser light client](docs/light-client.md) loader and aligned TypeScript exports with JavaScript. A missing storage proof now leaves the balance unknown. The build verifies the actual WebAssembly bundle.
+- Unified native packaging. Installers check that all three binaries exist and are nonempty, then verify the node version before replacement. Automatic upgrades still replace only the node. Keep the matching guides and scripts with the deployment.
+- Replaced host-specific watchdog and database inspection scripts with [current operator commands](scripts/README.md). The C# migration helper makes a private backup and a bootstrap plan. It leaves conversion and node startup to the operator.
+- Reorganized the [documentation index](docs/README.md), [architecture map](ARCHITECTURE.md) and [historical material](docs/archive/README.md).
 
 ## [1.2.0] - 2026-12-25
 
