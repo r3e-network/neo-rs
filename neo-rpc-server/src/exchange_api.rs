@@ -1128,9 +1128,15 @@ pub(crate) fn transaction_status(
     let store_cache = system.try_read_snapshot().map_err(internal_error)?;
     let ledger = LedgerContract::new();
     let current_height = ledger.current_index(&store_cache).map_err(internal_error)?;
-    let confirmed = read_confirmations(&ledger, &store_cache, &[tx_hash], current_height)?
-        .pop()
-        .flatten();
+    let confirmed = read_confirmations(
+        &ledger,
+        &store_cache,
+        &[tx_hash],
+        current_height,
+        system.settings().network,
+    )?
+    .pop()
+    .flatten();
     drop(store_cache);
     resolve_status(system, tx_hash, current_height, confirmed, view)
 }
@@ -1146,7 +1152,7 @@ pub(crate) fn inspect_transaction_statuses(
     let ledger = LedgerContract::new();
     let height = ledger.current_index(&store).map_err(internal_error)?;
     let tip = ledger.current_hash(&store).map_err(internal_error)?;
-    let records = read_confirmations(&ledger, &store, hashes, height)?;
+    let records = read_confirmations(&ledger, &store, hashes, height, system.settings().network)?;
     drop(store);
     let statuses = hashes
         .iter()
@@ -2931,6 +2937,117 @@ mod tests {
                 assert_eq!(status["execution_evidence"], "ledger_only");
             }
             assert!(status["exception"].is_null());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_history_distinguishes_hash_only_reconstructed_and_later_transactions() {
+        use neo_protocol::payloads::{Block, Signer, Witness, WitnessScope};
+        use neo_storage::StorageItem;
+        use neo_system::snapshot_history::SnapshotHistory;
+
+        let system = crate::test_support::test_system();
+        let server = RpcServer::new(system.clone(), Default::default());
+        let ledger = LedgerContract::new();
+        let mut store = system.context().store_snapshot_cache();
+        let historical = UInt256::from([1; 32]);
+        let (key, item) = ledger
+            .encode_transaction_hash_only_entry(&historical, 1)
+            .unwrap();
+        store.add(key, item);
+        let mut parent = UInt256::from([2; 32]);
+        ledger.stage_block_hash_index(store.data_cache(), 1, &parent);
+        let mut hashes = vec![historical];
+        let mut anchor = UInt256::zero();
+        for index in [2, 3] {
+            let mut tx = Transaction::new();
+            tx.set_nonce(index);
+            tx.set_script(vec![0x40]);
+            tx.set_signers(vec![Signer::new(
+                UInt160::from([1; 20]),
+                WitnessScope::NONE,
+            )]);
+            tx.set_witnesses(vec![Witness::empty()]);
+            hashes.push(tx.hash());
+            let mut block = Block::new();
+            block.header.set_index(index);
+            block.header.set_prev_hash(parent);
+            block.transactions.push(tx);
+            block.rebuild_merkle_root();
+            ledger
+                .stage_anchor_block_with_vm_states(
+                    store.data_cache(),
+                    &block,
+                    &[VmState::HALT.to_byte()],
+                )
+                .unwrap();
+            parent = block.hash();
+            if index == 2 {
+                anchor = parent;
+            }
+        }
+        ledger
+            .set_current_block_state(store.data_cache(), &parent, 3)
+            .unwrap();
+        store.try_commit().unwrap();
+        let receipt =
+            |hash: UInt256| get_transaction_receipt(&server, &[json!(hash.to_string())]).unwrap();
+        let install = |history: &Value| {
+            let mut cache = system.context().store_snapshot_cache();
+            cache
+                .try_update(
+                    SnapshotHistory::key(),
+                    StorageItem::from_bytes(serde_json::to_vec(history).unwrap()),
+                )
+                .unwrap();
+            cache.try_commit().unwrap();
+        };
+        let mut history = json!({
+            "version":3, "network":system.settings().network, "height":2,
+            "block_hash":anchor.to_string(), "state_root":UInt256::from([3; 32]).to_string(),
+            "ledger_from":2, "compact_through":2, "full_state":false
+        });
+        assert_eq!(
+            receipt(hashes[1]).get("compact_history"),
+            Some(&Value::Null)
+        );
+        install(&history);
+        #[cfg(any(feature = "admin", feature = "mcp"))]
+        let (_, _, batch) = inspect_transaction_statuses(&system, &hashes).unwrap();
+        for (i, hash) in hashes.iter().enumerate() {
+            let row = receipt(*hash);
+            assert_eq!(row["compact_history"], i <= 1);
+            assert_eq!(row["transaction_available"], i > 0);
+            assert_eq!(
+                row["witnesses_may_be_incomplete"],
+                json!((i == 1).then_some(true))
+            );
+            assert_eq!(
+                row["execution_evidence"],
+                if i == 0 { "unknown" } else { "ledger_only" }
+            );
+            let status = get_transaction_status(&server, &[json!(hash.to_string())]).unwrap();
+            for field in ["compact_history", "witnesses_may_be_incomplete"] {
+                assert_eq!(row.get(field), status.get(field));
+                #[cfg(any(feature = "admin", feature = "mcp"))]
+                assert_eq!(row.get(field), batch[i].get(field));
+            }
+        }
+        history["version"] = json!(4);
+        install(&history);
+        assert_eq!(receipt(hashes[1])["compact_history"], true);
+        history["ledger_from"] = json!(1);
+        history["compact_through"] = Value::Null;
+        install(&history);
+        assert_eq!(receipt(hashes[1])["compact_history"], false);
+        history["block_hash"] = json!(parent.to_string());
+        for invalid in [history, json!({})] {
+            install(&invalid);
+            let row = receipt(hashes[1]);
+            assert!(
+                row["compact_history"].is_null() && row["witnesses_may_be_incomplete"].is_null()
+            );
+            assert_eq!(row["vmstate"], "HALT");
         }
     }
 

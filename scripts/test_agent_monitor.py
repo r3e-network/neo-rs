@@ -511,6 +511,34 @@ class AgentMonitorTests(unittest.TestCase):
         row["execution_evidence"] = PRIVATE
         self.run_cli("--tx", HASHES[0], error="invalid_response")
 
+    def test_compact_history_is_independent_of_execution_and_original_witnesses(self):
+        row, = self.statuses(1)
+        row.update(status="confirmed", blockindex=9, confirmations=2, witnesses=PRIVATE)
+        for compact, available, warning, vm, source in (
+            (True, True, True, "HALT", "ledger_only"),
+            (True, False, None, "FAULT", "log_only"),
+            (True, False, None, None, "unknown"),
+            (False, True, None, "HALT", "consistent"),
+            (None, True, None, "FAULT", "ledger_only"),
+        ):
+            row.update(compact_history=compact, transaction_available=available,
+                       witnesses_may_be_incomplete=warning, vmstate=vm, execution_evidence=source)
+            line, = self.run_cli("--tx", HASHES[0])
+            tx = line["transactions"]["statuses"][0]
+            self.assertIs(tx["compact_history"], compact)
+            self.assertIs(tx["witnesses_may_be_incomplete"], warning)
+            self.assertIs(tx["transaction_available"], available)
+            self.assertEqual((tx["vmstate"], tx["execution_evidence"]), (vm, source))
+            self.assertEqual(tx["execution_unknown"], vm is None)
+        for name in ("compact_history", "witnesses_may_be_incomplete"):
+            with patch.dict(row, {name: 1}):
+                self.run_cli("--tx", HASHES[0], error="invalid_response")
+            del row[name]
+        line, = self.run_cli("--tx", HASHES[0])
+        tx = line["transactions"]["statuses"][0]
+        self.assertNotIn("compact_history", tx)
+        self.assertNotIn("witnesses_may_be_incomplete", tx)
+
     def test_watch_and_network_pin(self):
         with patch.object(monitor.time, "sleep") as sleep:
             lines = self.run_cli("--watch", "0.5", "--count", "2")

@@ -445,6 +445,8 @@ def transaction_row(data, tx_hash, magic, h, pending):
         raise ValueError
     row = fields(data, "blockindex confirmations valid_until_block blocks_until_expiry",
                  "state_root_validated transaction_available tracked_for_rebroadcast")
+    if status == "confirmed":
+        row.update(fields(data, "", "compact_history witnesses_may_be_incomplete"))
     until, remaining = row.get("valid_until_block"), row.get("blocks_until_expiry")
     if until is not None:
         unsigned(until, 32)

@@ -13,6 +13,7 @@ use neo_primitives::UInt256;
 use neo_protocol::{Hardfork, payloads::Transaction};
 use neo_storage::persistence::StoreCache;
 use neo_system::NeoSystem;
+use neo_system::snapshot_history::SnapshotHistory;
 use neo_vm::VmState;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -32,7 +33,11 @@ pub struct TransactionReceipt {
     pub vmstate: Option<&'static str>,
     /// Agreement, source, or reason to review the execution evidence.
     pub execution_evidence: &'static str,
-    /// Optional full body for in-process use. It is never serialized by the receipt route.
+    /// Whether this height was imported as compact history. Unknown without
+    /// a bound snapshot record. This does not describe execution or log coverage.
+    pub compact_history: Option<bool>,
+    /// Optional transaction for in-process use. Compact imports can reconstruct
+    /// the unsigned body with placeholder witnesses.
     pub transaction: Option<Transaction>,
     state_root_validated: Option<bool>,
     pub(super) exception: Option<String>,
@@ -66,6 +71,10 @@ impl TransactionReceipt {
             "vmstate": self.vmstate,
             "execution_evidence": self.execution_evidence,
             "transaction_available": self.transaction.is_some(),
+            "compact_history": self.compact_history,
+            // Never assert that original witnesses are complete from provenance alone.
+            "witnesses_may_be_incomplete": (self.compact_history == Some(true)
+                && self.transaction.is_some()).then_some(true),
         })
     }
 }
@@ -75,6 +84,7 @@ pub(super) struct ConfirmedStatus {
     block_hash: Option<UInt256>,
     block_time: Option<u64>,
     state_root_validated: Option<bool>,
+    compact_history: Option<bool>,
 }
 
 /// Validate each retained block once per request, even for a batch of
@@ -84,6 +94,7 @@ pub(super) fn read_confirmations(
     store: &StoreCache,
     hashes: &[UInt256],
     tip: u32,
+    network: u32,
 ) -> Result<Vec<Option<ConfirmedStatus>>, RpcError> {
     let mut grouped = HashMap::<u32, Vec<_>>::new();
     let mut result = Vec::with_capacity(hashes.len());
@@ -124,6 +135,14 @@ pub(super) fn read_confirmations(
             .or_default()
             .push((pos, confirmation));
     }
+    if grouped.is_empty() {
+        return Ok(result);
+    }
+    // Bind the provenance once in the same ledger view as every inclusion.
+    // A missing or invalid local record cannot overturn a confirmed result.
+    let history = SnapshotHistory::read_bound(store, network, tip)
+        .ok()
+        .flatten();
     for (index, entries) in grouped {
         let block_hash = ledger
             .get_block_hash_by_index(store, index)
@@ -140,6 +159,9 @@ pub(super) fn read_confirmations(
         };
         let state_root_validated =
             state_root_at_height(store, index)?.map(|root| root.witness.is_some());
+        let compact_history = history
+            .as_ref()
+            .map(|h| h.compact_through.is_some_and(|cutoff| index <= cutoff));
         for (pos, confirmation) in entries {
             if block
                 .as_ref()
@@ -154,6 +176,7 @@ pub(super) fn read_confirmations(
                 block_hash,
                 block_time: block.as_ref().map(|b| b.header.timestamp()),
                 state_root_validated,
+                compact_history,
             });
         }
     }
@@ -170,7 +193,7 @@ pub fn read_transaction_receipt(
 ) -> Result<(u32, Option<TransactionReceipt>), RpcError> {
     let ledger = LedgerContract::new();
     let height = ledger.current_index(&store).map_err(internal_error)?;
-    let record = read_confirmations(&ledger, &store, &[hash], height)?
+    let record = read_confirmations(&ledger, &store, &[hash], height, system.settings().network)?
         .pop()
         .flatten();
     drop(store);
@@ -198,6 +221,7 @@ pub(crate) fn get_transaction_receipt(
             "confirmations": 0, "state_root_validated": null,
             "vmstate": null, "execution_evidence": "unknown",
             "transaction_available": false,
+            "compact_history": null, "witnesses_may_be_incomplete": null,
         }),
     })
 }
@@ -213,6 +237,7 @@ pub(super) fn resolve_confirmation(
         block_hash,
         block_time,
         state_root_validated,
+        compact_history,
     } = record;
     let block_index = confirmation.block_index;
     let tx_state = confirmation.state.as_ref();
@@ -273,6 +298,7 @@ pub(super) fn resolve_confirmation(
         block_time,
         confirmations,
         state_root_validated,
+        compact_history,
         vmstate,
         execution_evidence: evidence,
         exception,
