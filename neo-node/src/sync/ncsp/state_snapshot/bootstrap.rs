@@ -532,6 +532,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
     system
         .reanchor_runtime_caches_to_store_tip()
         .map_err(|e| anyhow::anyhow!("reanchor runtime caches: {e}"))?;
+    crate::sync::ncsp::finish_stage(&mut stage, "recover_caches");
     if let Ok(Some(tracker)) =
         system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
     {
@@ -550,6 +551,7 @@ pub(in crate::sync::ncsp) fn apply_cutoff_import(
             "bootstrapped TokensTracker native NEO/GAS balances after NCSP v3 cutoff import"
         );
     }
+    crate::sync::ncsp::finish_stage(&mut stage, "seed_native_balances");
     match store.try_flush_durable() {
         Ok(()) => {}
         Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
