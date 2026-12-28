@@ -557,6 +557,8 @@ Import once on fresh stores with `--import-ncsp PATH --trust-ncsp-indexes --impo
 
 After normal startup, read `snapshot_history` from authenticated `GET /api/roles` or the Agent's `neo_get_sync_status`. If the v4 `source` object is present, match `source.package_sha256` to the transferred file and `source.operator_key_sha256` to the pinned operator's raw public key digest.
 
+For a second source, [compare independently replayed indexes](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes) at the same checkpoint and retention settings. Pin both `application_logs` and `tokens_tracker` in the inspection. Match the approved file at import. The recorded `source.indexes` describes the original package, including services disabled locally.
+
 Compare the saved scanner cursor with `compact_through` (inclusive) and `application_logs.verified_from` (first checked height at import). A missing record or range gives no coverage guarantee. `tokens_tracker.transfers=true` indicates that transfer indexing was enabled. Verify receipts and transfers at the actual cursor before resuming. Neither a matching tip nor the imported counts prove that the range is still readable.
 
 If the gateway also restored StateReads, [`snapshot_history.state_reads.coverage`](admin-console.md#ncsp-import-history) describes recorded storage reads. Its `continuous_from` is independent of the first verified receipt and must not advance a deposit cursor.

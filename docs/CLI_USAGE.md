@@ -298,6 +298,12 @@ of a profile, pass `--expect-sha256 HEX` to `ncsp inspect`. Any supplied
 profile pin must also match. The optional `--expect-id` checks the logical
 `snapshot_id`, which can stay the same after recompression.
 
+Use `--expect-index NAME=SHA256` once per required nonempty section
+(`application_logs`, `tokens_tracker` or `state_reads`) to
+[compare independently replayed indexes](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes).
+Check `checks.indexes_matched` in the inspection, then pin the approved
+package digest at import. An index match does not replay transactions.
+
 Run a fixed package import separately before installing a service or using
 `--supervise` or `--autoupgrade`. On success, remove the import arguments
 and any fixed package URL. Keep the same working directory, profile and

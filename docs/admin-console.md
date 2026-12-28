@@ -132,6 +132,8 @@ neo-node devnet --nodes 7 --web
 
 完成 [NCSP 快照导入](fast-sync.md#restore-role-indexes-with-ncsp-v4) 后，可在 **角色与服务 → NCSP 导入时的历史范围** 核对精简历史截止高度、回执范围与转账保留限制。没有该面板时来源未知。当前可查范围仍需结合索引进度和实际查询判断。页面还会列出 NEP-17 与 NEP-11 开关、已核对的持有人余额条目和状态读取记录的持久化设置。展开 **链上锚点与原包摘要**，复制 v4 [原包 SHA-256](fast-sync.md#pin-the-approved-v4-file) 与离线批准的文件比对。对应 API 字段是 `GET /api/roles` 中可选的 `snapshot_history.source.package_sha256`。该记录不包含零知识证明的验证结论。
 
+同一面板可复制原包中应用日志、代币索引、状态读取记录的 `名称=摘要`。要[比对独立重放结果](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes)，从独立参考节点取得这些值，在待验包上逐项传给 `neo-node ncsp inspect --expect-index`。对应字段是 `snapshot_history.source.indexes`，行数包含索引元数据。原包可能包含本机未启用的索引。旧版导入记录可能不显示这些值。
+
 若 v4 同时恢复了 StateReads，**连续读取记录区间** 显示截至导入高度的最后一段连续记录，首尾都计入。**已记录块数 / 区间数** 统计全部区间，包括已记录为空的读取集。多段表示早期有缺口。未显示区间时，不能凭持久化开关推断覆盖范围。导入前可在主机上用[目标配置预检](CLI_USAGE.md#choose-an-ncsp-package)核对要求。
 
 以下候选人示例在启动时连接主网。使用公共测试网时，预览、预检和启动都加上 `--network testnet`，

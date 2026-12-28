@@ -71,6 +71,45 @@ In `checks`, `operator_signature` is `ML-DSA-65` and `records_checked` is
 `false`. A non-null `contract_state.journal` is the **expected** public
 output of the guest. Running the verifier leaves this report unchanged.
 
+### Compare independently replayed indexes
+
+An exchange can compare receipts and token indexes with a second operator
+who replayed the same blocks from an independently checked starting state.
+Check network, genesis, height, block hash and root on both sides first.
+Agree on the same history window, plugin version, tracking and retention
+settings. Two copies of the same upstream snapshot share its omissions.
+
+Read the reference operator's locally recomputed `sections` from its
+inspection. Use the SHA-256 for each required nonempty section. Tag 9 is
+`application_logs`, tag 10 is `tokens_tracker` and tag 11 is `state_reads`.
+Keep these values independent of the candidate package. For example, with
+the reference digests in `LOGS_SHA256` and `TOKENS_SHA256` and an approved
+candidate file digest in `PACKAGE_SHA256`, run the following check.
+
+```bash
+neo-node ncsp inspect --package ./checkpoint.ncsp \
+  --expect-sha256 "$PACKAGE_SHA256" \
+  --expect-index "application_logs=$LOGS_SHA256" \
+  --expect-index "tokens_tracker=$TOKENS_SHA256" > ./compared.json
+```
+
+Add `--expect-index "state_reads=$READS_SHA256"` if you also require read
+records. Repeat the option once per required name, using 64 hex digits
+without a prefix. A duplicate name, missing or empty section, or mismatch
+fails before publishing any proof input. On success `checks.indexes_matched`
+lists the requested names in tag order. This field is absent by default.
+The comparison covers all stored records in those sections, including
+metadata. Different retention policies can produce different digests. A
+different archive mode or set of state-root witnesses can change the full
+`snapshot_id` while the selected indexes still match.
+
+After import, `snapshot_history.source.indexes` records `rows` and `sha256`
+for each nonempty source section, even for locally disabled services.
+Older installations can lack these fields. Check the local coverage and
+live plugin status separately. Back up the original stores before upgrading.
+Older readers with strict metadata schemas may reject newer local records.
+The v4 package format, section digests and guest programs are unchanged.
+
 ### Check a receiving role
 
 Run in the receiver's working directory so legacy plugin discovery agrees
@@ -342,6 +381,19 @@ verify=(python3 -I -B "$NEO_RS_SOURCE/zkvm/sp1/verify_ncsp.py"
   --network "$NETWORK_MAGIC" --genesis "$GENESIS_HASH" --block-hash "$BLOCK_HASH"
   --trusted-state-root "$HEIGHT:$STATE_ROOT")
 ```
+
+For either proof mode, you can append [independent index
+checks](#compare-independently-replayed-indexes) to the `verify` array.
+
+```bash
+verify+=(--expect-index "application_logs=$LOGS_SHA256"
+         --expect-index "tokens_tracker=$TOKENS_SHA256")
+```
+
+On success the optional `matched_indexes` object gives each requested
+section's `rows` and `sha256`. These comparisons are separate from the
+proof. The proof still covers only contract state. The wrapper does not
+establish history completeness or enable index trust.
 
 For a single frame, use the approved single-frame key and full proof.
 

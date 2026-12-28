@@ -286,6 +286,7 @@ print(status["network_magic"], status["current_height"], status["reason"])
 
 - `height` 是导入完成时的高度。`ledger_from` 是保留的首个非创世区块头高度，`compact_through` 是精简历史的最后一个高度。v4 也可能继承早期的精简区间。
 - v4 可带 `source`。用 `source.snapshot_id` 对照原包的逻辑内容，包括本机未启用的索引。仅改变压缩级别或分帧不会改变这个值。核对实际文件和签名方时，将 `source.package_sha256` 与[经审核的原包摘要](fast-sync.md#pin-the-approved-v4-file)比较，将 `source.operator_key_sha256` 与原始公钥字节的摘要比较。`source.contract_state_sha256` 和 `source.contract_state_rows` 只覆盖合约状态行，不能证明历史交易已逐笔执行。
+- `source.indexes` 可包含 `application_logs`、`tokens_tracker` 和 `state_reads`。每项的 `rows` 包括元数据行。用 `sha256` 与[独立重放的索引摘要](NCSP_INDEX_PROOFS.md#compare-independently-replayed-indexes)比对。这里记录原包里非空的索引，本机可能未启用。旧记录没有此字段时，不能推断索引缺失。
 - `application_logs.verified_from` 是导入时核对的回执区间起点，`null` 表示未确立区间。`tokens_tracker.transfers` 只说明是否启用了转账索引。恢复扫描前还要检查当前索引进度、保留限制和业务检查点对应的实际回执。
 - v4 的 `snapshot_history.state_reads.coverage` 来自实际恢复的 StateReads 索引。[离线预检](CLI_USAGE.md#choose-an-ncsp-package)中的 `history.state_reads.coverage` 描述包内记录，接收方可能未启用该索引。缺少 `coverage` 时覆盖范围未知。
 
