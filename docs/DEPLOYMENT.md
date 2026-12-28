@@ -1,6 +1,6 @@
 # Neo-rs Deployment Guide
 
-> **Version**: 1.3.0
+> **Version**: 1.3.1
 > **Last Updated**: 2026-12-28
 > **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
 
@@ -1289,10 +1289,17 @@ For breaking changes (check CHANGELOG.md):
 
 ### Backup/Restore
 
-A backup is a directory with one consistent MDBX + StaticFiles snapshot per open store and a
-`BACKUP_MANIFEST` naming the stores and the block range. Do not `tar` or copy the data
-directory of a running node directly: raw filesystem copies race active MDBX write transactions
-and static-file appends.
+A backup contains one MDBX and StaticFiles snapshot per open store. The node
+copies stores in sequence. During a live backup, an index can advance beyond
+the ledger snapshot. Check the restored heights before serving queries.
+Do not copy a running node's files directly because writes can be in flight.
+
+`BACKUP_MANIFEST` records the block range, original paths and file checksums.
+Each `store.<label>` maps a snapshot directory to the original store. A name
+containing a comma, equals sign or backslash gets a label such as `store`.
+Repeated names get a numeric suffix. Use the labels in the manifest for
+`--to` and `--store`. Duplicate keys, empty or duplicate store names and any
+listed database missing its file or checksum cause restore to stop.
 
 #### Automated Backup
 
@@ -1369,6 +1376,14 @@ sudo systemctl stop neo-node &&
   neo_maintenance --backup-dir "$backup" &&
   sudo -u neo /opt/neo/neo-node db verify-backup "$backup"
 ```
+
+For a validator or standby candidate, keep the original role and dBFT
+configuration. When recovery logging is enabled, `--backup-dir` opens the
+existing recovery MDBX (normally `ConsensusState`) for the checkpoint
+before consensus starts. It leaves an unused recovery path uninitialized.
+If the configured recovery state exists only as a file, the offline command
+stops. Preserve the file separately and review the recovery configuration
+before retrying. Keep the latest signing records separately in every case.
 
 Check that the manifest includes the expected stores and network. For a
 backup alone, restart with `sudo systemctl start neo-node`. For a manual

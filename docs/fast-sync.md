@@ -50,9 +50,9 @@ An explicit NGD selection uses the same strict block importer as a local
 `.acc` or ZIP. A MainNet replay from genesis has stopped at H5,209.
 Use a verified NCSP package matching the role for production. To compare
 historical execution across H5,209 with trusted C# roots, use the
-[offline campaign](https://github.com/r3e-network/neo-rs/blob/v1.3.0/docs/PROTOCOL_CONSISTENCY.md#mainnet-acc-imports).
+[offline campaign](https://github.com/r3e-network/neo-rs/blob/v1.3.1/docs/PROTOCOL_CONSISTENCY.md#mainnet-acc-imports).
 To generate an indexed NCSP v4 source from genesis, the separate
-[offline builder](https://github.com/r3e-network/neo-rs/blob/v1.3.0/tools/state-root-diff/README.md#indexed-source)
+[offline builder](https://github.com/r3e-network/neo-rs/blob/v1.3.1/tools/state-root-diff/README.md#indexed-source)
 requires a pinned block archive and complete reference roots and receipts.
 It uses a pruned state trie.
 

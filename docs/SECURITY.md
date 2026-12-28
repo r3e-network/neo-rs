@@ -1,6 +1,6 @@
 # Neo-rs Security Documentation
 
-> Applies to neo-rs 1.3.0 targeting Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
+> Applies to neo-rs 1.3.1 targeting Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
 
 For an installation, review [RPC policy](RPC_HARDENING.md),
 [Web access and manual signing](admin-console.md) and

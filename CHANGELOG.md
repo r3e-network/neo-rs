@@ -2,12 +2,24 @@
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-28
+
+This release includes the changes under 1.3.0 below. See the
+[operator notes](docs/releases/v1.3.1.md) for the first manual upgrade
+from v1.2.0 and the [verification record](docs/releases/v1.3.1-validation.md)
+for coverage and limits.
+
+- Fixed the online backup helper exiting while the copy was still running. Deployment backups check each store before rotation, including literal spaces and wildcard characters.
+- Include an existing dBFT recovery MDBX in offline backups when recovery logging is enabled. Stop on file-only recovery state or an unreadable signing watermark inventory.
+- Preserve original store paths when labels require aliases. Native and shell restores reject duplicate manifest keys, empty or repeated store names and missing databases or checksums.
+- Claim backup directories exclusively. A failed checkpoint no longer removes another job's copy.
+- Serialize publication and compare stable versions before promoting GitHub's latest release. Run native smoke tests on both macOS architectures. Temporary artifacts inherit repository retention.
 - Migrated GitHub Actions to Node.js 24 across all seven workflows. The manual benchmark job keeps its report and threshold check and drops an unreachable pull request comment step.
 - Selected the GitHub Actions cache before starting sccache in lint, test and benchmark jobs. If the startup probe fails, Cargo still compiles directly.
 
 ## [1.3.0] - 2026-12-28
 
-See the [operator release notes](docs/releases/v1.3.0.md) for installation and upgrade steps. The protocol targets remain Neo N3 v3.11.6 through HF_Iara and NeoVM v3.11.5.
+The [v1.3.0 source tag](docs/releases/v1.3.0.md) has no release assets. Publication was cancelled during the backup drill. The protocol targets remain Neo N3 v3.11.6 through HF_Iara and NeoVM v3.11.5.
 
 ### Node operations
 

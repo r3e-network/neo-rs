@@ -1,6 +1,6 @@
 # Neo-rs Code Style Guide
 
-> Applies to neo-rs 1.3.0
+> Applies to neo-rs 1.3.1
 
 This guide describes coding conventions for the neo-rs workspace.
 Language features and the compiler pin live in [TOOLCHAIN.md](TOOLCHAIN.md).

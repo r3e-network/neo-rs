@@ -1,6 +1,6 @@
 # TestNet Deployment Guide
 
-Use this guide for a **public Neo N3 TestNet** full node on neo-rs v1.3.
+Use this guide for a **public Neo N3 TestNet** full node on neo-rs v1.3.1.
 For a local chain that produces its own blocks, use [devnet](docs/DEVNET.md).
 
 ## Start a full node
@@ -15,7 +15,7 @@ neo-node --network testnet --role full --health-port 8080 --check-config
 neo-node --network testnet --role full --health-port 8080
 ```
 
-In v1.3.0, `--check-config` validates settings without creating the RPC
+`--check-config` validates settings without creating the RPC
 wallet directory or opening the node's file log. Use `--check-all` in
 its place to also probe the storage directory. Both checks preserve
 automatic fast sync on fresh storage.

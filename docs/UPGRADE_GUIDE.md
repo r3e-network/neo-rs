@@ -2,7 +2,7 @@
 
 An upgrade takes effect when the serving process restarts. The built-in supervisor restarts it after a live swap. For manual installation or rollback, restart the service yourself. Plan for downtime and verify that you can restore your data and wallet backups before maintenance.
 
-**Upgrading from v1.2.0?** That binary lacks the `upgrade` commands and `--autoupgrade`. Download the [v1.3.0 release](https://github.com/r3e-network/neo-rs/releases/tag/v1.3.0) for your platform and check the archive against `SHA256SUMS.txt`. Extract it to a separate directory. Use the new executable for `--check-config` with your existing configuration and working directory. Follow [Before switching](#before-switching) and replace the stopped service's binary manually or through your deployment manager. Retain the old executable and a restorable backup.
+**Upgrading from v1.2.0?** That binary lacks the `upgrade` commands and `--autoupgrade`. Download the [v1.3.1 release](https://github.com/r3e-network/neo-rs/releases/tag/v1.3.1) for your platform and check the archive against `SHA256SUMS.txt`. Extract it to a separate directory. Use the new executable for `--check-config` with your existing configuration and working directory. Follow [Before switching](#before-switching) and replace the stopped service's binary manually or through your deployment manager. Retain the old executable and a restorable backup.
 
 | Operation | Command or guide |
 | --- | --- |
@@ -134,8 +134,8 @@ For the base Compose file alone, run the following from the root of the existing
 ```bash
 bash scripts/rolling-upgrade.sh docker \
   --compose-file deployment/exchange/docker-compose.yml \
-  --image ghcr.io/r3e-network/neo-rs:v1.3.0 \
-  --expect-version 1.3.0
+  --image ghcr.io/r3e-network/neo-rs:v1.3.1 \
+  --expect-version 1.3.1
 ```
 
 For an existing Compose project with overrides, **pass every file in its original order**, including any automatically loaded override. The script uses explicit `-f` arguments, so omitted files can drop webhook settings or mounts during recreation. Use the existing project name to retain the same volumes. Without `--project-name`, Compose resolves it as usual, including `COMPOSE_PROJECT_NAME`.
@@ -150,7 +150,7 @@ This example starts in the live `deployment/exchange` directory and assumes the 
 
 ```bash
 project=exchange
-image=ghcr.io/r3e-network/neo-rs:v1.3.0
+image=ghcr.io/r3e-network/neo-rs:v1.3.1
 stack=(docker compose --project-name "$project" -f docker-compose.yml -f compose.webhook.yml -f compose.monitoring.yml)
 "${stack[@]}" ps
 NEO_IMAGE="$image" "${stack[@]}" config --images
@@ -161,7 +161,7 @@ Stop if the project or images differ from the plan. In the same shell, run the s
 ```bash
 bash ../../scripts/rolling-upgrade.sh docker --project-name "$project" \
   --compose-file docker-compose.yml --compose-file compose.webhook.yml \
-  --compose-file compose.monitoring.yml --image "$image" --expect-version 1.3.0
+  --compose-file compose.monitoring.yml --image "$image" --expect-version 1.3.1
 ```
 
 **Persist the image after both gateways pass.** The script exports `NEO_IMAGE` only for its own run. Keep the old image reference for rollback and change `NEO_IMAGE=` in the project's `.env` or managed configuration to the approved tag or digest. An unchanged pin can roll the gateways back on the next `up`. If the rollout stops midway, check the running images and readiness on both nodes before reconciling the deployment.
@@ -188,7 +188,7 @@ NEO_UPGRADE_DIR=/var/lib/neo-node/rolling \
 bash scripts/rolling-upgrade.sh systemd \
   --service-a neo-exchange-a.service --health-a http://127.0.0.1:9090/healthz \
   --service-b neo-exchange-b.service --health-b http://127.0.0.1:9091/healthz \
-  --version v1.3.0 --expect-version 1.3.0
+  --version v1.3.1 --expect-version 1.3.1
 ```
 
 The [rolling upgrade script](../scripts/rolling-upgrade.sh) follows this sequence.
@@ -225,7 +225,7 @@ neo-node upgrade check --storage /var/lib/neo-node
 
 # Download a release and verify it before publishing the plan.
 neo-node upgrade stage \
-  --version v1.3.0 \
+  --version v1.3.1 \
   --config /etc/neo-node/config.toml \
   --upgrade-dir /var/lib/neo-node/upgrades \
   --apply-at-height 16000000
