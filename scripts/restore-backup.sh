@@ -75,6 +75,14 @@ SOURCE="${SOURCE%/}"
 MANIFEST="$SOURCE/BACKUP_MANIFEST"
 [[ -f "$MANIFEST" ]] || die "$SOURCE is not a neo-rs backup (no BACKUP_MANIFEST)"
 
+# Require unambiguous keys before looking up any paths. Values may contain
+# further equals signs, commas and whitespace. Leave them untouched.
+awk -F= '
+  /^[[:space:]]*(#|$)/ { next }
+  NF < 2 || $1 == "" { print "invalid manifest entry at line " NR; exit 1 }
+  keys[$1]++ { print "duplicate manifest key " $1; exit 1 }
+' <"$MANIFEST" >&2 || die "invalid backup manifest: $MANIFEST"
+
 # Prints the value of a manifest key; fails when the key is absent.
 manifest_value() {
   local key="$1" line
@@ -90,9 +98,12 @@ manifest_value() {
 
 [[ "$(manifest_value format)" == "neo-rs-backup/1" ]] ||
   die "$MANIFEST is not a neo-rs backup manifest (format=$(manifest_value format || echo '<missing>'))"
-STORE_NAMES=()
-IFS=',' read -r -a STORE_NAMES <<<"$(manifest_value stores)"
-[[ ${#STORE_NAMES[@]} -gt 0 && -n "${STORE_NAMES[0]}" ]] || die "the manifest lists no store"
+store_list="$(manifest_value stores)" || die "the manifest lists no store"
+# Bash read drops a trailing empty field.
+case "$store_list" in
+  ""|,*|*,|*,,*) die "the manifest has an empty store name" ;;
+esac
+IFS=, read -r -a STORE_NAMES <<<"$store_list"
 
 # Resolve existing directory aliases as well as . and .. in not-yet-created
 # paths. Planning and dry runs must not create destination parents.
@@ -157,6 +168,7 @@ plan() {
     dest_abs="$(absolute "$dest")"
     overlap "$dest_abs" "$SOURCE_ABS" && die "store '$name' overlaps the backup: $dest"
     for i in "${!DEST_PATHS[@]}"; do
+      [[ "${DEST_NAMES[$i]}" != "$name" ]] || die "duplicate store in backup manifest: $name"
       overlap "${DEST_PATHS[$i]}" "$dest_abs" || continue
       # The default dBFT recovery store is part of the live primary tree.
       # Only fold this layout when both paths came from the manifest.
@@ -271,7 +283,9 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   [[ -f "$SOURCE/$rel" ]] || die "missing backup file for checksum: $SOURCE/$rel"
   actual="$("${hash_cmd[@]}" < "$SOURCE/$rel")" || die "cannot read $SOURCE/$rel"
   actual="${actual%% *}"
-  [[ "$actual" == "$expected" ]] || die "SHA-256 mismatch for $SOURCE/$rel (expected $expected, got $actual)"
+  # Native restore accepts either hex case. Keep path comparisons case-sensitive.
+  [[ "$actual" == "$expected" ]] || (shopt -s nocasematch && [[ "$actual" == "$expected" ]]) ||
+    die "SHA-256 mismatch for $SOURCE/$rel (expected $expected, got $actual)"
 done <"$MANIFEST"
 
 echo "restoring from backup: $SOURCE"

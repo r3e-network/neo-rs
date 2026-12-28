@@ -278,6 +278,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
                 )
             })?;
             copied += 1;
+        } else {
+            return Err(format!("unsupported backup file type: {}", from.display()));
         }
     }
     Ok(copied)
@@ -309,15 +311,18 @@ fn collect_store_files(
 ) -> Result<(), String> {
     let entries = fs::read_dir(current)
         .map_err(|err| format!("failed to read directory {}: {err}", current.display()))?;
-    let mut paths: Vec<_> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect();
+    let mut paths = entries
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|err| format!("failed to enumerate {}: {err}", current.display()))?;
     paths.sort();
     for path in paths {
-        if path.is_dir() {
+        let kind = fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?
+            .file_type();
+        if kind.is_dir() {
             collect_store_files(store_name, root, &path, out)?;
-        } else if path.is_file() {
+        } else if kind.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|err| format!("failed to relativize {}: {err}", path.display()))?;
@@ -328,6 +333,8 @@ fn collect_store_files(
                 .join("/");
             let digest = sha256_file_hex(&path)?;
             out.push((format!("sha256.{store_name}/{rel_posix}"), digest));
+        } else {
+            return Err(format!("unsupported backup file type: {}", path.display()));
         }
     }
     Ok(())
@@ -348,30 +355,46 @@ fn copy_store_side_files(storage_path: Option<&str>, primary_copy: &Path) -> Res
     let mut copied = 0;
     for name in STORE_SIDE_FILES {
         let from = source.join(name);
-        if !from.exists() {
+        if !from
+            .try_exists()
+            .map_err(|err| format!("failed to inspect {}: {err}", from.display()))?
+        {
             continue;
         }
         fs::copy(&from, primary_copy.join(name))
             .map(|_| copied += 1)
             .map_err(|err| format!("failed to copy {}: {err}", from.display()))?;
     }
-    if let Ok(entries) = fs::read_dir(source) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let name_str = file_name.to_string_lossy();
-            if name_str.starts_with("consensus-watermark-") && name_str.ends_with(".jsonl") {
-                let from = entry.path();
-                if from.is_file() {
-                    fs::copy(&from, primary_copy.join(&file_name))
-                        .map(|_| copied += 1)
-                        .map_err(|err| format!("failed to copy {}: {err}", from.display()))?;
-                }
+    let entries = fs::read_dir(source)
+        .map_err(|err| format!("failed to read directory {}: {err}", source.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("failed to enumerate {}: {err}", source.display()))?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if name_str.starts_with("consensus-watermark-") && name_str.ends_with(".jsonl") {
+            let from = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|err| format!("failed to inspect {}: {err}", from.display()))?;
+            if !kind.is_file() {
+                return Err(format!(
+                    "expected a signing watermark file: {}",
+                    from.display()
+                ));
             }
+            fs::copy(&from, primary_copy.join(&file_name))
+                .map_err(|err| format!("failed to copy {}: {err}", from.display()))?;
+            copied += 1;
         }
     }
     let history_src = source.join("history");
     let history_dst = primary_copy.join("history");
-    if history_src.is_dir() && !history_dst.exists() {
+    if history_src
+        .try_exists()
+        .map_err(|err| format!("failed to inspect {}: {err}", history_src.display()))?
+        && !history_dst.exists()
+    {
         copied += copy_dir_recursive(&history_src, &history_dst)?;
     }
     if copied > 0 {
@@ -472,8 +495,7 @@ fn write_manifest(path: &Path, fields: &[(String, String)]) -> Result<(), String
     fs::write(path, text).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
-/// Reads a manifest written by [`write_manifest`]. Later lines win, as a
-/// restore script reading the file line by line would let them.
+/// Reject ambiguous keys so shell and native restores use the same inventory.
 pub(crate) fn read_manifest(
     path: &Path,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
@@ -481,14 +503,16 @@ pub(crate) fn read_manifest(
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let mut fields = std::collections::BTreeMap::new();
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        // Keep path values verbatim, including legal trailing spaces.
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
         let (key, value) = line
             .split_once('=')
             .ok_or_else(|| format!("{} holds a line without '=': {line}", path.display()))?;
-        fields.insert(key.to_string(), value.to_string());
+        if key.is_empty() || fields.insert(key.to_string(), value.to_string()).is_some() {
+            return Err(format!("empty or duplicate manifest key '{key}'"));
+        }
     }
     let format = fields.get("format");
     if format.map(String::as_str) != Some(MANIFEST_FORMAT) {
@@ -528,14 +552,12 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
         .get("stores")
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "backup manifest lists no stores".to_string())?;
-    let primary = fields
-        .get("primary_store")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty());
-
-    let mut required_mdbx_keys = Vec::new();
-    for name in stores_raw.split(',').filter(|s| !s.is_empty()) {
+    let mut stores = std::collections::HashSet::new();
+    for name in stores_raw.split(',') {
         validate_store_name(name)?;
+        if !stores.insert(name) {
+            return Err(format!("duplicate store in backup manifest: '{name}'"));
+        }
         let store_dir = backup_dir.join(name);
         if !store_dir.is_dir() {
             return Err(format!(
@@ -543,22 +565,22 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
                 store_dir.display()
             ));
         }
-        if primary.is_none_or(|p| p == name) {
-            if !store_dir.join("mdbx.dat").is_file() {
-                return Err(format!(
-                    "backup store '{}' is missing mdbx.dat at {}",
-                    name,
-                    store_dir.display()
-                ));
-            }
-            required_mdbx_keys.push(format!("sha256.{name}/mdbx.dat"));
-        } else if store_dir.join("mdbx.dat").is_file() {
-            required_mdbx_keys.push(format!("sha256.{name}/mdbx.dat"));
+        if !store_dir.join("mdbx.dat").is_file() {
+            return Err(format!(
+                "backup store '{}' is missing mdbx.dat at {}",
+                name,
+                store_dir.display()
+            ));
+        }
+        let required = format!("sha256.{name}/mdbx.dat");
+        if !fields.contains_key(&required) {
+            return Err(format!(
+                "backup manifest is missing required checksum entry '{required}'"
+            ));
         }
     }
 
     let mut verified = 0usize;
-    let mut verified_keys = std::collections::HashSet::new();
     for (key, expected_hex) in &fields {
         let Some(rel) = key.strip_prefix("sha256.") else {
             continue;
@@ -588,18 +610,7 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
                 file_path.display()
             ));
         }
-        verified_keys.insert(key.as_str());
         verified += 1;
-    }
-    if verified == 0 {
-        return Err("backup manifest contains no sha256.* checksum entries".to_string());
-    }
-    for required in &required_mdbx_keys {
-        if !verified_keys.contains(required.as_str()) {
-            return Err(format!(
-                "backup manifest is missing required checksum entry '{required}'"
-            ));
-        }
     }
     Ok(verified)
 }
@@ -940,6 +951,26 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn backup_requires_a_readable_inventory_of_signing_watermarks() {
+        let tmp = TempDir::new().unwrap();
+        let copy = tmp.path().join("copy");
+        fs::create_dir(&copy).unwrap();
+        let live = tmp.path().join("live");
+        let path = live.to_str().unwrap();
+        assert!(copy_store_side_files(Some(path), &copy).is_err());
+        fs::create_dir(&live).unwrap();
+        copy_store_side_files(Some(path), &copy).unwrap();
+        let name = "consensus-watermark-00000007.jsonl";
+        fs::create_dir(live.join(name)).unwrap();
+        let error = copy_store_side_files(Some(path), &copy).unwrap_err();
+        assert!(error.contains(name), "{error}");
+        fs::remove_dir(live.join(name)).unwrap();
+        fs::write(live.join(name), b"marker").unwrap();
+        copy_store_side_files(Some(path), &copy).unwrap();
+        assert_eq!(fs::read(copy.join(name)).unwrap(), b"marker");
+    }
+
+    #[test]
     fn manifest_round_trips_and_rejects_other_formats() {
         let tmp = TempDir::new().expect("tempdir");
         let path = tmp.path().join(BACKUP_MANIFEST);
@@ -949,10 +980,12 @@ mod tests {
                 "store.Data LevelDB".to_string(),
                 "C:\\nodes\\Data LevelDB".to_string(),
             ),
+            ("store.store".to_string(), "/root/archive=x,y ".to_string()),
         ];
         write_manifest(&path, &fields).expect("write manifest");
 
         let read = read_manifest(&path).expect("read manifest");
+        assert_eq!(read["store.store"], "/root/archive=x,y ");
         assert_eq!(
             read.get("store.Data LevelDB").unwrap(),
             "C:\\nodes\\Data LevelDB"
@@ -1044,7 +1077,7 @@ mod tests {
     }
 }
 
-/// Backup and restore drill on a node backed by real RocksDB stores. It takes
+/// Backup and restore drill on a node backed by real MDBX stores. It takes
 /// the same steps as `neo-node --backup-dir` and `scripts/restore-backup.sh`:
 /// copy every store of a running node, put the copies in a new place, and boot
 /// a node on them.
@@ -1100,6 +1133,45 @@ mod drill {
                 fs::copy(entry.path(), target).expect("copy file");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn backup_store_labels_round_trip_delimiters_and_duplicates() {
+        let tmp = TempDir::new().unwrap();
+        let live = tmp.path().join("Ledger,2026");
+        let system = open_node(&ProtocolSettings::default(), &live);
+        let provider = system.store_provider();
+        let paths = ["log=index", "store", "App Logs", "other/App Logs"];
+        let handles: Vec<_> = paths
+            .iter()
+            .map(|p| provider.get_store(&path_text(&tmp.path().join(p))).unwrap())
+            .collect();
+        for (index, handle) in handles.iter().enumerate() {
+            commit_row(handle, (index + 1) as u8);
+        }
+        let backup = tmp.path().join("snapshot");
+        let report = create_backup(&system, Some(&path_text(&live)), &backup).unwrap();
+        assert_eq!(report.stores.len(), 5);
+        let manifest = read_manifest(&backup.join(BACKUP_MANIFEST)).unwrap();
+        assert_eq!(
+            manifest["stores"],
+            "store,store-2,store-3,App Logs,App Logs-2"
+        );
+        assert_eq!(manifest["primary_store"], "store");
+        for store in &report.stores {
+            assert_eq!(
+                manifest[&format!("store.{}", store.name)],
+                path_text(&store.source_path)
+            );
+        }
+        verify_backup(&backup).unwrap();
+        let out = tmp.path().join("restored");
+        restore_backup(&backup, Some(&out), false).unwrap();
+        for store in &report.stores {
+            assert!(out.join(&store.name).join("mdbx.dat").is_file());
+        }
+        drop(handles);
+        system.shutdown().await.unwrap();
     }
 
     #[tokio::test]

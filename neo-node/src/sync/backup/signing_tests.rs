@@ -53,6 +53,65 @@ impl Fixture {
 }
 
 #[test]
+fn ambiguous_store_lists_are_rejected_before_restore() {
+    let f = Fixture::new();
+    let path = f.backup.join(BACKUP_MANIFEST);
+    let original = fs::read_to_string(&path).unwrap();
+    for replacement in [
+        "stores=primary,extra,",
+        "stores=primary,extra,primary",
+        "stores=primary\nstores=primary,extra",
+        "stores=primary,extra\nstore.primary=other",
+    ] {
+        fs::write(&path, original.replace("stores=primary,extra", replacement)).unwrap();
+        assert!(verify_backup(&f.backup).is_err(), "{replacement}");
+        for dry_run in [true, false] {
+            assert!(restore_backup(&f.backup, Some(&f.target), dry_run).is_err());
+        }
+        assert_eq!(
+            fs::read(f.target.join("primary/mdbx.dat")).unwrap(),
+            b"current"
+        );
+        assert_eq!(fs::read_dir(&f.target).unwrap().count(), 2);
+    }
+    fs::write(&path, original.trim_end().replace('\n', "\r\n")).unwrap();
+    assert_eq!(verify_backup(&f.backup).unwrap(), 2);
+}
+
+#[test]
+fn restore_requires_the_database_and_checksum_of_each_listed_store() {
+    for (data, checksum) in [(false, false), (false, true), (true, false)] {
+        let f = Fixture::new();
+        let file = f.backup.join(BACKUP_MANIFEST);
+        let mut text = fs::read_to_string(&file).unwrap();
+        text.push_str("primary_store=primary\n");
+        if !data {
+            fs::remove_file(f.backup.join("extra/mdbx.dat")).unwrap();
+        }
+        if !checksum {
+            text = text
+                .lines()
+                .filter(|s| !s.starts_with("sha256.extra/"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        fs::write(file, text).unwrap();
+        let err = verify_backup(&f.backup).unwrap_err();
+        assert!(err.contains("extra") && err.contains("mdbx.dat"), "{err}");
+        for dry_run in [true, false] {
+            assert!(restore_backup(&f.backup, Some(&f.target), dry_run).is_err());
+            assert_eq!(fs::read_dir(&f.target).unwrap().count(), 2);
+            for store in ["primary", "extra"] {
+                assert_eq!(
+                    fs::read(f.target.join(store).join("mdbx.dat")).unwrap(),
+                    b"current"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn restore_refuses_active_watermark_then_preserves_it_after_stop() {
     let f = Fixture::new();
     let path = f.target.join("extra").join(WATERMARK);

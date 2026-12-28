@@ -213,9 +213,12 @@ impl StoreProvider for MdbxStoreProvider {
 }
 
 fn unique_store_name(source: &Path, taken: &mut Vec<String>) -> String {
+    // The manifest uses comma-separated store labels and key=value lines.
+    // Keep the original path in store.<label> even when a label needs an alias.
     let base = source
         .file_name()
         .and_then(|name| name.to_str())
+        .filter(|name| !name.contains([',', '=', '\\']) && !name.trim().is_empty())
         .unwrap_or("store");
     let mut candidate = base.to_string();
     let mut suffix = 2;

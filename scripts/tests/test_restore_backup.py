@@ -214,6 +214,63 @@ class RestoreBackupTests(unittest.TestCase):
         self.assertIn("SHA-256", result.stderr)
         self.assert_original_stores()
 
+    def check_invalid_manifest(self, text, reason):
+        (self.backup / "BACKUP_MANIFEST").write_text(text)
+        for args in (("--dry-run",), ()):
+            with self.subTest(args=args), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                destination = Path(tmp) / "restore"
+                result = self.run_restore("--to", destination, *args)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(destination.exists())
+                self.assert_original_stores()
+
+    def test_rejects_empty_store_entries_and_repeated_names(self):
+        text = (self.backup / "BACKUP_MANIFEST").read_text()
+        for stores in ("primary,extra,", ",primary,extra", "primary,,extra"):
+            with self.subTest(stores=stores):
+                self.check_invalid_manifest(text.replace("primary,extra", stores), "store")
+        self.check_invalid_manifest(text.replace("primary,extra", "primary,extra,primary"), "duplicate store")
+
+    def test_rejects_ambiguous_manifest_keys_before_planning(self):
+        text = (self.backup / "BACKUP_MANIFEST").read_text()
+        for line in ("stores=primary", "store.extra=other", "format=neo-rs-backup/1",
+                     f"sha256.extra/mdbx.dat={sha256(b'snapshot').hexdigest()}"):
+            with self.subTest(line=line):
+                self.check_invalid_manifest(text + line, "duplicate")
+        for line in ("=missing key", "missing delimiter"):
+            with self.subTest(line=line):
+                self.check_invalid_manifest(text + line, "manifest")
+
+    def test_requires_every_listed_database_and_its_own_checksum(self):
+        text = (self.backup / "BACKUP_MANIFEST").read_text()
+        missing = "\n".join(line for line in text.splitlines() if not line.startswith("sha256.extra/"))
+        self.check_invalid_manifest(missing, "checksum")
+        (self.backup / "extra" / "mdbx.dat").unlink()
+        self.check_invalid_manifest(text, "missing mdbx.dat")
+        self.check_invalid_manifest(missing, "missing mdbx.dat")
+
+    def test_literal_store_names_and_source_paths_survive_restore_and_relocation(self):
+        names = ("Ledger One", "App\tLogs", "Ledger*", " Ledger[1]? ")
+        lines = [" # comment", "", "format=neo-rs-backup/1", "stores=" + ",".join(names)]
+        original = self.root / "source=old,chain"
+        for name in names:
+            store = self.backup / name
+            store.mkdir()
+            data = name.encode()
+            (store / "mdbx.dat").write_bytes(data)
+            lines.extend((f"store.{name}={original / name}",
+                          f"sha256.{name}/mdbx.dat={sha256(data).hexdigest().upper()}"))
+        (self.backup / "BACKUP_MANIFEST").write_bytes("\r\n".join(lines).encode())
+        relocated = self.root / "copy,version=2"
+        for dest, args in ((relocated, ("--to", relocated)), (original, ())):
+            self.restore(*args, "--dry-run")
+            self.assertFalse(dest.exists())
+            self.restore(*args)
+            for name in names:
+                self.assertEqual((dest / name / "mdbx.dat").read_bytes(), name.encode())
+            self.assert_original_stores()
+
     def test_copy_failure_keeps_current_watermark_in_place(self):
         self.check_stage_failure("cp")
 
