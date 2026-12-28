@@ -4,22 +4,16 @@ use super::constants::{LEDGER_ID, STATE_BATCH, STATE_SERVICE_ID};
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
 use neo_storage::persistence::providers::MemoryStore;
-use neo_storage::persistence::{SeekDirection, StoreCache, store::Store};
+use neo_storage::persistence::{StoreCache, store::Store};
 use neo_storage::{StorageItem, StorageKey};
 use std::sync::Arc;
 
 pub(in crate::sync::ncsp) fn collect_state_entries(cache: &StoreCache) -> Vec<(Vec<u8>, Vec<u8>)> {
-    // Pre-collect keys first to avoid reallocations during iteration
-    let key_items: Vec<(Vec<u8>, Vec<u8>)> = cache
-        .find(None, SeekDirection::Forward)
-        .filter(|(key, _)| key.id != LEDGER_ID && key.id != STATE_SERVICE_ID)
-        .map(|(key, item)| (key.to_array(), item.value_bytes().into_owned()))
-        .collect();
-
-    // In-place sort using the first element of the tuple as key
-    // This avoids creating intermediate tuples and is cache-friendly
-    let mut entries = key_items;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    // Use the StateService scan for serialized ordering and exclusions. MDBX
+    // can then skip the ledger and trie tables entirely.
+    let mut entries = cache.data_cache().scan_plain_contract_state();
+    // A cache overlay may still contain short, non-contract metadata keys.
+    entries.retain(|(key, _)| key.len() >= 4);
     entries
 }
 
@@ -27,20 +21,13 @@ pub(in crate::sync::ncsp) fn compute_state_root(
     entries: &[(Vec<u8>, Vec<u8>)],
     tip: u32,
 ) -> Result<UInt256> {
+    // Callers pass the sorted rows from collect_state_entries. Only the rebuilt
+    // trie and its metadata need a scratch store, never a copy of the plain rows.
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-    let mut cache = StoreCache::new_from_store(Arc::clone(&store), false);
-    for (key, value) in entries {
-        cache.update(
-            StorageKey::from_bytes(key),
-            StorageItem::from_bytes(value.clone()),
-        );
-    }
-    cache
-        .try_commit()
-        .map_err(|e| anyhow::anyhow!("commit temporary state for root computation: {e}"))?;
-    let (root, _) =
-        neo_system::state_service::snap_sync::rebuild_mpt_from_plain_state(&store, tip, false)
-            .map_err(|e| anyhow::anyhow!("compute state root from plain state: {e}"))?;
+    let (root, _) = neo_system::state_service::snap_sync::rebuild_mpt_from_sorted_entries(
+        &store, tip, false, entries,
+    )
+    .map_err(|e| anyhow::anyhow!("compute state root from plain state: {e}"))?;
     Ok(root.root_hash)
 }
 

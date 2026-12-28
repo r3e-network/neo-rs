@@ -1,5 +1,5 @@
 use super::*;
-use neo_storage::persistence::DeltaRecordingStore;
+use neo_storage::persistence::{DeltaRecordingStore, RangeOverlayStore, SeekDirection};
 
 fn state_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
     // Serialized order differs from signed contract ID order.
@@ -72,4 +72,67 @@ fn mdbx_state_batch_reopens_and_propagates_direct_commit_failure() {
         Some(StorageError::ReadOnly)
     ));
     assert_eq!(rows(&store), entries);
+}
+
+fn check_collected_state(store: Arc<dyn Store>) {
+    // Neither raw store metadata nor ledger rows belong to the contract trie.
+    let mut cache = StoreCache::new(Arc::clone(&store));
+    for key in [
+        StorageKey::from_bytes(&[1, 2, 3]),
+        StorageKey::create(LEDGER_ID, 0xff),
+    ] {
+        cache
+            .try_update(key, StorageItem::from_slice(&[42]))
+            .unwrap();
+    }
+    assert!(collect_state_entries(&cache).is_empty());
+    cache.try_commit().unwrap();
+    drop(cache);
+
+    for (tip, entries) in [(0, vec![]), (123, state_rows())] {
+        write_state_entries(&store, &entries).unwrap();
+        // The ordinary rebuild leaves real trie nodes, roots and a cursor in
+        // the source, none of which may enter Section 4 or the temporary trie.
+        let (expected, _) =
+            neo_system::state_service::snap_sync::rebuild_mpt_from_plain_state(&store, tip, false)
+                .unwrap();
+        let before = rows(&store);
+        let cache = StoreCache::new_from_snapshot(store.snapshot());
+        let collected = collect_state_entries(&cache);
+        assert_eq!(collected, entries);
+        assert_eq!(
+            compute_state_root(&collected, tip).unwrap(),
+            expected.root_hash
+        );
+        assert_eq!(rows(&store), before);
+    }
+}
+
+#[test]
+fn collected_state_and_root_match_plain_rebuild_with_metadata_and_overlays() {
+    check_collected_state(Arc::new(MemoryStore::new()));
+    check_collected_state(Arc::new(DeltaRecordingStore::new()));
+    check_collected_state(Arc::new(RangeOverlayStore::new(
+        MemoryStore::new().snapshot(),
+    )));
+}
+
+#[cfg(feature = "mdbx")]
+#[test]
+fn mdbx_collected_state_and_root_match_plain_rebuild_across_tables() {
+    use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = MdbxConfig::default();
+    config.storage.path = dir.path().to_owned();
+    check_collected_state(Arc::new(MdbxStore::open(&config).unwrap()));
+}
+
+#[test]
+fn compute_state_root_propagates_sorted_builder_errors() {
+    let mut entries = state_rows();
+    entries.swap(0, 1);
+    assert!(compute_state_root(&entries, 1).is_err());
+    let duplicate = entries[0].clone();
+    assert!(compute_state_root(&[duplicate.clone(), duplicate], 1).is_err());
 }
