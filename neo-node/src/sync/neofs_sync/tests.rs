@@ -388,6 +388,122 @@ fn decode_and_validate_manifest_object_checks_root_anchor() {
     assert!(super::decode_and_validate_manifest_object(&obj, 860_833_102, 10, root).is_err());
 }
 
+#[cfg(any(feature = "full", feature = "mdbx"))]
+#[tokio::test]
+async fn neofs_snapshot_progress_counts_only_verified_rows_before_flush() {
+    use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
+    use crate::sync::snapshot_bundle::export_snapshot_bundle;
+    use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStore};
+    use neo_storage::persistence::{Store, StoreCache, providers::MemoryStore};
+    use neo_storage::types::{StorageItem, StorageKey};
+    use neo_system::state_service::snap_sync::rebuild_mpt_from_plain_state;
+    use std::sync::Arc;
+
+    let src: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut cache = StoreCache::new_from_snapshot(src.snapshot());
+    for i in 0..3u8 {
+        cache
+            .try_add(
+                StorageKey::new(7, vec![i]),
+                StorageItem::from_bytes(vec![i]),
+            )
+            .unwrap();
+    }
+    cache.try_commit().unwrap();
+    let (root, _) = rebuild_mpt_from_plain_state(&src, 9, true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (manifest, _) =
+        export_snapshot_bundle(&src, dir.path(), 860_833_102, 9, root.root_hash, 2).unwrap();
+    let manifest = Arc::new(manifest);
+    enum Case {
+        Durable,
+        Incomplete,
+        MissingTail,
+        FlushFailed,
+    }
+    let db = tempfile::tempdir().unwrap();
+    for case in [
+        Case::Durable,
+        Case::Incomplete,
+        Case::MissingTail,
+        Case::FlushFailed,
+    ] {
+        let store: Arc<dyn Store> = match case {
+            Case::Durable => {
+                let mut config = MdbxConfig::default();
+                config.storage.path = db.path().to_owned();
+                Arc::new(MdbxStore::open(&config).unwrap())
+            }
+            Case::Incomplete | Case::MissingTail | Case::FlushFailed => {
+                Arc::new(MemoryStore::new())
+            }
+        };
+        let progress = SyncProgress::recording();
+        let attempt = progress.attempt();
+        progress.begin(SyncKind::NeofsSnapshot, Phase::Resolving);
+        progress.target_height(9);
+        let count = if matches!(case, Case::MissingTail) {
+            1
+        } else {
+            2
+        };
+        let chunks = futures::stream::iter((0..count).map(|idx| {
+            let mut payload =
+                std::fs::read(dir.path().join(format!("chunk_{idx:06}.bin"))).unwrap();
+            if matches!(case, Case::Incomplete) && idx == 1 {
+                payload.pop();
+            }
+            (
+                idx,
+                Ok(NeoFsObject {
+                    object_id: None,
+                    signature: None,
+                    header: None,
+                    payload,
+                }),
+            )
+        }));
+        let result = super::apply_snapshot_chunks(&store, &manifest, chunks, &progress).await;
+        if result.is_ok() {
+            attempt.complete();
+        } else {
+            drop(attempt);
+        }
+        let last = progress.snapshot().unwrap();
+        assert_eq!(last.target_height, Some(9));
+        let events = progress.events();
+        let rows: Vec<_> = events
+            .iter()
+            .filter(|event| event.unit == Some(Unit::Rows))
+            .map(|event| (event.done, event.total))
+            .collect();
+        if matches!(case, Case::Durable) {
+            assert_eq!(result.unwrap(), 3);
+            assert_eq!(last.phase, Phase::Completed);
+            assert_eq!(events[events.len() - 2].phase, Phase::Flushing);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert_eq!(serde_json::to_value(&last).unwrap()["state"], "failed");
+            assert!(events.iter().all(|event| event.phase != Phase::Completed));
+            if matches!(case, Case::Incomplete | Case::MissingTail) {
+                let reason = if matches!(case, Case::Incomplete) {
+                    "chunk 1 failed verification"
+                } else {
+                    "incomplete snapshot stream"
+                };
+                assert!(error.contains(reason), "{error}");
+                assert_eq!(last.phase, Phase::RestoringState);
+                // The terminal failure repeats the last accepted count.
+                assert_eq!(rows, [(0, Some(3)), (2, Some(3)), (2, Some(3))]);
+                continue;
+            }
+            assert!(error.contains("failed to flush store durably"), "{error}");
+            assert_eq!(last.phase, Phase::Flushing);
+        }
+        assert_eq!(rows, [(0, Some(3)), (2, Some(3)), (3, Some(3))]);
+    }
+}
+
 #[test]
 fn decode_block_object_rejects_trailing_bytes() {
     let block = neo_protocol::payloads::Block::default();

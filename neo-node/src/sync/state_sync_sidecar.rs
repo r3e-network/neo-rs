@@ -6,12 +6,14 @@
 //! message commands.
 
 use crate::startup::BackgroundTasks;
+#[cfg(any(feature = "full", feature = "mdbx", test))]
+use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
 use anyhow::{Context, Result};
 #[cfg(any(feature = "full", feature = "mdbx", test))]
 use neo_primitives::UInt256;
 use neo_storage::persistence::{Store, StoreCache};
 #[cfg(any(feature = "full", feature = "mdbx", test))]
-use neo_system::state_service::sidecar::{SidecarSyncStats, sync_state_from_sidecar};
+use neo_system::state_service::sidecar::{SidecarSyncStats, sync_state_from_sidecar_with_progress};
 use neo_system::state_service::sidecar::{handle_sidecar_request, serve_sidecar_connection};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -112,14 +114,24 @@ pub(crate) fn sync_from_peer(
     chunk_size: u32,
     max_chunks: usize,
     timeout: Duration,
+    progress: &SyncProgress,
 ) -> Result<SidecarSyncStats> {
-    sync_state_from_sidecar(
+    progress.begin(SyncKind::StateSidecar, Phase::RestoringState);
+    sync_state_from_sidecar_with_progress(
         peer_addr,
         dst_store,
         trusted_root,
         chunk_size,
         max_chunks,
         timeout,
+        |stats| {
+            progress.update(
+                Phase::RestoringState,
+                Unit::Rows,
+                stats.entries_applied as u64,
+                None,
+            );
+        },
     )
     .map_err(|err| anyhow::anyhow!("state-sync sidecar client failed: {err}"))
 }
@@ -166,14 +178,39 @@ mod tests {
         let dst_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let trusted = state_root.root_hash;
         let dst_clone = Arc::clone(&dst_store);
+        let progress = SyncProgress::recording();
+        let observer = progress.clone();
         let stats = tokio::task::spawn_blocking(move || {
-            sync_from_peer(addr, &dst_clone, trusted, 4, 16, Duration::from_secs(5))
+            sync_from_peer(
+                addr,
+                &dst_clone,
+                trusted,
+                4,
+                16,
+                Duration::from_secs(5),
+                &observer,
+            )
         })
         .await
         .expect("join sync")
         .expect("sync succeeds");
         assert!(stats.chunks_applied >= 3);
         assert_eq!(stats.entries_applied, expected.len());
+        let rows: Vec<_> = progress
+            .events()
+            .into_iter()
+            .filter(|event| event.unit == Some(Unit::Rows))
+            .map(|event| {
+                assert_eq!(event.kind, SyncKind::StateSidecar);
+                assert_eq!(event.phase, Phase::RestoringState);
+                assert_eq!(event.target_height, None);
+                assert_eq!(event.total, None);
+                event.done
+            })
+            .collect();
+        assert_eq!(rows.len(), stats.chunks_applied);
+        assert_eq!(&rows[..3], &[4, 8, 12]);
+        assert_eq!(rows.last(), Some(&12));
 
         let dst_snap = dst_store.snapshot();
         let mut actual: Vec<(Vec<u8>, Vec<u8>)> = dst_snap
@@ -189,12 +226,23 @@ mod tests {
         bad_bytes[0] ^= 0xff;
         let bad_root = UInt256::from(bad_bytes);
         let bad_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let failed = SyncProgress::recording();
+        let observer = failed.clone();
         let bad_res = tokio::task::spawn_blocking(move || {
-            sync_from_peer(addr, &bad_store, bad_root, 4, 4, Duration::from_secs(5))
+            sync_from_peer(
+                addr,
+                &bad_store,
+                bad_root,
+                4,
+                4,
+                Duration::from_secs(5),
+                &observer,
+            )
         })
         .await
         .expect("join bad");
         assert!(bad_res.is_err());
+        assert_eq!(failed.snapshot().unwrap().done, 0);
 
         assert!(tasks.shutdown(Duration::from_secs(5)).await);
     }

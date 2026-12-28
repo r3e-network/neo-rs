@@ -489,6 +489,29 @@ pub fn sync_state_from_sidecar(
     max_chunks: usize,
     timeout: std::time::Duration,
 ) -> Result<SidecarSyncStats, SidecarCodecError> {
+    sync_state_from_sidecar_with_progress(
+        addr,
+        dst_store,
+        trusted_root,
+        chunk_size,
+        max_chunks,
+        timeout,
+        |_| {},
+    )
+}
+
+/// Like [`sync_state_from_sidecar`], with cumulative counts after each
+/// authenticated range and its cursor have been accepted. Neither the total
+/// row count nor a block height is available from this protocol.
+pub fn sync_state_from_sidecar_with_progress(
+    addr: std::net::SocketAddr,
+    dst_store: &std::sync::Arc<dyn neo_storage::persistence::Store>,
+    trusted_root: UInt256,
+    chunk_size: u32,
+    max_chunks: usize,
+    timeout: std::time::Duration,
+    mut on_applied: impl FnMut(SidecarSyncStats),
+) -> Result<SidecarSyncStats, SidecarCodecError> {
     let clamped_chunk = chunk_size.clamp(1, MAX_RANGE_PROOF_ENTRIES as u32);
     let mut origin = Vec::new();
     let mut stats = SidecarSyncStats::default();
@@ -521,17 +544,18 @@ pub fn sync_state_from_sidecar(
             &proof,
         )
         .map_err(|e| SidecarCodecError::Payload(e.to_string()))?;
+        if next_cursor.as_ref().is_some_and(|next| next <= &origin) {
+            return Err(SidecarCodecError::Payload(
+                "sidecar sync cursor failed to advance".to_string(),
+            ));
+        }
         stats.chunks_applied += 1;
         stats.entries_applied += chunk_entries;
-        match next_cursor {
-            None => return Ok(stats),
-            Some(next) if next <= origin => {
-                return Err(SidecarCodecError::Payload(
-                    "sidecar sync cursor failed to advance".to_string(),
-                ));
-            }
-            Some(next) => origin = next,
-        }
+        on_applied(stats);
+        let Some(next) = next_cursor else {
+            return Ok(stats);
+        };
+        origin = next;
     }
     Err(SidecarCodecError::Payload(format!(
         "sidecar sync exceeded max_chunks limit ({max_chunks})"

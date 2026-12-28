@@ -54,6 +54,8 @@ use neo_system::state_service::snapshot_manifest::verify_and_apply_manifest_chun
 use tracing::{info, warn};
 
 use crate::config::NeoFsSyncSection;
+#[cfg(any(feature = "full", feature = "mdbx"))]
+use crate::sync::progress::Unit;
 use crate::sync::progress::{BlockProgress, Phase, SyncKind, SyncProgress};
 
 /// Container attribute that must carry the decimal network magic (the
@@ -462,7 +464,10 @@ pub(crate) async fn run_neofs_state_snapshot_sync(
     network: u32,
     trusted_root_index: u32,
     trusted_root_hash: UInt256,
+    progress: &SyncProgress,
 ) -> Result<(u64, usize, UInt256)> {
+    progress.begin(SyncKind::NeofsSnapshot, Phase::Resolving);
+    progress.target_height(trusted_root_index);
     let container = validate_config(settings)?;
     let pool = Pool::new(settings.addresses.clone())
         .context("neofs snap-sync: failed to build the storage node pool")?;
@@ -570,7 +575,7 @@ pub(crate) async fn run_neofs_state_snapshot_sync(
     }
     let targets = index_snapshot_chunk_objects(all_rows, chunk_count)?;
     let workers = settings.workers.clamp(1, 64);
-    let mut fetched = stream::iter(targets.into_iter().map(|(idx, object)| {
+    let fetched = stream::iter(targets.into_iter().map(|(idx, object)| {
         let address = ObjectAddress { container, object };
         let pool = &pool;
         let signer = &signer;
@@ -578,12 +583,40 @@ pub(crate) async fn run_neofs_state_snapshot_sync(
     }))
     .buffered(workers);
 
+    let applied_entries = apply_snapshot_chunks(store, &manifest, fetched, progress).await?;
+    let digest = manifest.digest();
+    info!(
+        target: "neo::neofs_sync",
+        root_index = trusted_root_index,
+        root_hash = %trusted_root_hash,
+        entries = applied_entries,
+        chunks = chunk_count,
+        manifest_digest = %digest,
+        "neofs snap-sync: state snapshot import complete"
+    );
+    Ok((applied_entries, chunk_count, digest))
+}
+
+#[cfg(any(feature = "full", feature = "mdbx"))]
+async fn apply_snapshot_chunks(
+    store: &Arc<dyn Store>,
+    manifest: &Arc<StateSnapshotManifest>,
+    mut fetched: impl futures::Stream<Item = (u32, Result<NeoFsObject, NeoFsError>)> + Unpin,
+    progress: &SyncProgress,
+) -> Result<u64> {
+    let chunk_count = manifest.chunks.len();
+    let total = Some(manifest.total_entries);
+    progress.update(Phase::RestoringState, Unit::Rows, 0, total);
     let mut applied_entries: u64 = 0;
+    let mut applied_chunks = 0;
     while let Some((idx, res)) = fetched.next().await {
+        if idx as usize != applied_chunks || applied_chunks >= chunk_count {
+            bail!("neofs snap-sync: unexpected chunk {idx}, expected {applied_chunks}");
+        }
         let obj = res
             .with_context(|| format!("neofs snap-sync: failed to download snapshot chunk {idx}"))?;
         let store_for_apply = Arc::clone(store);
-        let manifest_for_apply = Arc::clone(&manifest);
+        let manifest_for_apply = Arc::clone(manifest);
         let is_last = idx as usize + 1 == chunk_count;
         let applied = tokio::task::spawn_blocking(move || -> Result<u64> {
             let next = verify_and_apply_manifest_chunk(
@@ -604,23 +637,19 @@ pub(crate) async fn run_neofs_state_snapshot_sync(
         .await
         .context("neofs snap-sync: chunk apply task panicked")??;
         applied_entries += applied;
+        applied_chunks += 1;
+        progress.update(Phase::RestoringState, Unit::Rows, applied_entries, total);
+    }
+    if applied_chunks != chunk_count || applied_entries != manifest.total_entries {
+        bail!("neofs snap-sync: incomplete snapshot stream");
     }
 
+    progress.phase(Phase::Flushing);
     store
         .try_flush_durable()
         .map_err(|e| anyhow!(e.to_string()))
         .context("neofs snap-sync: failed to flush store durably")?;
-    let digest = manifest.digest();
-    info!(
-        target: "neo::neofs_sync",
-        root_index = trusted_root_index,
-        root_hash = %trusted_root_hash,
-        entries = applied_entries,
-        chunks = chunk_count,
-        manifest_digest = %digest,
-        "neofs snap-sync: state snapshot import complete"
-    );
-    Ok((applied_entries, chunk_count, digest))
+    Ok(applied_entries)
 }
 
 #[cfg(test)]

@@ -4,6 +4,8 @@
 use super::offline::prune_storage_history;
 use super::offline::rebuild_mpt_for_store;
 use super::*;
+#[cfg(any(feature = "full", feature = "mdbx"))]
+use crate::sync::progress::{Phase, SyncProgress};
 
 #[cfg(any(feature = "full", feature = "mdbx"))]
 pub(super) fn open_read_only_store(
@@ -213,17 +215,24 @@ pub(super) fn handle_early_cli_checks(
                 .get_store(path)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
                 .with_context(|| format!("failed to open store '{path}' for snapshot-import"))?;
+            // One-shot state imports run before the node owns the ledger.
+            // Use stderr only, without publishing a chain height or status file.
+            let progress = SyncProgress::staging(cli.snapshot_network_magic);
+            let attempt = progress.attempt();
             let stats = crate::sync::snapshot_bundle::import_snapshot_bundle(
                 &store,
                 in_dir,
                 cli.snapshot_network_magic,
                 root_index,
                 trusted_root,
+                &progress,
             )?;
+            progress.phase(Phase::Flushing);
             store
                 .try_flush_durable()
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
                 .context("failed to durably flush store after snapshot-import")?;
+            attempt.complete();
             println!(
                 "Imported snapshot bundle at height {root_index} ({} entries, {} chunk(s), digest={}).",
                 stats.entries_applied, stats.chunks_applied, stats.manifest_digest,
@@ -283,6 +292,8 @@ pub(super) fn handle_early_cli_checks(
                 ..Default::default()
             };
             let network = cli.snapshot_network_magic;
+            let progress = SyncProgress::staging(network);
+            let attempt = progress.attempt();
             let (entries, chunks, digest) = neo_rpc_server::block_on_send(
                 crate::sync::neofs_sync::run_neofs_state_snapshot_sync(
                     &store,
@@ -290,9 +301,11 @@ pub(super) fn handle_early_cli_checks(
                     network,
                     root_index,
                     trusted_root,
+                    &progress,
                 ),
             )
             .map_err(|e| anyhow::anyhow!("neofs-snap-sync runtime failed: {e}"))??;
+            attempt.complete();
             println!(
                 "NeoFS snap-synced height {root_index} ({entries} entries, {chunks} chunk(s), digest={digest})."
             );
@@ -333,6 +346,8 @@ pub(super) fn handle_early_cli_checks(
                 .get_store(path)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
                 .with_context(|| format!("failed to open store '{path}' for snap-sync"))?;
+            let progress = SyncProgress::staging(protocol_settings.network);
+            let attempt = progress.attempt();
             let stats = crate::sync::state_sync_sidecar::sync_from_peer(
                 peer_addr,
                 &store,
@@ -340,11 +355,14 @@ pub(super) fn handle_early_cli_checks(
                 cli.snap_sync_chunk_size,
                 crate::sync::state_sync_sidecar::DEFAULT_MAX_SNAP_CHUNKS,
                 crate::sync::state_sync_sidecar::SIDECAR_IO_TIMEOUT,
+                &progress,
             )?;
+            progress.phase(Phase::Flushing);
             store
                 .try_flush_durable()
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
                 .context("failed to durably flush store after snap-sync")?;
+            attempt.complete();
             println!(
                 "Snap-synced {} entries across {} authenticated chunk(s) at root {}.",
                 stats.entries_applied, stats.chunks_applied, trusted_root,

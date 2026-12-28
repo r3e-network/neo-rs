@@ -7,6 +7,7 @@
 //! verification (zero trust in the hosting filesystem, HTTP mirror, or NeoFS
 //! storage node).
 
+use crate::sync::progress::{Phase, SyncKind, SyncProgress, Unit};
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
 use neo_primitives::durable_fs::write_file_durable;
@@ -130,7 +131,10 @@ pub(crate) fn import_snapshot_bundle(
     expected_network: u32,
     trusted_root_index: u32,
     trusted_root_hash: UInt256,
+    progress: &SyncProgress,
 ) -> Result<SnapshotImportStats> {
+    progress.begin(SyncKind::StateBundle, Phase::Resolving);
+    progress.target_height(trusted_root_index);
     let manifest_path = in_dir.join(MANIFEST_FILE_NAME);
     let meta = std::fs::metadata(&manifest_path)
         .with_context(|| format!("failed to stat '{}'", manifest_path.display()))?;
@@ -150,6 +154,8 @@ pub(crate) fn import_snapshot_bundle(
 
     let mut entries_applied: u64 = 0;
     let total_chunks = manifest.chunks.len();
+    let total = Some(manifest.total_entries);
+    progress.update(Phase::RestoringState, Unit::Rows, 0, total);
     for (i, chunk) in manifest.chunks.iter().enumerate() {
         let path = chunk_path(in_dir, chunk.chunk_index);
         let chunk_meta = std::fs::metadata(&path)
@@ -178,6 +184,7 @@ pub(crate) fn import_snapshot_bundle(
                 chunk.chunk_index
             );
         }
+        progress.update(Phase::RestoringState, Unit::Rows, entries_applied, total);
     }
 
     Ok(SnapshotImportStats {
@@ -223,11 +230,25 @@ mod tests {
 
         // Verified import into empty store matches exact StateRoot.
         let dst: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        let stats =
-            import_snapshot_bundle(&dst, dir.path(), MAGIC, 15, root.root_hash).expect("import");
+        let progress = SyncProgress::recording();
+        let stats = import_snapshot_bundle(&dst, dir.path(), MAGIC, 15, root.root_hash, &progress)
+            .expect("import");
         assert_eq!(stats.entries_applied, 75);
         assert_eq!(stats.chunks_applied, 3);
         assert_eq!(stats.manifest_digest, digest);
+        let rows: Vec<_> = progress
+            .events()
+            .into_iter()
+            .filter(|event| event.unit == Some(Unit::Rows))
+            .map(|event| {
+                assert_eq!(event.kind, SyncKind::StateBundle);
+                assert_eq!(event.phase, Phase::RestoringState);
+                assert_eq!(event.target_height, Some(15));
+                assert_eq!(event.total, Some(75));
+                event.done
+            })
+            .collect();
+        assert_eq!(rows, [0, 32, 64, 75]);
         let (rebuilt, _) = rebuild_mpt_from_plain_state(&dst, 15, false).expect("dst rebuild");
         assert_eq!(rebuilt.root_hash, root.root_hash);
 
@@ -237,6 +258,14 @@ mod tests {
         bytes[18] ^= 0x80;
         std::fs::write(&chunk0, bytes).expect("corrupt chunk0");
         let dst2: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        assert!(import_snapshot_bundle(&dst2, dir.path(), MAGIC, 15, root.root_hash).is_err());
+        let failed = SyncProgress::recording();
+        let attempt = failed.attempt();
+        assert!(
+            import_snapshot_bundle(&dst2, dir.path(), MAGIC, 15, root.root_hash, &failed).is_err()
+        );
+        drop(attempt);
+        let last = failed.snapshot().unwrap();
+        assert_eq!((last.phase, last.done), (Phase::RestoringState, 0));
+        assert_eq!(serde_json::to_value(last).unwrap()["state"], "failed");
     }
 }
