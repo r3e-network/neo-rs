@@ -15,7 +15,11 @@
 #   5. node-start   Launch the validation node in the background and wait until
 #                   its RPC answers `getblockcount`.
 #   6. verify       Run `scripts/mainnet-full-verify.py` (fail-closed compare).
-#   7. campaign     Replay a fresh .acc prefix against a reference root at every height.
+# The separate campaign command replays a fresh .acc prefix and compares
+# the resulting state root with the reference at every height.
+#
+# A strict MainNet import from genesis has stopped at height 5,209. Both import
+# and all use that node path. Only campaign reads REFERENCE_FILE.
 #
 # Two lanes (see docs/PROTOCOL_CONSISTENCY.md):
 #   * DENSE = campaign uses mainnet-state-verifier with --reference-roots.
@@ -245,7 +249,7 @@ step_verify() {
     --report-dir outputs
 }
 
-# ---- Step 7: dense offline campaign -----------------------------------------
+# ---- Separate dense offline campaign ----------------------------------------
 step_campaign() {
   CAMPAIGN_START="$(height_value CAMPAIGN_START "$CAMPAIGN_START")"
   CAMPAIGN_END="$(height_value CAMPAIGN_END "$CAMPAIGN_END")"

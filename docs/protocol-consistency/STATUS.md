@@ -81,10 +81,13 @@ Auto-updated by `scripts/monitor-golden-compare-while-sync.py`.
 
 > Superseded by the 2026-11-20 persisted-root sweep above. Kept for provenance.
 
-The authoritative lane is now the in-import gate: `neo-node --import-acc` with
+The October 2026 run used `neo-node --import-acc` with
 `NEO_REFERENCE_ROOTS_PATH=data/reference_stateroots.jsonl` and
-`NEO_REQUIRE_REFERENCE_ROOTS=1`. Every height is compared against the C# root and
-the import aborts at the first mismatch or missing reference row.
+`NEO_REQUIRE_REFERENCE_ROOTS=1`. That build required a matching C# root at
+every imported height. Current `neo-node` builds do
+not read those variables. See [MainNet ACC imports](../PROTOCOL_CONSISTENCY.md#mainnet-acc-imports)
+for the strict import failure observed at height 5,209 and the current
+offline comparison procedure.
 
 | Item | Value |
 |------|-------|

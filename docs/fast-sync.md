@@ -46,12 +46,21 @@ choose a separate, empty destination for a new restore.
 | `--fast-sync-url` or `[fast_sync] url` | Requests a JSON catalog or direct package on each launch. [Installed v4 snapshots can resume locally](#what-happens-on-boot). |
 | `[fast_sync] source_url` | Selects the source when `url` is unset. By itself it does not request a download on every launch. |
 
-An explicit NGD choice stays on the block archive path. For example, to use
-NGD on MainNet or explicitly fetch the TestNet default, run one of the following
-in its own working directory.
+An explicit NGD selection uses the same strict block importer as a local
+`.acc` or ZIP. A MainNet replay from genesis has stopped at H5,209.
+Use a verified NCSP package matching the role for production. To compare
+historical execution across H5,209 with trusted C# roots, use the
+[offline campaign](PROTOCOL_CONSISTENCY.md#mainnet-acc-imports).
+
+On fresh storage, the first command downloads the entire selected MainNet
+archive but imports only through H100. For a local file, use the
+[bounded replay example](CLI_USAGE.md#stop-a-mainnet-replay-at-a-chosen-height).
+The second command requests the TestNet default. Run each in its own
+working directory.
 
 ```bash
-neo-node --network mainnet --storage ./data/mainnet --fast-sync-url https://sync.ngd.network/config.json
+NEO_IMPORT_STOP_HEIGHT=100 neo-node --network mainnet --backend mdbx --storage ./data/mainnet-prefix \
+  --fast-sync --fast-sync-url https://sync.ngd.network/config.json --import-only
 neo-node --network testnet --storage ./data/testnet --fast-sync
 ```
 

@@ -139,8 +139,10 @@ fn verify_block_transactions_ok(
 }
 
 /// Block acceptance: body integrity, full header verification against ledger
-/// state, and every transaction (C# `Block.Verify`). Proposal-policy limits
-/// are not applied here; see [`verify_block_proposal_policy`].
+/// state, then transaction admission. Neo C# v3.11.6 checks the body
+/// during decoding and the header in `Block.Verify`. Rust also runs the
+/// per-transaction checks here. See [`verify_block_proposal_policy`] for
+/// the separate proposal limits.
 pub fn verify_block(block: &Block, settings: &ProtocolSettings, store_cache: &StoreCache) -> bool {
     verify_block_integrity(block).is_ok()
         && verify_header(&block.header, settings, store_cache)

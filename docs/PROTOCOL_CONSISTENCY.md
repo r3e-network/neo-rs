@@ -50,16 +50,47 @@ The values are explicit in the profile. A generated plugin file is unnecessary.
 | `scripts/mainnet-full-validation.sh verify` | Running local RPC and `REFERENCE_URL` (one or more comma-separated endpoints). | Samples every `VERIFY_STRIDE` heights (minimum and default 100) with `VERIFY_PARALLEL` workers (1–40, default 32). The report lists the sample count and never claims a contiguous range. |
 | `scripts/mainnet-full-validation.sh campaign` | Uncompressed `chain.0.acc` and complete `REFERENCE_FILE` with a root at every height from genesis. | A fresh canonical `mainnet-state-verifier` replay compares each executed root. The report checks the summary, contiguous audit records and package boundaries. It makes no receipt claim. |
 
-For a local prefix with the default package and reference paths, run these
-commands from the repository root using Bash and Python 3.11 or later.
+### MainNet ACC imports
+
+A strict `neo-node --import-acc` replay from genesis has stopped at MainNet
+height **5,209**. A run through 5,208 does not exercise that block. The
+[historical transaction comparison](OPTIMIZATION_REVIEW.md#执行回执复核)
+found four transactions through height 6,000 that failed independent
+admission checks at heights 5,209, 5,219, 5,782 and 5,785. Their historical
+execution results were `HALT`, `HALT`, `FAULT` and `HALT`, respectively.
+Resuming from an earlier checkpoint still checks the affected blocks.
+
+The wrapper's `import` and `all` steps use the strict node importer. They
+do not read `REFERENCE_FILE`. Neither StateService nor `NEO_REFERENCE_ROOTS_RPC`
+compares every imported block with a C# export. The `--trusted-state-root`
+flag pins an NCSP checkpoint. For production, prefer a
+[verified NCSP package](fast-sync.md#choose-a-source) that covers the role's
+required history. Preserve the existing store and restore into fresh directories.
+
+### Compare a MainNet prefix offline
+
+Use the source tree, Bash and Python 3.11 or later. The native release does
+not include `mainnet-state-verifier`. Prepare an uncompressed MainNet ACC
+from genesis and an independently trusted C# reference export covering
+every height through 6,000. The [reference file check](#checking-a-reference-file)
+validates format and coverage. Verify the origin of both inputs separately.
+Run from the repository root with `NEO_IMPORT_STOP_HEIGHT` unset.
 
 ```bash
 cargo build --locked --release -p state-root-diff --bin mainnet-state-verifier
-CAMPAIGN_END=200 bash scripts/mainnet-full-validation.sh campaign
+ACC_FILE=data/bootstrap/chain.0.acc REFERENCE_FILE=data/reference_stateroots.jsonl \
+  CAMPAIGN_STORE=data/mainnet-audit CAMPAIGN_END=6000 \
+  bash scripts/mainnet-full-validation.sh campaign
 ```
 
-Set `ACC_FILE`, `REFERENCE_FILE` and `NEO_STATE_VERIFIER_BIN` to use other
-paths. A longer reference export is acceptable when extra heights are the
+Check for `status=clean` in the campaign report and `reference_roots_compared=6001`
+in the run's `last-run.json`. The audit store does not populate the node's
+application logs or token indexes. Keep it separate from production storage.
+When running the verifier directly, supply `--reference-roots FILE` for
+this comparison. Without it, offline replay alone checks no external roots.
+
+Set `NEO_STATE_VERIFIER_BIN` to use a different binary path.
+A longer reference export is acceptable when extra heights are the
 only issue. Each invocation uses its own `run-*/store` under `CAMPAIGN_STORE`
 (default `data/mainnet-full-validation`). Budget for the ledger and per-height
 audit stream on each run. `CAMPAIGN_START` limits the reported range, while
@@ -68,11 +99,14 @@ to the specific report in `outputs/`. A missing reference height, an early
 stop before `CAMPAIGN_END` or a divergence yields a nonzero exit without a
 verified prefix. The normal import marker remains independent.
 
-For sampling, build `neo-node` and run `import`, `node-start` and `verify`
-with the same `DATA_DIR`. The `all` workflow also checks and extracts the
-downloaded archive first. A valid `NEO_IMPORT_STOP_HEIGHT` is inclusive.
-After a bounded run, `height` shows the partial marker. Unset the variable
-and repeat `import` to resume. `verify` reuses matching checkpoints in that
+### Sample a running node
+
+For a prefix the node can import, build `neo-node` and run `import`,
+`node-start` and `verify` with the same `DATA_DIR`. The `all` workflow also
+checks and extracts the downloaded archive first. For a bounded run, set
+`NEO_IMPORT_STOP_HEIGHT` and `VERIFY_END` to the same inclusive height.
+Use `height` to inspect the partial marker. Increase the limit and repeat
+`import` to resume. `verify` reuses matching checkpoints in that
 directory and writes separate reports even on immediate retries. Set
 `REFERENCE_URL` explicitly for an isolated run. Omitting it selects the
 public defaults. The standalone Python verifier retains its stride of 1.

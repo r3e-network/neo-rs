@@ -112,7 +112,8 @@ migrate_data() {
         BOOTSTRAP_METHOD="Set [fast_sync] auto = false and enabled = false, omit url and import flags, and replay from genesis."
     fi
     log_info "$BOOTSTRAP_METHOD"
-    log_info "For an exported N3 .acc file use --import-acc FILE --import-only before starting the service."
+    log_info "A MainNet replay from genesis with --import-acc FILE --import-only can stop at height 5,209."
+    log_info "For production, prefer a verified NCSP package covering the role's required history."
     log_warn "Plan wallet and signing history migration separately. Never run both signers."
 }
 

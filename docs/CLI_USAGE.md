@@ -358,8 +358,13 @@ NEO_IMPORT_STOP_HEIGHT=100 neo-node --config config/mainnet-full-validation.toml
   --import-acc chain.0.acc --import-only
 ```
 
-The command imports through H100. Run it again without the environment
-assignment to continue from the checkpoint. A malformed limit is an error.
+The limit is inclusive. To resume after H100, repeat the command with a
+higher limit. A malformed limit is an error. Removing the limit requests
+the rest of the package with the same checks. A strict MainNet import from
+genesis has stopped at H5,209. For a comparison across that block, use the
+[offline campaign with trusted C# roots](PROTOCOL_CONSISTENCY.md#mainnet-acc-imports)
+from the source tree. For production, [choose a verified NCSP package](fast-sync.md#choose-a-source)
+that retains the history your role needs.
 
 ## Interacting with a running node
 

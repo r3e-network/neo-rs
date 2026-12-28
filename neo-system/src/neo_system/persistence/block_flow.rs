@@ -197,7 +197,9 @@ impl NeoSystem {
     /// therefore gets the acceptance check of a peer-sent block
     /// (`neo_execution::ledger::verify_block`): body integrity, then the header against its
     /// predecessor, including the validator signature, then every transaction.
-    /// C# runs the same check when it loads block archives.
+    /// The transaction admission step is stricter than Neo C# v3.11.6
+    /// archive replay, where decoding checks the body and `Block.Verify`
+    /// checks the header. Some historical transactions fail admission.
     ///
     /// `parent` is the verified header of the predecessor when that block is not
     /// in the store yet, which is the case for every block of a write-back run
@@ -293,7 +295,7 @@ impl NeoSystem {
     /// [`Self::verify_imported_block_transactions`] against an explicit snapshot.
     ///
     /// Batched import uses the overlay that already includes prior blocks of
-    /// the same run, matching C# `Block.Verify` (tip = H-1 for block H).
+    /// the same run (tip = H-1 for block H).
     pub fn verify_imported_block_transactions_against(
         &self,
         block: &neo_protocol::payloads::Block,
