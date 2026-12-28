@@ -539,6 +539,89 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertNotIn("compact_history", tx)
         self.assertNotIn("witnesses_may_be_incomplete", tx)
 
+    def imported_history(self):
+        history = self.node["snapshot_history"] = dict(
+            version=4, network=42, height=8, block_hash=HASHES[0], state_root=HASHES[1],
+            ledger_from=1, compact_through=None, full_state=True,
+            application_logs=dict(retention_blocks=6, verified_from=3, block_logs=6,
+                                  transaction_logs=0),
+            tokens_tracker=dict(nep11=True, nep17=True, transfers=True, retention_blocks=None,
+                                max_transfers_per_account=40, seed=None),
+            state_reads=dict(retention_blocks=None, persistent=True),
+            source=dict(snapshot_id="ab" * 32, package_sha256="cd" * 32,
+                        operator_key_sha256="ef" * 32, contract_state_sha256="09" * 32,
+                        contract_state_rows=2_449_270),
+        )
+        return history
+
+    def test_snapshot_history_projects_import_facts_separately_from_live_indexers(self):
+        self.gateway("archive")
+        history = self.imported_history()
+        expected = json.loads(json.dumps(history))
+        for section in ("source", "application_logs", "tokens_tracker", "state_reads"):
+            history[section]["path"] = PRIVATE
+        history.update(wallet=PRIVATE, history_complete=True)
+        line, = self.run_cli("--network-magic", "42")
+        self.assertEqual(self.calls, [(None, None), (monitor.NODE, {})])
+        self.assertEqual(line["node"]["snapshot_history"], expected)
+        self.assertEqual(line["node"]["indexers"]["application_logs"]["indexed_height"], 10)
+        self.statuses(1)
+        delayed = self.delayed_cli(monitor.TRANSACTIONS, 5001, "--tx", HASHES[0])
+        self.assertNotIn("indexers", delayed["node"])
+        self.assertEqual(delayed["node"]["snapshot_history"], expected)
+
+    def test_snapshot_history_preserves_compact_cutoff_seed_and_unverified_logs(self):
+        self.gateway()
+        history = self.imported_history()
+        history.update(full_state=False, ledger_from=4, compact_through=6, state_reads=None)
+        history["application_logs"].update(verified_from=7, block_logs=2)
+        seed = dict(height=6, holder_hints=0, nep17_verified=0, nep11_verified=0)
+        history["tokens_tracker"].update(seed=seed, nep11=False)
+        with patch.dict(seed, {"notes": PRIVATE}):
+            result = self.run_cli()[0]["node"]["snapshot_history"]
+        self.assertEqual(result, history)
+        del history["source"]
+        history.update(compact_through=8, tokens_tracker=None)
+        history["application_logs"] = dict(retention_blocks=None, verified_from=None,
+                                           block_logs=None, transaction_logs=None)
+        for version in (2, 3):
+            history["version"] = version
+            self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"], history)
+
+    def test_snapshot_history_legacy_missing_and_unknown_are_not_full_coverage(self):
+        self.assertNotIn("snapshot_history", self.run_cli()[0]["node"])
+        self.node["snapshot_history"] = None
+        self.assertIsNone(self.run_cli()[0]["node"]["snapshot_history"])
+        history = self.imported_history()
+        del history["source"], history["state_reads"]
+        history.update(block_hash=TIP, height=10, full_state=False, tokens_tracker=None,
+                       application_logs={"retention_blocks": None})
+        self.assertEqual(self.run_cli()[0]["node"]["snapshot_history"], history)
+
+    def test_snapshot_history_rejects_inconsistent_checkpoints_before_tx_lookup(self):
+        history = self.imported_history()
+        for changes in (dict(network=1), dict(height=11), dict(height=10), dict(height=True),
+                        dict(ledger_from=0), dict(ledger_from=2), dict(compact_through=9),
+                        dict(compact_through=2), dict(version=3), dict(state_root=PRIVATE),
+                        dict(full_state=1), dict(state_reads=[])):
+            with self.subTest(changes=changes), patch.dict(history, changes):
+                self.run_cli("--tx", HASHES[0], error="invalid_response")
+        for section, key, value in (
+            ("source", "snapshot_id", "00" * 31),
+            ("source", "operator_key_sha256", PRIVATE),
+            ("source", "contract_state_rows", 2**64),
+            ("application_logs", "verified_from", 9),
+            ("application_logs", "verified_from", 2),
+            ("application_logs", "transaction_logs", False),
+            ("tokens_tracker", "nep17", 1),
+            ("tokens_tracker", "seed", {"height": 5}),
+            ("tokens_tracker", "max_transfers_per_account", -1),
+            ("state_reads", "persistent", PRIVATE),
+        ):
+            with self.subTest(section=section, key=key), patch.dict(history[section], {key: value}):
+                self.run_cli("--tx", HASHES[0], error="invalid_response")
+        self.assertNotIn(monitor.TRANSACTIONS, [tool for tool, _ in self.calls])
+
     def test_watch_and_network_pin(self):
         with patch.object(monitor.time, "sleep") as sleep:
             lines = self.run_cli("--watch", "0.5", "--count", "2")

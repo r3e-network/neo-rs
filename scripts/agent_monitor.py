@@ -503,6 +503,78 @@ def service_fields(data, counts, flags=()):
     return result
 
 
+def snapshot_history(data, magic, tip, tip_hash):
+    """Project durable facts at import. They do not establish today's index coverage."""
+    if data is None:
+        return None
+    out = service_fields(data, ("version", "network", "height", "ledger_from"), ("full_state",))
+    version = choice(out["version"], (2, 3, 4))
+    end, start = out["height"], out["ledger_from"]
+    out.update(block_hash=full_hash(data["block_hash"]), state_root=full_hash(data["state_root"]))
+    if (out["network"] != magic or not 1 <= start <= end <= tip
+            or (end == tip and out["block_hash"] != tip_hash)):
+        raise ValueError
+    out.update(fields(data, "compact_through"))
+    cutoff = out.get("compact_through")
+    if cutoff is None:
+        if version < 4 or start != 1:
+            raise ValueError
+    elif not start <= cutoff <= end or (version == 4 and out.get("full_state")):
+        raise ValueError
+
+    if "source" in data:
+        source = data["source"]
+        out["source"] = None
+        if source is not None:
+            if version != 4:
+                raise ValueError
+            record = service_fields(source, ("contract_state_rows",))
+            for key in ("snapshot_id", "package_sha256", "operator_key_sha256", "contract_state_sha256"):
+                if key in source:
+                    if not re.fullmatch("[0-9a-fA-F]{64}", source[key]):
+                        raise ValueError
+                    record[key] = source[key].lower()
+            out["source"] = record
+
+    for name, flags in (("application_logs", ()), ("tokens_tracker", ("nep17", "nep11", "transfers")),
+                        ("state_reads", ("persistent",))):
+        if name not in data:
+            continue
+        section = data[name]
+        if section is None:
+            out[name] = None
+            continue
+        record = service_fields(section, (), flags)
+        limits = ("retention_blocks", "max_transfers_per_account") if name == "tokens_tracker" else ("retention_blocks",)
+        for key in limits:
+            if key in section:
+                value = section[key]
+                if value is not None and unsigned(value, 32) == 0:
+                    raise ValueError
+                record[key] = value
+        if name == "application_logs":
+            record.update(fields(section, "verified_from block_logs transaction_logs"))
+            first = record.get("verified_from")
+            # Only a reported range gives an inclusive lower bound. Retention
+            # alone cannot establish even one available receipt.
+            floor = max((cutoff or 0) + 1, end - (record.get("retention_blocks") or end) + 1)
+            if first is not None and not floor <= first <= end:
+                raise ValueError
+            for key in ("block_logs", "transaction_logs"):
+                if record.get(key) is not None:
+                    unsigned(record[key])
+        elif name == "tokens_tracker" and "seed" in section:
+            seed = section["seed"]
+            record["seed"] = None
+            if seed is not None:
+                seed = service_fields(seed, ("height", "holder_hints", "nep17_verified", "nep11_verified"))
+                if seed["height"] != cutoff:
+                    raise ValueError
+                record["seed"] = seed
+        out[name] = record
+    return out
+
+
 def designation_sample(name, role):
     result = service_fields(role, ("designated_count", "required_signatures"),
                             ("worker_running", "service_active"))
@@ -932,6 +1004,8 @@ def snapshot(agent, args, expected):
     )
     node.update(tip_hash=tip, sample_status=label(data["sample_status"]), role=label(data["role"]),
                 reason=label(data["reason"]), role_status=role_sample(data))
+    if "snapshot_history" in data:
+        node["snapshot_history"] = snapshot_history(data["snapshot_history"], magic, h, tip)
     project_recovery(node, data)
     if node["role"] in INDEX_ROLES and node["role_status"] and data.get("indexers") is not None:
         node["indexers"] = indexer_sample(data["indexers"], node["role_status"])
