@@ -59,6 +59,7 @@ pub(crate) enum Phase {
     CatchingUp,
     Following,
     Completed,
+    Stopped,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -75,6 +76,13 @@ enum State {
     Running,
     Completed,
     Failed,
+    Stopped,
+}
+
+enum Outcome {
+    Completed,
+    Failed,
+    Stopped(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -405,16 +413,23 @@ impl SyncProgress {
         Attempt(Some(self.clone()))
     }
 
-    fn finish(&self, success: bool) {
+    fn finish(&self, outcome: Outcome) {
         self.change(|s, now| {
             if !s.active || s.event.state != State::Running {
                 return;
             }
-            if success {
-                s.set(now, Phase::Completed, None, 0, None);
-                s.event.state = State::Completed;
-            } else {
-                s.event.state = State::Failed;
+            match outcome {
+                Outcome::Completed => {
+                    s.set(now, Phase::Completed, None, 0, None);
+                    s.event.state = State::Completed;
+                }
+                Outcome::Failed => s.event.state = State::Failed,
+                Outcome::Stopped(height) => {
+                    debug_assert_eq!(s.event.kind, SyncKind::P2p);
+                    s.event.target_height = None;
+                    s.set(now, Phase::Stopped, Some(Unit::Blocks), height.into(), None);
+                    s.event.state = State::Stopped;
+                }
             }
             s.last_log = None;
             s.last_file = None;
@@ -447,6 +462,11 @@ impl SyncProgress {
         let Some(monitor) = &self.0 else { return };
         let (message, write) = {
             let mut s = monitor.live.lock();
+            // A late metrics tick cannot resurrect a closed peer session.
+            // A restart gets a new monitor, even when it reuses this store.
+            if s.event.kind == SyncKind::P2p && s.event.state != State::Running {
+                return;
+            }
             let now = Instant::now();
             apply(&mut s, now);
             if !s.active {
@@ -509,14 +529,21 @@ pub(crate) struct Attempt(Option<SyncProgress>);
 impl Attempt {
     pub(crate) fn complete(mut self) {
         if let Some(progress) = self.0.take() {
-            progress.finish(true);
+            progress.finish(Outcome::Completed);
+        }
+    }
+
+    /// A clean P2P shutdown is neither a completed import nor a caught-up tip.
+    pub(crate) fn stopped(mut self, height: u32) {
+        if let Some(progress) = self.0.take() {
+            progress.finish(Outcome::Stopped(height));
         }
     }
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
         if let Some(progress) = self.0.take() {
-            progress.finish(false);
+            progress.finish(Outcome::Failed);
         }
     }
 }

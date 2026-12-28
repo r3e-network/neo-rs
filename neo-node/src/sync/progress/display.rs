@@ -46,6 +46,7 @@ impl Phase {
             Self::CatchingUp => "Catching up",
             Self::Following => "Following new blocks",
             Self::Completed => "Sync task completed",
+            Self::Stopped => "Node stopped",
         }
     }
 }
@@ -75,6 +76,9 @@ fn span(seconds: u64) -> String {
 impl fmt::Display for ProgressEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[{}] {}", self.kind.name(), self.phase.name())?;
+        if self.state == State::Stopped {
+            return write!(f, " at #{}", self.done);
+        }
         if self.state == State::Failed {
             f.write_str(" failed")?;
         }

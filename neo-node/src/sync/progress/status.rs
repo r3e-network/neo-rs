@@ -198,6 +198,40 @@ mod tests {
     }
 
     #[test]
+    fn peer_session_reports_final_height_and_ignores_late_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        for (clean, phase, state, height) in [
+            (false, Phase::CatchingUp, State::Failed, 42),
+            (true, Phase::Stopped, State::Stopped, 45),
+        ] {
+            // Reusing a directory on restart replaces the old terminal sample.
+            let progress = SyncProgress::node(123);
+            progress.attach_directory(Some(dir.path()));
+            progress.peers(42, 51, 55, Some(1));
+            let session = progress.attempt();
+            assert_eq!(load(dir.path()).unwrap().state, State::Running);
+            if clean {
+                session.stopped(45);
+            } else {
+                drop(session);
+            }
+            let last = load(dir.path()).unwrap();
+            assert_eq!((last.phase, last.state, last.done), (phase, state, height));
+            assert!(last.rate_per_second.is_none() && last.eta_seconds.is_none());
+            if clean {
+                assert_eq!(last.to_string(), "[P2P] Node stopped at #45");
+                assert_eq!(last.target_height, None);
+                assert_eq!(last.total, None);
+                assert_eq!(last.percent, None);
+            }
+            // A metrics task already scheduled during shutdown cannot undo it.
+            progress.peers(44, 44, 44, Some(1));
+            assert_eq!(load(dir.path()).unwrap(), last);
+            assert_eq!(progress.snapshot().unwrap().state, state);
+        }
+    }
+
+    #[test]
     fn status_reads_the_last_phase_without_writing_or_opening_storage() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();

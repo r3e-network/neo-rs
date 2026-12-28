@@ -433,6 +433,44 @@ def check_wallet_selection(binary, work):
     print("PASS Web signer rejects an ambiguous wallet and activates the chosen account on restart")
 
 
+def local_sync(binary, root, env):
+    output = subprocess.check_output(
+        [binary, "sync-status", "--storage", str(root / "data"), "--json"],
+        cwd=root, env=env, timeout=15,
+    )
+    row = json.loads(output)
+    assert row["kind"] == "p2p" and row["network"] == 99102612, row
+    assert row["unit"] == "blocks" and row["done"] == 0, row
+    assert row["rate_per_second"] is None and row["eta_seconds"] is None, row
+    return row["state"], row["phase"]
+
+
+def check_clean_exit(binary, root, env, config):
+    # Reopen the same store. The previous failed attempt and a clean exit
+    # must never be mistaken for a peer sampler that is still running.
+    for _ in range(2):
+        listen, health, *_ = ports()
+        with subprocess.Popen(
+            [binary, "--config", str(config), "--no-fast-sync", "--stop-on-eof",
+             "--listen-port", str(listen), "--health-port", str(health)],
+            cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as process:
+            try:
+                wait_for_node(process, health)
+                assert local_sync(binary, root, env) == ("running", "connecting")
+            finally:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
+            assert process.returncode == 0
+        stopped = local_sync(binary, root, env)
+        assert stopped == ("stopped", "stopped"), stopped
+
+
 def check_busy_ports(binary, work):
     """An unavailable optional UI must not mark a normal cold start as a crash."""
     env = {
@@ -469,7 +507,11 @@ def check_busy_ports(binary, work):
             assert result.returncode != 0, flag
             assert flag.encode() in result.stdout, (flag, result.stdout[-220:])
             assert not (storage / "RUNNING.lock").exists(), flag
+        failed = local_sync(binary, root, env)
+        check_clean_exit(binary, root, env, config)
+        assert failed == ("failed", "connecting"), (flag, failed)
     print("PASS occupied UI ports stop startup before the running marker")
+    print("PASS sync-status reports failed startup, clean exits and restarts")
 
 
 if __name__ == "__main__":

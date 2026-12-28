@@ -90,7 +90,7 @@ neo-node sync-status --storage ./data/mainnet --json
 neo-node sync-status --storage ./data/mainnet --follow
 ```
 
-加 `--follow` 可持续显示新样本和过期状态变化，按 Ctrl+C 只结束查看。加 `--follow --json` 可逐行读取 JSON。持续查看不会因为一次导入完成就退出，之后还能看到 P2P 追块。
+加 `--follow` 可持续显示新样本和过期状态变化，按 Ctrl+C 只结束查看。加 `--follow --json` 可逐行读取 JSON。持续查看不会因为一次导入完成就退出，之后还能看到 P2P 追块。节点正常关闭后，`stopped` 和高度表示停止时最后一次提交。查看命令保持运行，使用同一目录重启后会继续更新。进程突然中断可能只留下最后一次运行样本，请结合过期标记和进程状态判断。
 
 下载到 100% 后还需要验包、恢复数据、核对状态根、回放尾部区块和追赶同伴。节点只显示当前路径实际执行的步骤。百分比和剩余时间只属于当前阶段。若连续 15 秒计数未变，先看阶段和节点日志。等待参考节点、写入磁盘或重建状态树可能耗时，单次读数不足以判断卡死。共识节点恢复签名前，还要单独核对就绪检查、当选状态和签名服务。
 
@@ -103,13 +103,18 @@ one-shot read. Add `--follow` to wait for the first sample in an existing
 directory and poll once per second. With `--follow --json` each new
 observation or staleness change produces one JSON line. A short phase
 can pass between polls. Press Ctrl+C to end the viewer. The file is a
-best-effort observation and can survive a crash or a clean shutdown.
+best-effort observation. On clean shutdown the node publishes a final
+`p2p` sample with `state=stopped`, `phase=stopped` and the committed height
+in `done`. This clears the target, rate and ETA. Startup errors after the
+peer session starts mark the last phase `failed`. Offline imports and
+staging still report `completed` on success. A restart replaces the sample
+once the new writer publishes. A crash may leave the last running sample.
 A sample older than 30 seconds or dated in the future has `stale=true`
 and no rate or ETA. Check the process and its logs before intervening.
 
 | Field in `neo-rs.sync.progress.v1` | Meaning |
 | --- | --- |
-| `network`, `kind`, `phase`, `state` | Network magic, current method, current step and its outcome. A completed import can be followed by P2P catch-up. |
+| `network`, `kind`, `phase`, `state` | Network magic, current method, current step and its outcome. A completed import can be followed by P2P catch-up. The local viewer can also show a stopped session. |
 | `unit`, `done`, `total`, `percent` | Bytes, rows or blocks in this step. A missing total leaves the percentage unknown. A scan count or downloaded file size cannot establish a committed height. |
 | `download` | Last observed transfer counts in bytes when available. Range downloads count written data and exclude preallocated holes. |
 | `target_height` | A package height or the best observed peer or header estimate for catch-up. The estimate can change. |

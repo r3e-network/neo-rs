@@ -732,6 +732,8 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         None,
     );
 
+    let peer_session = sync_progress.attempt();
+
     // Reserve the remaining listeners before creating RUNNING.lock or
     // starting signing roles. Operational routes still wait for their sources.
     let probes = crate::ops::listeners::reserve_health(&cli, &node_config).await?;
@@ -1107,7 +1109,7 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     let upgrade_watch_dir = supervised_child
         .then(|| crate::ops::upgrade::resolve_upgrade_dir(cli.upgrade_dir.as_deref(), None));
 
-    wait_and_shutdown(ShutdownContext {
+    let outcome = wait_and_shutdown(ShutdownContext {
         devnet_member: cli.devnet_member,
         stop_on_eof: cli.stop_on_eof,
         live_stop_height,
@@ -1122,7 +1124,8 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         ),
         node_config: &node_config,
         storage_dir: persistent_storage_dir.as_deref(),
-        system,
+        // Retain the storage writer until the final progress sample is published.
+        system: Arc::clone(&system),
         background_tasks,
         rpc_server,
         health_state: Some(health_state),
@@ -1132,7 +1135,9 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         #[cfg(feature = "tee")]
         tee_runtime: tee_runtime.as_ref(),
     })
-    .await
+    .await?;
+    peer_session.stopped(system.current_block_index());
+    Ok(outcome)
 }
 
 mod bootstrap;
