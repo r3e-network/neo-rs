@@ -161,6 +161,26 @@ jobs:
         cache-on-failure: true
     - name: Run tests (neo-node full features)
       run: cargo test -p neo-node --features full,ai-first,tee,enterprise --bins
+  test-ncsp-guests:
+    name: NCSP state and subtree guest libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: "1.100.0"
+        components: rustfmt
+    # This workspace is separate from neo-node. Run the guest logic natively
+    # without building the prover or requiring SP1 keys or a proving service.
+    - name: Check NCSP formatting in the separate SP1 workspace
+      run: cargo fmt --manifest-path zkvm/sp1/Cargo.toml -p neo-zk-ncsp-guest -p neo-zk-ncsp-shard-guest -p neo-zk-ncsp-host --check
+    - name: Test the single-frame and subtree libraries
+      run: cargo test --locked --manifest-path zkvm/sp1/Cargo.toml --lib -p neo-zk-ncsp-guest -p neo-zk-ncsp-shard-guest
   test-signer:
     name: Signer restart and loopback mTLS
     runs-on: ubuntu-24.04
