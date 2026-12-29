@@ -140,7 +140,7 @@ impl MethodToken {
             "method": self.method,
             "paramcount": self.parameters_count,
             "hasreturnvalue": self.has_return_value,
-            "callflags": self.call_flags.bits(),
+            "callflags": call_flags_to_string(self.call_flags),
         })
     }
 
@@ -174,6 +174,29 @@ impl MethodToken {
             has_return_value,
             call_flags,
         })
+    }
+}
+
+/// Formats `CallFlags` identically to .NET `[Flags]` `CallFlags.ToString()`.
+pub fn call_flags_to_string(flags: CallFlags) -> String {
+    match flags.bits() {
+        0x00 => "None".to_string(),
+        0x01 => "ReadStates".to_string(),
+        0x02 => "WriteStates".to_string(),
+        0x03 => "States".to_string(),
+        0x04 => "AllowCall".to_string(),
+        0x05 => "ReadOnly".to_string(),
+        0x06 => "WriteStates, AllowCall".to_string(),
+        0x07 => "WriteStates, ReadOnly".to_string(),
+        0x08 => "AllowNotify".to_string(),
+        0x09 => "ReadStates, AllowNotify".to_string(),
+        0x0a => "WriteStates, AllowNotify".to_string(),
+        0x0b => "States, AllowNotify".to_string(),
+        0x0c => "AllowCall, AllowNotify".to_string(),
+        0x0d => "ReadOnly, AllowNotify".to_string(),
+        0x0e => "WriteStates, AllowCall, AllowNotify".to_string(),
+        0x0f => "All".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -318,10 +341,40 @@ mod tests {
         let token = token("transfer");
         let json = token.to_json();
         assert_eq!(json["hash"], token.hash.to_string());
-        assert_eq!(json["callflags"], CallFlags::ALL.bits());
+        assert_eq!(json["callflags"], "All");
 
         let parsed = MethodToken::from_json(&json).unwrap();
         assert_eq!(parsed, token);
+    }
+
+    #[test]
+    fn call_flags_json_matches_csharp_enum_strings() {
+        let expected = [
+            "None",
+            "ReadStates",
+            "WriteStates",
+            "States",
+            "AllowCall",
+            "ReadOnly",
+            "WriteStates, AllowCall",
+            "WriteStates, ReadOnly",
+            "AllowNotify",
+            "ReadStates, AllowNotify",
+            "WriteStates, AllowNotify",
+            "States, AllowNotify",
+            "AllowCall, AllowNotify",
+            "ReadOnly, AllowNotify",
+            "WriteStates, AllowCall, AllowNotify",
+            "All",
+        ];
+        for (bits, name) in expected.iter().enumerate() {
+            let flags = CallFlags::from_bits(bits as u8).unwrap();
+            assert_eq!(call_flags_to_string(flags), *name);
+            let tok = MethodToken::new(UInt160::zero(), "m".to_string(), 0, false, flags).unwrap();
+            let json = tok.to_json();
+            assert_eq!(json["callflags"], *name);
+            assert_eq!(MethodToken::from_json(&json).unwrap(), tok);
+        }
     }
 
     #[test]

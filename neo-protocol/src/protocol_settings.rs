@@ -211,7 +211,7 @@ impl ProtocolSettings {
     pub fn standby_validators(&self) -> Vec<ECPoint> {
         self.standby_committee
             .iter()
-            .take(self.validators_count as usize)
+            .take(usize::try_from(self.validators_count).unwrap_or(0))
             .cloned()
             .collect()
     }
@@ -467,5 +467,13 @@ mod tests {
             ProtocolSettings::try_new(12345, 53, vec![], vec![], 512, i32::MAX as u32 + 1, 15_000)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn standby_validators_empty_when_count_negative() {
+        let mut settings = ProtocolSettings::mainnet();
+        assert!(!settings.standby_committee.is_empty());
+        settings.validators_count = -1;
+        assert!(settings.standby_validators().is_empty());
     }
 }

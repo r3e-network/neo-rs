@@ -311,6 +311,24 @@ async fn cancel_transaction_rejects_empty_signers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cancel_transaction_rejects_too_many_signers() {
+    let server = make_authenticated_server();
+    let handlers = RpcServerWallet::register_handlers();
+    let handler = find_handler(&handlers, "canceltransaction");
+    let too_many = Value::Array(vec![
+        Value::String(UInt160::zero().to_string());
+        neo_protocol::payloads::transaction::MAX_TRANSACTION_ATTRIBUTES
+            + 1
+    ]);
+    let params = [
+        Value::String(UInt256::from([0x22u8; 32]).to_string()),
+        too_many,
+    ];
+    let err = (handler.callback())(&server, &params).expect_err("too many signers");
+    assert_eq!(err.code(), -32602);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cancel_transaction_returns_transaction_json() {
     let password = test_passphrase();
     let (path, keypair, address) = create_wallet_file(password).await;

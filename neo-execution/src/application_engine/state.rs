@@ -163,6 +163,7 @@ impl ApplicationEngine {
         self.diagnostic.is_none()
             && self.unknown_hardfork_fault.is_none()
             && self.fault_exception.is_none()
+            && self.witness_override.is_none()
             && self.vm_engine.engine().invocation_stack().is_empty()
     }
 
@@ -232,6 +233,7 @@ impl ApplicationEngine {
         self.calling_script_hash = None;
         self.current_called_by_entry = true;
         self.native_calling_override = None;
+        self.witness_override = None;
         self.entry_script_hash = None;
         self.invocation_counter.clear();
         self.stateless_burst.reset_invocations();
@@ -251,6 +253,11 @@ impl ApplicationEngine {
             *slot.lock() = None;
         }
         self.vm_engine.engine_mut().reset_for_reuse();
+        self.cached_limits = *self.vm_engine.engine().limits();
+        self.cached_invocation_depth = 0;
+        self.has_current_context = false;
+        self.active_context_state = None;
+        self.cached_ref_counter = self.vm_engine.engine().reference_counter().clone();
 
         self.select_hardfork_vm_semantics();
         self.register_native_contracts();

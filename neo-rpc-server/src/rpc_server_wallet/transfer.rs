@@ -123,6 +123,9 @@ impl RpcServerWallet {
         if signers_array.is_empty() {
             return Err(RpcError::bad_request().with_data("No signer."));
         }
+        if signers_array.len() > MAX_TRANSACTION_ATTRIBUTES {
+            return Err(invalid_params("Max allowed signers exceeded."));
+        }
 
         let mut signers = Vec::with_capacity(signers_array.len());
         for entry in signers_array {

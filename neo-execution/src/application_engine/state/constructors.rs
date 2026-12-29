@@ -393,6 +393,7 @@ impl ApplicationEngine {
         self.calling_script_hash = None;
         self.current_called_by_entry = true;
         self.native_calling_override = None;
+        self.witness_override = None;
         self.entry_script_hash = None;
         self.invocation_counter.clear();
         self.pending_native_calls.clear();
@@ -1005,5 +1006,52 @@ mod reset_pool_tests {
         );
         assert!(Arc::ptr_eq(engine.contracts.get(&h1).unwrap(), &c1_v2));
         assert!(!engine.contracts_dirty);
+    }
+
+    #[test]
+    fn reuse_resets_cached_vm_fields_and_witness_override() {
+        let settings = ProtocolSettings::default_settings();
+        let snapshot = Arc::new(PersistenceDataCache::new(false));
+        let block = Arc::new(neo_protocol::payloads::block::Block::default());
+        let mut engine = ApplicationEngine::new(
+            TriggerType::OnPersist,
+            None,
+            Arc::clone(&snapshot),
+            Some((*block).clone()),
+            settings.clone(),
+            1_000_000_000,
+            None,
+            test_native_services(),
+        )
+        .expect("engine");
+
+        let pre_rc = engine.cached_ref_counter.clone();
+        engine.cached_invocation_depth = 3;
+        engine.has_current_context = true;
+        engine.active_context_state = None;
+        assert!(engine.try_reset_for_next_on_persist(Arc::clone(&snapshot), block));
+        assert_eq!(engine.cached_invocation_depth, 0);
+        assert!(!engine.has_current_context);
+        assert!(engine.active_context_state.is_none());
+        let live_rc = engine.vm_engine.engine().reference_counter().clone();
+        pre_rc.inc(1);
+        assert_eq!(live_rc.count(), 0);
+        engine.cached_ref_counter.inc(1);
+        assert_eq!(live_rc.count(), 1);
+
+        engine.set_witness_override(Some(Arc::new(|_| true)));
+        assert!(!engine.can_reuse_for_next_block());
+        let empty: SharedContractMap = Arc::new(rustc_hash::FxHashMap::default());
+        engine.reset_reusable_execution_fields(
+            TriggerType::Application,
+            None,
+            1_000_000_000,
+            &empty,
+            false,
+            true,
+            false,
+        );
+        assert!(engine.witness_override.is_none());
+        assert!(engine.can_reuse_for_next_block());
     }
 }

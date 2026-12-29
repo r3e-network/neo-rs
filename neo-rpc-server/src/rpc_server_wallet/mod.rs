@@ -10,7 +10,7 @@ use neo_primitives::codec::Serializable;
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::conflicts::Conflicts;
-use neo_protocol::payloads::transaction::Transaction;
+use neo_protocol::payloads::transaction::{MAX_TRANSACTION_ATTRIBUTES, Transaction};
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
 use neo_storage::persistence::PersistenceDataCache;
@@ -118,6 +118,9 @@ impl RpcServerWallet {
         let array = value
             .as_array()
             .ok_or_else(|| invalid_params("signers must be an array"))?;
+        if array.len() > MAX_TRANSACTION_ATTRIBUTES {
+            return Err(invalid_params("Max allowed signers exceeded."));
+        }
         let mut signers = Vec::with_capacity(array.len());
         for entry in array {
             let addr = entry
@@ -221,5 +224,9 @@ mod signer_opt_tests {
                 .len(),
             0
         );
+        let addr = UInt160::zero().to_string();
+        let too_many = Value::Array(vec![Value::String(addr); MAX_TRANSACTION_ATTRIBUTES + 1]);
+        let err = RpcServerWallet::parse_signers(&server, &too_many).expect_err("too many signers");
+        assert_eq!(err.code(), -32602);
     }
 }

@@ -1,6 +1,8 @@
 use neo_cryptography::{ECCurve, ECPoint};
 use neo_primitives::WitnessScope;
+use neo_primitives::codec::serializable::helper::get_var_size_serializable_slice;
 use neo_primitives::codec::witness_rule::WitnessRule;
+use neo_primitives::constants::MAX_TRANSACTION_SIZE;
 use neo_primitives::witness_rule::{WitnessCondition, parse_group_bytes};
 use neo_protocol::payloads::signer::{MAX_SIGNER_SUBITEMS, Signer};
 use neo_protocol::payloads::transaction::MAX_TRANSACTION_ATTRIBUTES;
@@ -54,6 +56,10 @@ pub(super) fn parse_signers_and_witnesses(
         optional_witnesses.push(witness);
     }
 
+    if get_var_size_serializable_slice(&signers) > MAX_TRANSACTION_SIZE {
+        return Err(invalid_params("Max transaction size exceeded."));
+    }
+
     let witnesses = if optional_witnesses.iter().any(Option::is_some) {
         optional_witnesses
             .into_iter()
@@ -88,14 +94,12 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcErr
         rules: Vec::new(),
     };
 
-    if scopes.contains(WitnessScope::CUSTOM_CONTRACTS)
-        && let Some(contracts_token) = obj.get("allowedcontracts").filter(|v| !v.is_null())
-    {
+    if let Some(contracts_token) = obj.get("allowedcontracts").filter(|v| !v.is_null()) {
         let array = expect_array(contracts_token)?;
         if array.len() > MAX_SIGNER_SUBITEMS {
             return Err(invalid_params("Too many allowed contracts"));
         }
-        signer.allowed_contracts = array
+        let contracts = array
             .iter()
             .map(|item| {
                 if item.is_null() {
@@ -105,16 +109,17 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcErr
                 parse_uint160(&text)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if scopes.contains(WitnessScope::CUSTOM_CONTRACTS) {
+            signer.allowed_contracts = contracts;
+        }
     }
 
-    if scopes.contains(WitnessScope::CUSTOM_GROUPS)
-        && let Some(groups_token) = obj.get("allowedgroups").filter(|v| !v.is_null())
-    {
+    if let Some(groups_token) = obj.get("allowedgroups").filter(|v| !v.is_null()) {
         let array = expect_array(groups_token)?;
         if array.len() > MAX_SIGNER_SUBITEMS {
             return Err(invalid_params("Too many allowed groups"));
         }
-        signer.allowed_groups = array
+        let groups = array
             .iter()
             .map(|item| {
                 if item.is_null() {
@@ -126,16 +131,17 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcErr
                     .map_err(|e| invalid_params(format!("Invalid ECPoint: {e}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if scopes.contains(WitnessScope::CUSTOM_GROUPS) {
+            signer.allowed_groups = groups;
+        }
     }
 
-    if scopes.contains(WitnessScope::WITNESS_RULES)
-        && let Some(rules_token) = obj.get("rules").filter(|v| !v.is_null())
-    {
+    if let Some(rules_token) = obj.get("rules").filter(|v| !v.is_null()) {
         let array = expect_array(rules_token)?;
         if array.len() > MAX_SIGNER_SUBITEMS {
             return Err(invalid_params("Too many witness rules"));
         }
-        signer.rules = array
+        let rules = array
             .iter()
             .map(|item| -> Result<WitnessRule, RpcError> {
                 if item.is_null() {
@@ -147,6 +153,9 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcErr
                 Ok(rule)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if scopes.contains(WitnessScope::WITNESS_RULES) {
+            signer.rules = rules;
+        }
     }
 
     Ok(signer)
@@ -246,12 +255,12 @@ fn parse_witness_scope_token(token: &Value) -> Result<WitnessScope, RpcError> {
 }
 
 pub(super) fn parse_witness_scope(text: &str) -> Result<WitnessScope, RpcError> {
-    let cleaned = text.replace(' ', "");
-    if cleaned.is_empty() {
-        return Ok(WitnessScope::NONE);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_params("Witness scope cannot be empty"));
     }
-    if cleaned.bytes().all(|b| b.is_ascii_digit()) {
-        let byte = cleaned
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let byte = trimmed
             .parse::<u8>()
             .map_err(|_| invalid_params(format!("Invalid witness scope: {text}")))?;
         return WitnessScope::from_byte(byte)
@@ -259,10 +268,10 @@ pub(super) fn parse_witness_scope(text: &str) -> Result<WitnessScope, RpcError> 
     }
 
     let mut value: u8 = 0;
-    for part in cleaned.split(['|', ',']) {
+    for part in trimmed.split(['|', ',']) {
         let part = part.trim();
         if part.is_empty() {
-            continue;
+            return Err(invalid_params(format!("Invalid witness scope: {text}")));
         }
         let flag = match part {
             "None" => 0x00,
@@ -434,5 +443,77 @@ mod tests {
         assert!(signer.allowed_contracts.is_empty());
         assert!(signer.allowed_groups.is_empty());
         assert!(signer.rules.is_empty());
+    }
+
+    #[test]
+    fn parse_witness_scope_rejects_empty_and_dangling_separators() {
+        for bad in [
+            "",
+            "   ",
+            ",",
+            "|",
+            "CalledByEntry,",
+            ",CalledByEntry",
+            "CalledByEntry,,CustomContracts",
+            "Called By Entry",
+        ] {
+            let err = parse_witness_scope(bad).expect_err(bad);
+            assert_eq!(err.code(), -32602, "scope={bad:?}");
+        }
+        assert_eq!(
+            parse_witness_scope("CalledByEntry, CustomContracts").unwrap(),
+            WitnessScope::CALLED_BY_ENTRY | WitnessScope::CUSTOM_CONTRACTS
+        );
+    }
+
+    #[test]
+    fn parse_signer_validates_unused_scope_arrays() {
+        let addr = UInt160::from([0x11; 20]).to_string();
+        let ctx = crate::parameter_converter::ConversionContext::new(53);
+        for (field, bad) in [
+            ("allowedcontracts", json!(["bad"])),
+            ("allowedgroups", json!(["zz"])),
+            ("rules", json!("bad")),
+        ] {
+            let value = json!([{
+                "account": addr,
+                "scopes": "CalledByEntry",
+                field: bad,
+            }]);
+            let err = parse_signers_and_witnesses(&value, &ctx).expect_err(field);
+            assert_eq!(err.code(), -32602, "field={field}");
+        }
+
+        let valid = json!([{
+            "account": addr,
+            "scopes": "CalledByEntry",
+            "allowedcontracts": [addr],
+        }]);
+        let parsed = parse_signers_and_witnesses(&valid, &ctx).expect("valid unused array");
+        assert!(parsed.signers()[0].allowed_contracts.is_empty());
+    }
+
+    #[test]
+    fn parse_signers_rejects_serialized_size_over_max_tx_size() {
+        let addr = UInt160::from([0x11; 20]).to_string();
+        let priv_key = [0x07u8; 32];
+        let pub_hex = neo_cryptography::Hex::encode(
+            neo_cryptography::Secp256r1Crypto::derive_public_key(&priv_key).unwrap(),
+        );
+        let leaf = json!({ "type": "Group", "group": pub_hex });
+        let inner = json!({ "type": "Or", "expressions": vec![leaf; 16] });
+        let rule = json!({
+            "action": "Allow",
+            "condition": { "type": "And", "expressions": vec![inner; 16] }
+        });
+        let entry = json!({
+            "account": addr,
+            "scopes": "WitnessRules",
+            "rules": vec![rule; 16]
+        });
+        let value = Value::Array(vec![entry]);
+        let ctx = crate::parameter_converter::ConversionContext::new(53);
+        let err = parse_signers_and_witnesses(&value, &ctx).expect_err("oversized signers");
+        assert_eq!(err.code(), -32602);
     }
 }

@@ -1987,48 +1987,6 @@ fn json_base64_string(bytes: Vec<u8>) -> Result<Vec<u8>, RpcError> {
     Ok(out)
 }
 
-fn call_flags_to_string(flags: CallFlags) -> String {
-    if flags.is_empty() {
-        return "None".to_string();
-    }
-    if flags == CallFlags::READ_STATES {
-        return "ReadStates".to_string();
-    }
-    if flags == CallFlags::WRITE_STATES {
-        return "WriteStates".to_string();
-    }
-    if flags == CallFlags::ALLOW_CALL {
-        return "AllowCall".to_string();
-    }
-    if flags == CallFlags::ALLOW_NOTIFY {
-        return "AllowNotify".to_string();
-    }
-    if flags == CallFlags::STATES {
-        return "States".to_string();
-    }
-    if flags == CallFlags::READ_ONLY {
-        return "ReadOnly".to_string();
-    }
-    if flags == CallFlags::ALL {
-        return "All".to_string();
-    }
-
-    let mut parts = Vec::new();
-    if flags.contains(CallFlags::READ_STATES) {
-        parts.push("ReadStates");
-    }
-    if flags.contains(CallFlags::WRITE_STATES) {
-        parts.push("WriteStates");
-    }
-    if flags.contains(CallFlags::ALLOW_CALL) {
-        parts.push("AllowCall");
-    }
-    if flags.contains(CallFlags::ALLOW_NOTIFY) {
-        parts.push("AllowNotify");
-    }
-    parts.join(", ")
-}
-
 fn contract_state_to_json(contract: &ContractState) -> Value {
     // Serialize directly into the strict parser's input. Keep its depth, size
     // and member checks and the same error mapping as ContractManifest::to_json.
@@ -2061,7 +2019,9 @@ fn contract_state_to_json(contract: &ContractState) -> Value {
                 );
                 obj.insert(
                     "callflags".to_string(),
-                    Value::String(call_flags_to_string(token.call_flags)),
+                    Value::String(neo_execution::method_token::call_flags_to_string(
+                        token.call_flags,
+                    )),
                 );
                 Value::Object(obj)
             })
@@ -2108,3 +2068,33 @@ mod native_name;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod call_flags_tests {
+    use super::*;
+
+    #[test]
+    fn contract_json_formats_composite_call_flags() {
+        let cases = [
+            (0x07u8, "WriteStates, ReadOnly"),
+            (0x0bu8, "States, AllowNotify"),
+            (0x0du8, "ReadOnly, AllowNotify"),
+        ];
+        for (bits, expected) in cases {
+            let flags = CallFlags::from_bits(bits).unwrap();
+            let mut contract = ContractState::default();
+            contract.nef.tokens.push(
+                neo_execution::method_token::MethodToken::new(
+                    UInt160::zero(),
+                    "test".to_string(),
+                    0,
+                    false,
+                    flags,
+                )
+                .unwrap(),
+            );
+            let json = contract_state_to_json(&contract);
+            assert_eq!(json["nef"]["tokens"][0]["callflags"], expected);
+        }
+    }
+}
