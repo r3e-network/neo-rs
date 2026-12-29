@@ -846,3 +846,22 @@ fn test_needs_sync_root_includes_validated_subscriber() {
     assert!(handlers.needs_sync_root_on_commit(Some(&ValidatedOnly)));
     assert!(!handlers.needs_sync_root_on_commit(None));
 }
+
+#[test]
+fn folded_span_reverse_uses_cumulative_value() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut backing = StoreCache::new(Arc::clone(&store));
+    let key = StorageKey::new(1, vec![0xaa]);
+    backing.add(key.clone(), StorageItem::from_bytes(b"s0".to_vec()));
+    backing.commit();
+
+    let cumulative = StoreCache::new(store).data_cache().clone();
+    cumulative
+        .try_update(key.clone(), StorageItem::from_bytes(b"s1".to_vec()))
+        .unwrap();
+    let changes = vec![(key.to_array(), Some(b"s2".to_vec()))];
+    let reverse =
+        super::super::handlers::capture_reverse_changes_from_current(&cumulative, &changes);
+    assert_eq!(reverse.len(), 1);
+    assert_eq!(reverse[0].1.as_deref(), Some(b"s1".as_slice()));
+}

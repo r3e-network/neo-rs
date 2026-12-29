@@ -114,37 +114,8 @@ pub(super) fn rebuild_mpt_for_store(
 
 #[cfg(feature = "ai-diagnostics")]
 pub(super) fn verify_audit_log_file(path: &std::path::Path) -> Result<usize> {
-    const MAX_AUDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("cannot read audit log metadata at {}", path.display()))?;
-    if meta.len() > MAX_AUDIT_FILE_BYTES {
-        bail!(
-            "audit log '{}' exceeds {} bytes safety cap",
-            path.display(),
-            MAX_AUDIT_FILE_BYTES
-        );
-    }
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read audit log at {}", path.display()))?;
-    let mut events = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let event: neo_probe::ai_agent::AuditEvent =
-            serde_json::from_str(trimmed).with_context(|| {
-                format!(
-                    "invalid JSON audit event at line {} in {}",
-                    idx + 1,
-                    path.display()
-                )
-            })?;
-        events.push(event);
-    }
-    neo_probe::ai_agent::verify_audit_chain(&events)
-        .map_err(|e| anyhow::anyhow!("audit hash-chain verification failed: {e}"))?;
-    Ok(events.len())
+    neo_probe::ai_agent::verify_audit_log_files(path)
+        .map_err(|e| anyhow::anyhow!("audit hash-chain verification failed: {e}"))
 }
 
 const WALLET_INFO_ACCOUNT_LIMIT: usize = 50;

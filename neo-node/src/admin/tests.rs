@@ -1563,6 +1563,49 @@ fn read_audit_tail_parses_jsonl_and_caps_entries() {
 }
 
 #[cfg(feature = "ai-diagnostics")]
+#[tokio::test]
+async fn read_audit_tail_verifies_rotated_checkpoint_active_file() {
+    use neo_probe::ai_agent::AuditLog;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("rotated-tail.jsonl");
+    let opts = neo_probe::ai_agent::FileAuditLogOptions {
+        rotate_max_bytes: u64::MAX,
+        rotate_max_events: 3,
+        generations: 2,
+        memory_window: 50,
+    };
+    let log = neo_probe::ai_agent::FileAuditLog::open_with_options(&path, opts).expect("open");
+    for i in 0..8u64 {
+        log.append(neo_probe::ai_agent::AuditInput {
+            timestamp_unix_ms: i + 1,
+            kind: neo_probe::ai_agent::AuditEventKind::DetectionCompleted,
+            observed_height: 1,
+            evidence_refs: vec!["det".to_owned()],
+            evidence_hashes: vec!["bb".repeat(32)],
+            action: None,
+            target_hash: None,
+            rule_version: None,
+            outcome_code: format!("ev-{i}"),
+        })
+        .await
+        .expect("append");
+    }
+    drop(log);
+    let tail = read_audit_tail(&path.to_string_lossy());
+    assert_eq!(tail["truncated"], false);
+    assert_eq!(tail["chain_valid"], true);
+    assert_eq!(tail["entries"][0]["kind"], "rotation_checkpoint");
+
+    let tampered = std::fs::read_to_string(&path)
+        .expect("read active")
+        .replace("rotation_checkpoint", "tampered_checkpoint");
+    std::fs::write(&path, tampered).expect("write tampered");
+    let bad = read_audit_tail(&path.to_string_lossy());
+    assert_eq!(bad["chain_valid"], false);
+    assert!(bad["chain_error"].is_string());
+}
+
+#[cfg(feature = "ai-diagnostics")]
 #[test]
 fn read_audit_tail_missing_file_is_empty_not_fabricated() {
     let tail = read_audit_tail("definitely-missing-audit-file.jsonl");

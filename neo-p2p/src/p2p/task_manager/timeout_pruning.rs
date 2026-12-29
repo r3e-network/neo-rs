@@ -85,6 +85,7 @@ impl TaskManager {
 
         let peer_ids: Vec<PeerId> = self.sessions.keys().copied().collect();
         let mut request_cooldown = Vec::new();
+        let mut dropped_blocks = Vec::new();
         for peer_id in &peer_ids {
             self.with_session_mut(*peer_id, |entry, this| {
                 let expired = entry.session.prune_timed_out_inv_tasks(timeout);
@@ -98,6 +99,7 @@ impl TaskManager {
                 let expired_first = expired_indexes.first().copied().unwrap_or_default();
                 for index in expired_indexes {
                     if let Some(hash) = entry.session.remove_received_block(index) {
+                        dropped_blocks.push((index, hash));
                         let _ = super::peer_commands::expect_repeat(&entry.peer, hash);
                     }
                     entry.session.record_timed_out_height(index);
@@ -131,6 +133,7 @@ impl TaskManager {
                         for index in start..start + count {
                             if entry.session.complete_index_task(index) {
                                 if let Some(hash) = entry.session.remove_received_block(index) {
+                                    dropped_blocks.push((index, hash));
                                     let _ = super::peer_commands::expect_repeat(&entry.peer, hash);
                                 }
                                 entry.session.record_timed_out_height(index);
@@ -180,6 +183,7 @@ impl TaskManager {
                 );
             });
         }
+        self.forget_unheld_hashes(&dropped_blocks);
         let ordered = self.ordered_sessions();
         if recover_frontier && !ordered.is_empty() {
             self.recover_persistence_frontier(frontier, &ordered);
@@ -310,6 +314,7 @@ impl TaskManager {
                 self.with_session_mut(peer_id, |entry, this| {
                     entry.session.note_height_supplied(h);
                     if let Some(hash) = entry.session.remove_received_block(h) {
+                        this.forget_hash(&hash);
                         let _ = super::peer_commands::expect_repeat(&entry.peer, hash);
                         touched = true;
                         tracing::debug!(
@@ -334,6 +339,7 @@ impl TaskManager {
         let recover_count = recovered_heights
             .len()
             .clamp(1, BLOCK_INDEX_REQUEST_BATCH as usize) as u32;
+        let mut evicted_dropped = Vec::new();
         for &peer_id in ordered {
             if !self.global_index_tasks.has_capacity_for(&frontier) {
                 break;
@@ -360,7 +366,11 @@ impl TaskManager {
                         break;
                     }
                     session.reserve_received_block_slot_for(h);
-                    Self::release_evicted_received(&entry.peer, session, this);
+                    evicted_dropped.extend(Self::release_evicted_received(
+                        &entry.peer,
+                        session,
+                        this,
+                    ));
                     if !this.increment_index_task(h) {
                         break;
                     }
@@ -402,6 +412,7 @@ impl TaskManager {
                 }
             });
         }
+        self.forget_unheld_hashes(&evicted_dropped);
     }
 
     /// Asks other peers for the frontier heights whose requests have been

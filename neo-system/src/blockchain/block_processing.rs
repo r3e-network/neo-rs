@@ -196,7 +196,6 @@ impl Blockchain {
         }
 
         if verify {
-            let is_next_persistable = current_height.checked_add(1) == Some(block_index);
             let new_header = header_height.checked_add(1) == Some(block_index);
             let witness_differs = if new_header {
                 false
@@ -233,11 +232,10 @@ impl Blockchain {
                 header.witness != block.header.witness
             };
 
-            // Body integrity was checked on this immutable block above.
-            // Transaction checks need the state at H-1, which is available
-            // only for the next block. Park future blocks for revalidation.
-            let check_transactions = is_next_persistable && !block.transactions.is_empty();
-            if new_header || witness_differs || check_transactions {
+            // C# v3.11.6 `Blockchain.OnNewBlock` / `Block.Verify` validate only
+            // wire body integrity and header/witness on finalized blocks; transaction
+            // verification belongs to consensus proposals, not live P2P ingress.
+            if new_header || witness_differs {
                 let verify_block = Arc::clone(&block);
                 let settings = context.settings();
                 let store_cache = context.store_cache();
@@ -263,24 +261,6 @@ impl Blockchain {
                         )
                     {
                         return Err("witness");
-                    }
-                    if check_transactions
-                        && let Err((tx_index, result)) =
-                            neo_execution::ledger::verify_block_transactions(
-                                &verify_block.transactions,
-                                &settings,
-                                store_cache.data_cache(),
-                            )
-                    {
-                        tracing::warn!(
-                            target: "neo",
-                            index = block_index,
-                            %hash,
-                            tx_index,
-                            ?result,
-                            "block transaction verification failed"
-                        );
-                        return Err("tx");
                     }
                     Ok(())
                 })

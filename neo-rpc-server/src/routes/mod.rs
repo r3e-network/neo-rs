@@ -1371,6 +1371,7 @@ pub(crate) fn build_ws_route(
     subscription_mgr: std::sync::Arc<super::ws::SubscriptionManager>,
     auth: Arc<Option<BasicAuth>>,
     ws_limiter: super::rpc_transport::WsConnectionLimiter,
+    tls_enabled: bool,
 ) -> Router {
     Router::new().route(
         "/ws",
@@ -1406,7 +1407,13 @@ pub(crate) fn build_ws_route(
                         .to_str()
                         .ok()
                         .and_then(|val| url::Url::parse(val).ok())
-                        .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        .filter(|u| {
+                            if tls_enabled {
+                                u.scheme() == "https"
+                            } else {
+                                matches!(u.scheme(), "http" | "https")
+                            }
+                        })
                         .and_then(|origin_url| {
                             let orig_host = origin_url.host_str()?;
                             let orig_port = origin_url.port_or_known_default()?;
@@ -1414,9 +1421,13 @@ pub(crate) fn build_ws_route(
                                 .headers
                                 .get(axum::http::header::HOST)
                                 .and_then(|v| v.to_str().ok())?;
+                            let scheme = if tls_enabled {
+                                "https"
+                            } else {
+                                origin_url.scheme()
+                            };
                             let host_url =
-                                url::Url::parse(&format!("{}://{host_hdr}", origin_url.scheme()))
-                                    .ok()?;
+                                url::Url::parse(&format!("{scheme}://{host_hdr}")).ok()?;
                             if !host_url.username().is_empty()
                                 || host_url.password().is_some()
                                 || host_url.path() != "/"

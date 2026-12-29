@@ -305,7 +305,9 @@ impl AuditLog for FileAuditLog {
         let state = Arc::clone(&self.state);
         tokio::task::spawn_blocking(move || {
             let mut state = state.lock();
-            state.journal.rotate_if_full::<AuditEvent>()?;
+            if let Some(checkpoint) = state.journal.rotate_if_full::<AuditEvent>()? {
+                state.window.push(checkpoint);
+            }
             let mut event = AuditEvent::from_input(
                 input,
                 state.journal.next_sequence(),
@@ -437,6 +439,12 @@ impl<T: AuditLog + ?Sized> AuditLog for std::sync::Arc<T> {
     }
 }
 
+/// Verifies a hash-chained audit log and all retained rotated generations
+/// (`.1`, `.2`, ...) read-only, returning the total verified event count.
+pub fn verify_audit_log_files(path: impl AsRef<Path>) -> Result<usize, AuditError> {
+    crate::ai_agent::chain_journal::verify_files::<AuditEvent>(path.as_ref())
+}
+
 /// Verifies schema version, sequence continuity, and SHA-256 hash links across `events`.
 pub fn verify_audit_chain(events: &[AuditEvent]) -> Result<(), AuditError> {
     let mut previous_hash = GENESIS_HASH;
@@ -464,6 +472,11 @@ pub fn verify_audit_tail_chain(events: &[AuditEvent]) -> Result<(), AuditError> 
     };
     if first.schema_version != AUDIT_SCHEMA_VERSION {
         return Err(AuditError::UnsupportedVersion(first.schema_version));
+    }
+    if first.kind == AuditEventKind::RotationCheckpoint
+        && (first.sequence == 0 || !valid_hash(&first.previous_hash))
+    {
+        return Err(AuditError::BrokenChain(first.sequence));
     }
     if first.compute_hash()? != first.event_hash {
         return Err(AuditError::BrokenChain(first.sequence));

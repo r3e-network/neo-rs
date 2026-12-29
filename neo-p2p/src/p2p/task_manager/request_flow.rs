@@ -203,7 +203,8 @@ impl TaskManager {
         // replaced.
         let next_height = current_height.saturating_add(1);
         let buffer_can_take_next = session.reserve_received_block_slot_for(next_height);
-        Self::release_evicted_received(&peer, session, self);
+        let evicted_dropped = Self::release_evicted_received(&peer, session, self);
+        self.forget_unheld_hashes(&evicted_dropped);
         // Requested heights stay tracked until the block is persisted, so this
         // covers completed downloads waiting in `received_block` as well. A
         // fast peer cannot keep replacing its completed tasks and monopolize

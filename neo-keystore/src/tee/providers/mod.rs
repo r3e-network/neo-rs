@@ -427,7 +427,10 @@ impl TeeEvidencePolicy {
                 }
             }
         }
-        if let (Some(max_age), Some(now)) = (self.max_age_secs, self.now_secs) {
+        if let Some(max_age) = self.max_age_secs {
+            let now = self
+                .now_secs
+                .unwrap_or_else(neo_primitives::time_provider::unix_secs);
             let ts = m.timestamp_secs.ok_or_else(|| {
                 TeeError::AttestationFailed(format!(
                     "missing timestamp required for freshness check on '{}'",
@@ -797,5 +800,37 @@ mod tests {
         );
         let ok = bind_ephemeral_session_key(&ReplayedNonceProvider { zero_nonce: false });
         assert!(ok.is_ok(), "exact 64-byte report_data match must succeed");
+    }
+
+    #[test]
+    fn max_age_enforced_even_without_explicit_now_secs() {
+        let policy = TeeEvidencePolicy {
+            require_hardware: false,
+            require_crypto_chain_verified: false,
+            max_age_secs: Some(300),
+            now_secs: None,
+            ..TeeEvidencePolicy::default()
+        };
+        let stale = TeeMeasurement {
+            backend: TeeBackend::AwsNitro,
+            security_tier: SecurityTier::HardwareEnclave,
+            primary_measurement: vec![0xAA; 48],
+            secondary_measurements: BTreeMap::new(),
+            report_data: Vec::new(),
+            debug: false,
+            svn: None,
+            crypto_chain_verified: true,
+            timestamp_secs: Some(1),
+            raw_evidence: None,
+            aux_blob: None,
+            platform_claims: BTreeMap::new(),
+        };
+        assert!(policy.check(&stale).is_err());
+
+        let missing = TeeMeasurement {
+            timestamp_secs: None,
+            ..stale
+        };
+        assert!(policy.check(&missing).is_err());
     }
 }

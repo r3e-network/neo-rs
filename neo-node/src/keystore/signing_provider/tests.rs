@@ -789,3 +789,135 @@ fn watermark_slot_for_consensus_phases_preserves_liveness() {
         );
     }
 }
+
+#[cfg(feature = "tee")]
+#[test]
+fn verify_measurement_claims_derives_identity_and_saturates_svn() {
+    use neo_keystore::signing::{AttestationExpectations, KeyRef};
+    use neo_keystore::tee::providers::{SecurityTier, TeeBackend, TeeMeasurement};
+
+    let binding = [0xab; 32];
+    let mut report_data = binding.to_vec();
+    report_data.extend_from_slice(&[0u8; 32]);
+    let base_expected = |signer: Option<Vec<u8>>, product_id: u16| AttestationExpectations {
+        challenge: [1u8; 32],
+        challenge_issued_at_unix_ms: 1,
+        max_challenge_age_ms: 10_000,
+        max_clock_skew_ms: 1_000,
+        max_session_age_ms: 60_000,
+        service_identity: "svc".to_string(),
+        policy_version: "v1".to_string(),
+        key_ref: KeyRef {
+            schema_version: 1,
+            provider: "tee".to_string(),
+            key_id: "k".to_string(),
+            version: 1,
+        },
+        measurement: vec![0x11; 32],
+        signer_measurement: signer,
+        product_id,
+        minimum_security_version: 5,
+    };
+    let make_measurement =
+        |backend: TeeBackend, tier: SecurityTier, key: &str, val: &[u8], prod: Option<&str>| {
+            let mut secondary = BTreeMap::new();
+            if !key.is_empty() {
+                secondary.insert(key.to_string(), val.to_vec());
+            }
+            let mut claims = BTreeMap::new();
+            if let Some(p) = prod {
+                claims.insert("isv_prod_id".to_string(), p.to_string());
+            }
+            TeeMeasurement {
+                backend,
+                security_tier: tier,
+                report_data: report_data.clone(),
+                primary_measurement: vec![0x11; 32],
+                secondary_measurements: secondary,
+                debug: false,
+                svn: Some(u64::from(u16::MAX) + 1),
+                crypto_chain_verified: true,
+                timestamp_secs: None,
+                raw_evidence: None,
+                aux_blob: None,
+                platform_claims: claims,
+            }
+        };
+
+    // IntelSgx derives mrsigner + isv_prod_id and saturates svn.
+    let sgx = make_measurement(
+        TeeBackend::IntelSgx,
+        SecurityTier::HardwareEnclave,
+        "mrsigner",
+        &[0x22; 32],
+        Some("7"),
+    );
+    let ok = verify_measurement_claims(&sgx, &base_expected(Some(vec![0x22; 32]), 7), binding)
+        .expect("valid sgx");
+    assert_eq!(ok.signer_measurement, vec![0x22; 32]);
+    assert_eq!(ok.product_id, 7);
+    assert_eq!(ok.security_version, u16::MAX);
+    assert!(
+        verify_measurement_claims(&sgx, &base_expected(Some(vec![0x33; 32]), 7), binding).is_err()
+    );
+    assert!(
+        verify_measurement_claims(&sgx, &base_expected(Some(vec![0x22; 32]), 8), binding).is_err()
+    );
+    let sgx_no_prod = make_measurement(
+        TeeBackend::IntelSgx,
+        SecurityTier::HardwareEnclave,
+        "mrsigner",
+        &[0x22; 32],
+        None,
+    );
+    assert!(
+        verify_measurement_claims(
+            &sgx_no_prod,
+            &base_expected(Some(vec![0x22; 32]), 0),
+            binding
+        )
+        .is_err()
+    );
+
+    // IntelTdx derives mr_signer_seam and product_id = 0.
+    let tdx = make_measurement(
+        TeeBackend::IntelTdx,
+        SecurityTier::HardwareConfidentialVm,
+        "mr_signer_seam",
+        &[0x44; 48],
+        None,
+    );
+    let ok_tdx = verify_measurement_claims(&tdx, &base_expected(Some(vec![0x44; 48]), 0), binding)
+        .expect("valid tdx");
+    assert_eq!(ok_tdx.product_id, 0);
+    assert_eq!(ok_tdx.signer_measurement, vec![0x44; 48]);
+
+    // AmdSevSnp derives author_key_digest and product_id = 0.
+    let snp = make_measurement(
+        TeeBackend::AmdSevSnp,
+        SecurityTier::HardwareConfidentialVm,
+        "author_key_digest",
+        &[0x55; 48],
+        None,
+    );
+    let ok_snp = verify_measurement_claims(&snp, &base_expected(Some(vec![0x55; 48]), 0), binding)
+        .expect("valid snp");
+    assert_eq!(ok_snp.product_id, 0);
+    assert_eq!(ok_snp.signer_measurement, vec![0x55; 48]);
+
+    // AwsNitro has no signer measurement and fails closed when one is pinned.
+    let nitro = make_measurement(
+        TeeBackend::AwsNitro,
+        SecurityTier::HardwareEnclave,
+        "",
+        &[],
+        None,
+    );
+    assert!(
+        verify_measurement_claims(&nitro, &base_expected(Some(vec![0x66; 32]), 0), binding)
+            .is_err()
+    );
+    let ok_nitro = verify_measurement_claims(&nitro, &base_expected(None, 0), binding)
+        .expect("nitro without signer pin");
+    assert!(ok_nitro.signer_measurement.is_empty());
+}

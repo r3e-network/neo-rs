@@ -349,6 +349,9 @@ impl DurableActionStore {
         {
             return Err(ActionStoreError::InvalidTransition(record.state));
         }
+        if now_unix_ms < record.updated_at_unix_ms {
+            return Err(ActionStoreError::InvalidTimestamp);
+        }
         record.state = next;
         record.updated_at_unix_ms = now_unix_ms;
         outcome_code.clone_into(&mut record.outcome_code);
@@ -363,11 +366,11 @@ impl DurableActionStore {
                 .operations
                 .iter()
                 .filter(|(_, record)| record.state == ActionState::Running)
-                .map(|(id, _)| id.clone())
+                .map(|(id, record)| (id.clone(), record.updated_at_unix_ms))
                 .collect::<Vec<_>>()
         };
-        for operation_id in running {
-            self.mark_uncertain(&operation_id, unix_time_ms())?;
+        for (operation_id, prev_ts) in running {
+            self.mark_uncertain(&operation_id, unix_time_ms().max(prev_ts))?;
         }
         Ok(())
     }

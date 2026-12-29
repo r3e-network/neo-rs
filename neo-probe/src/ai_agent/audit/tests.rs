@@ -292,3 +292,42 @@ async fn file_log_recovers_when_rotation_was_interrupted_before_the_checkpoint()
     assert!(FileAuditLog::open_with_options(&path, options.clone()).is_ok());
     cleanup(&path, 2);
 }
+
+#[tokio::test]
+async fn snapshot_after_rotation_recovery_and_verify_files() {
+    let path = path("verify-files");
+    let options = rotation_options();
+    {
+        let log = FileAuditLog::open_with_options(&path, options.clone()).unwrap();
+        for sequence in 0..12 {
+            log.append(input(sequence)).await.unwrap();
+        }
+        let snap = log.snapshot().await.unwrap();
+        verify_audit_tail_chain(&snap)
+            .expect("live snapshot chain must remain valid across rotation");
+    }
+    assert!(verify_audit_log_files(&path).unwrap() >= 3);
+
+    // Interrupted rotation recovery must also include the checkpoint in snapshot().
+    std::fs::remove_file(&path).unwrap();
+    let log = FileAuditLog::open_with_options(&path, options.clone()).unwrap();
+    let snap = log.snapshot().await.unwrap();
+    verify_audit_tail_chain(&snap).expect("recovered snapshot chain must include checkpoint");
+    drop(log);
+
+    // Tampering with a retained generation must fail read-only verification.
+    let archive = generation_path(&path, 1);
+    let mut events = read_records::<AuditEvent>(&archive).unwrap();
+    events[0].outcome_code.push_str("-tampered");
+    let mut body = String::new();
+    for ev in &events {
+        body.push_str(&serde_json::to_string(ev).unwrap());
+        body.push('\n');
+    }
+    std::fs::write(&archive, body).unwrap();
+    assert!(matches!(
+        verify_audit_log_files(&path),
+        Err(AuditError::BrokenChain(_))
+    ));
+    cleanup(&path, 2);
+}

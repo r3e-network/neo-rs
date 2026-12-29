@@ -1643,6 +1643,7 @@ async fn test_ws_origin_check() {
         Arc::new(crate::ws::SubscriptionManager::new()),
         Arc::new(None),
         crate::rpc_transport::WsConnectionLimiter::new(4, 4),
+        false,
     );
     let ws_req = |host: &str, origin: axum::http::HeaderValue| {
         axum::http::Request::builder()
@@ -1662,6 +1663,23 @@ async fn test_ws_origin_check() {
     let bad_utf8 = axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap();
     let (status, _, _) = send_test_request(&router, ws_req("127.0.0.1:10332", bad_utf8)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Native TLS listeners must reject http:// Origin scheme downgrade.
+    let tls_router = build_ws_route(
+        Arc::new(crate::ws::WsEventBridge::new(16)),
+        Arc::new(crate::ws::SubscriptionManager::new()),
+        Arc::new(None),
+        crate::rpc_transport::WsConnectionLimiter::new(4, 4),
+        true,
+    );
+    let http_origin = axum::http::HeaderValue::from_static("http://rpc.example.com");
+    let (tls_status, _, _) =
+        send_test_request(&tls_router, ws_req("rpc.example.com", http_origin)).await;
+    assert_eq!(tls_status, StatusCode::FORBIDDEN);
+    let https_origin = axum::http::HeaderValue::from_static("https://rpc.example.com");
+    let (tls_ok, _, _) =
+        send_test_request(&tls_router, ws_req("rpc.example.com", https_origin)).await;
+    assert_ne!(tls_ok, StatusCode::FORBIDDEN);
 
     // Cross-port Origin on same hostname must be rejected (403).
     let cross_port = axum::http::HeaderValue::from_static("http://127.0.0.1");

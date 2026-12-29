@@ -652,7 +652,10 @@ fn asset_head_deployment(
     deadline: std::time::Instant,
 ) -> AssetHeadResult {
     use MetadataFailure::{TimedOut, Unavailable};
-    let remaining_timeout = deadline.saturating_duration_since(std::time::Instant::now());
+    let per_asset_timeout = TrackerBase::rpc_vm_timeout();
+    let remaining_timeout = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(per_asset_timeout);
     if remaining_timeout.is_zero() {
         return Err(TimedOut);
     }
@@ -1066,7 +1069,10 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
     let mut last_missing = None;
     let mut remaining = max_results;
     let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(10);
-    let metadata_deadline = std::time::Instant::now() + TrackerBase::rpc_vm_timeout();
+    let metadata_deadline = std::time::Instant::now()
+        + TrackerBase::rpc_vm_timeout()
+            .saturating_mul(10)
+            .min(std::time::Duration::from_secs(2));
 
     'pages: loop {
         if remaining == 0 || remaining_vm_gas <= 0 {
@@ -1148,6 +1154,9 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
                             })
                         }
                         None => {
+                            if std::time::Instant::now() >= metadata_deadline {
+                                continue;
+                            }
                             let chain = chain_cache.get_or_insert_with(|| {
                                 StoreCache::new_from_snapshot_with_config(
                                     chain_snapshot
@@ -1405,7 +1414,10 @@ pub(crate) fn nep17_balances_batch_snapshot(
     let mut local_heads: std::collections::HashMap<UInt160, AssetHeadResult> =
         std::collections::HashMap::new();
     let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(20);
-    let metadata_deadline = std::time::Instant::now() + TrackerBase::rpc_vm_timeout();
+    let metadata_deadline = std::time::Instant::now()
+        + TrackerBase::rpc_vm_timeout()
+            .saturating_mul(10)
+            .min(std::time::Duration::from_secs(2));
     let mut resolved_by_account = std::collections::HashMap::with_capacity(raw_per_unique.len());
 
     for (script_hash, raw_balances, unresolved) in raw_per_unique {
@@ -1457,6 +1469,9 @@ pub(crate) fn nep17_balances_batch_snapshot(
                         return Err(internal_error(
                             "VM metadata gas budget exhausted during batch balance reconciliation; split the address batch",
                         ));
+                    }
+                    None if std::time::Instant::now() >= metadata_deadline => {
+                        Err(MetadataFailure::TimedOut)
                     }
                     None => {
                         let gas_before = remaining_vm_gas;
@@ -1592,7 +1607,10 @@ pub(super) fn query_asset_metadata_budgeted(
     deadline: std::time::Instant,
 ) -> Result<(Option<String>, String), MetadataFailure> {
     use MetadataFailure::{TimedOut, Unavailable};
-    let remaining_timeout = deadline.saturating_duration_since(std::time::Instant::now());
+    let per_asset_timeout = TrackerBase::rpc_vm_timeout();
+    let remaining_timeout = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(per_asset_timeout);
     if remaining_timeout.is_zero() {
         return Err(TimedOut);
     }

@@ -278,19 +278,20 @@ impl NativeContract for StdLib {
                 };
                 match base {
                     10 => {
-                        let digits = s
+                        let trimmed = s.trim_end_matches('\0');
+                        let digits = trimmed
                             .strip_prefix('+')
-                            .or_else(|| s.strip_prefix('-'))
-                            .unwrap_or(s);
+                            .or_else(|| trimmed.strip_prefix('-'))
+                            .unwrap_or(trimmed);
                         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                             return Some(Err(Error::native_contract("Invalid number format")));
                         }
                         if digits.len() <= 18
-                            && let Ok(small) = s.parse::<i64>()
+                            && let Ok(small) = trimmed.parse::<i64>()
                         {
                             return Some(Ok(StackItem::from_i64(small)));
                         }
-                        let Ok(parsed) = s.parse::<num_bigint::BigInt>() else {
+                        let Ok(parsed) = trimmed.parse::<num_bigint::BigInt>() else {
                             return Some(Err(Error::native_contract("Invalid number format")));
                         };
                         if parsed.to_signed_bytes_le().len() > 32 {

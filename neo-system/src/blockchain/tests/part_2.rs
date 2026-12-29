@@ -489,7 +489,7 @@ async fn pre_persist_verification_accepts_block_matching_cached_header() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn p2p_rejects_unsigned_transaction_in_merkle_valid_block() {
+async fn p2p_admits_merkle_valid_block_matching_csharp_on_new_block() {
     let settings = ProtocolSettings::default();
     let system = NeoSystem::new(settings, None, None).expect("neo system");
     let context = system.context();
@@ -510,9 +510,8 @@ async fn p2p_rejects_unsigned_transaction_in_merkle_valid_block() {
 
     assert_eq!(
         blockchain.on_new_block(Arc::new(payload_block), true).await,
-        VerifyResult::Invalid
+        VerifyResult::Succeed
     );
-    assert_eq!(system.ledger_context().current_height(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

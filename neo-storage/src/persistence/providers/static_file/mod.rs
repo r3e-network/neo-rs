@@ -725,7 +725,7 @@ impl StaticFileStore {
             .pinned_heads
             .lock()
             .iter()
-            .min_by_key(|(_, h)| (h.segment_id, h.offset))
+            .max_by_key(|(_, h)| (h.segment_id, h.offset))
             && (prev_head.segment_id, prev_head.offset) < (pinned.segment_id, pinned.offset)
         {
             return Err(StorageError::invalid_operation(format!(
@@ -1951,5 +1951,48 @@ mod tests {
         let writer = store.writer.lock();
         assert!(writer.unsynced_sealed_segments.is_empty());
         assert!(!writer.dir_dirty);
+    }
+
+    #[test]
+    fn test_rollback_refuses_below_highest_pinned_head() {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = StaticFileConfig {
+            segment_max_bytes: 1024,
+            verify_checksums_on_read: true,
+        };
+        let store = StaticFileStore::open(dir.path(), StaticFileHead::default(), config, false)
+            .expect("open");
+        let payload = vec![0xCDu8; 600];
+        let _ = store.append_batch(&[&payload], true).expect("append");
+        {
+            let mut pins = store.pinned_heads.lock();
+            pins.push((
+                1,
+                StaticFileHead {
+                    segment_id: 0,
+                    offset: 100,
+                },
+            ));
+            pins.push((
+                2,
+                StaticFileHead {
+                    segment_id: 0,
+                    offset: 500,
+                },
+            ));
+        }
+        let mut writer = store.writer.lock();
+        let err = store
+            .rollback_uncommitted_tail_locked(
+                &mut writer,
+                StaticFileHead {
+                    segment_id: 0,
+                    offset: 200,
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
+        drop(writer);
+        store.pinned_heads.lock().clear();
     }
 }

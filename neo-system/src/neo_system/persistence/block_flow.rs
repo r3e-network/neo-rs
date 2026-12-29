@@ -1419,6 +1419,16 @@ impl NeoSystem {
         let store =
             SystemSnapshotStore::for_block_batch(self.store(), commit_profiler, blocks.len());
         let execution_mode = self.execution_mode();
+        if self
+            .state_commit_handlers()
+            .is_some_and(|h| h.needs_sync_root_on_commit(Some(context.as_ref())))
+        {
+            let mut executions = Vec::with_capacity(blocks.len());
+            for block in blocks {
+                executions.push(self.persist_block_internal(block, false, execution_mode, true)?);
+            }
+            return Ok(executions);
+        }
         // Every step below may advance process-local state before the batch's
         // physical commit, so any failure must poison this instance.
         let result = (|| {
@@ -1464,7 +1474,7 @@ impl NeoSystem {
         result
     }
 
-    fn persist_block_internal(
+    pub(super) fn persist_block_internal(
         &self,
         block: Block,
         update_runtime_cache: bool,

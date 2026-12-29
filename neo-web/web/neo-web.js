@@ -393,12 +393,18 @@ export class LightClient {
       closeOpened();
       throw new Error(`the header of block ${index} does not match the block hash of the peer`);
     }
-    this.close();
+    try {
+      this.close();
+    } catch (error) {
+      closeOpened();
+      throw error;
+    }
     this.#chain = opened.chain;
     return { anchor: opened, peerHeight };
   }
 
   close() {
+    this.#startSeq++;
     if (this.started) {
       const chain = this.#chain;
       this.#chain = undefined;

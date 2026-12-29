@@ -120,7 +120,6 @@ impl Synchronizer {
                 )?;
                 unreachable!()
             }
-            self.gates.mark_upstream(node.kind(), true, None);
         }
         self.verified_epoch.store(epoch, Ordering::Release);
         Ok(true)
@@ -148,7 +147,6 @@ impl Synchronizer {
                     node.kind().as_str()
                 )
             })?;
-            self.gates.mark_upstream(node.kind(), true, None);
         }
         self.verified_epoch
             .store(self.gates.quarantine_epoch(), Ordering::Release);
@@ -245,20 +243,14 @@ impl Synchronizer {
             return Ok(LoopOutcome::Waiting);
         }
         let cli_count = match self.neo_cli.block_count().await {
-            Ok(count) => {
-                self.gates.mark_upstream(NodeKind::NeoCli, true, None);
-                count
-            }
+            Ok(count) => count,
             Err(error) => {
                 self.unavailable(NodeKind::NeoCli, &error);
                 return Ok(LoopOutcome::Waiting);
             }
         };
         let go_count = match self.neo_go.block_count().await {
-            Ok(count) => {
-                self.gates.mark_upstream(NodeKind::NeoGo, true, None);
-                count
-            }
+            Ok(count) => count,
             Err(error) => {
                 self.unavailable(NodeKind::NeoGo, &error);
                 return Ok(LoopOutcome::Waiting);
@@ -486,7 +478,11 @@ impl Synchronizer {
             )?;
         }
         let current = self.gates.status();
-        if current.phase != ValidationPhase::Healthy || current.verified.as_ref() != Some(&point) {
+        if current.phase != ValidationPhase::Healthy
+            || current.verified.as_ref() != Some(&point)
+            || !current.neo_cli.available
+            || !current.neo_go.available
+        {
             self.gates.mark_verified(point)?;
         }
         Ok(())

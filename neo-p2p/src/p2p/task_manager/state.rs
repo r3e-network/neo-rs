@@ -43,15 +43,31 @@ impl TaskManager {
         peer: &PeerRef,
         session: &mut TaskSession,
         manager: &mut Self,
-    ) {
+    ) -> Vec<(u32, UInt256)> {
         let frontier = manager.last_seen_persisted_index.saturating_add(1);
-        for (index, hash) in session.drain_evicted_received_blocks() {
+        let dropped = session.drain_evicted_received_blocks();
+        for &(index, hash) in &dropped {
             let _ = super::peer_commands::expect_repeat(peer, hash);
             if index > frontier && manager.deferred_block_heights.len() < 4096 {
                 manager.deferred_block_heights.insert(index);
             }
             if session.complete_index_task(index) {
                 manager.decrement_index_task(index);
+            }
+        }
+        dropped
+    }
+
+    /// Removes dropped block hashes from `known_hashes` when no session still
+    /// holds `(index, hash)` in `received_block`.
+    pub(super) fn forget_unheld_hashes(&mut self, dropped: &[(u32, UInt256)]) {
+        for &(index, hash) in dropped {
+            let still_held = self
+                .sessions
+                .values()
+                .any(|entry| entry.session.received_block.get(&index) == Some(&hash));
+            if !still_held {
+                self.forget_hash(&hash);
             }
         }
     }

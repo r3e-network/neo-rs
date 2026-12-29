@@ -371,7 +371,6 @@ async fn state_voter_pauses_and_resumes_at_the_same_height() {
         control: control.clone(),
         verifier,
         client,
-        roots: StoreStateRootSource::new(system.store(), settings.clone()),
         key: points[0].clone(),
         account: keys[0].get_script_hash(),
     };
@@ -472,5 +471,27 @@ async fn state_voter_pauses_and_resumes_at_the_same_height() {
             .unwrap(),
         "the peer's vote must survive a transient header lead"
     );
+
+    // Persisting a validated (witnessed) 0xf4 root at height 1 must not break
+    // advance() when reading the unsigned local 0xf0 root.
+    {
+        let mut store = system.context().store_snapshot_cache();
+        let mut key_bytes = Vec::with_capacity(5);
+        key_bytes.push(0xf4);
+        key_bytes.extend_from_slice(&1u32.to_be_bytes());
+        let key = StorageKey::from_slice(i32::MIN, &key_bytes);
+        let mut value = Vec::with_capacity(36);
+        value.extend_from_slice(root.root_hash.as_ref());
+        value.push(0); // version
+        value.push(1); // Some(witness)
+        value.push(0); // empty invocation script
+        value.push(0); // empty verification script
+        store.add(key, StorageItem::from_bytes(value));
+        store.commit();
+    }
+    rounds.clear();
+    signer.advance(&mut rounds).await.unwrap();
+    assert!(rounds.contains_key(&1));
+    assert_eq!(rounds[&1].root.witness, None);
     system.shutdown().await.unwrap();
 }

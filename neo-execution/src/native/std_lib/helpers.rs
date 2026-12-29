@@ -81,40 +81,94 @@ impl StdLib {
             .ok_or_else(|| Error::native_contract(format!("Invalid base argument for {method}")))
     }
 
+    pub(super) fn parse_dec_dotnet(&self, input: &str) -> Result<BigInt> {
+        let trimmed = input.trim_end_matches('\0');
+        let digits = trimmed
+            .strip_prefix('+')
+            .or_else(|| trimmed.strip_prefix('-'))
+            .unwrap_or(trimmed);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::native_contract("Invalid number format"));
+        }
+        trimmed
+            .parse::<BigInt>()
+            .map_err(|_| Error::native_contract("Invalid number format"))
+    }
+
     pub(super) fn parse_hex_twos_complement(&self, input: &str) -> Result<BigInt> {
-        if input.is_empty() {
+        fn hex_nibble(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        }
+        let bytes = input.as_bytes();
+        let Some(&first) = bytes.first() else {
             return Err(Error::native_contract(
                 "Invalid hex number format".to_string(),
             ));
-        }
-        if input.starts_with('+') || input.starts_with('-') {
+        };
+        let Some(first_val) = hex_nibble(first) else {
             return Err(Error::native_contract(
                 "Invalid hex number format".to_string(),
             ));
+        };
+        let is_neg = first_val >= 8;
+        // Match .NET 10 TryParseBigIntegerHexOrBinaryNumberStyle: trim leading
+        // sign-extension digits only while remaining length > 8.
+        let mut rem = bytes;
+        while rem.len() > 8
+            && if is_neg {
+                matches!(rem[0], b'f' | b'F')
+            } else {
+                rem[0] == b'0'
+            }
+        {
+            rem = &rem[1..];
         }
-        if !input.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Error::native_contract(
-                "Invalid hex number format".to_string(),
-            ));
-        }
-
-        let normalized = input.to_ascii_lowercase();
-        let unsigned = BigInt::from_str_radix(&normalized, 16)
-            .map_err(|_| Error::native_contract("Invalid hex number format"))?;
-        let bits = input
-            .len()
-            .checked_mul(4)
-            .ok_or_else(|| Error::native_contract("Hex value too large"))?;
-        if bits == 0 {
-            return Ok(BigInt::from(0));
-        }
-
-        let sign_bit = BigInt::from(1) << (bits - 1);
-        if (&unsigned & &sign_bit) != BigInt::from(0) {
-            let modulus = BigInt::from(1) << bits;
-            Ok(unsigned - modulus)
+        if rem.len() <= 8 {
+            let mut end = rem.len();
+            while end > 0 && rem[end - 1] == b'\0' {
+                end -= 1;
+            }
+            let digits = &rem[..end];
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
+                return Err(Error::native_contract(
+                    "Invalid hex number format".to_string(),
+                ));
+            }
+            let digits_str = std::str::from_utf8(digits)
+                .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))?;
+            let val = u32::from_str_radix(digits_str, 16)
+                .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))?;
+            if is_neg {
+                let modulus = BigInt::from(1) << (rem.len() * 4);
+                Ok(BigInt::from(val) - modulus)
+            } else {
+                Ok(BigInt::from(val))
+            }
         } else {
-            Ok(unsigned)
+            if !rem.iter().all(u8::is_ascii_hexdigit) {
+                return Err(Error::native_contract(
+                    "Invalid hex number format".to_string(),
+                ));
+            }
+            let rem_str = std::str::from_utf8(rem)
+                .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))?;
+            let unsigned = BigInt::from_str_radix(rem_str, 16)
+                .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))?;
+            let bits = rem
+                .len()
+                .checked_mul(4)
+                .ok_or_else(|| Error::native_contract("Hex value too large"))?;
+            if is_neg {
+                let modulus = BigInt::from(1) << bits;
+                Ok(unsigned - modulus)
+            } else {
+                Ok(unsigned)
+            }
         }
     }
 

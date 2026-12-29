@@ -400,7 +400,7 @@ impl EpisodicMemoryLedger {
         record.episode_hash = hash_episode_record(&record)?;
 
         if let Some(journal) = &mut self.journal {
-            journal.rotate_if_full::<EpisodeJournalEntry>()?;
+            let _ = journal.rotate_if_full::<EpisodeJournalEntry>()?;
             let mut entry = EpisodeJournalEntry {
                 schema_version: EPISODE_SCHEMA_VERSION,
                 sequence: journal.next_sequence(),

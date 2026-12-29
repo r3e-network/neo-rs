@@ -516,7 +516,9 @@ impl PersistenceDataCache {
         }
     }
 
-    pub(super) fn try_get_unobserved(&self, key: &StorageKey) -> Option<StorageItem> {
+    /// Reads the current value for `key` (staged entries before backing store)
+    /// without recording a read-set observation or mutating the cache.
+    pub fn try_get_unobserved(&self, key: &StorageKey) -> Option<StorageItem> {
         self.refresh_if_store_changed();
         // Match commit-side precedence: staged raw writes (`singleton` > `owned` > `bulk`)
         // supersede `dictionary` entries for Ledger/StateRoot keys.

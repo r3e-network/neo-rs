@@ -690,3 +690,46 @@ fn oversized_message_bypasses_pending_batch() {
         Err(QueuePushError::MemoryLimit)
     );
 }
+
+#[test]
+fn immediate_at_exact_quota_bypasses_pending_batch_dead_zone() {
+    use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
+
+    let now = Instant::now();
+    let mut queues = OutboundQueues::default();
+    push_with_limits(
+        &mut queues,
+        inv(1),
+        RemoteNode::MAX_QUEUE_SIZE,
+        RemoteNode::MAX_MEMORY_PER_PEER,
+    )
+    .expect("small inv");
+    assert!(matches!(queues.next_drain_step(now), DrainStep::Defer));
+    assert!(queues.pending_batch.reservation_bytes > 0);
+
+    // Construct an Immediate Extensible message whose estimated size is exactly MAX_MEMORY_PER_PEER.
+    let mut ext = ExtensiblePayload::new();
+    let probe = NetworkMessage::new(ProtocolMessage::Extensible(ext.clone()));
+    let overhead = estimate_message_size(&probe);
+    ext.data = vec![0u8; RemoteNode::MAX_MEMORY_PER_PEER - overhead];
+    let overshoot = estimate_message_size(&NetworkMessage::new(ProtocolMessage::Extensible(
+        ext.clone(),
+    ))) - RemoteNode::MAX_MEMORY_PER_PEER;
+    ext.data.truncate(ext.data.len() - overshoot);
+    let exact = NetworkMessage::new(ProtocolMessage::Extensible(ext));
+    assert_eq!(
+        estimate_message_size(&exact),
+        RemoteNode::MAX_MEMORY_PER_PEER
+    );
+    assert!(
+        queues
+            .push_back_as(
+                exact,
+                OutboundClass::Immediate,
+                RemoteNode::MAX_QUEUE_SIZE,
+                RemoteNode::MAX_MEMORY_PER_PEER,
+            )
+            .is_ok(),
+        "must not drop valid <=8 MiB immediate message due to pending_batch"
+    );
+}

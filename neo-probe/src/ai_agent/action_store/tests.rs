@@ -352,3 +352,26 @@ fn prune_terminal_operations_bounds_terminal_entries_and_keeps_active_ones() {
     assert!(remaining_terminals.contains(&"terminal-op-3".to_owned()));
     assert!(remaining_terminals.contains(&"terminal-op-4".to_owned()));
 }
+
+#[test]
+fn backward_timestamp_rejected_and_future_running_recovers() {
+    let path = path("backward-ts");
+    let id = OperationId::new("ts-op").unwrap();
+    let future_ts = unix_time_ms().saturating_add(600_000);
+    {
+        let store = DurableActionStore::open(&path).unwrap();
+        store.admit(binding(id.as_str()), future_ts).unwrap();
+        assert_eq!(
+            store.mark_running(&id, future_ts - 1),
+            Err(ActionStoreError::InvalidTimestamp)
+        );
+        store.mark_running(&id, future_ts).unwrap();
+    }
+    let reopened = DurableActionStore::open(&path).unwrap();
+    let record = reopened.query(&id).unwrap().unwrap();
+    assert_eq!(record.state, ActionState::Uncertain);
+    assert!(record.updated_at_unix_ms >= future_ts);
+    drop(reopened);
+    assert!(DurableActionStore::open(&path).is_ok());
+    let _ = std::fs::remove_file(path);
+}

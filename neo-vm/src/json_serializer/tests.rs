@@ -191,3 +191,44 @@ fn deserialize_from_json_allows_depth_10_primitive_rejects_depth_11() {
     let depth11 = serde_json::Value::Array(vec![depth10]);
     assert!(JsonSerializer::deserialize_from_json(&depth11, 10).is_err());
 }
+
+#[test]
+fn serialize_enforces_depth_1000_and_rejects_u2028_u2029_line_comments() {
+    let mut nested = StackItem::from_int(1);
+    for _ in 0..1000 {
+        nested = StackItem::from_array(vec![nested]);
+    }
+    assert!(JsonSerializer::serialize_to_byte_array(&nested, 131_070).is_ok());
+    let depth1001 = StackItem::from_array(vec![nested]);
+    assert!(JsonSerializer::serialize_to_byte_array(&depth1001, 131_070).is_err());
+
+    let mut deep_map = StackItem::from_int(1);
+    for _ in 0..1001 {
+        let m = crate::stack_item::Map::new(vec![(StackItem::from_byte_string(b"a"), deep_map)]);
+        deep_map = StackItem::Map(m);
+    }
+    assert!(JsonSerializer::serialize_to_byte_array(&deep_map, 131_070).is_err());
+
+    assert!(
+        JsonSerializer::deserialize_with_max_items_for_hardfork(
+            b"//\xe2\x80\xa8\n1",
+            10,
+            2048,
+            true,
+        )
+        .is_err()
+    );
+    assert!(
+        JsonSerializer::deserialize_with_max_items_for_hardfork(b"1//\xe2\x80\xa9", 10, 2048, true)
+            .is_err()
+    );
+    assert!(
+        JsonSerializer::deserialize_with_max_items_for_hardfork(
+            b"/*\xe2\x80\xa8*/1",
+            10,
+            2048,
+            true,
+        )
+        .is_ok()
+    );
+}

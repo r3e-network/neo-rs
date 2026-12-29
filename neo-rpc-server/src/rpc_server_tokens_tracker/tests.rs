@@ -916,6 +916,69 @@ fn check_metadata_timeout(by_offset: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn tracker_slow_asset_does_not_starve_gas_metadata() {
+    use crate::tokens_tracker::trackers::tracker_base::TEST_RPC_TIMEOUT;
+    let (server, store) = limited_balance_server();
+    let system = server.system();
+
+    let mut script = ScriptBuilder::new();
+    // decimals() returns 0 immediately; symbol() loops until per-asset timeout or gas limit.
+    script.emit_push_int(0);
+    script.emit_opcode(OpCode::RET);
+    let symbol = script.len() as i32;
+    script.emit_jump(OpCode::JMP, 0).unwrap();
+    let mut slow = token_with_metadata(script, symbol);
+    slow.hash = UInt160::from([0x01; 20]);
+    let mut chain = system.context().store_snapshot_cache();
+    stage_token_deployment(&BalanceContext::new(chain.data_cache()), &slow);
+    chain.try_commit().unwrap();
+
+    let user = UInt160::from([0x09; 20]);
+    for asset in [slow.hash, GasToken::contract_hash()] {
+        write_tracker_entry(
+            &store,
+            Nep17Tracker::rpc_prefixes().0,
+            &Nep17BalanceKey::new(user, asset),
+            &TokenBalance {
+                balance: BigInt::from(12345),
+                last_updated_block: 0,
+            },
+        );
+    }
+    system
+        .get_service::<TokensTrackerService>()
+        .unwrap()
+        .unwrap()
+        .commit_external_deltas_with_tip(Default::default(), 0, Some(system.genesis_block().hash()))
+        .unwrap();
+
+    let prev = TEST_RPC_TIMEOUT.replace(std::time::Duration::from_millis(100));
+    let single = RpcServerTokensTracker::get_nep17_balances(&server, &[json!(user.to_string())]);
+    let batch =
+        crate::exchange_api::get_batch_nep17_balances(&server, &[json!([user.to_string()])]);
+    TEST_RPC_TIMEOUT.set(prev);
+
+    let single = single.unwrap();
+    let single_balances = single["balance"].as_array().expect("balance array");
+    assert!(
+        single_balances
+            .iter()
+            .any(|b| b["symbol"] == "GAS" && b["amount"] == "12345"),
+        "GAS must survive slow asset before it: {single}"
+    );
+    let batch = batch.unwrap();
+    let batch_balances = batch["accounts"][0]["balance"]
+        .as_array()
+        .expect("batch balance array");
+    assert!(
+        batch_balances
+            .iter()
+            .any(|b| b["symbol"] == "GAS" && b["amount"] == "12345"),
+        "batch GAS must survive slow asset before it: {batch}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn tracker_consistency_rejects_balance_rows_ahead_of_the_checkpoint() {
     let (server, store) = limited_balance_server();
     let system = server.system();

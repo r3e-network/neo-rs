@@ -646,6 +646,7 @@ async fn mcp_chain_errors_keep_business_codes_and_bound_server_details() {
     assert_eq!(native["id"], 42);
 }
 
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn mcp_rpc_busy_is_not_an_invalid_argument_or_a_tracker_fallback() {
     let mut rpc = RpcServer::new(test_system(), RpcServerConfig::default());

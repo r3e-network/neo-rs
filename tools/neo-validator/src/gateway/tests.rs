@@ -528,3 +528,120 @@ async fn caught_up_transient_error_waits_and_resumed_quarantine_checks_identity(
     assert!(err.downcast_ref::<crate::RecordedIncidentError>().is_some());
     assert_eq!(gates.status().phase, ValidationPhase::CapabilityError);
 }
+
+#[tokio::test]
+async fn block_count_does_not_mark_upstream_available_before_checkpoint() {
+    use crate::audit::AuditLog;
+    use crate::executor::{BlockExecutor, ExecutionOutcome};
+    use crate::synchronizer::{LoopOutcome, Synchronizer};
+    use crate::upstream::{BlockEvidence, NodeRpc};
+    use async_trait::async_trait;
+    use neo_protocol::ProtocolSettings;
+    use neo_protocol::payloads::Block;
+
+    struct HalfDownNode {
+        kind: NodeKind,
+        fail_count: bool,
+        magic: u32,
+    }
+    #[async_trait]
+    impl NodeRpc for HalfDownNode {
+        fn kind(&self) -> NodeKind {
+            self.kind
+        }
+        async fn protocol_identity(&self) -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::json!({
+                "protocol": {
+                    "network": self.magic,
+                    "addressversion": 53,
+                    "maxtraceableblocks": 2102400,
+                    "standbycommittee": [],
+                    "committee": [],
+                    "validatorscount": 0,
+                    "seedlist": [],
+                    "msperblock": 15000,
+                    "maxvaliduntilblockincrement": 5760,
+                    "maxtransactionsperblock": 512,
+                    "memorypoolmaxtransactions": 50000,
+                    "initialgasdistribution": 5200000000000000u64,
+                    "hardforks": [
+                        {"name": "HF_Aspidochelone", "blockheight": 0},
+                        {"name": "HF_Basilisk", "blockheight": 0},
+                        {"name": "HF_Cockatrice", "blockheight": 0},
+                        {"name": "HF_Domovoi", "blockheight": 0},
+                        {"name": "HF_Echidna", "blockheight": 0},
+                        {"name": "HF_Faun", "blockheight": 0},
+                        {"name": "HF_Gorgon", "blockheight": 0},
+                        {"name": "HF_Huyao", "blockheight": 0}
+                    ]
+                }
+            }))
+        }
+        async fn block_count(&self) -> anyhow::Result<u32> {
+            if self.fail_count {
+                anyhow::bail!("neo_go unavailable");
+            }
+            Ok(1)
+        }
+        async fn block_evidence(&self, _height: u32) -> anyhow::Result<BlockEvidence> {
+            anyhow::bail!("unexpected evidence fetch")
+        }
+    }
+    struct Exec(VerifiedPoint);
+    impl BlockExecutor for Exec {
+        fn height(&self) -> anyhow::Result<Option<u32>> {
+            Ok(Some(self.0.height))
+        }
+        fn checkpoint(&self) -> anyhow::Result<Option<VerifiedPoint>> {
+            Ok(Some(self.0.clone()))
+        }
+        fn execute(&self, _block: Block) -> anyhow::Result<ExecutionOutcome> {
+            anyhow::bail!("unexpected execute")
+        }
+    }
+
+    let settings = ProtocolSettings::default();
+    let dir = tempfile::tempdir().unwrap();
+    let gate_path = dir.path().join("gate.json");
+    let point = VerifiedPoint {
+        height: 0,
+        block_hash: UInt256::zero(),
+        state_root: UInt256::zero(),
+    };
+    {
+        let initial = GateRegistry::open(&gate_path).unwrap();
+        initial.mark_verified(point.clone()).unwrap();
+    }
+    // Reopening from persisted Healthy leaves both upstreams unavailable until checkpointed.
+    let gates = GateRegistry::open(&gate_path).unwrap();
+    assert_eq!(gates.status().phase, ValidationPhase::Healthy);
+    assert!(!gates.status().neo_cli.available);
+    assert!(!gates.status().neo_go.available);
+
+    let audit = AuditLog::open(&dir.path().join("audit.jsonl")).unwrap();
+    let sync = Synchronizer::new(
+        Arc::new(HalfDownNode {
+            kind: NodeKind::NeoCli,
+            fail_count: false,
+            magic: settings.network,
+        }),
+        Arc::new(HalfDownNode {
+            kind: NodeKind::NeoGo,
+            fail_count: true,
+            magic: settings.network,
+        }),
+        Arc::new(Exec(point)),
+        gates.clone(),
+        audit,
+        settings,
+        Duration::from_millis(50),
+        10,
+    );
+    let out = sync.run_once().await.unwrap();
+    assert_eq!(out, LoopOutcome::Waiting);
+    assert!(
+        !gates.status().neo_cli.available,
+        "block_count success must not mark neo_cli available before checkpoint"
+    );
+    assert!(gates.proxy_permit(NodeKind::NeoCli).is_err());
+}

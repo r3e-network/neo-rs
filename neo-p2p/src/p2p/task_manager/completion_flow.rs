@@ -167,7 +167,7 @@ impl TaskManager {
         }
         let mut disconnect = None;
 
-        if let Some(block_payload) = block {
+        let evicted_dropped = if let Some(block_payload) = block {
             // Keep the fast-sync request pipeline full after each delivered block;
             // persistence may lag behind block download by many blocks.
             let index = block_payload.index();
@@ -217,8 +217,11 @@ impl TaskManager {
             }
             // Later blocks evicted to make room are no longer held by this
             // peer; release their heights so another peer can supply them.
-            Self::release_evicted_received(&entry.peer, &mut entry.session, self);
-        }
+            Self::release_evicted_received(&entry.peer, &mut entry.session, self)
+        } else {
+            Vec::new()
+        };
+        self.forget_unheld_hashes(&evicted_dropped);
 
         if supplied {
             // C# v3.11.2 `OnTaskCompleted` fully releases the global slots
@@ -395,6 +398,7 @@ impl TaskManager {
                     }
                 });
                 if let Some((peer, hash)) = repeat {
+                    self.forget_hash(&hash);
                     let _ = super::peer_commands::expect_repeat(&peer, hash);
                 }
             }

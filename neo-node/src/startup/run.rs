@@ -1265,6 +1265,46 @@ mod sentinel_decode_tests {
         assert!(verify_audit_log_file(&path).is_err());
     }
 
+    #[cfg(feature = "ai-diagnostics")]
+    #[tokio::test]
+    async fn verify_audit_log_file_handles_rotated_and_tampered_logs() {
+        use neo_probe::ai_agent::AuditLog;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rotated-audit.jsonl");
+        let opts = neo_probe::ai_agent::FileAuditLogOptions {
+            rotate_max_bytes: u64::MAX,
+            rotate_max_events: 3,
+            generations: 2,
+            memory_window: 50,
+        };
+        let log = neo_probe::ai_agent::FileAuditLog::open_with_options(&path, opts).expect("open");
+        for i in 0..8u64 {
+            log.append(neo_probe::ai_agent::AuditInput {
+                timestamp_unix_ms: i + 1,
+                kind: neo_probe::ai_agent::AuditEventKind::DetectionCompleted,
+                observed_height: 1,
+                evidence_refs: vec!["det".to_owned()],
+                evidence_hashes: vec!["aa".repeat(32)],
+                action: None,
+                target_hash: None,
+                rule_version: None,
+                outcome_code: format!("ev-{i}"),
+            })
+            .await
+            .expect("append");
+        }
+        drop(log);
+        let gen1 = dir.path().join("rotated-audit.jsonl.1");
+        assert!(gen1.exists());
+        assert!(verify_audit_log_file(&path).expect("verify rotated") >= 3);
+
+        let tampered = std::fs::read_to_string(&gen1)
+            .expect("read gen1")
+            .replace("ev-", "bad-");
+        std::fs::write(&gen1, tampered).expect("write tampered gen1");
+        assert!(verify_audit_log_file(&path).is_err());
+    }
+
     #[test]
     fn rebuild_mpt_for_store_builds_path_and_full_state_roots() {
         let make_store = || {

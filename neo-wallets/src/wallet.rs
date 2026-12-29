@@ -409,6 +409,10 @@ impl WalletManager {
                 } else {
                     new_wallet.create_account(key_pair.private_key())?;
                 }
+            } else if account.has_key() {
+                return Err(WalletError::AccountLocked);
+            } else if let Some(contract) = account.contract() {
+                new_wallet.create_account_with_contract(contract.clone(), None)?;
             } else {
                 new_wallet.create_account_watch_only(account.script_hash())?;
             }
@@ -462,5 +466,160 @@ mod tests {
         // not `Debug`, so match on the result instead of using `unwrap_err`.
         let result = manager.open_wallet("missing.json", "pw", &settings);
         assert!(matches!(result, Err(WalletError::Other(_))));
+    }
+
+    #[test]
+    fn migrate_wallet_fails_closed_on_locked_key_and_keeps_watch_contract() {
+        struct LockedFactory(Arc<dyn Wallet>);
+        impl WalletFactory for LockedFactory {
+            fn handle(&self, path: &str) -> bool {
+                path.ends_with(".old")
+            }
+            fn create_wallet(
+                &self,
+                _name: &str,
+                _path: &str,
+                _password: &str,
+                _settings: &Arc<ProtocolSettings>,
+            ) -> Result<Box<dyn Wallet>, String> {
+                Err("unused".into())
+            }
+            fn open_wallet(
+                &self,
+                _path: &str,
+                _password: &str,
+                _settings: &Arc<ProtocolSettings>,
+            ) -> Result<Box<dyn Wallet>, String> {
+                struct Wrapper(Arc<dyn Wallet>);
+                impl Wallet for Wrapper {
+                    fn name(&self) -> &str {
+                        self.0.name()
+                    }
+                    fn path(&self) -> Option<&str> {
+                        self.0.path()
+                    }
+                    fn version(&self) -> &Version {
+                        self.0.version()
+                    }
+                    fn contains(&self, script_hash: &UInt160) -> bool {
+                        self.0.contains(script_hash)
+                    }
+                    fn create_account(
+                        &self,
+                        private_key: &[u8],
+                    ) -> WalletResult<Arc<dyn WalletAccount>> {
+                        self.0.create_account(private_key)
+                    }
+                    fn create_account_with_contract(
+                        &self,
+                        contract: Contract,
+                        key: Option<KeyPair>,
+                    ) -> WalletResult<Arc<dyn WalletAccount>> {
+                        self.0.create_account_with_contract(contract, key)
+                    }
+                    fn create_account_watch_only(
+                        &self,
+                        script_hash: UInt160,
+                    ) -> WalletResult<Arc<dyn WalletAccount>> {
+                        self.0.create_account_watch_only(script_hash)
+                    }
+                    fn delete_account(&self, script_hash: &UInt160) -> WalletResult<bool> {
+                        self.0.delete_account(script_hash)
+                    }
+                    fn get_account(&self, script_hash: &UInt160) -> Option<Arc<dyn WalletAccount>> {
+                        self.0.get_account(script_hash)
+                    }
+                    fn get_accounts(&self) -> Vec<Arc<dyn WalletAccount>> {
+                        self.0.get_accounts()
+                    }
+                    fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
+                        self.0.get_default_account()
+                    }
+                    fn set_default_account(&self, script_hash: &UInt160) -> WalletResult<()> {
+                        self.0.set_default_account(script_hash)
+                    }
+                    fn import_wif(&self, wif: &str) -> WalletResult<Arc<dyn WalletAccount>> {
+                        self.0.import_wif(wif)
+                    }
+                    fn import_nep2(
+                        &self,
+                        nep2_key: &str,
+                        password: &str,
+                    ) -> WalletResult<Arc<dyn WalletAccount>> {
+                        self.0.import_nep2(nep2_key, password)
+                    }
+                    fn export(&self, path: &str, password: &str) -> WalletResult<()> {
+                        self.0.export(path, password)
+                    }
+                    fn change_password(&self, old: &str, new: &str) -> WalletResult<bool> {
+                        self.0.change_password(old, new)
+                    }
+                    fn sign(&self, data: &[u8], script_hash: &UInt160) -> WalletResult<Vec<u8>> {
+                        self.0.sign(data, script_hash)
+                    }
+                    fn unlock(&self, password: &str) -> WalletResult<bool> {
+                        self.0.unlock(password)
+                    }
+                    fn lock(&self) {
+                        self.0.lock();
+                    }
+                    fn verify_password(&self, password: &str) -> WalletResult<bool> {
+                        self.0.verify_password(password)
+                    }
+                    fn save(&self) -> WalletResult<()> {
+                        self.0.save()
+                    }
+                }
+                Ok(Box::new(Wrapper(self.0.clone())))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(ProtocolSettings::default_settings());
+        let old_path = dir.path().join("old.json");
+        let old: Arc<dyn Wallet> = Arc::from(
+            crate::nep6::Nep6WalletFactory
+                .create_wallet("old", old_path.to_str().unwrap(), "pw", &settings)
+                .unwrap(),
+        );
+        let key = KeyPair::generate().unwrap();
+        old.create_account(key.private_key()).unwrap();
+        old.lock();
+
+        let mut manager = WalletManager::new();
+        manager.register_factory(Box::new(LockedFactory(old)));
+        manager.register_factory(Box::new(crate::nep6::Nep6WalletFactory));
+        let out = dir.path().join("migrated.json");
+        let err = manager
+            .migrate_wallet("src.old", out.to_str().unwrap(), "pw", &settings)
+            .err()
+            .expect("locked keyed account must fail closed");
+        assert!(matches!(err, WalletError::AccountLocked), "got {err:?}");
+
+        // Keyless contract account preserves contract metadata when migrated.
+        let src_watch = dir.path().join("watch.json");
+        let dst_watch = dir.path().join("watch_out.json");
+        let src_wallet = crate::nep6::Nep6WalletFactory
+            .create_wallet("watch", src_watch.to_str().unwrap(), "pw", &settings)
+            .unwrap();
+        let pt = KeyPair::generate().unwrap().get_public_key_point().unwrap();
+        let contract = Contract::create_multi_sig_contract(1, &[pt]);
+        let expected_hash = contract.script_hash();
+        src_wallet
+            .create_account_with_contract(contract.clone(), None)
+            .unwrap();
+        src_wallet.save().unwrap();
+
+        let migrated = manager
+            .migrate_wallet(
+                src_watch.to_str().unwrap(),
+                dst_watch.to_str().unwrap(),
+                "pw",
+                &settings,
+            )
+            .unwrap();
+        let acct = migrated.get_account(&expected_hash).expect("watch account");
+        assert!(!acct.has_key());
+        assert_eq!(acct.contract().unwrap().script, contract.script);
     }
 }

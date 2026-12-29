@@ -3,6 +3,7 @@ impl PersistenceDataCache {
     /// Attempt to add an item to the cache, returning an error when read-only.
     pub fn try_add(&self, key: StorageKey, value: StorageItem) -> DataCacheResult {
         self.ensure_writable()?;
+        self.refresh_if_store_changed();
         let observed = self.current_access_observer().map(|obs| (obs, key.clone()));
         self.add_writable(key, value)?;
         if let Some((observer, key)) = observed {
@@ -14,6 +15,7 @@ impl PersistenceDataCache {
     /// Attempt to update an item in the cache, returning an error when read-only.
     pub fn try_update(&self, key: StorageKey, value: StorageItem) -> DataCacheResult {
         self.ensure_writable()?;
+        self.refresh_if_store_changed();
         let observed = self.current_access_observer().map(|obs| (obs, key.clone()));
         self.update_writable(key, value)?;
         if let Some((observer, key)) = observed {
@@ -25,6 +27,7 @@ impl PersistenceDataCache {
     /// Attempt to delete an item in the cache, returning an error when read-only.
     pub fn try_delete(&self, key: &StorageKey) -> DataCacheResult {
         self.ensure_writable()?;
+        self.refresh_if_store_changed();
         self.delete_writable(key);
         if let Some(observer) = self.current_access_observer() {
             observer.on_write(key);
@@ -185,6 +188,7 @@ impl PersistenceDataCache {
         entries: impl IntoIterator<Item = (StorageKey, Trackable)>,
         reserve_hint: usize,
     ) {
+        self.refresh_if_store_changed();
         if self.read_only || self.has_on_update.load(Ordering::Acquire) {
             for (key, trackable) in entries {
                 log_watched_storage_event(
@@ -401,6 +405,7 @@ impl PersistenceDataCache {
         if entries.is_empty() {
             return Ok(());
         }
+        self.refresh_if_store_changed();
 
         if let Some(ref cache) = self.hot_key_cache {
             for (key, _) in &entries {
@@ -482,6 +487,7 @@ impl PersistenceDataCache {
         if entries.is_empty() {
             return Ok(());
         }
+        self.refresh_if_store_changed();
         if self.has_on_update.load(Ordering::Acquire)
             || self.has_access_observer.load(Ordering::Acquire)
             || self.hot_key_cache.is_some()
@@ -525,6 +531,7 @@ impl PersistenceDataCache {
         if N == 0 {
             return Ok(());
         }
+        self.refresh_if_store_changed();
         if self.has_on_update.load(Ordering::Acquire) || self.hot_key_cache.is_some() {
             for (key, value, existed) in entries {
                 let item = StorageItem::from_bytes(value);
@@ -592,6 +599,7 @@ impl PersistenceDataCache {
         if self.read_only || self.has_on_update.load(Ordering::Acquire) {
             return false;
         }
+        self.refresh_if_store_changed();
         // Mirror `update_writable`: invalidate read-side caches before the
         // dictionary is mutated so no stale copy can serve the old bytes.
         if let Some(ref cache) = self.hot_key_cache {
@@ -921,6 +929,7 @@ impl PersistenceDataCache {
         if self.read_only {
             return Err(DataCacheError::ReadOnly);
         }
+        self.refresh_if_store_changed();
         if self.has_backing_store() || self.commit_parent.is_some() {
             return self.try_delete(key);
         }
@@ -979,6 +988,7 @@ impl PersistenceDataCache {
         if self.read_only {
             return Err(DataCacheError::ReadOnly);
         }
+        self.refresh_if_store_changed();
         if self.commit_parent.is_some() {
             return self.try_delete(&key);
         }

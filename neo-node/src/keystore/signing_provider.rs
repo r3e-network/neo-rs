@@ -1301,7 +1301,6 @@ impl neo_keystore::signing::RemoteAttestationVerifier for MultiPlatformRemoteAtt
         expected: &neo_keystore::signing::AttestationExpectations,
         now_unix_ms: i64,
     ) -> SignResult<neo_keystore::signing::VerifiedAttestation> {
-        use neo_keystore::signing::{CollateralStatus, TcbStatus, VerifiedAttestation};
         use neo_keystore::tee::providers::{
             AmdSevSnpChainVerifier, AmdSevSnpProvider, AwsNitroChainVerifier, AwsNitroProvider,
             IntelSgxDcapVerifier, IntelSgxProvider, IntelTdxDcapVerifier, IntelTdxProvider,
@@ -1387,55 +1386,110 @@ impl neo_keystore::signing::RemoteAttestationVerifier for MultiPlatformRemoteAtt
                 format!("remote hardware TEE attestation verification failed: {last_err}"),
             )
         })?;
-        if !measurement.security_tier.is_hardware()
-            || !measurement.crypto_chain_verified
-            || measurement.debug
-        {
-            return Err(SignError::new(
-                SignErrorCode::VerificationFailed,
-                "remote TEE evidence is not verified non-debug hardware",
-            ));
-        }
-
-        // 3. Report-data binding & identity pins.
         let binding = evidence.binding_digest()?;
-        if measurement.report_data.get(..32) != Some(binding.as_slice()) {
-            return Err(SignError::new(
-                SignErrorCode::VerificationFailed,
-                "remote TEE report_data does not bind session challenge and public key",
-            ));
-        }
-        if !expected.measurement.is_empty()
-            && measurement.primary_measurement != expected.measurement
-        {
-            return Err(SignError::new(
-                SignErrorCode::VerificationFailed,
-                "remote TEE code measurement mismatch",
-            ));
-        }
-        let svn = measurement.svn.unwrap_or(0) as u16;
-        if svn < expected.minimum_security_version {
-            return Err(SignError::new(
-                SignErrorCode::VerificationFailed,
-                format!(
-                    "remote TEE security version {svn} below required {}",
-                    expected.minimum_security_version
-                ),
-            ));
-        }
-
-        Ok(VerifiedAttestation {
-            report_data: binding,
-            measurement: measurement.primary_measurement,
-            signer_measurement: evidence.signer_measurement.clone(),
-            product_id: evidence.product_id,
-            security_version: svn,
-            debug: false,
-            tcb_status: TcbStatus::UpToDate,
-            collateral_status: CollateralStatus::Valid,
-            revoked: false,
-        })
+        verify_measurement_claims(&measurement, expected, binding)
     }
+}
+
+#[cfg(feature = "tee")]
+fn verify_measurement_claims(
+    measurement: &neo_keystore::tee::providers::TeeMeasurement,
+    expected: &neo_keystore::signing::AttestationExpectations,
+    binding: [u8; 32],
+) -> SignResult<neo_keystore::signing::VerifiedAttestation> {
+    use neo_keystore::signing::{
+        CollateralStatus, SignError, SignErrorCode, TcbStatus, VerifiedAttestation,
+    };
+    use neo_keystore::tee::providers::TeeBackend;
+
+    if !measurement.security_tier.is_hardware()
+        || !measurement.crypto_chain_verified
+        || measurement.debug
+    {
+        return Err(SignError::new(
+            SignErrorCode::VerificationFailed,
+            "remote TEE evidence is not verified non-debug hardware",
+        ));
+    }
+    if measurement.report_data.get(..32) != Some(binding.as_slice()) {
+        return Err(SignError::new(
+            SignErrorCode::VerificationFailed,
+            "remote TEE report_data does not bind session challenge and public key",
+        ));
+    }
+    if !expected.measurement.is_empty() && measurement.primary_measurement != expected.measurement {
+        return Err(SignError::new(
+            SignErrorCode::VerificationFailed,
+            "remote TEE code measurement mismatch",
+        ));
+    }
+    let signer_measurement = match measurement.backend {
+        TeeBackend::IntelSgx => measurement.secondary_measurements.get("mrsigner").cloned(),
+        TeeBackend::IntelTdx => measurement
+            .secondary_measurements
+            .get("mr_signer_seam")
+            .cloned(),
+        TeeBackend::AmdSevSnp => measurement
+            .secondary_measurements
+            .get("author_key_digest")
+            .cloned(),
+        _ => None,
+    };
+    if let Some(expected_signer) = expected.signer_measurement.as_ref()
+        && signer_measurement.as_ref() != Some(expected_signer)
+    {
+        return Err(SignError::new(
+            SignErrorCode::VerificationFailed,
+            "remote TEE signer measurement mismatch or unavailable",
+        ));
+    }
+    let product_id = match measurement.backend {
+        TeeBackend::IntelSgx => measurement
+            .platform_claims
+            .get("isv_prod_id")
+            .ok_or_else(|| {
+                SignError::new(
+                    SignErrorCode::VerificationFailed,
+                    "verified SGX measurement missing isv_prod_id",
+                )
+            })?
+            .parse::<u16>()
+            .map_err(|_| {
+                SignError::new(
+                    SignErrorCode::VerificationFailed,
+                    "verified SGX measurement has invalid isv_prod_id",
+                )
+            })?,
+        _ => 0,
+    };
+    if product_id != expected.product_id {
+        return Err(SignError::new(
+            SignErrorCode::VerificationFailed,
+            "remote TEE product_id mismatch",
+        ));
+    }
+    let svn = u16::try_from(measurement.svn.unwrap_or(0)).unwrap_or(u16::MAX);
+    if svn < expected.minimum_security_version {
+        return Err(SignError::new(
+            SignErrorCode::VerificationFailed,
+            format!(
+                "remote TEE security version {svn} below required {}",
+                expected.minimum_security_version
+            ),
+        ));
+    }
+
+    Ok(VerifiedAttestation {
+        report_data: binding,
+        measurement: measurement.primary_measurement.clone(),
+        signer_measurement: signer_measurement.unwrap_or_default(),
+        product_id,
+        security_version: svn,
+        debug: false,
+        tcb_status: TcbStatus::UpToDate,
+        collateral_status: CollateralStatus::Valid,
+        revoked: false,
+    })
 }
 
 #[cfg(feature = "tee")]

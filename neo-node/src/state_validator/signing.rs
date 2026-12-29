@@ -13,7 +13,7 @@ use neo_protocol::{
     get_sign_data_vec,
     payloads::{Witness, extensible::Extensible},
 };
-use neo_system::state_service::{StateRoot, StateRootSource};
+use neo_system::state_service::{StateRoot, commit_handlers::read_state_root_record};
 use neo_vm::ScriptBuilder;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,13 +38,14 @@ impl Signer {
             keys.contains(&self.key) && root_is_current(cache, height, root.index, &keys)?,
             TipChanged
         );
-        let persisted = self
-            .roots
-            .state_root_at(root.index)
+        let persisted = read_state_root_record(&snap, root.index)
+            .map_err(|e| anyhow::anyhow!(e))
+            .context("invalid persisted local state root")?
             .context("state root not persisted")?;
         ensure!(
             persisted.version == root.version
                 && persisted.index == root.index
+                && persisted.witness.is_none()
                 && persisted.root_hash == root.root_hash,
             "local state root changed"
         );

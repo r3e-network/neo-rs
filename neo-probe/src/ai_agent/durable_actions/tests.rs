@@ -371,3 +371,45 @@ fn interrupted_rotation_is_recovered_with_linking_checkpoint() {
     assert!(DurableActionLog::open_with_options(&path, options.clone()).is_ok());
     cleanup(&path, 2);
 }
+
+#[test]
+fn backward_timestamp_rejected_and_future_interrupted_recovers() {
+    let path = path("backward-ts");
+    let flight_id = OperationId::new("flight-op").unwrap();
+    let applied_id = OperationId::new("applied-op").unwrap();
+    let future_ts = unix_time_ms().saturating_add(600_000);
+    {
+        let log = DurableActionLog::open(&path).unwrap();
+        log.admit(binding(flight_id.as_str()), future_ts).unwrap();
+        assert_eq!(
+            log.transition(
+                &flight_id,
+                ActionTransition::PreAuditSucceeded,
+                future_ts - 1
+            ),
+            Err(DurableActionError::InvalidTimestamp)
+        );
+        log.transition(&flight_id, ActionTransition::PreAuditSucceeded, future_ts)
+            .unwrap();
+        log.transition(&flight_id, ActionTransition::EffectStarted, future_ts)
+            .unwrap();
+
+        log.admit(binding(applied_id.as_str()), future_ts).unwrap();
+        log.transition(&applied_id, ActionTransition::PreAuditSucceeded, future_ts)
+            .unwrap();
+        log.transition(&applied_id, ActionTransition::EffectStarted, future_ts)
+            .unwrap();
+        log.transition(&applied_id, ActionTransition::EffectCompleted, future_ts)
+            .unwrap();
+    }
+    let reopened = DurableActionLog::open(&path).unwrap();
+    let flight = reopened.query(&flight_id).unwrap().unwrap();
+    let applied = reopened.query(&applied_id).unwrap().unwrap();
+    assert_eq!(flight.state, DurableActionState::Uncertain);
+    assert!(flight.updated_at_unix_ms >= future_ts);
+    assert_eq!(applied.state, DurableActionState::ReconciliationRequired);
+    assert!(applied.updated_at_unix_ms >= future_ts);
+    drop(reopened);
+    assert!(DurableActionLog::open(&path).is_ok());
+    let _ = std::fs::remove_file(path);
+}

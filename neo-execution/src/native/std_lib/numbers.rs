@@ -19,18 +19,7 @@ impl StdLib {
             .map_err(|_| Error::native_contract("Invalid UTF-8 string"))?;
         let base = self.parse_optional_base(args, 1, "atoi")?;
         let value = match base {
-            10 => {
-                let s = string_data.as_str();
-                let digits = s
-                    .strip_prefix('+')
-                    .or_else(|| s.strip_prefix('-'))
-                    .unwrap_or(s);
-                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(Error::native_contract("Invalid number format"));
-                }
-                s.parse::<BigInt>()
-                    .map_err(|_| Error::native_contract("Invalid number format"))?
-            }
+            10 => self.parse_dec_dotnet(&string_data)?,
             16 => self.parse_hex_twos_complement(&string_data)?,
             _ => return Err(Error::native_contract(format!("Invalid base: {base}"))),
         };
@@ -60,5 +49,54 @@ impl StdLib {
         };
 
         Ok(encoded.into_bytes())
+    }
+}
+
+#[cfg(test)]
+mod atoi_tests {
+    use super::*;
+
+    #[test]
+    fn atoi_matches_dotnet10_trailing_nul() {
+        let std_lib = StdLib::new();
+        for (input, base, expected) in [
+            ("0\0", 10, 0i128),
+            ("-0\0", 10, 0),
+            ("123\0", 10, 123),
+            ("-42\0\0", 10, -42),
+            ("0f\0", 16, 15),
+            ("f\0", 16, -241),
+            ("ff\0", 16, -3841),
+            ("ff\0\0", 16, -65281),
+            ("f0000000\0", 16, -4_294_967_296),
+            ("ffffffff0\0", 16, -4_026_531_856),
+            ("8000000\0", 16, -4_160_749_568),
+        ] {
+            let parsed = match base {
+                10 => std_lib.parse_dec_dotnet(input).expect(input),
+                _ => std_lib.parse_hex_twos_complement(input).expect(input),
+            };
+            assert_eq!(
+                parsed,
+                BigInt::from(expected),
+                "input={input:?} base={base}"
+            );
+        }
+        for (input, base) in [
+            ("\0", 10),
+            ("-\0", 10),
+            ("\x001", 10),
+            ("1\x002", 10),
+            ("7fffffff\0", 16),
+            ("80000000\0", 16),
+            ("07fffffff\0", 16),
+            ("f\0\0\0\0\0\0\0\0", 16),
+        ] {
+            let res = match base {
+                10 => std_lib.parse_dec_dotnet(input),
+                _ => std_lib.parse_hex_twos_complement(input),
+            };
+            assert!(res.is_err(), "expected err for input={input:?} base={base}");
+        }
     }
 }

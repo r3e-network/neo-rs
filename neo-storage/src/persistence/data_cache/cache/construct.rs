@@ -929,6 +929,7 @@ impl PersistenceDataCache {
         if Arc::ptr_eq(&self.shared, &child.shared) {
             return;
         }
+        self.refresh_if_store_changed();
         let dict_non_empty = child.shared.dictionary_non_empty.load(Ordering::Acquire);
         let raw_mask = child.shared.bulk_raw_prefix_mask.load(Ordering::Acquire);
         let singleton_mask = child
@@ -1123,6 +1124,7 @@ impl PersistenceDataCache {
             self.merge_from_child(&children[0]);
             return;
         }
+        self.refresh_if_store_changed();
         if self.read_only || self.has_on_update.load(Ordering::Acquire) {
             for child in children {
                 self.merge_from_child(child);

@@ -768,7 +768,10 @@ pub(super) fn read_audit_tail(path: &str) -> JsonValue {
         if let Some(err) = parse_err {
             (json!(false), JsonValue::Null, json!(err))
         } else {
-            let check = if truncated {
+            let starts_with_checkpoint = parsed.first().is_some_and(|ev| {
+                ev.kind == neo_probe::ai_agent::AuditEventKind::RotationCheckpoint
+            });
+            let check = if truncated || starts_with_checkpoint {
                 neo_probe::ai_agent::verify_audit_tail_chain(&parsed)
             } else {
                 neo_probe::ai_agent::verify_audit_chain(&parsed)

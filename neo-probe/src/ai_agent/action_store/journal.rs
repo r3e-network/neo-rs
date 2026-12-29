@@ -100,7 +100,7 @@ impl ChainedRecord for JournalEntry {
 
 /// Appends `record` as the next journal entry and makes it the operation's state.
 pub(super) fn append(state: &mut StoreState, record: ActionRecord) -> Result<(), ActionStoreError> {
-    state.journal.rotate_if_full::<JournalEntry>()?;
+    let _ = state.journal.rotate_if_full::<JournalEntry>()?;
     let operation_id = record.binding.operation_id.clone();
     let mut entry = JournalEntry {
         schema_version: JournalEntry::SCHEMA_VERSION,

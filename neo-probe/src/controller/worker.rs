@@ -207,6 +207,15 @@ async fn mark_uncertain_async(action_log: &Arc<DurableActionStore>, operation_id
     let operation_id = operation_id.clone();
     let _ = tokio::task::spawn_blocking(move || mark_uncertain(&store, &operation_id)).await;
 }
+fn action_now(action_log: &DurableActionStore, operation_id: &OperationId) -> u64 {
+    let prev = action_log
+        .query(operation_id)
+        .ok()
+        .flatten()
+        .map_or(0, |record| record.updated_at_unix_ms);
+    unix_time_ms().max(prev)
+}
+
 fn begin_action(action_log: &DurableActionStore, job: &ProbeJob) -> Result<(), ()> {
     let binding_hash = job.binding_hash().map_err(|_| ())?;
     let binding = ActionBinding::new(
@@ -223,14 +232,14 @@ fn begin_action(action_log: &DurableActionStore, job: &ProbeJob) -> Result<(), (
         AdmitOutcome::Existing(_) => return Err(()),
     }
     action_log
-        .mark_running(&job.operation_id, unix_time_ms())
+        .mark_running(&job.operation_id, action_now(action_log, &job.operation_id))
         .map_err(|_| ())?;
     Ok(())
 }
 
 fn complete_action(action_log: &DurableActionStore, operation_id: &OperationId) -> Result<(), ()> {
     if action_log
-        .mark_completed(operation_id, unix_time_ms())
+        .mark_completed(operation_id, action_now(action_log, operation_id))
         .is_err()
     {
         mark_uncertain(action_log, operation_id);
@@ -240,7 +249,7 @@ fn complete_action(action_log: &DurableActionStore, operation_id: &OperationId) 
 }
 
 fn mark_uncertain(action_log: &DurableActionStore, operation_id: &OperationId) {
-    let _ = action_log.mark_uncertain(operation_id, unix_time_ms());
+    let _ = action_log.mark_uncertain(operation_id, action_now(action_log, operation_id));
 }
 
 fn oom_indicator(stderr: &[u8]) -> bool {

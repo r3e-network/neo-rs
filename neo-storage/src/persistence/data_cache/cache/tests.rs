@@ -1967,3 +1967,45 @@ fn delete_not_found_mirror_stays_noop() {
         );
     }
 }
+
+#[test]
+fn write_paths_refresh_when_backing_store_changes() {
+    use crate::persistence::{StoreCache, providers::MemoryStore, write_store::WriteStore};
+
+    let mut store = MemoryStore::new();
+    let k = StorageKey::new(7, b"k".to_vec());
+    store.put(k.to_array(), vec![1]).unwrap();
+    let backing: Arc<dyn Store> = Arc::new(store);
+    let mut cache = StoreCache::new_from_store(Arc::clone(&backing), false);
+
+    // Silent delete drop regression: delete -> commit -> external put -> delete -> commit.
+    cache.delete(k.clone());
+    cache.try_commit().unwrap();
+    let mut ext = StoreCache::new_from_store(Arc::clone(&backing), false);
+    ext.add(k.clone(), item(&[2]));
+    ext.try_commit().unwrap();
+    cache.delete(k.clone());
+    cache.try_commit().unwrap();
+    assert_eq!(backing.try_get(&k), None);
+
+    // False InvalidState regression: add -> commit -> external delete -> try_add.
+    cache.add(k.clone(), item(&[3]));
+    cache.try_commit().unwrap();
+    let mut ext2 = StoreCache::new_from_store(Arc::clone(&backing), false);
+    ext2.delete(k.clone());
+    ext2.try_commit().unwrap();
+    cache.data_cache().try_add(k.clone(), item(&[4])).unwrap();
+    cache.try_commit().unwrap();
+    assert_eq!(backing.try_get(&k).unwrap().to_value(), vec![4]);
+
+    // Stale in-place patch regression: external update before try_patch_value_in_place.
+    let mut ext3 = StoreCache::new_from_store(Arc::clone(&backing), false);
+    ext3.update(k.clone(), item(&[9]));
+    ext3.try_commit().unwrap();
+    let patched = cache.data_cache().try_patch_value_in_place(&k, |bytes| {
+        bytes[0] = 10;
+        true
+    });
+    assert!(!patched);
+    assert_eq!(backing.try_get(&k).unwrap().to_value(), vec![9]);
+}

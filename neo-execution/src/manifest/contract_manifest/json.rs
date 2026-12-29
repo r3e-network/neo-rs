@@ -269,10 +269,13 @@ fn parse_csharp_parameter_type(s: &str) -> Result<ContractParameterType> {
     let start_trimmed = s.trim_start();
     if let Some(first) = start_trimmed.as_bytes().first() {
         if first.is_ascii_digit() || *first == b'+' || *first == b'-' {
-            // .NET NumberStyles.AllowTrailingWhite only accepts ASCII whitespace.
-            let num = start_trimmed.trim_end_matches(|c: char| {
-                matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r')
-            });
+            // .NET NumberStyles.AllowTrailingWhite only accepts ASCII whitespace;
+            // System.Number integer parsing also permits trailing NUL characters.
+            let num = start_trimmed
+                .trim_end_matches('\0')
+                .trim_end_matches(|c: char| {
+                    matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r')
+                });
             let byte = if let Some(rest) = num.strip_prefix('-') {
                 if !rest.is_empty() && rest.bytes().all(|b| b == b'0') {
                     0u8
@@ -520,6 +523,10 @@ mod tests {
             ("\t17\r\n", ContractParameterType::Integer),
             ("\u{00A0}17 \t\r\n", ContractParameterType::Integer),
             ("\u{00A0}-0 ", ContractParameterType::Any),
+            ("17\0", ContractParameterType::Integer),
+            ("17 \t\0", ContractParameterType::Integer),
+            ("-0\0", ContractParameterType::Any),
+            ("+17\0", ContractParameterType::Integer),
             ("\u{00A0}Integer\u{00A0}", ContractParameterType::Integer),
             (
                 "Integer\u{00A0},\u{00A0}Boolean\u{00A0}",
@@ -552,6 +559,8 @@ mod tests {
             "-0\u{00A0}",
             "17\u{0085}",
             "17\u{2003}",
+            "17\0 ",
+            "Integer\0",
             "0x11",
             "256",
             "Any, 0",

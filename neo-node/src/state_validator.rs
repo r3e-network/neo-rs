@@ -22,7 +22,7 @@ use neo_protocol::payloads::extensible::Extensible;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::{
     NeoSystem,
-    state_service::{StateRootSource, StateServiceVerification, StoreStateRootSource},
+    state_service::{StateServiceVerification, commit_handlers::read_state_root_record},
 };
 use parking_lot::RwLock;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -146,7 +146,6 @@ struct Signer {
     control: Arc<StateVoter>,
     verifier: Arc<StateServiceVerification>,
     client: TrustedSignerClient,
-    roots: StoreStateRootSource,
     key: ECPoint,
     account: UInt160,
 }
@@ -176,7 +175,6 @@ pub(crate) fn start(
         control: Arc::clone(&control),
         verifier,
         client,
-        roots: StoreStateRootSource::new(system.store(), system.settings().clone()),
         key,
         account,
     };
@@ -242,7 +240,7 @@ impl Signer {
         let height = self.system.current_block_index();
         let store = self.system.state_store()?.context("state store offline")?;
         let (local, validated) = store.root_indices();
-        let (validators, me, eligible) = if synced && height != 0 {
+        let (validators, me, eligible, local_root) = if synced && height != 0 {
             let snap = self.system.try_read_snapshot()?;
             let cache = snap.data_cache();
             ensure!(
@@ -264,9 +262,15 @@ impl Signer {
                 }
                 _ => None,
             };
-            (validators, me, eligible)
+            let local_root = match (me, eligible) {
+                (Some(_), Some(index)) => read_state_root_record(&snap, index)
+                    .map_err(|e| anyhow::anyhow!(e))
+                    .context("invalid persisted local state root")?,
+                _ => None,
+            };
+            (validators, me, eligible, local_root)
         } else {
-            (Vec::new(), None, None)
+            (Vec::new(), None, None, None)
         };
         // Header delivery can briefly lead persistence on every block.
         // Pause in that gap, retaining only the bounded set of recent
@@ -279,10 +283,7 @@ impl Signer {
         });
         let now = Instant::now();
         if let (Some(i), Some(index)) = (me, eligible) {
-            let root = self
-                .roots
-                .state_root_at(index)
-                .context("missing persisted local state root")?;
+            let root = local_root.context("missing persisted local state root")?;
             ensure!(
                 root.index == index && root.witness.is_none() && root.version == 0,
                 "invalid persisted local state root"

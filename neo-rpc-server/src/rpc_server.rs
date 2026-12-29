@@ -575,7 +575,7 @@ impl RpcServer {
             self.settings.max_concurrent_connections.max(1),
         ));
         let address = SocketAddr::new(self.settings.bind_address, self.settings.port);
-        let routes = self.build_rpc_filter(handle.clone(), Arc::clone(&auth));
+        let routes = self.build_rpc_filter(handle.clone(), Arc::clone(&auth), tls_config.is_some());
         // R-9: admission limit, dynamic per-IP throttle, and Basic auth run on
         // the request head, ahead of the routes and therefore ahead of any body read or parse.
         let gate = Arc::new(
@@ -615,7 +615,12 @@ impl RpcServer {
         Ok(())
     }
 
-    fn build_rpc_filter(&self, handle: Weak<RwLock<Self>>, auth: Arc<Option<BasicAuth>>) -> Router {
+    fn build_rpc_filter(
+        &self,
+        handle: Weak<RwLock<Self>>,
+        auth: Arc<Option<BasicAuth>>,
+        tls_enabled: bool,
+    ) -> Router {
         let disabled_methods: Arc<HashSet<String>> = Arc::new(
             self.settings
                 .disabled_methods
@@ -661,6 +666,7 @@ impl RpcServer {
                 Arc::clone(subscription_mgr),
                 auth,
                 ws_limiter,
+                tls_enabled,
             );
             base_routes.merge(ws_route)
         } else {

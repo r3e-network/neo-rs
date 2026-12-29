@@ -278,6 +278,50 @@ test("LightClient.start overlapping calls cannot clobber newer chain", async () 
   assert.deepEqual(closed, [1]);
 });
 
+test("LightClient.close cancels in-flight start and restart close error frees new handle", async () => {
+  const closed = [];
+  let nextId = 1;
+  let resolveEntered;
+  let resolveHash;
+  const entered = new Promise((r) => { resolveEntered = r; });
+  let throwClose = false;
+  const client = new LightClient({
+    request(method, payload) {
+      if (method === "chain_close") {
+        closed.push(payload.chain);
+        if (throwClose && payload.chain === 2) throw new Error("close old boom");
+        return {};
+      }
+      return { chain: nextId++, index: 5, hash: "0xabc" };
+    },
+  }, {
+    async blockCount() { return 6; },
+    async header() { return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    blockHash() {
+      if (!resolveHash) {
+        resolveEntered();
+        return new Promise((r) => { resolveHash = r; });
+      }
+      return Promise.resolve("0xabc");
+    },
+  });
+  const pending = client.start(5);
+  await entered;
+  client.close();
+  resolveHash("0xabc");
+  await assert.rejects(() => pending, /superseded/);
+  assert.equal(client.started, false);
+  assert.deepEqual(closed, [1]);
+
+  // Restart where closing handle 2 throws must still close newly opened handle 3.
+  await client.start(5);
+  throwClose = true;
+  await assert.rejects(() => client.start(5), /close old boom/);
+  assert.equal(client.started, false);
+  assert.deepEqual(closed, [1, 2, 3]);
+});
+
 test("LightClient.sync attaches rejection handlers to queued header fetches", async () => {
   let rejectedHandlers = 0;
   const client = new LightClient({

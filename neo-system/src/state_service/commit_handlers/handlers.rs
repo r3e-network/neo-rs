@@ -16,6 +16,21 @@ fn capture_reverse_changes(
     reverse_changes
 }
 
+pub(super) fn capture_reverse_changes_from_current(
+    snapshot: &PersistenceDataCache,
+    changes: &[(Vec<u8>, Option<Vec<u8>>)],
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut reverse_changes = Vec::with_capacity(changes.len());
+    for (k, _) in changes {
+        let sk = StorageKey::from_bytes(k);
+        let prev_val = snapshot
+            .try_get_unobserved(&sk)
+            .map(|item| item.value_bytes().into_owned());
+        reverse_changes.push((k.clone(), prev_val));
+    }
+    reverse_changes
+}
+
 impl StateServiceCommitHandlers {
     /// Creates a new StateServiceCommitHandlers instance.
     ///
@@ -435,7 +450,7 @@ impl StateServiceCommitHandlers {
             changes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         }
         let reverse_changes = (start_height == end_height && self.async_needs_reverse_changes())
-            .then(|| capture_reverse_changes(cumulative_for_reverse, &changes));
+            .then(|| capture_reverse_changes_from_current(cumulative_for_reverse, &changes));
         let write_journal = self.async_journals_changesets.load(Ordering::Acquire)
             && !self.async_fast_sync_skip_journal.load(Ordering::Acquire);
         if write_journal {

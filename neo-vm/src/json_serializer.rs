@@ -97,7 +97,9 @@ impl JsonSerializer {
             Literal(&'static [u8]),
         }
 
+        const MAX_JSON_SERIALIZE_DEPTH: usize = 1000;
         let mut tasks = Vec::with_capacity(16);
+        let mut depth: usize = 0;
         tasks.push(WriteTask::Item(item.clone()));
         while let Some(task) = tasks.pop() {
             match task {
@@ -109,6 +111,7 @@ impl JsonSerializer {
                 }
                 WriteTask::Leave(identity) => {
                     seen.remove(&identity);
+                    depth = depth.saturating_sub(1);
                 }
                 WriteTask::Item(current) => match current {
                     StackItem::Null => out.extend_from_slice(b"null"),
@@ -143,11 +146,15 @@ impl JsonSerializer {
                         return Err("Cannot serialize InteropInterface to JSON".to_string());
                     }
                     StackItem::Array(array) => {
+                        if depth >= MAX_JSON_SERIALIZE_DEPTH {
+                            return Err("JSON nesting depth exceeds maximum of 1000".to_string());
+                        }
                         let identity = (array.id(), StackItemType::Array);
                         if !seen.insert(identity) {
                             return Err("Cyclic compound references cannot be serialized to JSON."
                                 .to_string());
                         }
+                        depth += 1;
                         out.push(b'[');
                         tasks.push(WriteTask::Leave(identity));
                         tasks.push(WriteTask::Literal(b"]"));
@@ -170,11 +177,15 @@ impl JsonSerializer {
                         }
                     }
                     StackItem::Struct(structure) => {
+                        if depth >= MAX_JSON_SERIALIZE_DEPTH {
+                            return Err("JSON nesting depth exceeds maximum of 1000".to_string());
+                        }
                         let identity = (structure.id(), StackItemType::Struct);
                         if !seen.insert(identity) {
                             return Err("Cyclic compound references cannot be serialized to JSON."
                                 .to_string());
                         }
+                        depth += 1;
                         out.push(b'[');
                         tasks.push(WriteTask::Leave(identity));
                         tasks.push(WriteTask::Literal(b"]"));
@@ -197,11 +208,15 @@ impl JsonSerializer {
                         }
                     }
                     StackItem::Map(map) => {
+                        if depth >= MAX_JSON_SERIALIZE_DEPTH {
+                            return Err("JSON nesting depth exceeds maximum of 1000".to_string());
+                        }
                         let identity = (map.id(), StackItemType::Map);
                         if !seen.insert(identity) {
                             return Err("Cyclic compound references cannot be serialized to JSON."
                                 .to_string());
                         }
+                        depth += 1;
                         out.push(b'{');
                         tasks.push(WriteTask::Leave(identity));
                         tasks.push(WriteTask::Literal(b"}"));

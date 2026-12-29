@@ -106,7 +106,7 @@ pub(super) fn append_snapshot(
     state: &mut DurableActionLogState,
     snapshot: DurableActionSnapshot,
 ) -> Result<(), DurableActionError> {
-    state.journal.rotate_if_full::<ActionJournalEntry>()?;
+    let _ = state.journal.rotate_if_full::<ActionJournalEntry>()?;
     let operation_id = snapshot.binding.operation_id.clone();
     let mut entry = ActionJournalEntry {
         schema_version: ActionJournalEntry::SCHEMA_VERSION,

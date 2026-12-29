@@ -69,6 +69,15 @@ impl JsonSerializer {
             } else if b == b'/' && i + 1 < input.len() && input[i + 1] == b'/' {
                 i += 2;
                 while i < input.len() && input[i] != b'\n' && input[i] != b'\r' {
+                    if input[i] == 0xE2
+                        && i + 2 < input.len()
+                        && input[i + 1] == 0x80
+                        && matches!(input[i + 2], 0xA8 | 0xA9)
+                    {
+                        return Err(
+                            "Invalid line or paragraph separator in JSON comment".to_string()
+                        );
+                    }
                     i += 1;
                 }
                 out.push(b' ');

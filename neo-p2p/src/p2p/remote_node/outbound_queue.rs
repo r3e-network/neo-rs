@@ -338,11 +338,16 @@ impl OutboundQueues {
         let lane_bytes = self
             .queued_bytes
             .saturating_sub(self.pending_batch.reservation_bytes);
-        let oversized_single_allowed =
-            estimated_bytes > max_queued_bytes && estimated_bytes <= max_single && lane_bytes == 0;
+        let flushes_pending_batch = !self.pending_batch.is_empty()
+            && (class.is_immediate() || !self.pending_batch.can_accept(message.wire_size()));
+        let effective_queued_bytes = if lane_bytes == 0 && flushes_pending_batch {
+            0
+        } else {
+            self.queued_bytes
+        };
         if estimated_bytes > max_single
-            || (!oversized_single_allowed
-                && self.queued_bytes.saturating_add(estimated_bytes) > max_queued_bytes)
+            || (effective_queued_bytes > 0
+                && effective_queued_bytes.saturating_add(estimated_bytes) > max_queued_bytes)
         {
             return Err(QueuePushError::MemoryLimit);
         }

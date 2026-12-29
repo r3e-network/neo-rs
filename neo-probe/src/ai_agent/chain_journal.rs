@@ -243,7 +243,8 @@ impl ChainJournal {
         if active_bytes == 0 && !files.is_empty() {
             // A rotation was interrupted between the rename and the checkpoint
             // write: re-create the active file with the linking checkpoint.
-            journal.rotation_checkpoint::<R>()?;
+            let checkpoint = journal.rotation_checkpoint::<R>()?;
+            replay(&checkpoint, history_pruned)?;
         }
         Ok(journal)
     }
@@ -259,25 +260,25 @@ impl ChainJournal {
     }
 
     /// Rotates the active file once it reached a rotation threshold.
-    pub(crate) fn rotate_if_full<R: ChainedRecord>(&mut self) -> Result<(), R::Error> {
+    /// Returns the written checkpoint record if one was appended.
+    pub(crate) fn rotate_if_full<R: ChainedRecord>(&mut self) -> Result<Option<R>, R::Error> {
         if self.needs_checkpoint {
-            self.rotation_checkpoint::<R>()?;
-            return Ok(());
+            return self.rotation_checkpoint::<R>().map(Some);
         }
         if self.file_entries > 0
             && (self.file_entries >= self.policy.max_entries
                 || self.file_bytes >= self.policy.max_bytes)
         {
-            self.rotate::<R>()?;
+            return self.rotate::<R>().map(Some);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Renames the active file to `<path>.1` and opens the fresh active file
     /// with the checkpoint linking it to the retained tail.
-    pub(crate) fn rotate<R: ChainedRecord>(&mut self) -> Result<(), R::Error> {
+    pub(crate) fn rotate<R: ChainedRecord>(&mut self) -> Result<R, R::Error> {
         self.shift_generations::<R::Error>()?;
-        self.rotation_checkpoint::<R>().map(|_| ())
+        self.rotation_checkpoint::<R>()
     }
 
     /// Appends the checkpoint that links the active file to the retained tail.
@@ -405,6 +406,49 @@ fn verify_record<R: ChainedRecord>(
 
 /// Maximum size read from a single chained journal file (64 MiB).
 const MAX_CHAIN_JOURNAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Verifies every retained generation and the active file read-only without
+/// repairing or creating files. Returns the total number of verified records.
+pub(crate) fn verify_files<R: ChainedRecord>(path: &Path) -> Result<usize, R::Error> {
+    let mut files: Vec<PathBuf> = discover_generations(path).into_iter().rev().collect();
+    if path.exists() {
+        let len = std::fs::metadata(path)
+            .map_err(|_| R::Error::unavailable())?
+            .len();
+        if len > 0 {
+            files.push(path.to_path_buf());
+        }
+    }
+    if files.is_empty() {
+        if !path.exists() {
+            return Err(R::Error::unavailable());
+        }
+        return Ok(0);
+    }
+    let mut tail_hash = GENESIS_HASH.to_owned();
+    let mut total_entries = 0u64;
+    let mut count = 0usize;
+    for (index, file_path) in files.iter().enumerate() {
+        let records = read_records::<R>(file_path)?;
+        if records.is_empty() {
+            return Err(R::Error::broken(total_entries));
+        }
+        let first_retained = index == 0;
+        for (position, record) in records.iter().enumerate() {
+            verify_record(
+                record,
+                position == 0,
+                first_retained,
+                &tail_hash,
+                total_entries,
+            )?;
+            tail_hash = record.hash().to_owned();
+            total_entries = record.sequence() + 1;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
 
 /// Reads the JSONL records of a single journal file (empty when it does not exist).
 pub(crate) fn read_records<R: ChainedRecord>(path: &Path) -> Result<Vec<R>, R::Error> {

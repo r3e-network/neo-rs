@@ -103,13 +103,21 @@ impl AiAgentRuntime {
             .is_err()
         {
             if let (Some(store), Some(operation_id)) = (&self.inner.action_store, &operation_id) {
-                let _ = store.reject(operation_id, "pre_audit_failed", unix_time_ms());
+                let _ = store.reject(
+                    operation_id,
+                    "pre_audit_failed",
+                    action_now(store, operation_id),
+                );
             }
             return ActionResult::Failed;
         }
         if let Err(decision) = self.revalidate_action_context(&validated_request, &records) {
             if let (Some(store), Some(operation_id)) = (&self.inner.action_store, &operation_id) {
-                let _ = store.reject(operation_id, "effect_rejected", unix_time_ms());
+                let _ = store.reject(
+                    operation_id,
+                    "effect_rejected",
+                    action_now(store, operation_id),
+                );
             }
             if self
                 .audit_action(&validated_request, &records, decision_code(decision), false)
@@ -121,7 +129,9 @@ impl AiAgentRuntime {
             return ActionResult::Rejected(decision);
         }
         if let (Some(store), Some(operation_id)) = (&self.inner.action_store, &operation_id)
-            && store.mark_running(operation_id, unix_time_ms()).is_err()
+            && store
+                .mark_running(operation_id, action_now(store, operation_id))
+                .is_err()
         {
             return ActionResult::Failed;
         }
@@ -170,19 +180,21 @@ impl AiAgentRuntime {
             .is_err()
         {
             if let (Some(store), Some(operation_id)) = (&self.inner.action_store, &operation_id) {
+                let ts = action_now(store, operation_id);
                 if effect_applied {
-                    let _ = store.mark_reconciliation_required(operation_id, unix_time_ms());
+                    let _ = store.mark_reconciliation_required(operation_id, ts);
                 } else {
-                    let _ = store.reject(operation_id, "effect_rejected", unix_time_ms());
+                    let _ = store.reject(operation_id, "effect_rejected", ts);
                 }
             }
             return ActionResult::Failed;
         }
         if let (Some(store), Some(operation_id)) = (&self.inner.action_store, &operation_id) {
+            let ts = action_now(store, operation_id);
             let persisted = if effect_applied {
-                store.mark_completed(operation_id, unix_time_ms())
+                store.mark_completed(operation_id, ts)
             } else {
-                store.reject(operation_id, "effect_rejected", unix_time_ms())
+                store.reject(operation_id, "effect_rejected", ts)
             };
             if persisted.is_err() {
                 return ActionResult::Failed;
@@ -439,4 +451,13 @@ impl AiAgentRuntime {
         self.inner.host.mempool.release(&transaction_hash);
         ActionResult::Executed
     }
+}
+
+fn action_now(store: &DurableActionStore, operation_id: &OperationId) -> u64 {
+    let prev = store
+        .query(operation_id)
+        .ok()
+        .flatten()
+        .map_or(0, |record| record.updated_at_unix_ms);
+    unix_time_ms().max(prev)
 }

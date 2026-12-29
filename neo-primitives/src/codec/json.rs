@@ -171,6 +171,15 @@ fn strip_json_comments(bytes: &[u8]) -> Result<Cow<'_, [u8]>, JsonError> {
             if bytes[i + 1] == b'/' {
                 i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    if bytes[i] == 0xE2
+                        && i + 2 < bytes.len()
+                        && bytes[i + 1] == 0x80
+                        && matches!(bytes[i + 2], 0xA8 | 0xA9)
+                    {
+                        return Err(JsonError::Format(
+                            "Invalid line or paragraph separator in JSON comment".to_string(),
+                        ));
+                    }
                     i += 1;
                 }
                 out.push(b' ');
@@ -858,5 +867,13 @@ mod tests {
             write_csharp_json_number(&mut out, input).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), expected, "input={input}");
         }
+    }
+
+    #[test]
+    fn line_comment_rejects_u2028_u2029_block_comment_allows() {
+        assert!(parse_strict_bytes(b"//\xe2\x80\xa8\n1", 16, ParseLimits::default()).is_err());
+        assert!(parse_strict_bytes(b"1//\xe2\x80\xa9", 16, ParseLimits::default()).is_err());
+        assert!(parse_strict_bytes(b"/*\xe2\x80\xa8*/1", 16, ParseLimits::default()).is_ok());
+        assert!(parse_strict_bytes(b"/*\xe2\x80\xa9*/1", 16, ParseLimits::default()).is_ok());
     }
 }

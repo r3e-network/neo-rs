@@ -630,6 +630,9 @@ impl DurableActionLog {
             .cloned()
             .ok_or(DurableActionError::NotFound)?;
         let (next, outcome_code) = decide(snapshot.state)?;
+        if now_unix_ms < snapshot.updated_at_unix_ms {
+            return Err(DurableActionError::InvalidTimestamp);
+        }
         snapshot.state = next;
         snapshot.updated_at_unix_ms = now_unix_ms;
         outcome_code.clone_into(&mut snapshot.outcome_code);
@@ -646,20 +649,26 @@ impl DurableActionLog {
                 .operations
                 .iter()
                 .filter_map(|(id, snapshot)| match snapshot.state {
-                    DurableActionState::EffectInFlight => {
-                        Some((id.clone(), DurableActionState::Uncertain, "completion_lost"))
-                    }
+                    DurableActionState::EffectInFlight => Some((
+                        id.clone(),
+                        DurableActionState::Uncertain,
+                        "completion_lost",
+                        snapshot.updated_at_unix_ms,
+                    )),
                     DurableActionState::EffectApplied => Some((
                         id.clone(),
                         DurableActionState::ReconciliationRequired,
                         INTERRUPTED_POST_AUDIT_OUTCOME,
+                        snapshot.updated_at_unix_ms,
                     )),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
-        for (operation_id, next, outcome_code) in interrupted {
-            self.advance(&operation_id, unix_time_ms(), |_| Ok((next, outcome_code)))?;
+        for (operation_id, next, outcome_code, prev_ts) in interrupted {
+            self.advance(&operation_id, unix_time_ms().max(prev_ts), |_| {
+                Ok((next, outcome_code))
+            })?;
         }
         Ok(())
     }

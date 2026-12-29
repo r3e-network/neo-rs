@@ -597,6 +597,38 @@ impl NeoSystem {
             .and_then(|_| context.state_store_typed().ok().flatten());
         let state_handlers = self.state_commit_handlers();
         let state_store = context.state_store().ok().flatten();
+        if state_handlers
+            .as_ref()
+            .is_some_and(|h| h.needs_sync_root_on_commit(Some(context.as_ref())))
+        {
+            for item in &items {
+                if let NcspBatchItem::EmptySpan {
+                    start_height,
+                    count,
+                    ..
+                } = item
+                {
+                    return Err(format!(
+                        "cannot fold empty span {start_height}..={} while synchronous state-root callbacks are active",
+                        start_height + count.saturating_sub(1)
+                    ));
+                }
+            }
+            let mut total = 0usize;
+            for item in items {
+                let NcspBatchItem::Block(block) = item else {
+                    unreachable!("empty spans rejected above");
+                };
+                self.persist_block_internal(
+                    Arc::unwrap_or_clone(block),
+                    false,
+                    execution_mode,
+                    true,
+                )?;
+                total += 1;
+            }
+            return Ok(total);
+        }
         let effective_fold_mpt = fold_batch_mpt
             && sole_state_handlers
                 .as_ref()
