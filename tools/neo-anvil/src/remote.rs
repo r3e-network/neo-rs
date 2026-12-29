@@ -281,7 +281,7 @@ impl RemoteForkSource {
         Self::parse_and_store_state_root(&self.state, height, &payload)
     }
 
-    async fn ensure_pinned_state_root_async(&self) -> Result<Option<String>> {
+    pub(super) async fn ensure_pinned_state_root_async(&self) -> Result<Option<String>> {
         let Some(height) = self.pinned_block else {
             return Ok(None);
         };
@@ -574,14 +574,7 @@ impl RemoteForkSource {
         } else {
             self.call_blocking("getstorage", serde_json::json!([contract, key_b64]))?
         };
-        let fetched = if payload.get("error").is_some() {
-            None
-        } else {
-            payload
-                .get("result")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        };
+        let fetched = parse_storage_rpc_result(&payload)?;
         self.state.lock().insert_cached(cache_key, fetched.clone());
         Ok(fetched)
     }
@@ -611,17 +604,31 @@ impl RemoteForkSource {
             self.call_async("getstorage", serde_json::json!([contract, key_b64]))
                 .await?
         };
-        let fetched = if payload.get("error").is_some() {
-            None
-        } else {
-            payload
-                .get("result")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        };
+        let fetched = parse_storage_rpc_result(&payload)?;
         self.state.lock().insert_cached(cache_key, fetched.clone());
         Ok(fetched)
     }
+}
+
+pub(super) fn parse_storage_rpc_result(payload: &serde_json::Value) -> Result<Option<String>> {
+    if let Some(err) = payload.get("error").filter(|v| !v.is_null()) {
+        let code = err.get("code").and_then(serde_json::Value::as_i64);
+        let is_absent = matches!(code, Some(-104 | -103 | -100))
+            || (code == Some(-32602)
+                && ["message", "data"].iter().any(|field| {
+                    err.get(*field)
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("unknown"))
+                }));
+        if is_absent {
+            return Ok(None);
+        }
+        bail!("upstream storage RPC error: {err}");
+    }
+    Ok(payload
+        .get("result")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string))
 }
 
 pub(super) async fn call_upstream_jsonrpc(

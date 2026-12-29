@@ -10,7 +10,6 @@ working directory, the user's home, or /data). Legitimate invocations are
 unaffected.
 """
 
-import gzip
 import hashlib
 import json
 import os
@@ -45,7 +44,25 @@ def rpc_endpoint_label(url):
     return urlunsplit((parsed.scheme, host, parsed.path, query, ""))
 
 
-def decode_rpc_reply(raw):
+def _decompress_gzip_bounded(raw, max_bytes):
+    out = bytearray()
+    data = raw
+    while data:
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        remaining = max_bytes + 1 - len(out)
+        if remaining <= 0:
+            raise ValueError("decompressed response exceeds limit")
+        out.extend(dec.decompress(data, remaining))
+        if len(out) > max_bytes or dec.unconsumed_tail:
+            raise ValueError("decompressed response exceeds limit")
+        out.extend(dec.flush())
+        if len(out) > max_bytes or not dec.eof:
+            raise ValueError("truncated or invalid gzip stream")
+        data = dec.unused_data
+    return bytes(out)
+
+
+def decode_rpc_reply(raw, max_bytes=256 * 1024 * 1024):
     """Read the unambiguous result of one JSON-RPC request with numeric id 1."""
     def unique_fields(pairs):
         item = dict(pairs)
@@ -55,7 +72,7 @@ def decode_rpc_reply(raw):
 
     try:
         if raw.startswith(b"\x1f\x8b"):
-            raw = gzip.decompress(raw)
+            raw = _decompress_gzip_bounded(raw, max_bytes)
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     except (ValueError, OSError, EOFError, zlib.error):
         return None, "invalid JSON-RPC response"

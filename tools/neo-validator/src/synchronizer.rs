@@ -283,19 +283,53 @@ impl Synchronizer {
         {
             return Ok(LoopOutcome::Waiting);
         }
-        let cli_count = match self.neo_cli.block_count().await {
-            Ok(count) => count,
-            Err(error) => {
+        let (cli_count_res, go_count_res) =
+            tokio::join!(self.neo_cli.block_count(), self.neo_go.block_count());
+        let mut cap_error = None;
+        let cli_count = match cli_count_res {
+            Ok(count) => Some(count),
+            Err(error) if is_transport_error(&error) => {
                 self.unavailable(NodeKind::NeoCli, &error);
-                return Ok(LoopOutcome::Waiting);
+                None
+            }
+            Err(error) => {
+                cap_error = Some(format!("neo_cli block_count failed: {error}"));
+                None
             }
         };
-        let go_count = match self.neo_go.block_count().await {
-            Ok(count) => count,
-            Err(error) => {
+        let go_count = match go_count_res {
+            Ok(count) => Some(count),
+            Err(error) if is_transport_error(&error) => {
                 self.unavailable(NodeKind::NeoGo, &error);
+                None
+            }
+            Err(error) => {
+                cap_error.get_or_insert_with(|| format!("neo_go block_count failed: {error}"));
+                None
+            }
+        };
+        if let Some(detail) = cap_error {
+            self.fail(
+                ValidationPhase::CapabilityError,
+                local_height.unwrap_or(0),
+                "block_count_unavailable",
+                detail,
+            )?;
+            unreachable!()
+        }
+        let (cli_count, go_count) = match (cli_count, go_count) {
+            (Some(cli), Some(go)) => (cli, go),
+            (Some(count), None) => {
+                self.verify_surviving_upstream(NodeKind::NeoCli, count)
+                    .await?;
                 return Ok(LoopOutcome::Waiting);
             }
+            (None, Some(count)) => {
+                self.verify_surviving_upstream(NodeKind::NeoGo, count)
+                    .await?;
+                return Ok(LoopOutcome::Waiting);
+            }
+            (None, None) => return Ok(LoopOutcome::Waiting),
         };
         if cli_count == 0 || go_count == 0 {
             self.fail(
@@ -345,26 +379,52 @@ impl Synchronizer {
     }
 
     async fn verify_height(&self, height: u32) -> Result<bool> {
-        let (cli, go) = match self.fetch_pair(height).await {
-            Ok(pair) => pair,
+        // Evidence acquisition is independent, but comparison and local execution
+        // remain strictly ordered by height.
+        let (cli_res, go_res) = tokio::join!(
+            self.neo_cli.block_evidence(height),
+            self.neo_go.block_evidence(height)
+        );
+        let mut cap_error = None;
+        let mut had_transport_error = false;
+        let cli = match cli_res {
+            Ok(ev) => Some(ev),
             Err(error) if is_transport_error(&error) => {
-                let kind = if format!("{error:#}").contains("neo_go") {
-                    NodeKind::NeoGo
-                } else {
-                    NodeKind::NeoCli
-                };
-                self.unavailable(kind, &error);
-                return Ok(false);
+                self.unavailable(NodeKind::NeoCli, &error);
+                had_transport_error = true;
+                None
             }
             Err(error) => {
-                self.fail(
-                    ValidationPhase::CapabilityError,
-                    height,
-                    "evidence_unavailable",
-                    error.to_string(),
-                )?;
-                unreachable!()
+                cap_error = Some(format!("neo_cli evidence fetch failed: {error}"));
+                None
             }
+        };
+        let go = match go_res {
+            Ok(ev) => Some(ev),
+            Err(error) if is_transport_error(&error) => {
+                self.unavailable(NodeKind::NeoGo, &error);
+                had_transport_error = true;
+                None
+            }
+            Err(error) => {
+                cap_error.get_or_insert_with(|| format!("neo_go evidence fetch failed: {error}"));
+                None
+            }
+        };
+        if let Some(detail) = cap_error {
+            self.fail(
+                ValidationPhase::CapabilityError,
+                height,
+                "evidence_unavailable",
+                detail,
+            )?;
+            unreachable!()
+        }
+        if had_transport_error {
+            return Ok(false);
+        }
+        let (Some(cli), Some(go)) = (cli, go) else {
+            return Ok(false);
         };
         let (block, remote_root, remote_receipts) = match compare_remote(height, &cli, &go) {
             Ok(value) => value,
@@ -541,8 +601,6 @@ impl Synchronizer {
     }
 
     async fn fetch_pair(&self, height: u32) -> Result<(BlockEvidence, BlockEvidence)> {
-        // Evidence acquisition is independent, but comparison and local execution
-        // remain strictly ordered by height.
         let (cli, go) = tokio::join!(
             self.neo_cli.block_evidence(height),
             self.neo_go.block_evidence(height)
@@ -550,6 +608,66 @@ impl Synchronizer {
         let cli = cli.context("neo_cli evidence fetch failed")?;
         let go = go.context("neo_go evidence fetch failed")?;
         Ok((cli, go))
+    }
+
+    async fn verify_surviving_upstream(&self, kind: NodeKind, count: u32) -> Result<()> {
+        if count == 0 {
+            self.fail(
+                ValidationPhase::CapabilityError,
+                0,
+                "empty_upstream",
+                "an upstream returned block count zero",
+            )?;
+        }
+        let Some(point) = self.executor.checkpoint()? else {
+            return Ok(());
+        };
+        if point.height > count - 1 {
+            self.fail(
+                ValidationPhase::Mismatch,
+                point.height,
+                "local_height_above_upstream_tip",
+                "validator storage is ahead of surviving upstream",
+            )?;
+        }
+        let (label, client) = match kind {
+            NodeKind::NeoCli => ("neo_cli", &self.neo_cli),
+            NodeKind::NeoGo => ("neo_go", &self.neo_go),
+        };
+        match client.block_evidence(point.height).await {
+            Ok(ev) => {
+                if ev.block_hash != point.block_hash {
+                    self.fail(
+                        ValidationPhase::Mismatch,
+                        point.height,
+                        "tip_block_mismatch",
+                        format!("{label} caught-up block hash differs from verified checkpoint"),
+                    )?;
+                }
+                if ev.state_root != point.state_root {
+                    self.fail(
+                        ValidationPhase::Mismatch,
+                        point.height,
+                        "tip_state_root_mismatch",
+                        format!("{label} caught-up state root differs from verified checkpoint"),
+                    )?;
+                }
+                Ok(())
+            }
+            Err(error) if is_transport_error(&error) => {
+                self.unavailable(kind, &error);
+                Ok(())
+            }
+            Err(error) => {
+                self.fail(
+                    ValidationPhase::CapabilityError,
+                    point.height,
+                    "tip_evidence_unavailable",
+                    format!("{label} evidence fetch failed: {error}"),
+                )?;
+                unreachable!()
+            }
+        }
     }
 
     fn unavailable(&self, kind: NodeKind, error: &anyhow::Error) {

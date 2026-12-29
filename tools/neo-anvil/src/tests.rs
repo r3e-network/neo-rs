@@ -167,6 +167,7 @@ async fn fork_sandbox_lazily_fetches_and_caches_remote_storage() {
     let mut sandbox = ForkSandbox::new_in_memory(ProtocolSettings::testnet()).expect("sandbox");
     sandbox
         .attach_remote_fork(format!("http://{addr}/"), Some(1234))
+        .await
         .expect("attach remote fork");
     let first = sandbox
         .dispatch_dev_rpc(
@@ -228,6 +229,7 @@ async fn fork_sandbox_lazily_fetches_and_caches_remote_storage() {
     });
     sandbox
         .attach_remote_fork(format!("http://{lazy_addr}/"), Some(99))
+        .await
         .expect("re-attach");
     sandbox
         .register_remote_contract_id(7, "0x1111111111111111111111111111111111111111".to_string());
@@ -406,6 +408,7 @@ async fn fork_sandbox_auto_hydrates_remote_contract_and_reads_pinned_slot_in_con
     let mut sandbox = ForkSandbox::new_in_memory(ProtocolSettings::testnet()).expect("sandbox");
     sandbox
         .attach_remote_fork(format!("http://{addr}/"), Some(55))
+        .await
         .expect("attach");
 
     // Call remote contract `getVal()` WITHOUT manually registering its id or NEF!
@@ -552,6 +555,7 @@ async fn fork_sandbox_hydrates_native_contracts_and_merges_paginated_findstates(
     let mut sandbox = ForkSandbox::new_in_memory(ProtocolSettings::testnet()).expect("sandbox");
     sandbox
         .attach_remote_fork(format!("http://{addr}/"), Some(200))
+        .await
         .expect("attach");
 
     // Verify stateful native contract IDs are pre-populated automatically while
@@ -826,6 +830,7 @@ async fn fork_sandbox_respects_tombstones_getstorage_overrides_and_runtime_time(
 
     sandbox
         .attach_remote_fork(format!("http://{addr}/"), None)
+        .await
         .expect("attach");
     sandbox
         .register_remote_contract_id(77, "0x3333333333333333333333333333333333333333".to_string());
@@ -1002,6 +1007,7 @@ async fn fork_sandbox_rejects_oversized_storage_inputs_and_bad_upstream_response
     });
     sandbox
         .attach_remote_fork(format!("http://{addr}/"), None)
+        .await
         .expect("attach 502 upstream");
     let err = sandbox
         .dispatch_dev_rpc(
@@ -1052,6 +1058,7 @@ async fn fork_sandbox_rejects_oversized_storage_inputs_and_bad_upstream_response
     });
     sandbox
         .attach_remote_fork(format!("http://{addr_big}/"), None)
+        .await
         .expect("attach big upstream");
     let err_big = sandbox
         .dispatch_dev_rpc(
@@ -1183,6 +1190,7 @@ async fn attach_clears_genesis_native_and_rejects_bad_contract_state() {
 
     sandbox
         .attach_remote_fork(format!("http://{addr}/"), None)
+        .await
         .expect("attach");
     let still_has_gas = sandbox
         .local
@@ -1341,6 +1349,7 @@ async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
     let mut pinned = ForkSandbox::new_in_memory(ProtocolSettings::default()).expect("sandbox");
     pinned
         .attach_remote_fork(format!("http://{addr}/"), Some(5))
+        .await
         .expect("attach");
     let r_id = pinned
         .dispatch_dev_rpc(
@@ -1390,6 +1399,7 @@ async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
     let mut unpinned = ForkSandbox::new_in_memory(ProtocolSettings::default()).expect("sandbox");
     unpinned
         .attach_remote_fork("http://127.0.0.1:9/".to_string(), None)
+        .await
         .expect("attach");
     let override_val = neo_cryptography::Base64::encode([0x99u8]);
     unpinned
@@ -1445,4 +1455,67 @@ async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
         .shutdown()
         .await
         .expect("shutdown unpinned");
+}
+
+#[tokio::test]
+async fn pinned_attach_failure_preserves_native_storage() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let _ = read_http_req(&mut sock).await;
+        let body =
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.expect("write");
+    });
+
+    let mut sandbox = ForkSandbox::new_in_memory(ProtocolSettings::default()).expect("sandbox");
+    let err = sandbox
+        .attach_remote_fork(format!("http://{addr}/"), Some(5))
+        .await
+        .expect_err("missing getstateroot must fail attach");
+    assert!(err.to_string().contains("getstateroot") || err.to_string().contains("method"));
+    assert!(sandbox.remote.read().is_none());
+    srv.await.expect("join srv");
+    sandbox.system().clone().shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn parse_storage_rpc_result_classifies_errors() {
+    assert_eq!(
+        remote::parse_storage_rpc_result(&serde_json::json!({"error": null, "result": "AQ=="}))
+            .unwrap(),
+        Some("AQ==".to_string())
+    );
+    assert_eq!(
+        remote::parse_storage_rpc_result(&serde_json::json!({"error": {"code": -104}})).unwrap(),
+        None
+    );
+    assert_eq!(
+        remote::parse_storage_rpc_result(
+            &serde_json::json!({"error": {"code": -32602, "message": "Unknown storage key"}})
+        )
+        .unwrap(),
+        None
+    );
+    assert!(
+        remote::parse_storage_rpc_result(
+            &serde_json::json!({"error": {"code": -32603, "message": "internal error"}})
+        )
+        .is_err()
+    );
+    assert!(
+        remote::parse_storage_rpc_result(
+            &serde_json::json!({"error": {"code": -32601, "message": "method not found"}})
+        )
+        .is_err()
+    );
 }

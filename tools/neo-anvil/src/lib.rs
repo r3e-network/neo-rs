@@ -133,12 +133,15 @@ impl ForkSandbox {
 
     /// Attaches an upstream JSON-RPC source for lazy `getstate`/`getstorage` fork hydration
     /// directly behind the live [`ApplicationEngine`] store.
-    pub(crate) fn attach_remote_fork(
+    pub(crate) async fn attach_remote_fork(
         &mut self,
         rpc_url: String,
         pinned_block: Option<u32>,
     ) -> Result<()> {
         let source = Arc::new(RemoteForkSource::new(rpc_url, pinned_block)?);
+        if pinned_block.is_some() {
+            source.ensure_pinned_state_root_async().await?;
+        }
         let native_ids: BTreeSet<i32> = source.remote_hydrated_native_ids().into_iter().collect();
         if !native_ids.is_empty() {
             let mut snap = self.local.snapshot();

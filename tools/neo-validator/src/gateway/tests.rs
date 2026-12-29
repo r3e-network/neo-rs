@@ -579,12 +579,17 @@ async fn block_count_does_not_mark_upstream_available_before_checkpoint() {
         }
         async fn block_count(&self) -> anyhow::Result<u32> {
             if self.fail_count {
-                anyhow::bail!("neo_go unavailable");
+                anyhow::bail!("upstream HTTP request failed: timeout");
             }
             Ok(1)
         }
         async fn block_evidence(&self, _height: u32) -> anyhow::Result<BlockEvidence> {
-            anyhow::bail!("unexpected evidence fetch")
+            Ok(BlockEvidence {
+                raw_block: Vec::new(),
+                block_hash: UInt256::zero(),
+                state_root: UInt256::zero(),
+                executions: Vec::new(),
+            })
         }
     }
     struct Exec(VerifiedPoint);

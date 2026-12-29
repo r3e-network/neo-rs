@@ -89,6 +89,7 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
     };
 
     let mut standby_points = Vec::with_capacity(priv_keys.len());
+    let mut keys_by_hash = std::collections::HashMap::with_capacity(priv_keys.len());
     for key in &priv_keys {
         let pub_bytes = match Secp256r1Crypto::derive_public_key(key) {
             Ok(p) => p,
@@ -98,6 +99,7 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
             Ok(p) => p,
             Err(e) => return json!({ "harness_error": format!("bad ecpoint: {e}") }),
         };
+        keys_by_hash.insert(script_hash_from_pubkey(point.as_bytes()), *key);
         standby_points.push(point);
     }
     settings.standby_committee = standby_points;
@@ -158,10 +160,10 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
             "harness_error": format!("my_index {my_index} out of bounds for {} validators", validators.len())
         });
     };
-    let Some(&my_priv_key) = priv_keys.get(idx) else {
+    let Some(&my_priv_key) = keys_by_hash.get(&my_validator.script_hash) else {
         let _ = rt.block_on(system.shutdown());
         return json!({
-            "harness_error": format!("my_index {my_index} out of bounds for {} priv_keys", priv_keys.len())
+            "harness_error": format!("no private key matching validator {}", my_validator.script_hash)
         });
     };
     let my_script_hash = my_validator.script_hash;
@@ -189,7 +191,6 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
     while rx.try_recv().is_ok() {}
 
     let mut step_results = Vec::new();
-    let mut block_committed = false;
 
     if let Some(steps) = req.get("steps").and_then(Value::as_array) {
         for step in steps {
@@ -323,7 +324,6 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
                         }
                     }
                     ConsensusEvent::BlockCommitted { .. } => {
-                        block_committed = true;
                         step_committed = true;
                     }
                     ConsensusEvent::RequestTransactions { .. } => {
@@ -352,7 +352,7 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
                 "response_count": response_count,
                 "commit_count": ctx.count_committed(),
                 "view_changing": view_changing,
-                "block_committed": step_committed || block_committed,
+                "block_committed": step_committed,
                 "emitted_types": emitted_types,
                 "emitted_change_views": emitted_cvs,
             }));

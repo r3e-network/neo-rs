@@ -222,6 +222,12 @@ async fn local_execution_failure_quarantines_both() {
 #[tokio::test]
 async fn neo_go_timeout_only_marks_neo_go_unavailable() {
     let fixture = fixture();
+    assert_eq!(
+        fixture.sync.run_once().await.unwrap(),
+        LoopOutcome::Verified(0)
+    );
+    *fixture.cli.count.write() = Ok(2);
+    *fixture.go.count.write() = Ok(2);
     fixture
         .go
         .set_evidence_error("upstream HTTP request failed: timeout");
@@ -230,6 +236,48 @@ async fn neo_go_timeout_only_marks_neo_go_unavailable() {
     assert!(status.neo_cli.available);
     assert!(!status.neo_go.available);
     assert_ne!(status.phase, ValidationPhase::Mismatch);
+}
+
+#[tokio::test]
+async fn single_upstream_block_count_failure_still_checks_survivor() {
+    let fixture = fixture();
+    assert_eq!(
+        fixture.sync.run_once().await.unwrap(),
+        LoopOutcome::Verified(0)
+    );
+    *fixture.cli.count.write() = Err("upstream HTTP request failed: timeout".to_owned());
+    let mut diverged = evidence(0);
+    diverged.state_root = root(99);
+    *fixture.go.evidence.write() = Ok(diverged);
+    fixture.sync.run_once().await.unwrap_err();
+    assert_eq!(fixture.gates.status().phase, ValidationPhase::Mismatch);
+}
+
+#[tokio::test]
+async fn block_count_capability_error_quarantines() {
+    let fixture = fixture();
+    *fixture.cli.count.write() =
+        Err("upstream getblockcount failed with JSON-RPC -32601: method not found".to_owned());
+    fixture.sync.run_once().await.unwrap_err();
+    assert_eq!(
+        fixture.gates.status().phase,
+        ValidationPhase::CapabilityError
+    );
+}
+
+#[tokio::test]
+async fn verify_height_mixed_transport_and_cap_error_quarantines() {
+    let fixture = fixture();
+    fixture
+        .cli
+        .set_evidence_error("upstream HTTP request failed to neo_go proxy: timeout");
+    fixture
+        .go
+        .set_evidence_error("upstream getstateroot failed with JSON-RPC -32601: method not found");
+    fixture.sync.run_once().await.unwrap_err();
+    let status = fixture.gates.status();
+    assert_eq!(status.phase, ValidationPhase::CapabilityError);
+    assert!(!status.neo_cli.available);
 }
 
 #[tokio::test]

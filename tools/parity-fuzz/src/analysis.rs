@@ -552,15 +552,15 @@ pub(crate) fn analyze_divergence(req: &Value, r_cs: &Value, r_go: &Value, r_rs: 
         }
         "mempool_sim" => {
             let sc = n_cs
-                .get("steps")
+                .get("results")
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice);
             let sg = n_go
-                .get("steps")
+                .get("results")
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice);
             let sr = n_rs
-                .get("steps")
+                .get("results")
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice);
             let n = sc.len().max(sg.len()).max(sr.len());
@@ -1373,5 +1373,19 @@ mod tests {
             crate::oracle_pool::canonicalize_mpt_proof_b64("not-valid-b64!"),
             None
         );
+    }
+
+    #[test]
+    fn analyze_mempool_sim_reads_results_array() {
+        let req = json!({
+            "op": "mempool_sim",
+            "steps": [{"action": "add"}, {"action": "evict"}]
+        });
+        let cs = json!({"results": [{"ok": true}, {"ok": true}]});
+        let go = json!({"results": [{"ok": true}, {"ok": true}]});
+        let rs = json!({"results": [{"ok": true}, {"ok": false}]});
+        let info = analyze_divergence(&req, &cs, &go, &rs);
+        assert_eq!(info["first_bad_step"], 1);
+        assert_eq!(info["action"], "evict");
     }
 }

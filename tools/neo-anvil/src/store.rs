@@ -81,9 +81,19 @@ impl RemoteLazyForkStore {
 
         let contract_hash = remote.contract_hash_for_id(contract_id)?;
         let key_b64 = neo_cryptography::Base64::encode(&raw_key[4..]);
-        let val_b64 = remote
-            .fetch_storage_lazy_sync(&contract_hash, &key_b64)
-            .ok()??;
+        let val_b64 = match remote.fetch_storage_lazy_sync(&contract_hash, &key_b64) {
+            Ok(Some(v)) => v,
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::warn!(
+                    target: "neo_anvil",
+                    contract = %contract_hash,
+                    error = %err,
+                    "lazy remote storage fetch failed"
+                );
+                return None;
+            }
+        };
         let bytes = neo_cryptography::Base64::decode(&val_b64).ok()?;
         let mut snap = self.local.snapshot();
         if let Some(snap_mut) = Arc::get_mut(&mut snap) {

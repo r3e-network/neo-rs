@@ -38,7 +38,7 @@ class BlockDownloader:
             raw = response.read(MAX_FIXTURE_BYTES + 1)
             if len(raw) > MAX_FIXTURE_BYTES:
                 raise ValueError(f"{method}: response exceeds {MAX_FIXTURE_BYTES} bytes")
-            result, error = decode_rpc_reply(raw)
+            result, error = decode_rpc_reply(raw, max_bytes=MAX_FIXTURE_BYTES)
         if error:
             raise ValueError(f"{method}: {error}")
         return result

@@ -119,6 +119,17 @@ class BlockFixture(unittest.TestCase):
                 block_downloader.BlockDownloader("http://127.0.0.1:10332").download_blocks(0, 1, path)
             self.assertEqual(list(path.parent.iterdir()), [])
 
+    def test_gzip_expansion_beyond_limit_is_rejected(self):
+        import gzip
+        from ops_safety import decode_rpc_reply
+
+        payload = b'{"jsonrpc":"2.0","id":1,"result":"' + (b"a" * 8192) + b'"}'
+        compressed = gzip.compress(payload)
+        self.assertLess(len(compressed), 256)
+        result, error = decode_rpc_reply(compressed, max_bytes=1024)
+        self.assertIsNone(result)
+        self.assertEqual(error, "invalid JSON-RPC response")
+
 
 if __name__ == "__main__":
     unittest.main()
