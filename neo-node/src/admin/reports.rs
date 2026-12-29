@@ -767,6 +767,18 @@ pub(super) fn read_audit_tail(path: &str) -> JsonValue {
         }
         if let Some(err) = parse_err {
             (json!(false), JsonValue::Null, json!(err))
+        } else if (truncated || !lines.is_empty()) && parsed.is_empty() {
+            (
+                json!(false),
+                JsonValue::Null,
+                json!("audit tail contains no verifiable events"),
+            )
+        } else if truncated && parsed.first().is_some_and(|ev| ev.sequence == 0) {
+            (
+                json!(false),
+                JsonValue::Null,
+                json!("truncated audit tail starts at sequence 0"),
+            )
         } else if let Some(pos) = parsed
             .iter()
             .enumerate()
@@ -1008,5 +1020,66 @@ mod tests {
                 .is_some_and(|s| s.contains("mid-file rotation checkpoint")),
             "unexpected report: {report}"
         );
+    }
+
+    #[cfg(feature = "ai-diagnostics")]
+    #[tokio::test]
+    async fn read_audit_tail_fails_closed_on_empty_or_reset_tails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 0-byte file remains valid with zero verified events.
+        let empty = dir.path().join("empty.jsonl");
+        std::fs::write(&empty, "").unwrap();
+        let rep = read_audit_tail(empty.to_str().unwrap());
+        assert_eq!(rep["chain_valid"], json!(true), "{rep}");
+        assert_eq!(rep["verified_events"], json!(0), "{rep}");
+
+        // Blank/whitespace-only file fails closed.
+        let blank = dir.path().join("blank.jsonl");
+        std::fs::write(&blank, "   \n\n").unwrap();
+        let rep = read_audit_tail(blank.to_str().unwrap());
+        assert_eq!(rep["chain_valid"], json!(false), "{rep}");
+
+        // Oversized single line (> AUDIT_TAIL_BYTES, no newline) fails closed.
+        let huge = dir.path().join("huge.jsonl");
+        std::fs::write(&huge, vec![b'a'; AUDIT_TAIL_BYTES as usize + 64]).unwrap();
+        let rep = read_audit_tail(huge.to_str().unwrap());
+        assert_eq!(rep["truncated"], json!(true), "{rep}");
+        assert_eq!(rep["chain_valid"], json!(false), "{rep}");
+
+        // Truncated file whose retained tail restarts at sequence 0 fails closed.
+        let seed_path = dir.path().join("seed.jsonl");
+        let log = neo_probe::ai_agent::FileAuditLog::open_with_options(
+            &seed_path,
+            neo_probe::ai_agent::FileAuditLogOptions {
+                rotate_max_bytes: 1024 * 1024,
+                rotate_max_events: 100,
+                generations: 2,
+                memory_window: 10,
+            },
+        )
+        .expect("open audit");
+        use neo_probe::ai_agent::AuditLog;
+        log.append(neo_probe::ai_agent::AuditInput {
+            timestamp_unix_ms: 1,
+            kind: neo_probe::ai_agent::AuditEventKind::DetectionCompleted,
+            observed_height: 1,
+            evidence_refs: Vec::new(),
+            evidence_hashes: Vec::new(),
+            action: None,
+            target_hash: None,
+            rule_version: Some("v1".to_owned()),
+            outcome_code: "ok".to_owned(),
+        })
+        .await
+        .expect("append event");
+        drop(log);
+        let line = std::fs::read_to_string(&seed_path).unwrap();
+        let pad = "p".repeat(AUDIT_TAIL_BYTES as usize + 64);
+        let reset = dir.path().join("reset.jsonl");
+        std::fs::write(&reset, format!("{pad}\n{line}")).unwrap();
+        let rep = read_audit_tail(reset.to_str().unwrap());
+        assert_eq!(rep["truncated"], json!(true), "{rep}");
+        assert_eq!(rep["chain_valid"], json!(false), "{rep}");
     }
 }

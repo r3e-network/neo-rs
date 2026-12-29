@@ -388,3 +388,39 @@ async fn rejects_rotation_checkpoint_input_and_detects_payload() {
         Err(AuditError::BrokenChain(u64::MAX))
     );
 }
+
+#[test]
+fn verify_audit_tail_chain_validates_first_anchor_and_max_seq() {
+    let mut only_max = AuditEvent::from_input(input(0), u64::MAX, GENESIS_HASH.to_owned()).unwrap();
+    only_max.set_hash(only_max.compute_hash().unwrap());
+    assert_eq!(
+        verify_audit_tail_chain(std::slice::from_ref(&only_max)),
+        Err(AuditError::BrokenChain(u64::MAX))
+    );
+
+    let mut bad_genesis = AuditEvent::from_input(input(0), 0, "a".repeat(64)).unwrap();
+    bad_genesis.set_hash(bad_genesis.compute_hash().unwrap());
+    assert_eq!(
+        verify_audit_tail_chain(std::slice::from_ref(&bad_genesis)),
+        Err(AuditError::BrokenChain(0))
+    );
+
+    for bad_prev in ["bad".to_owned(), GENESIS_HASH.to_owned()] {
+        let mut ev = AuditEvent::from_input(input(1), 1, bad_prev).unwrap();
+        ev.set_hash(ev.compute_hash().unwrap());
+        assert_eq!(
+            verify_audit_tail_chain(std::slice::from_ref(&ev)),
+            Err(AuditError::BrokenChain(1))
+        );
+    }
+
+    let mut prev_max = AuditEvent::from_input(input(0), u64::MAX - 1, "b".repeat(64)).unwrap();
+    prev_max.set_hash(prev_max.compute_hash().unwrap());
+    let mut next_max =
+        AuditEvent::from_input(input(1), u64::MAX, prev_max.event_hash.clone()).unwrap();
+    next_max.set_hash(next_max.compute_hash().unwrap());
+    assert_eq!(
+        verify_audit_tail_chain(&[prev_max, next_max]),
+        Err(AuditError::BrokenChain(u64::MAX))
+    );
+}

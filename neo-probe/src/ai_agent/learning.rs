@@ -330,22 +330,32 @@ impl EpisodicMemoryLedger {
             |entry, pruned| {
                 if let Some(record) = &entry.record {
                     let expected = hash_episode_record(record)?;
-                    let valid_prev_hash = record.previous_hash.len() == 64
-                        && record.previous_hash.bytes().all(|b| b.is_ascii_hexdigit());
-                    if expected != record.episode_hash {
+                    let valid_prev_hash = valid_hash(&record.previous_hash);
+                    if expected != record.episode_hash || record.sequence > entry.sequence {
                         return Err(EpisodicError::BrokenJournal(entry.sequence));
                     }
                     if pruned && !seen_first_record {
                         // Oldest retained generation starts after a RotationCheckpoint:
                         // validate link format and re-anchor on this verified record.
-                        if !valid_prev_hash {
+                        let valid_anchor = if record.sequence == 0 {
+                            record.previous_hash == GENESIS_HASH
+                        } else {
+                            valid_prev_hash
+                        };
+                        if !valid_anchor {
                             return Err(EpisodicError::BrokenJournal(entry.sequence));
                         }
-                        total_episodes = record.sequence.saturating_add(1);
-                    } else if record.previous_hash != tail_hash {
+                        total_episodes = record
+                            .sequence
+                            .checked_add(1)
+                            .ok_or(EpisodicError::BrokenJournal(entry.sequence))?;
+                    } else if record.sequence != total_episodes || record.previous_hash != tail_hash
+                    {
                         return Err(EpisodicError::BrokenJournal(entry.sequence));
                     } else {
-                        total_episodes = total_episodes.saturating_add(1);
+                        total_episodes = total_episodes
+                            .checked_add(1)
+                            .ok_or(EpisodicError::BrokenJournal(entry.sequence))?;
                     }
                     seen_first_record = true;
                     tail_hash.clone_from(&record.episode_hash);
@@ -378,6 +388,10 @@ impl EpisodicMemoryLedger {
 
     /// Appends a secret-redacted outcome record to the hash chain and recall window.
     pub fn append_outcome(&mut self, input: EpisodeInput) -> Result<EpisodicRecord, EpisodicError> {
+        let next_total = self
+            .total_episodes
+            .checked_add(1)
+            .ok_or(EpisodicError::BrokenJournal(self.total_episodes))?;
         let reward_bps = i32::from(input.post_sli_bps) - i32::from(input.pre_sli_bps);
         let scrubbed = redact_secrets_in_text(&input.summary);
         let summary: String = scrubbed.chars().take(MAX_SUMMARY_CHARS).collect();
@@ -413,7 +427,7 @@ impl EpisodicMemoryLedger {
         }
 
         self.tail_hash.clone_from(&record.episode_hash);
-        self.total_episodes = self.total_episodes.saturating_add(1);
+        self.total_episodes = next_total;
         match record.verdict {
             EpisodeVerdict::Improved => self.improved_count = self.improved_count.saturating_add(1),
             EpisodeVerdict::DegradedAutoRolledBack => {
@@ -878,5 +892,115 @@ mod tests {
             tuner.best_action(AnomalyKind::SyncFrontierStall, &candidates, 2),
             Some(OperationalAction::RefreshPeerSwarm)
         );
+    }
+
+    fn test_episode_input(ts: u64) -> EpisodeInput {
+        EpisodeInput {
+            timestamp_unix_ms: ts,
+            observed_height: ts as u32,
+            anomaly: AnomalyKind::SyncFrontierStall,
+            action: OperationalAction::BreakSyncStall,
+            origin: DecisionOrigin::DeterministicDetector,
+            lease_duration_ms: 1000,
+            pre_sli_bps: 8000,
+            post_sli_bps: 8500,
+            verdict: EpisodeVerdict::Improved,
+            summary: "ok".to_owned(),
+        }
+    }
+
+    fn write_entry(path: &Path, entry: &mut EpisodeJournalEntry) {
+        entry.entry_hash = entry.compute_hash().unwrap();
+        let line = serde_json::to_string(entry).unwrap();
+        std::fs::write(path, format!("{line}\n")).unwrap();
+    }
+
+    #[test]
+    fn episodic_ledger_rejects_bad_sequences_anchors_and_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Inner record sequence mismatch (gap).
+        let gap_path = dir.path().join("gap.jsonl");
+        let mut rec = EpisodicRecord {
+            sequence: 5,
+            timestamp_unix_ms: 1,
+            observed_height: 1,
+            anomaly: AnomalyKind::SyncFrontierStall,
+            action: OperationalAction::BreakSyncStall,
+            origin: DecisionOrigin::DeterministicDetector,
+            lease_duration_ms: 1000,
+            pre_sli_bps: 8000,
+            post_sli_bps: 8500,
+            reward_bps: 500,
+            verdict: EpisodeVerdict::Improved,
+            summary: "ok".to_owned(),
+            previous_hash: GENESIS_HASH.to_owned(),
+            episode_hash: String::new(),
+        };
+        rec.episode_hash = hash_episode_record(&rec).unwrap();
+        let mut entry = EpisodeJournalEntry {
+            schema_version: EPISODE_SCHEMA_VERSION,
+            sequence: 0,
+            rotation: None,
+            record: Some(rec.clone()),
+            previous_hash: GENESIS_HASH.to_owned(),
+            entry_hash: String::new(),
+        };
+        write_entry(&gap_path, &mut entry);
+        assert!(matches!(
+            EpisodicMemoryLedger::open(&gap_path),
+            Err(EpisodicError::BrokenJournal(0))
+        ));
+
+        // Pruned anchor with zero/invalid prev hash, seq=0 non-genesis, or u64::MAX sequence.
+        for (rec_seq, prev_hash) in [
+            (1u64, GENESIS_HASH.to_owned()),
+            (1u64, "bad".to_owned()),
+            (u64::MAX, "a".repeat(64)),
+            (0u64, "a".repeat(64)),
+        ] {
+            let p = dir.path().join(format!(
+                "pruned_{rec_seq}_{}.jsonl",
+                prev_hash.chars().next().unwrap()
+            ));
+            let cp = EpisodeJournalEntry::rotation_checkpoint(1, &"c".repeat(64)).unwrap();
+            let mut cp = cp;
+            cp.entry_hash = cp.compute_hash().unwrap();
+            let mut r = rec.clone();
+            r.sequence = rec_seq;
+            r.previous_hash = prev_hash;
+            r.episode_hash = hash_episode_record(&r).unwrap();
+            let mut ev = EpisodeJournalEntry {
+                schema_version: EPISODE_SCHEMA_VERSION,
+                sequence: 2,
+                rotation: None,
+                record: Some(r),
+                previous_hash: cp.entry_hash.clone(),
+                entry_hash: String::new(),
+            };
+            ev.entry_hash = ev.compute_hash().unwrap();
+            std::fs::write(
+                &p,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::to_string(&cp).unwrap(),
+                    serde_json::to_string(&ev).unwrap()
+                ),
+            )
+            .unwrap();
+            assert!(
+                EpisodicMemoryLedger::open(&p).is_err(),
+                "expected failure for seq={rec_seq}"
+            );
+        }
+
+        // append_outcome rejects u64::MAX before mutating ledger.
+        let mut ledger = EpisodicMemoryLedger::in_memory();
+        ledger.total_episodes = u64::MAX;
+        assert_eq!(
+            ledger.append_outcome(test_episode_input(1)),
+            Err(EpisodicError::BrokenJournal(u64::MAX))
+        );
+        assert_eq!(ledger.total_episodes, u64::MAX);
     }
 }
