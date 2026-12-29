@@ -207,6 +207,8 @@ pub(super) fn handle_early_cli_checks(
                 .with_context(|| {
                     format!("snapshot-import requires a persistent backend (got '{backend}')")
                 })?;
+            let writers = crate::startup::writers::StorageWriters::default();
+            writers.acquire(std::path::Path::new(path), "ledger")?;
             let store = provider
                 .get_store(path)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -276,6 +278,8 @@ pub(super) fn handle_early_cli_checks(
                 .with_context(|| {
                     format!("neofs-snap-sync requires a persistent backend (got '{backend}')")
                 })?;
+            let writers = crate::startup::writers::StorageWriters::default();
+            writers.acquire(std::path::Path::new(path), "ledger")?;
             let store = provider
                 .get_store(path)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -338,6 +342,8 @@ pub(super) fn handle_early_cli_checks(
                 .with_context(|| {
                     format!("snap-sync requires a persistent backend (got '{backend}')")
                 })?;
+            let writers = crate::startup::writers::StorageWriters::default();
+            writers.acquire(std::path::Path::new(path), "ledger")?;
             let store = provider
                 .get_store(path)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -388,6 +394,8 @@ pub(super) fn handle_early_cli_checks(
                 .with_context(|| {
                     format!("rebuild-mpt requires a persistent backend (got '{backend}')")
                 })?;
+            let writers = crate::startup::writers::StorageWriters::default();
+            writers.acquire(std::path::Path::new(path), "ledger")?;
             let store = provider
                 .get_store(path)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -432,6 +440,8 @@ pub(super) fn handle_early_cli_checks(
                     "prune-history requires a storage path (--storage or [storage.path])"
                 );
             };
+            let writers = crate::startup::writers::StorageWriters::default();
+            writers.acquire(std::path::Path::new(path), "ledger")?;
             let (removed, reclaimed, hist_removed, hist_reclaimed) =
                 prune_storage_history(path, keep_from_height)?;
             println!(

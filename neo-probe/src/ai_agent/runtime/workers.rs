@@ -339,7 +339,7 @@ impl AiAgentRuntime {
             ("anomaly".to_string(), json!("toxic_script_burst")),
             ("script_hash".to_string(), json!(script_hash)),
             (
-                "transaction_hash".to_string(),
+                "trigger_transaction_hash".to_string(),
                 json!(observation.transaction_hash),
             ),
             ("gas_consumed".to_string(), json!(observation.gas_consumed)),
@@ -724,5 +724,109 @@ impl AiAgentRuntime {
                 && record.kind == EvidenceKind::TransactionExecution
                 && record.transaction_hash.as_deref() == Some(hash)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_agent::runtime::test_support::{
+        MockExecution, MockProbe, RecordingMempool, enabled_section, runtime,
+    };
+
+    struct ScriptChain {
+        script_hash: String,
+    }
+
+    #[async_trait]
+    impl ChainHost for ScriptChain {
+        fn current_block_index(&self) -> u32 {
+            10
+        }
+
+        fn block_hash_at(&self, height: u32) -> Option<ChainBlockHash> {
+            Some(ChainBlockHash {
+                display: format!("hash-{height}"),
+                canonical: "aa".repeat(32),
+            })
+        }
+
+        async fn peer_observation(&self) -> Option<PeerObservation> {
+            None
+        }
+
+        fn unsigned_transaction(
+            &self,
+            _transaction_hash: &str,
+            _observed_height: u32,
+        ) -> Option<UnsignedTransaction> {
+            None
+        }
+
+        fn transaction_script_hash(
+            &self,
+            _transaction_hash: &str,
+            _observed_height: u32,
+        ) -> Option<String> {
+            Some(self.script_hash.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn toxic_script_records_and_blacklists() {
+        let mut section = enabled_section();
+        section.observe_only = false;
+        section.allow_tx_blacklist = true;
+        let script_hash = "aa".repeat(32);
+        let mempool = Arc::new(RecordingMempool::default());
+        let host = RuntimeHost {
+            chain: Arc::new(ScriptChain {
+                script_hash: script_hash.clone(),
+            }),
+            mempool: mempool.clone(),
+            execution: Arc::new(MockExecution),
+            probe: Arc::new(MockProbe),
+            network_defense: Arc::new(crate::ai_agent::NoopNetworkDefenseHost),
+            rpc_shield: Arc::new(crate::ai_agent::NoopRpcShieldHost),
+            resource_health: Arc::new(crate::ai_agent::NoopResourceHealthHost),
+            consensus: Arc::new(crate::ai_agent::NoopConsensusHost),
+        };
+        let rt = runtime(&section, host);
+        let tx_hash = "bb".repeat(32);
+        let obs = ExecutionObservation {
+            transaction_hash: tx_hash.clone(),
+            block_height: 10,
+            block_hash: "aa".repeat(32),
+            execution_stage: "application".to_owned(),
+            vm_state: "FAULT".to_owned(),
+            exception_category: "fault".to_owned(),
+            gas_consumed: 6_000_000,
+            schema_version: 1,
+            rule_version: "neo-ai-perception-v1",
+            observed_at_unix_ms: unix_time_ms(),
+        };
+        for _ in 0..3 {
+            rt.observe_toxic_script_fault(&obs).await;
+        }
+        let rec = rt
+            .find_record(|r| {
+                r.kind == EvidenceKind::DetectorFinding
+                    && r.item.fields().get("anomaly").and_then(Value::as_str)
+                        == Some("toxic_script_burst")
+            })
+            .expect("toxic script finding registered");
+        assert!(rec.transaction_hash.is_none());
+        assert!(!rec.item.fields().contains_key("transaction_hash"));
+        assert_eq!(
+            rec.item
+                .fields()
+                .get("trigger_transaction_hash")
+                .and_then(Value::as_str),
+            Some(tx_hash.as_str())
+        );
+        assert_eq!(
+            mempool.blacklisted_targets(),
+            vec![format!("script:{script_hash}")]
+        );
     }
 }

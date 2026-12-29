@@ -143,33 +143,47 @@ async fn main() -> Result<()> {
         "validator and fail-closed gateways started"
     );
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let sync_task = synchronizer.run();
+    let sync_task = synchronizer.run_until(shutdown_rx.clone());
     let cli_task = cli_gateway.serve_until(cli_listen, shutdown_rx.clone());
     let go_task = go_gateway.serve_until(go_listen, shutdown_rx.clone());
     let admin_task = admin.serve_until(admin_listen, shutdown_rx);
     tokio::pin!(sync_task, cli_task, go_task, admin_task);
 
+    let mut sync_done = false;
     let mut cli_done = false;
     let mut go_done = false;
     let mut admin_done = false;
     let failure = tokio::select! {
         _ = shutdown_signal() => None,
-        result = &mut sync_task => Some(result.context("synchronizer stopped unexpectedly")),
+        result = &mut sync_task => { sync_done = true; Some(result.context("synchronizer stopped unexpectedly")) },
         result = &mut cli_task => { cli_done = true; Some(result.context("neo-cli gateway stopped unexpectedly")) },
         result = &mut go_task => { go_done = true; Some(result.context("neo-go gateway stopped unexpectedly")) },
         result = &mut admin_task => { admin_done = true; Some(result.context("admin API stopped unexpectedly")) },
     };
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(12), async {
-        if !cli_done {
-            let _ = (&mut cli_task).await;
-        }
-        if !go_done {
-            let _ = (&mut go_task).await;
-        }
-        if !admin_done {
-            let _ = (&mut admin_task).await;
-        }
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            async {
+                if !sync_done {
+                    let _ = (&mut sync_task).await;
+                }
+            },
+            async {
+                if !cli_done {
+                    let _ = (&mut cli_task).await;
+                }
+            },
+            async {
+                if !go_done {
+                    let _ = (&mut go_task).await;
+                }
+            },
+            async {
+                if !admin_done {
+                    let _ = (&mut admin_task).await;
+                }
+            },
+        );
     })
     .await;
     executor.shutdown().await?;

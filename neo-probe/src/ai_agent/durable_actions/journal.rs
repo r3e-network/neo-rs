@@ -101,6 +101,35 @@ impl ChainedRecord for ActionJournalEntry {
 /// Maximum retained operations in memory before oldest terminal records are pruned.
 const MAX_RETAINED_OPERATIONS: usize = 65_536;
 
+fn prune_terminal(
+    operations: &mut BTreeMap<OperationId, DurableActionSnapshot>,
+    incoming_id: &OperationId,
+) {
+    prune_terminal_with_cap(operations, incoming_id, MAX_RETAINED_OPERATIONS);
+}
+
+fn prune_terminal_with_cap(
+    operations: &mut BTreeMap<OperationId, DurableActionSnapshot>,
+    incoming_id: &OperationId,
+    max_retained: usize,
+) {
+    if !operations.contains_key(incoming_id)
+        && operations.len() >= max_retained
+        && let Some(evict_id) = operations
+            .iter()
+            .filter(|(_, existing)| {
+                matches!(
+                    existing.state,
+                    DurableActionState::Completed | DurableActionState::FailedBeforeEffect
+                )
+            })
+            .min_by_key(|(id, existing)| (existing.updated_at_unix_ms, *id))
+            .map(|(id, _)| id.clone())
+    {
+        operations.remove(&evict_id);
+    }
+}
+
 /// Appends `snapshot` as the next journal entry and makes it the operation's state.
 pub(super) fn append_snapshot(
     state: &mut DurableActionLogState,
@@ -118,22 +147,7 @@ pub(super) fn append_snapshot(
     };
     state.journal.append(&mut entry)?;
     let snapshot = entry.snapshot.expect("record entries carry a snapshot");
-    if !state.operations.contains_key(&operation_id)
-        && state.operations.len() >= MAX_RETAINED_OPERATIONS
-        && let Some(evict_id) = state
-            .operations
-            .iter()
-            .filter(|(_, existing)| {
-                matches!(
-                    existing.state,
-                    DurableActionState::Completed | DurableActionState::FailedBeforeEffect
-                )
-            })
-            .min_by_key(|(_, existing)| existing.updated_at_unix_ms)
-            .map(|(id, _)| id.clone())
-    {
-        state.operations.remove(&evict_id);
-    }
+    prune_terminal(&mut state.operations, &operation_id);
     state.operations.insert(operation_id, snapshot);
     Ok(())
 }
@@ -147,6 +161,15 @@ pub(super) fn replay_entry(
     entry: &ActionJournalEntry,
     history_pruned: bool,
     operations: &mut BTreeMap<OperationId, DurableActionSnapshot>,
+) -> Result<(), DurableActionError> {
+    replay_entry_with_cap(entry, history_pruned, operations, MAX_RETAINED_OPERATIONS)
+}
+
+pub(super) fn replay_entry_with_cap(
+    entry: &ActionJournalEntry,
+    history_pruned: bool,
+    operations: &mut BTreeMap<OperationId, DurableActionSnapshot>,
+    max_retained: usize,
 ) -> Result<(), DurableActionError> {
     let Some(snapshot) = entry.snapshot.as_ref() else {
         return Ok(());
@@ -190,6 +213,7 @@ pub(super) fn replay_entry(
     if !legal_change {
         return Err(DurableActionError::BrokenJournal(entry.sequence));
     }
+    prune_terminal_with_cap(operations, &operation_id, max_retained);
     operations.insert(operation_id, snapshot.clone());
     Ok(())
 }

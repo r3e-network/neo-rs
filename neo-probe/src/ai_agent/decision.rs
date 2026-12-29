@@ -450,6 +450,13 @@ fn evidence_matches_target(record: &EvidenceRecord, target: &str) -> bool {
     false
 }
 
+fn operational_action_requires_target(action: OperationalAction) -> bool {
+    crate::ai_agent::durable_actions::OPERATIONAL_ACTION_CATALOG
+        .iter()
+        .find(|entry| entry.action == action)
+        .is_some_and(|entry| entry.target_required)
+}
+
 fn prune_expired_cooldowns(cooldowns: &mut std::collections::BTreeMap<String, u64>, now: u64) {
     if cooldowns.len() > 256 {
         cooldowns.retain(|_, until| *until > now);
@@ -741,10 +748,13 @@ impl AiAgentRuntime {
                 };
                 let protected = self.inner.host.network_defense.protected_peers();
                 let summary = "autonomous escalation after unresolved outcome verification";
+                let escalated_target = operational_action_requires_target(escalated_action)
+                    .then(|| outcome.target.clone())
+                    .flatten();
                 if crate::ai_agent::defense::inverse_action(escalated_action).is_some() {
                     let escalated_grant = self.inner.defense_leases.lock().try_grant(
                         escalated_action,
-                        outcome.target.clone(),
+                        escalated_target.clone(),
                         DecisionOrigin::DeterministicDetector,
                         outcome.anomaly,
                         Vec::new(),
@@ -758,7 +768,7 @@ impl AiAgentRuntime {
                         if execute_defense_action(
                             self,
                             escalated_action,
-                            outcome.target.as_deref(),
+                            escalated_target.as_deref(),
                             lease_ttl_ms,
                             fee_bps,
                             None,
@@ -774,7 +784,7 @@ impl AiAgentRuntime {
                         } else {
                             let esc_req = OperationalActionRequest {
                                 action: escalated_action,
-                                target: outcome.target.clone(),
+                                target: escalated_target.clone(),
                                 evidence: Vec::new(),
                                 model_recommended: false,
                             };
@@ -782,7 +792,7 @@ impl AiAgentRuntime {
                             self.inner.outcome_verifier.lock().track(
                                 outcome.anomaly,
                                 escalated_action,
-                                outcome.target.clone(),
+                                escalated_target.clone(),
                                 snapshot.clone(),
                                 now,
                                 crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
@@ -792,7 +802,7 @@ impl AiAgentRuntime {
                 } else {
                     let cd_key = format!(
                         "{escalated_action:?}:{}",
-                        outcome.target.as_deref().unwrap_or("*")
+                        escalated_target.as_deref().unwrap_or("*")
                     );
                     let on_cooldown = self
                         .inner
@@ -804,7 +814,7 @@ impl AiAgentRuntime {
                         && execute_defense_action(
                             self,
                             escalated_action,
-                            outcome.target.as_deref(),
+                            escalated_target.as_deref(),
                             lease_ttl_ms,
                             fee_bps,
                             None,
@@ -819,7 +829,7 @@ impl AiAgentRuntime {
                         }
                         let esc_req = OperationalActionRequest {
                             action: escalated_action,
-                            target: outcome.target.clone(),
+                            target: escalated_target.clone(),
                             evidence: Vec::new(),
                             model_recommended: false,
                         };
@@ -827,7 +837,7 @@ impl AiAgentRuntime {
                         self.inner.outcome_verifier.lock().track(
                             outcome.anomaly,
                             escalated_action,
-                            outcome.target.clone(),
+                            escalated_target.clone(),
                             snapshot.clone(),
                             now,
                             crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
@@ -1787,7 +1797,7 @@ impl AiAgentRuntime {
         let (refs, hashes) = if let Ok(item) = item
             && let Ok(record) = EvidenceRecord::new_with_context(
                 item,
-                crate::ai_agent::EvidenceAuthority::DeterministicRule,
+                crate::ai_agent::EvidenceAuthority::Observation,
                 now,
                 None,
                 block_height,
@@ -2126,5 +2136,75 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "evidence_binding_mismatch");
+    }
+
+    #[tokio::test]
+    async fn crash_postmortem_stores_observation() {
+        let section = enabled_section();
+        let rt = runtime(&section, host(42, None));
+        rt.ingest_crash_postmortem(
+            "uncertain_action",
+            "boom",
+            42,
+            &["op-1".to_owned()],
+            &["journal".to_owned()],
+        )
+        .await;
+        let rec = rt
+            .inner
+            .registry
+            .lock()
+            .records
+            .values()
+            .find(|r| r.source == EvidenceSource::NodeRuntime)
+            .cloned()
+            .expect("postmortem evidence registered");
+        assert_eq!(rec.authority, EvidenceAuthority::Observation);
+        assert_eq!(rec.kind, EvidenceKind::DetectorFinding);
+        let events = rt.inner.audit.snapshot().await.expect("audit snapshot");
+        let event = events
+            .iter()
+            .find(|e| e.kind == crate::ai_agent::AuditEventKind::CrashPostmortemIngested)
+            .expect("postmortem audit event");
+        assert_eq!(event.evidence_refs, vec![rec.id]);
+        assert_eq!(event.evidence_hashes, vec![rec.content_hash]);
+    }
+
+    #[tokio::test]
+    async fn escalation_drops_target_for_global_action() {
+        let mut section = enabled_section();
+        section.observe_only = false;
+        section.allow_mempool_fee_tuning = true;
+        let rt = runtime(&section, host(50, None));
+        let mut base = NodePerceptionSnapshot::default();
+        base.chain.local_height = 50;
+        base.mempool.recent_vm_fault_ratio_bps = 1_000;
+        base.mempool.fill_ratio_bps = 5_000;
+        rt.inner.outcome_verifier.lock().track(
+            AnomalyKind::ToxicScriptBurst,
+            OperationalAction::BlacklistTransaction,
+            Some("script:deadbeef".to_owned()),
+            base.clone(),
+            1,
+            0,
+        );
+        let mut curr = base.clone();
+        curr.mempool.recent_vm_fault_ratio_bps = 2_000;
+        let _report = rt.process_perception_snapshot(curr).await;
+        let lease = rt
+            .inner
+            .defense_leases
+            .lock()
+            .active_leases()
+            .into_iter()
+            .find(|l| l.action == OperationalAction::RaiseMempoolFeeFloor)
+            .expect("global escalation lease granted");
+        assert_eq!(lease.target, None);
+        let pending = rt.inner.outcome_verifier.lock().pending();
+        let esc_pending = pending
+            .iter()
+            .find(|p| p.action == OperationalAction::RaiseMempoolFeeFloor)
+            .expect("global escalation tracked");
+        assert_eq!(esc_pending.target, None);
     }
 }

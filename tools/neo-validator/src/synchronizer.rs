@@ -197,32 +197,73 @@ impl Synchronizer {
     }
 
     /// Runs after [`Self::initialize`] has validated identities and any restart baseline.
+    #[allow(dead_code)]
     pub async fn run(self: Arc<Self>) -> Result<()> {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        self.run_until(rx).await
+    }
+
+    /// Runs until `shutdown` becomes `true`, letting any in-flight `verify_height` finish.
+    pub async fn run_until(
+        self: Arc<Self>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
         loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
             if matches!(
                 self.gates.status().phase,
                 ValidationPhase::Mismatch
                     | ValidationPhase::CapabilityError
                     | ValidationPhase::ExecutorError
             ) {
-                tokio::time::sleep(self.poll_interval).await;
+                tokio::select! {
+                    () = tokio::time::sleep(self.poll_interval) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(());
+                        }
+                    }
+                }
                 continue;
             }
-            if let Err(error) = self.run_once().await {
+            if let Err(error) = self.run_once_until(Some(&shutdown)).await {
                 if error.downcast_ref::<RecordedIncidentError>().is_some() {
                     // The incident is durably audited and both gateways are closed.
                     // Keep the admin API alive for an explicit, authenticated recovery.
-                    tokio::time::sleep(self.poll_interval).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(self.poll_interval) => {}
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                return Ok(());
+                            }
+                        }
+                    }
                     continue;
                 }
                 return Err(error);
             }
-            tokio::time::sleep(self.poll_interval).await;
+            tokio::select! {
+                () = tokio::time::sleep(self.poll_interval) => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+            }
         }
     }
 
     /// Executes one verification pass against both upstreams, catching up bounded blocks.
     pub async fn run_once(&self) -> Result<LoopOutcome> {
+        self.run_once_until(None).await
+    }
+
+    async fn run_once_until(
+        &self,
+        shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<LoopOutcome> {
         let status = self.gates.status();
         if matches!(
             status.phase,
@@ -293,6 +334,9 @@ impl Synchronizer {
         let target =
             common_tip.min(next.saturating_add(self.max_catch_up_blocks.saturating_sub(1)));
         for height in next..=target {
+            if shutdown.is_some_and(|rx| *rx.borrow()) {
+                return Ok(LoopOutcome::Waiting);
+            }
             if !self.verify_height(height).await? {
                 return Ok(LoopOutcome::Waiting);
             }
@@ -567,4 +611,140 @@ fn is_transport_error(error: &anyhow::Error) -> bool {
         || text.contains("reading upstream response")
         || text.contains("upstream returned HTTP")
         || text.contains("timed out")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use neo_primitives::codec::BinaryWriter;
+    use neo_protocol::ProtocolSettings;
+    use serde_json::json;
+    use std::sync::atomic::AtomicU32;
+    use tokio::sync::Notify;
+
+    struct FakeUpstream {
+        kind: NodeKind,
+        settings: ProtocolSettings,
+    }
+
+    #[async_trait]
+    impl NodeRpc for FakeUpstream {
+        fn kind(&self) -> NodeKind {
+            self.kind
+        }
+
+        async fn protocol_identity(&self) -> Result<serde_json::Value> {
+            Ok(json!({
+                "protocol": {
+                    "network": self.settings.network,
+                    "addressversion": self.settings.address_version,
+                    "maxtraceableblocks": self.settings.max_traceable_blocks,
+                    "standbycommittee": [],
+                    "committee": [],
+                    "validatorscount": 0,
+                    "seedlist": [],
+                    "msperblock": self.settings.milliseconds_per_block,
+                    "maxvaliduntilblockincrement": self.settings.max_valid_until_block_increment,
+                    "maxtransactionsperblock": self.settings.max_transactions_per_block,
+                    "memorypoolmaxtransactions": self.settings.memory_pool_max_transactions,
+                    "initialgasdistribution": self.settings.initial_gas_distribution,
+                    "hardforks": []
+                }
+            }))
+        }
+
+        async fn block_count(&self) -> Result<u32> {
+            Ok(10)
+        }
+
+        async fn block_evidence(&self, height: u32) -> Result<BlockEvidence> {
+            let mut block = Block::new();
+            block.header.set_index(height);
+            let mut writer = BinaryWriter::new();
+            block.serialize(&mut writer)?;
+            Ok(BlockEvidence {
+                raw_block: writer.into_bytes(),
+                block_hash: block.hash(),
+                state_root: UInt256::from([height as u8; 32]),
+                executions: Vec::new(),
+            })
+        }
+    }
+
+    struct BlockingExecutor {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        executed: Arc<AtomicU32>,
+    }
+
+    impl BlockExecutor for BlockingExecutor {
+        fn height(&self) -> Result<Option<u32>> {
+            Ok(None)
+        }
+
+        fn checkpoint(&self) -> Result<Option<VerifiedPoint>> {
+            Ok(None)
+        }
+
+        fn execute(&self, block: Block) -> Result<ExecutionOutcome> {
+            let index = block.index();
+            self.executed.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            while !futures::executor::block_on(async {
+                tokio::time::timeout(Duration::from_millis(5), self.release.notified())
+                    .await
+                    .is_ok()
+            }) {}
+            Ok(ExecutionOutcome {
+                block_hash: block.hash(),
+                state_root: UInt256::from([index as u8; 32]),
+                executions: Some(Vec::new()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_until_finishes_inflight_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = ProtocolSettings::default();
+        let gates = GateRegistry::default();
+        let audit = AuditLog::open(&dir.path().join("audit.jsonl")).unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let executed = Arc::new(AtomicU32::new(0));
+        let executor = Arc::new(BlockingExecutor {
+            started: started.clone(),
+            release: release.clone(),
+            executed: executed.clone(),
+        });
+        let sync = Arc::new(Synchronizer {
+            neo_cli: Arc::new(FakeUpstream {
+                kind: NodeKind::NeoCli,
+                settings: settings.clone(),
+            }),
+            neo_go: Arc::new(FakeUpstream {
+                kind: NodeKind::NeoGo,
+                settings: settings.clone(),
+            }),
+            executor,
+            gates,
+            audit,
+            settings,
+            poll_interval: Duration::from_millis(10),
+            max_catch_up_blocks: 5,
+            verified_epoch: AtomicU64::new(0),
+        });
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(sync.run_until(rx));
+        started.notified().await;
+        tx.send(true).unwrap();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run_until completes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(executed.load(Ordering::SeqCst), 1);
+    }
 }

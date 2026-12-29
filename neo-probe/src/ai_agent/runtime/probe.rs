@@ -204,11 +204,11 @@ impl AiAgentRuntime {
         {
             let now = unix_time_ms();
             let ttl_ms = self.inner.adaptive_thresholds.lock().default_lease_ttl_ms;
-            let spec = if target.starts_with("tx:") {
-                target
-            } else {
-                format!("tx:{target}")
-            };
+            let raw = target.strip_prefix("tx:").unwrap_or(&target);
+            let canonical = self
+                .resolve_target_hash(raw)
+                .unwrap_or_else(|| raw.to_string());
+            let spec = format!("tx:{canonical}");
             let snapshot = self.sample_perception().await;
             let protected = self.inner.host.network_defense.protected_peers();
             let grant = self.inner.defense_leases.lock().try_grant(
@@ -224,11 +224,12 @@ impl AiAgentRuntime {
                 &protected,
             );
             if let Ok(lease) = grant {
+                let effective_ttl = lease.expires_at_unix_ms.saturating_sub(now).max(1);
                 if self
                     .inner
                     .host
                     .mempool
-                    .blacklist_target(&spec, ttl_ms, "probe_isolation_candidate", now)
+                    .blacklist_target(&spec, effective_ttl, "probe_isolation_candidate", now)
                     .is_err()
                 {
                     let _ = self
@@ -293,5 +294,205 @@ impl AiAgentRuntime {
             return Err(OperationalDecision::StaleEvidence);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_agent::probe::{
+        AuthorizerMetadata, ProbeAction, ProbeBudget, ProbeBuild, ProbeContext, ProbeJob,
+        ProbeOutcome, ProbeOutcomeStatus, ProbeResultValidator, ProbeTransaction, RunId,
+        TrustedLocalDiagnosticsIdentity,
+    };
+    use crate::ai_agent::runtime::test_support::{
+        MockExecution, MockProbe, enabled_section, runtime,
+    };
+
+    struct ProbeChain {
+        tip_hash: String,
+    }
+
+    #[async_trait]
+    impl ChainHost for ProbeChain {
+        fn current_block_index(&self) -> u32 {
+            7
+        }
+
+        fn block_hash_at(&self, height: u32) -> Option<ChainBlockHash> {
+            Some(ChainBlockHash {
+                display: format!("hash-{height}"),
+                canonical: self.tip_hash.clone(),
+            })
+        }
+
+        async fn peer_observation(&self) -> Option<PeerObservation> {
+            None
+        }
+
+        fn unsigned_transaction(
+            &self,
+            _transaction_hash: &str,
+            _observed_height: u32,
+        ) -> Option<UnsignedTransaction> {
+            None
+        }
+    }
+
+    struct CaptureMempool {
+        display_hash: String,
+        calls: Mutex<Vec<(String, u64)>>,
+    }
+
+    impl MempoolHost for CaptureMempool {
+        fn configure(&self, _config: QuarantineConfig, _now_unix_ms: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resolve_target(&self, _target: &str, _now_unix_ms: u64) -> Option<String> {
+            Some(self.display_hash.clone())
+        }
+
+        fn is_quarantined(&self, _transaction_hash: &str, _now_unix_ms: u64) -> bool {
+            false
+        }
+
+        fn quarantine(
+            &self,
+            _metadata: QuarantineMetadata,
+            _now_unix_ms: u64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn release(&self, _transaction_hash: &str) -> bool {
+            false
+        }
+
+        fn observe_admissions(&self, _observer: Arc<dyn Fn(AdmissionVerdict) + Send + Sync>) {}
+
+        fn quarantine_sender(
+            &self,
+            _request: SenderQuarantine,
+            _now_unix_ms: u64,
+        ) -> Result<usize, String> {
+            Ok(0)
+        }
+
+        fn blacklist_target(
+            &self,
+            spec: &str,
+            ttl_ms: u64,
+            _reason: &str,
+            _now_unix_ms: u64,
+        ) -> Result<usize, String> {
+            self.calls.lock().push((spec.to_owned(), ttl_ms));
+            Ok(1)
+        }
+
+        fn take_quarantine_expiry_reviews(
+            &self,
+            _now_unix_ms: u64,
+            _limit: usize,
+        ) -> Vec<QuarantineExpiryReview> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_probe_canonicalizes_target_and_ttl() {
+        let mut section = enabled_section();
+        section.observe_only = false;
+        section.allow_transaction_quarantine = true;
+        section.allow_tx_blacklist = true;
+        let tip_hash = "ab".repeat(32);
+        let display_hash = "cd".repeat(32);
+        let mempool = Arc::new(CaptureMempool {
+            display_hash: display_hash.clone(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let host = RuntimeHost {
+            chain: Arc::new(ProbeChain {
+                tip_hash: tip_hash.clone(),
+            }),
+            mempool: mempool.clone(),
+            execution: Arc::new(MockExecution),
+            probe: Arc::new(MockProbe),
+            network_defense: Arc::new(crate::ai_agent::NoopNetworkDefenseHost),
+            rpc_shield: Arc::new(crate::ai_agent::NoopRpcShieldHost),
+            resource_health: Arc::new(crate::ai_agent::NoopResourceHealthHost),
+            consensus: Arc::new(crate::ai_agent::NoopConsensusHost),
+        };
+        let rt = runtime(&section, host);
+        let raw_ttl = crate::ai_agent::AiConstitution::ABSOLUTE_MAX_LEASE_TTL_MS * 10;
+        rt.inner.adaptive_thresholds.lock().default_lease_ttl_ms = raw_ttl;
+
+        let now = unix_time_ms();
+        let tx_bytes = b"probe-tx".to_vec();
+        let tx_hash = crate::ai_agent::store_files::hex_sha256(&tx_bytes);
+        let build = ProbeBuild {
+            binary_hash: "bc".repeat(32),
+            version: "neo-node-test".to_owned(),
+        };
+        let job = ProbeJob::new(
+            OperationId::new("probe-op-1").unwrap(),
+            RunId::new("run-1").unwrap(),
+            ProbeAction::TransactionPreflight,
+            ProbeTransaction {
+                transaction_hash: tx_hash,
+                transaction_bytes: tx_bytes,
+            },
+            ProbeContext {
+                observed_height: 7,
+                tip_hash,
+                requested_at_unix_ms: now.saturating_sub(10),
+                node_instance_id: "node-1".to_owned(),
+            },
+            build.clone(),
+            ProbeBudget {
+                max_duration_ms: 1_000,
+                max_output_bytes: 4_096,
+                max_observations: 8,
+            },
+            AuthorizerMetadata {
+                evidence_id: "rule-1".to_owned(),
+                evidence_hash: "de".repeat(32),
+                authority: EvidenceAuthority::DeterministicRule,
+                rule_version: section.rule_version.clone(),
+                authorized_at_unix_ms: now.saturating_sub(10),
+            },
+        )
+        .unwrap();
+        let outcome = ProbeOutcome {
+            schema_version: crate::ai_agent::probe::PROBE_SCHEMA_VERSION,
+            operation_id: job.operation_id.clone(),
+            run_id: job.run_id.clone(),
+            action: job.action,
+            job_hash: job.binding_hash().unwrap(),
+            reported_authority: EvidenceAuthority::Observation,
+            status: ProbeOutcomeStatus::Succeeded,
+            started_at_unix_ms: now.saturating_sub(5),
+            completed_at_unix_ms: now.saturating_sub(1),
+            observations: BTreeMap::from([(
+                "preflight".to_owned(),
+                json!({
+                    "accepted": false,
+                    "repeatable": true,
+                    "classification": "deterministic_attack_transaction",
+                    "vm_state": "HALT",
+                }),
+            )]),
+        };
+        let identity = TrustedLocalDiagnosticsIdentity::from_job(&job).unwrap();
+        let result = ProbeResultValidator
+            .validate_double_replay(&identity, &job, outcome.clone(), outcome, now)
+            .unwrap();
+        assert_eq!(rt.apply_probe_result(result).await, ActionResult::Executed);
+        let calls = mempool.calls.lock().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, format!("tx:{display_hash}"));
+        assert!(calls[0].1 > 0);
+        assert!(calls[0].1 <= crate::ai_agent::AiConstitution::ABSOLUTE_MAX_LEASE_TTL_MS);
+        assert!(calls[0].1 < raw_ttl);
     }
 }

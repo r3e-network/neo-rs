@@ -413,3 +413,46 @@ fn backward_timestamp_rejected_and_future_interrupted_recovers() {
     assert!(DurableActionLog::open(&path).is_ok());
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn prune_terminal_deterministic_and_replay() {
+    let make_entry = |seq: u64, id: &str, state: DurableActionState, ts: u64, outcome: &str| {
+        let b = binding(id);
+        let binding_hash = b.binding_hash().unwrap();
+        ActionJournalEntry {
+            schema_version: ActionJournalEntry::SCHEMA_VERSION,
+            sequence: seq,
+            rotation: None,
+            snapshot: Some(DurableActionSnapshot {
+                binding: b,
+                binding_hash,
+                state,
+                updated_at_unix_ms: ts,
+                outcome_code: outcome.to_owned(),
+            }),
+            previous_hash: GENESIS_HASH.to_owned(),
+            entry_hash: String::new(),
+        }
+    };
+
+    let mut ops = BTreeMap::new();
+    let entries = [
+        make_entry(0, "op-b", DurableActionState::Completed, 10, "completed"),
+        make_entry(1, "op-a", DurableActionState::Completed, 10, "completed"),
+        make_entry(
+            2,
+            "op-c",
+            DurableActionState::AuthorizedReserved,
+            11,
+            "authorized_reserved",
+        ),
+    ];
+    for entry in &entries {
+        journal::replay_entry_with_cap(entry, true, &mut ops, 2).unwrap();
+    }
+    assert_eq!(ops.len(), 2);
+    // Equal timestamp tie-breaks by OperationId, so op-a is evicted and op-b remains.
+    assert!(!ops.contains_key(&OperationId::new("op-a").unwrap()));
+    assert!(ops.contains_key(&OperationId::new("op-b").unwrap()));
+    assert!(ops.contains_key(&OperationId::new("op-c").unwrap()));
+}

@@ -1439,4 +1439,87 @@ mod sentinel_decode_tests {
         assert_eq!(decode_signed_le_u32(&[0xFF]), None);
         assert_eq!(decode_signed_le_u32(&[0x00, 0x00, 0x00, 0x00, 0x01]), None);
     }
+
+    #[cfg(feature = "mdbx")]
+    #[test]
+    fn writer_lock_blocks_offline_checks() {
+        use super::handle_early_cli_checks;
+        use crate::cli::NodeCli;
+        use crate::config::NodeConfig;
+        use clap::Parser;
+        use neo_protocol::ProtocolSettings;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("utf8 path");
+        let owner = crate::startup::writers::StorageWriters::default();
+        owner.acquire(dir.path(), "ledger").expect("acquire lock");
+        let cfg = NodeConfig::default();
+        let settings = ProtocolSettings::default();
+
+        let zero = neo_primitives::UInt256::zero().to_string();
+
+        let mut rebuild_cli =
+            NodeCli::parse_from(["neo-node", "db", "rebuild-mpt", "--storage", path]);
+        rebuild_cli.normalize_subcommand();
+        let err = handle_early_cli_checks(
+            &rebuild_cli,
+            &cfg,
+            Some("mdbx"),
+            Some(path),
+            false,
+            &settings,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already in use"), "{err:#}");
+
+        let mut prune_cli = NodeCli::parse_from([
+            "neo-node",
+            "db",
+            "prune-history",
+            "--storage",
+            path,
+            "--keep-from-height",
+            "1",
+        ]);
+        prune_cli.normalize_subcommand();
+        let err2 =
+            handle_early_cli_checks(&prune_cli, &cfg, Some("mdbx"), Some(path), false, &settings)
+                .unwrap_err();
+        assert!(err2.to_string().contains("already in use"), "{err2:#}");
+
+        let mut import_cli = NodeCli::parse_from([
+            "neo-node",
+            "snapshot",
+            "import",
+            "--input",
+            path,
+            "--storage",
+            path,
+            "--network-magic",
+            "894710606",
+            "--root-index",
+            "0",
+            "--root",
+            &zero,
+        ]);
+        import_cli.normalize_subcommand();
+        let err3 = handle_early_cli_checks(
+            &import_cli,
+            &cfg,
+            Some("mdbx"),
+            Some(path),
+            false,
+            &settings,
+        )
+        .unwrap_err();
+        assert!(err3.to_string().contains("already in use"), "{err3:#}");
+
+        let mut snap_cli = NodeCli::parse_from(["neo-node"]);
+        snap_cli.snap_sync_peer = Some("127.0.0.1:9999".to_owned());
+        snap_cli.snap_sync_root = Some(zero);
+        let err4 =
+            handle_early_cli_checks(&snap_cli, &cfg, Some("mdbx"), Some(path), false, &settings)
+                .unwrap_err();
+        assert!(err4.to_string().contains("already in use"), "{err4:#}");
+    }
 }

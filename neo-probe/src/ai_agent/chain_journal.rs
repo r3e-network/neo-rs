@@ -390,11 +390,19 @@ fn verify_record<R: ChainedRecord>(
         return Err(broken());
     }
     if record.is_checkpoint()
-        && (record.carries_payload() || record.carried_tail_hash() != Some(record.previous_hash()))
+        && (!first_in_file
+            || record.carries_payload()
+            || record.carried_tail_hash() != Some(record.previous_hash()))
     {
         return Err(broken());
     }
     let anchored = first_in_file && first_retained && record.is_checkpoint();
+    if anchored
+        && (record.sequence() == 0
+            || !crate::ai_agent::store_files::valid_hash(record.previous_hash()))
+    {
+        return Err(broken());
+    }
     if !anchored && (record.sequence() != total_entries || record.previous_hash() != tail_hash) {
         return Err(broken());
     }
@@ -607,5 +615,23 @@ mod tests {
         })
         .expect("reopen must verify intact chain");
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn rejects_bad_checkpoints() {
+        let valid_prev = "ab".repeat(32);
+        let mut anchored = TestRec::rotation_checkpoint(5, &valid_prev).unwrap();
+        anchored.hash = anchored.compute_hash().unwrap();
+        assert!(verify_record(&anchored, true, true, GENESIS_HASH, 0).is_ok());
+        // Mid-file checkpoint must be rejected even with matching sequence/prev.
+        assert!(verify_record(&anchored, false, false, &valid_prev, 5).is_err());
+
+        let mut seq_zero = TestRec::rotation_checkpoint(0, &valid_prev).unwrap();
+        seq_zero.hash = seq_zero.compute_hash().unwrap();
+        assert!(verify_record(&seq_zero, true, true, GENESIS_HASH, 0).is_err());
+
+        let mut zero_prev = TestRec::rotation_checkpoint(5, GENESIS_HASH).unwrap();
+        zero_prev.hash = zero_prev.compute_hash().unwrap();
+        assert!(verify_record(&zero_prev, true, true, GENESIS_HASH, 0).is_err());
     }
 }
