@@ -1067,7 +1067,7 @@ impl PersistenceDataCache {
             return false;
         }
         let state = self.shared.inner.read();
-        if singleton_maybe
+        if !state.singleton_raw_writes.is_empty()
             && state
                 .singleton_raw_writes
                 .iter()
@@ -1076,11 +1076,12 @@ impl PersistenceDataCache {
         {
             return true;
         }
+        let bulk_maybe =
+            (self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0;
         if bulk_maybe && state.lookup_bulk_or_owned_raw(raw_key).is_some() {
             return true;
         }
-        if dict_non_empty
-            && (state.state_root_dict_prefix_mask & prefix_bit) != 0
+        if (state.state_root_dict_prefix_mask & prefix_bit) != 0
             && raw_key.len() > 4
             && let Some(trackable) = state
                 .dictionary

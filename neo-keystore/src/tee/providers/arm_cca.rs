@@ -23,7 +23,8 @@ use super::{
 };
 use crate::tee::error::{TeeError, TeeResult};
 
-const CCA_DEVICE_PATHS: &[&str] = &["/dev/cca", "/sys/kernel/config/tsm/report"];
+const CCA_DEVICE_PATHS: &[&str] = &["/dev/cca"];
+const CCA_TSM_PROVIDERS: &[&str] = &["cca_guest", "arm_cca"];
 const MAX_CCA_TOKEN_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
@@ -164,14 +165,18 @@ impl TeeProvider for ArmCcaProvider {
     }
 
     fn capabilities(&self) -> TeeCapabilities {
+        let tsm = super::configfs_tsm::has_provider(CCA_TSM_PROVIDERS);
+        let mut probed_paths: Vec<String> =
+            CCA_DEVICE_PATHS.iter().map(|s| (*s).to_string()).collect();
+        probed_paths.push(super::configfs_tsm::TSM_REPORT_ROOT.to_string());
         TeeCapabilities {
             backend: TeeBackend::ArmCca,
             security_tier: SecurityTier::HardwareConfidentialVm,
             supported_clouds: TeeBackend::ArmCca.supported_clouds().to_vec(),
             hardware_attested_capable: true,
-            device_detected: any_path_exists(CCA_DEVICE_PATHS),
-            supports_fresh_quote: super::configfs_tsm::is_available(),
-            probed_paths: CCA_DEVICE_PATHS.iter().map(|s| (*s).to_string()).collect(),
+            device_detected: any_path_exists(CCA_DEVICE_PATHS) || tsm,
+            supports_fresh_quote: tsm,
+            probed_paths,
             notes: "Validates ARM CCA Realm claim bundles (RIM/REM0..3/RPV/challenge). Attach a \
                     COSE/HES ChainVerifier to mark crypto_chain_verified=true."
                 .to_string(),
@@ -179,7 +184,7 @@ impl TeeProvider for ArmCcaProvider {
     }
 
     fn is_available(&self) -> bool {
-        any_path_exists(CCA_DEVICE_PATHS)
+        any_path_exists(CCA_DEVICE_PATHS) || super::configfs_tsm::has_provider(CCA_TSM_PROVIDERS)
     }
 
     fn derive_sealing_key(&self, _sealed_data_path: &Path) -> TeeResult<Zeroizing<[u8; 32]>> {
@@ -229,7 +234,7 @@ impl TeeProvider for ArmCcaProvider {
 
     fn attest(&self, report_data: &[u8; 64]) -> TeeResult<TeeMeasurement> {
         let tsm = super::configfs_tsm::request_tsm_report(report_data)?;
-        super::configfs_tsm::ensure_provider(&tsm, &["cca_guest", "arm_cca"])?;
+        super::configfs_tsm::ensure_provider(&tsm, CCA_TSM_PROVIDERS)?;
         let policy = TeeEvidencePolicy {
             allowed_backends: vec![TeeBackend::ArmCca],
             // Fail closed: never downgrade cryptographic chain verification when no verifier is attached.

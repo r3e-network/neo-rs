@@ -22,7 +22,8 @@ use crate::tee::error::{TeeError, TeeResult};
 pub const SEV_SNP_REPORT_LEN: usize = 1184;
 const SEV_SNP_POLICY_DEBUG_BIT: u64 = 1 << 19;
 const SEV_SNP_POLICY_SMT_BIT: u64 = 1 << 16;
-const SEV_SNP_DEVICE_PATHS: &[&str] = &["/dev/sev-guest", "/sys/kernel/config/tsm/report"];
+const SEV_SNP_DEVICE_PATHS: &[&str] = &["/dev/sev-guest"];
+const SEV_SNP_TSM_PROVIDERS: &[&str] = &["sev_guest"];
 
 /// Parsed AMD SEV-SNP 1,184-byte attestation report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,17 +159,20 @@ impl TeeProvider for AmdSevSnpProvider {
     }
 
     fn capabilities(&self) -> TeeCapabilities {
+        let tsm = super::configfs_tsm::has_provider(SEV_SNP_TSM_PROVIDERS);
+        let mut probed_paths: Vec<String> = SEV_SNP_DEVICE_PATHS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        probed_paths.push(super::configfs_tsm::TSM_REPORT_ROOT.to_string());
         TeeCapabilities {
             backend: TeeBackend::AmdSevSnp,
             security_tier: SecurityTier::HardwareConfidentialVm,
             supported_clouds: TeeBackend::AmdSevSnp.supported_clouds().to_vec(),
             hardware_attested_capable: true,
-            device_detected: any_path_exists(SEV_SNP_DEVICE_PATHS),
-            supports_fresh_quote: super::configfs_tsm::is_available(),
-            probed_paths: SEV_SNP_DEVICE_PATHS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            device_detected: any_path_exists(SEV_SNP_DEVICE_PATHS) || tsm,
+            supports_fresh_quote: tsm,
+            probed_paths,
             notes: "SNP 1184-byte ABI parser ready; attach an AMD VCEK/ASK/ARK ChainVerifier and \
                     /dev/sev-guest sidecar for live attestation and KMS key release"
                 .to_string(),
@@ -177,6 +181,7 @@ impl TeeProvider for AmdSevSnpProvider {
 
     fn is_available(&self) -> bool {
         any_path_exists(SEV_SNP_DEVICE_PATHS)
+            || super::configfs_tsm::has_provider(SEV_SNP_TSM_PROVIDERS)
     }
 
     fn derive_sealing_key(&self, _sealed_data_path: &Path) -> TeeResult<Zeroizing<[u8; 32]>> {
@@ -242,7 +247,7 @@ impl TeeProvider for AmdSevSnpProvider {
 
     fn attest(&self, report_data: &[u8; 64]) -> TeeResult<TeeMeasurement> {
         let tsm = super::configfs_tsm::request_tsm_report(report_data)?;
-        super::configfs_tsm::ensure_provider(&tsm, &["sev_guest"])?;
+        super::configfs_tsm::ensure_provider(&tsm, SEV_SNP_TSM_PROVIDERS)?;
         let policy = TeeEvidencePolicy {
             allowed_backends: vec![TeeBackend::AmdSevSnp],
             // Fail closed: never downgrade cryptographic chain verification when no verifier is attached.

@@ -33,12 +33,8 @@ use crate::tee::error::{TeeError, TeeResult};
 
 const MAX_JWT_BYTES: usize = 64 * 1024;
 const GCP_CONFIDENTIAL_ISSUER: &str = "https://confidentialcomputing.googleapis.com";
-const CLOUD_CVM_DEVICE_PATHS: &[&str] = &[
-    "/dev/sev-guest",
-    "/dev/tdx_guest",
-    "/dev/tdx-guest",
-    "/sys/kernel/config/tsm/report",
-];
+const CLOUD_CVM_DEVICE_PATHS: &[&str] = &["/dev/sev-guest", "/dev/tdx_guest", "/dev/tdx-guest"];
+const CLOUD_CVM_TSM_PROVIDERS: &[&str] = &["sev_guest", "tdx_guest"];
 
 /// Parsed JOSE header and JSON payload of a cloud attestation JWT.
 #[derive(Debug, Clone)]
@@ -236,17 +232,20 @@ impl TeeProvider for AzureConfidentialProvider {
     }
 
     fn capabilities(&self) -> TeeCapabilities {
+        let tsm = super::configfs_tsm::has_provider(CLOUD_CVM_TSM_PROVIDERS);
+        let mut probed_paths: Vec<String> = CLOUD_CVM_DEVICE_PATHS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        probed_paths.push(super::configfs_tsm::TSM_REPORT_ROOT.to_string());
         TeeCapabilities {
             backend: TeeBackend::AzureConfidential,
             security_tier: SecurityTier::HardwareConfidentialVm,
             supported_clouds: TeeBackend::AzureConfidential.supported_clouds().to_vec(),
             hardware_attested_capable: true,
-            device_detected: any_path_exists(CLOUD_CVM_DEVICE_PATHS),
+            device_detected: any_path_exists(CLOUD_CVM_DEVICE_PATHS) || tsm,
             supports_fresh_quote: false,
-            probed_paths: CLOUD_CVM_DEVICE_PATHS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            probed_paths,
             notes:
                 "Validates Microsoft Azure Attestation (MAA) JWT claims for sevsnpvm/tdxvm/sgx. \
                     Attach a JWKS ChainVerifier to mark crypto_chain_verified=true."
@@ -256,6 +255,7 @@ impl TeeProvider for AzureConfidentialProvider {
 
     fn is_available(&self) -> bool {
         any_path_exists(CLOUD_CVM_DEVICE_PATHS)
+            || super::configfs_tsm::has_provider(CLOUD_CVM_TSM_PROVIDERS)
     }
 
     fn derive_sealing_key(&self, _sealed_data_path: &Path) -> TeeResult<Zeroizing<[u8; 32]>> {
@@ -432,17 +432,20 @@ impl TeeProvider for GcpConfidentialProvider {
     }
 
     fn capabilities(&self) -> TeeCapabilities {
+        let tsm = super::configfs_tsm::has_provider(CLOUD_CVM_TSM_PROVIDERS);
+        let mut probed_paths: Vec<String> = CLOUD_CVM_DEVICE_PATHS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        probed_paths.push(super::configfs_tsm::TSM_REPORT_ROOT.to_string());
         TeeCapabilities {
             backend: TeeBackend::GcpConfidential,
             security_tier: SecurityTier::HardwareConfidentialVm,
             supported_clouds: TeeBackend::GcpConfidential.supported_clouds().to_vec(),
             hardware_attested_capable: true,
-            device_detected: any_path_exists(CLOUD_CVM_DEVICE_PATHS),
+            device_detected: any_path_exists(CLOUD_CVM_DEVICE_PATHS) || tsm,
             supports_fresh_quote: false,
-            probed_paths: CLOUD_CVM_DEVICE_PATHS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            probed_paths,
             notes: "Validates Google Cloud Confidential Space OIDC JWT claims (hwmodel, secboot, \
                     dbgstat, submods.container.image_digest). Attach a JWKS ChainVerifier to mark \
                     crypto_chain_verified=true."
@@ -452,6 +455,7 @@ impl TeeProvider for GcpConfidentialProvider {
 
     fn is_available(&self) -> bool {
         any_path_exists(CLOUD_CVM_DEVICE_PATHS)
+            || super::configfs_tsm::has_provider(CLOUD_CVM_TSM_PROVIDERS)
     }
 
     fn derive_sealing_key(&self, _sealed_data_path: &Path) -> TeeResult<Zeroizing<[u8; 32]>> {

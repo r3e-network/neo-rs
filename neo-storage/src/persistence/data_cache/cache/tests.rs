@@ -2379,3 +2379,103 @@ fn cross_tier_raw_writes_preserve_last_write_wins() {
         Some(b"c2".as_slice())
     );
 }
+
+#[test]
+fn commit_only_raw_writes_preserve_chronology() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+    let k = StorageKey::create(i32::MIN, 0x05);
+
+    // singleton -> stage_commit_only_raw_writes
+    let store1 = Arc::new(MemoryStore::new());
+    let mut c1 = StoreCache::new_from_snapshot(store1.snapshot());
+    c1.data_cache()
+        .stage_bulk_raw_singleton_write(k.to_array(), b"s1".to_vec())
+        .unwrap();
+    c1.data_cache()
+        .stage_commit_only_raw_writes(vec![(k.to_array(), b"c1".to_vec())])
+        .unwrap();
+    c1.try_commit().unwrap();
+    assert_eq!(
+        store1.snapshot().try_get(&k.to_array()).as_deref(),
+        Some(b"c1".as_slice())
+    );
+
+    // singleton -> stage_commit_only_raw_writes_iter
+    let store2 = Arc::new(MemoryStore::new());
+    let mut c2 = StoreCache::new_from_snapshot(store2.snapshot());
+    c2.data_cache()
+        .stage_bulk_raw_singleton_write(k.to_array(), b"s2".to_vec())
+        .unwrap();
+    c2.data_cache()
+        .stage_commit_only_raw_writes_iter(std::iter::once((k.to_array(), b"i2".to_vec())))
+        .unwrap();
+    c2.try_commit().unwrap();
+    assert_eq!(
+        store2.snapshot().try_get(&k.to_array()).as_deref(),
+        Some(b"i2".as_slice())
+    );
+
+    // singleton + owned -> stage_commit_only_raw_arena
+    let store3 = Arc::new(MemoryStore::new());
+    let mut c3 = StoreCache::new_from_snapshot(store3.snapshot());
+    c3.data_cache()
+        .stage_bulk_raw_singleton_write(k.to_array(), b"s3".to_vec())
+        .unwrap();
+    let mut arena = crate::persistence::data_cache::RawWriteArena::default();
+    arena.push(&k.to_array(), b"a3");
+    c3.data_cache().stage_commit_only_raw_arena(arena).unwrap();
+    c3.try_commit().unwrap();
+    assert_eq!(
+        store3.snapshot().try_get(&k.to_array()).as_deref(),
+        Some(b"a3".as_slice())
+    );
+}
+
+#[test]
+fn concurrent_reader_sees_demoted_singleton() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Arc::new(MemoryStore::new());
+    let cache = StoreCache::new_from_snapshot(store.snapshot());
+    let dc = cache.data_cache_arc();
+    let k = StorageKey::create(i32::MIN, 0x05);
+    let k2 = StorageKey::create(i32::MIN, 0x06);
+    let raw_k = k.to_array();
+    let raw_k2 = k2.to_array();
+    dc.stage_bulk_raw_singleton_write(raw_k.clone(), b"live".to_vec())
+        .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let dc_r = Arc::clone(&dc);
+        let k_r = k.clone();
+        let raw_r = raw_k.clone();
+        let done_r = Arc::clone(&done);
+        readers.push(std::thread::spawn(move || {
+            while !done_r.load(Ordering::Relaxed) {
+                assert!(
+                    dc_r.get(&k_r).is_some(),
+                    "reader missed continuously present key during demotion"
+                );
+                assert!(
+                    dc_r.contains_state_root_key_cached(0x05, &raw_r),
+                    "contains_state_root_key_cached missed key during demotion"
+                );
+            }
+        }));
+    }
+
+    for i in 0..200u32 {
+        dc.stage_bulk_raw_singleton_write(raw_k.clone(), b"live".to_vec())
+            .unwrap();
+        dc.stage_bulk_raw_slice(&raw_k2, &i.to_le_bytes()).unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+}

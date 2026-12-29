@@ -176,6 +176,10 @@ impl Pkcs11Inner {
         class: ObjectClass,
         key_id: &str,
     ) -> HsmResult<ObjectHandle> {
+        if key_id.is_empty() {
+            return Err(HsmError::KeyNotFound(String::new()));
+        }
+
         let first_match = |template: &[Attribute]| {
             session
                 .find_objects(template)
@@ -193,6 +197,7 @@ impl Pkcs11Inner {
 
         // Fall back to the ID (hex-encoded)
         if let Ok(id_bytes) = Hex::try_decode(key_id)
+            && !id_bytes.is_empty()
             && let Some(obj) = first_match(&[Attribute::Class(class), Attribute::Id(id_bytes)])?
         {
             return Ok(obj);
@@ -230,17 +235,17 @@ impl Pkcs11Inner {
             )
             .map_err(|e| HsmError::Pkcs11Error(e.to_string()))?;
 
-        let mut label: Option<String> = None;
-        let mut key_id: Option<String> = None;
+        let mut label_bytes: Option<Vec<u8>> = None;
+        let mut id_bytes: Option<Vec<u8>> = None;
         let mut public_key: Option<Vec<u8>> = None;
 
         for attr in attrs {
             match attr {
                 Attribute::Label(l) => {
-                    label = Some(String::from_utf8_lossy(&l).to_string());
+                    label_bytes = Some(l);
                 }
                 Attribute::Id(id) => {
-                    key_id = Some(Hex::encode(&id));
+                    id_bytes = Some(id);
                 }
                 Attribute::EcPoint(point) => {
                     // EC point is DER-encoded, extract the raw point
@@ -253,9 +258,7 @@ impl Pkcs11Inner {
             }
         }
 
-        let key_id = key_id
-            .or_else(|| label.clone())
-            .ok_or_else(|| HsmError::Pkcs11Error("Key has no label or ID".to_string()))?;
+        let (key_id, label) = resolve_key_identity(label_bytes, id_bytes)?;
 
         let public_key = public_key
             .ok_or_else(|| HsmError::Pkcs11Error("Could not get public key".to_string()))?;
@@ -536,5 +539,45 @@ impl HsmSigner for Pkcs11Signer {
 
     async fn verify_device(&self) -> HsmResult<bool> {
         Ok(self.is_ready())
+    }
+}
+
+fn resolve_key_identity(
+    label: Option<Vec<u8>>,
+    id: Option<Vec<u8>>,
+) -> HsmResult<(String, Option<String>)> {
+    let label =
+        label.and_then(|l| (!l.is_empty()).then(|| String::from_utf8_lossy(&l).to_string()));
+    let key_id = id.and_then(|b| (!b.is_empty()).then(|| Hex::encode(&b)));
+    let key_id = key_id
+        .or_else(|| label.clone())
+        .ok_or_else(|| HsmError::Pkcs11Error("Key has no label or ID".to_string()))?;
+    Ok((key_id, label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_key_identity_ignores_empty_id_and_label() {
+        let (key_id, label) =
+            resolve_key_identity(Some(b"validator-b".to_vec()), Some(vec![])).unwrap();
+        assert_eq!(key_id, "validator-b");
+        assert_eq!(label.as_deref(), Some("validator-b"));
+
+        let (key_id, label) =
+            resolve_key_identity(Some(b"validator-b".to_vec()), Some(vec![0xab, 0xcd])).unwrap();
+        assert_eq!(key_id, "abcd");
+        assert_eq!(label.as_deref(), Some("validator-b"));
+
+        assert!(matches!(
+            resolve_key_identity(Some(vec![]), Some(vec![])),
+            Err(HsmError::Pkcs11Error(_))
+        ));
+        assert!(matches!(
+            resolve_key_identity(None, None),
+            Err(HsmError::Pkcs11Error(_))
+        ));
     }
 }

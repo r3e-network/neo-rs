@@ -23,11 +23,8 @@ const TDX_TEE_TYPE: u32 = 0x0000_0081;
 const TDX_HEADER_LEN: usize = 48;
 const TDX_TD10_BODY_LEN: usize = 584;
 const TDX_MIN_QUOTE_LEN: usize = TDX_HEADER_LEN + TDX_TD10_BODY_LEN + 4;
-const TDX_DEVICE_PATHS: &[&str] = &[
-    "/dev/tdx_guest",
-    "/dev/tdx-guest",
-    "/sys/kernel/config/tsm/report",
-];
+const TDX_DEVICE_PATHS: &[&str] = &["/dev/tdx_guest", "/dev/tdx-guest"];
+const TDX_TSM_PROVIDERS: &[&str] = &["tdx_guest"];
 
 /// Parsed Intel TDX Quote v4 (TD10 report body).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,14 +176,18 @@ impl TeeProvider for IntelTdxProvider {
     }
 
     fn capabilities(&self) -> TeeCapabilities {
+        let tsm = super::configfs_tsm::has_provider(TDX_TSM_PROVIDERS);
+        let mut probed_paths: Vec<String> =
+            TDX_DEVICE_PATHS.iter().map(|s| (*s).to_string()).collect();
+        probed_paths.push(super::configfs_tsm::TSM_REPORT_ROOT.to_string());
         TeeCapabilities {
             backend: TeeBackend::IntelTdx,
             security_tier: SecurityTier::HardwareConfidentialVm,
             supported_clouds: TeeBackend::IntelTdx.supported_clouds().to_vec(),
             hardware_attested_capable: true,
-            device_detected: any_path_exists(TDX_DEVICE_PATHS),
-            supports_fresh_quote: super::configfs_tsm::is_available(),
-            probed_paths: TDX_DEVICE_PATHS.iter().map(|s| (*s).to_string()).collect(),
+            device_detected: any_path_exists(TDX_DEVICE_PATHS) || tsm,
+            supports_fresh_quote: tsm,
+            probed_paths,
             notes: "TD Quote v4 parser ready; attach an Intel DCAP/PCCS ChainVerifier (or \
                     cloud MAA/OIDC verifier) and TDX guest sidecar for live quotes and sealing"
                 .to_string(),
@@ -194,7 +195,7 @@ impl TeeProvider for IntelTdxProvider {
     }
 
     fn is_available(&self) -> bool {
-        any_path_exists(TDX_DEVICE_PATHS)
+        any_path_exists(TDX_DEVICE_PATHS) || super::configfs_tsm::has_provider(TDX_TSM_PROVIDERS)
     }
 
     fn derive_sealing_key(&self, _sealed_data_path: &Path) -> TeeResult<Zeroizing<[u8; 32]>> {
@@ -252,7 +253,7 @@ impl TeeProvider for IntelTdxProvider {
 
     fn attest(&self, report_data: &[u8; 64]) -> TeeResult<TeeMeasurement> {
         let tsm = super::configfs_tsm::request_tsm_report(report_data)?;
-        super::configfs_tsm::ensure_provider(&tsm, &["tdx_guest"])?;
+        super::configfs_tsm::ensure_provider(&tsm, TDX_TSM_PROVIDERS)?;
         let policy = TeeEvidencePolicy {
             allowed_backends: vec![TeeBackend::IntelTdx],
             // Fail closed: never downgrade cryptographic chain verification when no verifier is attached.

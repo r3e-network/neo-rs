@@ -51,6 +51,41 @@ pub fn is_available() -> bool {
     Path::new(TSM_REPORT_ROOT).is_dir()
 }
 
+/// Probes the active kernel `configfs-tsm` provider string at `root`, if present.
+#[must_use]
+pub fn probe_provider_at(root: &Path) -> Option<String> {
+    if !root.is_dir() {
+        return None;
+    }
+    let seq = ENTRY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let entry_dir = root.join(format!("neo-tsm-probe-{}-{seq}", std::process::id()));
+    fs::create_dir(&entry_dir).ok()?;
+    let _guard = EntryGuard {
+        path: entry_dir.clone(),
+    };
+    let provider = fs::read_to_string(entry_dir.join("provider")).ok()?;
+    let trimmed = provider.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Probes the default kernel `/sys/kernel/config/tsm/report` provider string.
+#[must_use]
+pub fn probe_provider() -> Option<String> {
+    probe_provider_at(Path::new(TSM_REPORT_ROOT))
+}
+
+/// Returns `true` when `root` exposes a `configfs-tsm` provider listed in `accepted`.
+#[must_use]
+pub fn has_provider_at(root: &Path, accepted: &[&str]) -> bool {
+    probe_provider_at(root).is_some_and(|p| accepted.iter().any(|a| *a == p))
+}
+
+/// Returns `true` when `/sys/kernel/config/tsm/report` exposes one of `accepted`.
+#[must_use]
+pub fn has_provider(accepted: &[&str]) -> bool {
+    has_provider_at(Path::new(TSM_REPORT_ROOT), accepted)
+}
+
 /// Requests a fresh hardware-signed report from the default kernel
 /// `/sys/kernel/config/tsm/report` interface binding `report_data`.
 pub fn request_tsm_report(report_data: &[u8; 64]) -> TeeResult<TsmReport> {
@@ -147,5 +182,11 @@ mod tests {
         };
         assert!(ensure_provider(&sample, &["sev_guest"]).is_ok());
         assert!(ensure_provider(&sample, &["tdx_guest"]).is_err());
+
+        assert!(probe_provider_at(missing).is_none());
+        assert!(!has_provider_at(missing, &["tdx_guest"]));
+        assert!(probe_provider_at(temp.path()).is_none());
+        assert!(!has_provider_at(temp.path(), &["tdx_guest"]));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 }

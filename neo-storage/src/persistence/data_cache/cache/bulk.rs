@@ -116,7 +116,7 @@ impl PersistenceDataCache {
         }
         key.with_serialized_bytes(|raw_key| {
             let state = self.shared.inner.read();
-            if singleton_maybe
+            if !state.singleton_raw_writes.is_empty()
                 && let Some((_, value)) = state
                     .singleton_raw_writes
                     .iter()
@@ -125,6 +125,8 @@ impl PersistenceDataCache {
             {
                 return Some(f(value.as_slice()));
             }
+            let bulk_maybe =
+                (self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0;
             if bulk_maybe {
                 return state.lookup_bulk_or_owned_raw(raw_key).map(f);
             }
@@ -572,6 +574,7 @@ impl PersistenceDataCache {
         }
 
         let mut state = self.shared.inner.write();
+        self.demote_singletons_to_owned(&mut state);
         state.owned_raw_writes.extend(entries);
         // Mark bulk_raw_prefix_mask non-zero so merge_from_child/commit_and_drain see staged commit-only puts.
         self.shared
@@ -602,6 +605,7 @@ impl PersistenceDataCache {
         }
 
         let mut state = self.shared.inner.write();
+        self.demote_higher_tiers_to_bulk(&mut state);
         if state.bulk_raw_writes.is_empty() {
             state.bulk_raw_writes = arena;
         } else {
@@ -636,6 +640,7 @@ impl PersistenceDataCache {
         }
 
         let mut state = self.shared.inner.write();
+        self.demote_singletons_to_owned(&mut state);
         if state.owned_raw_writes.is_empty() {
             state.owned_raw_writes = entries;
         } else {
