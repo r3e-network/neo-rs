@@ -87,6 +87,13 @@ impl PersistenceDataCache {
                     if let Some(ref cache) = self.hot_key_cache {
                         cache.invalidate(&key);
                     }
+                    if key.id == i32::MIN
+                        && (!state.bulk_raw_writes.is_empty()
+                            || !state.owned_raw_writes.is_empty()
+                            || !state.singleton_raw_writes.is_empty())
+                    {
+                        key.with_serialized_bytes(|raw_key| state.evict_raw_key(raw_key));
+                    }
                     let InnerState {
                         dictionary,
                         live_cells,
@@ -334,19 +341,65 @@ impl PersistenceDataCache {
         next_state: impl Fn(TrackState) -> DataCacheResult<TrackState>,
     ) -> DataCacheResult {
         use hashbrown::hash_map::Entry;
+        let has_raw = key.id == i32::MIN
+            && (!state.bulk_raw_writes.is_empty()
+                || !state.owned_raw_writes.is_empty()
+                || !state.singleton_raw_writes.is_empty());
+        let in_raw = has_raw && key.with_serialized_bytes(|raw_key| state.has_raw_key(raw_key));
         let InnerState {
             dictionary,
             live_cells,
             state_root_dict_prefix_mask,
-            ..
+            bulk_raw_writes,
+            owned_raw_writes,
+            singleton_raw_writes,
+            raw_write_index,
         } = state;
         if key.id == i32::MIN {
             *state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(&key);
         }
+        let evict_if_raw = |k: &StorageKey,
+                            bulk: &mut RawWriteArena,
+                            owned: &mut Vec<(Vec<u8>, Vec<u8>)>,
+                            singletons: &mut Vec<(Vec<u8>, Vec<u8>)>,
+                            index: &mut RwLock<RawWriteIndex>| {
+            if in_raw {
+                k.with_serialized_bytes(|raw_key| {
+                    let mut evicted = false;
+                    if !singletons.is_empty() {
+                        let before = singletons.len();
+                        singletons.retain(|(rk, _)| rk.as_slice() != raw_key);
+                        evicted |= singletons.len() != before;
+                    }
+                    if !owned.is_empty() {
+                        let before = owned.len();
+                        owned.retain(|(rk, _)| rk.as_slice() != raw_key);
+                        evicted |= owned.len() != before;
+                    }
+                    if !bulk.is_empty() {
+                        evicted |= bulk.remove_key(raw_key);
+                    }
+                    if evicted {
+                        index.get_mut().clear();
+                    }
+                });
+            }
+        };
         match dictionary.entry(key) {
             Entry::Occupied(mut occupied) => {
-                let prev_state = occupied.get().state;
+                let prev_state = if in_raw {
+                    TrackState::Added
+                } else {
+                    occupied.get().state
+                };
                 let new_state = next_state(prev_state)?;
+                evict_if_raw(
+                    occupied.key(),
+                    bulk_raw_writes,
+                    owned_raw_writes,
+                    singleton_raw_writes,
+                    raw_write_index,
+                );
                 if !live_cells.is_empty() {
                     if matches!(prev_state, TrackState::Deleted | TrackState::NotFound) {
                         live_cells.remove(occupied.key());
@@ -367,7 +420,19 @@ impl PersistenceDataCache {
                 entry.state = new_state;
             }
             Entry::Vacant(vacant) => {
-                let new_state = next_state(TrackState::NotFound)?;
+                let prev_state = if in_raw {
+                    TrackState::Added
+                } else {
+                    TrackState::NotFound
+                };
+                let new_state = next_state(prev_state)?;
+                evict_if_raw(
+                    vacant.key(),
+                    bulk_raw_writes,
+                    owned_raw_writes,
+                    singleton_raw_writes,
+                    raw_write_index,
+                );
                 if !live_cells.is_empty() {
                     live_cells.remove(vacant.key());
                 }
@@ -375,7 +440,7 @@ impl PersistenceDataCache {
                     operation,
                     origin,
                     vacant.key(),
-                    Some(TrackState::NotFound),
+                    Some(prev_state),
                     Some(new_state),
                     Some(&value),
                 );
@@ -608,6 +673,16 @@ impl PersistenceDataCache {
         let observer = self.current_access_observer();
         {
             let mut state = self.shared.inner.write();
+            if key.id == i32::MIN
+                && (!state.bulk_raw_writes.is_empty()
+                    || !state.owned_raw_writes.is_empty()
+                    || !state.singleton_raw_writes.is_empty())
+            {
+                let evicted_raw = key.with_serialized_bytes(|raw_key| state.evict_raw_key(raw_key));
+                if evicted_raw && !state.live_cells.is_empty() {
+                    state.live_cells.remove(key);
+                }
+            }
             let InnerState {
                 dictionary,
                 live_cells,
@@ -737,8 +812,19 @@ impl PersistenceDataCache {
     pub(super) fn apply_delete(&self, key: &StorageKey) {
         use hashbrown::hash_map::Entry;
 
+        let mut evicted_raw = false;
         {
             let mut state = self.shared.inner.write();
+            if key.id == i32::MIN
+                && (!state.bulk_raw_writes.is_empty()
+                    || !state.owned_raw_writes.is_empty()
+                    || !state.singleton_raw_writes.is_empty())
+            {
+                evicted_raw = key.with_serialized_bytes(|raw_key| state.evict_raw_key(raw_key));
+                if evicted_raw && !state.live_cells.is_empty() {
+                    state.live_cells.remove(key);
+                }
+            }
             let InnerState {
                 dictionary,
                 live_cells,
@@ -840,6 +926,9 @@ impl PersistenceDataCache {
             None
         };
         if store_item.is_none() {
+            if evicted_raw && let Some(ref cache) = self.hot_key_cache {
+                cache.invalidate(key);
+            }
             log_watched_storage_event(
                 "delete",
                 "apply_delete_not_found_skip",
@@ -852,6 +941,13 @@ impl PersistenceDataCache {
         }
 
         let mut state = self.shared.inner.write();
+        if key.id == i32::MIN
+            && (!state.bulk_raw_writes.is_empty()
+                || !state.owned_raw_writes.is_empty()
+                || !state.singleton_raw_writes.is_empty())
+        {
+            key.with_serialized_bytes(|raw_key| state.evict_raw_key(raw_key));
+        }
         if !state.live_cells.is_empty() {
             state.live_cells.remove(key);
         }
@@ -934,6 +1030,13 @@ impl PersistenceDataCache {
             return self.try_delete(key);
         }
         let mut state = self.shared.inner.write();
+        if key.id == i32::MIN
+            && (!state.bulk_raw_writes.is_empty()
+                || !state.owned_raw_writes.is_empty()
+                || !state.singleton_raw_writes.is_empty())
+        {
+            key.with_serialized_bytes(|raw_key| state.evict_raw_key(raw_key));
+        }
         if !state.live_cells.is_empty() {
             state.live_cells.remove(key);
         }
@@ -1002,6 +1105,13 @@ impl PersistenceDataCache {
         };
         {
             let mut state = self.shared.inner.write();
+            if key.id == i32::MIN
+                && (!state.bulk_raw_writes.is_empty()
+                    || !state.owned_raw_writes.is_empty()
+                    || !state.singleton_raw_writes.is_empty())
+            {
+                key.with_serialized_bytes(|raw_key| state.evict_raw_key(raw_key));
+            }
             if !state.live_cells.is_empty() {
                 state.live_cells.remove(&key);
             }
@@ -1077,6 +1187,30 @@ impl PersistenceDataCache {
     }
 
     fn commit_writable(&self) {
+        let migrate_raw_entry = |dictionary: &mut hashbrown::HashMap<
+            StorageKey,
+            Trackable,
+            crate::persistence::data_cache::trackable::FastStorageHashBuilder,
+        >,
+                                 live_cells: &mut hashbrown::HashMap<
+            StorageKey,
+            LiveStorageItem,
+            crate::persistence::data_cache::trackable::FastStorageHashBuilder,
+        >,
+                                 mirrors_out: &mut u64,
+                                 raw_k: &[u8],
+                                 raw_v: &[u8]| {
+            let sk = StorageKey::from_bytes(raw_k);
+            if let Some(ref cache) = self.hot_key_cache {
+                cache.invalidate(&sk);
+            }
+            *mirrors_out |= Self::overlay_mirror_bit(sk.id);
+            let item = StorageItem::from_slice(raw_v);
+            if let Some(cell) = live_cells.get(&sk) {
+                *cell.write() = item.clone();
+            }
+            dictionary.insert(sk, Trackable::new(item, TrackState::None));
+        };
         let mut migrated_mirrors = 0u64;
         if !self.isolated_fork
             && let Some(ref parent) = self.commit_parent
@@ -1089,31 +1223,21 @@ impl PersistenceDataCache {
                 let mut state = self.shared.inner.write();
                 let InnerState {
                     dictionary,
+                    live_cells,
                     bulk_raw_writes,
                     owned_raw_writes,
                     singleton_raw_writes,
                     raw_write_index,
                     ..
                 } = &mut *state;
-                let mut migrate_raw = |raw_k: &[u8], raw_v: &[u8]| {
-                    let sk = StorageKey::from_bytes(raw_k);
-                    if let Some(ref cache) = self.hot_key_cache {
-                        cache.invalidate(&sk);
-                    }
-                    migrated_mirrors |= Self::overlay_mirror_bit(sk.id);
-                    dictionary.insert(
-                        sk,
-                        Trackable::new(StorageItem::from_slice(raw_v), TrackState::None),
-                    );
-                };
                 for (raw_k, raw_v) in bulk_raw_writes.iter() {
-                    migrate_raw(raw_k, raw_v);
+                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
                 }
                 for (raw_k, raw_v) in owned_raw_writes.iter() {
-                    migrate_raw(raw_k, raw_v);
+                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
                 }
                 for (raw_k, raw_v) in singleton_raw_writes.iter() {
-                    migrate_raw(raw_k, raw_v);
+                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
                 }
                 let mask = self.shared.bulk_raw_prefix_mask.swap(0, Ordering::AcqRel);
                 let singleton_mask = self
@@ -1170,31 +1294,21 @@ impl PersistenceDataCache {
                 let mut state = self.shared.inner.write();
                 let InnerState {
                     dictionary,
+                    live_cells,
                     bulk_raw_writes,
                     owned_raw_writes,
                     singleton_raw_writes,
                     raw_write_index,
                     ..
                 } = &mut *state;
-                let mut migrate_raw = |raw_k: &[u8], raw_v: &[u8]| {
-                    let sk = StorageKey::from_bytes(raw_k);
-                    if let Some(ref cache) = self.hot_key_cache {
-                        cache.invalidate(&sk);
-                    }
-                    migrated_mirrors |= Self::overlay_mirror_bit(sk.id);
-                    dictionary.insert(
-                        sk,
-                        Trackable::new(StorageItem::from_slice(raw_v), TrackState::None),
-                    );
-                };
                 for (raw_k, raw_v) in bulk_raw_writes.iter() {
-                    migrate_raw(raw_k, raw_v);
+                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
                 }
                 for (raw_k, raw_v) in owned_raw_writes.iter() {
-                    migrate_raw(raw_k, raw_v);
+                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
                 }
                 for (raw_k, raw_v) in singleton_raw_writes.iter() {
-                    migrate_raw(raw_k, raw_v);
+                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
                 }
                 self.shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
                 self.shared
@@ -1249,25 +1363,14 @@ impl PersistenceDataCache {
         let existing = self.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
         // Migrate raw write arenas into dictionary mirrors before clearing so
         // snapshot-backed caches keep read-your-writes consistency post-commit.
-        let mut migrate_raw = |raw_k: &[u8], raw_v: &[u8]| {
-            let sk = StorageKey::from_bytes(raw_k);
-            if let Some(ref cache) = self.hot_key_cache {
-                cache.invalidate(&sk);
-            }
-            mirrors |= Self::overlay_mirror_bit(sk.id);
-            dictionary.insert(
-                sk,
-                Trackable::new(StorageItem::from_slice(raw_v), TrackState::None),
-            );
-        };
         for (raw_k, raw_v) in bulk_raw_writes.iter() {
-            migrate_raw(raw_k, raw_v);
+            migrate_raw_entry(dictionary, live_cells, &mut mirrors, raw_k, raw_v);
         }
         for (raw_k, raw_v) in owned_raw_writes.drain(..) {
-            migrate_raw(&raw_k, &raw_v);
+            migrate_raw_entry(dictionary, live_cells, &mut mirrors, &raw_k, &raw_v);
         }
         for (raw_k, raw_v) in singleton_raw_writes.drain(..) {
-            migrate_raw(&raw_k, &raw_v);
+            migrate_raw_entry(dictionary, live_cells, &mut mirrors, &raw_k, &raw_v);
         }
         bulk_raw_writes.clear();
         raw_write_index.get_mut().clear();

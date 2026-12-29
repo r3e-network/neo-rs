@@ -813,10 +813,13 @@ impl StageBWorker {
         let snapshot = cache.data_cache();
         let mut committed_roots: Vec<StateRoot> = Vec::with_capacity(batch.len());
         let batch_has_folded_span = batch.iter().any(|w| w.span_start_height < w.height);
-        if batch_has_folded_span && self.flat_history.is_some() {
+        let batch_missing_reverse = batch.iter().any(|w| w.reverse_changes.is_none());
+        if (batch_has_folded_span || batch_missing_reverse) && self.flat_history.is_some() {
             debug!(
                 target: "neo::state_service",
-                "detaching flat history store during non-contiguous folded-span import"
+                folded_span = batch_has_folded_span,
+                missing_reverse = batch_missing_reverse,
+                "detaching flat history store during non-contiguous or reverse-less batch"
             );
             self.detach_flat_history();
         }
@@ -1060,6 +1063,9 @@ impl StageBWorker {
                             }
                         }
                         None => {
+                            if self.flat_history.is_some() {
+                                self.detach_flat_history();
+                            }
                             if let Some(ref ring) = self.undo_ring {
                                 ring.clear();
                             }

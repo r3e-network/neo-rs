@@ -282,6 +282,7 @@ impl StateServiceCommitHandlers {
             trie_state.root_horizon_initialized = true;
         }
         self.undo_ring.clear();
+        self.detach_flat_history();
         if let Some(ss) = state_store {
             let _ = ss.on_local_root_committed(&rebuilt_root);
         }
@@ -1281,7 +1282,7 @@ impl StateServiceCommitHandlers {
             }
             return Err(err);
         }
-        if !self.full_state && self.has_flat_history.load(Ordering::Acquire) {
+        if !self.full_state && !pruned_height_gap && self.has_flat_history.load(Ordering::Acquire) {
             stage_root_height_in_snapshot(snapshot, &root_hash, height)?;
         }
         if let Some(changes) = staged_changes_for_commit {
@@ -1300,6 +1301,7 @@ impl StateServiceCommitHandlers {
             }
             trie_state.pending_state_root = Some(state_root);
             trie_state.pending_root_node = Some(root_node);
+            trie_state.pending_folded_span_detached = pruned_height_gap;
         }
         if let (Some(sink), Some(change_extraction), Some(mpt)) =
             (profile_sink, change_extraction, mpt)

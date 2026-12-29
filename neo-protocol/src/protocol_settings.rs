@@ -85,10 +85,46 @@ pub struct ProtocolSettings {
 }
 
 impl ProtocolSettings {
+    /// Creates a new `ProtocolSettings` from basic parameters, returning an error
+    /// if any parameter fails config validation.
+    pub fn try_new(
+        magic: u32,
+        address_version: u8,
+        standby_committee: Vec<String>,
+        seed_list: Vec<String>,
+        max_transactions_per_block: u32,
+        memory_pool_max_transactions: u32,
+        milliseconds_per_block: u32,
+    ) -> Result<Self, String> {
+        use crate::config::ProtocolConfigData as ConfigSettings;
+
+        let validators_count = standby_committee.len().min(7) as u32;
+        let config = ConfigSettings {
+            network: magic,
+            address_version,
+            standby_validators: standby_committee,
+            validators_count,
+            seed_list,
+            ms_per_block: milliseconds_per_block as u64,
+            max_transactions_per_block,
+            max_valid_until_block_increment: 5760,
+            memory_pool_max_transactions,
+            max_traceable_blocks: 2_102_400,
+            initial_gas_distribution: neo_primitives::constants::INITIAL_GAS_DISTRIBUTION as i64,
+            hardforks: Default::default(),
+        };
+
+        Self::from_config(config)
+    }
+
     /// Create a new ProtocolSettings with basic parameters.
     ///
     /// This is a convenience constructor for migration and testing purposes.
     /// For production use, prefer loading from configuration files.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any argument fails [`Self::try_new`] validation.
     pub fn new(
         magic: u32,
         address_version: u8,
@@ -98,25 +134,16 @@ impl ProtocolSettings {
         memory_pool_max_transactions: u32,
         milliseconds_per_block: u32,
     ) -> Self {
-        use crate::config::ProtocolConfigData as ConfigSettings;
-
-        // Build a minimal config and convert
-        let config = ConfigSettings {
-            network: magic,
+        Self::try_new(
+            magic,
             address_version,
-            standby_validators: standby_committee,
-            validators_count: 7,
+            standby_committee,
             seed_list,
-            ms_per_block: milliseconds_per_block as u64,
             max_transactions_per_block,
-            max_valid_until_block_increment: 5760,
             memory_pool_max_transactions,
-            max_traceable_blocks: 2_102_400,
-            initial_gas_distribution: 52_000_000,
-            hardforks: Default::default(),
-        };
-
-        Self::from_config(config).unwrap_or_else(|_| Self::default())
+            milliseconds_per_block,
+        )
+        .expect("invalid ProtocolSettings arguments")
     }
 
     /// The number of members of the committee in NEO system.
@@ -389,6 +416,36 @@ mod tests {
         assert_eq!(
             ProtocolSettings::from_config(config).unwrap_err(),
             "initial_gas_distribution must be non-negative"
+        );
+    }
+
+    #[test]
+    fn new_and_try_new_match_genesis_gas_and_committee_count() {
+        let keys = crate::config::ProtocolConfigData::mainnet().standby_validators;
+        let four =
+            ProtocolSettings::new(12345, 53, keys[..4].to_vec(), vec![], 512, 50_000, 15_000);
+        assert_eq!(four.initial_gas_distribution, 5_200_000_000_000_000);
+        assert_eq!(four.validators_count, 4);
+
+        let full = ProtocolSettings::new(12345, 53, keys, vec![], 512, 50_000, 15_000);
+        assert_eq!(full.initial_gas_distribution, 5_200_000_000_000_000);
+        assert_eq!(full.validators_count, 7);
+
+        assert!(
+            ProtocolSettings::try_new(
+                12345,
+                53,
+                vec!["not-hex".into()],
+                vec![],
+                512,
+                50_000,
+                15_000
+            )
+            .is_err()
+        );
+        assert!(
+            ProtocolSettings::try_new(12345, 53, vec![], vec![], 512, i32::MAX as u32 + 1, 15_000)
+                .is_err()
         );
     }
 }

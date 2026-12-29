@@ -318,6 +318,18 @@ impl RawWriteArena {
         }
     }
 
+    /// Removes all staged spans matching `raw_key`, returning `true` if any were removed.
+    pub(crate) fn remove_key(&mut self, raw_key: &[u8]) -> bool {
+        let before = self.spans.len();
+        let bytes = &self.bytes;
+        self.spans.retain(|&(ks, vs, _)| &bytes[ks..vs] != raw_key);
+        let removed = self.spans.len() != before;
+        if self.spans.is_empty() {
+            self.bytes.clear();
+        }
+        removed
+    }
+
     /// Reserves space for additional entries and approximate total bytes.
     #[inline]
     pub fn reserve(&mut self, additional_entries: usize, additional_bytes: usize) {
@@ -641,6 +653,37 @@ impl InnerState {
             .rev()
             .find(|(candidate, _)| *candidate == raw_key)
             .map(|(_, value)| value)
+    }
+
+    #[inline]
+    pub(crate) fn has_raw_key(&self, raw_key: &[u8]) -> bool {
+        self.singleton_raw_writes
+            .iter()
+            .any(|(k, _)| k.as_slice() == raw_key)
+            || self.lookup_bulk_or_owned_raw(raw_key).is_some()
+    }
+
+    pub(crate) fn evict_raw_key(&mut self, raw_key: &[u8]) -> bool {
+        let mut evicted = false;
+        if !self.singleton_raw_writes.is_empty() {
+            let before = self.singleton_raw_writes.len();
+            self.singleton_raw_writes
+                .retain(|(k, _)| k.as_slice() != raw_key);
+            evicted |= self.singleton_raw_writes.len() != before;
+        }
+        if !self.owned_raw_writes.is_empty() {
+            let before = self.owned_raw_writes.len();
+            self.owned_raw_writes
+                .retain(|(k, _)| k.as_slice() != raw_key);
+            evicted |= self.owned_raw_writes.len() != before;
+        }
+        if !self.bulk_raw_writes.is_empty() {
+            evicted |= self.bulk_raw_writes.remove_key(raw_key);
+        }
+        if evicted {
+            self.raw_write_index.get_mut().clear();
+        }
+        evicted
     }
 
     /// Looks up a single uncommitted raw key in `owned_raw_writes` / `bulk_raw_writes`

@@ -1143,3 +1143,104 @@ fn async_folded_span_and_fold_batch_detach_parent_flat_history() {
         assert!(!handlers.async_needs_reverse_changes());
     }
 }
+
+#[test]
+fn missing_reverse_and_sync_gaps_detach_flat_history_without_orphan_index() {
+    use crate::state_service::async_pipeline::{AsyncBlockWork, AsyncStateRootConfig};
+    use crate::state_service::commit_handlers::PREFIX_ROOT_HEIGHT;
+    use neo_storage::persistence::providers::static_file::{FlatHistoryStore, StaticFileConfig};
+
+    let has_0xf6 = |store: &Arc<dyn Store>| -> bool {
+        let prefix = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_ROOT_HEIGHT]);
+        store
+            .find(Some(&prefix), SeekDirection::Forward)
+            .next()
+            .is_some()
+    };
+
+    // Case 1: async single-block work with reverse_changes: None detaches before staging 0xf6.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let handlers = StateServiceCommitHandlers::new_with_full_state(
+            Arc::new(StoreCache::new(store.clone())),
+            true,
+            false,
+        )
+        .unwrap();
+        let history = Arc::new(
+            FlatHistoryStore::open(dir.path(), StaticFileConfig::default(), false).unwrap(),
+        );
+        handlers.set_flat_history(Some(history));
+        handlers
+            .enable_async_pipeline(store.clone(), None, AsyncStateRootConfig::default())
+            .unwrap();
+        let p = handlers.async_pipeline.lock().clone().unwrap();
+        p.submit_batch(vec![AsyncBlockWork {
+            span_start_height: 0,
+            height: 0,
+            block_hash: UInt256::from([0u8; 32]),
+            changeset: Vec::new(),
+            reverse_changes: None,
+            journaled: true,
+        }])
+        .unwrap();
+        p.wait_until_height(0, Duration::from_secs(5)).unwrap();
+        assert!(handlers.flat_history().is_none());
+        assert!(handlers.history_context().2.is_none());
+        assert!(!has_0xf6(&store));
+    }
+
+    // Case 2: sync pruned_height_gap detaches flat_history and writes no orphan 0xf6.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let handlers = StateServiceCommitHandlers::new_with_full_state(
+            Arc::new(StoreCache::new(store.clone())),
+            true,
+            false,
+        )
+        .unwrap();
+        let history = Arc::new(
+            FlatHistoryStore::open(dir.path(), StaticFileConfig::default(), false).unwrap(),
+        );
+        handlers.set_flat_history(Some(history));
+        let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+        handlers
+            .commit_block_with_options_and_horizon_root(
+                5,
+                cache.data_cache(),
+                true,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        cache.try_commit().unwrap();
+        handlers
+            .persist_pending_state_root_with_durability(5, true)
+            .unwrap();
+        assert!(handlers.flat_history().is_none());
+        assert!(!has_0xf6(&store));
+    }
+
+    // Case 3: rebuild_deferred_mpt_at_tip detaches flat_history immediately.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let handlers = StateServiceCommitHandlers::new_with_full_state(
+            Arc::new(StoreCache::new(store.clone())),
+            true,
+            false,
+        )
+        .unwrap();
+        let history = Arc::new(
+            FlatHistoryStore::open(dir.path(), StaticFileConfig::default(), false).unwrap(),
+        );
+        handlers.set_flat_history(Some(history));
+        handlers
+            .rebuild_deferred_mpt_at_tip(&store, None, 10)
+            .unwrap();
+        assert!(handlers.flat_history().is_none());
+    }
+}

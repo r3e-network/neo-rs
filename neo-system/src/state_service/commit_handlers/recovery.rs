@@ -301,10 +301,11 @@ impl StateServiceCommitHandlers {
         index: u32,
         durable_history: bool,
     ) -> Result<Option<StateRoot>, StateServiceError> {
-        let (state_root, root_node, dehydrate_cache) = {
+        let (state_root, root_node, dehydrate_cache, detach_history) = {
             let mut trie_state = self.trie_state.lock();
             let state_root = trie_state.pending_state_root.take();
             let root_node = trie_state.pending_root_node.take();
+            let detach_history = std::mem::take(&mut trie_state.pending_folded_span_detached);
             let Some(state_root) = state_root else {
                 return Ok(None);
             };
@@ -348,7 +349,7 @@ impl StateServiceCommitHandlers {
                 } else {
                     None
                 };
-                (state_root, root_node, cache)
+                (state_root, root_node, cache, detach_history)
             } else {
                 // Fast path: no dehydration, so the committed baseline advances
                 // under the same lock that consumed the pending root.
@@ -361,7 +362,7 @@ impl StateServiceCommitHandlers {
                         .map_or(state_root.index, |cur| cur.max(state_root.index)),
                 );
                 trie_state.root_horizon_initialized = true;
-                (state_root, None, None)
+                (state_root, None, None, detach_history)
             }
         };
 
@@ -384,7 +385,11 @@ impl StateServiceCommitHandlers {
             }
         }
 
-        if let Some((undo_height, prev_root, new_root, reverse_changes)) =
+        if detach_history {
+            let _ = self.pending_undo.lock().take();
+            self.detach_flat_history();
+            self.undo_ring.clear();
+        } else if let Some((undo_height, prev_root, new_root, reverse_changes)) =
             self.pending_undo.lock().take()
             && undo_height == state_root.index
             && new_root == state_root.root_hash

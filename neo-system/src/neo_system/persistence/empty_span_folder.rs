@@ -288,9 +288,6 @@ fn apply_empty_span_to_snapshot(
         let refresh_count_i128 = i128::from(refresh_count);
 
         for (voter_key, per_refresh_delta) in plan.voter_reward_deltas {
-            if per_refresh_delta == 0 {
-                continue;
-            }
             let current = NeoToken::read_non_negative_i128(target_snapshot, &voter_key)
                 .ok_or_else(|| "voter reward exceeds i128".to_string())?;
             let total_delta = per_refresh_delta
@@ -1598,5 +1595,93 @@ mod tests {
             canonical.shutdown().await.expect("shutdown canonical");
             batched.shutdown().await.expect("shutdown batched");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn zero_delta_voter_reward_matches_canonical() {
+        let settings = settings_without_hardforks(ProtocolSettings::testnet());
+        let canonical = make_system_with_state_service(settings.clone(), false, false);
+        let batched = make_system_with_state_service(settings.clone(), false, false);
+
+        let member_pk: ECPoint = settings.standby_committee[0].clone();
+        let candidate_key = StorageKey::create_with_bytes(
+            NeoToken::ID,
+            33, // PREFIX_CANDIDATE
+            member_pk.as_bytes(),
+        );
+        let candidate_val = neo_vm::BinarySerializer::serialize(
+            &neo_vm::StackItem::from_struct(vec![
+                neo_vm::StackItem::from_bool(true),
+                neo_vm::StackItem::from_i64(50_000_000),
+            ]),
+            &neo_vm::ExecutionEngineLimits::default(),
+        )
+        .expect("serialize candidate");
+        let gas_per_block_key = StorageKey::create_with_bytes(
+            NeoToken::ID,
+            29, // PREFIX_GAS_PER_BLOCK
+            &0u32.to_be_bytes(),
+        );
+
+        for sys in [&canonical, &batched] {
+            let tx = StoreTransaction::from_snapshot_with_config(
+                sys.store().snapshot(),
+                DataCacheConfig::default(),
+            );
+            let cache = tx.cache().data_cache();
+            cache
+                .try_add(
+                    candidate_key.clone(),
+                    StorageItem::from_bytes(candidate_val.clone()),
+                )
+                .expect("seed candidate");
+            cache
+                .try_update(gas_per_block_key.clone(), StorageItem::from_bytes(vec![]))
+                .expect("set gas_per_block = 0");
+            tx.commit().expect("commit seed");
+        }
+
+        let genesis = canonical.genesis_block();
+        let mut prev = genesis.hash();
+        let mut ts = genesis.header.timestamp();
+        let next_cons = *genesis.header.next_consensus();
+
+        let mut span_blocks = Vec::new();
+        for h in 1..=25u32 {
+            ts += 15_000;
+            let block = make_empty_block(prev, h, ts, next_cons);
+            prev = block.hash();
+            canonical.persist_block(block.clone()).expect("canon empty");
+            span_blocks.push((block, prev));
+        }
+        let end_hash = prev;
+        let headers: Vec<_> = span_blocks
+            .iter()
+            .map(|(b, h)| (b.header.clone(), *h))
+            .collect();
+        batched
+            .apply_closed_form_empty_span(1, 25, end_hash, Some(&headers))
+            .expect("empty span");
+
+        let reward_key = StorageKey::create_with_bytes(
+            NeoToken::ID,
+            23, // PREFIX_VOTER_REWARD_PER_COMMITTEE
+            member_pk.as_bytes(),
+        );
+        assert!(
+            canonical.store().try_get(&reward_key).is_some(),
+            "canonical must materialize zero-delta voter reward key"
+        );
+        assert_eq!(
+            batched.store().try_get(&reward_key).map(|i| i.to_value()),
+            canonical.store().try_get(&reward_key).map(|i| i.to_value()),
+        );
+        assert_eq!(state_root_at(&batched, 25), state_root_at(&canonical, 25));
+        assert_eq!(
+            snapshot_contract_storage(&batched),
+            snapshot_contract_storage(&canonical)
+        );
+        canonical.shutdown().await.expect("shutdown canonical");
+        batched.shutdown().await.expect("shutdown batched");
     }
 }

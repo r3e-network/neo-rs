@@ -2060,3 +2060,97 @@ fn child_overlay_raw_write_survives_commit_over_dict_and_delete() {
             .any(|(k, v)| k == &k1 && v == b"raw-apply")
     );
 }
+
+#[test]
+fn dict_update_and_delete_override_staged_raw_writes() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{Store, StoreCache};
+
+    let store = Arc::new(MemoryStore::new());
+    let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+    let k1 = StorageKey::new(i32::MIN, vec![0x05, 0x01]);
+    let k2 = StorageKey::new(i32::MIN, vec![0x05, 0x02]);
+    let k3 = StorageKey::new(i32::MIN, vec![0x05, 0x03]);
+
+    cache
+        .data_cache()
+        .stage_bulk_raw_slice(&k1.to_array(), b"v1")
+        .unwrap();
+    assert!(
+        cache
+            .data_cache()
+            .try_add(k1.clone(), item(b"dup"))
+            .is_err()
+    );
+    assert_eq!(cache.get(&k1).unwrap().to_value(), b"v1");
+    cache
+        .data_cache()
+        .try_update(k1.clone(), item(b"v2"))
+        .unwrap();
+    assert_eq!(cache.get(&k1).unwrap().to_value(), b"v2");
+
+    cache
+        .data_cache()
+        .stage_bulk_raw_slice(&k2.to_array(), b"v1")
+        .unwrap();
+    cache.data_cache().delete_unchecked(k2.clone()).unwrap();
+    assert!(cache.get(&k2).is_none());
+
+    cache
+        .data_cache()
+        .stage_bulk_raw_slice(&k3.to_array(), b"v1")
+        .unwrap();
+    cache.data_cache().try_delete(&k3).unwrap();
+    assert!(cache.get(&k3).is_none());
+
+    cache.try_commit().unwrap();
+    assert_eq!(store.try_get(&k1).unwrap().to_value(), b"v2");
+    assert!(store.try_get(&k2).is_none());
+    assert!(store.try_get(&k3).is_none());
+}
+
+#[test]
+fn raw_write_commit_updates_live_cells() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{Store, StoreCache};
+
+    let store = Arc::new(MemoryStore::new());
+    let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+    let k = StorageKey::new(i32::MIN, vec![0x05, 0x01]);
+    let prefix = StorageKey::new(i32::MIN, vec![0x05]);
+
+    cache.add(k.clone(), item(b"v0"));
+    cache.try_commit().unwrap();
+    let _: Vec<_> = cache
+        .data_cache()
+        .find_live_items(Some(&prefix), SeekDirection::Forward)
+        .collect();
+
+    cache
+        .data_cache()
+        .stage_bulk_raw_slice(&k.to_array(), b"v1")
+        .unwrap();
+    cache.try_commit().unwrap();
+    let rows: Vec<_> = cache
+        .data_cache()
+        .find_live_items(Some(&prefix), SeekDirection::Forward)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.read().value(), b"v1");
+
+    // Child overlay path.
+    let parent = StoreCache::new_from_snapshot(store.snapshot());
+    let child = parent.data_cache_arc().clone_cache_from_arc();
+    child.add(k.clone(), item(b"c0"));
+    child.commit();
+    let _: Vec<_> = child
+        .find_live_items(Some(&prefix), SeekDirection::Forward)
+        .collect();
+    child.stage_bulk_raw_slice(&k.to_array(), b"c1").unwrap();
+    child.commit();
+    let child_rows: Vec<_> = child
+        .find_live_items(Some(&prefix), SeekDirection::Forward)
+        .collect();
+    assert_eq!(child_rows.len(), 1);
+    assert_eq!(child_rows[0].1.read().value(), b"c1");
+}
