@@ -1720,7 +1720,14 @@ async fn balance_metadata_accepts_exact_csharp_script_budget() {
         (custom.hash, "SIM", "2", 1_968_330),
     ] {
         let query = |budget: &mut i64| {
-            query_asset_metadata_budgeted(&context, system.settings(), &asset, budget, None)
+            query_asset_metadata_budgeted(
+                &context,
+                system.settings(),
+                &asset,
+                budget,
+                None,
+                std::time::Instant::now() + TrackerBase::rpc_vm_timeout(),
+            )
         };
         let mut short = fee - 1;
         assert_eq!(query(&mut short), Err(MetadataFailure::Unavailable));
@@ -1742,7 +1749,14 @@ async fn failed_metadata_calls_still_consume_the_balance_budget() {
     let snapshot = system.try_read_snapshot().unwrap();
     let context = BalanceContext::new(snapshot.data_cache());
     let query = |asset: &UInt160, budget: &mut i64| {
-        query_asset_metadata_budgeted(&context, system.settings(), asset, budget, None)
+        query_asset_metadata_budgeted(
+            &context,
+            system.settings(),
+            asset,
+            budget,
+            None,
+            std::time::Instant::now() + TrackerBase::rpc_vm_timeout(),
+        )
     };
     let missing = StdLib::new().hash();
     let gas = GasToken::new().hash();

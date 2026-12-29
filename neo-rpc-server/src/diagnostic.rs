@@ -34,6 +34,7 @@ struct DiagnosticState {
     trace_root: Option<usize>,
     current_trace: Option<usize>,
     trace_truncated: bool,
+    saw_dynamic_script: bool,
     captured_bytes: usize,
     opcode_counts: Box<[u64; 256]>,
     syscall_counts: BTreeMap<String, u64>,
@@ -48,6 +49,7 @@ impl Default for DiagnosticState {
             trace_root: None,
             current_trace: None,
             trace_truncated: false,
+            saw_dynamic_script: false,
             captured_bytes: 0,
             opcode_counts: Box::new([0u64; 256]),
             syscall_counts: BTreeMap::new(),
@@ -538,6 +540,14 @@ impl Diagnostic {
             .trace_snapshot_json(max_stack_size, remaining_budget)
     }
 
+    pub(crate) fn saw_dynamic_script(&self) -> bool {
+        self.inner.lock().saw_dynamic_script
+    }
+
+    pub(crate) fn was_truncated(&self) -> bool {
+        self.inner.lock().trace_truncated
+    }
+
     /// Returns a compact flamegraph-style breakdown of executed opcodes and
     /// syscalls (exact counts plus inclusive gas delta observed around each
     /// `SYSCALL` instruction).
@@ -668,6 +678,9 @@ impl EngineDiagnostic for Diagnostic {
                     || format!("0x{:08x}", instruction.token_u32()),
                     str::to_string,
                 );
+            if name == "System.Runtime.LoadScript" {
+                inner.saw_dynamic_script = true;
+            }
             *inner.syscall_counts.entry(name.clone()).or_insert(0) += 1;
             inner.pending_syscalls.push((name, engine.gas_consumed()));
         }

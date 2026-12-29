@@ -523,3 +523,25 @@ fn restore_keeps_original_store_if_local_watermark_cannot_be_merged() {
     assert!(path.with_added_extension("lease").is_file());
     assert_eq!(fs::read_dir(&f.target).unwrap().count(), 2);
 }
+
+#[test]
+fn resolve_following_symlinks_accepts_symlinked_storage_and_detects_overlap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_data = dir.path().join("real_data");
+    fs::create_dir(&real_data).unwrap();
+    let link_data = dir.path().join("link_data");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_data, &link_data).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(&real_data, &link_data).is_err() {
+        return;
+    }
+
+    let resolved_link = resolve_following_symlinks(&link_data).unwrap();
+    let resolved_real = resolve_following_symlinks(&real_data).unwrap();
+    assert_eq!(resolved_link, resolved_real);
+    let inside = resolve_following_symlinks(&link_data.join("nested_backup")).unwrap();
+    assert!(restore::overlaps(&inside, &resolved_link));
+    let outside = resolve_following_symlinks(&dir.path().join("safe_backup")).unwrap();
+    assert!(!restore::overlaps(&outside, &resolved_link));
+}

@@ -154,6 +154,8 @@ pub(crate) struct ChainJournal {
     total_entries: u64,
     /// Hash of the most recent record, or the genesis hash when empty.
     tail_hash: String,
+    /// True after active -> `.1` rename until the linking checkpoint is written.
+    needs_checkpoint: bool,
 }
 
 impl ChainJournal {
@@ -236,6 +238,7 @@ impl ChainJournal {
             file_entries: active_file_entries,
             total_entries,
             tail_hash,
+            needs_checkpoint: false,
         };
         if active_bytes == 0 && !files.is_empty() {
             // A rotation was interrupted between the rename and the checkpoint
@@ -257,6 +260,10 @@ impl ChainJournal {
 
     /// Rotates the active file once it reached a rotation threshold.
     pub(crate) fn rotate_if_full<R: ChainedRecord>(&mut self) -> Result<(), R::Error> {
+        if self.needs_checkpoint {
+            self.rotation_checkpoint::<R>()?;
+            return Ok(());
+        }
         if self.file_entries > 0
             && (self.file_entries >= self.policy.max_entries
                 || self.file_bytes >= self.policy.max_bytes)
@@ -287,6 +294,7 @@ impl ChainJournal {
         self.file.sync().map_err(|_| E::unavailable())?;
         // Close the active handle so the rename is portable across platforms.
         self.file.close();
+        let mut renamed_active = false;
         let shift_result = (|| {
             // Drop generations beyond the retention count (e.g. after the policy shrank).
             let max_keep = self.policy.generations;
@@ -315,22 +323,32 @@ impl ChainJournal {
             }
             std::fs::rename(&self.path, generation_path(&self.path, 1))
                 .map_err(|_| E::unavailable())?;
+            renamed_active = true;
+            self.file_bytes = 0;
+            self.file_entries = 0;
+            self.needs_checkpoint = true;
             neo_primitives::durable_fs::sync_parent_directory(&self.path)
                 .map_err(|_| E::unavailable())?;
             self.file.reopen().map_err(|_| E::unavailable())?;
             Ok::<(), E>(())
         })();
         if let Err(err) = shift_result {
+            if renamed_active {
+                self.file_bytes = 0;
+                self.file_entries = 0;
+                self.needs_checkpoint = true;
+            }
             let _ = self.file.reopen();
             return Err(err);
         }
-        self.file_bytes = 0;
-        self.file_entries = 0;
         Ok(())
     }
 
     /// Hashes `record`, appends it to the active file and synchronizes it.
     pub(crate) fn append<R: ChainedRecord>(&mut self, record: &mut R) -> Result<(), R::Error> {
+        if self.needs_checkpoint && !record.is_checkpoint() {
+            return Err(R::Error::unavailable());
+        }
         let hash = record.compute_hash()?;
         record.set_hash(hash);
         let written = self.file.append(record).map_err(|error| match error {
@@ -342,6 +360,9 @@ impl ChainJournal {
         self.file_entries += 1;
         self.total_entries = record.sequence() + 1;
         self.tail_hash = record.hash().to_owned();
+        if record.is_checkpoint() {
+            self.needs_checkpoint = false;
+        }
         Ok(())
     }
 }
@@ -409,4 +430,138 @@ pub(crate) fn read_records<R: ChainedRecord>(path: &Path) -> Result<Vec<R>, R::E
         .filter(|line| !line.is_empty())
         .map(|line| serde_json::from_slice(line).map_err(|_| R::Error::serialization()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_cryptography::Crypto;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TestErr(&'static str);
+    impl StoreFileError for TestErr {
+        fn unavailable() -> Self {
+            Self("unavailable")
+        }
+        fn serialization() -> Self {
+            Self("serialization")
+        }
+        fn invalid_options() -> Self {
+            Self("invalid_options")
+        }
+        fn broken(_seq: u64) -> Self {
+            Self("broken")
+        }
+        fn unsupported_version(_v: u16) -> Self {
+            Self("unsupported_version")
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct TestRec {
+        seq: u64,
+        prev: String,
+        hash: String,
+        checkpoint: bool,
+        payload: Option<String>,
+    }
+
+    impl ChainedRecord for TestRec {
+        type Error = TestErr;
+        const SCHEMA_VERSION: u16 = 1;
+        fn schema_version(&self) -> u16 {
+            1
+        }
+        fn sequence(&self) -> u64 {
+            self.seq
+        }
+        fn previous_hash(&self) -> &str {
+            &self.prev
+        }
+        fn hash(&self) -> &str {
+            &self.hash
+        }
+        fn set_hash(&mut self, hash: String) {
+            self.hash = hash;
+        }
+        fn compute_hash(&self) -> Result<String, Self::Error> {
+            let input = format!(
+                "{}|{}|{}|{:?}",
+                self.seq, self.prev, self.checkpoint, self.payload
+            );
+            Ok(neo_cryptography::Hex::encode(Crypto::sha256(
+                input.as_bytes(),
+            )))
+        }
+        fn is_checkpoint(&self) -> bool {
+            self.checkpoint
+        }
+        fn carries_payload(&self) -> bool {
+            self.payload.is_some()
+        }
+        fn carried_tail_hash(&self) -> Option<&str> {
+            self.checkpoint.then_some(self.prev.as_str())
+        }
+        fn rotation_checkpoint(seq: u64, tail_hash: &str) -> Result<Self, Self::Error> {
+            Ok(Self {
+                seq,
+                prev: tail_hash.to_owned(),
+                hash: String::new(),
+                checkpoint: true,
+                payload: None,
+            })
+        }
+    }
+
+    #[test]
+    fn needs_checkpoint_blocks_non_checkpoint_and_recovers_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("journal.jsonl");
+        let policy = RotationPolicy {
+            max_bytes: u64::MAX,
+            max_entries: 1,
+            generations: 2,
+        };
+        let mut journal = ChainJournal::open::<TestRec, _>(&path, policy, |_, _| Ok(())).unwrap();
+        let mut first = TestRec {
+            seq: 0,
+            prev: GENESIS_HASH.to_owned(),
+            hash: String::new(),
+            checkpoint: false,
+            payload: Some("a".to_owned()),
+        };
+        journal.append(&mut first).unwrap();
+        // Shift generations without writing the checkpoint, simulating post-rename failure.
+        journal.shift_generations::<TestErr>().unwrap();
+        assert!(journal.needs_checkpoint);
+
+        let mut bad = TestRec {
+            seq: journal.next_sequence(),
+            prev: journal.tail_hash().to_owned(),
+            hash: String::new(),
+            checkpoint: false,
+            payload: Some("b".to_owned()),
+        };
+        assert_eq!(journal.append(&mut bad), Err(TestErr("unavailable")));
+
+        journal.rotate_if_full::<TestRec>().unwrap();
+        assert!(!journal.needs_checkpoint);
+        let mut next = TestRec {
+            seq: journal.next_sequence(),
+            prev: journal.tail_hash().to_owned(),
+            hash: String::new(),
+            checkpoint: false,
+            payload: Some("c".to_owned()),
+        };
+        journal.append(&mut next).unwrap();
+        drop(journal);
+
+        let mut count = 0usize;
+        ChainJournal::open::<TestRec, _>(&path, policy, |_, _| {
+            count += 1;
+            Ok(())
+        })
+        .expect("reopen must verify intact chain");
+        assert_eq!(count, 3);
+    }
 }

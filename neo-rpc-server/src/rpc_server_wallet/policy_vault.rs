@@ -723,14 +723,11 @@ mod tests {
         assert_eq!(replay["decision"], "denied");
 
         // Suppressed MCP preview must NOT register a usable ticket.
-        let preview =
-            crate::smart_contract::invocation::with_suppressed_ticket_registration(|| {
-                call(
-                    &server,
-                    "experimental_agentsimulatetransaction",
-                    json!([b64, []]),
-                )
-            });
+        let preview = crate::smart_contract::invocation::agent_simulate_transaction_preview(
+            &server,
+            &[json!(b64), json!([])],
+        )
+        .unwrap();
         let preview_ticket = preview["simulationTicket"].as_str().unwrap();
         let preview_eval = call(
             &server,

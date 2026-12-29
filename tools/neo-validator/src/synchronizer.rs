@@ -10,6 +10,7 @@ use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Block;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Outcome of a single [`Synchronizer::run_once`] polling iteration.
@@ -45,6 +46,7 @@ pub struct Synchronizer {
     settings: ProtocolSettings,
     poll_interval: Duration,
     max_catch_up_blocks: u32,
+    verified_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for Synchronizer {
@@ -80,7 +82,48 @@ impl Synchronizer {
             settings,
             poll_interval,
             max_catch_up_blocks,
+            verified_epoch: AtomicU64::new(u64::MAX),
         }
+    }
+
+    async fn ensure_protocol_identities(&self, current_height: u32) -> Result<bool> {
+        let epoch = self.gates.quarantine_epoch();
+        if self.verified_epoch.load(Ordering::Acquire) == epoch {
+            return Ok(true);
+        }
+        for node in [&self.neo_cli, &self.neo_go] {
+            let identity = match node.protocol_identity().await {
+                Ok(id) => id,
+                Err(error) if is_transport_error(&error) => {
+                    self.unavailable(node.kind(), &error);
+                    return Ok(false);
+                }
+                Err(error) => {
+                    self.fail(
+                        ValidationPhase::CapabilityError,
+                        current_height,
+                        "protocol_identity_unavailable",
+                        format!("{} getversion failed: {error}", node.kind().as_str()),
+                    )?;
+                    unreachable!()
+                }
+            };
+            if let Err(error) = validate_protocol_identity(&identity, &self.settings) {
+                self.fail(
+                    ValidationPhase::CapabilityError,
+                    current_height,
+                    "protocol_identity_mismatch",
+                    format!(
+                        "{} protocol configuration is incompatible: {error}",
+                        node.kind().as_str()
+                    ),
+                )?;
+                unreachable!()
+            }
+            self.gates.mark_upstream(node.kind(), true, None);
+        }
+        self.verified_epoch.store(epoch, Ordering::Release);
+        Ok(true)
     }
 
     /// Validates upstream protocol identities and reconciles any existing local checkpoint.
@@ -107,6 +150,8 @@ impl Synchronizer {
             })?;
             self.gates.mark_upstream(node.kind(), true, None);
         }
+        self.verified_epoch
+            .store(self.gates.quarantine_epoch(), Ordering::Release);
 
         if let Some(checkpoint) = self.executor.checkpoint()? {
             if self.gates.is_persistent()
@@ -192,6 +237,13 @@ impl Synchronizer {
         if status.phase == ValidationPhase::NotReady {
             self.gates.begin_verifying();
         }
+        let local_height = self.executor.height()?;
+        if !self
+            .ensure_protocol_identities(local_height.unwrap_or(0))
+            .await?
+        {
+            return Ok(LoopOutcome::Waiting);
+        }
         let cli_count = match self.neo_cli.block_count().await {
             Ok(count) => {
                 self.gates.mark_upstream(NodeKind::NeoCli, true, None);
@@ -221,7 +273,6 @@ impl Synchronizer {
             )?;
         }
         let common_tip = cli_count.min(go_count) - 1;
-        let local_height = self.executor.height()?;
         if local_height.is_some_and(|height| height > common_tip) {
             self.fail(
                 ValidationPhase::Mismatch,
@@ -374,7 +425,42 @@ impl Synchronizer {
     }
 
     async fn verify_caught_up_checkpoint(&self, point: VerifiedPoint) -> Result<()> {
-        let (cli, go) = self.fetch_pair(point.height).await?;
+        let (cli_res, go_res) = tokio::join!(
+            self.neo_cli.block_evidence(point.height),
+            self.neo_go.block_evidence(point.height)
+        );
+        let cli = match cli_res {
+            Ok(ev) => ev,
+            Err(error) if is_transport_error(&error) => {
+                self.unavailable(NodeKind::NeoCli, &error);
+                return Ok(());
+            }
+            Err(error) => {
+                self.fail(
+                    ValidationPhase::CapabilityError,
+                    point.height,
+                    "tip_evidence_unavailable",
+                    format!("neo_cli evidence fetch failed: {error}"),
+                )?;
+                unreachable!()
+            }
+        };
+        let go = match go_res {
+            Ok(ev) => ev,
+            Err(error) if is_transport_error(&error) => {
+                self.unavailable(NodeKind::NeoGo, &error);
+                return Ok(());
+            }
+            Err(error) => {
+                self.fail(
+                    ValidationPhase::CapabilityError,
+                    point.height,
+                    "tip_evidence_unavailable",
+                    format!("neo_go evidence fetch failed: {error}"),
+                )?;
+                unreachable!()
+            }
+        };
         if let Err(err) = compare_remote(point.height, &cli, &go) {
             self.fail(
                 ValidationPhase::Mismatch,
@@ -431,6 +517,7 @@ impl Synchronizer {
         detail: impl Into<String>,
     ) -> Result<()> {
         let incident = self.gates.quarantine(phase, height, code, detail)?;
+        self.verified_epoch.store(u64::MAX, Ordering::Release);
         tracing::error!(
             target: "neo_validator",
             height,

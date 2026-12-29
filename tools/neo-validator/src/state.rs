@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::array;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Operational phase of the validator state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +125,7 @@ fn persist_gate_state(state: &GateState) -> Result<()> {
 #[derive(Debug)]
 struct Inner {
     state: RwLock<GateState>,
+    quarantine_epoch: AtomicU64,
 }
 
 /// Shared thread-safe registry coordinating validator phases, permits, and quarantine state.
@@ -148,6 +150,7 @@ impl Default for GateRegistry {
                     state_path: None,
                     loaded_from_disk: false,
                 }),
+                quarantine_epoch: AtomicU64::new(0),
             }),
         }
     }
@@ -193,8 +196,14 @@ impl GateRegistry {
                     state_path: Some(path.to_path_buf()),
                     loaded_from_disk,
                 }),
+                quarantine_epoch: AtomicU64::new(0),
             }),
         })
+    }
+
+    /// Returns a monotonic counter incremented on every quarantine or resume.
+    pub fn quarantine_epoch(&self) -> u64 {
+        self.inner.quarantine_epoch.load(Ordering::Acquire)
     }
 
     /// Returns whether this registry persists state to disk.
@@ -305,6 +314,7 @@ impl GateRegistry {
             detail: Some(detail),
         });
         state.generation = generation;
+        self.inner.quarantine_epoch.fetch_add(1, Ordering::AcqRel);
         persist_gate_state(&state)?;
         if state.state_path.is_some() {
             state.loaded_from_disk = true;
@@ -377,6 +387,7 @@ impl GateRegistry {
         if state.state_path.is_some() {
             state.loaded_from_disk = true;
         }
+        self.inner.quarantine_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 }

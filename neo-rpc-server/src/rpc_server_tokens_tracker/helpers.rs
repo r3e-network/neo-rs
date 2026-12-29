@@ -601,6 +601,7 @@ pub(super) fn asset_row(
         asset,
         BalanceDeployment::Owned(contract),
         remaining_vm_gas,
+        std::time::Instant::now() + TrackerBase::rpc_vm_timeout(),
     )
     .ok()?;
     Some(asset_balances_from_parts(
@@ -627,11 +628,19 @@ fn indexed_asset_head(
     asset: &UInt160,
     deployment: BalanceDeployment,
     remaining_vm_gas: &mut i64,
+    deadline: std::time::Instant,
 ) -> AssetHeadResult {
     if deployment.contract().hash != *asset && native_deployment_slot(asset).is_some() {
         return Err(MetadataFailure::Unavailable);
     }
-    asset_head_deployment(context, settings, asset, deployment, remaining_vm_gas)
+    asset_head_deployment(
+        context,
+        settings,
+        asset,
+        deployment,
+        remaining_vm_gas,
+        deadline,
+    )
 }
 
 fn asset_head_deployment(
@@ -640,8 +649,13 @@ fn asset_head_deployment(
     asset: &UInt160,
     deployment: BalanceDeployment,
     remaining_vm_gas: &mut i64,
+    deadline: std::time::Instant,
 ) -> AssetHeadResult {
     use MetadataFailure::{TimedOut, Unavailable};
+    let remaining_timeout = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining_timeout.is_zero() {
+        return Err(TimedOut);
+    }
     let token_id = if *asset == GasToken::contract_hash() {
         Some(GasToken::ID)
     } else if *asset == NeoToken::contract_hash() {
@@ -672,7 +686,7 @@ fn asset_head_deployment(
                 settings,
                 *asset,
                 gas,
-                TrackerBase::rpc_vm_timeout(),
+                remaining_timeout,
             )
             .map_err(|_| Unavailable)?;
         *remaining_vm_gas = remaining_vm_gas.saturating_sub(outcome.fee_consumed.max(0));
@@ -704,8 +718,14 @@ fn asset_head_deployment(
                 }
             }
         };
-        let metadata =
-            query_asset_metadata_budgeted(context, settings, asset, remaining_vm_gas, native)?;
+        let metadata = query_asset_metadata_budgeted(
+            context,
+            settings,
+            asset,
+            remaining_vm_gas,
+            native,
+            deadline,
+        )?;
         let name = match name_src {
             BalanceDeployment::Owned(owned) => owned.manifest.name,
             BalanceDeployment::Shared(shared) => shared.manifest.name.clone(),
@@ -1046,6 +1066,7 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
     let mut last_missing = None;
     let mut remaining = max_results;
     let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(10);
+    let metadata_deadline = std::time::Instant::now() + TrackerBase::rpc_vm_timeout();
 
     'pages: loop {
         if remaining == 0 || remaining_vm_gas <= 0 {
@@ -1160,6 +1181,7 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
                                 &asset,
                                 deployment,
                                 &mut remaining_vm_gas,
+                                metadata_deadline,
                             );
                             if can_use_view_cache {
                                 server.asset_metadata_cache.insert_metadata(
@@ -1383,6 +1405,7 @@ pub(crate) fn nep17_balances_batch_snapshot(
     let mut local_heads: std::collections::HashMap<UInt160, AssetHeadResult> =
         std::collections::HashMap::new();
     let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(20);
+    let metadata_deadline = std::time::Instant::now() + TrackerBase::rpc_vm_timeout();
     let mut resolved_by_account = std::collections::HashMap::with_capacity(raw_per_unique.len());
 
     for (script_hash, raw_balances, unresolved) in raw_per_unique {
@@ -1455,6 +1478,7 @@ pub(crate) fn nep17_balances_batch_snapshot(
                                     &asset,
                                     deployment,
                                     &mut remaining_vm_gas,
+                                    metadata_deadline,
                                 );
                                 if can_use_view_cache {
                                     server.asset_metadata_cache.insert_metadata(
@@ -1554,6 +1578,7 @@ pub(super) fn query_asset_metadata(
         asset,
         &mut budget,
         None,
+        std::time::Instant::now() + TrackerBase::rpc_vm_timeout(),
     )
     .ok()
 }
@@ -1564,8 +1589,13 @@ pub(super) fn query_asset_metadata_budgeted(
     asset: &UInt160,
     remaining_vm_gas: &mut i64,
     native: Option<Arc<ContractState>>,
+    deadline: std::time::Instant,
 ) -> Result<(Option<String>, String), MetadataFailure> {
     use MetadataFailure::{TimedOut, Unavailable};
+    let remaining_timeout = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining_timeout.is_zero() {
+        return Err(TimedOut);
+    }
     let per_call_gas = (*remaining_vm_gas).clamp(0, TEST_MODE_GAS);
     if per_call_gas <= 0 {
         return Err(Unavailable);
@@ -1579,23 +1609,25 @@ pub(super) fn query_asset_metadata_budgeted(
     // this request's budget, then discard every non-HALT result as before.
     let script = script.into_array();
     let engine = if let Some(native) = native {
-        TrackerBase::run_native_metadata(
+        TrackerBase::run_native_metadata_with_timeout(
             context.snapshot,
             block,
             settings,
             per_call_gas,
             script,
             native,
+            remaining_timeout,
         )
         .map_err(|_| Unavailable)?
     } else {
-        TrackerBase::run_script_allow_fault(
+        TrackerBase::run_script_allow_fault_with_timeout(
             context.snapshot,
             Some(block),
             settings,
             per_call_gas,
             &script,
             None,
+            remaining_timeout,
         )
         .map_err(|_| Unavailable)?
     };
@@ -1698,5 +1730,29 @@ mod token_id_tests {
         );
         assert!(parse_token_id_param(&[json!("0xZZ")], 0, "m").is_err());
         assert!(parse_token_id_param(&[], 0, "m").is_err());
+    }
+
+    #[test]
+    fn heavy_metadata_expired_deadline_times_out_immediately() {
+        let store = std::sync::Arc::new(
+            neo_storage::persistence::providers::memory_store::MemoryStore::new(),
+        );
+        let cache = neo_storage::persistence::StoreCache::new(store);
+        let ctx = super::BalanceContext::new(cache.data_cache());
+        let mut gas = super::TEST_MODE_GAS;
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap();
+        let err = super::query_asset_metadata_budgeted(
+            &ctx,
+            &neo_protocol::ProtocolSettings::default(),
+            &neo_primitives::UInt160::zero(),
+            &mut gas,
+            None,
+            past,
+        )
+        .unwrap_err();
+        assert_eq!(err, super::MetadataFailure::TimedOut);
+        assert_eq!(gas, super::TEST_MODE_GAS);
     }
 }

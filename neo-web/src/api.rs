@@ -142,7 +142,7 @@ fn chain_open(request: &Value) -> Result<Value, ApiError> {
         }
         None => HeaderChain::genesis(&settings)?,
     };
-    if let Some(keys) = request.get("stateValidators") {
+    if let Some(keys) = request.get("stateValidators").filter(|v| !v.is_null()) {
         chain.set_state_validators(&public_keys(keys)?)?;
     }
     let tip = chain.tip().clone();

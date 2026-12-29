@@ -450,13 +450,17 @@ impl TeeProvider for AwsNitroProvider {
         claims.insert("module_id".to_string(), doc.module_id);
         claims.insert("digest".to_string(), doc.digest);
         claims.insert("cabundle_len".to_string(), doc.cabundle.len().to_string());
+        let debug = doc
+            .pcrs
+            .get(&0)
+            .is_none_or(|pcr0| pcr0.iter().all(|&b| b == 0));
         let measurement = TeeMeasurement {
             backend: TeeBackend::AwsNitro,
             security_tier: SecurityTier::HardwareEnclave,
             report_data,
             primary_measurement: doc.pcrs[&0].clone(),
             secondary_measurements: secondary,
-            debug: false,
+            debug,
             svn: None,
             crypto_chain_verified,
             timestamp_secs: Some(doc.timestamp_ms / 1000),
@@ -582,5 +586,27 @@ mod tests {
         let mut bad = cose.clone();
         bad.push(0x00);
         assert!(parse_nitro_cose_sign1(&bad).is_err());
+    }
+
+    #[test]
+    fn nitro_zero_pcr0_marks_debug_mode() {
+        let debug_cose = sample_nitro_cose(0x00, b"dbg", 1_700_000_000_000);
+        let provider = AwsNitroProvider::new();
+        let strict = TeeEvidencePolicy {
+            require_crypto_chain_verified: false,
+            allow_debug: false,
+            now_secs: Some(1_700_000_060),
+            ..TeeEvidencePolicy::default()
+        };
+        assert!(provider.verify_evidence(&debug_cose, &strict).is_err());
+
+        let allow = TeeEvidencePolicy {
+            allow_debug: true,
+            ..strict
+        };
+        assert!(provider.verify_evidence(&debug_cose, &allow).unwrap().debug);
+
+        let prod_cose = sample_nitro_cose(0xAA, b"prod", 1_700_000_000_000);
+        assert!(!provider.verify_evidence(&prod_cose, &allow).unwrap().debug);
     }
 }

@@ -906,8 +906,37 @@ impl TrackerBase {
         script: &[u8],
         script_hash: Option<UInt160>,
     ) -> Result<ApplicationEngine, crate::rpc_error::RpcError> {
-        Self::run_script_inner(snapshot, block, settings, gas, script, script_hash, true)
-            .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e))
+        Self::run_script_allow_fault_with_timeout(
+            snapshot,
+            block,
+            settings,
+            gas,
+            script,
+            script_hash,
+            Self::rpc_vm_timeout(),
+        )
+    }
+
+    pub(crate) fn run_script_allow_fault_with_timeout(
+        snapshot: &PersistenceDataCache,
+        block: Option<&Block>,
+        settings: &ProtocolSettings,
+        gas: i64,
+        script: &[u8],
+        script_hash: Option<UInt160>,
+        timeout: std::time::Duration,
+    ) -> Result<ApplicationEngine, crate::rpc_error::RpcError> {
+        Self::run_script_inner_with_timeout(
+            snapshot,
+            block,
+            settings,
+            gas,
+            script,
+            script_hash,
+            true,
+            timeout,
+        )
+        .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e))
     }
 
     /// Reuse a deployment decoded for this metadata query, without modifying
@@ -920,8 +949,28 @@ impl TrackerBase {
         script: Vec<u8>,
         native: Arc<ContractState>,
     ) -> Result<ApplicationEngine, String> {
+        Self::run_native_metadata_with_timeout(
+            snapshot,
+            block,
+            settings,
+            gas,
+            script,
+            native,
+            Self::rpc_vm_timeout(),
+        )
+    }
+
+    pub(crate) fn run_native_metadata_with_timeout(
+        snapshot: &PersistenceDataCache,
+        block: &Block,
+        settings: &ProtocolSettings,
+        gas: i64,
+        script: Vec<u8>,
+        native: Arc<ContractState>,
+        timeout: std::time::Duration,
+    ) -> Result<ApplicationEngine, String> {
         let Some(cache) = NativeContractsCache::try_for_rpc_native_contract(native) else {
-            return Self::run_script_inner(
+            return Self::run_script_inner_with_timeout(
                 snapshot,
                 Some(block),
                 settings,
@@ -929,6 +978,7 @@ impl TrackerBase {
                 &script,
                 None,
                 true,
+                timeout,
             );
         };
         let mut engine = ApplicationEngine::new_with_shared_block_and_cache(
@@ -943,7 +993,7 @@ impl TrackerBase {
             neo_execution::native::composition::default_native_services(),
         )
         .map_err(|error| error.to_string())?;
-        Self::execute_script(&mut engine, script, None, true)?;
+        Self::execute_script_with_timeout(&mut engine, script, None, true, timeout)?;
         Ok(engine)
     }
 
@@ -956,6 +1006,29 @@ impl TrackerBase {
         script_hash: Option<UInt160>,
         allow_fault: bool,
     ) -> Result<ApplicationEngine, String> {
+        Self::run_script_inner_with_timeout(
+            snapshot,
+            block,
+            settings,
+            gas,
+            script,
+            script_hash,
+            allow_fault,
+            Self::rpc_vm_timeout(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_script_inner_with_timeout(
+        snapshot: &PersistenceDataCache,
+        block: Option<&Block>,
+        settings: &ProtocolSettings,
+        gas: i64,
+        script: &[u8],
+        script_hash: Option<UInt160>,
+        allow_fault: bool,
+        timeout: std::time::Duration,
+    ) -> Result<ApplicationEngine, String> {
         let mut engine = ApplicationEngine::new(
             TriggerType::Application,
             None,
@@ -967,7 +1040,13 @@ impl TrackerBase {
             neo_execution::native::composition::default_native_services(),
         )
         .map_err(|error| error.to_string())?;
-        Self::execute_script(&mut engine, script.to_vec(), script_hash, allow_fault)?;
+        Self::execute_script_with_timeout(
+            &mut engine,
+            script.to_vec(),
+            script_hash,
+            allow_fault,
+            timeout,
+        )?;
         Ok(engine)
     }
 
@@ -982,16 +1061,17 @@ impl TrackerBase {
         }
     }
 
-    fn execute_script(
+    fn execute_script_with_timeout(
         engine: &mut ApplicationEngine,
         script: Vec<u8>,
         script_hash: Option<UInt160>,
         allow_fault: bool,
+        timeout: std::time::Duration,
     ) -> Result<(), String> {
         engine
             .load_script(script, CallFlags::ALL, script_hash)
             .map_err(|error| error.to_string())?;
-        engine.set_execution_deadline(Some(std::time::Instant::now() + Self::rpc_vm_timeout()));
+        engine.set_execution_deadline(Some(std::time::Instant::now() + timeout));
         if allow_fault {
             let _ = engine.execute_allow_fault();
         } else {

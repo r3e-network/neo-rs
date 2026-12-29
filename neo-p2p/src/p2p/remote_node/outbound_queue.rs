@@ -335,8 +335,13 @@ impl OutboundQueues {
         }
         let estimated_bytes = estimate_message_size(&message);
         let max_single = crate::p2p::message::PAYLOAD_MAX_SIZE.saturating_add(64);
+        let lane_bytes = self
+            .queued_bytes
+            .saturating_sub(self.pending_batch.reservation_bytes);
+        let oversized_single_allowed =
+            estimated_bytes > max_queued_bytes && estimated_bytes <= max_single && lane_bytes == 0;
         if estimated_bytes > max_single
-            || (self.queued_bytes > 0
+            || (!oversized_single_allowed
                 && self.queued_bytes.saturating_add(estimated_bytes) > max_queued_bytes)
         {
             return Err(QueuePushError::MemoryLimit);

@@ -110,7 +110,7 @@ pub(super) fn validate_range_response(
     headers: &reqwest::header::HeaderMap,
     range: NeoFsRange,
 ) -> Result<(), OracleResponseCode> {
-    if status != StatusCode::PARTIAL_CONTENT {
+    if range.length == 0 || status != StatusCode::PARTIAL_CONTENT {
         return Err(OracleResponseCode::Error);
     }
     let Some(content_range) = headers
@@ -121,7 +121,7 @@ pub(super) fn validate_range_response(
     };
     let end = range
         .offset
-        .checked_add(range.length.saturating_sub(1))
+        .checked_add(range.length - 1)
         .ok_or(OracleResponseCode::Error)?;
     let expected = format!("bytes {}-{end}/", range.offset);
     if !content_range.trim().starts_with(&expected) {
@@ -138,6 +138,9 @@ async fn finish_get(builder: reqwest::RequestBuilder) -> (OracleResponseCode, St
 
     if let Some(code) = map_neofs_status(response.status()) {
         return (code, String::new());
+    }
+    if response.status() != StatusCode::OK {
+        return (OracleResponseCode::Error, String::new());
     }
 
     let body = match read_limited_body(response, MAX_RESULT_SIZE).await {
@@ -266,6 +269,9 @@ impl OracleNeoFsProtocol {
         if let Some(code) = map_neofs_status(response.status()) {
             return (code, String::new());
         }
+        if response.status() != StatusCode::OK {
+            return (OracleResponseCode::Error, String::new());
+        }
 
         let payload = build_neofs_header_payload(response.headers());
         (OracleResponseCode::Success, payload)
@@ -334,10 +340,13 @@ impl OracleNeoFsProtocol {
         if let Some(code) = map_neofs_status(response.status()) {
             return (code, String::new());
         }
-        if let Some(range) = range
-            && let Err(code) = validate_range_response(response.status(), response.headers(), range)
-        {
-            return (code, String::new());
+        if let Some(range) = range {
+            if let Err(code) = validate_range_response(response.status(), response.headers(), range)
+            {
+                return (code, String::new());
+            }
+        } else if response.status() != StatusCode::OK {
+            return (OracleResponseCode::Error, String::new());
         }
 
         let (hash, total_read) = match hash_response_body(response).await {

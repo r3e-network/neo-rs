@@ -266,10 +266,14 @@ fn parse_param_name(name: &str) -> Option<u8> {
 }
 
 fn parse_csharp_parameter_type(s: &str) -> Result<ContractParameterType> {
-    let trimmed = s.trim();
-    if let Some(first) = trimmed.as_bytes().first() {
+    let start_trimmed = s.trim_start();
+    if let Some(first) = start_trimmed.as_bytes().first() {
         if first.is_ascii_digit() || *first == b'+' || *first == b'-' {
-            let byte = if let Some(rest) = trimmed.strip_prefix('-') {
+            // .NET NumberStyles.AllowTrailingWhite only accepts ASCII whitespace.
+            let num = start_trimmed.trim_end_matches(|c: char| {
+                matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r')
+            });
+            let byte = if let Some(rest) = num.strip_prefix('-') {
                 if !rest.is_empty() && rest.bytes().all(|b| b == b'0') {
                     0u8
                 } else {
@@ -278,7 +282,7 @@ fn parse_csharp_parameter_type(s: &str) -> Result<ContractParameterType> {
                     )));
                 }
             } else {
-                trimmed.parse::<u8>().map_err(|_| {
+                num.parse::<u8>().map_err(|_| {
                     Error::serialization(format!("Invalid ContractParameterType: {s}"))
                 })?
             };
@@ -287,7 +291,7 @@ fn parse_csharp_parameter_type(s: &str) -> Result<ContractParameterType> {
             });
         }
         let mut acc = 0u8;
-        for part in trimmed.split(',') {
+        for part in start_trimmed.split(',') {
             let name = part.trim();
             let val = parse_param_name(name).ok_or_else(|| {
                 Error::serialization(format!("Invalid ContractParameterType: {s}"))
@@ -514,7 +518,13 @@ mod tests {
             ("Integer", ContractParameterType::Integer),
             (" Integer ", ContractParameterType::Integer),
             ("\t17\r\n", ContractParameterType::Integer),
+            ("\u{00A0}17 \t\r\n", ContractParameterType::Integer),
+            ("\u{00A0}-0 ", ContractParameterType::Any),
             ("\u{00A0}Integer\u{00A0}", ContractParameterType::Integer),
+            (
+                "Integer\u{00A0},\u{00A0}Boolean\u{00A0}",
+                ContractParameterType::Integer,
+            ),
             (" +017 ", ContractParameterType::Integer),
             ("017", ContractParameterType::Integer),
             ("-0", ContractParameterType::Any),
@@ -538,6 +548,10 @@ mod tests {
             "   ",
             "+ 17",
             "-1",
+            "17\u{00A0}",
+            "-0\u{00A0}",
+            "17\u{0085}",
+            "17\u{2003}",
             "0x11",
             "256",
             "Any, 0",

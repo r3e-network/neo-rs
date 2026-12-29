@@ -77,6 +77,7 @@ pub fn next_storage_key(key: &[u8]) -> Option<Vec<u8>> {
 
 struct SnapshotMptWriter<'a> {
     snapshot: &'a PersistenceDataCache,
+    use_bulk_raw: bool,
 }
 
 impl MptStoreSnapshot for SnapshotMptWriter<'_> {
@@ -100,6 +101,19 @@ impl MptStoreSnapshot for SnapshotMptWriter<'_> {
     }
 
     fn put_full_state_nodes_encoded(&self, prefix: u8, nodes: &MptEncodedNodes) -> MptResult<()> {
+        if !self.use_bulk_raw {
+            let mut batch = Vec::with_capacity(nodes.len());
+            for (hash, value) in nodes.iter() {
+                batch.push((
+                    TrieNodeStore::namespaced_node_key(prefix, hash),
+                    StorageItem::from_bytes(value.to_vec()),
+                ));
+            }
+            return self
+                .snapshot
+                .try_update_batch_uncached(batch)
+                .map_err(|e| MptError::storage(e.to_string()));
+        }
         let id_bytes = STATE_ROOT_STORAGE_ID.to_le_bytes();
         let key_prefix = [
             id_bytes[0],
@@ -121,6 +135,19 @@ impl MptStoreSnapshot for SnapshotMptWriter<'_> {
     fn put_path_nodes_encoded(&self, nodes: &neo_mpt::MptEncodedPathNodes) -> MptResult<()> {
         if nodes.is_empty() {
             return Ok(());
+        }
+        if !self.use_bulk_raw {
+            let mut batch = Vec::with_capacity(nodes.len());
+            for (key, value) in nodes.iter() {
+                batch.push((
+                    TrieNodeStore::namespaced_key(key),
+                    StorageItem::from_bytes(value.to_vec()),
+                ));
+            }
+            return self
+                .snapshot
+                .try_update_batch_uncached(batch)
+                .map_err(|e| MptError::storage(e.to_string()));
         }
         let id_bytes = STATE_ROOT_STORAGE_ID.to_le_bytes();
         let key_prefix = [
@@ -174,7 +201,10 @@ pub(crate) fn rebuild_pruned_path_trie_in_snapshot(
     }
 
     let empty_hash = Trie::<SnapshotMptWriter<'_>>::empty_root_hash();
-    let writer = SnapshotMptWriter { snapshot };
+    let writer = SnapshotMptWriter {
+        snapshot,
+        use_bulk_raw: false,
+    };
     let stats = build_path_trie_bottom_up(&writer, &entries)
         .map_err(|e| StateServiceError::new(format!("bottom-up PathTrie rebuild failed: {e}")))?;
     Ok(stats.root_hash.unwrap_or(empty_hash))
@@ -247,7 +277,10 @@ pub fn rebuild_mpt_from_sorted_entries(
     }
 
     let empty_hash = Trie::<SnapshotMptWriter<'_>>::empty_root_hash();
-    let writer = SnapshotMptWriter { snapshot };
+    let writer = SnapshotMptWriter {
+        snapshot,
+        use_bulk_raw: true,
+    };
     let stats = if full_state {
         build_hash_trie_bottom_up(&writer, entries)
     } else {

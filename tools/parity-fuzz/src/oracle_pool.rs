@@ -388,11 +388,8 @@ impl ThreeWayTrio {
             ];
             for (producer, proofs) in &producer_sets {
                 for (proof_b64, expected_value) in proofs {
-                    let mut verified_values: Vec<(&str, String)> = Vec::new();
-                    for verifier in ["cs", "go", "rs"] {
-                        if *producer == verifier {
-                            continue;
-                        }
+                    let mut values: [Option<String>; 3] = [None, None, None];
+                    for (idx, verifier) in ["cs", "go", "rs"].iter().enumerate() {
                         let mut vreq = json!({
                             "op": "state_rpc_batch",
                             "hardfork": hardfork,
@@ -402,7 +399,7 @@ impl ThreeWayTrio {
                         if let Some(ref sched) = hardfork_schedule {
                             vreq["hardfork_schedule"] = sched.clone();
                         }
-                        let vresp = match verifier {
+                        let vresp = match *verifier {
                             "cs" => self.cs.call(&vreq),
                             "go" => self.go.call(&vreq),
                             _ => self.rs.call(&vreq),
@@ -421,10 +418,8 @@ impl ThreeWayTrio {
                             (Some(_), None) => true,
                             (None, _) => false,
                         };
-                        if let Some(v) = value {
-                            verified_values.push((verifier, v));
-                        }
-                        if !ok {
+                        values[idx] = value;
+                        if !ok && *verifier != *producer {
                             issues.push(json!({
                                 "direction": format!("{producer}->{verifier}"),
                                 "method": method,
@@ -432,9 +427,11 @@ impl ThreeWayTrio {
                             }));
                         }
                     }
-                    if verified_values.len() >= 2 && verified_values[0].1 != verified_values[1].1 {
+                    if let Some(dir) =
+                        classify_verify_proof_mismatch(producer, &values[0], &values[1], &values[2])
+                    {
                         issues.push(json!({
-                            "direction": format!("{producer}->disagree"),
+                            "direction": dir,
                             "method": method,
                             "root_hash": root_hash,
                         }));
@@ -443,6 +440,26 @@ impl ThreeWayTrio {
             }
         }
         issues
+    }
+}
+
+/// Classifies disagreement across `(cs, go, rs)` `verifyproof` outputs.
+fn classify_verify_proof_mismatch(
+    producer: &str,
+    cs_val: &Option<String>,
+    go_val: &Option<String>,
+    rs_val: &Option<String>,
+) -> Option<String> {
+    if cs_val == go_val && go_val == rs_val {
+        None
+    } else if cs_val == go_val {
+        Some(format!("{producer}->rs"))
+    } else if cs_val == rs_val {
+        Some(format!("{producer}->go"))
+    } else if go_val == rs_val {
+        Some(format!("{producer}->cs"))
+    } else {
+        Some(format!("{producer}->disagree"))
     }
 }
 
@@ -1164,6 +1181,49 @@ mod tests {
         assert_eq!(
             known_intentional_neors_policy("consensus_fsm", &fv_req, &cs_fv, &cs_fv, &rs_fv),
             Some("consensus_future_view_self_commit_lock")
+        );
+    }
+
+    #[test]
+    fn verify_proof_mismatch_flags_rs_outlier() {
+        assert_eq!(
+            classify_verify_proof_mismatch(
+                "cs",
+                &Some("A".to_string()),
+                &Some("A".to_string()),
+                &Some("B".to_string()),
+            )
+            .as_deref(),
+            Some("cs->rs")
+        );
+        assert_eq!(
+            classify_verify_proof_mismatch(
+                "go",
+                &Some("A".to_string()),
+                &Some("A".to_string()),
+                &Some("B".to_string()),
+            )
+            .as_deref(),
+            Some("go->rs")
+        );
+        assert_eq!(
+            classify_verify_proof_mismatch(
+                "rs",
+                &Some("A".to_string()),
+                &Some("B".to_string()),
+                &Some("C".to_string()),
+            )
+            .as_deref(),
+            Some("rs->disagree")
+        );
+        assert_eq!(
+            classify_verify_proof_mismatch(
+                "cs",
+                &Some("A".to_string()),
+                &Some("A".to_string()),
+                &Some("A".to_string()),
+            ),
+            None
         );
     }
 }

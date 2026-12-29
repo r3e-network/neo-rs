@@ -1016,3 +1016,44 @@ async fn witness_variant_rejection_penalizes_only_bad_peer() {
     let _ = honest_rx.try_recv();
     assert!(blockchain.unverified_replies.lock().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_reject_keeps_unverified_senders_while_sibling_remains() {
+    let settings = ProtocolSettings::mainnet();
+    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
+    let context = system.context();
+    timeout(Duration::from_secs(2), async {
+        while system.ledger_context().block_hash_at(0).is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("genesis persisted");
+
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+
+    let mut block_a = neo_protocol::payloads::Block::new();
+    block_a.header.set_index(1);
+    block_a.header.set_nonce(1);
+    let mut block_b = neo_protocol::payloads::Block::new();
+    block_b.header.set_index(1);
+    block_b.header.set_nonce(2);
+
+    let mut block_c = neo_protocol::payloads::Block::new();
+    block_c.header.set_index(2);
+    block_c.header.set_nonce(3);
+    assert!(blockchain.add_unverified_block_from_sender(Arc::new(block_a), Some("peer-a"), None));
+    assert!(blockchain.add_unverified_block_from_sender(Arc::new(block_b), Some("peer-b"), None));
+    assert!(blockchain.add_unverified_block_from_sender(Arc::new(block_c), Some("peer-c"), None));
+
+    // Rejecting one candidate must not wipe unverified_senders while its sibling remains cached.
+    let _ = blockchain
+        .try_persist_cached_batch_inner(None, 1, 2, &context, 2, false)
+        .await;
+    if blockchain.cache.contains_unverified_height(1) {
+        let senders = blockchain.unverified_senders.lock();
+        let entry = senders.get(&1).expect("senders kept while sibling cached");
+        assert!(entry.contains("peer-a") || entry.contains("peer-b"));
+    }
+}

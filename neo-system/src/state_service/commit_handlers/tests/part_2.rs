@@ -772,3 +772,77 @@ fn test_deferred_mpt_does_not_skip_when_validated_subscriber_attached() {
         "validated subscriber must prevent deferred skip"
     );
 }
+
+#[test]
+fn test_pruned_gap_batch_keeps_path_trie_consistent() {
+    use neo_mpt::PathTrie;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut seed = StoreCache::new_from_snapshot(store.snapshot());
+    seed.try_add(
+        StorageKey::new(1, b"acct".to_vec()),
+        StorageItem::from_bytes(b"v0".to_vec()),
+    )
+    .unwrap();
+    seed.try_commit().unwrap();
+
+    // Simulate a pruned node resuming after a height gap with a multi-block batch.
+    let handlers = StateServiceCommitHandlers::new_with_full_state(
+        Arc::new(StoreCache::new(Arc::clone(&store))),
+        true,
+        false,
+    )
+    .unwrap();
+    let mut batch = StoreCache::new_from_snapshot(store.snapshot());
+    let root_h = batch.data_cache_arc();
+    for (h, val) in [(1u32, b"v1".as_slice()), (2, b"v2"), (3, b"v3")] {
+        let child = root_h.clone_cache_from_arc();
+        child
+            .try_update(
+                StorageKey::new(1, b"acct".to_vec()),
+                StorageItem::from_bytes(val.to_vec()),
+            )
+            .unwrap();
+        handlers.commit_block(h, &child).unwrap();
+        let root = pending_root(&handlers);
+        child.commit();
+        finish_commit(&handlers, h, &root_h);
+        if h == 3 {
+            batch.try_commit().unwrap();
+            let trie_snap = super::super::trie_stores::TrieNodeStore {
+                store_cache: Arc::new(StoreCache::new(Arc::clone(&store))),
+            };
+            PathTrie::open_verified(Arc::new(trie_snap), root)
+                .expect("committed pruned PathTrie must verify at tip root");
+        }
+    }
+}
+
+#[test]
+fn test_needs_sync_root_includes_validated_subscriber() {
+    struct ValidatedOnly;
+    impl crate::state_service::context::StateCommitContext for ValidatedOnly {
+        fn state_store(
+            &self,
+        ) -> Result<
+            Option<Arc<dyn crate::state_service::services::StateStoreService>>,
+            StateServiceError,
+        > {
+            Ok(None)
+        }
+        fn publish_validated_root_persisted(
+            &self,
+            _event: crate::state_service::ValidatedRootPersisted,
+        ) {
+        }
+        fn has_validated_root_persisted_subscribers(&self) -> bool {
+            true
+        }
+    }
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers = StateServiceCommitHandlers::new(Arc::new(StoreCache::new(store)), true).unwrap();
+    handlers.has_async_pipeline.store(true, Ordering::Release);
+    assert!(handlers.needs_sync_root_on_commit(Some(&ValidatedOnly)));
+    assert!(!handlers.needs_sync_root_on_commit(None));
+}

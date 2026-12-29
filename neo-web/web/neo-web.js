@@ -290,6 +290,7 @@ function signingKey(key) {
 /** A light client over one RPC peer: the verified header chain and, on top of it, balances and transfers. */
 export class LightClient {
   #chain;
+  #startSeq = 0;
 
   constructor(neoWeb, rpc, network = "mainnet") {
     this.neoWeb = neoWeb;
@@ -310,17 +311,26 @@ export class LightClient {
    * come from the peer too and are trusted the same way.
    */
   async start(anchorHeight, verificationScript) {
+    const seq = ++this.#startSeq;
     const peerHeight = (await this.rpc.blockCount()) - 1;
-    const index = Math.min(anchorHeight ?? peerHeight, peerHeight);
+    if (seq !== this.#startSeq) {
+      throw new Error("start superseded by a newer start call");
+    }
+    const index = Math.max(0, Math.min(anchorHeight ?? peerHeight, peerHeight));
     const [anchor, stateValidators] = await Promise.all([
       this.rpc.header(index),
       this.rpc.designatedByRole(STATE_VALIDATOR_ROLE, index),
     ]);
+    if (seq !== this.#startSeq) {
+      throw new Error("start superseded by a newer start call");
+    }
     const params = {
       anchor: toBase64(anchor),
-      stateValidators,
       network: this.network,
     };
+    if (Array.isArray(stateValidators) && stateValidators.length > 0) {
+      params.stateValidators = stateValidators;
+    }
     let opened;
     if (verificationScript !== undefined && verificationScript !== null) {
       params.verificationScript =
@@ -337,6 +347,9 @@ export class LightClient {
         committeeValidators = await this.rpc.nextBlockValidators();
       } catch {
         committeeValidators = null;
+      }
+      if (seq !== this.#startSeq) {
+        throw new Error("start superseded by a newer start call");
       }
       if (Array.isArray(committeeValidators) && committeeValidators.length > 0) {
         try {
@@ -356,28 +369,40 @@ export class LightClient {
     } else {
       opened = this.neoWeb.request("chain_open", params);
     }
-    this.close();
-    this.#chain = opened.chain;
+    const closeOpened = () => {
+      try {
+        this.neoWeb.request("chain_close", { chain: opened.chain });
+      } catch {
+        // Ignore cleanup failures when rejecting a newly opened handle.
+      }
+    };
     // The peer has to agree with itself: the header it served must hash to the
     // block hash it reports.
     let reportedHash;
     try {
       reportedHash = await this.rpc.blockHash(index);
     } catch (error) {
-      this.close();
+      closeOpened();
       throw error;
     }
+    if (seq !== this.#startSeq) {
+      closeOpened();
+      throw new Error("start superseded by a newer start call");
+    }
     if (opened.hash !== reportedHash) {
-      this.close();
+      closeOpened();
       throw new Error(`the header of block ${index} does not match the block hash of the peer`);
     }
+    this.close();
+    this.#chain = opened.chain;
     return { anchor: opened, peerHeight };
   }
 
   close() {
     if (this.started) {
-      this.neoWeb.request("chain_close", { chain: this.#chain });
+      const chain = this.#chain;
       this.#chain = undefined;
+      this.neoWeb.request("chain_close", { chain });
     }
   }
 

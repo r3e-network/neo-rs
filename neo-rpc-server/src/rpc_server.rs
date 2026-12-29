@@ -1048,6 +1048,11 @@ impl RpcServer {
         self.handler_lookup.read().contains_key(&key)
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
     /// Ensures the global RPC request/error counters are registered in the
     /// default Prometheus registry even before the first RPC request arrives.
     pub fn ensure_prometheus_metrics_registered() {

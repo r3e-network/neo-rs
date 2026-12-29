@@ -217,7 +217,7 @@ impl TaskManager {
             }
             // Later blocks evicted to make room are no longer held by this
             // peer; release their heights so another peer can supply them.
-            Self::release_evicted_received(&mut entry.session, self);
+            Self::release_evicted_received(&entry.peer, &mut entry.session, self);
         }
 
         if supplied {

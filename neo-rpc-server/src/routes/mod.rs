@@ -1121,13 +1121,50 @@ pub(crate) fn build_discovery_and_mcp_routes(
                 script_b64: &str,
                 max_fee_datoshi: Option<i64>,
             ) -> Result<Value, String> {
+                use crate::middleware::RateLimitTier;
                 let mut params = vec![json!(script_b64), json!([])];
                 if let Some(limit) = max_fee_datoshi {
                     params.push(json!({ "maxFeeDatoshi": limit }));
                 }
-                crate::smart_contract::invocation::with_suppressed_ticket_registration(|| {
-                    self.call_rpc("experimental_agentsimulatetransaction", &params)
-                })
+                let method = "experimental_agentsimulatetransaction";
+                let method_key = crate::rpc_helpers::rpc_method_key(method);
+                if self.disabled.contains(method_key.as_ref()) {
+                    return Err(Self::chain_error(RpcError::access_denied()));
+                }
+                if let Some((limiter, ip)) = &self.standard_admission
+                    && limiter
+                        .check_with_tier(*ip, RateLimitTier::from_method(method))
+                        .is_blocked()
+                {
+                    return Err(Self::chain_error(RpcError::too_many_requests()));
+                }
+                let Some(srv) = self.handle.upgrade() else {
+                    return Err(Self::chain_error(RpcError::internal_server_error()));
+                };
+                let guard = srv.try_read().ok_or_else(|| {
+                    Self::chain_error(RpcError::new(-32000, "RPC server busy; retry", None))
+                })?;
+                if !guard.is_method_registered(&method_key) {
+                    return Err(Self::chain_error(
+                        RpcError::method_not_found().with_data(method.to_string()),
+                    ));
+                }
+                let _heavy_guard = if handlers::is_heavy_rpc_method(&method_key)
+                    && !super::rpc_transport::heavy_permit_held()
+                {
+                    Some(guard.heavy_rpc_limiter().try_acquire().ok_or_else(|| {
+                        Self::chain_error(RpcError::new(
+                            -32000,
+                            "Server busy: heavy RPC concurrency limit reached",
+                            None,
+                        ))
+                    })?)
+                } else {
+                    None
+                };
+                crate::smart_contract::invocation::agent_simulate_transaction_preview(
+                    &guard, &params,
+                )
                 .map_err(Self::chain_error)
             }
         }

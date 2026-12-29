@@ -1159,7 +1159,7 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
         if let Some((kind, root_index, view_number)) = single_shot_slot {
             if let Some(shared_guard) = &self.double_sign_guard {
                 let wm_slot = match kind {
-                    "state-root" => WatermarkSlot::state_root(req.network, root_index),
+                    "state-root" => WatermarkSlot::state_root_announcement(req.network, root_index),
                     "vote" => WatermarkSlot::state_root_vote(req.network, root_index),
                     "dbft-prepare-request" => WatermarkSlot::consensus(
                         req.network,
@@ -1977,5 +1977,54 @@ mod tests {
             encode_unsigned_trimmed_block(&bad_merkle_block),
             Err("header merkle_root does not match tx_hashes")
         );
+    }
+
+    #[tokio::test]
+    async fn state_root_announcement_uses_distinct_watermark_slot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wm_path = dir.path().join("wm.jsonl");
+        let guard = Arc::new(crate::signing::DoubleSignGuard::open(&wm_path).expect("wm"));
+        let net = 860_833_102u32;
+        let key = Arc::new(
+            SealedSigningKey::load_or_generate(
+                dir.path(),
+                &dir.path().join("signer.key"),
+                "test-label",
+            )
+            .expect("generate sealed key"),
+        );
+        let backend = Arc::new(
+            SealedKeySignClientBackend::new(key, net).with_split_purpose_flags(false, false, true),
+        );
+        let svc = SignClientGrpcService::new(Arc::clone(&backend))
+            .with_double_sign_guard(Arc::clone(&guard));
+
+        let idx = 42u32;
+        guard
+            .check_and_record(WatermarkSlot::state_root(net, idx), [0xAA; 32])
+            .expect("inner root");
+
+        let mut ann = vec![0x01u8];
+        ann.push(0x00); // version
+        ann.extend_from_slice(&idx.to_le_bytes());
+        ann.extend_from_slice(&[0xBB; 32]); // root hash
+        ann.push(0x00); // witnesses count
+        let req = SignExtensiblePayloadRequest {
+            payload: Some(ExtensiblePayload {
+                category: "StateService".to_string(),
+                valid_block_start: 0,
+                valid_block_end: 100,
+                sender: vec![0x11; 20],
+                data: ann,
+            }),
+            script_hashes: vec![backend.script_hash().to_vec()],
+            network: net,
+        };
+        let resp = svc
+            .sign_extensible_payload(Request::new(req))
+            .await
+            .expect("announcement must not collide with inner state root")
+            .into_inner();
+        assert_eq!(resp.signs.len(), 1);
     }
 }

@@ -378,3 +378,153 @@ async fn strict_json_rejects_duplicate_unknown_and_case_variant_keys() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn caught_up_transient_error_waits_and_resumed_quarantine_checks_identity() {
+    use crate::audit::AuditLog;
+    use crate::executor::{BlockExecutor, ExecutionOutcome};
+    use crate::synchronizer::{LoopOutcome, Synchronizer};
+    use crate::upstream::{BlockEvidence, NodeRpc};
+    use async_trait::async_trait;
+    use neo_protocol::ProtocolSettings;
+    use neo_protocol::payloads::Block;
+    use std::sync::atomic::AtomicBool;
+
+    struct StubNode {
+        kind: NodeKind,
+        fail_evidence: AtomicBool,
+        bad_magic: AtomicBool,
+        evidence: BlockEvidence,
+        magic: u32,
+    }
+    #[async_trait]
+    impl NodeRpc for StubNode {
+        fn kind(&self) -> NodeKind {
+            self.kind
+        }
+        async fn protocol_identity(&self) -> anyhow::Result<serde_json::Value> {
+            let network = if self.bad_magic.load(Ordering::Acquire) {
+                self.magic.wrapping_add(1)
+            } else {
+                self.magic
+            };
+            Ok(serde_json::json!({
+                "protocol": {
+                    "network": network,
+                    "addressversion": 53,
+                    "maxtraceableblocks": 2102400,
+                    "standbycommittee": [],
+                    "committee": [],
+                    "validatorscount": 0,
+                    "seedlist": [],
+                    "msperblock": 15000,
+                    "maxvaliduntilblockincrement": 5760,
+                    "maxtransactionsperblock": 512,
+                    "memorypoolmaxtransactions": 50000,
+                    "initialgasdistribution": 5200000000000000u64,
+                    "hardforks": [
+                        {"name": "HF_Aspidochelone", "blockheight": 0},
+                        {"name": "HF_Basilisk", "blockheight": 0},
+                        {"name": "HF_Cockatrice", "blockheight": 0},
+                        {"name": "HF_Domovoi", "blockheight": 0},
+                        {"name": "HF_Echidna", "blockheight": 0},
+                        {"name": "HF_Faun", "blockheight": 0},
+                        {"name": "HF_Gorgon", "blockheight": 0},
+                        {"name": "HF_Huyao", "blockheight": 0}
+                    ]
+                }
+            }))
+        }
+        async fn block_count(&self) -> anyhow::Result<u32> {
+            Ok(1)
+        }
+        async fn block_evidence(&self, _height: u32) -> anyhow::Result<BlockEvidence> {
+            if self.fail_evidence.load(Ordering::Acquire) {
+                anyhow::bail!("HTTP request failed: connection reset");
+            }
+            Ok(self.evidence.clone())
+        }
+    }
+
+    struct StubExec(VerifiedPoint);
+    impl BlockExecutor for StubExec {
+        fn height(&self) -> anyhow::Result<Option<u32>> {
+            Ok(Some(self.0.height))
+        }
+        fn checkpoint(&self) -> anyhow::Result<Option<VerifiedPoint>> {
+            Ok(Some(self.0.clone()))
+        }
+        fn execute(&self, _block: Block) -> anyhow::Result<ExecutionOutcome> {
+            anyhow::bail!("unexpected execute")
+        }
+    }
+
+    let settings = ProtocolSettings::default();
+    let mut blk = Block::new();
+    blk.header.set_index(0);
+    let mut writer = neo_primitives::codec::BinaryWriter::new();
+    neo_primitives::codec::Serializable::serialize(&blk, &mut writer).unwrap();
+    let raw_block = writer.into_bytes();
+    let block_hash = blk.hash();
+    let point = VerifiedPoint {
+        height: 0,
+        block_hash,
+        state_root: UInt256::zero(),
+    };
+    let evidence = BlockEvidence {
+        raw_block,
+        block_hash,
+        state_root: UInt256::zero(),
+        executions: Vec::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let audit = AuditLog::open(&dir.path().join("audit.jsonl")).unwrap();
+    let gates = GateRegistry::default();
+    let cli = Arc::new(StubNode {
+        kind: NodeKind::NeoCli,
+        fail_evidence: AtomicBool::new(true),
+        bad_magic: AtomicBool::new(false),
+        evidence: evidence.clone(),
+        magic: settings.network,
+    });
+    let go = Arc::new(StubNode {
+        kind: NodeKind::NeoGo,
+        fail_evidence: AtomicBool::new(false),
+        bad_magic: AtomicBool::new(false),
+        evidence,
+        magic: settings.network,
+    });
+    let sync = Synchronizer::new(
+        cli.clone(),
+        go,
+        Arc::new(StubExec(point.clone())),
+        gates.clone(),
+        audit,
+        settings,
+        Duration::from_millis(50),
+        10,
+    );
+
+    // 1. Transient error while caught up must return Waiting instead of crashing.
+    gates.mark_verified(point).unwrap();
+    let out = sync
+        .run_once()
+        .await
+        .expect("must not crash on transient error");
+    assert_eq!(out, LoopOutcome::Waiting);
+    assert!(!gates.status().neo_cli.available);
+
+    // 2. Quarantine + resume with incompatible upstream must re-check protocol identity and fail closed.
+    let incident = gates
+        .quarantine(ValidationPhase::Mismatch, 0, "seed", "seed")
+        .unwrap();
+    cli.bad_magic.store(true, Ordering::Release);
+    sync.initialize().await.unwrap();
+    gates.resume(&incident.id, 0, &block_hash, Some(0)).unwrap();
+    let err = sync
+        .run_once()
+        .await
+        .expect_err("incompatible identity must quarantine");
+    assert!(err.downcast_ref::<crate::RecordedIncidentError>().is_some());
+    assert_eq!(gates.status().phase, ValidationPhase::CapabilityError);
+}

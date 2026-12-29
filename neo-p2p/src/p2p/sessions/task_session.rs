@@ -71,7 +71,7 @@ pub struct TaskSession {
     /// Indexes of blocks dropped from [`Self::received_block`] without being
     /// persisted. Their index tasks stay tracked while the block is held, so
     /// the task manager drains this to release the ones no longer held.
-    evicted_received: Vec<u32>,
+    evicted_received: Vec<(u32, UInt256)>,
     /// Heights previously requested from this peer whose index task timed out,
     /// retained until persisted or supplied so genuine late replies can still
     /// be accepted while blocking unsolicited block hijacking.
@@ -579,7 +579,7 @@ impl TaskSession {
     }
 
     /// Returns and clears the indexes of blocks evicted without persistence.
-    pub fn drain_evicted_received_blocks(&mut self) -> Vec<u32> {
+    pub fn drain_evicted_received_blocks(&mut self) -> Vec<(u32, UInt256)> {
         std::mem::take(&mut self.evicted_received)
     }
 
@@ -621,8 +621,9 @@ impl TaskSession {
                 .filter(|index| *index > needed)
                 .collect();
             for index in later {
-                self.remove_received_block(index);
-                self.evicted_received.push(index);
+                if let Some(hash) = self.remove_received_block(index) {
+                    self.evicted_received.push((index, hash));
+                }
             }
         }
         !self.received_block_budget_exhausted()
@@ -656,9 +657,9 @@ impl TaskSession {
             else {
                 return false;
             };
-            if self.received_block.remove(&evict_index).is_some() {
+            if let Some(hash) = self.received_block.remove(&evict_index) {
                 self.received_block_bytes = self.received_block_bytes.saturating_sub(size);
-                self.evicted_received.push(evict_index);
+                self.evicted_received.push((evict_index, hash));
             }
             if !self.received_block_fits(size) {
                 return false;
@@ -710,8 +711,8 @@ impl TaskSession {
     /// Drops a cached received block that will not be persisted from here and
     /// releases the index task tracking it, so the height can be requested again.
     pub fn discard_received_block(&mut self, index: u32) {
-        if self.remove_received_block(index).is_some() {
-            self.evicted_received.push(index);
+        if let Some(hash) = self.remove_received_block(index) {
+            self.evicted_received.push((index, hash));
         }
     }
 

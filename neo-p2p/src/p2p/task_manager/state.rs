@@ -1,4 +1,5 @@
 use super::TaskManager;
+use crate::PeerRef;
 use crate::p2p::P2PContext;
 use crate::p2p::sessions::task_session::TaskSession;
 use neo_primitives::UInt256;
@@ -38,9 +39,14 @@ impl TaskManager {
 
     /// Releases the index tasks of blocks a session dropped without persisting
     /// them, so other peers can be asked for those heights again.
-    pub(super) fn release_evicted_received(session: &mut TaskSession, manager: &mut Self) {
+    pub(super) fn release_evicted_received(
+        peer: &PeerRef,
+        session: &mut TaskSession,
+        manager: &mut Self,
+    ) {
         let frontier = manager.last_seen_persisted_index.saturating_add(1);
-        for index in session.drain_evicted_received_blocks() {
+        for (index, hash) in session.drain_evicted_received_blocks() {
+            let _ = super::peer_commands::expect_repeat(peer, hash);
             if index > frontier && manager.deferred_block_heights.len() < 4096 {
                 manager.deferred_block_heights.insert(index);
             }

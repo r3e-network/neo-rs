@@ -189,5 +189,8 @@ pub(super) fn verify_basic_auth(header: Option<&str>, auth: &BasicAuth) -> bool 
     let (user, pass) = decoded.split_at(index);
     let pass = &pass[1..];
 
-    ct_hash_slice_eq(user, &auth.user) && ct_hash_slice_eq(pass, &auth.pass)
+    // Evaluate both digests unconditionally to avoid a username timing oracle.
+    let user_ok = ct_hash_slice_eq(user, &auth.user);
+    let pass_ok = ct_hash_slice_eq(pass, &auth.pass);
+    user_ok & pass_ok
 }

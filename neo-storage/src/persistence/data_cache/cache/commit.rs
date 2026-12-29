@@ -167,13 +167,7 @@ impl PersistenceDataCache {
                                         None,
                                     );
                                 }
-                                TrackState::NotFound => {
-                                    let (removed_key, _) = occupied.remove_entry();
-                                    if !live_cells.is_empty() {
-                                        live_cells.remove(&removed_key);
-                                    }
-                                    deferred_deletes.push(removed_key);
-                                }
+                                TrackState::NotFound => {}
                             }
                         }
                         Entry::Vacant(vacant) => {
@@ -821,7 +815,9 @@ impl PersistenceDataCache {
                             );
                             return;
                         }
-                        TrackState::NotFound => {}
+                        TrackState::NotFound => {
+                            return;
+                        }
                     }
                 }
                 Entry::Vacant(_) => {}
@@ -851,12 +847,9 @@ impl PersistenceDataCache {
         if !state.live_cells.is_empty() {
             state.live_cells.remove(key);
         }
-        let current_state = state
-            .dictionary
-            .get(key)
-            .map_or(TrackState::NotFound, |t| t.state);
+        let current_state = state.dictionary.get(key).map(|t| t.state);
         match current_state {
-            TrackState::Added => {
+            Some(TrackState::Added) => {
                 if self.has_overlay_mirror_for(key.id) {
                     if key.id == i32::MIN {
                         state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
@@ -885,7 +878,8 @@ impl PersistenceDataCache {
                     store_item.as_ref(),
                 );
             }
-            TrackState::Changed | TrackState::None | TrackState::NotFound => {
+            Some(TrackState::NotFound) => {}
+            Some(TrackState::Changed | TrackState::None) | None => {
                 let contract_id = key.id;
                 if contract_id == i32::MIN {
                     state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
@@ -907,7 +901,7 @@ impl PersistenceDataCache {
                     store_item.as_ref(),
                 );
             }
-            TrackState::Deleted => {
+            Some(TrackState::Deleted) => {
                 log_watched_storage_event(
                     "delete",
                     "apply_delete_not_found_already_deleted",
@@ -934,12 +928,9 @@ impl PersistenceDataCache {
         if !state.live_cells.is_empty() {
             state.live_cells.remove(key);
         }
-        let current_state = state
-            .dictionary
-            .get(key)
-            .map_or(TrackState::NotFound, |t| t.state);
+        let current_state = state.dictionary.get(key).map(|t| t.state);
         match current_state {
-            TrackState::Added => {
+            Some(TrackState::Added) => {
                 if self.has_overlay_mirror_for(key.id) {
                     if key.id == i32::MIN {
                         state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
@@ -960,7 +951,7 @@ impl PersistenceDataCache {
                     }
                 }
             }
-            TrackState::Changed | TrackState::None | TrackState::NotFound => {
+            Some(TrackState::Changed | TrackState::None) | None => {
                 let contract_id = key.id;
                 if contract_id == i32::MIN {
                     state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
@@ -974,7 +965,7 @@ impl PersistenceDataCache {
                     .store(true, Ordering::Release);
                 self.mark_pending_contract_write(contract_id);
             }
-            TrackState::Deleted => {}
+            Some(TrackState::Deleted | TrackState::NotFound) => {}
         }
         Ok(())
     }
@@ -1028,8 +1019,8 @@ impl PersistenceDataCache {
                         }
                     }
                 }
-                Some(TrackState::Deleted) => {}
-                Some(TrackState::Changed | TrackState::None | TrackState::NotFound) | None => {
+                Some(TrackState::Deleted | TrackState::NotFound) => {}
+                Some(TrackState::Changed | TrackState::None) | None => {
                     let contract_id = key.id;
                     if contract_id == i32::MIN {
                         state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(&key);

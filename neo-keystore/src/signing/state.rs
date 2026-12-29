@@ -214,10 +214,31 @@ impl SigningState {
             .with_detail("quota_limit_units", request.quota.limit.to_string()));
         }
 
+        if self.records.len() >= MAX_SIGNING_STATE_ENTRIES
+            && self
+                .find_evictable_record_pos(request.now_unix_ms)
+                .is_none()
+        {
+            return Err(SignError::new(
+                SignErrorCode::LimitExceeded,
+                "signing state capacity reached with active unexpired records",
+            )
+            .for_request(request_id)
+            .retryable(true));
+        }
+
         Ok(BeginCheck::Reserve(BeginPlan {
             quota_key,
             quota_value: next,
         }))
+    }
+
+    fn find_evictable_record_pos(&self, now_unix_ms: i64) -> Option<usize> {
+        self.record_order.iter().position(|id| {
+            self.records.get(id).is_some_and(|r| {
+                r.state != SigningRequestState::Pending && r.request.deadline_unix_ms <= now_unix_ms
+            })
+        })
     }
 
     /// Records a reservation whose checks already passed.
@@ -234,15 +255,9 @@ impl SigningState {
         self.quotas.insert(plan.quota_key, plan.quota_value);
 
         while self.records.len() >= MAX_SIGNING_STATE_ENTRIES {
-            let evict_pos = self
-                .record_order
-                .iter()
-                .position(|id| {
-                    self.records
-                        .get(id)
-                        .is_some_and(|r| r.state != SigningRequestState::Pending)
-                })
-                .unwrap_or(0);
+            let Some(evict_pos) = self.find_evictable_record_pos(request.now_unix_ms) else {
+                break;
+            };
             let Some(evict_id) = self.record_order.remove(evict_pos) else {
                 break;
             };
@@ -424,4 +439,118 @@ impl SigningState {
 /// Builds a corrupt-state error bound to a request identifier.
 pub(super) fn corrupt(request_id: &str, message: &str) -> SignError {
     SignError::new(SignErrorCode::CorruptState, message).for_request(request_id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signing::policy::QuotaReservation;
+    use crate::signing::types::{
+        DigestAlgorithm, IdempotencyInfo, KeyRef, ProtocolContext, SIGNING_SCHEMA_VERSION,
+        SecurityLevel, SignPayload, SignPurpose,
+    };
+    use std::collections::BTreeSet;
+
+    fn sample_begin(id: &str, now_ms: i64, deadline_ms: i64) -> BeginSigningRequest {
+        let key_ref = KeyRef::new("local", "k1", 1);
+        BeginSigningRequest {
+            request: SignRequest {
+                schema_version: SIGNING_SCHEMA_VERSION,
+                request_id: id.to_string(),
+                network: 860_833_102,
+                purpose: SignPurpose::Transaction,
+                key_ref: key_ref.clone(),
+                payload: SignPayload::Digest {
+                    algorithm: DigestAlgorithm::Sha256,
+                    digest: [0x11; 32],
+                },
+                protocol_context: ProtocolContext {
+                    schema_version: SIGNING_SCHEMA_VERSION,
+                    protocol: "neo-n3-transaction".to_string(),
+                    protocol_version: "1".to_string(),
+                    fields: Default::default(),
+                },
+                policy_version: "v1".to_string(),
+                deadline_unix_ms: deadline_ms,
+                idempotency: IdempotencyInfo {
+                    schema_version: SIGNING_SCHEMA_VERSION,
+                    key: id.to_string(),
+                    replay_nonce: id.to_string(),
+                },
+                fee_units: 0,
+                quota_units: 1,
+                account: None,
+                targets: BTreeSet::new(),
+            },
+            context: AuthenticatedContext {
+                schema_version: SIGNING_SCHEMA_VERSION,
+                principal: "p".to_string(),
+                tenant: "t".to_string(),
+                authentication_method: "mtls".to_string(),
+                scopes: BTreeSet::new(),
+                claims: Default::default(),
+            },
+            request_digest: [0x22; 32],
+            key_info: KeyInfo {
+                schema_version: SIGNING_SCHEMA_VERSION,
+                key_ref,
+                algorithm: "ecdsa-p256-sha256".to_string(),
+                public_key: vec![0x02; 33],
+                security_level: SecurityLevel::Software,
+                enabled: true,
+                attributes: Default::default(),
+            },
+            quota: QuotaReservation {
+                scope: "scope".to_string(),
+                window_ms: 60_000,
+                limit: u64::MAX,
+                units: 1,
+            },
+            now_unix_ms: now_ms,
+        }
+    }
+
+    #[test]
+    fn refuses_evicting_pending_or_unexpired_records() {
+        let mut state = SigningState::default();
+        let req = sample_begin("r0", 1_000, 10_000);
+        let Ok(BeginCheck::Reserve(plan)) = state.check_begin(&req) else {
+            panic!("expected reserve");
+        };
+        state.apply_begin(req, plan);
+        let proto = state.records.get("r0").unwrap().clone();
+        for i in 1..MAX_SIGNING_STATE_ENTRIES {
+            let id = format!("r{i}");
+            let mut rec = proto.clone();
+            rec.request.request_id = id.clone();
+            rec.request.idempotency.key = id.clone();
+            rec.request.idempotency.replay_nonce = id.clone();
+            state.record_order.push_back(id.clone());
+            state.records.insert(id, rec);
+        }
+
+        // All Pending: rejected with retryable LimitExceeded.
+        let overflow = sample_begin("over", 1_000, 10_000);
+        let err = state.check_begin(&overflow).err().expect("must fail");
+        assert_eq!(err.code, SignErrorCode::LimitExceeded);
+        assert!(err.retryable);
+        assert!(state.records.contains_key("r0"));
+
+        // Terminal but unexpired: still rejected.
+        state.records.get_mut("r0").unwrap().state = SigningRequestState::Failed;
+        assert_eq!(
+            state.check_begin(&overflow).err().expect("must fail").code,
+            SignErrorCode::LimitExceeded
+        );
+        assert!(state.records.contains_key("r0"));
+
+        // Once expired, terminal r0 is evicted and new request succeeds.
+        let later = sample_begin("later", 10_000, 20_000);
+        let Ok(BeginCheck::Reserve(plan)) = state.check_begin(&later) else {
+            panic!("expected reserve after expiry");
+        };
+        state.apply_begin(later, plan);
+        assert!(!state.records.contains_key("r0"));
+        assert!(state.records.contains_key("later"));
+    }
 }

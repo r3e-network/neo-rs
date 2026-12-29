@@ -226,9 +226,9 @@ impl StateServiceCommitHandlers {
         if self.has_async_pipeline.load(Ordering::Acquire) {
             let work = self.pending_async_work.lock().take();
             if let Some(work) = work {
-                let need_sync_root = context
-                    .is_some_and(StateCommitContext::has_post_persist_subscribers)
-                    || self.event_sink.is_some();
+                let need_sync_root = context.is_some_and(|c| {
+                    c.has_post_persist_subscribers() || c.has_validated_root_persisted_subscribers()
+                }) || self.event_sink.is_some();
                 let staged_in_batch = match self.submit_or_stage_async_work(work, !need_sync_root) {
                     Ok(staged) => staged,
                     Err(err) => {

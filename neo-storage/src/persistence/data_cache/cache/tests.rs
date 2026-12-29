@@ -1917,3 +1917,53 @@ fn delete_readd_delete_after_commit_does_not_resurrect_snapshot() {
         assert_eq!(cache.get(&key), None, "unchecked={unchecked}");
     }
 }
+
+#[test]
+fn delete_not_found_mirror_stays_noop() {
+    use crate::persistence::{StoreCache, providers::MemoryStore, write_store::WriteStore};
+
+    for mode in ["delete", "unchecked", "tombstone", "overlay"] {
+        let mut store = MemoryStore::new();
+        let key = StorageKey::new(7, b"k".to_vec());
+        store.put(key.to_array(), vec![0xAA]).unwrap();
+        let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+        cache.delete(key.clone());
+        cache.try_commit().unwrap();
+        assert_eq!(
+            state_of(cache.data_cache(), &key),
+            Some(TrackState::NotFound)
+        );
+        assert!(!cache.data_cache().has_pending_changes());
+
+        match mode {
+            "delete" => cache.delete(key.clone()),
+            "unchecked" => cache.data_cache().delete_unchecked(key.clone()).unwrap(),
+            "tombstone" => cache.data_cache().try_delete_tombstone(&key).unwrap(),
+            _ => {
+                let child = cache.data_cache_arc().clone_cache_from_arc();
+                child.delete(&key);
+                child.commit();
+            }
+        }
+        assert!(!cache.data_cache().has_pending_changes(), "mode={mode}");
+        assert_eq!(
+            state_of(cache.data_cache(), &key),
+            Some(TrackState::NotFound),
+            "mode={mode}"
+        );
+        assert!(
+            cache
+                .data_cache()
+                .tracked_items()
+                .iter()
+                .all(|(_, t)| t.state != TrackState::Deleted),
+            "mode={mode}"
+        );
+        cache.add(key.clone(), item(&[0xBB]));
+        assert_eq!(
+            state_of(cache.data_cache(), &key),
+            Some(TrackState::Added),
+            "mode={mode}"
+        );
+    }
+}

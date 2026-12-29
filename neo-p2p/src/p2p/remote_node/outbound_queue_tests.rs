@@ -649,3 +649,44 @@ fn allows_single_oversized_message_when_queue_empty() {
         Err(QueuePushError::MemoryLimit)
     );
 }
+
+#[test]
+fn oversized_message_bypasses_pending_batch() {
+    use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
+
+    let now = Instant::now();
+    let mut queues = OutboundQueues::default();
+    push_with_limits(
+        &mut queues,
+        inv(1),
+        RemoteNode::MAX_QUEUE_SIZE,
+        RemoteNode::MAX_MEMORY_PER_PEER,
+    )
+    .expect("small batchable inv");
+    assert!(matches!(queues.next_drain_step(now), DrainStep::Defer));
+    assert!(queues.pending_batch.reservation_bytes > 0);
+
+    let mut ext = ExtensiblePayload::new();
+    ext.data = vec![0u8; 9 * 1024 * 1024];
+    let big = NetworkMessage::new(ProtocolMessage::Extensible(ext));
+    assert!(
+        queues
+            .push_back_as(
+                big.clone(),
+                OutboundClass::Immediate,
+                RemoteNode::MAX_QUEUE_SIZE,
+                RemoteNode::MAX_MEMORY_PER_PEER,
+            )
+            .is_ok(),
+        "pending_batch must not block a single oversized message"
+    );
+    assert_eq!(
+        queues.push_back_as(
+            big,
+            OutboundClass::Immediate,
+            RemoteNode::MAX_QUEUE_SIZE,
+            RemoteNode::MAX_MEMORY_PER_PEER,
+        ),
+        Err(QueuePushError::MemoryLimit)
+    );
+}

@@ -399,7 +399,7 @@ impl BlockCachePolicy {
         &self,
         index: u32,
         cost: usize,
-        replaced: Option<UInt256>,
+        replaced: Option<u64>,
         bodies: &dyn PersistedBodyCache,
     ) -> bool {
         if cost > self.budget.limit() {
@@ -424,7 +424,7 @@ impl BlockCachePolicy {
     fn displaceable_bytes(
         &self,
         index: u32,
-        replaced: Option<UInt256>,
+        replaced: Option<u64>,
         bodies: &dyn PersistedBodyCache,
     ) -> usize {
         let persisted_height = bodies.persisted_height();
@@ -445,7 +445,7 @@ impl BlockCachePolicy {
         for entry in &self.unverified {
             let height = *entry.key();
             for candidate in entry.value() {
-                let is_replaced = height == index && replaced == Some(candidate.hash);
+                let is_replaced = height == index && replaced == Some(candidate.entry_id);
                 note(candidate, is_replaced || gives_way(height));
             }
         }
@@ -638,7 +638,9 @@ impl BlockCachePolicy {
                 return (true, None, evicted);
             }
             if existing.len() >= MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT {
-                replaced = existing.first().map(|oldest| (oldest.hash, oldest.cost));
+                replaced = existing
+                    .first()
+                    .map(|oldest| (oldest.entry_id, oldest.cost));
             }
         }
 
@@ -655,7 +657,7 @@ impl BlockCachePolicy {
             return (false, None, evicted);
         }
         if retained.is_none()
-            && !self.can_make_room(index, cost, replaced.map(|(hash, _)| hash), bodies)
+            && !self.can_make_room(index, cost, replaced.map(|(id, _)| id), bodies)
         {
             warn!(
                 target: "neo",
@@ -666,15 +668,15 @@ impl BlockCachePolicy {
             return (false, None, evicted);
         }
 
-        if let Some((oldest, oldest_cost)) = replaced {
+        if let Some((oldest_id, _)) = replaced {
             let removed = self.unverified.get_mut(&index).and_then(|mut existing| {
                 let position = existing
                     .iter()
-                    .position(|candidate| candidate.hash == oldest)?;
+                    .position(|candidate| candidate.entry_id == oldest_id)?;
                 Some(existing.remove(position))
             });
             if let Some(entry) = removed {
-                self.release_unverified(oldest_cost, 1);
+                self.release_unverified(entry.cost, 1);
                 evicted.push(EvictedBlock {
                     entry_id: entry.entry_id,
                     height: index,
@@ -865,6 +867,36 @@ mod tests {
                     }]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn refused_same_hash_variant_evicts_nothing() {
+        let budget = BlockCacheBudget::new(3000);
+        let policy = BlockCachePolicy::new(budget);
+        let mut block = Block::new();
+        block.header.set_index(5);
+        block.header.set_nonce(7);
+        let base = Arc::new(block);
+        for _ in 0..MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT {
+            assert!(policy.park_unverified_costing(5, Arc::clone(&base), 1000));
+        }
+        let first_id = policy.unverified.get(&5).unwrap()[0].entry_id;
+        assert!(!policy.can_make_room(5, 2500, Some(first_id), &NoBodies));
+        assert_eq!(policy.unverified_bytes(), 3000);
+        assert_eq!(policy.unverified_blocks.load(Ordering::Relaxed), 3);
+        let mut big = Block::new();
+        big.header.set_index(5);
+        big.header.set_nonce(9);
+        let big_hash = big.hash();
+        let (admitted, entry_id, evicted) =
+            policy.admit_unverified_with_evictions(Arc::new(big), big_hash, None, &NoBodies);
+        assert!(!admitted || policy.unverified_bytes() <= 3000);
+        if !admitted {
+            assert_eq!(entry_id, None);
+            assert!(evicted.is_empty());
+            assert_eq!(policy.unverified_bytes(), 3000);
+            assert_eq!(policy.unverified_blocks.load(Ordering::Relaxed), 3);
         }
     }
 }

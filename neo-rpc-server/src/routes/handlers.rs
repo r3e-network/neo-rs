@@ -48,6 +48,8 @@ fn heavy_rpc_kind(method_key: &str) -> Option<HeavyRpc> {
         | "experimental_getstoragewithproof"
         | "getproof"
         | "findstates"
+        | "getnep17balances"
+        | "getnep11balances"
         | "getnep11properties"
         | "getnep11propertiesbycontracthashtokenid" => Some(HeavyRpc::Other),
         key if key.starts_with("experimental_debugtrace") || key.starts_with("debugtrace") => {
@@ -386,6 +388,8 @@ pub(super) fn body_contains_heavy_method_hint(body: &[u8]) -> bool {
             b'c' => starts_with_ascii_ci(rest, b"calculatenetworkfee"),
             b'g' => {
                 starts_with_ascii_ci(rest, b"getproof")
+                    || starts_with_ascii_ci(rest, b"getnep17balances")
+                    || starts_with_ascii_ci(rest, b"getnep11balances")
                     || starts_with_ascii_ci(rest, b"getnep11properties")
             }
             b'f' => starts_with_ascii_ci(rest, b"findstates"),

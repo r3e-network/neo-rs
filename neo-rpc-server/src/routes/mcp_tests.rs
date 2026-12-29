@@ -669,7 +669,6 @@ async fn mcp_rpc_busy_is_not_an_invalid_argument_or_a_tracker_fallback() {
         ),
         ("neo_get_contract_manifest", json!({"contract":"mock"})),
         ("neo_get_application_log", json!({"tx_hash":"mock"})),
-        ("neo_simulate_transaction", json!({"script_base64":"QA=="})),
     ] {
         let call = |args: Value| {
             request(
@@ -684,6 +683,21 @@ async fn mcp_rpc_busy_is_not_an_invalid_argument_or_a_tracker_fallback() {
         assert!(busy.get("result").is_none());
         assert_eq!(call(json!({})).await["error"]["code"], -32602);
     }
+    let _write = server.write();
+    let busy = simulate(&router, None).await;
+    assert_eq!(busy["id"], 17);
+    assert_eq!(busy["error"]["code"], -32000, "{busy}");
+    assert!(busy.get("result").is_none());
+    drop(_write);
+    assert_eq!(
+        request(
+            &router,
+            "tools/call",
+            json!({"name": "neo_simulate_transaction", "arguments": {}})
+        )
+        .await["error"]["code"],
+        -32602
+    );
 }
 
 #[derive(Default)]
@@ -788,26 +802,64 @@ async fn mcp_sre_tool_and_resource_share_concurrency_and_output_limits() {
 
 #[tokio::test]
 async fn mcp_simulation_fee_is_an_optional_nonnegative_integer_in_rpc_options() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let recorder = Arc::clone(&calls);
-    let mut rpc = RpcServer::new(test_system(), RpcServerConfig::default());
-    rpc.register_method(RpcHandler::new(
-        RpcMethodDescriptor::new("experimental_agentsimulatetransaction"),
-        Arc::new(move |_, params| {
-            recorder.lock().push(json!(params));
-            Ok(json!({}))
-        }),
-    ));
+    let mut rpc = RpcServer::new(
+        test_system(),
+        RpcServerConfig {
+            allow_diagnostic: true,
+            ..Default::default()
+        },
+    );
+    rpc.register_handlers(crate::smart_contract::RpcServerSmartContract::register_handlers());
     let server = Arc::new(RwLock::new(rpc));
     let router = mcp_router(Arc::downgrade(&server));
-    assert!(simulate(&router, None).await["result"].is_object());
-    assert_eq!(calls.lock().pop(), Some(json!(["QA==", []])));
+
+    let base = simulate(&router, None).await;
+    assert!(base["result"].is_object(), "{base}");
+    assert_ne!(base["result"]["isError"], json!(true), "{base}");
+    let text = base["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    let sim = &parsed["simulation"];
+    assert_eq!(sim["approved"], json!(true), "{parsed}");
+    let ticket_hex = sim["simulationTicket"]["content"].as_str().unwrap();
+    let hash = sim["summary"]["scriptHash"]["content"].as_str().unwrap();
+    let fee: u64 = sim["summary"]["gasConsumed"]["content"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // MCP preview must NOT register a usable PolicyVault ticket.
+    let vault = server.read().policy_vault();
+    vault.register_session(neo_keystore::signing::SessionPolicy {
+        session_id: "mcp-s".to_string(),
+        expires_at_ms: 100_000,
+        max_fee_per_tx_datoshi: fee.saturating_add(100),
+        max_spend_per_tx_datoshi: 500,
+        max_spend_per_window_datoshi: 1000,
+        window_ms: 5_000,
+        allowed_contracts: [hash.parse().unwrap()].into_iter().collect(),
+        require_simulation_ticket: true,
+        approver_pubkey: None,
+    });
+    let mut ticket = [0u8; 32];
+    ticket.copy_from_slice(&neo_cryptography::Hex::decode(ticket_hex).unwrap());
+    let decision = vault.evaluate(&neo_keystore::signing::VaultRequest {
+        session_id: "mcp-s".to_string(),
+        script_hash: hash.parse().unwrap(),
+        fee_datoshi: fee,
+        spend_datoshi: 0,
+        simulation_ticket: Some(ticket),
+        now_ms: 1_000,
+        human_approval: None,
+    });
+    assert!(matches!(
+        decision,
+        neo_keystore::signing::VaultDecision::Denied { .. }
+    ));
+
     for limit in [0, 500_000, i64::MAX] {
-        assert!(simulate(&router, Some(json!(limit))).await["result"].is_object());
-        assert_eq!(
-            calls.lock().pop(),
-            Some(json!(["QA==", [], {"maxFeeDatoshi": limit}]))
-        );
+        let resp = simulate(&router, Some(json!(limit))).await;
+        assert!(resp["result"].is_object(), "{resp}");
+        assert_ne!(resp["result"]["isError"], json!(true), "{resp}");
     }
     for invalid in [
         json!(-1),
@@ -819,6 +871,5 @@ async fn mcp_simulation_fee_is_an_optional_nonnegative_integer_in_rpc_options() 
     ] {
         let response = simulate(&router, Some(invalid)).await;
         assert_eq!(response["error"]["code"], -32602, "{response}");
-        assert!(calls.lock().is_empty());
     }
 }

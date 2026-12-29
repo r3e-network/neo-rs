@@ -214,6 +214,7 @@ impl RpcServerApplicationLogs {
             let current_index = ledger.current_index(&store).unwrap_or(block_index);
             drop(store);
             const MAX_BLOCK_REPLAY_TXS: usize = 64;
+            const MAX_BLOCK_REPLAY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
             const BLOCK_REPLAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
             if block.transactions.len() > MAX_BLOCK_REPLAY_TXS {
                 return Err(invalid_params(format!(
@@ -221,7 +222,10 @@ impl RpcServerApplicationLogs {
                     block.transactions.len()
                 )));
             }
+            let mut persisting_block = neo_protocol::payloads::block::Block::new();
+            persisting_block.header = block.header.clone();
             let replay_deadline = std::time::Instant::now() + BLOCK_REPLAY_TIMEOUT;
+            let mut remaining_bytes = MAX_BLOCK_REPLAY_RESPONSE_BYTES;
             let mut transactions = Vec::with_capacity(block.transactions.len());
             for tx in &block.transactions {
                 if std::time::Instant::now() >= replay_deadline {
@@ -230,13 +234,13 @@ impl RpcServerApplicationLogs {
                         "Block debug replay exceeded aggregate execution deadline",
                     ));
                 }
-                let replay = crate::smart_contract::invocation::trace_script_with_diagnostic(
-                    server,
-                    tx.script().to_vec(),
-                    Some(tx.signers().to_vec()),
-                    Some(tx.witnesses().to_vec()),
-                )?;
-                transactions.push(json!({
+                let replay =
+                    crate::smart_contract::invocation::trace_transaction_replay_with_diagnostic(
+                        server,
+                        tx.clone(),
+                        Some(persisting_block.clone()),
+                    )?;
+                let entry = json!({
                     "txHash": tx.hash().to_string(),
                     "state": replay.get("state").cloned().unwrap_or(Value::Null),
                     "gasConsumed": replay.get("gasConsumed").cloned().unwrap_or(Value::Null),
@@ -245,7 +249,16 @@ impl RpcServerApplicationLogs {
                     "storageChanges": replay.get("storageChanges").cloned().unwrap_or_else(|| json!([])),
                     "flamegraph": replay.get("flamegraph").cloned().unwrap_or(Value::Null),
                     "transfers": replay.get("transfers").cloned().unwrap_or_else(|| json!([])),
-                }));
+                });
+                let entry_bytes = serde_json::to_vec(&entry).map_or(usize::MAX, |b| b.len());
+                if entry_bytes > remaining_bytes {
+                    return Err(RpcError::with_code(
+                        -32000,
+                        "Block debug replay exceeded aggregate response size budget",
+                    ));
+                }
+                remaining_bytes -= entry_bytes;
+                transactions.push(entry);
             }
             return Ok(json!({
                 "format": if opts.neodbg { "neodbg-trace-v1" } else { "neo-rs-trace-v1" },

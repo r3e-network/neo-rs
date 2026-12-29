@@ -596,4 +596,48 @@ fn validate_range_response_enforces_206_and_content_range() {
         validate_range_response(StatusCode::PARTIAL_CONTENT, &bad, range),
         Err(OracleResponseCode::Error)
     );
+    assert_eq!(
+        validate_range_response(
+            StatusCode::PARTIAL_CONTENT,
+            &headers,
+            NeoFsRange {
+                offset: 5,
+                length: 0,
+            }
+        ),
+        Err(OracleResponseCode::Error)
+    );
+}
+
+#[tokio::test]
+async fn non_range_neofs_http_rejects_206_partial_content() {
+    use super::{NeoFsAuth, OracleNeoFsProtocol};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/100\r\nContent-Length: 4\r\nConnection: close\r\n\r\npart";
+            stream.write_all(resp.as_bytes()).await.expect("write");
+        }
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let proto = OracleNeoFsProtocol::default();
+    let auth = NeoFsAuth::default();
+    let endpoint = format!("http://{addr}");
+    for url in [
+        format!("neofs:{GO_REF_CONTAINER}/{GO_REF_OBJECT}"),
+        format!("neofs:{GO_REF_CONTAINER}/{GO_REF_OBJECT}/hash"),
+    ] {
+        let req = parse_neofs_request_neogo(&url).expect("parse request");
+        let (code, _) = proto.execute_request(&client, &endpoint, req, &auth).await;
+        assert_eq!(code, OracleResponseCode::Error);
+    }
+    server.await.expect("server");
 }

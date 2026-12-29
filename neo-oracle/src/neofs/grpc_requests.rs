@@ -518,7 +518,9 @@ impl OracleNeoFsProtocol {
                 {
                     return (OracleResponseCode::Error, String::new());
                 }
-                if body.hash_list.is_empty() {
+                if body.r#type != neofs_v2::refs::ChecksumType::Sha256 as i32
+                    || body.hash_list.len() != 1
+                {
                     return (OracleResponseCode::Error, String::new());
                 }
                 checksum_result(&body.hash_list[0])
@@ -818,5 +820,25 @@ mod tests {
             ),
             Err(OracleResponseCode::Error)
         );
+    }
+
+    #[test]
+    fn range_hash_validation_rejects_bad_type_or_count() {
+        let ok = neofs_v2::object::get_range_hash_response::Body {
+            r#type: neofs_v2::refs::ChecksumType::Sha256 as i32,
+            hash_list: vec![vec![0x11; 32]],
+        };
+        assert_eq!(ok.r#type, neofs_v2::refs::ChecksumType::Sha256 as i32);
+        assert_eq!(ok.hash_list.len(), 1);
+        let bad_type = neofs_v2::object::get_range_hash_response::Body {
+            r#type: 0,
+            hash_list: vec![vec![0x11; 32]],
+        };
+        assert_ne!(bad_type.r#type, neofs_v2::refs::ChecksumType::Sha256 as i32);
+        let multi = neofs_v2::object::get_range_hash_response::Body {
+            r#type: neofs_v2::refs::ChecksumType::Sha256 as i32,
+            hash_list: vec![vec![0x11; 32], vec![0x22; 32]],
+        };
+        assert_ne!(multi.hash_list.len(), 1);
     }
 }

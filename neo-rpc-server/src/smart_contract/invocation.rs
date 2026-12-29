@@ -116,6 +116,7 @@ pub(crate) fn trace_script_with_diagnostic(
         signers,
         witnesses,
         Some(diagnostic.clone()),
+        false,
     )?;
     Ok(build_trace_envelope(invoked, &diagnostic))
 }
@@ -138,7 +139,7 @@ pub(crate) fn trace_transaction_replay_with_diagnostic(
         server.settings().max_gas_invoke,
         Some(diagnostic.clone()),
     )?;
-    let invoked = render_session_result(server, session)?;
+    let invoked = render_session_result(server, session, false)?;
     Ok(build_trace_envelope(invoked, &diagnostic))
 }
 
@@ -185,35 +186,6 @@ pub(super) fn debug_trace_script(server: &RpcServer, params: &[Value]) -> Result
     )?;
     let (signers, witnesses) = parse_signers_and_witnesses(server, params.get(1))?;
     trace_script_with_diagnostic(server, script, signers, witnesses)
-}
-
-thread_local! {
-    static SUPPRESS_TICKET_REGISTRATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg_attr(not(any(feature = "mcp", test)), allow(dead_code))]
-struct SuppressTicketGuard(bool);
-
-impl Drop for SuppressTicketGuard {
-    fn drop(&mut self) {
-        SUPPRESS_TICKET_REGISTRATION.with(|flag| flag.set(self.0));
-    }
-}
-
-/// Runs `f` without registering simulation tickets in [`neo_keystore::signing::PolicyVault`].
-#[cfg_attr(not(any(feature = "mcp", test)), allow(dead_code))]
-pub(crate) fn with_suppressed_ticket_registration<T>(f: impl FnOnce() -> T) -> T {
-    let prev = SUPPRESS_TICKET_REGISTRATION.with(|flag| {
-        let old = flag.get();
-        flag.set(true);
-        old
-    });
-    let _guard = SuppressTicketGuard(prev);
-    f()
-}
-
-fn ticket_registration_suppressed() -> bool {
-    SUPPRESS_TICKET_REGISTRATION.with(std::cell::Cell::get)
 }
 
 fn parse_optional_session_id(arg: Option<&Value>) -> Result<Option<String>, RpcError> {
@@ -293,9 +265,13 @@ fn inspect_simulation_notifications(notifications: &[Value], risks: &mut Vec<&'s
                 push_risk(risks, "invalid_transfer_amount");
             }
             Some(amount) => match u64::try_from(&amount) {
-                Ok(n) => {
-                    min_spend_datoshi = min_spend_datoshi.saturating_add(n);
-                }
+                Ok(n) => match min_spend_datoshi.checked_add(n) {
+                    Some(total) => min_spend_datoshi = total,
+                    None => {
+                        min_spend_datoshi = u64::MAX;
+                        push_risk(risks, "transfer_amount_overflow");
+                    }
+                },
                 Err(_) => {
                     min_spend_datoshi = u64::MAX;
                     push_risk(risks, "transfer_amount_overflow");
@@ -315,6 +291,23 @@ pub(super) fn agent_simulate_transaction(
     server: &RpcServer,
     params: &[Value],
 ) -> Result<Value, RpcError> {
+    agent_simulate_transaction_inner(server, params, true)
+}
+
+/// Read-only simulation preview (e.g. MCP) that never registers a ticket in [`PolicyVault`].
+#[cfg_attr(not(any(feature = "mcp", test)), allow(dead_code))]
+pub(crate) fn agent_simulate_transaction_preview(
+    server: &RpcServer,
+    params: &[Value],
+) -> Result<Value, RpcError> {
+    agent_simulate_transaction_inner(server, params, false)
+}
+
+fn agent_simulate_transaction_inner(
+    server: &RpcServer,
+    params: &[Value],
+    register_ticket: bool,
+) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("rpc_agent_simulate_transaction").entered();
     if !server.settings().allow_diagnostic {
         return Err(RpcError::access_denied());
@@ -329,12 +322,14 @@ pub(super) fn agent_simulate_transaction(
     let max_fee_datoshi = parse_max_fee_datoshi(params.get(2))?;
     let session_id = parse_optional_session_id(params.get(2))?;
     let traced = {
+        let diag = Diagnostic::new();
         let invoked = execute_script_with_diagnostic(
             server,
             script.clone(),
             signers,
             witnesses,
-            Some(Diagnostic::new()),
+            Some(diag.clone()),
+            false,
         )?;
         let notifications = invoked
             .get("notifications")
@@ -364,12 +359,12 @@ pub(super) fn agent_simulate_transaction(
             push_risk(&mut risks, "high_gas_consumption");
         }
         let min_spend_datoshi = inspect_simulation_notifications(notifications, &mut risks);
-        let has_dynamic = invoked
-            .get("diagnostics")
-            .and_then(|d| d.get("traces"))
-            .is_some_and(trace_contains_dynamic_call);
-        if has_dynamic {
+        let traces = invoked.get("diagnostics").and_then(|d| d.get("traces"));
+        if diag.saw_dynamic_script() || traces.is_some_and(trace_contains_dynamic_call) {
             push_risk(&mut risks, "dynamic_script_execution");
+        }
+        if diag.was_truncated() || traces.is_some_and(trace_contains_truncation) {
+            push_risk(&mut risks, "diagnostics_truncated");
         }
         if !transfers.is_empty() {
             let store_cache = server
@@ -395,7 +390,7 @@ pub(super) fn agent_simulate_transaction(
         preimage.extend_from_slice(&nonce);
         let ticket_bytes = neo_cryptography::Crypto::sha256(&preimage);
         let approved = risks.is_empty();
-        if approved && !ticket_registration_suppressed() {
+        if approved && register_ticket {
             let now_ms = server.policy_vault_now_ms();
             server.policy_vault().register_simulation_ticket(
                 ticket_bytes,
@@ -438,7 +433,7 @@ fn execute_script(
         return Err(RpcError::access_denied());
     }
     let diagnostic = use_diagnostic.then(Diagnostic::new);
-    execute_script_with_diagnostic(server, script, signers, witnesses, diagnostic)
+    execute_script_with_diagnostic(server, script, signers, witnesses, diagnostic, true)
 }
 
 fn execute_script_with_diagnostic(
@@ -447,6 +442,7 @@ fn execute_script_with_diagnostic(
     signers: Option<Vec<Signer>>,
     witnesses: Option<Vec<Witness>>,
     diagnostic: Option<Diagnostic>,
+    store_session: bool,
 ) -> Result<Value, RpcError> {
     if diagnostic.is_some() && !server.settings().allow_diagnostic {
         return Err(RpcError::access_denied());
@@ -469,12 +465,16 @@ fn execute_script_with_diagnostic(
         server.settings().max_gas_invoke,
         diagnostic,
     )?;
-    render_session_result(server, session)
+    render_session_result(server, session, store_session)
 }
 
-fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Value, RpcError> {
+fn render_session_result(
+    server: &RpcServer,
+    mut session: Session,
+    store_session: bool,
+) -> Result<Value, RpcError> {
     let settings = server.settings();
-    let session_enabled = server.session_enabled();
+    let session_enabled = store_session && server.session_enabled();
     let (
         engine_state,
         system_fee,
@@ -791,6 +791,19 @@ fn trace_contains_dynamic_call(node: &Value) -> bool {
     false
 }
 
+fn trace_contains_truncation(node: &Value) -> bool {
+    let mut stack = vec![node];
+    while let Some(curr) = stack.pop() {
+        if curr.get("truncated").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        if let Some(calls) = curr.get("calls").and_then(Value::as_array) {
+            stack.extend(calls);
+        }
+    }
+    false
+}
+
 pub(super) fn normalize_fault_message(message: &str) -> String {
     let normalized = crate::application_logs::csharp_fault_exception_message(message);
     crate::application_logs::unwrap_interop_service_error(&normalized).to_string()
@@ -840,7 +853,7 @@ mod result_tests {
                     "Probe".to_string(),
                     vec![StackItem::from_int(42)],
                 ));
-            let result = render_session_result(&server, session).unwrap();
+            let result = render_session_result(&server, session, true).unwrap();
             assert_eq!(
                 result["notifications"][0]["state"]["value"][0]["value"],
                 "42"
@@ -901,7 +914,7 @@ mod result_tests {
                 None,
             )
             .unwrap();
-            let result = render_session_result(&server, session).unwrap();
+            let result = render_session_result(&server, session, true).unwrap();
             let stack = result["stack"].as_array().unwrap();
             assert_eq!(stack.len(), 2);
             for (i, value) in stack.iter().enumerate() {
@@ -941,7 +954,7 @@ mod result_tests {
             None,
         )
         .unwrap();
-        let result = render_session_result(&server, session).unwrap();
+        let result = render_session_result(&server, session, true).unwrap();
         assert_eq!(result["stack"][0], "error: Circular reference.");
         assert_eq!(result["stack"][1]["value"], "1");
         assert!(result.get("session").is_none());
@@ -1188,5 +1201,100 @@ mod firewall_tests {
         }]);
         let _ = inspect_simulation_notifications(neg.as_array().unwrap(), &mut risks4);
         assert!(risks4.contains(&"invalid_transfer_amount"));
+
+        let mut risks5 = Vec::new();
+        let half = json!([
+            {
+                "eventname": "Transfer",
+                "state": {
+                    "type": "Array",
+                    "value": [
+                        { "type": "Any", "value": null },
+                        { "type": "Any", "value": null },
+                        { "type": "Integer", "value": "10000000000000000000" }
+                    ]
+                }
+            },
+            {
+                "eventname": "Transfer",
+                "state": {
+                    "type": "Array",
+                    "value": [
+                        { "type": "Any", "value": null },
+                        { "type": "Any", "value": null },
+                        { "type": "Integer", "value": "10000000000000000000" }
+                    ]
+                }
+            }
+        ]);
+        assert_eq!(
+            inspect_simulation_notifications(half.as_array().unwrap(), &mut risks5),
+            u64::MAX
+        );
+        assert!(risks5.contains(&"transfer_amount_overflow"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn simulation_and_trace_do_not_leak_iterator_sessions() {
+        use crate::rpc_server_settings::RpcServerConfig;
+        use crate::test_support::test_system;
+        use neo_execution::native::ContractManagement;
+
+        let server = RpcServer::new(
+            test_system(),
+            RpcServerConfig {
+                session_enabled: true,
+                allow_diagnostic: true,
+                ..Default::default()
+            },
+        );
+        let script = build_dynamic_call_script(
+            ContractManagement::contract_hash(),
+            "getContractHashes",
+            &[],
+        )
+        .unwrap();
+        let b64 = Base64::encode(&script);
+        let _ = trace_script_with_diagnostic(&server, script, None, None).unwrap();
+        assert_eq!(server.active_session_count(), 0);
+        let _ = agent_simulate_transaction_preview(&server, &[json!(b64), json!([])]).unwrap();
+        assert_eq!(server.active_session_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn simulation_catches_deep_dynamic_load_script() {
+        use crate::rpc_server_settings::RpcServerConfig;
+        use crate::test_support::test_system;
+        use neo_vm::{OpCode, ScriptBuilder};
+
+        let server = RpcServer::new(
+            test_system(),
+            RpcServerConfig {
+                allow_diagnostic: true,
+                ..Default::default()
+            },
+        );
+        // 24 nested internal CALL frames push depth past MAX_DIAGNOSTIC_JSON_FRAMES,
+        // then invoke System.Runtime.LoadScript.
+        let mut sb = ScriptBuilder::new();
+        for _ in 0..24 {
+            sb.emit_opcode(OpCode::CALL);
+            sb.emit_raw(&[3]); // jump over RET into next CALL
+            sb.emit_opcode(OpCode::RET);
+        }
+        sb.emit_opcode(OpCode::NEWARRAY0);
+        sb.emit_push_int(0); // CallFlags::NONE
+        sb.emit_push_byte_array(&[OpCode::PUSH1.byte(), OpCode::RET.byte()]);
+        sb.emit_syscall("System.Runtime.LoadScript").unwrap();
+        sb.emit_opcode(OpCode::RET);
+        let b64 = Base64::encode(sb.into_array());
+        let sim = agent_simulate_transaction(&server, &[json!(b64), json!([])]).unwrap();
+        assert_eq!(sim["approved"], false);
+        let risks = sim["summary"]["risks"].as_array().unwrap();
+        assert!(
+            risks.iter().any(|r| r == "dynamic_script_execution"),
+            "{sim}"
+        );
+        assert!(risks.iter().any(|r| r == "diagnostics_truncated"), "{sim}");
     }
 }

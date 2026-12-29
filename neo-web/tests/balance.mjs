@@ -200,10 +200,53 @@ test("NeoWeb.call frees response buffer even when JSON.parse throws", () => {
   assert.deepEqual(freed, [[4, 22], [32, 4 + bad.length]]);
 });
 
-test("LightClient.start closes old handle on restart and on blockHash error", async () => {
+test("LightClient.start closes old handle on restart and preserves it on blockHash error", async () => {
   const closed = [];
+  const openParams = [];
+  const queriedHeights = [];
   let nextId = 1;
   let failHash = false;
+  let throwOnClose = false;
+  const client = new LightClient({
+    request(method, payload) {
+      if (method === "chain_close") {
+        closed.push(payload.chain);
+        if (throwOnClose) throw new Error("close boom");
+        return {};
+      }
+      openParams.push(payload);
+      return { chain: nextId++, index: 5, hash: "0xabc" };
+    },
+  }, {
+    async blockCount() { return 6; },
+    async header(h) { queriedHeights.push(h); return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash() {
+      if (failHash) throw new Error("rpc down");
+      return "0xabc";
+    },
+  });
+  await client.start(-10);
+  assert.equal(queriedHeights[0], 0);
+  assert.equal("stateValidators" in openParams[0], false);
+  await client.start(5);
+  assert.deepEqual(closed, [1]);
+  failHash = true;
+  await assert.rejects(() => client.start(5), /rpc down/);
+  assert.deepEqual(closed, [1, 3]);
+  assert.equal(client.started, true);
+  throwOnClose = true;
+  assert.throws(() => client.close(), /close boom/);
+  assert.equal(client.started, false);
+});
+
+test("LightClient.start overlapping calls cannot clobber newer chain", async () => {
+  const closed = [];
+  let nextId = 1;
+  let rejectFirst;
+  let resolveEntered;
+  const firstInBlockHash = new Promise((resolve) => { resolveEntered = resolve; });
+  let calls = 0;
   const client = new LightClient({
     request(method, payload) {
       if (method === "chain_close") {
@@ -216,18 +259,23 @@ test("LightClient.start closes old handle on restart and on blockHash error", as
     async blockCount() { return 6; },
     async header() { return new Uint8Array(112); },
     async designatedByRole() { return []; },
-    async blockHash() {
-      if (failHash) throw new Error("rpc down");
-      return "0xabc";
+    blockHash() {
+      calls++;
+      if (calls === 1) {
+        resolveEntered();
+        return new Promise((_, reject) => { rejectFirst = reject; });
+      }
+      return Promise.resolve("0xabc");
     },
   });
-  await client.start(5);
-  await client.start(5);
+  const p1 = client.start(5);
+  await firstInBlockHash;
+  const p2 = client.start(5);
+  await p2;
+  rejectFirst(new Error("stale failure"));
+  await assert.rejects(() => p1, /stale failure/);
+  assert.equal(client.started, true);
   assert.deepEqual(closed, [1]);
-  failHash = true;
-  await assert.rejects(() => client.start(5), /rpc down/);
-  assert.deepEqual(closed, [1, 2, 3]);
-  assert.equal(client.started, false);
 });
 
 test("LightClient.sync attaches rejection handlers to queued header fetches", async () => {

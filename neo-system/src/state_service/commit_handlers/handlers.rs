@@ -364,7 +364,9 @@ impl StateServiceCommitHandlers {
     pub fn needs_sync_root_on_commit(&self, context: Option<&dyn StateCommitContext>) -> bool {
         self.has_async_pipeline.load(Ordering::Acquire)
             && (self.event_sink.is_some()
-                || context.is_some_and(StateCommitContext::has_post_persist_subscribers))
+                || context.is_some_and(|c| {
+                    c.has_post_persist_subscribers() || c.has_validated_root_persisted_subscribers()
+                }))
     }
 
     pub(super) fn submit_or_stage_async_work(

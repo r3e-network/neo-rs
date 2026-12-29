@@ -77,9 +77,15 @@ pub(crate) fn create_backup(
     target: &Path,
 ) -> Result<BackupReport, String> {
     let target = absolute_target(target)?;
+    if target.exists() || fs::symlink_metadata(&target).is_ok() {
+        return Err(format!(
+            "backup target {} already exists; a backup is never merged into an existing directory",
+            target.display()
+        ));
+    }
     if let Some(storage_str) = storage_path {
-        let resolved_storage = restore::destination(Path::new(storage_str))?;
-        let resolved_target = restore::destination(&target)?;
+        let resolved_storage = resolve_following_symlinks(Path::new(storage_str))?;
+        let resolved_target = resolve_following_symlinks(&target)?;
         if restore::overlaps(&resolved_target, &resolved_storage) {
             return Err(format!(
                 "backup target {} must not overlap active storage directory {}",
@@ -87,12 +93,6 @@ pub(crate) fn create_backup(
                 resolved_storage.display()
             ));
         }
-    }
-    if target.exists() {
-        return Err(format!(
-            "backup target {} already exists; a backup is never merged into an existing directory",
-            target.display()
-        ));
     }
 
     let height_at_start = system.current_block_index();
@@ -181,6 +181,33 @@ fn absolute_target(target: &Path) -> Result<PathBuf, String> {
         )
     })?;
     Ok(normalize_lexically(&absolute))
+}
+
+fn resolve_following_symlinks(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("path is empty".to_string());
+    }
+    let abs = normalize_lexically(
+        &std::path::absolute(path)
+            .map_err(|err| format!("cannot resolve {}: {err}", path.display()))?,
+    );
+    let mut missing = Vec::new();
+    let mut ancestor = abs.as_path();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            return Ok(abs);
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            return Ok(abs);
+        };
+        ancestor = parent;
+    }
+    let mut resolved = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+    for part in missing.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
 }
 
 /// Removes `.` components and lets `..` cancel the component before it, without

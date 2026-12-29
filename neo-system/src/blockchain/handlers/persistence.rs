@@ -331,7 +331,7 @@ impl Blockchain {
         self.handle_evicted_blocks(evicted);
     }
 
-    async fn try_persist_cached_batch_inner(
+    pub(crate) async fn try_persist_cached_batch_inner(
         &self,
         head: Option<Arc<Block>>,
         start_index: u32,
@@ -448,9 +448,9 @@ impl Blockchain {
                 self.cache.discard_verified_twin(&retained);
                 self.penalize_rejected_unverified(retained.entry_id, bad_height, retained.hash);
                 let _ = context.task_manager.forget_hash(retained.hash);
-                self.unverified_senders.lock().remove(&bad_height);
                 drop(retained);
                 if !self.cache.contains_unverified_height(bad_height) {
+                    self.unverified_senders.lock().remove(&bad_height);
                     let _ = context.task_manager.release_block_heights(vec![bad_height]);
                 }
                 for (_, tail) in iter {

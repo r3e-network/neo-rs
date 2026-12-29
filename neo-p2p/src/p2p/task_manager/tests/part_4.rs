@@ -378,3 +378,40 @@ fn release_block_heights_sends_expect_repeat_and_defers_non_frontier() {
     manager.on_persist_completed(&block);
     assert!(manager.deferred_block_heights.is_empty());
 }
+
+#[test]
+fn evicted_and_recovered_received_blocks_send_expect_repeat() {
+    let mut manager = TaskManager::new();
+    manager.last_seen_persisted_index = 10;
+    let hash_evict = UInt256::from([0x51; 32]);
+    let hash_recover = UInt256::from([0x52; 32]);
+    let (mailbox, mut rx) = mpsc::channel(8);
+    let peer = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
+    let peer_id = insert_session(&mut manager, &peer);
+
+    {
+        let entry = manager.sessions.get_mut(&peer_id).expect("session");
+        entry.session.register_index_task(15);
+        entry.session.store_received_block(15, hash_evict);
+        entry.session.discard_received_block(15);
+    }
+    manager.with_session_mut(peer_id, |entry, this| {
+        TaskManager::release_evicted_received(&entry.peer, &mut entry.session, this);
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(RemoteNodeCommand::ExpectRepeat { hash }) if hash == hash_evict
+    ));
+
+    {
+        let entry = manager.sessions.get_mut(&peer_id).expect("session");
+        entry.session.register_index_task(11);
+        entry.session.store_received_block(11, hash_recover);
+    }
+    assert!(manager.increment_index_task(11));
+    manager.recover_persistence_frontier(11, &[peer_id]);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(RemoteNodeCommand::ExpectRepeat { hash }) if hash == hash_recover
+    ));
+}

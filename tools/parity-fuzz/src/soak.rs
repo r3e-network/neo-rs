@@ -338,7 +338,9 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                         }
                         match res {
                             Ok((cls, r_cs, r_go, r_rs)) => {
-                                st.oracle_checked.fetch_add(1, Ordering::Relaxed);
+                                if cls != TriState::HarnessError {
+                                    st.oracle_checked.fetch_add(1, Ordering::Relaxed);
+                                }
                                 let op = req.get("op").and_then(Value::as_str).unwrap_or("");
                                 if cls != TriState::HarnessError
                                     && has_cs_rs_divergence(op, &req, &r_cs, &r_rs)
@@ -587,7 +589,10 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
         return Err("soak detected neo-rs consensus outliers".to_string());
     }
     if !cfg.no_oracle && state.oracle_checked.load(Ordering::Relaxed) == 0 {
-        return Err("soak completed with zero oracle checks".to_string());
+        let harness_errors = state.harness_errors.load(Ordering::Relaxed);
+        return Err(format!(
+            "soak completed with zero effective oracle checks (harness_errors={harness_errors})"
+        ));
     }
     println!(
         "[soak] finished cleanly -> {}",

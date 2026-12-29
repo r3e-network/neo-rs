@@ -97,7 +97,9 @@ impl TaskManager {
                 let expired_index_count = expired_indexes.len();
                 let expired_first = expired_indexes.first().copied().unwrap_or_default();
                 for index in expired_indexes {
-                    entry.session.remove_received_block(index);
+                    if let Some(hash) = entry.session.remove_received_block(index) {
+                        let _ = super::peer_commands::expect_repeat(&entry.peer, hash);
+                    }
                     entry.session.record_timed_out_height(index);
                     this.decrement_index_task(index);
                 }
@@ -128,7 +130,9 @@ impl TaskManager {
                     for (start, count) in dropped {
                         for index in start..start + count {
                             if entry.session.complete_index_task(index) {
-                                entry.session.remove_received_block(index);
+                                if let Some(hash) = entry.session.remove_received_block(index) {
+                                    let _ = super::peer_commands::expect_repeat(&entry.peer, hash);
+                                }
                                 entry.session.record_timed_out_height(index);
                                 this.decrement_index_task(index);
                             }
@@ -276,7 +280,7 @@ impl TaskManager {
     /// the cached copies are dropped together with the requests that have not
     /// been answered for that long. The height is then asked again from the
     /// peers with the shortest queues, within the global redundancy limit.
-    fn recover_persistence_frontier(&mut self, frontier: u32, ordered: &[PeerId]) {
+    pub(super) fn recover_persistence_frontier(&mut self, frontier: u32, ordered: &[PeerId]) {
         tracing::warn!(
             target: "neo",
             persisted_height = self.last_seen_persisted_index,
@@ -305,7 +309,8 @@ impl TaskManager {
             for &peer_id in ordered {
                 self.with_session_mut(peer_id, |entry, this| {
                     entry.session.note_height_supplied(h);
-                    if entry.session.remove_received_block(h).is_some() {
+                    if let Some(hash) = entry.session.remove_received_block(h) {
+                        let _ = super::peer_commands::expect_repeat(&entry.peer, hash);
                         touched = true;
                         tracing::debug!(
                             target: "neo::task_manager",
@@ -355,7 +360,7 @@ impl TaskManager {
                         break;
                     }
                     session.reserve_received_block_slot_for(h);
-                    Self::release_evicted_received(session, this);
+                    Self::release_evicted_received(&entry.peer, session, this);
                     if !this.increment_index_task(h) {
                         break;
                     }
