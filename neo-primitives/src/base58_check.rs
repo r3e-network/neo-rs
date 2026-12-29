@@ -85,6 +85,13 @@ pub fn decode_address_payload(
     address: &str,
     expected_version: u8,
 ) -> Result<Vec<u8>, AddressDecodeError> {
+    if address.len() > 64 || !address.is_ascii() {
+        return Err(AddressDecodeError::Base58(
+            Base58CheckDecodeError::InvalidBase58 {
+                message: "invalid Neo address encoding".to_string(),
+            },
+        ));
+    }
     let payload = decode_check(address)?;
     if payload.len() != ADDRESS_PAYLOAD_SIZE {
         return Err(AddressDecodeError::InvalidLength {

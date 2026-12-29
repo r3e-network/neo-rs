@@ -92,7 +92,7 @@ required-features = ["extra-hashes"]
 
 [features]
 default = ["bls", "parallel", "extra-curves", "extra-hashes", "post-quantum"]
-bls = ["dep:blst"]
+bls = ["dep:blst", "dep:rand"]
 parallel = ["dep:rayon"]
 extra-curves = ["dep:k256", "dep:ed25519-dalek", "dep:curve25519-dalek", "dep:rand"]
 extra-hashes = ["dep:blake2b_simd", "dep:sha3", "dep:murmur3", "dep:bitvec"]

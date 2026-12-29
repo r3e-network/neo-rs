@@ -144,3 +144,13 @@ fn address_decode_error_display() {
     assert!(err.to_string().contains("expected 53"));
     assert!(err.to_string().contains("got 23"));
 }
+
+#[test]
+fn decode_address_rejects_oversized_input() {
+    let huge = "N".repeat(100_000);
+    let err = decode_address_payload(&huge, 0x35).unwrap_err();
+    assert!(matches!(
+        err,
+        AddressDecodeError::Base58(Base58CheckDecodeError::InvalidBase58 { .. })
+    ));
+}

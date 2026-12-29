@@ -4,6 +4,18 @@ use crate::manifest::{ContractPermissionDescriptor, WildCardContainer};
 use neo_primitives::UInt160;
 use std::collections::HashSet;
 
+fn legacy_uint160_hash_key(hash: &UInt160) -> (u32, u32, u32) {
+    let b = hash.as_byte_slice();
+    let v1 = u64::from_le_bytes(b[0..8].try_into().expect("20-byte UInt160"));
+    let v2 = u64::from_le_bytes(b[8..16].try_into().expect("20-byte UInt160"));
+    let v3 = u32::from_le_bytes(b[16..20].try_into().expect("20-byte UInt160"));
+    (
+        (v1 as u32) ^ ((v1 >> 32) as u32),
+        (v2 as u32) ^ ((v2 >> 32) as u32),
+        v3,
+    )
+}
+
 impl ContractManifest {
     /// Validates the manifest.
     pub fn validate(&self) -> Result<()> {
@@ -13,20 +25,40 @@ impl ContractManifest {
     /// Validates the manifest with the permission-descriptor duplicate rule
     /// used before `HF_Huyao`.
     ///
-    /// C# v3.11.2 parses deploy/update manifests with
+    /// C# v3.11.6 parses deploy/update manifests with
     /// `LegacyContractPermissionDescriptorComparer` until `HF_Huyao` is
     /// active. Its `Equals` treats any two descriptors with the same
-    /// wildcard-ness as equal, but C# only calls it for entries whose
-    /// `GetHashCode` already matches (the duplicates are collected with
-    /// `ToDictionary`). Two wildcards share one hash code, while two
-    /// different concrete descriptors only meet through a 32-bit hash
-    /// collision, so before `HF_Huyao` the duplicate rule is value equality
-    /// as well. Comparing every pair with the wildcard test rejects every
-    /// manifest that lists two concrete contracts, including mainnet's first
-    /// deployment (tx `0x931d69ae...198fbc`), and makes the node state
-    /// diverge from the chain. The deploy rule is consensus-visible.
+    /// wildcard-ness as equal whenever `ToDictionary` hits the same
+    /// `GetHashCode`. For `UInt160` descriptors, .NET `ulong.GetHashCode()`
+    /// XORs the two 32-bit halves of `_value1` and `_value2`, so distinct
+    /// hashes with the same `((v1_lo ^ v1_hi), (v2_lo ^ v2_hi), v3)` tuple
+    /// collide deterministically across every .NET process.
     pub fn validate_with_legacy_permission_descriptors(&self) -> Result<()> {
-        self.validate_impl()
+        self.validate_impl()?;
+
+        let mut permission_hashes = HashSet::with_capacity(self.permissions.len());
+        for permission in &self.permissions {
+            if let ContractPermissionDescriptor::Hash(hash) = &permission.contract
+                && !permission_hashes.insert(legacy_uint160_hash_key(hash))
+            {
+                return Err(Error::invalid_data(
+                    "Duplicate permission contract hash code in manifest",
+                ));
+            }
+        }
+
+        if let WildCardContainer::List(trusts) = &self.trusts {
+            let mut trust_hashes = HashSet::with_capacity(trusts.len());
+            for trust in trusts {
+                if let ContractPermissionDescriptor::Hash(hash) = trust
+                    && !trust_hashes.insert(legacy_uint160_hash_key(hash))
+                {
+                    return Err(Error::invalid_data("Duplicate trust hash code in manifest"));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn validate_impl(&self) -> Result<()> {

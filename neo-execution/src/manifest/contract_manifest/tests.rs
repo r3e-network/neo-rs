@@ -340,4 +340,69 @@ mod manifest_extra_escape_tests {
             r#"{"a":9.223372036854776E+18,"b":1E+17,"c":-0,"d":1E-05,"e":1E+20}"#
         );
     }
+
+    #[test]
+    fn legacy_hash_collision_rejected_pre_huyao() {
+        let mut first_bytes = [0u8; 20];
+        first_bytes[0..8].copy_from_slice(&0x0000_0000_0000_0001u64.to_le_bytes());
+        let first = UInt160::from(first_bytes);
+
+        let mut second_bytes = [0u8; 20];
+        second_bytes[0..8].copy_from_slice(&0x0000_0001_0000_0000u64.to_le_bytes());
+        let second = UInt160::from(second_bytes);
+
+        let third = UInt160::from([0x22; 20]);
+
+        let raw_method = crate::manifest::ContractMethodDescriptor {
+            name: "main".to_string(),
+            parameters: Vec::new(),
+            return_type: neo_primitives::ContractParameterType::Void,
+            offset: 0,
+            safe: true,
+        };
+
+        let perm = |h| crate::manifest::ContractPermission {
+            contract: crate::manifest::ContractPermissionDescriptor::create_hash(h),
+            methods: WildCardContainer::Wildcard,
+        };
+
+        let mut perm_manifest = ContractManifest::new("LegacyPerm".to_string());
+        perm_manifest.abi.methods = vec![raw_method.clone()];
+        perm_manifest.permissions = vec![perm(first), perm(second)];
+        perm_manifest.trusts = WildCardContainer::List(Vec::new());
+        assert!(perm_manifest.validate().is_ok());
+        assert!(
+            perm_manifest
+                .validate_with_legacy_permission_descriptors()
+                .is_err()
+        );
+
+        let mut trust_manifest = ContractManifest::new("LegacyTrust".to_string());
+        trust_manifest.abi.methods = vec![raw_method.clone()];
+        trust_manifest.permissions = Vec::new();
+        trust_manifest.trusts = WildCardContainer::List(vec![
+            crate::manifest::ContractPermissionDescriptor::create_hash(first),
+            crate::manifest::ContractPermissionDescriptor::create_hash(second),
+        ]);
+        assert!(trust_manifest.validate().is_ok());
+        assert!(
+            trust_manifest
+                .validate_with_legacy_permission_descriptors()
+                .is_err()
+        );
+
+        let mut ok_manifest = ContractManifest::new("LegacyOk".to_string());
+        ok_manifest.abi.methods = vec![raw_method];
+        ok_manifest.permissions = vec![perm(first), perm(third)];
+        ok_manifest.trusts = WildCardContainer::List(vec![
+            crate::manifest::ContractPermissionDescriptor::create_hash(first),
+            crate::manifest::ContractPermissionDescriptor::create_hash(third),
+        ]);
+        assert!(ok_manifest.validate().is_ok());
+        assert!(
+            ok_manifest
+                .validate_with_legacy_permission_descriptors()
+                .is_ok()
+        );
+    }
 }
