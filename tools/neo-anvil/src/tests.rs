@@ -1266,3 +1266,165 @@ async fn attach_clears_genesis_native_and_rejects_bad_contract_state() {
     srv2.await.expect("join pinned");
     sandbox.system().clone().shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
+    use neo_wallets::helper::Helper as WalletHelper;
+    use tokio::io::AsyncWriteExt;
+
+    let gas = GasToken::new();
+    let gas_id = neo_execution::native::NativeContract::id(&gas);
+    let gas_hash = neo_execution::native::NativeContract::hash(&gas);
+    let gas_hash_str = gas_hash.to_string();
+    let gas_addr = WalletHelper::to_address(&gas_hash, ProtocolSettings::default().address_version);
+    let key_b64_1 = neo_cryptography::Base64::encode([0x14u8, 0x01]);
+    let key_b64_2 = neo_cryptography::Base64::encode([0x14u8, 0x02]);
+    let val_b64 = neo_cryptography::Base64::encode([0x42u8]);
+    let pinned_root =
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string();
+
+    // Pinned fork: "-6" and N3 Base58 address must send canonical GasToken hash to `getstate`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind pinned");
+    let addr = listener.local_addr().expect("addr");
+    let expected_hash = gas_hash_str.clone();
+    let expected_key_1 = key_b64_1.clone();
+    let expected_key_2 = key_b64_2.clone();
+    let root_srv = pinned_root.clone();
+    let val_srv = val_b64.clone();
+    let srv = tokio::spawn(async move {
+        let mut getstate_calls = 0usize;
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let req = read_http_req(&mut sock).await;
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(body_str).expect("json");
+            let body = match parsed["method"].as_str().unwrap_or("") {
+                "getstateroot" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "roothash": root_srv }
+                })
+                .to_string(),
+                "getstate" => {
+                    getstate_calls += 1;
+                    let expected_key = if getstate_calls == 1 {
+                        &expected_key_1
+                    } else {
+                        &expected_key_2
+                    };
+                    let params = parsed["params"].as_array().expect("params");
+                    assert_eq!(params[0].as_str(), Some(root_srv.as_str()));
+                    assert_eq!(params[1].as_str(), Some(expected_hash.as_str()));
+                    assert_eq!(params[2].as_str(), Some(expected_key.as_str()));
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": val_srv
+                    })
+                    .to_string()
+                }
+                other => panic!("unexpected rpc method {other}"),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        }
+        assert_eq!(getstate_calls, 2);
+    });
+
+    let mut pinned = ForkSandbox::new_in_memory(ProtocolSettings::default()).expect("sandbox");
+    pinned
+        .attach_remote_fork(format!("http://{addr}/"), Some(5))
+        .expect("attach");
+    let r_id = pinned
+        .dispatch_dev_rpc(
+            "getstorage",
+            &[
+                serde_json::json!(gas_id.to_string()),
+                serde_json::json!(key_b64_1),
+            ],
+        )
+        .await
+        .expect("pinned numeric id");
+    assert_eq!(r_id, serde_json::json!(val_b64));
+    let r_addr = pinned
+        .dispatch_dev_rpc(
+            "getstorage",
+            &[serde_json::json!(gas_addr), serde_json::json!(key_b64_2)],
+        )
+        .await
+        .expect("pinned base58");
+    assert_eq!(r_addr, serde_json::json!(val_b64));
+    let err = pinned
+        .dispatch_dev_rpc(
+            "getstorage",
+            &[serde_json::json!("9999"), serde_json::json!(key_b64_1)],
+        )
+        .await
+        .expect_err("unknown numeric id on pinned fork must fail");
+    assert_eq!(err.0, -100);
+    assert!(err.1.contains("unknown contract"), "err={err:?}");
+    srv.await.expect("join pinned");
+    pinned
+        .system()
+        .clone()
+        .shutdown()
+        .await
+        .expect("shutdown pinned");
+
+    // Unpinned fork: "GasToken" must honor local overrides and tombstones before upstream RPC.
+    let mut unpinned = ForkSandbox::new_in_memory(ProtocolSettings::default()).expect("sandbox");
+    unpinned
+        .attach_remote_fork("http://127.0.0.1:9/".to_string(), None)
+        .expect("attach");
+    let override_val = neo_cryptography::Base64::encode([0x99u8]);
+    unpinned
+        .dispatch_dev_rpc(
+            "anvil_setStorageAt",
+            &[
+                serde_json::json!(gas_id),
+                serde_json::json!(key_b64_1),
+                serde_json::json!(override_val),
+            ],
+        )
+        .await
+        .expect("set override");
+    let got = unpinned
+        .dispatch_dev_rpc(
+            "getstorage",
+            &[serde_json::json!("GasToken"), serde_json::json!(key_b64_1)],
+        )
+        .await
+        .expect("name resolves local override");
+    assert_eq!(got, serde_json::json!(override_val));
+    unpinned
+        .dispatch_dev_rpc(
+            "anvil_setStorageAt",
+            &[
+                serde_json::json!(gas_id),
+                serde_json::json!(key_b64_1),
+                serde_json::Value::Null,
+            ],
+        )
+        .await
+        .expect("delete override");
+    let err = unpinned
+        .dispatch_dev_rpc(
+            "getstorage",
+            &[serde_json::json!("GasToken"), serde_json::json!(key_b64_1)],
+        )
+        .await
+        .expect_err("name resolves local tombstone");
+    assert_eq!(err.0, -100);
+    assert!(err.1.contains("unknown storage item"), "err={err:?}");
+    unpinned
+        .system()
+        .clone()
+        .shutdown()
+        .await
+        .expect("shutdown unpinned");
+}

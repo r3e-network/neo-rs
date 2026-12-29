@@ -369,34 +369,60 @@ impl ForkSandbox {
         Some(ExecutionBlock::from_parts(header, Vec::new()))
     }
 
-    /// Resolves `contract` (hash/address or numeric id) strictly against the local
-    /// sandbox overlay without triggering upstream RPC hydration.
-    fn resolve_local_contract_id(&self, contract: &str) -> Option<i32> {
+    /// Resolves `contract` (numeric id, native contract name, or hash/address)
+    /// to `(local_id, canonical_hash)` without triggering upstream RPC hydration.
+    fn resolve_contract_ref(&self, contract: &str) -> (Option<i32>, Option<String>) {
+        let contract = contract.trim();
         if let Ok(id) = contract.parse::<i32>() {
-            return Some(id);
+            let hash = self
+                .remote
+                .read()
+                .as_ref()
+                .and_then(|r| r.contract_hash_for_id(id))
+                .or_else(|| {
+                    neo_execution::native::composition::standard_registry()
+                        .contracts()
+                        .find(|c| c.id() == id)
+                        .map(|c| c.hash().to_string())
+                });
+            return (Some(id), hash);
+        }
+        if let Some(native) = neo_execution::native::composition::standard_registry()
+            .contracts()
+            .find(|c| c.name().eq_ignore_ascii_case(contract))
+        {
+            return (Some(native.id()), Some(native.hash().to_string()));
         }
         if let Ok(crate::helpers::ParsedIdentifier::Hash160(hash)) =
             crate::helpers::parse_identifier(contract, self.settings.address_version)
         {
+            let hash_str = hash.to_string();
             let cm_key = StorageKey::new(
                 neo_execution::native::contract_management::ContractManagement::ID,
                 neo_execution::native::contract_management::ContractManagement::contract_storage_key(
                     &hash,
                 ),
             );
-            if let Some(item) = self.local.try_get(&cm_key)
+            let id = if let Some(item) = self.local.try_get(&cm_key)
                 && let Ok(state) =
                     neo_execution::native::contract_management::ContractManagement::deserialize_contract_state(
                         item.value_bytes().as_ref(),
                     )
             {
-                return Some(state.id);
-            }
-            if let Some(remote) = self.remote.read().as_ref() {
-                return remote.contract_id_for_hash(&hash.to_string());
-            }
+                Some(state.id)
+            } else if let Some(remote) = self.remote.read().as_ref()
+                && let Some(id) = remote.contract_id_for_hash(&hash_str)
+            {
+                Some(id)
+            } else {
+                neo_execution::native::composition::standard_registry()
+                    .contracts()
+                    .find(|c| c.hash() == hash)
+                    .map(|c| c.id())
+            };
+            return (id, Some(hash_str));
         }
-        None
+        (None, None)
     }
 
     /// Executes `script` inside a real [`ApplicationEngine`] wired to both the
@@ -674,8 +700,9 @@ impl ForkSandbox {
                 }
                 // Check local overlay and tombstones first so `anvil_setStorageAt`
                 // overrides and deletions stay consistent with `ApplicationEngine`.
-                if let Some(contract_id) = self.resolve_local_contract_id(contract) {
-                    let storage_key = StorageKey::new(contract_id, key_bytes);
+                let (contract_id, canonical_hash) = self.resolve_contract_ref(contract);
+                if let Some(id) = contract_id {
+                    let storage_key = StorageKey::new(id, key_bytes);
                     if let Some(item) = self.local.try_get(&storage_key) {
                         return Ok(serde_json::json!(neo_cryptography::Base64::encode(
                             item.value_bytes().as_ref()
@@ -692,7 +719,14 @@ impl ForkSandbox {
                         "unknown storage item (no upstream fork configured)".to_string(),
                     ));
                 };
-                match remote.fetch_storage_lazy(contract, key_b64).await {
+                let upstream_contract = if remote.pinned_block.is_some() {
+                    canonical_hash
+                        .as_deref()
+                        .ok_or_else(|| (-100, "unknown contract".to_string()))?
+                } else {
+                    canonical_hash.as_deref().unwrap_or(contract)
+                };
+                match remote.fetch_storage_lazy(upstream_contract, key_b64).await {
                     Ok(Some(val)) => Ok(serde_json::json!(val)),
                     Ok(None) => Err((-100, "unknown storage item".to_string())),
                     Err(e) => Err((-32000, e.to_string())),

@@ -503,3 +503,23 @@ fn resume_skips_progress_log_on_conflicting_duplicates() {
         .expect_err("sidecar with duplicate_conflicting must be rejected");
     assert!(format!("{err:#}").contains("duplicate_conflicting"));
 }
+
+#[test]
+fn stops_at_end_height_before_trailing_malformed_key() {
+    let tmp = fixture();
+    let db = tmp.path().join("db");
+    let reference = tmp.path().join("reference.jsonl");
+    let output = tmp.path().join("result.json");
+    write_database(&db, &seeds(0, 4, 1), Some(4));
+    let mut bad_key = record_schema::state_root_record_key(4).to_array();
+    bad_key.push(0x00);
+    write_raw_value(&db, bad_key, vec![0xaa, 0xbb]);
+    write_reference(&reference, &seeds(0, 4, 1));
+
+    let run_args = args(&db, &reference, &output);
+    let res = run(&run_args).expect("sweep runs");
+    assert_eq!(res.exit_code, EXIT_OK);
+    let json = report(&output);
+    assert_eq!(json["comparison"]["decode_errors"], 0);
+    assert_eq!(json["comparison"]["compared_heights"], 5);
+}

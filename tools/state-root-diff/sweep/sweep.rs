@@ -243,6 +243,10 @@ pub(crate) fn sweep(
             if stopped_early {
                 break;
             }
+            if height == config.end {
+                reached_end = true;
+                break;
+            }
         }
         if stopped_early || reached_end || batch_len < 4_096 {
             break;
