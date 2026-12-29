@@ -1077,6 +1077,7 @@ impl PersistenceDataCache {
     }
 
     fn commit_writable(&self) {
+        let mut migrated_mirrors = 0u64;
         if !self.isolated_fork
             && let Some(ref parent) = self.commit_parent
         {
@@ -1086,15 +1087,43 @@ impl PersistenceDataCache {
             }
             let (raw_mask, singleton_mask, raw_puts, owned_puts, singleton_puts) = {
                 let mut state = self.shared.inner.write();
+                let InnerState {
+                    dictionary,
+                    bulk_raw_writes,
+                    owned_raw_writes,
+                    singleton_raw_writes,
+                    raw_write_index,
+                    ..
+                } = &mut *state;
+                let mut migrate_raw = |raw_k: &[u8], raw_v: &[u8]| {
+                    let sk = StorageKey::from_bytes(raw_k);
+                    if let Some(ref cache) = self.hot_key_cache {
+                        cache.invalidate(&sk);
+                    }
+                    migrated_mirrors |= Self::overlay_mirror_bit(sk.id);
+                    dictionary.insert(
+                        sk,
+                        Trackable::new(StorageItem::from_slice(raw_v), TrackState::None),
+                    );
+                };
+                for (raw_k, raw_v) in bulk_raw_writes.iter() {
+                    migrate_raw(raw_k, raw_v);
+                }
+                for (raw_k, raw_v) in owned_raw_writes.iter() {
+                    migrate_raw(raw_k, raw_v);
+                }
+                for (raw_k, raw_v) in singleton_raw_writes.iter() {
+                    migrate_raw(raw_k, raw_v);
+                }
                 let mask = self.shared.bulk_raw_prefix_mask.swap(0, Ordering::AcqRel);
                 let singleton_mask = self
                     .shared
                     .singleton_raw_prefix_mask
                     .swap(0, Ordering::AcqRel);
-                let puts = std::mem::take(&mut state.bulk_raw_writes);
-                let owned = std::mem::take(&mut state.owned_raw_writes);
-                let singletons = std::mem::take(&mut state.singleton_raw_writes);
-                state.raw_write_index.get_mut().clear();
+                let puts = std::mem::take(bulk_raw_writes);
+                let owned = std::mem::take(owned_raw_writes);
+                let singletons = std::mem::take(singleton_raw_writes);
+                raw_write_index.get_mut().clear();
                 (mask, singleton_mask, puts, owned, singletons)
             };
             if !raw_puts.is_empty() {
@@ -1139,15 +1168,43 @@ impl PersistenceDataCache {
             let mut tracked = self.tracked_items();
             let (raw_puts, owned_puts, singleton_puts) = {
                 let mut state = self.shared.inner.write();
+                let InnerState {
+                    dictionary,
+                    bulk_raw_writes,
+                    owned_raw_writes,
+                    singleton_raw_writes,
+                    raw_write_index,
+                    ..
+                } = &mut *state;
+                let mut migrate_raw = |raw_k: &[u8], raw_v: &[u8]| {
+                    let sk = StorageKey::from_bytes(raw_k);
+                    if let Some(ref cache) = self.hot_key_cache {
+                        cache.invalidate(&sk);
+                    }
+                    migrated_mirrors |= Self::overlay_mirror_bit(sk.id);
+                    dictionary.insert(
+                        sk,
+                        Trackable::new(StorageItem::from_slice(raw_v), TrackState::None),
+                    );
+                };
+                for (raw_k, raw_v) in bulk_raw_writes.iter() {
+                    migrate_raw(raw_k, raw_v);
+                }
+                for (raw_k, raw_v) in owned_raw_writes.iter() {
+                    migrate_raw(raw_k, raw_v);
+                }
+                for (raw_k, raw_v) in singleton_raw_writes.iter() {
+                    migrate_raw(raw_k, raw_v);
+                }
                 self.shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
                 self.shared
                     .singleton_raw_prefix_mask
                     .store(0, Ordering::Release);
-                state.raw_write_index.get_mut().clear();
+                raw_write_index.get_mut().clear();
                 (
-                    std::mem::take(&mut state.bulk_raw_writes),
-                    std::mem::take(&mut state.owned_raw_writes),
-                    std::mem::take(&mut state.singleton_raw_writes),
+                    std::mem::take(bulk_raw_writes),
+                    std::mem::take(owned_raw_writes),
+                    std::mem::take(singleton_raw_writes),
                 )
             };
             if !raw_puts.is_empty() || !owned_puts.is_empty() || !singleton_puts.is_empty() {
@@ -1188,7 +1245,7 @@ impl PersistenceDataCache {
         } = &mut *state;
         // The backing snapshot stays pinned to the pre-commit database. Keep
         // read-your-writes mirrors without labelling them as reads of that pin.
-        let mut mirrors = 0;
+        let mut mirrors = migrated_mirrors;
         let existing = self.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
         // Migrate raw write arenas into dictionary mirrors before clearing so
         // snapshot-backed caches keep read-your-writes consistency post-commit.

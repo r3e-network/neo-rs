@@ -1163,6 +1163,162 @@ mod tests {
             .is_err()
         );
 
+        // RemoteTssSigningProvider with all 3 endpoints configured for a 2-of-3 quorum
+        // selects a 2-party subset and falls back past an unreachable party.
+        use crate::signing::{
+            AuthenticatedContext, DefaultSignerService, IdempotencyInfo, InMemorySigningStore,
+            KeyRef, PolicyLimits, ProtocolContext, SIGNING_SCHEMA_VERSION, SecurityLevel,
+            SignRequest, SignerService, SigningKeyBinding, SigningKeyResolver, SigningPolicy,
+        };
+        use crate::tss_provider::{RemoteTssProviderConfig, RemoteTssSigningProvider};
+
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let key_ref = KeyRef::new("tss", "group-1", 1);
+        let cfg = |party_endpoints: Vec<(u8, String)>| RemoteTssProviderConfig {
+            key_ref: key_ref.clone(),
+            network: net,
+            threshold: 2,
+            share_count: 3,
+            compressed_public_key: dkg.compressed_pubkey,
+            purposes: BTreeSet::from([SignPurpose::Consensus]),
+            canonical_encodings: BTreeSet::from(["neo-consensus/v1/commit".to_string()]),
+            party_endpoints,
+            normalize_low_s: true,
+        };
+        assert!(
+            RemoteTssSigningProvider::new(
+                cfg(vec![
+                    (1, format!("https://127.0.0.1:{dead_port}")),
+                    (1, format!("https://127.0.0.1:{}", h1.local_addr().port())),
+                ]),
+                client.clone(),
+            )
+            .is_err()
+        );
+        assert!(
+            RemoteTssSigningProvider::new(
+                cfg(vec![
+                    (0, format!("https://127.0.0.1:{dead_port}")),
+                    (4, format!("https://127.0.0.1:{}", h1.local_addr().port())),
+                ]),
+                client.clone(),
+            )
+            .is_err()
+        );
+        let provider = Arc::new(
+            RemoteTssSigningProvider::new(
+                cfg(vec![
+                    (
+                        p1_idx,
+                        format!("https://127.0.0.1:{}", h1.local_addr().port()),
+                    ),
+                    (2, format!("https://127.0.0.1:{dead_port}")),
+                    (
+                        p3_idx,
+                        format!("https://127.0.0.1:{}", h3.local_addr().port()),
+                    ),
+                ]),
+                client.clone(),
+            )
+            .expect("2-of-3 provider"),
+        );
+        let key_resolver = SigningKeyResolver::new([SigningKeyBinding {
+            account: "consensus-a".to_string(),
+            purpose: SignPurpose::Consensus,
+            key_ref: key_ref.clone(),
+            public_key: dkg.compressed_pubkey.to_vec(),
+        }])
+        .expect("resolver");
+        let mut policy = SigningPolicy {
+            version: "tss-v1".to_string(),
+            key_resolver,
+            limits: PolicyLimits {
+                max_fee_units: 100,
+                quota_limit_units: 10,
+                quota_window_ms: 60_000,
+            },
+            ..SigningPolicy::default()
+        };
+        policy.principals.allow.insert("caller".to_string());
+        policy.tenants.allow.insert("tenant".to_string());
+        policy.keys.allow.insert(key_ref.selector());
+        policy.networks.allow.insert(net);
+        policy.purposes.allow.insert(SignPurpose::Consensus);
+        policy.security_levels.allow.insert(SecurityLevel::Software);
+        policy.accounts.allow.insert("consensus-a".to_string());
+        policy.targets.allow.insert("block-101".to_string());
+        policy
+            .authorizations
+            .allow
+            .insert(SigningPolicy::authorization_selector(
+                "caller",
+                "tenant",
+                &key_ref,
+                net,
+                &SignPurpose::Consensus,
+                "sign:consensus",
+            ));
+        let svc = DefaultSignerService::new(
+            provider,
+            Arc::new(InMemorySigningStore::default()),
+            Arc::new(policy),
+        );
+        let mut msg2 = vec![0, 0, 0, 101, 0];
+        msg2.extend_from_slice(b"neo-rs remote provider 2-of-3 fallback commit 101");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let req = SignRequest {
+            schema_version: SIGNING_SCHEMA_VERSION,
+            request_id: "tss-req-101".to_string(),
+            network: net,
+            purpose: SignPurpose::Consensus,
+            key_ref,
+            payload: SignPayload::Canonical {
+                encoding: "neo-consensus/v1/commit".to_string(),
+                bytes: msg2.clone(),
+            },
+            protocol_context: ProtocolContext {
+                schema_version: SIGNING_SCHEMA_VERSION,
+                protocol: "neo-consensus".to_string(),
+                protocol_version: "1".to_string(),
+                fields: BTreeMap::new(),
+            },
+            policy_version: "tss-v1".to_string(),
+            deadline_unix_ms: now_ms + 30_000,
+            idempotency: IdempotencyInfo {
+                schema_version: SIGNING_SCHEMA_VERSION,
+                key: "tss-idem-101".to_string(),
+                replay_nonce: "tss-nonce-101".to_string(),
+            },
+            fee_units: 0,
+            quota_units: 1,
+            account: Some("consensus-a".to_string()),
+            targets: BTreeSet::from(["block-101".to_string()]),
+        };
+        let ctx = AuthenticatedContext {
+            schema_version: SIGNING_SCHEMA_VERSION,
+            principal: "caller".to_string(),
+            tenant: "tenant".to_string(),
+            authentication_method: "mtls".to_string(),
+            scopes: BTreeSet::from(["sign:consensus".to_string()]),
+            claims: BTreeMap::new(),
+        };
+        let resp = svc
+            .sign(req, ctx)
+            .await
+            .expect("2-of-3 provider signs via fallback quorum");
+        let sig64: [u8; 64] = resp
+            .signature
+            .as_slice()
+            .try_into()
+            .expect("64-byte signature");
+        assert!(
+            Secp256r1Crypto::verify(&msg2, &sig64, &dkg.compressed_pubkey)
+                .expect("verify provider sig")
+        );
+
         // Equivocating on the same (network, height=100, view=0, commit) with a fresh
         // sign_id MUST fail closed at every party's local DoubleSignGuard.
         let mut conflicting_msg = vec![0, 0, 0, 100, 0];

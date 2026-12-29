@@ -24,6 +24,9 @@ impl Wallet for Nep6Wallet {
     }
 
     fn create_account(&self, private_key: &[u8]) -> WalletResult<Arc<dyn WalletAccount>> {
+        if !self.unlock_state.is_unlocked() {
+            return Err(WalletError::WalletLocked);
+        }
         let key_pair = KeyPair::from_private_key(private_key)?;
         let nep2 = self
             .stored_password()
@@ -40,6 +43,9 @@ impl Wallet for Nep6Wallet {
     ) -> WalletResult<Arc<dyn WalletAccount>> {
         let inner = match key_pair {
             Some(key) => {
+                if !self.unlock_state.is_unlocked() {
+                    return Err(WalletError::WalletLocked);
+                }
                 let nep2 = self
                     .stored_password()
                     .map(|pw| self.encrypt_for_storage(&key, &pw))
@@ -75,7 +81,12 @@ impl Wallet for Nep6Wallet {
 
     fn delete_account(&self, script_hash: &UInt160) -> WalletResult<bool> {
         let mut accounts = self.accounts.write();
-        Ok(accounts.remove(script_hash).is_some())
+        if let Some(removed) = accounts.remove(script_hash) {
+            removed.inner.revoke();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn get_account(&self, script_hash: &UInt160) -> Option<Arc<dyn WalletAccount>> {
@@ -135,6 +146,9 @@ impl Wallet for Nep6Wallet {
     }
 
     fn import_wif(&self, wif: &str) -> WalletResult<Arc<dyn WalletAccount>> {
+        if !self.unlock_state.is_unlocked() {
+            return Err(WalletError::WalletLocked);
+        }
         let key_pair = KeyPair::from_wif(wif)?;
         let nep2 = self
             .stored_password()

@@ -388,7 +388,9 @@ impl Nep6Wallet {
                     .set_contract(existing.inner.contract().cloned());
             }
         }
-        accounts.insert(hash, account.clone());
+        if let Some(old) = accounts.insert(hash, account.clone()) {
+            old.inner.revoke();
+        }
         Ok(Arc::new(account))
     }
 

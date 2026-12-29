@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 /// Every rule lives in [`SigningState`]; this store only supplies the mutex and
 /// the audit log, so tests exercise exactly the policy the durable store uses.
 #[derive(Debug, Default)]
-pub(super) struct InMemorySigningStore {
+pub(crate) struct InMemorySigningStore {
     state: Mutex<SigningState>,
     audits: Mutex<Vec<SigningAuditEvent>>,
 }

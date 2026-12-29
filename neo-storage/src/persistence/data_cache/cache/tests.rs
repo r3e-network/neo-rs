@@ -2009,3 +2009,54 @@ fn write_paths_refresh_when_backing_store_changes() {
     assert!(!patched);
     assert_eq!(backing.try_get(&k).unwrap().to_value(), vec![9]);
 }
+
+#[test]
+fn child_overlay_raw_write_survives_commit_over_dict_and_delete() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::store_cache::StoreCache;
+
+    // 1. commit_parent path: add + raw write -> commit, delete + raw write -> commit.
+    let store = Arc::new(MemoryStore::new());
+    let parent = StoreCache::new_from_snapshot(store.snapshot());
+    let child = parent.data_cache_arc().clone_cache_from_arc();
+    let k1 = StorageKey::new(i32::MIN, vec![0x05, 0x01]);
+    let k2 = StorageKey::new(i32::MIN, vec![0x05, 0x02]);
+    child.add(k1.clone(), item(b"dict-v1"));
+    child
+        .stage_bulk_raw_slice(&k1.to_array(), b"raw-v2")
+        .unwrap();
+    child.add(k2.clone(), item(b"temp"));
+    child.delete(&k2);
+    child
+        .stage_bulk_raw_slice(&k2.to_array(), b"raw-after-del")
+        .unwrap();
+    child.commit();
+    assert_eq!(parent.try_get(&k1).unwrap().to_value(), b"raw-v2");
+    assert_eq!(child.try_get(&k1).unwrap().to_value(), b"raw-v2");
+    assert_eq!(parent.try_get(&k2).unwrap().to_value(), b"raw-after-del");
+    assert_eq!(child.try_get(&k2).unwrap().to_value(), b"raw-after-del");
+
+    // 2. commit_apply path keeps raw write mirror over dictionary entry.
+    let applied = Arc::new(parking_lot::Mutex::new(Vec::<(StorageKey, Vec<u8>)>::new()));
+    let applied_cb = Arc::clone(&applied);
+    let mut cache =
+        PersistenceDataCache::new_with_config(false, None, None, untracked_read_config());
+    cache.commit_apply = Some(Arc::new(move |entries: &[(StorageKey, Trackable)]| {
+        let mut out = applied_cb.lock();
+        for (k, v) in entries {
+            out.push((k.clone(), v.item.to_value()));
+        }
+    }));
+    cache.add(k1.clone(), item(b"dict-v1"));
+    cache
+        .stage_bulk_raw_slice(&k1.to_array(), b"raw-apply")
+        .unwrap();
+    cache.commit();
+    assert_eq!(cache.try_get(&k1).unwrap().to_value(), b"raw-apply");
+    assert!(
+        applied
+            .lock()
+            .iter()
+            .any(|(k, v)| k == &k1 && v == b"raw-apply")
+    );
+}

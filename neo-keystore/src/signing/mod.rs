@@ -27,6 +27,8 @@ pub mod watermark;
 #[cfg(test)]
 mod memory_store;
 #[cfg(test)]
+pub(crate) use memory_store::InMemorySigningStore;
+#[cfg(test)]
 mod tests;
 
 pub use authorizer::{

@@ -86,6 +86,30 @@ impl RemoteTssSigningProvider {
                 ),
             ));
         }
+        let mut seen = BTreeSet::new();
+        for (party_id, url) in &config.party_endpoints {
+            if *party_id == 0 || *party_id > config.share_count {
+                return Err(SignError::new(
+                    SignErrorCode::InvalidRequest,
+                    format!(
+                        "TSS party id {party_id} out of range 1..={}",
+                        config.share_count
+                    ),
+                ));
+            }
+            if url.trim().is_empty() {
+                return Err(SignError::new(
+                    SignErrorCode::InvalidRequest,
+                    format!("TSS party id {party_id} has empty endpoint URL"),
+                ));
+            }
+            if !seen.insert(*party_id) {
+                return Err(SignError::new(
+                    SignErrorCode::InvalidRequest,
+                    format!("duplicate TSS party id {party_id}"),
+                ));
+            }
+        }
         P256VerifyingKey::from_sec1_bytes(&config.compressed_public_key).map_err(|e| {
             SignError::new(
                 SignErrorCode::InvalidRequest,
@@ -166,18 +190,43 @@ impl SignerProvider for RemoteTssSigningProvider {
             nonce_hash = neo_cryptography::Crypto::sha256(req_id_bytes);
             &nonce_hash
         };
-        let sign_id = crate::signer_server::tss_session::make_tss_sign_id(nonce);
-        let sig_bytes = coordinate_remote_tss_sign(
-            &self.client,
-            &self.config.party_endpoints,
-            &sign_id,
-            request.network(),
-            request.purpose().clone(),
-            request.payload().clone(),
-            self.config.normalize_low_s,
-        )
-        .await
-        .map_err(|err| {
+        let threshold = usize::from(self.config.threshold);
+        let subsets = quorum_subsets(&self.config.party_endpoints, threshold, 16);
+        let mut last_err = None;
+        let mut signed_bytes = None;
+        for (attempt, subset) in subsets.iter().enumerate() {
+            let attempt_nonce;
+            let sign_id = if attempt == 0 {
+                crate::signer_server::tss_session::make_tss_sign_id(nonce)
+            } else {
+                let mut material = Vec::with_capacity(nonce.len() + 8);
+                material.extend_from_slice(nonce);
+                material.extend_from_slice(&(attempt as u64).to_le_bytes());
+                attempt_nonce = neo_cryptography::Crypto::sha256(&material);
+                crate::signer_server::tss_session::make_tss_sign_id(&attempt_nonce)
+            };
+            match coordinate_remote_tss_sign(
+                &self.client,
+                subset,
+                &sign_id,
+                request.network(),
+                request.purpose().clone(),
+                request.payload().clone(),
+                self.config.normalize_low_s,
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    signed_bytes = Some(bytes);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        let sig_bytes = signed_bytes.ok_or_else(|| {
+            let err = last_err.expect("at least one quorum subset exists");
             SignError::new(
                 SignErrorCode::ResultUnknown,
                 format!("distributed TSS ceremony failed: {err}"),
@@ -212,4 +261,42 @@ impl SignerProvider for RemoteTssSigningProvider {
             signature: sig_bytes.to_vec(),
         })
     }
+}
+
+fn quorum_subsets(
+    endpoints: &[(u8, String)],
+    threshold: usize,
+    max_subsets: usize,
+) -> Vec<Vec<(u8, String)>> {
+    fn collect(
+        endpoints: &[(u8, String)],
+        start: usize,
+        need: usize,
+        max_subsets: usize,
+        current: &mut Vec<(u8, String)>,
+        out: &mut Vec<Vec<(u8, String)>>,
+    ) {
+        if out.len() >= max_subsets {
+            return;
+        }
+        if need == 0 {
+            out.push(current.clone());
+            return;
+        }
+        if endpoints.len() - start < need {
+            return;
+        }
+        for i in start..=(endpoints.len() - need) {
+            current.push(endpoints[i].clone());
+            collect(endpoints, i + 1, need - 1, max_subsets, current, out);
+            current.pop();
+            if out.len() >= max_subsets {
+                return;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut current = Vec::with_capacity(threshold);
+    collect(endpoints, 0, threshold, max_subsets, &mut current, &mut out);
+    out
 }

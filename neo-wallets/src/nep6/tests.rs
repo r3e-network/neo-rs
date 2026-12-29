@@ -797,3 +797,72 @@ fn get_default_account_falls_back_to_first_and_insert_preserves_metadata() {
         Some(serde_json::json!({ "role": "treasury" }))
     );
 }
+
+#[test]
+fn nep6_delete_and_replace_revoke_old_handles() {
+    let wallet = Nep6Wallet::create(Some("rev".into()), None, settings());
+    assert!(wallet.unlock("pw").unwrap());
+    let k1 = KeyPair::generate().unwrap();
+    let h1 = k1.get_script_hash();
+    let old = wallet.create_account(k1.private_key()).unwrap();
+    assert!(!old.is_locked());
+    assert!(old.get_key().is_some());
+
+    // Delete revokes handle even across lock/unlock cycle.
+    assert!(wallet.delete_account(&h1).unwrap());
+    assert!(old.is_locked());
+    assert!(!old.has_key());
+    assert!(old.get_key().is_none());
+    assert!(old.export_wif().is_err());
+    assert!(old.export_nep2("x").is_err());
+    assert!(old.create_witness(b"msg").is_err());
+    wallet.lock();
+    assert!(wallet.unlock("pw").unwrap());
+    assert!(old.is_locked());
+    assert!(old.get_key().is_none());
+    assert!(old.create_witness(b"msg").is_err());
+
+    // Replace via watch-only or re-import revokes prior handle.
+    let old2 = wallet.create_account(k1.private_key()).unwrap();
+    assert!(old2.get_key().is_some());
+    let _watch = wallet.create_account_watch_only(h1).unwrap();
+    assert!(old2.is_locked());
+    assert!(old2.get_key().is_none());
+    assert!(old2.create_witness(b"msg").is_err());
+}
+
+#[test]
+fn nep6_locked_wallet_rejects_keyed_create_and_import_wif() {
+    let wallet = Nep6Wallet::create(Some("locked".into()), None, settings());
+    assert!(wallet.unlock("pw").unwrap());
+    let k1 = KeyPair::generate().unwrap();
+    let k2 = KeyPair::generate().unwrap();
+    let a1 = wallet.create_account(k1.private_key()).unwrap();
+    let h1 = a1.script_hash();
+    let orig_nep2 = wallet.accounts.read().get(&h1).unwrap().inner.nep2_key();
+    assert!(orig_nep2.is_some());
+
+    wallet.lock();
+    assert!(matches!(
+        wallet.create_account(k2.private_key()),
+        Err(WalletError::WalletLocked)
+    ));
+    assert!(matches!(
+        wallet.import_wif(&k2.to_wif()),
+        Err(WalletError::WalletLocked)
+    ));
+    let c1 = Contract::create_signature_contract(k1.get_public_key_point().unwrap());
+    assert!(matches!(
+        wallet.create_account_with_contract(c1, Some(k1.clone())),
+        Err(WalletError::WalletLocked)
+    ));
+    assert!(matches!(
+        wallet.create_account(k1.private_key()),
+        Err(WalletError::WalletLocked)
+    ));
+    assert_eq!(
+        wallet.accounts.read().get(&h1).unwrap().inner.nep2_key(),
+        orig_nep2
+    );
+    assert!(wallet.get_account(&k2.get_script_hash()).is_none());
+}

@@ -195,6 +195,7 @@ struct Secret {
     key_pair: Option<KeyPair>,
     nep2_key: Option<String>,
     is_locked: bool,
+    revoked: bool,
     /// Parameters `nep2_key` was encrypted with (the wallet file's `scrypt`).
     scrypt: ScryptParameters,
 }
@@ -236,6 +237,7 @@ impl StandardWalletAccount {
                 key_pair: Some(key_pair),
                 nep2_key,
                 is_locked: false,
+                revoked: false,
                 scrypt: ScryptParameters::default(),
             })),
             unlock_state: Arc::new(UnlockState::default()),
@@ -278,6 +280,7 @@ impl StandardWalletAccount {
                 key_pair: None,
                 nep2_key: Some(nep2_key),
                 is_locked: true,
+                revoked: false,
                 scrypt: ScryptParameters::default(),
             })),
             unlock_state: Arc::new(UnlockState::default()),
@@ -332,10 +335,22 @@ impl StandardWalletAccount {
         self.secrets.read().key_pair.clone()
     }
 
+    /// Permanently revokes and clears key material for all clones of this account.
+    pub(crate) fn revoke(&self) {
+        let mut secret = self.secrets.write();
+        secret.revoked = true;
+        secret.key_pair = None;
+        secret.nep2_key = None;
+        secret.is_locked = true;
+    }
+
     /// Decrypts the stored NEP-2 payload with `password` without mutating state.
     pub(crate) fn decrypt_nep2(&self, password: &str) -> WalletResult<Option<KeyPair>> {
         let (nep2, params) = {
             let secret = self.secrets.read();
+            if secret.revoked {
+                return Ok(None);
+            }
             (secret.nep2_key.clone(), secret.scrypt)
         };
         let Some(nep2) = nep2 else {
@@ -375,9 +390,9 @@ impl StandardWalletAccount {
         secret.is_locked = false;
     }
 
-    /// Fails closed when the owning wallet has been locked.
+    /// Fails closed when the owning wallet has been locked or this account was revoked.
     fn ensure_unlocked(&self) -> WalletResult<()> {
-        if self.unlock_state.is_unlocked() {
+        if self.unlock_state.is_unlocked() && !self.secrets.read().revoked {
             Ok(())
         } else {
             Err(WalletError::WalletLocked)
@@ -411,12 +426,13 @@ impl WalletAccount for StandardWalletAccount {
     }
 
     fn is_locked(&self) -> bool {
-        self.secrets.read().is_locked || !self.unlock_state.is_unlocked()
+        let secret = self.secrets.read();
+        secret.revoked || secret.is_locked || !self.unlock_state.is_unlocked()
     }
 
     fn has_key(&self) -> bool {
         let secret = self.secrets.read();
-        secret.key_pair.is_some() || secret.nep2_key.is_some()
+        !secret.revoked && (secret.key_pair.is_some() || secret.nep2_key.is_some())
     }
 
     fn get_key(&self) -> Option<KeyPair> {
@@ -447,6 +463,9 @@ impl WalletAccount for StandardWalletAccount {
         self.ensure_unlocked()?;
         let nep2 = {
             let secret = self.secrets.read();
+            if secret.revoked {
+                return Ok(false);
+            }
             if !secret.is_locked {
                 return Ok(true);
             }
@@ -462,6 +481,9 @@ impl WalletAccount for StandardWalletAccount {
         match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
             Ok(key_pair) if self.key_matches_account(&key_pair) => {
                 let mut secret = self.secrets.write();
+                if secret.revoked {
+                    return Ok(false);
+                }
                 secret.key_pair = Some(key_pair);
                 secret.is_locked = false;
                 Ok(true)
