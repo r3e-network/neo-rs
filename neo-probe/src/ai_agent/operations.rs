@@ -462,17 +462,24 @@ fn probe_finding_context_is_bound(record: &EvidenceRecord) -> bool {
     else {
         return false;
     };
-    context_hash.len() == 64
-        && context_hash != "00".repeat(32)
-        && context_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && fields
-            .get("snapshot_height")
-            .and_then(serde_json::Value::as_u64)
-            == Some(u64::from(record.tip_height))
-        && fields
-            .get("snapshot_root")
-            .and_then(serde_json::Value::as_str)
-            == record.tip_hash.as_deref()
+    let Some(snapshot_height) = fields
+        .get("snapshot_height")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|height| u32::try_from(height).ok())
+    else {
+        return false;
+    };
+    let Some(snapshot_root) = fields
+        .get("snapshot_root")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    crate::ai_agent::store_files::valid_hash(context_hash)
+        && crate::ai_agent::store_files::valid_hash(snapshot_root)
+        && snapshot_height == record.observed_height
+        && snapshot_height == record.tip_height
+        && record.tip_hash.as_deref() == Some(snapshot_root)
 }
 
 #[cfg(test)]
@@ -725,5 +732,78 @@ mod tests {
             ),
             OperationalDecision::UnpersistedCommit
         );
+    }
+
+    #[test]
+    fn probe_finding_context_rejects_unbound_fields() {
+        let target = "ab".repeat(32);
+        let valid = probe_isolation_finding("valid", &target);
+        assert!(probe_finding_context_is_bound(&valid));
+
+        let make = |ctx: &str, root: Option<&str>, obs: u32, tip: u32, tip_hash: Option<String>| {
+            let mut fields = BTreeMap::from([
+                ("transaction_hash".to_owned(), json!(target)),
+                ("context_hash".to_owned(), json!(ctx)),
+                ("snapshot_height".to_owned(), json!(tip)),
+                (
+                    "rule_version".to_owned(),
+                    json!(PROBE_DETERMINISTIC_RULE_VERSION),
+                ),
+            ]);
+            if let Some(r) = root {
+                fields.insert("snapshot_root".to_owned(), json!(r));
+            }
+            let item = EvidenceItem::new(
+                "case",
+                EvidenceKind::ProbeRuleFinding,
+                EvidenceSource::DeterministicDetector,
+                obs,
+                fields,
+            )
+            .unwrap();
+            EvidenceRecord::new_with_context(
+                item,
+                EvidenceAuthority::DeterministicRule,
+                u64::from(obs),
+                Some(target.clone()),
+                tip,
+                tip_hash,
+                PROBE_DETERMINISTIC_RULE_VERSION,
+            )
+            .unwrap()
+        };
+
+        // Missing snapshot_root with tip_hash = None.
+        assert!(!probe_finding_context_is_bound(&make(
+            &"cd".repeat(32),
+            None,
+            1,
+            1,
+            None,
+        )));
+        // Invalid / uppercase snapshot_root.
+        assert!(!probe_finding_context_is_bound(&make(
+            &"cd".repeat(32),
+            Some(&"EF".repeat(32)),
+            1,
+            1,
+            Some("EF".repeat(32)),
+        )));
+        // Uppercase context_hash.
+        assert!(!probe_finding_context_is_bound(&make(
+            &"CD".repeat(32),
+            Some(&"ef".repeat(32)),
+            1,
+            1,
+            Some("ef".repeat(32)),
+        )));
+        // observed_height mismatch.
+        assert!(!probe_finding_context_is_bound(&make(
+            &"cd".repeat(32),
+            Some(&"ef".repeat(32)),
+            2,
+            1,
+            Some("ef".repeat(32)),
+        )));
     }
 }

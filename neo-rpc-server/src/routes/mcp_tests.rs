@@ -875,3 +875,54 @@ async fn mcp_simulation_fee_is_an_optional_nonnegative_integer_in_rpc_options() 
         assert_eq!(response["error"]["code"], -32602, "{response}");
     }
 }
+
+#[tokio::test]
+async fn mcp_simulate_uses_zero_sender_when_signers_unspecified() {
+    let mut rpc = RpcServer::new(
+        test_system(),
+        RpcServerConfig {
+            allow_diagnostic: true,
+            ..Default::default()
+        },
+    );
+    rpc.register_handlers(crate::smart_contract::RpcServerSmartContract::register_handlers());
+    let server = Arc::new(RwLock::new(rpc));
+    let router = mcp_router(Arc::downgrade(&server));
+
+    // Transaction.ToStackItem() fails when Signers is empty; with Value::Null
+    // Session supplies a default UInt160::zero() sender at index 3.
+    let mut builder = neo_vm::ScriptBuilder::new();
+    builder
+        .emit_syscall("System.Runtime.GetScriptContainer")
+        .unwrap();
+    builder.emit_push_int(3);
+    builder.emit_opcode(neo_vm::OpCode::PICKITEM);
+    builder.emit_push(&[0u8; 20]);
+    builder.emit_opcode(neo_vm::OpCode::EQUAL);
+    builder.emit_opcode(neo_vm::OpCode::ASSERT);
+    let script_b64 = neo_cryptography::Base64::encode(builder.to_array());
+
+    for fee in [None, Some(json!(500_000))] {
+        let mut arguments = json!({"script_base64": script_b64});
+        if let Some(fee) = fee {
+            arguments["max_fee_datoshi"] = fee;
+        }
+        let resp = request(
+            &router,
+            "tools/call",
+            json!({"name": "neo_simulate_transaction", "arguments": arguments}),
+        )
+        .await;
+        assert!(resp["result"].is_object(), "{resp}");
+        assert_ne!(resp["result"]["isError"], json!(true), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        let sim = &parsed["simulation"];
+        assert_eq!(
+            sim["summary"]["state"]["content"],
+            json!("HALT"),
+            "{parsed}"
+        );
+        assert_eq!(sim["approved"], json!(true), "{parsed}");
+    }
+}

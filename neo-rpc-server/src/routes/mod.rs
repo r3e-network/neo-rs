@@ -1122,7 +1122,7 @@ pub(crate) fn build_discovery_and_mcp_routes(
                 max_fee_datoshi: Option<i64>,
             ) -> Result<Value, String> {
                 use crate::middleware::RateLimitTier;
-                let mut params = vec![json!(script_b64), json!([])];
+                let mut params = vec![json!(script_b64), Value::Null];
                 if let Some(limit) = max_fee_datoshi {
                     params.push(json!({ "maxFeeDatoshi": limit }));
                 }
