@@ -306,6 +306,7 @@ impl RpcServerWallet {
                     "feeDatoshi": r.fee_datoshi,
                     "spendDatoshi": r.spend_datoshi,
                     "simulationTicket": r.simulation_ticket.map(neo_cryptography::Hex::encode),
+                    "signersDigest": r.signers_digest.map(neo_cryptography::Hex::encode),
                     "decision": r.decision,
                     "reason": r.reason,
                     "timestampMs": r.timestamp_ms,
@@ -330,6 +331,7 @@ mod tests {
     use neo_keystore::signing::build_approval_challenge;
     use neo_vm::OpCode;
     use neo_wallets::KeyPair;
+    use std::sync::Arc;
 
     fn call(server: &RpcServer, method: &str, params: Value) -> Value {
         let handler = server
@@ -530,12 +532,19 @@ mod tests {
             .expect("challengeDigest");
         let hash_val = RpcServerWallet::parse_script_hash(&server, sim_hash).expect("hash");
         let ticket_bytes = parse_fixed_hex::<32>(escalated_ticket, "ticket").expect("ticket");
+        let (parsed_a, _) =
+            crate::smart_contract::helpers::parse_signers_and_witnesses(&server, Some(&signer_a))
+                .expect("parse signer_a");
+        let signer_a_digest = crate::smart_contract::helpers::canonical_signers_digest(
+            parsed_a.as_deref().expect("non-empty signer_a"),
+        );
         let challenge = build_approval_challenge(
             "ai-ops-1",
             &hash_val,
             sim_fee,
             400,
             Some(&ticket_bytes),
+            Some(&signer_a_digest),
             exp,
         );
         assert_eq!(
@@ -877,6 +886,139 @@ mod tests {
         assert!(
             bad_risks.contains(&json!("witness_or_transfer_rejected")),
             "{bad_risks:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn caught_exception_inside_nep17_transfer_is_rejected() {
+        use neo_execution::contract_state::{ContractState, NefFile};
+        use neo_execution::manifest::{
+            ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
+        };
+        use neo_execution::native::contract_management::{ContractManagement, PREFIX_CONTRACT};
+        use neo_primitives::ContractParameterType;
+        use neo_primitives::codec::Serializable;
+        use neo_storage::{StorageItem, StorageKey};
+
+        let system = test_system();
+        let mut contract_sb = neo_vm::ScriptBuilder::new();
+        contract_sb.emit_push_string("boom");
+        contract_sb.emit_opcode(OpCode::THROW);
+        let nef = NefFile::new("throw-token".to_string(), contract_sb.to_array());
+        let mut manifest = ContractManifest::new("ThrowToken".to_string());
+        manifest.supported_standards.push("NEP-17".to_string());
+        manifest.abi = ContractAbi::new(
+            vec![
+                ContractMethodDescriptor::new(
+                    "transfer".to_string(),
+                    vec![
+                        ContractParameterDefinition::new(
+                            "from".to_string(),
+                            ContractParameterType::Hash160,
+                        )
+                        .unwrap(),
+                        ContractParameterDefinition::new(
+                            "to".to_string(),
+                            ContractParameterType::Hash160,
+                        )
+                        .unwrap(),
+                        ContractParameterDefinition::new(
+                            "amount".to_string(),
+                            ContractParameterType::Integer,
+                        )
+                        .unwrap(),
+                        ContractParameterDefinition::new(
+                            "data".to_string(),
+                            ContractParameterType::Any,
+                        )
+                        .unwrap(),
+                    ],
+                    ContractParameterType::Boolean,
+                    0,
+                    false,
+                )
+                .unwrap(),
+            ],
+            vec![],
+        );
+        let token_hash = ContractState::calculate_hash(
+            &neo_primitives::UInt160::zero(),
+            nef.checksum,
+            &manifest.name,
+        );
+        let contract = ContractState::new(15, token_hash, nef, manifest);
+        let mut writer = neo_primitives::codec::BinaryWriter::new();
+        contract.serialize(&mut writer).unwrap();
+        let store = system.store();
+        let mut snap = store.snapshot();
+        Arc::get_mut(&mut snap)
+            .unwrap()
+            .put(
+                StorageKey::create_with_uint160(
+                    ContractManagement::ID,
+                    PREFIX_CONTRACT,
+                    &token_hash,
+                )
+                .to_array(),
+                writer.into_bytes(),
+            )
+            .unwrap();
+        Arc::get_mut(&mut snap).unwrap().try_commit().unwrap();
+        let _ = StorageItem::default();
+
+        let config = crate::RpcServerConfig {
+            allow_diagnostic: true,
+            ..Default::default()
+        };
+        let mut server = RpcServer::new(system, config);
+        server.register_handlers(RpcServerSmartContract::register_handlers());
+
+        let from = neo_primitives::UInt160::from([0x33; 20]);
+        let to = neo_primitives::UInt160::from([0x44; 20]);
+        // TRY(catch_off, 0) { Call(token, "transfer", ALL, [from, to, 1, null]); ENDTRY(end_off) }
+        // CATCH: DROP; ENDTRY(+2); RET
+        let mut inner = neo_vm::ScriptBuilder::new();
+        inner.emit_opcode(OpCode::PUSHNULL);
+        inner.emit_push_int(1);
+        inner.emit_push_byte_array(&to.as_bytes());
+        inner.emit_push_byte_array(&from.as_bytes());
+        inner.emit_push_int(4);
+        inner.emit_opcode(OpCode::PACK);
+        inner.emit_push_int(i64::from(neo_primitives::CallFlags::ALL.bits()));
+        inner.emit_push_string("transfer");
+        inner.emit_push_byte_array(&token_hash.as_bytes());
+        inner.emit_syscall("System.Contract.Call").unwrap();
+        inner.emit_opcode(OpCode::DROP);
+        let body = inner.to_array();
+        let mut script = Vec::new();
+        // TRY: 3-byte opcode (catch_rel, finally_rel)
+        let catch_rel = (3 + body.len() + 2) as i8;
+        script.push(OpCode::TRY.byte());
+        script.push(catch_rel as u8);
+        script.push(0);
+        script.extend_from_slice(&body);
+        // ENDTRY past catch block (DROP + ENDTRY)
+        script.push(OpCode::ENDTRY.byte());
+        script.push(5); // relative to ENDTRY: 2 + 1(DROP) + 2(ENDTRY) = 5 -> lands on RET
+        // CATCH handler
+        script.push(OpCode::DROP.byte());
+        script.push(OpCode::ENDTRY.byte());
+        script.push(2); // lands on RET
+        script.push(OpCode::RET.byte());
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(script);
+        let signer = json!([{ "account": from.to_string(), "scopes": "CalledByEntry" }]);
+        let sim = call(
+            &server,
+            "experimental_agentsimulatetransaction",
+            json!([b64, signer]),
+        );
+        assert_eq!(sim["summary"]["state"], "HALT", "{sim}");
+        assert_eq!(sim["approved"], false, "{sim}");
+        let risks = sim["summary"]["risks"].as_array().unwrap();
+        assert!(
+            risks.contains(&json!("witness_or_transfer_rejected")),
+            "{risks:?}"
         );
     }
 }

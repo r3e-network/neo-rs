@@ -40,7 +40,6 @@ struct DiagnosticState {
     pending_transfer_depth: Option<usize>,
     open_transfer_depths: Vec<usize>,
     checked_transfer_ret_depth: Option<usize>,
-    pending_implicit_transfer_rv: bool,
     captured_bytes: usize,
     opcode_counts: Box<[u64; 256]>,
     syscall_counts: BTreeMap<String, u64>,
@@ -61,7 +60,6 @@ impl Default for DiagnosticState {
             pending_transfer_depth: None,
             open_transfer_depths: Vec::new(),
             checked_transfer_ret_depth: None,
-            pending_implicit_transfer_rv: false,
             captured_bytes: 0,
             opcode_counts: Box::new([0u64; 256]),
             syscall_counts: BTreeMap::new(),
@@ -670,14 +668,13 @@ impl EngineDiagnostic for Diagnostic {
         }
     }
 
-    fn context_unloaded(&mut self, context: &ExecutionContext) {
+    fn context_unloaded(&mut self, _context: &ExecutionContext) {
         let mut inner = self.inner.lock();
         let unloaded_depth = inner.context_depth;
         if inner.open_transfer_depths.contains(&unloaded_depth)
             && inner.checked_transfer_ret_depth != Some(unloaded_depth)
-            && context.rvcount() != 0
         {
-            inner.pending_implicit_transfer_rv = true;
+            inner.saw_failed_witness_or_transfer = true;
         }
         inner.checked_transfer_ret_depth = None;
         inner.context_depth = inner.context_depth.saturating_sub(1);
@@ -706,7 +703,6 @@ impl EngineDiagnostic for Diagnostic {
     ) {
         let mut inner = self.inner.lock();
         inner.checked_transfer_ret_depth = None;
-        inner.pending_implicit_transfer_rv = false;
         let op_byte = instruction.opcode.byte() as usize;
         inner.opcode_counts[op_byte] = inner.opcode_counts[op_byte].saturating_add(1);
         if instruction.opcode == OpCode::SYSCALL {
@@ -1002,17 +998,6 @@ impl EngineDiagnostic for Diagnostic {
         engine: &ExecutionEngine,
         instruction: &Instruction,
     ) {
-        if instruction.opcode == OpCode::RET {
-            let mut inner = self.inner.lock();
-            if std::mem::take(&mut inner.pending_implicit_transfer_rv)
-                && engine
-                    .peek(0)
-                    .is_ok_and(|top| matches!(top.as_bool(), Ok(false)))
-            {
-                inner.saw_failed_witness_or_transfer = true;
-            }
-            return;
-        }
         if instruction.opcode != OpCode::SYSCALL {
             return;
         }

@@ -109,6 +109,8 @@ pub struct VaultAuditRecord {
     pub spend_datoshi: u64,
     /// Simulation ticket presented, if any.
     pub simulation_ticket: Option<[u8; 32]>,
+    /// Canonical SHA-256 digest of the signers evaluated, if any.
+    pub signers_digest: Option<[u8; 32]>,
     /// Decision tag (`"approved"`, `"denied"`, or `"require_human_approval"`).
     pub decision: &'static str,
     /// Detail reason for denial or escalation.
@@ -134,6 +136,13 @@ impl VaultAuditRecord {
             }
             None => buf.push(0),
         }
+        match self.signers_digest {
+            Some(digest) => {
+                buf.push(1);
+                buf.extend_from_slice(&digest);
+            }
+            None => buf.push(0),
+        }
         buf.extend_from_slice(&(self.decision.len() as u32).to_le_bytes());
         buf.extend_from_slice(self.decision.as_bytes());
         buf.extend_from_slice(&(self.reason.len() as u32).to_le_bytes());
@@ -151,9 +160,10 @@ pub fn build_approval_challenge(
     fee_datoshi: u64,
     spend_datoshi: u64,
     ticket: Option<&[u8; 32]>,
+    signers_digest: Option<&[u8; 32]>,
     expires_at_ms: i64,
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(128);
+    let mut buf = Vec::with_capacity(160);
     buf.extend_from_slice(DOMAIN_SEPARATOR);
     buf.extend_from_slice(&(session_id.len() as u32).to_le_bytes());
     buf.extend_from_slice(session_id.as_bytes());
@@ -164,6 +174,13 @@ pub fn build_approval_challenge(
         Some(t) => {
             buf.push(1);
             buf.extend_from_slice(t);
+        }
+        None => buf.push(0),
+    }
+    match signers_digest {
+        Some(d) => {
+            buf.push(1);
+            buf.extend_from_slice(d);
         }
         None => buf.push(0),
     }
@@ -299,6 +316,7 @@ impl PolicyVault {
             fee_datoshi: req.fee_datoshi,
             spend_datoshi: req.spend_datoshi,
             simulation_ticket: req.simulation_ticket,
+            signers_digest: req.signers_digest,
             decision: tag,
             reason,
             timestamp_ms: req.now_ms,
@@ -422,6 +440,7 @@ impl PolicyVault {
                     req.fee_datoshi,
                     req.spend_datoshi,
                     req.simulation_ticket.as_ref(),
+                    req.signers_digest.as_ref(),
                     challenge_expires_at_ms,
                 );
                 return VaultDecision::RequireHumanApproval {
@@ -448,6 +467,7 @@ impl PolicyVault {
                 req.fee_datoshi,
                 req.spend_datoshi,
                 req.simulation_ticket.as_ref(),
+                req.signers_digest.as_ref(),
                 approval.expires_at_ms,
             );
             let approval_id = Crypto::sha256(&challenge);
@@ -686,7 +706,7 @@ mod tests {
         // Valid P-256 Passkey approval overrides escalation ONCE.
         let exp = 5_000;
         let challenge =
-            build_approval_challenge("agent-1", &other, 50, 900, Some(&ticket_other), exp);
+            build_approval_challenge("agent-1", &other, 50, 900, Some(&ticket_other), None, exp);
         let sig_vec = approver.sign(&challenge).expect("sign challenge");
         let sig: [u8; 64] = sig_vec.try_into().expect("64-byte raw sig");
         let approval = PasskeyApproval {
@@ -728,5 +748,75 @@ mod tests {
         assert_eq!(tampered.len(), 8);
         tampered[2].spend_datoshi = 1;
         assert!(!verify_audit_records(&tampered));
+        let mut tampered_signer = vault.audit_log();
+        tampered_signer[2].signers_digest = Some([0x99; 32]);
+        assert!(!verify_audit_records(&tampered_signer));
+    }
+
+    #[test]
+    fn approval_challenge_binds_signers_without_ticket() {
+        let approver = KeyPair::generate().expect("generate p256 keypair");
+        let target = UInt160::from([0x11; 20]);
+        let signer_a = [0xAA; 32];
+        let signer_b = [0xBB; 32];
+        let vault = PolicyVault::new();
+        vault.register_session(SessionPolicy {
+            session_id: "s-no-ticket".to_string(),
+            expires_at_ms: 10_000,
+            max_fee_per_tx_datoshi: 100,
+            max_spend_per_tx_datoshi: 50,
+            max_spend_per_window_datoshi: 50,
+            window_ms: 1_000,
+            allowed_contracts: BTreeSet::from([target]),
+            require_simulation_ticket: false,
+            approver_pubkey: Some(approver.compressed_public_key()),
+        });
+        let exp = 5_000;
+        let challenge =
+            build_approval_challenge("s-no-ticket", &target, 10, 500, None, Some(&signer_a), exp);
+        let sig: [u8; 64] = approver.sign(&challenge).unwrap().try_into().unwrap();
+        let approval = PasskeyApproval {
+            signature: sig,
+            expires_at_ms: exp,
+        };
+        assert!(matches!(
+            vault.evaluate(&VaultRequest {
+                session_id: "s-no-ticket".to_string(),
+                script_hash: target,
+                fee_datoshi: 10,
+                spend_datoshi: 500,
+                simulation_ticket: None,
+                signers_digest: Some(signer_b),
+                now_ms: 1_000,
+                human_approval: Some(approval.clone()),
+            }),
+            VaultDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            vault.evaluate(&VaultRequest {
+                session_id: "s-no-ticket".to_string(),
+                script_hash: target,
+                fee_datoshi: 10,
+                spend_datoshi: 500,
+                simulation_ticket: None,
+                signers_digest: None,
+                now_ms: 1_000,
+                human_approval: Some(approval.clone()),
+            }),
+            VaultDecision::Denied { .. }
+        ));
+        assert_eq!(
+            vault.evaluate(&VaultRequest {
+                session_id: "s-no-ticket".to_string(),
+                script_hash: target,
+                fee_datoshi: 10,
+                spend_datoshi: 500,
+                simulation_ticket: None,
+                signers_digest: Some(signer_a),
+                now_ms: 1_000,
+                human_approval: Some(approval),
+            }),
+            VaultDecision::Approved
+        );
     }
 }
