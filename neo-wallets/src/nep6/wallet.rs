@@ -386,6 +386,13 @@ impl Nep6Wallet {
                 account
                     .inner
                     .set_contract(existing.inner.contract().cloned());
+                account.parameter_names = existing.parameter_names.clone();
+                account.deployed = existing.deployed;
+            } else if existing.inner.contract().is_some() {
+                if account.parameter_names.is_none() {
+                    account.parameter_names = existing.parameter_names.clone();
+                }
+                account.deployed = account.deployed || existing.deployed;
             }
         }
         if let Some(old) = accounts.insert(hash, account.clone()) {
@@ -423,6 +430,9 @@ impl Nep6Wallet {
             nep2_key,
         );
         inner.set_scrypt_parameters(self.scrypt);
-        Ok(Nep6Account::new(inner, None))
+        let mut account = Nep6Account::new(inner, None);
+        account.parameter_names = Some(vec!["signature".to_string()]);
+        account.deployed = false;
+        Ok(account)
     }
 }

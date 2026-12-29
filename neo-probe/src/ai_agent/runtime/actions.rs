@@ -252,49 +252,59 @@ impl AiAgentRuntime {
         if request.action != OperationalAction::QuarantineTransaction {
             return Ok(());
         }
-        let record = records
-            .iter()
-            .find(|record| record.kind == EvidenceKind::ProbeRuleFinding)
-            .ok_or(OperationalDecision::MissingProbeRuleFinding)?;
-        if record.authority != EvidenceAuthority::DeterministicRule
-            || record.source != EvidenceSource::DeterministicDetector
-            || record.rule_version != PROBE_DETERMINISTIC_RULE_VERSION
-        {
-            return Err(OperationalDecision::EvidenceRuleMismatch);
-        }
-        let fields = record.item.fields();
-        let context_hash = fields
-            .get("context_hash")
-            .and_then(Value::as_str)
-            .ok_or(OperationalDecision::InvalidEvidence)?;
-        let snapshot_height = fields
-            .get("snapshot_height")
-            .and_then(Value::as_u64)
-            .and_then(|height| u32::try_from(height).ok())
-            .ok_or(OperationalDecision::InvalidEvidence)?;
-        let snapshot_root = fields
-            .get("snapshot_root")
-            .and_then(Value::as_str)
-            .ok_or(OperationalDecision::InvalidEvidence)?;
-        if !valid_hash(context_hash)
-            || snapshot_height != record.observed_height
-            || snapshot_height != record.tip_height
-            || record.tip_hash.as_deref() != Some(snapshot_root)
-        {
-            return Err(OperationalDecision::InvalidEvidence);
-        }
+        let target = request
+            .target
+            .as_deref()
+            .filter(|target| !target.is_empty())
+            .ok_or(OperationalDecision::MissingTarget)?;
         let current_height = self.inner.host.chain.current_block_index();
-        if current_height != snapshot_height
-            || self
-                .inner
-                .host
-                .chain
-                .block_hash_at(current_height)
-                .is_none_or(|hash| hash.canonical != snapshot_root)
-        {
-            return Err(OperationalDecision::StaleEvidence);
+        let current_hash = self.inner.host.chain.block_hash_at(current_height);
+        let mut last_err = OperationalDecision::MissingProbeRuleFinding;
+        for record in records.iter().filter(|record| {
+            record.kind == EvidenceKind::ProbeRuleFinding
+                && record.transaction_hash.as_deref() == Some(target)
+                && record.item.fields().get("finding").and_then(Value::as_str)
+                    == Some("transaction_isolation_candidate")
+        }) {
+            if record.authority != EvidenceAuthority::DeterministicRule
+                || record.source != EvidenceSource::DeterministicDetector
+                || record.rule_version != PROBE_DETERMINISTIC_RULE_VERSION
+            {
+                last_err = OperationalDecision::EvidenceRuleMismatch;
+                continue;
+            }
+            let fields = record.item.fields();
+            let (Some(context_hash), Some(snapshot_height), Some(snapshot_root)) = (
+                fields.get("context_hash").and_then(Value::as_str),
+                fields
+                    .get("snapshot_height")
+                    .and_then(Value::as_u64)
+                    .and_then(|height| u32::try_from(height).ok()),
+                fields.get("snapshot_root").and_then(Value::as_str),
+            ) else {
+                last_err = OperationalDecision::InvalidEvidence;
+                continue;
+            };
+            if !valid_hash(context_hash)
+                || !valid_hash(snapshot_root)
+                || snapshot_height != record.observed_height
+                || snapshot_height != record.tip_height
+                || record.tip_hash.as_deref() != Some(snapshot_root)
+            {
+                last_err = OperationalDecision::InvalidEvidence;
+                continue;
+            }
+            if current_height != snapshot_height
+                || current_hash
+                    .as_ref()
+                    .is_none_or(|hash| hash.canonical != snapshot_root)
+            {
+                last_err = OperationalDecision::StaleEvidence;
+                continue;
+            }
+            return Ok(());
         }
-        Ok(())
+        Err(last_err)
     }
 
     fn authorize_evidence(
@@ -460,4 +470,101 @@ fn action_now(store: &DurableActionStore, operation_id: &OperationId) -> u64 {
         .flatten()
         .map_or(0, |record| record.updated_at_unix_ms);
     unix_time_ms().max(prev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_agent::runtime::test_support::{enabled_section, host, runtime};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    struct HexChain;
+
+    #[async_trait]
+    impl ChainHost for HexChain {
+        fn current_block_index(&self) -> u32 {
+            2
+        }
+        fn block_hash_at(&self, height: u32) -> Option<ChainBlockHash> {
+            let byte = if height == 2 { "aa" } else { "bb" };
+            Some(ChainBlockHash {
+                display: byte.repeat(32),
+                canonical: byte.repeat(32),
+            })
+        }
+        async fn peer_observation(&self) -> Option<PeerObservation> {
+            None
+        }
+        fn unsigned_transaction(&self, _: &str, _: u32) -> Option<UnsignedTransaction> {
+            None
+        }
+    }
+
+    fn finding(id: &str, tx: &str, height: u32, root: &str) -> EvidenceRecord {
+        let item = EvidenceItem::new(
+            id,
+            EvidenceKind::ProbeRuleFinding,
+            EvidenceSource::DeterministicDetector,
+            height,
+            BTreeMap::from([
+                ("transaction_hash".to_owned(), json!(tx)),
+                (
+                    "finding".to_owned(),
+                    json!("transaction_isolation_candidate"),
+                ),
+                ("context_hash".to_owned(), json!("cc".repeat(32))),
+                ("snapshot_height".to_owned(), json!(height)),
+                ("snapshot_root".to_owned(), json!(root)),
+                (
+                    "rule_version".to_owned(),
+                    json!(PROBE_DETERMINISTIC_RULE_VERSION),
+                ),
+            ]),
+        )
+        .unwrap();
+        EvidenceRecord::new_with_context(
+            item,
+            EvidenceAuthority::DeterministicRule,
+            u64::from(height),
+            Some(tx.to_owned()),
+            height,
+            Some(root.to_owned()),
+            PROBE_DETERMINISTIC_RULE_VERSION,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn revalidate_matches_target_finding() {
+        let mut h = host(2, None);
+        h.chain = Arc::new(HexChain);
+        let rt = runtime(&enabled_section(), h);
+        let tx_target = "11".repeat(32);
+        let tx_other = "22".repeat(32);
+        let h2 = "aa".repeat(32);
+        let h1 = "bb".repeat(32);
+        let req = OperationalActionRequest {
+            action: OperationalAction::QuarantineTransaction,
+            target: Some(tx_target.clone()),
+            evidence: Vec::new(),
+            model_recommended: false,
+        };
+
+        // [fresh_other, stale_target] must reject as StaleEvidence.
+        let fresh_other = finding("fresh-other", &tx_other, 2, &h2);
+        let stale_target = finding("stale-target", &tx_target, 1, &h1);
+        assert_eq!(
+            rt.revalidate_action_context(&req, &[fresh_other, stale_target]),
+            Err(OperationalDecision::StaleEvidence)
+        );
+
+        // [stale_other, fresh_target] must succeed.
+        let stale_other = finding("stale-other", &tx_other, 1, &h1);
+        let fresh_target = finding("fresh-target", &tx_target, 2, &h2);
+        assert_eq!(
+            rt.revalidate_action_context(&req, &[stale_other, fresh_target]),
+            Ok(())
+        );
+    }
 }

@@ -465,37 +465,61 @@ impl Synchronizer {
             self.neo_cli.block_evidence(point.height),
             self.neo_go.block_evidence(point.height)
         );
+        let mut cap_error = None;
         let cli = match cli_res {
-            Ok(ev) => ev,
+            Ok(ev) => Some(ev),
             Err(error) if is_transport_error(&error) => {
                 self.unavailable(NodeKind::NeoCli, &error);
-                return Ok(());
+                None
             }
             Err(error) => {
-                self.fail(
-                    ValidationPhase::CapabilityError,
-                    point.height,
-                    "tip_evidence_unavailable",
-                    format!("neo_cli evidence fetch failed: {error}"),
-                )?;
-                unreachable!()
+                cap_error = Some(format!("neo_cli evidence fetch failed: {error}"));
+                None
             }
         };
         let go = match go_res {
-            Ok(ev) => ev,
+            Ok(ev) => Some(ev),
             Err(error) if is_transport_error(&error) => {
                 self.unavailable(NodeKind::NeoGo, &error);
-                return Ok(());
+                None
             }
             Err(error) => {
-                self.fail(
-                    ValidationPhase::CapabilityError,
-                    point.height,
-                    "tip_evidence_unavailable",
-                    format!("neo_go evidence fetch failed: {error}"),
-                )?;
-                unreachable!()
+                cap_error.get_or_insert_with(|| format!("neo_go evidence fetch failed: {error}"));
+                None
             }
+        };
+        if let Some(detail) = cap_error {
+            self.fail(
+                ValidationPhase::CapabilityError,
+                point.height,
+                "tip_evidence_unavailable",
+                detail,
+            )?;
+            unreachable!()
+        }
+        for (label, ev) in [("neo_cli", cli.as_ref()), ("neo_go", go.as_ref())] {
+            let Some(ev) = ev else {
+                continue;
+            };
+            if ev.block_hash != point.block_hash {
+                self.fail(
+                    ValidationPhase::Mismatch,
+                    point.height,
+                    "tip_block_mismatch",
+                    format!("{label} caught-up block hash differs from verified checkpoint"),
+                )?;
+            }
+            if ev.state_root != point.state_root {
+                self.fail(
+                    ValidationPhase::Mismatch,
+                    point.height,
+                    "tip_state_root_mismatch",
+                    format!("{label} caught-up state root differs from verified checkpoint"),
+                )?;
+            }
+        }
+        let (Some(cli), Some(go)) = (cli, go) else {
+            return Ok(());
         };
         if let Err(err) = compare_remote(point.height, &cli, &go) {
             self.fail(
@@ -503,22 +527,6 @@ impl Synchronizer {
                 point.height,
                 "tip_remote_mismatch",
                 err.to_string(),
-            )?;
-        }
-        if cli.block_hash != point.block_hash {
-            self.fail(
-                ValidationPhase::Mismatch,
-                point.height,
-                "tip_block_mismatch",
-                "caught-up block hash differs from both upstreams",
-            )?;
-        }
-        if cli.state_root != point.state_root {
-            self.fail(
-                ValidationPhase::Mismatch,
-                point.height,
-                "tip_state_root_mismatch",
-                "caught-up state root differs from both upstreams",
             )?;
         }
         let current = self.gates.status();
@@ -746,5 +754,122 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(executed.load(Ordering::SeqCst), 1);
+    }
+
+    struct StubUpstream {
+        kind: NodeKind,
+        outcome: Result<BlockEvidence, String>,
+    }
+
+    #[async_trait]
+    impl NodeRpc for StubUpstream {
+        fn kind(&self) -> NodeKind {
+            self.kind
+        }
+        async fn protocol_identity(&self) -> Result<serde_json::Value> {
+            Ok(json!({}))
+        }
+        async fn block_count(&self) -> Result<u32> {
+            Ok(2)
+        }
+        async fn block_evidence(&self, _height: u32) -> Result<BlockEvidence> {
+            match &self.outcome {
+                Ok(ev) => Ok(BlockEvidence {
+                    raw_block: ev.raw_block.clone(),
+                    block_hash: ev.block_hash,
+                    state_root: ev.state_root,
+                    executions: ev.executions.clone(),
+                }),
+                Err(msg) => Err(anyhow::anyhow!("{msg}")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn caught_up_checks_surviving_upstream() {
+        let mut block = Block::new();
+        block.header.set_index(1);
+        let mut writer = BinaryWriter::new();
+        block.serialize(&mut writer).unwrap();
+        let good = BlockEvidence {
+            raw_block: writer.into_bytes(),
+            block_hash: block.hash(),
+            state_root: UInt256::from([0x11; 32]),
+            executions: Vec::new(),
+        };
+        let bad_root = BlockEvidence {
+            raw_block: good.raw_block.clone(),
+            block_hash: good.block_hash,
+            state_root: UInt256::from([0x22; 32]),
+            executions: Vec::new(),
+        };
+        let bad_hash = BlockEvidence {
+            raw_block: good.raw_block.clone(),
+            block_hash: UInt256::from([0x33; 32]),
+            state_root: good.state_root,
+            executions: Vec::new(),
+        };
+        let point = VerifiedPoint {
+            height: 1,
+            block_hash: good.block_hash,
+            state_root: good.state_root,
+        };
+        let make_sync = |cli_out, go_out| {
+            let dir = tempfile::tempdir().unwrap();
+            let gates = GateRegistry::default();
+            gates.mark_verified(point.clone()).unwrap();
+            let audit = AuditLog::open(&dir.path().join("audit.jsonl")).unwrap();
+            let sync = Synchronizer {
+                neo_cli: Arc::new(StubUpstream {
+                    kind: NodeKind::NeoCli,
+                    outcome: cli_out,
+                }),
+                neo_go: Arc::new(StubUpstream {
+                    kind: NodeKind::NeoGo,
+                    outcome: go_out,
+                }),
+                executor: Arc::new(BlockingExecutor {
+                    started: Arc::new(Notify::new()),
+                    release: Arc::new(Notify::new()),
+                    executed: Arc::new(AtomicU32::new(0)),
+                }),
+                gates,
+                audit,
+                settings: ProtocolSettings::default(),
+                poll_interval: Duration::from_millis(10),
+                max_catch_up_blocks: 5,
+                verified_epoch: AtomicU64::new(0),
+            };
+            (dir, sync)
+        };
+
+        // Case A1: neo_cli transport error + neo_go diverged state_root.
+        let (_d1, s1) = make_sync(
+            Err("HTTP request failed: timeout".to_string()),
+            Ok(BlockEvidence {
+                raw_block: bad_root.raw_block.clone(),
+                block_hash: bad_root.block_hash,
+                state_root: bad_root.state_root,
+                executions: Vec::new(),
+            }),
+        );
+        assert!(s1.verify_caught_up_checkpoint(point.clone()).await.is_err());
+        assert_eq!(s1.gates.status().phase, ValidationPhase::Mismatch);
+
+        // Case A2: neo_cli transport error + neo_go capability error.
+        let (_d2, s2) = make_sync(
+            Err("HTTP request failed: timeout".to_string()),
+            Err("method not found".to_string()),
+        );
+        assert!(s2.verify_caught_up_checkpoint(point.clone()).await.is_err());
+        assert_eq!(s2.gates.status().phase, ValidationPhase::CapabilityError);
+
+        // Case B: neo_go transport error + neo_cli diverged block_hash.
+        let (_d3, s3) = make_sync(
+            Ok(bad_hash),
+            Err("HTTP request failed: timeout".to_string()),
+        );
+        assert!(s3.verify_caught_up_checkpoint(point).await.is_err());
+        assert_eq!(s3.gates.status().phase, ValidationPhase::Mismatch);
     }
 }

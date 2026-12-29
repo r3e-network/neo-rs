@@ -14,6 +14,10 @@ pub struct Nep6Account {
     /// The `lock` flag of the wallet file: an account marked this way keeps its
     /// key locked even when the wallet is unlocked (NEP-6 `lock`).
     pub(super) lock: bool,
+    /// Original NEP-6 `contract.parameters[].name` entries preserved on round-trip.
+    pub(super) parameter_names: Option<Vec<String>>,
+    /// Original NEP-6 `contract.deployed` flag preserved on round-trip.
+    pub(super) deployed: bool,
 }
 
 impl Nep6Account {
@@ -24,6 +28,8 @@ impl Nep6Account {
             inner,
             extra,
             lock: false,
+            parameter_names: None,
+            deployed: false,
         }
     }
 

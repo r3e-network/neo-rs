@@ -358,8 +358,21 @@ impl StandardWalletAccount {
         };
         let version = self.protocol_settings.address_version;
         match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
-            Ok(key_pair) if self.key_matches_account(&key_pair) => Ok(Some(key_pair)),
-            Ok(_) | Err(_) => Ok(None),
+            Ok(key_pair) => {
+                let valid = match self.contract.as_ref() {
+                    None => key_pair.get_script_hash() == self.script_hash,
+                    Some(contract)
+                        if ContractHelper::is_signature_contract(&contract.script)
+                            || ContractHelper::parse_multi_sig_contract(&contract.script)
+                                .is_some() =>
+                    {
+                        self.key_matches_account(&key_pair)
+                    }
+                    Some(contract) => contract.script_hash() == self.script_hash,
+                };
+                if valid { Ok(Some(key_pair)) } else { Ok(None) }
+            }
+            Err(_) => Ok(None),
         }
     }
 

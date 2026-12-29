@@ -895,3 +895,92 @@ fn create_wallet_and_migrate_refuse_existing_target() {
     assert!(err.to_string().contains("already exists"), "got {err}");
     assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
 }
+
+#[test]
+fn custom_contract_keyed_account_unlocks_and_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("custom.json");
+    let path_str = path.to_str().unwrap();
+    let cfg = settings();
+
+    let wallet = Nep6WalletFactory
+        .create_wallet("custom", path_str, "pw", &cfg)
+        .unwrap();
+    let std_acc = wallet.create_account(&[0x11u8; 32]).unwrap();
+    let std_hash = std_acc.script_hash();
+
+    let kp = KeyPair::from_private_key(&[0x71u8; 32]).unwrap();
+    let contract = Contract::create(vec![ContractParameterType::Signature], vec![0x11, 0x40]);
+    let custom_hash = contract.script_hash();
+    wallet
+        .create_account_with_contract(contract, Some(kp))
+        .unwrap();
+    wallet.save().unwrap();
+
+    wallet.lock();
+    assert!(wallet.unlock("pw").unwrap());
+    assert!(wallet.sign(b"m1", &std_hash).is_ok());
+    assert!(wallet.sign(b"m2", &custom_hash).is_ok());
+    drop(wallet);
+
+    let reopened = Nep6Wallet::open(path_str, "pw", cfg).unwrap();
+    assert!(reopened.verify_password("pw").unwrap());
+    assert!(reopened.sign(b"m3", &std_hash).is_ok());
+    assert!(reopened.sign(b"m4", &custom_hash).is_ok());
+    assert!(reopened.change_password("pw", "pw2").unwrap());
+    reopened.lock();
+    assert!(reopened.unlock("pw2").unwrap());
+    assert!(reopened.sign(b"m5", &custom_hash).is_ok());
+}
+
+#[test]
+fn nep6_round_trip_preserves_deployed_and_parameter_names() {
+    let cfg = settings();
+    let key = KeyPair::from_private_key(&[0x42u8; 32]).unwrap();
+    let script = key.get_verification_script();
+    let address = Helper::to_address(&key.get_script_hash(), cfg.address_version);
+    let nep2 = key
+        .to_nep2_with_params(
+            "pw",
+            cfg.address_version,
+            &ScryptParameters {
+                n: 16384,
+                r: 8,
+                p: 8,
+            },
+        )
+        .unwrap();
+    let json = serde_json::json!({
+        "name": "meta",
+        "version": "1.0",
+        "scrypt": { "n": 16384, "r": 8, "p": 8 },
+        "accounts": [{
+            "address": address,
+            "isDefault": true,
+            "lock": false,
+            "key": nep2,
+            "contract": {
+                "script": Base64::encode(&script),
+                "parameters": [{ "name": "ownerSig", "type": "Signature" }],
+                "deployed": true
+            }
+        }]
+    })
+    .to_string();
+
+    let wallet = Nep6Wallet::from_json(&json, Arc::clone(&cfg)).unwrap();
+    let saved = wallet.to_json("").unwrap();
+    let doc: Nep6WalletFile = serde_json::from_str(&saved).unwrap();
+    let contract = doc.accounts[0].contract.as_ref().unwrap();
+    assert!(contract.deployed);
+    assert_eq!(contract.parameters[0].name, "ownerSig");
+
+    // Adding a watch-only entry over the same script hash keeps contract metadata.
+    let _ = wallet
+        .create_account_watch_only(key.get_script_hash())
+        .unwrap();
+    let doc2: Nep6WalletFile = serde_json::from_str(&wallet.to_json("").unwrap()).unwrap();
+    let contract2 = doc2.accounts[0].contract.as_ref().unwrap();
+    assert!(contract2.deployed);
+    assert_eq!(contract2.parameters[0].name, "ownerSig");
+}

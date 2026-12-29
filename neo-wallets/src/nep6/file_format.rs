@@ -79,6 +79,18 @@ impl Nep6ContractFile {
     /// Converts a wallet contract into its NEP-6 form (not deployed).
     #[must_use]
     pub fn from_contract(contract: &Contract) -> Self {
+        Self::from_contract_with_metadata(contract, None, false)
+    }
+
+    /// Converts a wallet contract into its NEP-6 form, preserving parameter names
+    /// (when lengths match) and the `deployed` flag.
+    #[must_use]
+    pub fn from_contract_with_metadata(
+        contract: &Contract,
+        parameter_names: Option<&[String]>,
+        deployed: bool,
+    ) -> Self {
+        let names = parameter_names.filter(|n| n.len() == contract.parameter_list.len());
         Nep6ContractFile {
             script: Base64::encode(&contract.script),
             parameters: contract
@@ -86,11 +98,11 @@ impl Nep6ContractFile {
                 .iter()
                 .enumerate()
                 .map(|(i, param_type)| Nep6ContractParameterFile {
-                    name: format!("parameter{i}"),
+                    name: names.map_or_else(|| format!("parameter{i}"), |list| list[i].clone()),
                     param_type: parameter_type_name(*param_type).to_string(),
                 })
                 .collect(),
-            deployed: false,
+            deployed,
         }
     }
 
@@ -171,7 +183,7 @@ pub(super) fn build_account(
 ) -> WalletResult<Nep6Account> {
     let version = settings.address_version;
     let script_hash = Helper::to_script_hash(&file.address, version).map_err(WalletError::Other)?;
-    let contract = match &file.contract {
+    let (contract, parameter_names, deployed) = match &file.contract {
         Some(c) => {
             let parsed = c.to_contract()?;
             if parsed.script_hash() != script_hash {
@@ -180,9 +192,10 @@ pub(super) fn build_account(
                     file.address
                 )));
             }
-            Some(parsed)
+            let names = c.parameters.iter().map(|p| p.name.clone()).collect();
+            (Some(parsed), Some(names), c.deployed)
         }
-        None => None,
+        None => (None, None, false),
     };
 
     let mut inner = match &file.key {
@@ -200,6 +213,8 @@ pub(super) fn build_account(
         inner,
         extra: file.extra.clone(),
         lock: file.lock,
+        parameter_names,
+        deployed,
     })
 }
 
@@ -254,7 +269,13 @@ pub(super) fn account_to_file(
     password: Option<&str>,
 ) -> WalletResult<Nep6AccountFile> {
     let inner = &account.inner;
-    let contract_file = inner.contract().map(Nep6ContractFile::from_contract);
+    let contract_file = inner.contract().map(|contract| {
+        Nep6ContractFile::from_contract_with_metadata(
+            contract,
+            account.parameter_names.as_deref(),
+            account.deployed,
+        )
+    });
     Ok(Nep6AccountFile {
         address: Helper::to_address(&inner.script_hash(), version),
         label: inner.label().map(str::to_string),

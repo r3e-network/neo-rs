@@ -115,7 +115,7 @@ class BlockFixture(unittest.TestCase):
             with patch.object(block_downloader, "MAX_FIXTURE_BYTES", 32), self.assertRaises(ValueError):
                 self.download(path)
             reply = BytesIO(b'{"jsonrpc":"2.0","id":1,"error":{"code":-1}}')
-            with patch.object(block_downloader, "urlopen", return_value=reply), self.assertRaises(ValueError):
+            with patch.object(block_downloader._OPENER, "open", return_value=reply), self.assertRaises(ValueError):
                 block_downloader.BlockDownloader("http://127.0.0.1:10332").download_blocks(0, 1, path)
             self.assertEqual(list(path.parent.iterdir()), [])
 
