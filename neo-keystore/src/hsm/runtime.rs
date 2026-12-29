@@ -65,7 +65,7 @@ impl Drop for HsmWorkerPermit {
     }
 }
 
-#[cfg(all(test, any(feature = "hsm-ledger", feature = "hsm-pkcs11")))]
+#[cfg(any(feature = "hsm-ledger", all(test, feature = "hsm-pkcs11")))]
 pub(crate) async fn spawn_hardware_blocking<T, F>(op: F) -> crate::hsm::HsmResult<T>
 where
     T: Send + 'static,
@@ -88,7 +88,7 @@ where
     })?
 }
 
-#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+#[cfg(any(feature = "hsm-pkcs11", all(test, feature = "hsm-ledger")))]
 pub(crate) async fn spawn_hardware_blocking_with_timeout<T, F>(
     timeout: std::time::Duration,
     op: F,

@@ -2479,3 +2479,55 @@ fn concurrent_reader_sees_demoted_singleton() {
         r.join().unwrap();
     }
 }
+
+#[test]
+fn concurrent_reader_sees_child_raw_key_across_commit() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Arc::new(MemoryStore::new());
+    let parent = StoreCache::new_from_snapshot(store.snapshot());
+    let child = Arc::new(parent.data_cache_arc().clone_cache_from_arc());
+    let k = StorageKey::create(i32::MIN, 0x05);
+    let raw_k = k.to_array();
+    child
+        .stage_bulk_raw_singleton_write(raw_k.clone(), b"v0".to_vec())
+        .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let ch = Arc::clone(&child);
+        let k_r = k.clone();
+        let raw_r = raw_k.clone();
+        let done_r = Arc::clone(&done);
+        readers.push(std::thread::spawn(move || {
+            while !done_r.load(Ordering::Relaxed) {
+                assert!(
+                    ch.get(&k_r).is_some(),
+                    "child.get missed raw key during commit"
+                );
+                assert!(
+                    ch.has_state_root_prefix_staged(0x05),
+                    "has_state_root_prefix_staged missed prefix during commit"
+                );
+                assert!(
+                    ch.contains_state_root_key_cached(0x05, &raw_r),
+                    "contains_state_root_key_cached missed key during commit"
+                );
+            }
+        }));
+    }
+
+    for i in 1..=200u32 {
+        child
+            .stage_bulk_raw_singleton_write(raw_k.clone(), i.to_le_bytes().to_vec())
+            .unwrap();
+        child.commit();
+    }
+    done.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+}

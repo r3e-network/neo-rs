@@ -1200,6 +1200,7 @@ impl PersistenceDataCache {
             crate::persistence::data_cache::trackable::FastStorageHashBuilder,
         >,
                                  mirrors_out: &mut u64,
+                                 dict_prefix_mask: &mut u64,
                                  raw_k: &[u8],
                                  raw_v: &[u8]| {
             let sk = StorageKey::from_bytes(raw_k);
@@ -1207,6 +1208,9 @@ impl PersistenceDataCache {
                 cache.invalidate(&sk);
             }
             *mirrors_out |= Self::overlay_mirror_bit(sk.id);
+            if sk.id == i32::MIN {
+                *dict_prefix_mask |= Self::storage_key_raw_prefix_bit(&sk);
+            }
             let item = StorageItem::from_slice(raw_v);
             if let Some(cell) = live_cells.get(&sk) {
                 *cell.write() = item.clone();
@@ -1230,16 +1234,45 @@ impl PersistenceDataCache {
                     owned_raw_writes,
                     singleton_raw_writes,
                     raw_write_index,
-                    ..
+                    state_root_dict_prefix_mask,
                 } = &mut *state;
                 for (raw_k, raw_v) in bulk_raw_writes.iter() {
-                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
+                    migrate_raw_entry(
+                        dictionary,
+                        live_cells,
+                        &mut migrated_mirrors,
+                        state_root_dict_prefix_mask,
+                        raw_k,
+                        raw_v,
+                    );
                 }
                 for (raw_k, raw_v) in owned_raw_writes.iter() {
-                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
+                    migrate_raw_entry(
+                        dictionary,
+                        live_cells,
+                        &mut migrated_mirrors,
+                        state_root_dict_prefix_mask,
+                        raw_k,
+                        raw_v,
+                    );
                 }
                 for (raw_k, raw_v) in singleton_raw_writes.iter() {
-                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
+                    migrate_raw_entry(
+                        dictionary,
+                        live_cells,
+                        &mut migrated_mirrors,
+                        state_root_dict_prefix_mask,
+                        raw_k,
+                        raw_v,
+                    );
+                }
+                self.shared
+                    .dictionary_non_empty
+                    .store(!dictionary.is_empty(), Ordering::Release);
+                if migrated_mirrors != 0 {
+                    self.shared
+                        .overlay_mirrors_mask
+                        .fetch_or(migrated_mirrors, Ordering::Release);
                 }
                 let mask = self.shared.bulk_raw_prefix_mask.swap(0, Ordering::AcqRel);
                 let singleton_mask = self
@@ -1301,16 +1334,45 @@ impl PersistenceDataCache {
                     owned_raw_writes,
                     singleton_raw_writes,
                     raw_write_index,
-                    ..
+                    state_root_dict_prefix_mask,
                 } = &mut *state;
                 for (raw_k, raw_v) in bulk_raw_writes.iter() {
-                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
+                    migrate_raw_entry(
+                        dictionary,
+                        live_cells,
+                        &mut migrated_mirrors,
+                        state_root_dict_prefix_mask,
+                        raw_k,
+                        raw_v,
+                    );
                 }
                 for (raw_k, raw_v) in owned_raw_writes.iter() {
-                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
+                    migrate_raw_entry(
+                        dictionary,
+                        live_cells,
+                        &mut migrated_mirrors,
+                        state_root_dict_prefix_mask,
+                        raw_k,
+                        raw_v,
+                    );
                 }
                 for (raw_k, raw_v) in singleton_raw_writes.iter() {
-                    migrate_raw_entry(dictionary, live_cells, &mut migrated_mirrors, raw_k, raw_v);
+                    migrate_raw_entry(
+                        dictionary,
+                        live_cells,
+                        &mut migrated_mirrors,
+                        state_root_dict_prefix_mask,
+                        raw_k,
+                        raw_v,
+                    );
+                }
+                self.shared
+                    .dictionary_non_empty
+                    .store(!dictionary.is_empty(), Ordering::Release);
+                if migrated_mirrors != 0 {
+                    self.shared
+                        .overlay_mirrors_mask
+                        .fetch_or(migrated_mirrors, Ordering::Release);
                 }
                 self.shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
                 self.shared
@@ -1366,13 +1428,34 @@ impl PersistenceDataCache {
         // Migrate raw write arenas into dictionary mirrors before clearing so
         // snapshot-backed caches keep read-your-writes consistency post-commit.
         for (raw_k, raw_v) in bulk_raw_writes.iter() {
-            migrate_raw_entry(dictionary, live_cells, &mut mirrors, raw_k, raw_v);
+            migrate_raw_entry(
+                dictionary,
+                live_cells,
+                &mut mirrors,
+                state_root_dict_prefix_mask,
+                raw_k,
+                raw_v,
+            );
         }
         for (raw_k, raw_v) in owned_raw_writes.drain(..) {
-            migrate_raw_entry(dictionary, live_cells, &mut mirrors, &raw_k, &raw_v);
+            migrate_raw_entry(
+                dictionary,
+                live_cells,
+                &mut mirrors,
+                state_root_dict_prefix_mask,
+                &raw_k,
+                &raw_v,
+            );
         }
         for (raw_k, raw_v) in singleton_raw_writes.drain(..) {
-            migrate_raw_entry(dictionary, live_cells, &mut mirrors, &raw_k, &raw_v);
+            migrate_raw_entry(
+                dictionary,
+                live_cells,
+                &mut mirrors,
+                state_root_dict_prefix_mask,
+                &raw_k,
+                &raw_v,
+            );
         }
         bulk_raw_writes.clear();
         raw_write_index.get_mut().clear();

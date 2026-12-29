@@ -1054,7 +1054,6 @@ impl PersistenceDataCache {
     #[must_use]
     pub fn contains_state_root_key_cached(&self, prefix: u8, raw_key: &[u8]) -> bool {
         let prefix_bit = 1u64 << (prefix & 63);
-        let dict_non_empty = self.shared.dictionary_non_empty.load(Ordering::Acquire);
         let singleton_maybe = (self
             .shared
             .singleton_raw_prefix_mask
@@ -1063,6 +1062,9 @@ impl PersistenceDataCache {
             != 0;
         let bulk_maybe =
             (self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0;
+        // Load dictionary_non_empty AFTER the raw masks (reversing commit_writable's
+        // Release order) so an entry migrating from raw buffers to dictionary is never missed.
+        let dict_non_empty = self.shared.dictionary_non_empty.load(Ordering::Acquire);
         if !dict_non_empty && !singleton_maybe && !bulk_maybe {
             return false;
         }
