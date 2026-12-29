@@ -138,12 +138,23 @@ pub fn parse_strict_bytes(
     Ok(value)
 }
 
-/// Strips JSON line (`//`) and block (`/* */`) comments outside quoted strings.
-fn strip_json_comments(bytes: &[u8]) -> Result<Cow<'_, [u8]>, JsonError> {
+/// Strips JSON line (`//`) and block (`/* */`) comments outside quoted strings,
+/// rejecting comments between an object property name and `:` to match .NET 10
+/// `Utf8JsonReader` with `CommentHandling = JsonCommentHandling.Skip`.
+pub fn strip_json_comments(bytes: &[u8]) -> Result<Cow<'_, [u8]>, JsonError> {
     if !bytes.contains(&b'/') {
         return Ok(Cow::Borrowed(bytes));
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ContainerState {
+        Array,
+        ObjectExpectKeyOrEnd,
+        ObjectExpectColon,
+        ObjectExpectValue,
+        ObjectExpectCommaOrEnd,
+    }
     let mut out = Vec::with_capacity(bytes.len());
+    let mut stack: Vec<ContainerState> = Vec::new();
     let mut i = 0;
     let mut in_string = false;
     let mut escaped = false;
@@ -157,6 +168,17 @@ fn strip_json_comments(bytes: &[u8]) -> Result<Cow<'_, [u8]>, JsonError> {
                 escaped = true;
             } else if b == b'"' {
                 in_string = false;
+                if let Some(top) = stack.last_mut() {
+                    match top {
+                        ContainerState::ObjectExpectKeyOrEnd => {
+                            *top = ContainerState::ObjectExpectColon;
+                        }
+                        ContainerState::ObjectExpectValue => {
+                            *top = ContainerState::ObjectExpectCommaOrEnd;
+                        }
+                        _ => {}
+                    }
+                }
             }
             i += 1;
             continue;
@@ -167,7 +189,12 @@ fn strip_json_comments(bytes: &[u8]) -> Result<Cow<'_, [u8]>, JsonError> {
             i += 1;
             continue;
         }
-        if b == b'/' && i + 1 < bytes.len() {
+        if b == b'/' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*') {
+            if stack.last() == Some(&ContainerState::ObjectExpectColon) {
+                return Err(JsonError::Format(
+                    "'/' is invalid after a property name. Expected a ':'.".to_string(),
+                ));
+            }
             if bytes[i + 1] == b'/' {
                 i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
@@ -185,24 +212,65 @@ fn strip_json_comments(bytes: &[u8]) -> Result<Cow<'_, [u8]>, JsonError> {
                 out.push(b' ');
                 continue;
             }
-            if bytes[i + 1] == b'*' {
-                i += 2;
-                let mut closed = false;
-                while i + 1 < bytes.len() {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
                 }
-                if !closed {
-                    return Err(JsonError::Format(
-                        "Unterminated block comment in JSON".to_string(),
-                    ));
+                i += 1;
+            }
+            if !closed {
+                return Err(JsonError::Format(
+                    "Unterminated block comment in JSON".to_string(),
+                ));
+            }
+            out.push(b' ');
+            continue;
+        }
+        match b {
+            b'{' => {
+                if let Some(top) = stack.last_mut()
+                    && *top == ContainerState::ObjectExpectValue
+                {
+                    *top = ContainerState::ObjectExpectCommaOrEnd;
                 }
-                out.push(b' ');
-                continue;
+                stack.push(ContainerState::ObjectExpectKeyOrEnd);
+            }
+            b'[' => {
+                if let Some(top) = stack.last_mut()
+                    && *top == ContainerState::ObjectExpectValue
+                {
+                    *top = ContainerState::ObjectExpectCommaOrEnd;
+                }
+                stack.push(ContainerState::Array);
+            }
+            b'}' | b']' => {
+                let _ = stack.pop();
+            }
+            b':' => {
+                if let Some(top) = stack.last_mut()
+                    && *top == ContainerState::ObjectExpectColon
+                {
+                    *top = ContainerState::ObjectExpectValue;
+                }
+            }
+            b',' => {
+                if let Some(top) = stack.last_mut()
+                    && *top == ContainerState::ObjectExpectCommaOrEnd
+                {
+                    *top = ContainerState::ObjectExpectKeyOrEnd;
+                }
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            _ => {
+                if let Some(top) = stack.last_mut()
+                    && *top == ContainerState::ObjectExpectValue
+                {
+                    *top = ContainerState::ObjectExpectCommaOrEnd;
+                }
             }
         }
         out.push(b);
@@ -875,5 +943,33 @@ mod tests {
         assert!(parse_strict_bytes(b"1//\xe2\x80\xa9", 16, ParseLimits::default()).is_err());
         assert!(parse_strict_bytes(b"/*\xe2\x80\xa8*/1", 16, ParseLimits::default()).is_ok());
         assert!(parse_strict_bytes(b"/*\xe2\x80\xa9*/1", 16, ParseLimits::default()).is_ok());
+    }
+
+    #[test]
+    fn rejects_comments_before_colon_allows_other_positions() {
+        for bad in [
+            r#"{"a"/*c*/:1}"#,
+            "{\"a\"//c\n:1}",
+            r#"[{"a" /*c*/ : 1}]"#,
+            r#"{"a":{"b"/*c*/:1}}"#,
+            r#"{"a":1,"b"/*c*/:2}"#,
+        ] {
+            assert!(parse_strict_str(bad, 64).is_err(), "should reject {bad}");
+        }
+        for ok in [
+            r#"{/*c*/"a":1}"#,
+            r#"{/*c*/}"#,
+            r#"{"a":/*c*/1}"#,
+            r#"{"a":1/*c*/}"#,
+            r#"{"a":"x"/*c*/,"b":2}"#,
+            r#"{"a":1,/*c*/"b":2}"#,
+            r#"{"a":/*c*/{"b":1}/*c*/,"c":2}"#,
+            r#"["a"/*c*/]"#,
+            r#"[/*c*/1/*c*/,/*c*/2/*c*/]"#,
+            r#"/*c*/{"a":1}/*c*/"#,
+            r#"{"a":1}//eof"#,
+        ] {
+            assert!(parse_strict_str(ok, 64).is_ok(), "should allow {ok}");
+        }
     }
 }

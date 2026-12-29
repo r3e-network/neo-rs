@@ -193,6 +193,32 @@ fn deserialize_from_json_allows_depth_10_primitive_rejects_depth_11() {
 }
 
 #[test]
+fn json_deserialize_rejects_comments_between_key_and_colon() {
+    for bad in [
+        br#"{"a"/*c*/:1}"#.as_slice(),
+        b"{\"a\"//c\n:1}".as_slice(),
+        br#"[{"a" /*c*/ : 1}]"#.as_slice(),
+    ] {
+        assert!(
+            JsonSerializer::deserialize_with_max_items_for_hardfork(bad, 10, 2048, true).is_err(),
+            "should reject {}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    for ok in [
+        br#"{/*c*/"a":1}"#.as_slice(),
+        br#"{"a":/*c*/1}"#.as_slice(),
+        br#"{"a":"x"/*c*/,"b":2}"#.as_slice(),
+    ] {
+        assert!(
+            JsonSerializer::deserialize_with_max_items_for_hardfork(ok, 10, 2048, true).is_ok(),
+            "should allow {}",
+            String::from_utf8_lossy(ok)
+        );
+    }
+}
+
+#[test]
 fn serialize_enforces_depth_1000_and_rejects_u2028_u2029_line_comments() {
     let mut nested = StackItem::from_int(1);
     for _ in 0..1000 {

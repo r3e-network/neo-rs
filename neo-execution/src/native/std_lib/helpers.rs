@@ -104,6 +104,22 @@ impl StdLib {
                 _ => None,
             }
         }
+        fn parse_u32_hex_block(block: &[u8]) -> Result<u32> {
+            let mut end = block.len();
+            while end > 0 && block[end - 1] == b'\0' {
+                end -= 1;
+            }
+            let digits = &block[..end];
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
+                return Err(Error::native_contract(
+                    "Invalid hex number format".to_string(),
+                ));
+            }
+            let digits_str = std::str::from_utf8(digits)
+                .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))?;
+            u32::from_str_radix(digits_str, 16)
+                .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))
+        }
         let bytes = input.as_bytes();
         let Some(&first) = bytes.first() else {
             return Err(Error::native_contract(
@@ -116,40 +132,31 @@ impl StdLib {
             ));
         };
         let is_neg = first_val >= 8;
-        // Match .NET 10 TryParseBigIntegerHexOrBinaryNumberStyle: trim leading
-        // sign-extension digits only while remaining length > 8.
-        let mut rem = bytes;
-        while rem.len() > 8
-            && if is_neg {
-                matches!(rem[0], b'f' | b'F')
-            } else {
-                rem[0] == b'0'
-            }
-        {
-            rem = &rem[1..];
+        let sign_bits: u32 = if is_neg { u32::MAX } else { 0 };
+        // Match .NET 10 TryParseBigIntegerHexOrBinaryNumberStyle: parse the
+        // unaligned prefix and leading sign-extension 8-char blocks with
+        // uint.TryParse (allowing block-trailing NULs), then parse remaining
+        // blocks strictly with no NULs.
+        let unaligned = bytes.len() % 8;
+        let mut pos = unaligned;
+        let mut first_block = if unaligned != 0 {
+            let v = parse_u32_hex_block(&bytes[..unaligned])?;
+            (sign_bits << (unaligned * 4)) | v
+        } else {
+            sign_bits
+        };
+        while pos < bytes.len() && first_block == sign_bits {
+            first_block = parse_u32_hex_block(&bytes[pos..pos + 8])?;
+            pos += 8;
         }
-        if rem.len() <= 8 {
-            let mut end = rem.len();
-            while end > 0 && rem[end - 1] == b'\0' {
-                end -= 1;
-            }
-            let digits = &rem[..end];
-            if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
-                return Err(Error::native_contract(
-                    "Invalid hex number format".to_string(),
-                ));
-            }
-            let digits_str = std::str::from_utf8(digits)
-                .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))?;
-            let val = u32::from_str_radix(digits_str, 16)
-                .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))?;
+        if pos == bytes.len() {
             if is_neg {
-                let modulus = BigInt::from(1) << (rem.len() * 4);
-                Ok(BigInt::from(val) - modulus)
+                Ok(BigInt::from(first_block) - (BigInt::from(1u8) << 32))
             } else {
-                Ok(BigInt::from(val))
+                Ok(BigInt::from(first_block))
             }
         } else {
+            let rem = &bytes[pos..];
             if !rem.iter().all(u8::is_ascii_hexdigit) {
                 return Err(Error::native_contract(
                     "Invalid hex number format".to_string(),
@@ -157,17 +164,20 @@ impl StdLib {
             }
             let rem_str = std::str::from_utf8(rem)
                 .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))?;
-            let unsigned = BigInt::from_str_radix(rem_str, 16)
+            let rem_val = BigInt::from_str_radix(rem_str, 16)
                 .map_err(|_| Error::native_contract("Invalid hex number format".to_string()))?;
-            let bits = rem
+            let rem_bits = rem
                 .len()
                 .checked_mul(4)
                 .ok_or_else(|| Error::native_contract("Hex value too large"))?;
+            let total_bits = rem_bits
+                .checked_add(32)
+                .ok_or_else(|| Error::native_contract("Hex value too large"))?;
+            let combined = (BigInt::from(first_block) << rem_bits) + rem_val;
             if is_neg {
-                let modulus = BigInt::from(1) << bits;
-                Ok(unsigned - modulus)
+                Ok(combined - (BigInt::from(1u8) << total_bits))
             } else {
-                Ok(unsigned)
+                Ok(combined)
             }
         }
     }

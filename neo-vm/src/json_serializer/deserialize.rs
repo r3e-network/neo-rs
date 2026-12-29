@@ -44,64 +44,9 @@ impl JsonSerializer {
     /// Strips JSON `//` and `/* */` comments outside string literals, matching
     /// C# `Utf8JsonReader` with `CommentHandling = JsonCommentHandling.Skip`.
     pub fn strip_json_comments(input: &[u8]) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(input.len());
-        let mut i = 0;
-        let mut in_string = false;
-        let mut escaped = false;
-        while i < input.len() {
-            let b = input[i];
-            if in_string {
-                out.push(b);
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'"' {
-                in_string = true;
-                out.push(b);
-                i += 1;
-            } else if b == b'/' && i + 1 < input.len() && input[i + 1] == b'/' {
-                i += 2;
-                while i < input.len() && input[i] != b'\n' && input[i] != b'\r' {
-                    if input[i] == 0xE2
-                        && i + 2 < input.len()
-                        && input[i + 1] == 0x80
-                        && matches!(input[i + 2], 0xA8 | 0xA9)
-                    {
-                        return Err(
-                            "Invalid line or paragraph separator in JSON comment".to_string()
-                        );
-                    }
-                    i += 1;
-                }
-                out.push(b' ');
-            } else if b == b'/' && i + 1 < input.len() && input[i + 1] == b'*' {
-                i += 2;
-                let mut closed = false;
-                while i + 1 < input.len() {
-                    if input[i] == b'*' && input[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return Err("Unterminated JSON block comment".to_string());
-                }
-                out.push(b' ');
-            } else {
-                out.push(b);
-                i += 1;
-            }
-        }
-        Ok(out)
+        neo_primitives::codec::json::strip_json_comments(input)
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|e| e.to_string())
     }
 
     fn bigint_from_json_f64(f: f64) -> Result<BigInt, String> {
