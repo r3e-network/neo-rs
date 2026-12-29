@@ -79,12 +79,16 @@ impl BanEntry {
 
 /// Upper bound on tracked banned IP entries (bounds memory under IPv6 `/64` churn).
 pub(super) const MAX_BAN_ENTRIES: usize = 16_384;
+/// Retention window for repeat-offender escalation durations after expiry (7 days).
+const ESCALATION_MEMORY_SECS: u64 = 7 * 86_400;
 
 /// Manages a list of banned peers with automatic expiration.
 #[derive(Debug, Clone, Default)]
 pub struct BanList {
     /// Banned IP addresses with their ban details.
     bans: HashMap<IpAddr, BanEntry>,
+    /// Prior expired ban `(duration, expires_at_unix)` retained for repeat-offender escalation.
+    prior_durations: HashMap<IpAddr, (Duration, u64)>,
 }
 
 impl BanList {
@@ -92,6 +96,7 @@ impl BanList {
     pub fn new() -> Self {
         Self {
             bans: HashMap::new(),
+            prior_durations: HashMap::new(),
         }
     }
 
@@ -103,15 +108,27 @@ impl BanList {
     /// already active never shortens it.
     pub fn ban(&mut self, ip: IpAddr, duration: Duration, reason: impl Into<String>) {
         let ip = ban_key_ip(ip);
+        let now = unix_secs();
         let duration = match self.bans.get(&ip) {
-            Some(previous) if previous.is_expired() => duration.max(
-                previous
-                    .duration
-                    .saturating_mul(2)
-                    .min(DEFAULT_BAN_DURATION),
-            ),
-            Some(previous) => previous.duration.max(duration),
-            None => duration,
+            Some(previous) if previous.is_expired() => {
+                self.prior_durations.remove(&ip);
+                duration.max(
+                    previous
+                        .duration
+                        .saturating_mul(2)
+                        .min(DEFAULT_BAN_DURATION),
+                )
+            }
+            Some(previous) => {
+                self.prior_durations.remove(&ip);
+                previous.duration.max(duration)
+            }
+            None => match self.prior_durations.remove(&ip) {
+                Some((prev_dur, exp)) if now.saturating_sub(exp) < ESCALATION_MEMORY_SECS => {
+                    duration.max(prev_dur.saturating_mul(2).min(DEFAULT_BAN_DURATION))
+                }
+                _ => duration,
+            },
         };
         let entry = BanEntry::new(ip, duration, reason);
         self.bans.insert(ip, entry);
@@ -139,6 +156,7 @@ impl BanList {
     /// Unbans a peer.
     pub fn unban(&mut self, ip: &IpAddr) -> bool {
         let ip = ban_key_ip(*ip);
+        self.prior_durations.remove(&ip);
         self.bans.remove(&ip).is_some()
     }
 
@@ -155,7 +173,10 @@ impl BanList {
                 }
             }
         }
-        let mut list = Self { bans };
+        let mut list = Self {
+            bans,
+            prior_durations: HashMap::new(),
+        };
         list.enforce_capacity();
         list
     }
@@ -174,8 +195,28 @@ impl BanList {
 
     /// Removes expired bans and returns the count of removed entries.
     pub fn cleanup_expired(&mut self) -> usize {
+        let now = unix_secs();
         let before = self.bans.len();
-        self.bans.retain(|_, entry| !entry.is_expired());
+        let prior = &mut self.prior_durations;
+        self.bans.retain(|ip, entry| {
+            if entry.is_expired() {
+                prior.insert(*ip, (entry.duration, entry.expires_at_unix()));
+                false
+            } else {
+                true
+            }
+        });
+        prior.retain(|_, &mut (_, exp)| now.saturating_sub(exp) < ESCALATION_MEMORY_SECS);
+        while prior.len() > MAX_BAN_ENTRIES {
+            let Some(oldest_ip) = prior
+                .iter()
+                .min_by_key(|(_, (_, exp))| *exp)
+                .map(|(ip, _)| *ip)
+            else {
+                break;
+            };
+            prior.remove(&oldest_ip);
+        }
         before - self.bans.len()
     }
 
@@ -325,6 +366,23 @@ mod ban_list_tests {
             bans.get_ban(&ip).expect("active").duration,
             super::DEFAULT_BAN_DURATION
         );
+    }
+
+    #[test]
+    fn ban_list_escalates_after_cleanup_and_resets_on_unban() {
+        let mut bans = BanList::new();
+        let ip = test_ip(9);
+        let base = super::super::BASE_BAN_DURATION;
+
+        bans.ban(ip, base, "first");
+        bans.bans.insert(ip, expired_term(ip, base));
+        assert_eq!(bans.cleanup_expired(), 1);
+        bans.ban(ip, base, "second");
+        assert_eq!(bans.get_ban(&ip).expect("active").duration, base * 2);
+
+        assert!(bans.unban(&ip));
+        bans.ban(ip, base, "fresh");
+        assert_eq!(bans.get_ban(&ip).expect("active").duration, base);
     }
 
     #[test]

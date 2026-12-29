@@ -19,6 +19,10 @@ impl WalletFactory for Nep6WalletFactory {
         password: &str,
         settings: &Arc<ProtocolSettings>,
     ) -> Result<Box<dyn Wallet>, String> {
+        let target = std::path::Path::new(path);
+        if target.exists() || std::fs::symlink_metadata(target).is_ok() {
+            return Err("The wallet file already exists.".to_string());
+        }
         let wallet = Nep6Wallet::create(
             Some(name.to_string()),
             Some(path.to_string()),

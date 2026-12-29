@@ -866,3 +866,32 @@ fn nep6_locked_wallet_rejects_keyed_create_and_import_wif() {
     );
     assert!(wallet.get_account(&k2.get_script_hash()).is_none());
 }
+
+#[test]
+fn create_wallet_and_migrate_refuse_existing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing.json");
+    std::fs::write(&existing, b"keep-me").unwrap();
+    let existing_str = existing.to_str().unwrap();
+
+    let err = Nep6WalletFactory
+        .create_wallet("new", existing_str, "pw", &settings())
+        .err()
+        .expect("must not overwrite existing wallet");
+    assert!(err.contains("already exists"), "got {err}");
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+    let src = dir.path().join("src.json");
+    let src_wallet = Nep6WalletFactory
+        .create_wallet("src", src.to_str().unwrap(), "pw", &settings())
+        .unwrap();
+    src_wallet.save().unwrap();
+    let mut manager = crate::wallet::WalletManager::new();
+    manager.register_factory(Box::new(Nep6WalletFactory));
+    let err = manager
+        .migrate_wallet(src.to_str().unwrap(), existing_str, "pw", &settings())
+        .err()
+        .expect("migrate must not overwrite existing destination");
+    assert!(err.to_string().contains("already exists"), "got {err}");
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+}

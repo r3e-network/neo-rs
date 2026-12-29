@@ -40,7 +40,7 @@ struct RawArmCcaToken {
     #[serde(default)]
     platform_svn: Option<u64>,
     #[serde(default)]
-    debug: bool,
+    debug: Option<bool>,
 }
 
 /// Parsed ARM CCA Realm attestation claim bundle.
@@ -123,7 +123,7 @@ pub fn parse_arm_cca_token(raw: &[u8]) -> TeeResult<ArmCcaToken> {
         challenge,
         hash_algo,
         platform_svn: parsed.platform_svn,
-        debug: parsed.debug,
+        debug: parsed.debug != Some(false),
     })
 }
 
@@ -289,5 +289,22 @@ mod tests {
         })
         .to_string();
         assert!(parse_arm_cca_token(bad_rem.as_bytes()).is_err());
+
+        let omitted_debug = serde_json::json!({
+            "rim": "11".repeat(32)
+        })
+        .to_string();
+        let parsed = parse_arm_cca_token(omitted_debug.as_bytes()).expect("parses");
+        assert!(parsed.debug, "omitted debug claim must fail closed");
+        let strict_policy = TeeEvidencePolicy {
+            require_crypto_chain_verified: false,
+            allow_debug: false,
+            ..TeeEvidencePolicy::default()
+        };
+        assert!(
+            provider
+                .verify_evidence(omitted_debug.as_bytes(), &strict_policy)
+                .is_err()
+        );
     }
 }

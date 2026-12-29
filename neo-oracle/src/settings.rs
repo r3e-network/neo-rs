@@ -113,12 +113,7 @@ impl OracleServiceSettings {
         let Ok(parsed) = url::Url::parse(url) else {
             return false;
         };
-        let host_lower = parsed.host_str().map(|h| {
-            h.trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-        });
+        let host_lower = parsed.host_str().map(normalize_host);
 
         // Check blacklist first
         for blocked in &self.url_blacklist {
@@ -205,6 +200,26 @@ impl OracleServiceSettings {
     }
 }
 
+fn normalize_host(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        let canon = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+            std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        };
+        canon.to_string()
+    } else {
+        trimmed
+    }
+}
+
 fn url_matches_rule(parsed: &url::Url, host_lower: Option<&str>, rule: &str) -> bool {
     let pattern = rule.trim();
     if pattern.is_empty() {
@@ -217,16 +232,11 @@ fn url_matches_rule(parsed: &url::Url, host_lower: Option<&str>, rule: &str) -> 
         if !parsed.scheme().eq_ignore_ascii_case(pat.scheme()) {
             return false;
         }
-        let pat_host = pat.host_str().map(|h| {
-            h.trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-        });
+        let pat_host = pat.host_str().map(normalize_host);
         if host_lower != pat_host.as_deref() {
             return false;
         }
-        if pat.port().is_some() && parsed.port_or_known_default() != pat.port_or_known_default() {
+        if parsed.port_or_known_default() != pat.port_or_known_default() {
             return false;
         }
         let pat_path = pat.path();
@@ -238,10 +248,13 @@ fn url_matches_rule(parsed: &url::Url, host_lower: Option<&str>, rule: &str) -> 
                 .strip_prefix(pat_path)
                 .is_some_and(|rest| rest.starts_with('/'));
     }
-    let host_pat = pattern
-        .trim_start_matches("*.")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let host_pat = normalize_host(pattern.trim_start_matches("*."));
+    if host_pat.is_empty() {
+        return false;
+    }
+    if host_pat.parse::<std::net::IpAddr>().is_ok() {
+        return host_lower == Some(host_pat.as_str());
+    }
     host_lower.is_some_and(|h| h == host_pat || h.ends_with(&format!(".{host_pat}")))
 }
 
@@ -360,5 +373,23 @@ mod tests {
             ..Default::default()
         };
         assert!(testnet.validate_security_policy().is_ok());
+    }
+
+    #[test]
+    fn url_rules_enforce_default_ports_and_canonical_ipv6() {
+        let settings = OracleServiceSettings {
+            url_whitelist: vec!["https://api.example.com:443/v1".to_string()],
+            url_blacklist: vec!["[2001:db8::1]".to_string(), "2001:0db8::2".to_string()],
+            ..Default::default()
+        };
+        assert!(settings.is_url_allowed("https://api.example.com/v1"));
+        assert!(!settings.is_url_allowed("https://api.example.com:8443/v1"));
+
+        let blocked_only = OracleServiceSettings {
+            url_blacklist: vec!["[2001:db8::1]".to_string(), "2001:0db8::2".to_string()],
+            ..Default::default()
+        };
+        assert!(!blocked_only.is_url_allowed("https://[2001:db8::1]/secret"));
+        assert!(!blocked_only.is_url_allowed("https://[2001:db8::2]/secret"));
     }
 }

@@ -120,3 +120,51 @@ fn stamps_the_witness_a_peer_prices() {
             .expect("standard witness")
     );
 }
+
+#[test]
+fn rejects_overflowing_fees_and_non_single_signer_txs() {
+    use neo_light_client::TransactionError;
+    use neo_protocol::payloads::{Signer, Transaction};
+
+    let key = KeyPair::from_private_key(&[7u8; 32]).expect("key");
+    let sender = key.get_script_hash();
+    let other = UInt160::from_bytes(&[9u8; 20]).expect("other");
+
+    let err = build_transfer(
+        &other,
+        &sender,
+        &other,
+        &BigInt::from(1),
+        Fees {
+            system_fee: i64::MAX,
+            network_fee: 1,
+        },
+        1000,
+    )
+    .expect_err("combined fee overflow must fail");
+    assert!(matches!(err, TransactionError::InvalidFee));
+
+    let mut zero = Transaction::new();
+    assert!(matches!(
+        sign(&mut zero, &key, NETWORK),
+        Err(TransactionError::UnsupportedSignerCount(0))
+    ));
+    assert!(matches!(
+        stamp(&mut zero, &key),
+        Err(TransactionError::UnsupportedSignerCount(0))
+    ));
+
+    let mut two = Transaction::new();
+    two.set_signers(vec![
+        Signer::new(sender, WitnessScope::CALLED_BY_ENTRY),
+        Signer::new(other, WitnessScope::NONE),
+    ]);
+    assert!(matches!(
+        sign(&mut two, &key, NETWORK),
+        Err(TransactionError::UnsupportedSignerCount(2))
+    ));
+    assert!(matches!(
+        stamp(&mut two, &key),
+        Err(TransactionError::UnsupportedSignerCount(2))
+    ));
+}

@@ -116,7 +116,10 @@ pub enum TransactionError {
     /// The transaction could not be signed.
     #[error("{0}")]
     Signing(String),
-    /// A transaction fee supplied by an untrusted source was negative.
-    #[error("transaction fees must be non-negative")]
+    /// A transaction fee supplied by an untrusted source was negative or overflowed `i64`.
+    #[error("transaction fees must be non-negative and must not overflow")]
     InvalidFee,
+    /// `sign` / `stamp` received a transaction whose signer count is not exactly one.
+    #[error("expected exactly one signer, got {0}")]
+    UnsupportedSignerCount(usize),
 }

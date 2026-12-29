@@ -36,7 +36,10 @@ pub fn build_transfer(
     fees: Fees,
     valid_until_block: u32,
 ) -> Result<Transaction, TransactionError> {
-    if fees.system_fee < 0 || fees.network_fee < 0 {
+    if fees.system_fee < 0
+        || fees.network_fee < 0
+        || fees.system_fee.checked_add(fees.network_fee).is_none()
+    {
         return Err(TransactionError::InvalidFee);
     }
     let script = build_transfer_script(asset, sender, recipient, amount)?;
@@ -57,6 +60,9 @@ pub fn build_transfer(
 /// Returns [`TransactionError::Signing`] when the signing data cannot be derived
 /// or the key fails to sign.
 pub fn sign(tx: &mut Transaction, key: &KeyPair, network: u32) -> Result<(), TransactionError> {
+    if tx.signers().len() != 1 {
+        return Err(TransactionError::UnsupportedSignerCount(tx.signers().len()));
+    }
     let signature = Helper::sign(tx, key, network).map_err(TransactionError::Signing)?;
     let witness = witness_from_signature(&signature, &key.get_verification_script())?;
     tx.set_witnesses(vec![witness]);
@@ -78,6 +84,9 @@ pub fn sign(tx: &mut Transaction, key: &KeyPair, network: u32) -> Result<(), Tra
 /// Returns [`TransactionError::Script`] when the witness script cannot be
 /// built.
 pub fn stamp(tx: &mut Transaction, key: &KeyPair) -> Result<(), TransactionError> {
+    if tx.signers().len() != 1 {
+        return Err(TransactionError::UnsupportedSignerCount(tx.signers().len()));
+    }
     let placeholder = [0x01u8; 64];
     let witness = witness_from_signature(&placeholder, &key.get_verification_script())?;
     tx.set_witnesses(vec![witness]);
