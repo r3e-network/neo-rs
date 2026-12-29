@@ -327,10 +327,10 @@ impl ConsensusService {
 
         if self.context.is_timed_out(timestamp) {
             if self.primary_proposal_pending() {
+                self.initiate_proposal(timestamp)?;
                 self.context.mark_proposal_requested();
                 self.context
                     .change_timer(timestamp, self.context.prepare_request_timeout());
-                self.initiate_proposal(timestamp)?;
                 return Ok(());
             }
 

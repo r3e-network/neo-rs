@@ -500,7 +500,7 @@ impl NeoSystem {
         let defer_runtime_cache = update_runtime_cache
             && (batch_participants.is_empty() || !participants_need_runtime_cache);
         let mut deferred_runtime_blocks: Vec<(UInt256, neo_protocol::payloads::Block)> =
-            if defer_runtime_cache {
+            if update_runtime_cache {
                 Vec::with_capacity(count)
             } else {
                 Vec::new()
@@ -694,7 +694,7 @@ impl NeoSystem {
                                     if !post_commit_observers.is_empty() {
                                         deferred_observer_blocks.push(Arc::clone(&block));
                                     }
-                                    if defer_runtime_cache {
+                                    if update_runtime_cache {
                                         deferred_runtime_blocks
                                             .push((block_hash, unwrap_or_clone_block(block)));
                                     }
@@ -737,7 +737,7 @@ impl NeoSystem {
                                         if !sole_state_post_observers.is_empty() {
                                             deferred_sole_state_blocks.push(Arc::clone(&block));
                                         }
-                                        if defer_runtime_cache {
+                                        if update_runtime_cache {
                                             deferred_runtime_blocks
                                                 .push((block_hash, unwrap_or_clone_block(block)));
                                         }
@@ -772,7 +772,7 @@ impl NeoSystem {
                                         if !sole_state_post_observers.is_empty() {
                                             deferred_sole_state_blocks.push(Arc::clone(&block));
                                         }
-                                        if defer_runtime_cache {
+                                        if update_runtime_cache {
                                             deferred_runtime_blocks
                                                 .push((block_hash, unwrap_or_clone_block(block)));
                                         }
@@ -964,7 +964,7 @@ impl NeoSystem {
                                     if !post_commit_observers.is_empty() {
                                         deferred_observer_blocks.push(Arc::clone(&block));
                                     }
-                                    if defer_runtime_cache {
+                                    if update_runtime_cache {
                                         deferred_runtime_blocks
                                             .push((block_hash, unwrap_or_clone_block(block)));
                                     }
@@ -995,7 +995,7 @@ impl NeoSystem {
                                     if !sole_state_post_observers.is_empty() {
                                         deferred_sole_state_blocks.push(Arc::clone(&block));
                                     }
-                                    if defer_runtime_cache {
+                                    if update_runtime_cache {
                                         deferred_runtime_blocks
                                             .push((block_hash, unwrap_or_clone_block(block)));
                                     }
@@ -1028,7 +1028,7 @@ impl NeoSystem {
                                     if !sole_state_post_observers.is_empty() {
                                         deferred_sole_state_blocks.push(Arc::clone(&block));
                                     }
-                                    if defer_runtime_cache {
+                                    if update_runtime_cache {
                                         deferred_runtime_blocks
                                             .push((block_hash, unwrap_or_clone_block(block)));
                                     }

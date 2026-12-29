@@ -1357,6 +1357,60 @@ async fn test_backpressure_on_own_commit_recovers_on_tick() {
 }
 
 #[tokio::test]
+async fn test_backpressure_on_proposal_and_max_view_recovery() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (validators, keys) = create_validators_with_keys(1);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(2, 1_000, UInt256::zero(), 0).unwrap();
+    // Fill bounded channel before primary proposal tick.
+    service
+        .event_tx
+        .try_send(ConsensusEvent::RequestTransactions {
+            block_index: 0,
+            max_count: 0,
+        })
+        .unwrap();
+    let timer_before = service.context.view_start_time;
+    let err = service.on_timer_tick_with_reason(16_001, ChangeViewReason::Timeout);
+    assert!(matches!(
+        err,
+        Err(crate::ConsensusError::ChannelSendError(_))
+    ));
+    assert!(service.primary_proposal_pending());
+    assert_eq!(service.context.view_start_time, timer_before);
+    assert!(service.context.is_timed_out(16_001));
+
+    // Draining lets the next tick emit RequestTransactions.
+    let _ = rx.try_recv().unwrap();
+    service
+        .on_timer_tick_with_reason(16_002, ChangeViewReason::Timeout)
+        .unwrap();
+    assert!(!service.primary_proposal_pending());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ConsensusEvent::RequestTransactions { .. })
+    ));
+
+    // At view 255, full channel on request_recovery leaves timer untouched.
+    service
+        .event_tx
+        .try_send(ConsensusEvent::RequestTransactions {
+            block_index: 0,
+            max_count: 0,
+        })
+        .unwrap();
+    service.context.view_number = u8::MAX;
+    service.context.view_start_time = 1_234;
+    let err = service.request_change_view(ChangeViewReason::Timeout, 9_999);
+    assert!(matches!(
+        err,
+        Err(crate::ConsensusError::ChannelSendError(_))
+    ));
+    assert_eq!(service.context.view_start_time, 1_234);
+}
+
+#[tokio::test]
 async fn test_n7_recovery_confirms_txs_after_self_change_view_and_commit() {
     let network = 0x4E454F;
     let (tx, _rx) = mpsc::channel(100);

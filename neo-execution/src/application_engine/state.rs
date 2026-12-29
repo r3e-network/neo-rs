@@ -405,9 +405,8 @@ impl ApplicationEngine {
         self.select_hardfork_vm_semantics_with(persisting_idx, hf_mask);
     }
 
-    pub(super) fn select_hardfork_vm_semantics_with(&mut self, persisting_idx: u32, hf_mask: u32) {
+    pub(super) fn apply_vm_limits_for_iara(&mut self, iara_enabled: bool) {
         let mut limits = neo_vm::ExecutionEngineLimits::DEFAULT;
-        let iara_enabled = (hf_mask & (1u32 << Hardfork::HfIara.index())) != 0;
         // Neo v3.11.6 (`ApplicationEngine.cs`) removed `NotEchidnaJumpTable` and
         // `NotGorgonJumpTable`: only `DefaultJumpTable` (HF_Huyao+) and
         // `NotHuyaoJumpTable` remain, so zero-shift integer conversion and
@@ -423,6 +422,11 @@ impl ApplicationEngine {
         }
         self.vm_engine.engine_mut().set_limits(limits);
         self.cached_limits = limits;
+    }
+
+    pub(super) fn select_hardfork_vm_semantics_with(&mut self, persisting_idx: u32, hf_mask: u32) {
+        let iara_enabled = (hf_mask & (1u32 << Hardfork::HfIara.index())) != 0;
+        self.apply_vm_limits_for_iara(iara_enabled);
         // JumpTable is already selected in ApplicationEngine::with_state.
         // Mirrors C# constructor: pre-Huyao charges statically before each opcode,
         // Huyao+ charges dynamically from RunStats after execution.

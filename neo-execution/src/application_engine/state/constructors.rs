@@ -334,7 +334,7 @@ impl ApplicationEngine {
         keep_contracts_and_policy: bool,
     ) {
         self.vm_engine.engine_mut().reset_for_reuse();
-        self.cached_limits = *self.vm_engine.engine().limits();
+        self.apply_vm_limits_for_iara(self.configured_hardfork_surface.3);
         self.cached_invocation_depth = 0;
         self.has_current_context = false;
         self.active_context_state = None;
@@ -1053,5 +1053,61 @@ mod reset_pool_tests {
         );
         assert!(engine.witness_override.is_none());
         assert!(engine.can_reuse_for_next_block());
+    }
+
+    #[test]
+    fn reuse_preserves_pre_iara_limits() {
+        let mut settings = ProtocolSettings::default_settings();
+        settings.hardforks.insert(Hardfork::HfIara, 100);
+        let snapshot = Arc::new(PersistenceDataCache::new(false));
+        let block = neo_protocol::payloads::block::Block::default();
+        let mut engine = ApplicationEngine::new(
+            TriggerType::Application,
+            None,
+            Arc::clone(&snapshot),
+            Some(block),
+            settings,
+            1_000_000_000,
+            None,
+            test_native_services(),
+        )
+        .expect("engine");
+        assert!(!engine.configured_hardfork_surface.3);
+        assert_eq!(
+            engine.cached_limits.max_invocation_stack_size,
+            neo_vm::MAX_INVOCATION_DEPTH_BEFORE_IARA as u32
+        );
+        assert_eq!(
+            engine.cached_limits.exception_message_format,
+            neo_vm::ExceptionMessageFormat::Debug
+        );
+
+        let empty: SharedContractMap = Arc::new(rustc_hash::FxHashMap::default());
+        assert!(engine.try_reset_for_next_transaction_in_block(None, 1_000_000_000, &empty));
+        assert_eq!(
+            engine.vm_engine.engine().limits().max_invocation_stack_size,
+            neo_vm::MAX_INVOCATION_DEPTH_BEFORE_IARA as u32
+        );
+        assert_eq!(
+            engine.vm_engine.engine().limits().exception_message_format,
+            neo_vm::ExceptionMessageFormat::Debug
+        );
+        assert_eq!(engine.cached_limits, *engine.vm_engine.engine().limits());
+
+        assert!(engine.try_reset_for_next_speculation(
+            None,
+            Arc::clone(&snapshot),
+            1_000_000_000,
+            &empty
+        ));
+        assert_eq!(
+            engine.vm_engine.engine().limits().max_invocation_stack_size,
+            neo_vm::MAX_INVOCATION_DEPTH_BEFORE_IARA as u32
+        );
+        assert_eq!(
+            engine.vm_engine.engine().limits().exception_message_format,
+            neo_vm::ExceptionMessageFormat::Debug
+        );
+        assert_eq!(engine.cached_limits, *engine.vm_engine.engine().limits());
     }
 }

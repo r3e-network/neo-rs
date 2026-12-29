@@ -2273,3 +2273,31 @@ async fn simple_tx_fast_path_state_reads_match_canonical_single_and_batch() {
         "Auto batch state_reads must match Canonical bit-for-bit"
     );
 }
+
+#[tokio::test]
+async fn default_committed_handler_sees_fast_batch_runtime_cache() {
+    use std::sync::{Arc, Mutex};
+    struct Observer(Mutex<Vec<(u32, u32)>>);
+    impl crate::events::handlers::CommittedHandler for Observer {
+        fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, block: &Block) {
+            let tip = system.map_or(0, NeoSystem::current_block_index);
+            self.0.lock().unwrap().push((block.index(), tip));
+        }
+    }
+
+    let settings = ProtocolSettings::default_settings();
+    let system = NeoSystem::new(settings, None, None).expect("system");
+    let observer = Arc::new(Observer(Mutex::new(Vec::new())));
+    system
+        .register_committed_handler(observer.clone())
+        .expect("register committed handler");
+
+    let h0 = system.genesis_block().hash();
+    let b1 = empty_block_at(1, h0);
+    let b2 = empty_block_at(2, b1.hash());
+    system.persist_block_batch(vec![b1, b2]).expect("batch");
+
+    assert_eq!(system.current_block_index(), 2);
+    assert_eq!(*observer.0.lock().unwrap(), vec![(1, 2), (2, 2)]);
+    system.shutdown().await.expect("shutdown");
+}

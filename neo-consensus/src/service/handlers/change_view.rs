@@ -146,9 +146,10 @@ impl ConsensusService {
         // C# `DBFTPlugin.RequestChangeView`: view 255 cannot advance further,
         // so reschedule the timer for view 255 and fall back to requesting recovery.
         if self.context.view_number == u8::MAX {
+            self.request_recovery()?;
             self.context
                 .change_timer_for_view(self.now_ms(), self.context.view_number);
-            return self.request_recovery();
+            return Ok(());
         }
 
         let new_view = crate::context::next_view_number(self.context.view_number)?;
