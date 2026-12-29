@@ -55,6 +55,8 @@ impl ConsensusService {
         // off-view Commit permanently suppresses that validator's real Commit and
         // can stall the round indefinitely.
         self.verify_payload_signature(payload, "Commit")?;
+        self.context
+            .update_last_seen_message(payload.validator_index, payload.block_index);
 
         let is_current_view = payload.view_number == self.context.view_number;
         if !is_current_view {

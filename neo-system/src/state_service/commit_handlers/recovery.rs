@@ -119,7 +119,7 @@ impl StateServiceCommitHandlers {
         Ok(Some(index))
     }
 
-    pub(super) fn scan_highest_persisted_root_index(store_cache: &StoreCache) -> Option<u32> {
+    pub(crate) fn scan_highest_persisted_root_index(store_cache: &StoreCache) -> Option<u32> {
         const BATCH: usize = 64;
         let prefix = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_STATE_ROOT]);
         let mut cursor: Option<StorageKey> = None;
@@ -146,13 +146,10 @@ impl StateServiceCommitHandlers {
         None
     }
 
-    /// Returns the height whose root may be adopted at startup.
-    ///
-    /// The local cursor wins unconditionally: it is the only durable proof that
-    /// the block backing the root was committed here. The legacy scan uses bounded
-    /// backward seeks and considers unsigned records only.
-    pub(super) fn recoverable_local_root_index(&self) -> Result<Option<u32>, StateServiceError> {
-        if let Some(index) = read_local_root_cursor(&self.store_cache)? {
+    pub(crate) fn recoverable_local_root_index_from_cache(
+        store_cache: &StoreCache,
+    ) -> Result<Option<u32>, StateServiceError> {
+        if let Some(index) = read_local_root_cursor(store_cache)? {
             return Ok(Some(index));
         }
 
@@ -161,7 +158,7 @@ impl StateServiceCommitHandlers {
         let mut cursor: Option<StorageKey> = None;
         loop {
             let rows = neo_storage::persistence::ReadOnlyStore::seek_limited(
-                self.store_cache.as_ref(),
+                store_cache,
                 Some(&prefix_key),
                 cursor.as_ref(),
                 SeekDirection::Backward,
@@ -191,6 +188,15 @@ impl StateServiceCommitHandlers {
             }
         }
         Ok(None)
+    }
+
+    /// Returns the height whose root may be adopted at startup.
+    ///
+    /// The local cursor wins unconditionally: it is the only durable proof that
+    /// the block backing the root was committed here. The legacy scan uses bounded
+    /// backward seeks and considers unsigned records only.
+    pub(super) fn recoverable_local_root_index(&self) -> Result<Option<u32>, StateServiceError> {
+        Self::recoverable_local_root_index_from_cache(self.store_cache.as_ref())
     }
 
     /// Fails unless the root node of `root_hash` is present in the local store.

@@ -1399,3 +1399,135 @@ async fn test_n7_recovery_confirms_txs_after_self_change_view_and_commit() {
         .unwrap();
     assert!(restored.context.transactions_available);
 }
+
+#[tokio::test]
+async fn recovery_updates_last_seen_for_verified_inner_validators() {
+    use crate::messages::{
+        ChangeViewMessage, ChangeViewPayloadCompact, CommitMessage, CommitPayloadCompact,
+        PreparationPayloadCompact, PrepareRequestMessage, PrepareResponseMessage, RecoveryMessage,
+    };
+    use crate::service::helpers::invocation_script_from_signature;
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(7);
+    let mut service =
+        ConsensusService::new(network, validators.clone(), Some(6), keys[6].to_vec(), tx);
+    let height = 10u32;
+    service.start(height, 1_000, UInt256::zero(), 0).unwrap();
+    // Seed peers at height - 1 so only verified inner payloads advance them to height.
+    for idx in 0..6u8 {
+        service.context.last_seen_messages.insert(idx, height - 1);
+    }
+
+    let primary = service.context.primary_index();
+    let sign = |idx: u8, kind: ConsensusMessageType, data: Vec<u8>, view: u8| {
+        let mut p = ConsensusPayload::new(network, height, idx, view, kind, data);
+        sign_payload(&service, &mut p, &keys[idx as usize]);
+        p.witness
+    };
+
+    // Valid ChangeView from validator 1 + invalid ChangeView from validator 2.
+    let cv_ok = ChangeViewMessage::new(height, 0, 1, 2_000, ChangeViewReason::Timeout);
+    let cv_ok_sig = sign(1, ConsensusMessageType::ChangeView, cv_ok.serialize(), 0);
+    let cv_bad_sig = vec![0xEE; 64];
+
+    // Valid PrepareRequest from primary.
+    let req = PrepareRequestMessage::new(height, 0, primary, 0, UInt256::zero(), 1_000, 77, vec![]);
+    let req_bytes = req.serialize();
+    let mut req_payload = ConsensusPayload::new(
+        network,
+        height,
+        primary,
+        0,
+        ConsensusMessageType::PrepareRequest,
+        req_bytes,
+    );
+    sign_payload(&service, &mut req_payload, &keys[primary as usize]);
+    let req_sig = req_payload.witness.clone();
+    let prep_hash = service.dbft_payload_hash(&req_payload).unwrap();
+
+    // Valid PrepareResponse from validator 5 (distinct from primary = 3 at height 10, view 0).
+    let resp = PrepareResponseMessage::new(height, 0, 5, prep_hash);
+    let resp_sig = sign(
+        5,
+        ConsensusMessageType::PrepareResponse,
+        resp.serialize(),
+        0,
+    );
+
+    // Valid Commit from validator 4 (off-view so witness-verified only, still updates liveness).
+    let commit_sig = sign_commit(network, &UInt256::from([0x55; 32]), &keys[4]);
+    let commit_msg = CommitMessage::new(height, 0, 4, commit_sig.clone());
+    let commit_wit = sign(4, ConsensusMessageType::Commit, commit_msg.serialize(), 0);
+
+    // Send ChangeViews inside a view-1 RecoveryMessage (exercises recovery.rs:106 branch).
+    let mut cv_recovery = RecoveryMessage::new(height, 1, 0);
+    cv_recovery.change_view_messages = vec![
+        ChangeViewPayloadCompact {
+            validator_index: 1,
+            original_view_number: 0,
+            timestamp: 2_000,
+            invocation_script: invocation_script_from_signature(&cv_ok_sig),
+        },
+        ChangeViewPayloadCompact {
+            validator_index: 2,
+            original_view_number: 0,
+            timestamp: 2_000,
+            invocation_script: invocation_script_from_signature(&cv_bad_sig),
+        },
+    ];
+    let mut cv_rec_payload = ConsensusPayload::new(
+        network,
+        height,
+        0,
+        1,
+        ConsensusMessageType::RecoveryMessage,
+        cv_recovery.serialize(),
+    );
+    sign_payload(&service, &mut cv_rec_payload, &keys[0]);
+    service.process_message(cv_rec_payload).unwrap();
+
+    // Send PrepareRequest, PrepareResponse, and Commit inside a view-0 RecoveryMessage.
+    let mut recovery = RecoveryMessage::new(height, 0, 0);
+    recovery.prepare_request_message = Some(req);
+    recovery.preparation_messages = vec![
+        PreparationPayloadCompact {
+            validator_index: primary,
+            invocation_script: invocation_script_from_signature(&req_sig),
+        },
+        PreparationPayloadCompact {
+            validator_index: 5,
+            invocation_script: invocation_script_from_signature(&resp_sig),
+        },
+    ];
+    recovery.commit_messages = vec![CommitPayloadCompact {
+        view_number: 0,
+        validator_index: 4,
+        signature: commit_sig,
+        invocation_script: invocation_script_from_signature(&commit_wit),
+    }];
+    let mut rec_payload = ConsensusPayload::new(
+        network,
+        height,
+        0,
+        0,
+        ConsensusMessageType::RecoveryMessage,
+        recovery.serialize(),
+    );
+    sign_payload(&service, &mut rec_payload, &keys[0]);
+    service.process_message(rec_payload).unwrap();
+
+    assert_eq!(service.context().last_seen_messages.get(&0), Some(&height));
+    assert_eq!(service.context().last_seen_messages.get(&1), Some(&height));
+    assert_eq!(
+        service.context().last_seen_messages.get(&2),
+        Some(&(height - 1)),
+        "invalid signature must not update last_seen_messages"
+    );
+    assert_eq!(service.context().last_seen_messages.get(&5), Some(&height));
+    assert_eq!(service.context().last_seen_messages.get(&4), Some(&height));
+    assert_eq!(
+        service.context().last_seen_messages.get(&primary),
+        Some(&height)
+    );
+}

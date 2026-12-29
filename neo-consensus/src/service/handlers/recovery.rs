@@ -168,6 +168,8 @@ impl ConsensusService {
                     if let Ok(sign_data) = self.dbft_sign_data(&candidate)
                         && self.verify_signature(&sign_data, &candidate.witness, cv.validator_index)
                     {
+                        self.context
+                            .update_last_seen_message(cv.validator_index, payload.block_index);
                         matched_payload = Some(candidate);
                         break;
                     }

@@ -88,6 +88,8 @@ pub struct StateRootBatchSession<'h, 's> {
     batch_prev_values: Option<rustc_hash::FxHashMap<Vec<u8>, Option<Vec<u8>>>>,
     /// Reverse deltas accumulated per block until physical batch commit succeeds.
     pending_undo_blocks: Vec<PendingUndoBlock>,
+    /// True once a non-contiguous folded height jump occurred in this session.
+    folded_span_seen: bool,
 }
 
 impl std::fmt::Debug for StateRootBatchSession<'_, '_> {
@@ -119,6 +121,7 @@ pub struct StagedStateRootBatchCommit<'h> {
     local_root_staged: bool,
     finalized: bool,
     pending_undo_blocks: Vec<PendingUndoBlock>,
+    folded_span_seen: bool,
 }
 
 impl std::fmt::Debug for StagedStateRootBatchCommit<'_> {
@@ -302,6 +305,7 @@ impl StateServiceCommitHandlers {
             finalized: false,
             batch_prev_values: (!self.full_state).then(rustc_hash::FxHashMap::default),
             pending_undo_blocks: Vec::new(),
+            folded_span_seen: false,
         })
     }
 }
@@ -345,13 +349,25 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
         }
         let raw_root_key = state_root_record_raw_key(height);
 
+        let prev_idx = self
+            .last_state_root
+            .as_ref()
+            .map(|r| r.index)
+            .or(self.highest_persisted);
+        let is_jump = prev_idx.is_some_and(|p| height > p.saturating_add(1))
+            || (prev_idx.is_none() && height > 0);
+        if is_jump {
+            self.folded_span_seen = true;
+        }
         let prev_root = self
             .last_state_root
             .as_ref()
             .map(|r| r.root_hash)
             .or(self.previous_root)
             .unwrap_or_else(UInt256::zero);
-        let staged_reverse = if let Some(ref mut prev_map) = self.batch_prev_values {
+        let staged_reverse = if !self.folded_span_seen
+            && let Some(ref mut prev_map) = self.batch_prev_values
+        {
             let mut reverse = Vec::with_capacity(puts.len());
             for &(key, value) in puts {
                 let prev = if let Some(slot) = prev_map.get_mut(key) {
@@ -444,13 +460,25 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
             return Ok(false);
         }
 
+        let prev_idx = self
+            .last_state_root
+            .as_ref()
+            .map(|r| r.index)
+            .or(self.highest_persisted);
+        let is_jump = prev_idx.is_some_and(|p| height > p.saturating_add(1))
+            || (prev_idx.is_none() && height > 0);
+        if is_jump {
+            self.folded_span_seen = true;
+        }
         let prev_root = self
             .last_state_root
             .as_ref()
             .map(|r| r.root_hash)
             .or(self.previous_root)
             .unwrap_or_else(UInt256::zero);
-        let staged_reverse = if let Some(ref mut prev_map) = self.batch_prev_values {
+        let staged_reverse = if !self.folded_span_seen
+            && let Some(ref mut prev_map) = self.batch_prev_values
+        {
             let mut reverse = Vec::with_capacity(changes.len());
             for (key, value) in changes {
                 let prev = if let Some(slot) = prev_map.get_mut(key.as_slice()) {
@@ -602,6 +630,7 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
             local_root_staged: self.local_root_staged,
             finalized: false,
             pending_undo_blocks: std::mem::take(&mut self.pending_undo_blocks),
+            folded_span_seen: self.folded_span_seen,
         })
     }
 
@@ -733,6 +762,10 @@ impl StagedStateRootBatchCommit<'_> {
             self.handlers
                 .undo_ring
                 .record_block(undo_height, prev_root, new_root, reverse_changes);
+        }
+        if self.folded_span_seen {
+            self.handlers.detach_flat_history();
+            self.handlers.undo_ring.clear();
         }
     }
 }

@@ -679,7 +679,14 @@ impl NeoSystem {
         }
 
         let result = (|| -> Result<usize, String> {
-            let physical_batch_guard = PhysicalBatchGuard::enter(state_store.clone());
+            let physical_batch_guard = if state_handlers
+                .as_ref()
+                .is_some_and(|h| h.is_async_pipeline_enabled())
+            {
+                PhysicalBatchGuard::enter(None)
+            } else {
+                PhysicalBatchGuard::enter(state_store.clone())
+            };
             let flat_history_guard =
                 FlatHistoryBatchGuard::enter(state_handlers.clone(), !fast_sync);
             let async_batch_guard = AsyncStateRootBatchGuard::enter(state_handlers.clone());

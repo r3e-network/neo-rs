@@ -601,7 +601,14 @@ impl StageBWorker {
         shared_node_cache: Option<Arc<GlobalNodeCache>>,
     ) -> Result<(Self, Option<u32>, Option<UInt256>), StateServiceError> {
         let cache = lightweight_store_cache(Arc::clone(&store), true);
-        let recovered_height = read_local_cursor(&cache)?;
+        let recovered_horizon =
+            crate::state_service::StateServiceCommitHandlers::scan_highest_persisted_root_index(
+                &cache,
+            );
+        let recovered_height =
+            crate::state_service::StateServiceCommitHandlers::recoverable_local_root_index_from_cache(
+                &cache,
+            )?;
         let recovered_root = if let Some(h) = recovered_height {
             let rec = read_state_root_record(&cache, h)
                 .map_err(StateServiceError::new)?
@@ -640,7 +647,7 @@ impl StageBWorker {
             state_store,
             config,
             expected_next_height,
-            recovered_horizon: None,
+            recovered_horizon,
             current_root: recovered_root,
             current_root_node: None,
             node_cache,
@@ -655,7 +662,9 @@ impl StageBWorker {
         } else {
             (recovered_height, recovered_root)
         };
-        worker.recovered_horizon = height;
+        if let Some(h) = height {
+            worker.recovered_horizon = Some(worker.recovered_horizon.map_or(h, |cur| cur.max(h)));
+        }
         Ok((worker, height, root))
     }
 
@@ -1068,6 +1077,10 @@ impl StageBWorker {
 
         // Update warm root baseline only AFTER physical commit succeeded.
         self.expected_next_height = expected;
+        self.recovered_horizon = Some(
+            self.recovered_horizon
+                .map_or(last_root.index, |cur| cur.max(last_root.index)),
+        );
         self.current_root = Some(last_root.root_hash);
         self.blocks_since_dehydration = self
             .blocks_since_dehydration
@@ -1251,20 +1264,6 @@ fn stage_state_root_record(
             .map_err(|e| StateServiceError::new(format!("add state root: {e}")))?;
     }
     Ok(())
-}
-
-fn read_local_cursor(cache: &StoreCache) -> Result<Option<u32>, StateServiceError> {
-    let key = StorageKey::create(STATE_ROOT_STORAGE_ID, PREFIX_LOCAL_ROOT_INDEX);
-    let Some(item) = cache.get(&key) else {
-        return Ok(None);
-    };
-    let bytes: [u8; 8] = item
-        .value()
-        .try_into()
-        .map_err(|_| StateServiceError::new("malformed local state-root cursor"))?;
-    let height = u32::try_from(u64::from_be_bytes(bytes))
-        .map_err(|_| StateServiceError::new("local state-root cursor exceeds u32"))?;
-    Ok(Some(height))
 }
 
 fn verify_root_node_present(
@@ -2459,5 +2458,95 @@ mod tests {
             );
         }
         pipeline.shutdown(Duration::from_secs(5)).expect("shutdown");
+    }
+
+    #[test]
+    fn async_recovery_detects_conflict_and_legacy_unsigned_root() {
+        // Case 1: conflicting PREFIX_STATE_ROOT || 5 while local cursor is 4.
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let empty = Trie::<super::super::commit_handlers::TrieNodeStore>::empty_root_hash();
+        {
+            let mut cache = StoreCache::new(Arc::clone(&store));
+            let r4 = StateRoot::new_current(4, empty);
+            cache
+                .data_cache()
+                .try_add(
+                    state_root_record_key(4),
+                    StorageItem::from_bytes(serialize_state_root_record(&r4)),
+                )
+                .unwrap();
+            let r5 = StateRoot::new_current(5, UInt256::from([0x77; 32]));
+            cache
+                .data_cache()
+                .try_add(
+                    state_root_record_key(5),
+                    StorageItem::from_bytes(serialize_state_root_record(&r5)),
+                )
+                .unwrap();
+            let cursor_key = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_LOCAL_ROOT_INDEX]);
+            cache
+                .data_cache()
+                .try_add(
+                    cursor_key,
+                    StorageItem::from_bytes(4u64.to_be_bytes().to_vec()),
+                )
+                .unwrap();
+            cache.try_commit().unwrap();
+        }
+        let (mut worker, height, _) = StageBWorker::recover_and_init(
+            Arc::clone(&store),
+            None,
+            AsyncStateRootConfig {
+                full_state: false,
+                journal_changesets: false,
+                ..AsyncStateRootConfig::default()
+            },
+            None,
+            None,
+            None,
+        )
+        .expect("recover");
+        assert_eq!(height, Some(4));
+        assert_eq!(worker.recovered_horizon, Some(5));
+        let mut batch = [AsyncBlockWork {
+            span_start_height: 5,
+            height: 5,
+            block_hash: UInt256::zero(),
+            changeset: Vec::new(),
+            reverse_changes: None,
+            journaled: false,
+        }];
+        let err = worker.process_batch(&mut batch).unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err}");
+
+        // Case 2: legacy DB with unsigned PREFIX_STATE_ROOT || 0 and no local cursor.
+        let legacy: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        {
+            let mut cache = StoreCache::new(Arc::clone(&legacy));
+            let r0 = StateRoot::new_current(0, empty);
+            cache
+                .data_cache()
+                .try_add(
+                    state_root_record_key(0),
+                    StorageItem::from_bytes(serialize_state_root_record(&r0)),
+                )
+                .unwrap();
+            cache.try_commit().unwrap();
+        }
+        let (worker, height, _) = StageBWorker::recover_and_init(
+            legacy,
+            None,
+            AsyncStateRootConfig {
+                full_state: false,
+                journal_changesets: false,
+                ..AsyncStateRootConfig::default()
+            },
+            None,
+            None,
+            None,
+        )
+        .expect("recover legacy");
+        assert_eq!(height, Some(0));
+        assert_eq!(worker.expected_next_height, 1);
     }
 }

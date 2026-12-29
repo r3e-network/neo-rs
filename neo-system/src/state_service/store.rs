@@ -630,6 +630,7 @@ impl StateStoreService for StateRootStore {
         let ready = {
             let mut staged_local_roots = self.write_lock.lock();
             if staged_local_roots.physical_batch_depth > 0 {
+                let mut unstaged_last: Option<&StateRoot> = None;
                 for state_root in state_roots {
                     if let Some(expected) = staged_local_roots.remove(state_root.index) {
                         if expected != state_root.root_hash {
@@ -639,10 +640,16 @@ impl StateStoreService for StateRootStore {
                             .deferred_batch_local_roots
                             .push(DeferredBatchLocalRoot::Staged(state_root.index));
                     } else {
-                        staged_local_roots
-                            .deferred_batch_local_roots
-                            .push(DeferredBatchLocalRoot::Unstaged(state_root.clone()));
+                        unstaged_last = Some(state_root);
                     }
+                }
+                if let Some(unstaged) = unstaged_last {
+                    if !self.accept_local_root(unstaged) {
+                        return false;
+                    }
+                    let ready = staged_local_roots.drain_ready_future_roots(unstaged.index);
+                    drop(staged_local_roots);
+                    self.promote_ready_future_roots(ready);
                 }
                 return true;
             }

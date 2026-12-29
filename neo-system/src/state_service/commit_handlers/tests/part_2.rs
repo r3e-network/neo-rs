@@ -865,3 +865,95 @@ fn folded_span_reverse_uses_cumulative_value() {
     assert_eq!(reverse.len(), 1);
     assert_eq!(reverse[0].1.as_deref(), Some(b"s1".as_slice()));
 }
+
+#[test]
+fn batch_session_detaches_flat_history_on_folded_span() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers = StateServiceCommitHandlers::new_with_full_state(
+        Arc::new(StoreCache::new(store.clone())),
+        true,
+        false,
+    )
+    .unwrap();
+    let history = Arc::new(
+        neo_storage::persistence::providers::static_file::FlatHistoryStore::open(
+            dir.path(),
+            neo_storage::persistence::providers::static_file::StaticFileConfig::default(),
+            false,
+        )
+        .unwrap(),
+    );
+    let empty = Trie::<super::super::TrieNodeStore>::empty_root_hash();
+    history
+        .append_blocks_batch(
+            &[
+                neo_storage::persistence::providers::static_file::FlatHistoryRecord {
+                    height: 0,
+                    prev_root: UInt256::zero().to_array(),
+                    new_root: empty.to_array(),
+                    reverse_changes: Vec::new(),
+                },
+            ],
+            true,
+        )
+        .unwrap();
+    handlers.set_flat_history(Some(Arc::clone(&history)));
+    // Seed genesis root at height 0 so height 1 is contiguous.
+    {
+        let mut cache = StoreCache::new(store.clone());
+        let r0 = StateRoot::new_current(0, empty);
+        cache
+            .data_cache()
+            .try_add(
+                state_root_record_key(0),
+                StorageItem::from_bytes(serialize_state_root_record(&r0)),
+            )
+            .unwrap();
+        let cursor_key = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_LOCAL_ROOT_INDEX]);
+        cache
+            .data_cache()
+            .try_add(
+                cursor_key,
+                StorageItem::from_bytes(0u64.to_be_bytes().to_vec()),
+            )
+            .unwrap();
+        cache.try_commit().unwrap();
+    }
+    assert_eq!(handlers.recover_from_storage().unwrap(), Some(0));
+
+    let mut snap = StoreCache::new(store.clone());
+    let k1 = StorageKey::new(1, vec![0x01]).to_array();
+    let k4 = StorageKey::new(1, vec![0x04]).to_array();
+    let k5 = StorageKey::new(1, vec![0x05]).to_array();
+    let staged = {
+        let mut session = handlers
+            .try_begin_batch_session(snap.data_cache(), None, 1)
+            .expect("session");
+        assert!(
+            session
+                .advance_block_changes(1, &[(k1, Some(vec![1]))], true)
+                .unwrap()
+        );
+        // Non-contiguous jump 1 -> 4 (simulating EmptySpan 2..=4).
+        assert!(
+            session
+                .advance_block_changes(4, &[(k4, Some(vec![4]))], true)
+                .unwrap()
+        );
+        assert!(
+            session
+                .advance_block_changes(5, &[(k5, Some(vec![5]))], true)
+                .unwrap()
+        );
+        session.stage_and_detach().unwrap()
+    };
+    snap.try_commit().unwrap();
+    staged.commit();
+
+    assert!(
+        handlers.flat_history().is_none(),
+        "flat_history must detach"
+    );
+    assert_eq!(history.next_height(), 2, "block 1 history preserved");
+}

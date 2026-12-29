@@ -22,6 +22,8 @@ impl ConsensusService {
         if verify_signature {
             // SECURITY: Require non-empty witness and valid signature
             self.verify_payload_signature(payload, "ChangeView")?;
+            self.context
+                .update_last_seen_message(payload.validator_index, payload.block_index);
         }
 
         // Parse the ChangeView message from payload data

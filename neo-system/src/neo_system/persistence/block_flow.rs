@@ -578,8 +578,14 @@ impl NeoSystem {
         let state_handlers = self.state_commit_handlers();
 
         let result = (|| {
-            let physical_batch_guard =
-                PhysicalBatchGuard::enter(context.state_store().ok().flatten());
+            let physical_batch_guard = if state_handlers
+                .as_ref()
+                .is_some_and(|h| h.is_async_pipeline_enabled())
+            {
+                PhysicalBatchGuard::enter(None)
+            } else {
+                PhysicalBatchGuard::enter(context.state_store().ok().flatten())
+            };
             let flat_history_guard =
                 FlatHistoryBatchGuard::enter(state_handlers.clone(), !fast_sync);
             let async_batch_guard = AsyncStateRootBatchGuard::enter(state_handlers);
@@ -1432,9 +1438,15 @@ impl NeoSystem {
         // Every step below may advance process-local state before the batch's
         // physical commit, so any failure must poison this instance.
         let result = (|| {
-            let physical_batch_guard =
-                PhysicalBatchGuard::enter(context.state_store().ok().flatten());
             let state_handlers = self.state_commit_handlers();
+            let physical_batch_guard = if state_handlers
+                .as_ref()
+                .is_some_and(|h| h.is_async_pipeline_enabled())
+            {
+                PhysicalBatchGuard::enter(None)
+            } else {
+                PhysicalBatchGuard::enter(context.state_store().ok().flatten())
+            };
             let flat_history_guard =
                 FlatHistoryBatchGuard::enter(state_handlers.clone(), !context.is_fast_sync_mode());
             let async_batch_guard = AsyncStateRootBatchGuard::enter(state_handlers);

@@ -494,6 +494,7 @@ pub(super) struct TrieCommitState {
     pub(super) current_root_node: Option<neo_mpt::Node>,
     pub(super) pending_state_root: Option<StateRoot>,
     pub(super) pending_root_node: Option<neo_mpt::Node>,
+    pub(super) pending_folded_span_detached: bool,
     pub(super) scratch: MptScratch,
     pub(super) changes_scratch: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub(super) highest_persisted_root_index: Option<u32>,

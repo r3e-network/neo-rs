@@ -874,3 +874,30 @@ fn recover_progress_validated_checks_0xf4_and_rejects_unsigned_0xf0() {
     let cache_b = StoreCache::new(store_b);
     assert!(recover_progress(&cache_b, PREFIX_VALIDATED_ROOT_INDEX, true).is_err());
 }
+
+#[test]
+fn unstaged_batch_commit_survives_physical_batch_abort() {
+    let fixture = fixture();
+    let state_store = StateRootStore::new(
+        fixture.store.clone(),
+        fixture.cache.clone(),
+        fixture.settings.clone(),
+    )
+    .unwrap();
+    let root = StateRoot::new_current(3, UInt256::from([0x33; 32]));
+    {
+        let mut cache = StoreCache::new(fixture.store.clone());
+        cache
+            .data_cache()
+            .try_add(
+                state_root_record_key(3),
+                StorageItem::from_bytes(serialize_state_root_record(&root)),
+            )
+            .unwrap();
+        cache.try_commit().unwrap();
+    }
+    state_store.begin_physical_batch();
+    assert!(state_store.on_local_roots_batch_committed(std::slice::from_ref(&root)));
+    state_store.finish_physical_batch(false);
+    assert_eq!(state_store.local_root_index_opt(), Some(3));
+}

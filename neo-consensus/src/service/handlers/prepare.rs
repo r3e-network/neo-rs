@@ -46,6 +46,8 @@ impl ConsensusService {
         // Verify the primary's signature
         // SECURITY: Require non-empty witness and valid signature
         self.verify_payload_signature(payload, "PrepareRequest")?;
+        self.context
+            .update_last_seen_message(payload.validator_index, payload.block_index);
 
         info!(
             block_index = self.context.block_index,
@@ -259,6 +261,8 @@ impl ConsensusService {
         // forged payloads cannot refresh `last_seen_messages` liveness tracking.
         // SECURITY: Require non-empty witness and valid signature
         self.verify_payload_signature(payload, "PrepareResponse")?;
+        self.context
+            .update_last_seen_message(payload.validator_index, payload.block_index);
 
         // C# `if (message.ValidatorIndex == context.Block.PrimaryIndex) return;`:
         // the primary's preparation vote is its PrepareRequest, so any explicit

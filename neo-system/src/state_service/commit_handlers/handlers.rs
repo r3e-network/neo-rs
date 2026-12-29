@@ -156,6 +156,13 @@ impl StateServiceCommitHandlers {
         Ok(())
     }
 
+    /// Detaches flat-history tracking and discards any pending batch records.
+    pub(crate) fn detach_flat_history(&self) {
+        *self.flat_history.lock() = None;
+        self.has_flat_history.store(false, Ordering::Release);
+        self.pending_batch_flat_history.lock().clear();
+    }
+
     /// Begins a physical write-back batch scope that coalesces flat-history
     /// reverse-changeset records across empty and non-empty blocks until
     /// [`Self::finish_flat_history_batch`] runs.
@@ -189,12 +196,22 @@ impl StateServiceCommitHandlers {
             && let Some(history) = self.flat_history()
             && let Err(err) = history.append_blocks_batch(&records, durable)
         {
-            warn!(
-                target: "neo::state_service",
-                count = records.len(),
-                error = %err,
-                "failed to append coalesced flat history reverse changesets"
-            );
+            if err.to_string().contains("not contiguous") {
+                debug!(
+                    target: "neo::state_service",
+                    count = records.len(),
+                    error = %err,
+                    "detaching flat history store after non-contiguous height jump"
+                );
+                self.detach_flat_history();
+            } else {
+                warn!(
+                    target: "neo::state_service",
+                    count = records.len(),
+                    error = %err,
+                    "failed to append coalesced flat history reverse changesets"
+                );
+            }
         }
     }
 
@@ -216,12 +233,22 @@ impl StateServiceCommitHandlers {
         if let Some(history) = self.flat_history()
             && let Err(err) = history.append_blocks_batch(&records, durable)
         {
-            warn!(
-                target: "neo::state_service",
-                count = records.len(),
-                error = %err,
-                "failed to append flat history reverse changesets"
-            );
+            if err.to_string().contains("not contiguous") {
+                debug!(
+                    target: "neo::state_service",
+                    count = records.len(),
+                    error = %err,
+                    "detaching flat history store after non-contiguous height jump"
+                );
+                self.detach_flat_history();
+            } else {
+                warn!(
+                    target: "neo::state_service",
+                    count = records.len(),
+                    error = %err,
+                    "failed to append flat history reverse changesets"
+                );
+            }
         }
     }
 
@@ -618,7 +645,8 @@ impl StateServiceCommitHandlers {
         snapshot
             .stage_bulk_raw_slice(&cursor_raw_key, &u64::from(end_height).to_be_bytes())
             .map_err(|e| StateServiceError::new(format!("stage folded local root cursor: {e}")))?;
-        if !self.full_state && self.has_flat_history.load(Ordering::Acquire) {
+        let folded_span = start_height != end_height;
+        if !self.full_state && !folded_span && self.has_flat_history.load(Ordering::Acquire) {
             stage_root_height_raw_in_snapshot(snapshot, &root_hash, end_height)?;
         }
         {
@@ -626,6 +654,7 @@ impl StateServiceCommitHandlers {
             trie_state.scratch = scratch;
             trie_state.pending_state_root = Some(state_root.clone());
             trie_state.pending_root_node = Some(next_node);
+            trie_state.pending_folded_span_detached = folded_span;
         }
         if let Some(ss) = state_store {
             // Notify caller to commit after physical store commit via `finish_folded_span`.
@@ -641,10 +670,12 @@ impl StateServiceCommitHandlers {
         committed: bool,
         state_store: Option<&dyn crate::state_service::StateStoreService>,
     ) {
-        let pending_root = {
+        let (pending_root, detach_history) = {
             let mut trie_state = self.trie_state.lock();
             let pending = trie_state.pending_state_root.take();
             let node = trie_state.pending_root_node.take();
+            let detach = trie_state.pending_folded_span_detached;
+            trie_state.pending_folded_span_detached = false;
             if committed && let Some(ref root) = pending {
                 trie_state.current_root = Some(root.root_hash);
                 trie_state.current_root_index = Some(root.index);
@@ -656,8 +687,12 @@ impl StateServiceCommitHandlers {
                 );
                 trie_state.root_horizon_initialized = true;
             }
-            pending
+            (pending, detach)
         };
+        if committed && detach_history {
+            self.detach_flat_history();
+            self.undo_ring.clear();
+        }
         if committed && let (Some(root), Some(ss)) = (pending_root, state_store) {
             let _ = ss.on_local_root_committed(&root);
         }
