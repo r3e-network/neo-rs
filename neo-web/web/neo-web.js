@@ -353,6 +353,7 @@ export class LightClient {
   #chain;
   #startSeq = 0;
   #syncing = null;
+  #syncListeners = new Set();
 
   constructor(neoWeb, rpc, network = "mainnet") {
     this.neoWeb = neoWeb;
@@ -374,6 +375,7 @@ export class LightClient {
    */
   async start(anchorHeight, verificationScript) {
     const seq = ++this.#startSeq;
+    this.#syncing = null;
     const peerHeight = (await this.rpc.blockCount()) - 1;
     if (seq !== this.#startSeq) {
       throw new Error("start superseded by a newer start call");
@@ -485,50 +487,57 @@ export class LightClient {
    * returns the new tip. `onProgress` is called with each new tip.
    */
   async sync(onProgress = () => {}) {
-    if (this.#syncing) {
-      return this.#syncing;
-    }
-    const seq = this.#startSeq;
-    const ensureCurrent = () => {
-      if (seq !== this.#startSeq) {
-        throw new Error("sync superseded by close or start");
+    const listener = typeof onProgress === "function" ? onProgress : null;
+    if (listener) this.#syncListeners.add(listener);
+    try {
+      if (this.#syncing && this.#syncing.seq === this.#startSeq) {
+        return await this.#syncing.promise;
       }
-    };
-    const run = (async () => {
-      const height = (await this.rpc.blockCount()) - 1;
-      ensureCurrent();
-      const next = (await this.tip()).index + 1;
-      ensureCurrent();
-      // Headers are fetched in parallel but verified in order, each against the
-      // tip before it. Attach rejection handlers immediately on enqueue so a
-      // later header rejecting before an earlier fetch settles never raises an
-      // unhandledRejection across event-loop turns.
-      const queue = [];
-      for (let index = next; index <= height; index++) {
-        const pending = this.rpc.header(index);
-        pending.catch(() => {});
-        queue.push(pending);
-        if (queue.length === HEADER_FETCHES) {
-          await this.#addHeader(queue.shift(), onProgress, ensureCurrent);
+      const seq = this.#startSeq;
+      const ensureCurrent = () => {
+        if (seq !== this.#startSeq) {
+          throw new Error("sync superseded by close or start");
+        }
+      };
+      const run = (async () => {
+        const height = (await this.rpc.blockCount()) - 1;
+        ensureCurrent();
+        const next = (await this.tip()).index + 1;
+        ensureCurrent();
+        // Headers are fetched in parallel but verified in order, each against the
+        // tip before it. Attach rejection handlers immediately on enqueue so a
+        // later header rejecting before an earlier fetch settles never raises an
+        // unhandledRejection across event-loop turns.
+        const queue = [];
+        for (let index = next; index <= height; index++) {
+          const pending = this.rpc.header(index);
+          pending.catch(() => {});
+          queue.push(pending);
+          if (queue.length === HEADER_FETCHES) {
+            await this.#addHeader(queue.shift(), ensureCurrent);
+          }
+        }
+        while (queue.length > 0) {
+          await this.#addHeader(queue.shift(), ensureCurrent);
+        }
+        ensureCurrent();
+        return this.tip();
+      })();
+      const entry = { seq, promise: run };
+      this.#syncing = entry;
+      try {
+        return await run;
+      } finally {
+        if (this.#syncing === entry) {
+          this.#syncing = null;
         }
       }
-      while (queue.length > 0) {
-        await this.#addHeader(queue.shift(), onProgress, ensureCurrent);
-      }
-      ensureCurrent();
-      return this.tip();
-    })();
-    this.#syncing = run;
-    try {
-      return await run;
     } finally {
-      if (this.#syncing === run) {
-        this.#syncing = null;
-      }
+      if (listener) this.#syncListeners.delete(listener);
     }
   }
 
-  async #addHeader(header, onProgress, ensureCurrent) {
+  async #addHeader(header, ensureCurrent) {
     const raw = await header;
     ensureCurrent();
     let tip;
@@ -542,7 +551,9 @@ export class LightClient {
         cause: error,
       });
     }
-    onProgress(tip);
+    for (const cb of Array.from(this.#syncListeners)) {
+      cb(tip);
+    }
   }
 
   /**

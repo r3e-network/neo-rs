@@ -635,3 +635,126 @@ test("estimate staleness and send double-click guards", async () => {
   await send1;
   assert.equal(elements.transaction.textContent, "0xtxhash");
 });
+
+test("failed start during sync does not wedge sync button or show stale errors", async () => {
+  let releaseSync;
+  let rejectStart;
+  let failStart = false;
+  class Client {
+    started = true;
+    rpc = {
+      blockCount: () =>
+        failStart
+          ? new Promise((_res, rej) => { rejectStart = rej; })
+          : Promise.resolve(16),
+    };
+    close() { this.started = false; }
+    async start(height) {
+      this.started = true;
+      return { anchor: { index: height, hash: "0xa" } };
+    }
+    sync() {
+      return new Promise((resolve) => { releaseSync = resolve; });
+    }
+    async tip() { return { index: 15, hash: "0xf" }; }
+  }
+  const { elements, fire } = loadPage(Client);
+  await fire("connect", "submit");
+  const s1 = fire("start");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(elements.sync.disabled, true);
+
+  failStart = true;
+  const s2 = fire("start");
+  rejectStart(new Error("boom"));
+  await s2;
+  releaseSync({ index: 15, hash: "0xf" });
+  await s1;
+  assert.equal(elements.sync.disabled, false);
+  assert.equal(elements.status.textContent, "boom");
+});
+
+test("superseded connect and estimate rejections do not overwrite status", async () => {
+  let rejectSlowConnect;
+  let rejectEstimate;
+  class Client {
+    started = true;
+    constructor(_w, rpc) {
+      this.url = rpc.url;
+      this.rpc = {
+        blockCount: () =>
+          rpc.url === "slow"
+            ? new Promise((_res, rej) => { rejectSlowConnect = rej; })
+            : Promise.resolve(11),
+      };
+    }
+    close() {}
+    async tip() { return { index: 10 }; }
+    estimateFees() {
+      return new Promise((_res, rej) => { rejectEstimate = rej; });
+    }
+  }
+  const { elements, fire } = loadPage(Client);
+  elements.rpc.value = "slow";
+  const c1 = fire("connect", "submit");
+  await new Promise((r) => setImmediate(r));
+  elements.rpc.value = "fast";
+  await fire("connect", "submit");
+  rejectSlowConnect(new Error("stale connect error"));
+  await c1;
+  assert.equal(elements.status.textContent, "Connected: the peer is at block 10.");
+
+  elements.token.value = "GAS";
+  elements.amount.value = "5";
+  elements.key.value = "0x" + "11".repeat(32);
+  await fire("import");
+  const est = fire("estimate");
+  await new Promise((r) => setImmediate(r));
+  elements.amount.value = "6";
+  elements.amount.input();
+  rejectEstimate(new Error("stale estimate error"));
+  await est;
+  assert.notEqual(elements.status.textContent, "stale estimate error");
+});
+
+test("LightClient.sync fans out progress and failed start does not poison next sync", async () => {
+  let tipIndex = 1;
+  let releaseHeader;
+  const headerGate = new Promise((resolve) => { releaseHeader = resolve; });
+  const client = new LightClient(
+    {
+      request(method) {
+        if (method === "chain_tip") return { index: tipIndex, hash: "0x" + tipIndex };
+        if (method === "chain_add_header") {
+          tipIndex++;
+          return { index: tipIndex, hash: "0x" + tipIndex };
+        }
+        return {};
+      },
+    },
+    {
+      async blockCount() { return 3; },
+      async header() { await headerGate; return new Uint8Array([1]); },
+    },
+  );
+  const seen1 = [];
+  const seen2 = [];
+  const p1 = client.sync((tip) => seen1.push(tip.index));
+  const p2 = client.sync((tip) => seen2.push(tip.index));
+  releaseHeader();
+  await Promise.all([p1, p2]);
+  assert.deepEqual(seen1, [2]);
+  assert.deepEqual(seen2, [2]);
+
+  // Simulate start() bumping #startSeq then failing before completion.
+  let releaseSync2;
+  client.rpc.blockCount = () => new Promise((resolve) => { releaseSync2 = resolve; });
+  const oldSync = client.sync();
+  client.rpc.blockCount = async () => { throw new Error("start failed"); };
+  await assert.rejects(() => client.start(0), /start failed/);
+  client.rpc.blockCount = async () => 2;
+  const freshTip = await client.sync();
+  assert.equal(freshTip.index, 2);
+  releaseSync2(3);
+  await assert.rejects(() => oldSync, /superseded/);
+});

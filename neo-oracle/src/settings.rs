@@ -344,12 +344,48 @@ fn resolve_dot_segments(input: &str) -> String {
     }
 }
 
+fn resolve_dot_segments_rfc3986(input: &str) -> String {
+    let trailing_slash =
+        input.ends_with('/') || matches!(input.rsplit('/').next(), Some("." | ".."));
+    let body = input.strip_prefix('/').unwrap_or(input);
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in body.split('/') {
+        match seg {
+            "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    let mut out = String::with_capacity(input.len() + 1);
+    for seg in segs {
+        if seg.is_empty() {
+            continue;
+        }
+        out.push('/');
+        out.push_str(seg);
+    }
+    if out.is_empty() {
+        "/".to_string()
+    } else {
+        if trailing_slash {
+            out.push('/');
+        }
+        out
+    }
+}
+
 fn normalize_wire_path(raw: &str) -> String {
     resolve_dot_segments(&percent_decode_non_slash_path(raw))
 }
 
 fn normalize_decoded_path(raw: &str) -> String {
     resolve_dot_segments(&percent_decode_path(raw).replace('\\', "/"))
+}
+
+fn normalize_rfc3986_decoded_path(raw: &str) -> String {
+    resolve_dot_segments_rfc3986(&percent_decode_path(raw).replace('\\', "/"))
 }
 
 #[derive(Clone, Copy)]
@@ -428,14 +464,17 @@ fn url_matches_rule(
         let pat_path = normalize_decoded_path(pat.path());
         let wire_path = normalize_wire_path(parsed.path());
         let decoded_path = normalize_decoded_path(parsed.path());
+        let rfc3986_path = normalize_rfc3986_decoded_path(parsed.path());
         return match mode {
             PathMatchMode::AnyView => {
                 path_matches_rule_path(&wire_path, &pat_path)
                     || path_matches_rule_path(&decoded_path, &pat_path)
+                    || path_matches_rule_path(&rfc3986_path, &pat_path)
             }
             PathMatchMode::AllViews => {
                 path_matches_rule_path(&wire_path, &pat_path)
                     && path_matches_rule_path(&decoded_path, &pat_path)
+                    && path_matches_rule_path(&rfc3986_path, &pat_path)
             }
         };
     }
@@ -749,5 +788,32 @@ mod tests {
         assert!(!hash_deny.is_url_allowed(
             "neofs:C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc/3nQH1L8u3eM9jt2mZCs6MyjzdjerdSzBkXCYYj4M4Znk/hash/007|08"
         ));
+
+        for bypass in [
+            "https://api.example.com/admin%2f%2f..%2fsecret",
+            "https://api.example.com/admin%5c%5c..%5csecret",
+            "https://api.example.com/admin%2f%2f..",
+        ] {
+            assert!(
+                !admin_deny.is_url_allowed(bypass),
+                "bypassed rfc3986 admin deny: {bypass}"
+            );
+        }
+        assert!(!slash_deny.is_url_allowed("https://api.example.com/admin%2f%2f.."));
+
+        let combined = OracleServiceSettings {
+            url_whitelist: vec!["https://api.example.com/public".to_string()],
+            url_blacklist: vec!["https://api.example.com/public/admin".to_string()],
+            ..Default::default()
+        };
+        for bypass in [
+            "https://api.example.com/public/admin%2f%2f..%2fsecret",
+            "https://api.example.com/public/a%2f%2f..%2f..%2fadmin",
+        ] {
+            assert!(
+                !combined.is_url_allowed(bypass),
+                "bypassed combined whitelist/blacklist: {bypass}"
+            );
+        }
     }
 }
