@@ -345,3 +345,69 @@ test("LightClient.sync attaches rejection handlers to queued header fetches", as
   await assert.rejects(() => client.sync(), /bad header/);
   assert.ok(rejectedHandlers >= 1);
 });
+
+test("LightClient.sync handles early queued header rejections without unhandledRejection", async () => {
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const client = new LightClient({
+      request(method) {
+        if (method === "chain_tip") return { index: 0 };
+        return { index: 1, hash: "0x1" };
+      },
+    }, {
+      async blockCount() { return 5; },
+      header(index) {
+        if (index === 1) {
+          return new Promise((r) => setTimeout(() => r(new Uint8Array(10)), 50));
+        }
+        return new Promise((_, rej) => setTimeout(() => rej(new Error(`early-${index}`)), 5));
+      },
+    });
+    await assert.rejects(() => client.sync(), /early-2/);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("LightClient.sync aborts if superseded by close and start reusing slot 0", async () => {
+  let resolveHeader;
+  let entered;
+  const headerEntered = new Promise((r) => { entered = r; });
+  const calls = [];
+  const oldProgress = [];
+  let nextHandle = 0;
+  const client = new LightClient({
+    request(method, params) {
+      if (method === "chain_open") return { chain: nextHandle++, index: 0, hash: "0x0" };
+      if (method === "chain_close") { nextHandle = 0; return {}; }
+      if (method === "chain_tip") return { index: 0, hash: "0x0" };
+      if (method === "chain_add_header") {
+        calls.push(params.chain);
+        return { index: 1, hash: "0x1" };
+      }
+      return {};
+    },
+  }, {
+    async blockCount() { return 2; },
+    async designatedByRole() { return []; },
+    async blockHash() { return "0x0"; },
+    header(index) {
+      if (index === 0) return Promise.resolve(new Uint8Array(10));
+      entered();
+      return new Promise((r) => { resolveHeader = r; });
+    },
+  });
+  await client.start(0);
+  const s1 = client.sync((tip) => oldProgress.push(tip));
+  await headerEntered;
+  client.close();
+  await client.start(0);
+  resolveHeader(new Uint8Array(10));
+  await assert.rejects(() => s1, /superseded/);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(oldProgress, []);
+});

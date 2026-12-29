@@ -116,15 +116,6 @@ impl TaskManager {
             return;
         }
 
-        if hash != HEADER_TASK_HASH {
-            self.record_known_hash(hash);
-        }
-        if allow_empty_block_supply {
-            self.remove_available_task_from_all(&hash);
-        } else {
-            entry.session.available_tasks.remove(&hash);
-        }
-
         // Any copy the peer sends proves that it has taken its last block
         // request out of its mailbox, so the next one may be sent.
         match (&block, block_index) {
@@ -167,7 +158,8 @@ impl TaskManager {
         }
         let mut disconnect = None;
 
-        let evicted_dropped = if let Some(block_payload) = block {
+        let mut overflow_dropped = None;
+        let mut evicted_dropped = if let Some(block_payload) = block {
             // Keep the fast-sync request pipeline full after each delivered block;
             // persistence may lag behind block download by many blocks.
             let index = block_payload.index();
@@ -184,6 +176,8 @@ impl TaskManager {
                         // turned one overflow into millions of repeat drops.
                         // The copies other sessions wait for stay requested.
                         should_request = false;
+                        overflow_dropped = Some((index, hash));
+                        let _ = super::peer_commands::expect_repeat(&entry.peer, hash);
                         note_received_block_drop(
                             &peer_ref,
                             index,
@@ -221,9 +215,20 @@ impl TaskManager {
         } else {
             Vec::new()
         };
+        if let Some(item) = overflow_dropped {
+            evicted_dropped.push(item);
+        }
         self.forget_unheld_hashes(&evicted_dropped);
 
         if supplied {
+            if hash != HEADER_TASK_HASH {
+                self.record_known_hash(hash);
+            }
+            if allow_empty_block_supply {
+                self.remove_available_task_from_all(&hash);
+            } else {
+                entry.session.available_tasks.remove(&hash);
+            }
             // C# v3.11.2 `OnTaskCompleted` fully releases the global slots
             // (`globalInvTasks.Remove` / `globalIndexTasks.Remove`) and clears the
             // entry from every session, not only the sender's: with
@@ -244,8 +249,11 @@ impl TaskManager {
                     other.session.note_height_supplied(index);
                 }
             }
-        } else if completed_inv {
-            self.decrement_inv_task(&hash);
+        } else {
+            entry.session.available_tasks.remove(&hash);
+            if completed_inv {
+                self.decrement_inv_task(&hash);
+            }
         }
         // Otherwise the copies the other sessions still wait for are the only
         // way to get the height: a payload dropped here cancels none of them.

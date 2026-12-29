@@ -95,11 +95,20 @@ fn parse_context_item(value: &Value) -> Result<ParsedContextItem, RpcError> {
         let signatures_obj = signatures_val
             .as_object()
             .ok_or_else(|| context_err("'signatures' must be a JSON object"))?;
+        let mut seen_keys = std::collections::HashSet::with_capacity(signatures_obj.len());
         for (pubkey_hex, sig_val) in signatures_obj {
             let pubkey_bytes = Hex::try_decode(pubkey_hex)
                 .map_err(|_| context_err(format!("invalid public key '{pubkey_hex}'")))?;
-            ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &pubkey_bytes)
+            let point = ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &pubkey_bytes)
                 .map_err(|err| context_err(format!("invalid public key '{pubkey_hex}': {err}")))?;
+            let canonical = point
+                .encode_point(true)
+                .map_err(|err| context_err(format!("invalid public key '{pubkey_hex}': {err}")))?;
+            if !seen_keys.insert(canonical) {
+                return Err(context_err(format!(
+                    "duplicate signature public key '{pubkey_hex}'"
+                )));
+            }
             let sig_str = sig_val
                 .as_str()
                 .ok_or_else(|| context_err("signature value must be a Base64 string"))?;
@@ -184,7 +193,11 @@ fn parse_context_object(
         let script_hash = UInt160::parse(hash_str)
             .map_err(|err| context_err(format!("invalid item script hash '{hash_str}': {err}")))?;
         let parsed_item = parse_context_item(item_val)?;
-        items.insert(script_hash, parsed_item);
+        if items.insert(script_hash, parsed_item).is_some() {
+            return Err(context_err(format!(
+                "duplicate item script hash '{hash_str}'"
+            )));
+        }
     }
 
     let signers = tx.signers();
@@ -229,4 +242,64 @@ pub(super) fn relay(server: &RpcServer, params: &[Value]) -> Result<Value, RpcEr
         );
     }
     super::admit_raw_transaction(server, transaction, size_bytes, "relay")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_primitives::WitnessScope;
+    use neo_protocol::signer::Signer;
+    use serde_json::json;
+
+    #[test]
+    fn relay_rejects_duplicate_keys_and_points() {
+        let kp = neo_wallets::KeyPair::generate().unwrap();
+        let compressed = Hex::encode(kp.compressed_public_key());
+        let uncompressed = Hex::encode(
+            kp.get_public_key_point()
+                .unwrap()
+                .encode_point(false)
+                .unwrap(),
+        );
+        let sig_b64 = Base64::encode([0x33u8; 64]);
+
+        let mut sigs = Map::new();
+        sigs.insert(compressed, Value::String(sig_b64.clone()));
+        sigs.insert(uncompressed, Value::String(sig_b64));
+        let err = parse_context_item(&json!({
+            "script": Base64::encode([]),
+            "parameters": [],
+            "signatures": sigs,
+        }))
+        .err()
+        .expect("expected duplicate key error");
+        assert!(
+            err.to_string().contains("duplicate signature public key"),
+            "{err:?}"
+        );
+
+        let hash = UInt160::from([0x44; 20]);
+        let mut tx = Transaction::new();
+        tx.set_script(vec![neo_vm::OpCode::RET as u8]);
+        tx.set_signers(vec![Signer::new(hash, WitnessScope::NONE)]);
+        let mut writer = neo_primitives::codec::BinaryWriter::new();
+        tx.serialize_unsigned(&mut writer).unwrap();
+        let data_b64 = Base64::encode(writer.into_bytes());
+        let with_prefix = hash.to_string();
+        let bare = with_prefix.trim_start_matches("0x").to_string();
+        let mut items = Map::new();
+        items.insert(with_prefix, json!({ "parameters": [] }));
+        items.insert(bare, json!({ "parameters": [] }));
+        let ctx = json!({
+            "type": TX_VERIFIABLE_TYPE,
+            "data": data_b64,
+            "network": 860_833_102u32,
+            "items": items,
+        });
+        let err2 = parse_context_object(ctx.as_object().unwrap(), 860_833_102).unwrap_err();
+        assert!(
+            err2.to_string().contains("duplicate item script hash"),
+            "{err2:?}"
+        );
+    }
 }

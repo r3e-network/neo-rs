@@ -422,35 +422,44 @@ export class LightClient {
    * returns the new tip. `onProgress` is called with each new tip.
    */
   async sync(onProgress = () => {}) {
+    const seq = this.#startSeq;
+    const ensureCurrent = () => {
+      if (seq !== this.#startSeq) {
+        throw new Error("sync superseded by close or start");
+      }
+    };
     const height = (await this.rpc.blockCount()) - 1;
+    ensureCurrent();
     const next = (await this.tip()).index + 1;
+    ensureCurrent();
     // Headers are fetched in parallel but verified in order, each against the
-    // tip before it.
+    // tip before it. Attach rejection handlers immediately on enqueue so a
+    // later header rejecting before an earlier fetch settles never raises an
+    // unhandledRejection across event-loop turns.
     const queue = [];
-    try {
-      for (let index = next; index <= height; index++) {
-        queue.push(this.rpc.header(index));
-        if (queue.length === HEADER_FETCHES) {
-          await this.#addHeader(queue.shift(), onProgress);
-        }
-      }
-      while (queue.length > 0) {
-        await this.#addHeader(queue.shift(), onProgress);
-      }
-    } finally {
-      for (const pending of queue) {
-        pending.catch(() => {});
+    for (let index = next; index <= height; index++) {
+      const pending = this.rpc.header(index);
+      pending.catch(() => {});
+      queue.push(pending);
+      if (queue.length === HEADER_FETCHES) {
+        await this.#addHeader(queue.shift(), onProgress, ensureCurrent);
       }
     }
+    while (queue.length > 0) {
+      await this.#addHeader(queue.shift(), onProgress, ensureCurrent);
+    }
+    ensureCurrent();
     return this.tip();
   }
 
-  async #addHeader(header, onProgress) {
+  async #addHeader(header, onProgress, ensureCurrent) {
+    const raw = await header;
+    ensureCurrent();
     let tip;
     try {
       tip = this.neoWeb.request("chain_add_header", {
         chain: this.#chain,
-        header: toBase64(await header),
+        header: toBase64(raw),
       });
     } catch (error) {
       throw new Error(`the light client rejected a header: ${error.message}`, {

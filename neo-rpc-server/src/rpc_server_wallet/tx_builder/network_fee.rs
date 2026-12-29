@@ -84,6 +84,24 @@ fn calculate_network_fee_impl(
     max_execution_cost: i64,
 ) -> Result<i64, String> {
     let deadline = std::time::Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT;
+    calculate_network_fee_with_deadline(
+        tx,
+        snapshot,
+        settings,
+        account_script,
+        max_execution_cost,
+        deadline,
+    )
+}
+
+fn calculate_network_fee_with_deadline(
+    tx: &Transaction,
+    snapshot: &PersistenceDataCache,
+    settings: &ProtocolSettings,
+    account_script: Option<&AccountScriptResolver<'_>>,
+    max_execution_cost: i64,
+    deadline: std::time::Instant,
+) -> Result<i64, String> {
     // `Transaction::script_hashes_for_verifying` is exactly its signer accounts
     // (see `neo_execution::ledger::validation::resolver`); use the protocol accessor
     // directly so `neo-wallets` need not depend on `neo-ledger`.
@@ -169,6 +187,11 @@ fn calculate_network_fee_impl(
                 .checked_add(added_size)
                 .ok_or_else(|| "Transaction size overflowed i64".to_string())?;
 
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "Smart contract {contract_hash} verification timed out."
+                ));
+            }
             let snapshot_clone = Arc::new(snapshot.clone_cache());
             let mut engine = ApplicationEngine::new(
                 TriggerType::Verification,
@@ -194,6 +217,11 @@ fn calculate_network_fee_impl(
             }
 
             let vm_state = engine.execute_allow_fault();
+            if engine.execution_timed_out() {
+                return Err(format!(
+                    "Smart contract {contract_hash} verification timed out."
+                ));
+            }
             if vm_state == VmState::HALT {
                 if engine.result_stack().len() != 1 {
                     return Err(format!(
@@ -297,4 +325,74 @@ where
         }
     }
     builder.to_array()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_execution::application_engine::TEST_MODE_GAS;
+    use neo_execution::contract_state::{ContractState, NefFile};
+    use neo_execution::manifest::{ContractAbi, ContractManifest, ContractMethodDescriptor};
+    use neo_primitives::WitnessScope;
+    use neo_protocol::payloads::Witness;
+    use neo_protocol::signer::Signer;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn calculate_network_fee_fails_on_expired_deadline() {
+        let system = crate::test_support::test_system();
+        let mut script = ScriptBuilder::new();
+        script.emit_jump(OpCode::JMP, 0).unwrap();
+        let nef = NefFile::new("loop".to_string(), script.into_array());
+        let mut manifest = ContractManifest::new("LoopVerify".to_string());
+        manifest.abi = ContractAbi::new(
+            vec![
+                ContractMethodDescriptor::new(
+                    "verify".to_string(),
+                    vec![],
+                    ContractParameterType::Boolean,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            ],
+            vec![],
+        );
+        let hash = ContractState::calculate_hash(&UInt160::zero(), nef.checksum, &manifest.name);
+        let contract = ContractState::new(99, hash, nef, manifest);
+        let mut cache = system.context().store_snapshot_cache();
+        crate::test_support::store_contract_state(&mut cache, &contract);
+        cache.try_commit().unwrap();
+
+        let mut tx = Transaction::new();
+        tx.set_script(vec![OpCode::RET as u8]);
+        tx.set_signers(vec![Signer::new(hash, WitnessScope::NONE)]);
+        tx.set_witnesses(vec![Witness::new_with_scripts(vec![], vec![])]);
+
+        let snap = system.context().store_snapshot_cache();
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        let err = calculate_network_fee_with_deadline(
+            &tx,
+            snap.data_cache(),
+            system.settings(),
+            None,
+            TEST_MODE_GAS,
+            past,
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+
+        let tight = std::time::Instant::now() + std::time::Duration::from_millis(5);
+        let err2 = calculate_network_fee_with_deadline(
+            &tx,
+            snap.data_cache(),
+            system.settings(),
+            None,
+            TEST_MODE_GAS,
+            tight,
+        )
+        .unwrap_err();
+        assert!(err2.contains("timed out"), "{err2}");
+    }
 }

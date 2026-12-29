@@ -868,7 +868,12 @@ pub(super) struct CachedAssetHead {
 }
 
 impl CachedAssetHead {
-    fn new(asset: UInt160, name: String, symbol: Option<String>, decimals: String) -> Arc<Self> {
+    pub(super) fn new(
+        asset: UInt160,
+        name: String,
+        symbol: Option<String>,
+        decimals: String,
+    ) -> Arc<Self> {
         let mut buf = Vec::with_capacity(128);
         buf.extend_from_slice(b"{\"assethash\":\"");
         let _ = std::io::Write::write_fmt(&mut buf, format_args!("{asset}"));
@@ -964,7 +969,7 @@ pub(crate) struct AssetMetadataCache {
 }
 
 impl AssetMetadataCache {
-    fn insert_metadata(
+    pub(super) fn insert_metadata(
         &self,
         view: (usize, u64),
         asset: UInt160,
@@ -992,6 +997,19 @@ impl AssetMetadataCache {
                 .as_ref()
                 .filter(|(cached_view, _)| *cached_view == view)
                 .and_then(|(_, entries)| entries.get(asset).cloned())
+        })
+    }
+
+    fn has_present_for_view(&self, view: (usize, u64)) -> bool {
+        self.inner.try_read().is_some_and(|guard| {
+            guard
+                .as_ref()
+                .filter(|(cached_view, _)| *cached_view == view)
+                .is_some_and(|(_, entries)| {
+                    entries
+                        .values()
+                        .any(|entry| matches!(entry, CachedAssetMetadata::Present { .. }))
+                })
         })
     }
 
@@ -1068,6 +1086,12 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
     let mut assets: BTreeMap<[u8; UInt160::LENGTH], Option<RawAssetBalances>> = BTreeMap::new();
     let mut last_missing = None;
     let mut remaining = max_results;
+    let scan_cap = if max_results == 0 {
+        0
+    } else {
+        max_results.saturating_mul(16).clamp(1024, 16_384)
+    };
+    let mut scanned_rows = 0usize;
     let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(10);
     let metadata_deadline = std::time::Instant::now()
         + TrackerBase::rpc_vm_timeout()
@@ -1114,6 +1138,10 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
         }
 
         for (raw_key, raw_value) in page {
+            scanned_rows += 1;
+            if scanned_rows > scan_cap {
+                break 'pages;
+            }
             let key = K::deserialize(&mut MemoryReader::new(&raw_key[1..]))
                 .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
             let mut reader = MemoryReader::new(&raw_value);
@@ -1155,55 +1183,64 @@ pub(super) fn asset_balances_raw<K: BalanceKey>(
                         }
                         None => {
                             if std::time::Instant::now() >= metadata_deadline {
-                                continue;
-                            }
-                            let chain = chain_cache.get_or_insert_with(|| {
-                                StoreCache::new_from_snapshot_with_config(
-                                    chain_snapshot
-                                        .take()
-                                        .expect("chain_snapshot moved once into StoreCache"),
-                                    DataCacheConfig {
-                                        enable_hot_key_cache: false,
-                                        track_reads_in_write_cache: false,
-                                        ..DataCacheConfig::default()
-                                    },
-                                )
-                            });
-                            let snapshot = chain.data_cache();
-                            let context = BalanceContext::new(snapshot);
-                            let gas_before = remaining_vm_gas;
-                            let Some(deployment) = balance_deployment(server, snapshot, &asset)?
-                            else {
+                                if !K::COUNT_TOKENS
+                                    && !view.is_some_and(|v| {
+                                        server.asset_metadata_cache.has_present_for_view(v)
+                                    })
+                                {
+                                    break 'pages;
+                                }
+                                None
+                            } else {
+                                let chain = chain_cache.get_or_insert_with(|| {
+                                    StoreCache::new_from_snapshot_with_config(
+                                        chain_snapshot
+                                            .take()
+                                            .expect("chain_snapshot moved once into StoreCache"),
+                                        DataCacheConfig {
+                                            enable_hot_key_cache: false,
+                                            track_reads_in_write_cache: false,
+                                            ..DataCacheConfig::default()
+                                        },
+                                    )
+                                });
+                                let snapshot = chain.data_cache();
+                                let context = BalanceContext::new(snapshot);
+                                let gas_before = remaining_vm_gas;
+                                let Some(deployment) =
+                                    balance_deployment(server, snapshot, &asset)?
+                                else {
+                                    if can_use_view_cache {
+                                        server.asset_metadata_cache.insert(
+                                            view.expect("verified Some"),
+                                            asset,
+                                            CachedAssetMetadata::Absent,
+                                        );
+                                    }
+                                    last_missing = Some(asset);
+                                    continue;
+                                };
+                                let head = indexed_asset_head(
+                                    &context,
+                                    settings,
+                                    &asset,
+                                    deployment,
+                                    &mut remaining_vm_gas,
+                                    metadata_deadline,
+                                );
                                 if can_use_view_cache {
-                                    server.asset_metadata_cache.insert(
+                                    server.asset_metadata_cache.insert_metadata(
                                         view.expect("verified Some"),
                                         asset,
-                                        CachedAssetMetadata::Absent,
+                                        &head,
+                                        gas_before.saturating_sub(remaining_vm_gas).max(0),
                                     );
                                 }
-                                last_missing = Some(asset);
-                                continue;
-                            };
-                            let head = indexed_asset_head(
-                                &context,
-                                settings,
-                                &asset,
-                                deployment,
-                                &mut remaining_vm_gas,
-                                metadata_deadline,
-                            );
-                            if can_use_view_cache {
-                                server.asset_metadata_cache.insert_metadata(
-                                    view.expect("verified Some"),
-                                    asset,
-                                    &head,
-                                    gas_before.saturating_sub(remaining_vm_gas).max(0),
-                                );
+                                head.ok().map(|head| RawAssetBalances {
+                                    head,
+                                    entries: Vec::new(),
+                                })
                             }
-                            head.ok().map(|head| RawAssetBalances {
-                                head,
-                                entries: Vec::new(),
-                            })
                         }
                     };
                     if metadata.is_none() && !K::COUNT_TOKENS {

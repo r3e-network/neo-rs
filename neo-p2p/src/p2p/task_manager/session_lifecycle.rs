@@ -39,6 +39,13 @@ impl TaskManager {
             for index in entry.session.index_tasks.keys() {
                 self.decrement_index_task(*index);
             }
+            let dropped: Vec<(u32, neo_primitives::UInt256)> = entry
+                .session
+                .received_block
+                .into_iter()
+                .filter(|(index, _)| *index > self.last_seen_persisted_index)
+                .collect();
+            self.forget_unheld_hashes(&dropped);
         }
         self.request_tasks_all();
     }

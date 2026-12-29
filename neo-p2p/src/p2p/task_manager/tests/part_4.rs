@@ -450,3 +450,115 @@ fn known_hashes_cleared_on_drop_and_evict() {
     manager.recover_persistence_frontier(11, &[peer_id]);
     assert!(!manager.is_known_hash(&hash_recover));
 }
+
+#[test]
+fn rejected_duplicate_overflow_and_disconnect_do_not_poison_known_hashes() {
+    let mut manager = TaskManager::new();
+    manager.last_seen_persisted_index = 10;
+    let (m_tx, mut m_rx) = mpsc::channel(8);
+    let malicious = PeerRef::new(crate::p2p::allocate_peer_id(), m_tx, mpsc::channel(8).0);
+    let m_id = insert_session(&mut manager, &malicious);
+    let (h_tx, _h_rx) = mpsc::channel(8);
+    let honest = PeerRef::new(crate::p2p::allocate_peer_id(), h_tx, mpsc::channel(8).0);
+    let h_id = insert_session(&mut manager, &honest);
+
+    // 1. Conflicting block (Disconnect) must not poison known_hashes or strip honest available_tasks.
+    let mut fake = Block::new();
+    fake.header.set_index(12);
+    fake.header.set_nonce(1);
+    let fake_hash = fake.hash();
+    let mut real = Block::new();
+    real.header.set_index(12);
+    real.header.set_nonce(2);
+    let real_hash = real.hash();
+    {
+        let entry = manager.sessions.get_mut(&m_id).unwrap();
+        entry.session.register_index_task(12);
+        entry.session.store_received_block(12, fake_hash);
+    }
+    manager
+        .sessions
+        .get_mut(&h_id)
+        .unwrap()
+        .session
+        .available_tasks
+        .insert(real_hash);
+    manager.complete_inventory(&malicious, real_hash, Some(Arc::new(real)), Some(12));
+    assert!(!manager.is_known_hash(&real_hash));
+    assert!(
+        manager.sessions[&h_id]
+            .session
+            .available_tasks
+            .contains(&real_hash)
+    );
+
+    // 2. Duplicate completion (block = None, allow_empty_block_supply = false) must not re-poison.
+    let dup_hash = UInt256::from([0x81; 32]);
+    manager
+        .sessions
+        .get_mut(&m_id)
+        .unwrap()
+        .session
+        .register_inv_task(dup_hash);
+    manager.increment_inv_task(dup_hash);
+    manager
+        .sessions
+        .get_mut(&h_id)
+        .unwrap()
+        .session
+        .available_tasks
+        .insert(dup_hash);
+    manager.complete_inventory_duplicate(&malicious, dup_hash, 12);
+    assert!(!manager.is_known_hash(&dup_hash));
+    assert!(
+        manager.sessions[&h_id]
+            .session
+            .available_tasks
+            .contains(&dup_hash)
+    );
+
+    // 3. Receive buffer overflow sends ExpectRepeat and does not poison known_hashes.
+    let fill_limit =
+        u32::try_from(crate::p2p::sessions::task_session::TaskSession::MAX_RECEIVED_BLOCKS)
+            .expect("MAX_RECEIVED_BLOCKS fits in u32");
+    {
+        let entry = manager.sessions.get_mut(&m_id).unwrap();
+        for offset in 0..fill_limit {
+            entry
+                .session
+                .store_received_block(100 + offset, UInt256::from([0x40; 32]));
+        }
+        entry.session.register_index_task(100 + fill_limit);
+    }
+    let mut overflow_block = Block::new();
+    overflow_block.header.set_index(100 + fill_limit);
+    overflow_block.header.set_nonce(9);
+    let overflow_hash = overflow_block.hash();
+    manager.complete_inventory(
+        &malicious,
+        overflow_hash,
+        Some(Arc::new(overflow_block)),
+        Some(100 + fill_limit),
+    );
+    assert!(!manager.is_known_hash(&overflow_hash));
+    let mut saw_repeat = false;
+    while let Ok(cmd) = m_rx.try_recv() {
+        if matches!(cmd, RemoteNodeCommand::ExpectRepeat { hash } if hash == overflow_hash) {
+            saw_repeat = true;
+        }
+    }
+    assert!(saw_repeat, "overflow must send ExpectRepeat");
+
+    // 4. Disconnecting sole holder of unpersisted received block clears known_hashes.
+    let sole_hash = UInt256::from([0x99; 32]);
+    manager.known_hashes.try_add(sole_hash);
+    manager
+        .sessions
+        .get_mut(&h_id)
+        .unwrap()
+        .session
+        .received_block
+        .insert(50, sole_hash);
+    manager.remove_session_by_id(h_id);
+    assert!(!manager.is_known_hash(&sole_hash));
+}

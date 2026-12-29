@@ -979,6 +979,75 @@ async fn tracker_slow_asset_does_not_starve_gas_metadata() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn nep11_max_results_counts_timed_out_asset_after_deadline() {
+    use crate::rpc_server_tokens_tracker::helpers::{CachedAssetHead, asset_balances_raw};
+    use crate::tokens_tracker::trackers::tracker_base::TEST_RPC_TIMEOUT;
+    let (server, store) = limited_balance_server();
+    let system = server.system();
+    let user = UInt160::from([0x0a; 20]);
+
+    let a1 = UInt160::from([0x01; 20]);
+    let a2 = UInt160::from([0x02; 20]);
+    for (id, hash) in [(21, a1), (22, a2)] {
+        let mut script = ScriptBuilder::new();
+        script.emit_push_int(0);
+        script.emit_opcode(OpCode::RET);
+        let symbol = script.len() as i32;
+        script.emit_push_string("NFT");
+        script.emit_opcode(OpCode::RET);
+        let mut contract = token_with_metadata(script, symbol);
+        contract.id = id;
+        contract.hash = hash;
+        let mut chain = system.context().store_snapshot_cache();
+        stage_token_deployment(&BalanceContext::new(chain.data_cache()), &contract);
+        chain.try_commit().unwrap();
+        write_tracker_entry(
+            &store,
+            Nep11Tracker::rpc_prefixes().0,
+            &Nep11BalanceKey::new(user, hash, vec![1]),
+            &TokenBalance {
+                balance: BigInt::from(1),
+                last_updated_block: 0,
+            },
+        );
+    }
+    system
+        .get_service::<TokensTrackerService>()
+        .unwrap()
+        .unwrap()
+        .commit_external_deltas_with_tip(Default::default(), 0, Some(system.genesis_block().hash()))
+        .unwrap();
+
+    // Warm only a2 into asset_metadata_cache so a1 is an uncached miss.
+    let snap = system.store().try_snapshot().unwrap();
+    let view = snap.pinned_rpc_view().expect("view");
+    drop(snap);
+    server.asset_metadata_cache.insert_metadata(
+        view,
+        a2,
+        &Ok(CachedAssetHead::new(
+            a2,
+            "NFT2".to_string(),
+            Some("NFT2".to_string()),
+            "0".to_string(),
+        )),
+        0,
+    );
+
+    // With max_results = 1 and an expired deadline, timed-out a1 counts against
+    // remaining, so cached a2 must not bypass the cap.
+    let prev = TEST_RPC_TIMEOUT.replace(std::time::Duration::ZERO);
+    let bounded = asset_balances_raw::<Nep11BalanceKey>(
+        &server,
+        &[json!(user.to_string())],
+        crate::rpc_server_tokens_tracker::helpers::NEP_11,
+    )
+    .unwrap();
+    TEST_RPC_TIMEOUT.set(prev);
+    assert!(bounded.1.is_empty(), "a2 must not bypass max_results=1");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn tracker_consistency_rejects_balance_rows_ahead_of_the_checkpoint() {
     let (server, store) = limited_balance_server();
     let system = server.system();

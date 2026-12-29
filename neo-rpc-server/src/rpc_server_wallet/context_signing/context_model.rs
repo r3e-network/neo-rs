@@ -237,6 +237,12 @@ impl ContextItem {
                 let encoded_point = point
                     .encode_point(true)
                     .map_err(|err| format!("invalid public key '{pubkey_hex}': {err}"))?;
+                if signatures
+                    .iter()
+                    .any(|(existing, _)| existing == &encoded_point)
+                {
+                    return Err(format!("duplicate signature public key '{pubkey_hex}'"));
+                }
                 let sig_str = sig_val
                     .as_str()
                     .ok_or_else(|| "signature value must be a Base64 string".to_string())?;
@@ -337,6 +343,9 @@ impl ParsedContractContext {
         for (hash_str, item_val) in items_obj {
             let script_hash = UInt160::parse(hash_str)
                 .map_err(|err| format!("invalid item script hash '{hash_str}': {err}"))?;
+            if items.iter().any(|(existing, _)| existing == &script_hash) {
+                return Err(format!("duplicate item script hash '{hash_str}'"));
+            }
             let parsed_item = ContextItem::from_json(item_val)?;
             items.push((script_hash, parsed_item));
         }
@@ -518,5 +527,84 @@ impl ParsedContractContext {
             "items": items_map,
             "network": self.network,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_primitives::WitnessScope;
+    use neo_protocol::signer::Signer;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn context_model_rejects_duplicate_keys_and_points() {
+        let kp = neo_wallets::KeyPair::generate().unwrap();
+        let compressed = Hex::encode(kp.compressed_public_key());
+        let uncompressed = Hex::encode(
+            kp.get_public_key_point()
+                .unwrap()
+                .encode_point(false)
+                .unwrap(),
+        );
+        let sig_b64 = Base64::encode([0x11u8; 64]);
+
+        // Case variant duplicate ECPoint rejected.
+        let mut sigs_case = Map::new();
+        sigs_case.insert(
+            compressed.to_ascii_lowercase(),
+            Value::String(sig_b64.clone()),
+        );
+        sigs_case.insert(
+            compressed.to_ascii_uppercase(),
+            Value::String(sig_b64.clone()),
+        );
+        let err = ContextItem::from_json(&json!({
+            "script": Base64::encode([]),
+            "parameters": [],
+            "signatures": sigs_case,
+        }))
+        .err()
+        .expect("expected duplicate key error");
+        assert!(err.contains("duplicate signature public key"), "{err}");
+
+        // Compressed vs uncompressed duplicate ECPoint rejected.
+        let mut sigs_form = Map::new();
+        sigs_form.insert(compressed, Value::String(sig_b64.clone()));
+        sigs_form.insert(uncompressed, Value::String(sig_b64));
+        let err2 = ContextItem::from_json(&json!({
+            "script": Base64::encode([]),
+            "parameters": [],
+            "signatures": sigs_form,
+        }))
+        .err()
+        .expect("expected duplicate key error");
+        assert!(err2.contains("duplicate signature public key"), "{err2}");
+
+        // Duplicate UInt160 item keys ("0x..." vs bare hex) rejected.
+        let system = crate::test_support::test_system();
+        let hash = UInt160::from([0x22; 20]);
+        let mut tx = Transaction::new();
+        tx.set_script(vec![neo_vm::OpCode::RET as u8]);
+        tx.set_signers(vec![Signer::new(hash, WitnessScope::NONE)]);
+        let mut writer = neo_primitives::codec::BinaryWriter::new();
+        tx.serialize_unsigned(&mut writer).unwrap();
+        let data_b64 = Base64::encode(writer.into_bytes());
+        let with_prefix = hash.to_string();
+        let bare = with_prefix.trim_start_matches("0x").to_string();
+        let mut items = Map::new();
+        items.insert(with_prefix, json!({ "parameters": [] }));
+        items.insert(bare, json!({ "parameters": [] }));
+        let ctx_json = json!({
+            "type": "Neo.Network.P2P.Payloads.Transaction",
+            "data": data_b64,
+            "network": system.settings().network,
+            "items": items,
+        });
+        let snap = system.context().store_snapshot_cache();
+        let err3 =
+            ParsedContractContext::from_json(ctx_json.as_object().unwrap(), snap.data_cache())
+                .err()
+                .expect("expected duplicate item error");
+        assert!(err3.contains("duplicate item script hash"), "{err3}");
     }
 }
