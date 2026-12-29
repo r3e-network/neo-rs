@@ -352,6 +352,7 @@ function signingKey(key) {
 export class LightClient {
   #chain;
   #startSeq = 0;
+  #syncing = null;
 
   constructor(neoWeb, rpc, network = "mainnet") {
     this.neoWeb = neoWeb;
@@ -466,6 +467,7 @@ export class LightClient {
 
   close() {
     this.#startSeq++;
+    this.#syncing = null;
     if (this.started) {
       const chain = this.#chain;
       this.#chain = undefined;
@@ -483,34 +485,47 @@ export class LightClient {
    * returns the new tip. `onProgress` is called with each new tip.
    */
   async sync(onProgress = () => {}) {
+    if (this.#syncing) {
+      return this.#syncing;
+    }
     const seq = this.#startSeq;
     const ensureCurrent = () => {
       if (seq !== this.#startSeq) {
         throw new Error("sync superseded by close or start");
       }
     };
-    const height = (await this.rpc.blockCount()) - 1;
-    ensureCurrent();
-    const next = (await this.tip()).index + 1;
-    ensureCurrent();
-    // Headers are fetched in parallel but verified in order, each against the
-    // tip before it. Attach rejection handlers immediately on enqueue so a
-    // later header rejecting before an earlier fetch settles never raises an
-    // unhandledRejection across event-loop turns.
-    const queue = [];
-    for (let index = next; index <= height; index++) {
-      const pending = this.rpc.header(index);
-      pending.catch(() => {});
-      queue.push(pending);
-      if (queue.length === HEADER_FETCHES) {
+    const run = (async () => {
+      const height = (await this.rpc.blockCount()) - 1;
+      ensureCurrent();
+      const next = (await this.tip()).index + 1;
+      ensureCurrent();
+      // Headers are fetched in parallel but verified in order, each against the
+      // tip before it. Attach rejection handlers immediately on enqueue so a
+      // later header rejecting before an earlier fetch settles never raises an
+      // unhandledRejection across event-loop turns.
+      const queue = [];
+      for (let index = next; index <= height; index++) {
+        const pending = this.rpc.header(index);
+        pending.catch(() => {});
+        queue.push(pending);
+        if (queue.length === HEADER_FETCHES) {
+          await this.#addHeader(queue.shift(), onProgress, ensureCurrent);
+        }
+      }
+      while (queue.length > 0) {
         await this.#addHeader(queue.shift(), onProgress, ensureCurrent);
       }
+      ensureCurrent();
+      return this.tip();
+    })();
+    this.#syncing = run;
+    try {
+      return await run;
+    } finally {
+      if (this.#syncing === run) {
+        this.#syncing = null;
+      }
     }
-    while (queue.length > 0) {
-      await this.#addHeader(queue.shift(), onProgress, ensureCurrent);
-    }
-    ensureCurrent();
-    return this.tip();
   }
 
   async #addHeader(header, onProgress, ensureCurrent) {

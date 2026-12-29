@@ -164,13 +164,24 @@
     $("balance-account").addEventListener("input", clearBalance);
     $("balance-token").addEventListener("change", clearBalance);
 
+    let connectSeq = 0;
+    let startSeq = 0;
+    let transferSeq = 0;
+    let syncing = false;
+
     const clearTransfer = () => {
+      transferSeq++;
       transfer = undefined;
       signed = undefined;
       $("transaction").textContent = "";
       $("sign").disabled = true;
       $("send").disabled = true;
     };
+
+    for (const id of ["recipient", "amount", "system-fee", "network-fee", "valid-until"]) {
+      $(id).addEventListener("input", clearTransfer);
+    }
+    $("token").addEventListener("change", clearTransfer);
 
     const clearChainInfo = () => {
       $("anchor-info").textContent = "none";
@@ -184,7 +195,7 @@
       $("create").disabled = !connected;
       $("import").disabled = !connected;
       $("start").disabled = !connected;
-      $("sync").disabled = !started;
+      $("sync").disabled = !started || syncing;
       $("follow").disabled = !started;
       $("check").disabled = !started;
       const canTransfer = started && Boolean(account);
@@ -202,7 +213,9 @@
     };
 
     $("connect").addEventListener("submit", act(async () => {
-      neoWeb ??= await loadNeoWeb();
+      const seq = ++connectSeq;
+      startSeq++;
+      syncing = false;
       clearInterval(follow);
       $("follow").checked = false;
       clearBalance();
@@ -211,8 +224,14 @@
       client?.close();
       client = undefined;
       updateActionButtons();
+      neoWeb ??= await loadNeoWeb();
+      if (seq !== connectSeq) return;
       const nextClient = new LightClient(neoWeb, new NeoRpc($("rpc").value.trim()), $("network").value);
       const height = (await nextClient.rpc.blockCount()) - 1;
+      if (seq !== connectSeq) {
+        nextClient.close();
+        return;
+      }
       client = nextClient;
       updateActionButtons();
       show(`Connected: the peer is at block ${height}.`);
@@ -244,8 +263,20 @@
     }));
 
     $("start").addEventListener("click", act(async () => {
+      const targetClient = client;
+      if (!targetClient) return;
+      const cSeq = connectSeq;
+      const sSeq = ++startSeq;
       const back = Number($("anchor").value) || 0;
-      const { anchor } = await client.start((await client.rpc.blockCount()) - 1 - back);
+      const height = (await targetClient.rpc.blockCount()) - 1 - back;
+      if (cSeq !== connectSeq || sSeq !== startSeq || client !== targetClient) return;
+      const { anchor } = await targetClient.start(height);
+      if (cSeq !== connectSeq || client !== targetClient) {
+        targetClient.close();
+        return;
+      }
+      if (sSeq !== startSeq) return;
+      syncing = false;
       clearInterval(follow);
       $("follow").checked = false;
       clearBalance();
@@ -257,8 +288,28 @@
     }));
 
     const sync = async () => {
-      showTip(await client.sync(showTip));
-      show("Headers verified.");
+      const targetClient = client;
+      if (!targetClient?.started || syncing) return;
+      const cSeq = connectSeq;
+      const sSeq = startSeq;
+      const isCurrent = () =>
+        cSeq === connectSeq && sSeq === startSeq && client === targetClient;
+      syncing = true;
+      updateActionButtons();
+      try {
+        const tip = await targetClient.sync((next) => {
+          if (isCurrent()) showTip(next);
+        });
+        if (isCurrent()) {
+          showTip(tip);
+          show("Headers verified.");
+        }
+      } finally {
+        if (isCurrent()) {
+          syncing = false;
+          updateActionButtons();
+        }
+      }
     };
 
     $("sync").addEventListener("click", act(sync));
@@ -298,7 +349,21 @@
 
     $("estimate").addEventListener("click", act(async () => {
       clearTransfer();
-      const fees = await client.estimateFees(await transferRequest(), account.key);
+      const tSeq = transferSeq;
+      const cSeq = connectSeq;
+      const sSeq = startSeq;
+      const targetClient = client;
+      const targetAccount = account;
+      const fees = await targetClient.estimateFees(await transferRequest(), targetAccount.key);
+      if (
+        tSeq !== transferSeq ||
+        cSeq !== connectSeq ||
+        sSeq !== startSeq ||
+        client !== targetClient ||
+        account !== targetAccount
+      ) {
+        return;
+      }
       $("system-fee").value = formatAmount(fees.systemFee, 8);
       $("network-fee").value = formatAmount(fees.networkFee, 8);
       show("Fees estimated by the peer; set before you build.");
@@ -306,7 +371,20 @@
 
     $("build").addEventListener("click", act(async () => {
       clearTransfer();
-      transfer = await client.buildTransfer(await transferRequest());
+      const tSeq = transferSeq;
+      const cSeq = connectSeq;
+      const sSeq = startSeq;
+      const targetClient = client;
+      const built = await targetClient.buildTransfer(await transferRequest());
+      if (
+        tSeq !== transferSeq ||
+        cSeq !== connectSeq ||
+        sSeq !== startSeq ||
+        client !== targetClient
+      ) {
+        return;
+      }
+      transfer = built;
       signed = undefined;
       $("transaction").textContent = transfer.hash;
       $("sign").disabled = false;
@@ -315,16 +393,52 @@
     }));
 
     $("sign").addEventListener("click", act(async () => {
-      signed = await client.signTransfer(transfer.transaction, account.key);
+      const tSeq = transferSeq;
+      const cSeq = connectSeq;
+      const sSeq = startSeq;
+      const targetClient = client;
+      const built = transfer;
+      const key = account.key;
+      const result = await targetClient.signTransfer(built.transaction, key);
+      if (
+        tSeq !== transferSeq ||
+        cSeq !== connectSeq ||
+        sSeq !== startSeq ||
+        client !== targetClient ||
+        transfer !== built
+      ) {
+        return;
+      }
+      signed = result;
       $("send").disabled = false;
       show("Transaction signed. Sending it is final.");
     }));
 
     $("send").addEventListener("click", act(async () => {
-      const hash = await client.rpc.relay(signed.transaction);
+      const toSend = signed;
+      if (!toSend || $("send").disabled) return;
+      const tSeq = transferSeq;
+      const cSeq = connectSeq;
+      const sSeq = startSeq;
+      const targetClient = client;
+      const isCurrent = () =>
+        tSeq === transferSeq &&
+        cSeq === connectSeq &&
+        sSeq === startSeq &&
+        client === targetClient &&
+        signed === toSend;
       $("send").disabled = true;
-      $("transaction").textContent = hash;
-      show(`Sent to the peer: ${hash}. Watch for it in a block.`);
+      try {
+        const hash = await targetClient.rpc.relay(toSend.transaction);
+        if (!isCurrent()) return;
+        $("transaction").textContent = hash;
+        show(`Sent to the peer: ${hash}. Watch for it in a block.`);
+      } catch (error) {
+        if (isCurrent()) {
+          $("send").disabled = false;
+          throw error;
+        }
+      }
     }));
   </script>
 </body>

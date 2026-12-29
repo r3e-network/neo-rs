@@ -142,19 +142,28 @@ impl OracleServiceSettings {
         }
         let host_lower = parsed.host_str().map(normalize_host);
 
-        // Check blacklist first
+        // Check blacklist first (block if either raw wire or decoded path matches).
         for blocked in &self.url_blacklist {
-            if url_matches_rule(&parsed, host_lower.as_deref(), blocked) {
+            if url_matches_rule(
+                &parsed,
+                host_lower.as_deref(),
+                blocked,
+                PathMatchMode::AnyView,
+            ) {
                 return false;
             }
         }
 
-        // If whitelist is not empty, URL must match at least one pattern
+        // If whitelist is not empty, URL must match at least one pattern in both views.
         if !self.url_whitelist.is_empty() {
-            return self
-                .url_whitelist
-                .iter()
-                .any(|allowed| url_matches_rule(&parsed, host_lower.as_deref(), allowed));
+            return self.url_whitelist.iter().any(|allowed| {
+                url_matches_rule(
+                    &parsed,
+                    host_lower.as_deref(),
+                    allowed,
+                    PathMatchMode::AllViews,
+                )
+            });
         }
 
         true
@@ -283,12 +292,35 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn normalize_rule_path(raw: &str) -> String {
-    let decoded = percent_decode_path(raw);
+fn percent_decode_non_slash_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded == b'/' || decoded == b'\\' {
+                out.extend_from_slice(&bytes[i..i + 3]);
+            } else {
+                out.push(decoded);
+            }
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_dot_segments(input: &str) -> String {
     let trailing_slash =
-        decoded.ends_with('/') || matches!(decoded.rsplit('/').next(), Some("." | ".."));
+        input.ends_with('/') || matches!(input.rsplit('/').next(), Some("." | ".."));
     let mut segs: Vec<&str> = Vec::new();
-    for seg in decoded.split('/') {
+    for seg in input.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
@@ -300,7 +332,7 @@ fn normalize_rule_path(raw: &str) -> String {
     if segs.is_empty() {
         "/".to_string()
     } else {
-        let mut out = String::with_capacity(decoded.len() + 1);
+        let mut out = String::with_capacity(input.len() + 1);
         for seg in segs {
             out.push('/');
             out.push_str(seg);
@@ -310,6 +342,29 @@ fn normalize_rule_path(raw: &str) -> String {
         }
         out
     }
+}
+
+fn normalize_wire_path(raw: &str) -> String {
+    resolve_dot_segments(&percent_decode_non_slash_path(raw))
+}
+
+fn normalize_decoded_path(raw: &str) -> String {
+    resolve_dot_segments(&percent_decode_path(raw).replace('\\', "/"))
+}
+
+#[derive(Clone, Copy)]
+enum PathMatchMode {
+    AnyView,
+    AllViews,
+}
+
+fn path_matches_rule_path(candidate: &str, pat_path: &str) -> bool {
+    pat_path == "/"
+        || candidate == pat_path
+        || (pat_path.ends_with('/') && candidate.starts_with(pat_path))
+        || candidate
+            .strip_prefix(pat_path)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn neofs_url_matches_rule(url: &str, rule: &str) -> bool {
@@ -324,9 +379,16 @@ fn neofs_url_matches_rule(url: &str, rule: &str) -> bool {
     fn normalize_neofs_path(s: &str) -> String {
         let rest = &s[6..];
         let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-        percent_decode_path(rest.trim_matches('/'))
-            .trim_matches('/')
-            .to_string()
+        let decoded = percent_decode_path(rest.trim_matches('/'));
+        let trimmed = decoded.trim_matches('/');
+        let mut segs: Vec<String> = trimmed.split('/').map(ToOwned::to_owned).collect();
+        if segs.len() >= 4
+            && matches!(segs[2].as_str(), "range" | "hash")
+            && let Ok((offset, length)) = neo_neofs::range::parse_range(&segs[3])
+        {
+            segs[3] = format!("{offset}|{length}");
+        }
+        segs.join("/")
     }
     let pat_path = normalize_neofs_path(rule);
     if pat_path.is_empty() {
@@ -339,7 +401,12 @@ fn neofs_url_matches_rule(url: &str, rule: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn url_matches_rule(parsed: &url::Url, host_lower: Option<&str>, rule: &str) -> bool {
+fn url_matches_rule(
+    parsed: &url::Url,
+    host_lower: Option<&str>,
+    rule: &str,
+    mode: PathMatchMode,
+) -> bool {
     let pattern = rule.trim();
     if pattern.is_empty() {
         return false;
@@ -358,14 +425,19 @@ fn url_matches_rule(parsed: &url::Url, host_lower: Option<&str>, rule: &str) -> 
         if parsed.port_or_known_default() != pat.port_or_known_default() {
             return false;
         }
-        let pat_path = normalize_rule_path(pat.path());
-        let parsed_path = normalize_rule_path(parsed.path());
-        return pat_path == "/"
-            || parsed_path == pat_path
-            || (pat_path.ends_with('/') && parsed_path.starts_with(&pat_path))
-            || parsed_path
-                .strip_prefix(&pat_path)
-                .is_some_and(|rest| rest.starts_with('/'));
+        let pat_path = normalize_decoded_path(pat.path());
+        let wire_path = normalize_wire_path(parsed.path());
+        let decoded_path = normalize_decoded_path(parsed.path());
+        return match mode {
+            PathMatchMode::AnyView => {
+                path_matches_rule_path(&wire_path, &pat_path)
+                    || path_matches_rule_path(&decoded_path, &pat_path)
+            }
+            PathMatchMode::AllViews => {
+                path_matches_rule_path(&wire_path, &pat_path)
+                    && path_matches_rule_path(&decoded_path, &pat_path)
+            }
+        };
     }
     let host_pat = normalize_host(pattern.trim_start_matches("*."));
     if host_pat.is_empty() {
@@ -411,36 +483,44 @@ mod tests {
         let sibling = url::Url::parse("https://api.example.com/v10/rates").unwrap();
         let evil = url::Url::parse("https://api.example.com/v1evil").unwrap();
 
-        assert!(url_matches_rule(
-            &matched,
-            Some("api.example.com"),
-            "https://api.example.com/v1"
-        ));
-        assert!(url_matches_rule(
-            &nested,
-            Some("api.example.com"),
-            "https://api.example.com/v1"
-        ));
-        assert!(!url_matches_rule(
-            &sibling,
-            Some("api.example.com"),
-            "https://api.example.com/v1"
-        ));
-        assert!(!url_matches_rule(
-            &evil,
-            Some("api.example.com"),
-            "https://api.example.com/v1"
-        ));
-        assert!(url_matches_rule(
-            &nested,
-            Some("api.example.com"),
-            "https://api.example.com/v1/"
-        ));
-        assert!(!url_matches_rule(
-            &sibling,
-            Some("api.example.com"),
-            "https://api.example.com/v1/"
-        ));
+        for mode in [PathMatchMode::AnyView, PathMatchMode::AllViews] {
+            assert!(url_matches_rule(
+                &matched,
+                Some("api.example.com"),
+                "https://api.example.com/v1",
+                mode,
+            ));
+            assert!(url_matches_rule(
+                &nested,
+                Some("api.example.com"),
+                "https://api.example.com/v1",
+                mode,
+            ));
+            assert!(!url_matches_rule(
+                &sibling,
+                Some("api.example.com"),
+                "https://api.example.com/v1",
+                mode,
+            ));
+            assert!(!url_matches_rule(
+                &evil,
+                Some("api.example.com"),
+                "https://api.example.com/v1",
+                mode,
+            ));
+            assert!(url_matches_rule(
+                &nested,
+                Some("api.example.com"),
+                "https://api.example.com/v1/",
+                mode,
+            ));
+            assert!(!url_matches_rule(
+                &sibling,
+                Some("api.example.com"),
+                "https://api.example.com/v1/",
+                mode,
+            ));
+        }
     }
 
     #[test]
@@ -607,11 +687,67 @@ mod tests {
         for bypass in [
             "https://api.example.com/admin%2f.",
             "https://api.example.com/admin/sub%2f..",
+            "https://api.example.com/admin/..%2fpublic",
+            "https://api.example.com/admin/..%2f",
         ] {
             assert!(
                 !slash_deny.is_url_allowed(bypass),
                 "bypassed slash: {bypass}"
             );
         }
+
+        let admin_deny = OracleServiceSettings {
+            url_blacklist: vec!["https://api.example.com/admin".to_string()],
+            ..Default::default()
+        };
+        for bypass in [
+            "https://api.example.com/admin/..%2fpublic",
+            "https://api.example.com/admin/..%2f",
+        ] {
+            assert!(
+                !admin_deny.is_url_allowed(bypass),
+                "bypassed admin deny: {bypass}"
+            );
+        }
+
+        let public_allow = OracleServiceSettings {
+            url_whitelist: vec!["https://api.example.com/public".to_string()],
+            ..Default::default()
+        };
+        assert!(public_allow.is_url_allowed("https://api.example.com/public/sub/../item"));
+        for bypass in [
+            "https://api.example.com/admin/..%2fpublic",
+            "https://api.example.com/public/..%2fadmin",
+            "https://api.example.com/admin/..%5cpublic",
+        ] {
+            assert!(
+                !public_allow.is_url_allowed(bypass),
+                "bypassed public whitelist: {bypass}"
+            );
+        }
+
+        let range_lz_deny = OracleServiceSettings {
+            url_blacklist: vec![neofs_range_rule.to_string()],
+            ..Default::default()
+        };
+        for variant in [
+            "neofs:C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc/3nQH1L8u3eM9jt2mZCs6MyjzdjerdSzBkXCYYj4M4Znk/range/010|020",
+            "neofs:C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc/3nQH1L8u3eM9jt2mZCs6MyjzdjerdSzBkXCYYj4M4Znk/range/010%7C020",
+        ] {
+            assert!(
+                !range_lz_deny.is_url_allowed(variant),
+                "bypassed range leading zero: {variant}"
+            );
+        }
+        let hash_deny = OracleServiceSettings {
+            url_blacklist: vec![
+                "neofs:C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc/3nQH1L8u3eM9jt2mZCs6MyjzdjerdSzBkXCYYj4M4Znk/hash/7|8"
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        assert!(!hash_deny.is_url_allowed(
+            "neofs:C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc/3nQH1L8u3eM9jt2mZCs6MyjzdjerdSzBkXCYYj4M4Znk/hash/007|08"
+        ));
     }
 }

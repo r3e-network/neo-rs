@@ -454,3 +454,184 @@ test("page resets stale transfer on reconnect and signs with account.key", async
   assert.equal(elements.sign.disabled, true);
   assert.equal(elements.send.disabled, true);
 });
+
+function loadPage(Client, extra = {}) {
+  const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+  const script = html.split('from "./neo-web.js";')[1].split("</script>")[0];
+  const elements = Object.fromEntries(
+    [...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, {
+      value: "", textContent: "", placeholder: "", disabled: false, checked: false,
+      classList: { toggle() {} },
+      listeners: {},
+      addEventListener(action, handler) { this.listeners[action] = handler; this[action] = handler; },
+    }]),
+  );
+  runInNewContext(script, {
+    document: { getElementById: (id) => elements[id] },
+    loadNeoWeb: async () => ({ request: () => ({ address: "N1", scriptHash: account }) }),
+    clearInterval, setInterval: () => 1,
+    NeoRpc: class { constructor(url) { this.url = url; } },
+    LightClient: Client, NATIVE_TOKENS, formatAmount,
+    parseAmount: (v) => v || "0",
+    ...extra,
+  });
+  const fire = (id, event = "click") => elements[id][event]({ preventDefault() {} });
+  return { elements, fire };
+}
+
+test("editing transfer inputs clears stale build and sign state", async () => {
+  class Client {
+    started = true;
+    rpc = { async blockCount() { return 16; } };
+    close() {}
+    async tip() { return { index: 15 }; }
+    async buildTransfer() { return { transaction: "unsigned", hash: "0xold" }; }
+    async signTransfer() { return { transaction: "signed", hash: "0xold" }; }
+  }
+  const { elements, fire } = loadPage(Client);
+  elements.token.value = "GAS";
+  elements.amount.value = "10";
+  elements.key.value = "0x" + "11".repeat(32);
+  await fire("connect", "submit");
+  await fire("import");
+  await fire("build");
+  await fire("sign");
+  assert.equal(elements.sign.disabled, false);
+  assert.equal(elements.send.disabled, false);
+  assert.equal(elements.transaction.textContent, "0xold");
+
+  elements.recipient.value = "Nother";
+  elements.recipient.input();
+  assert.equal(elements.sign.disabled, true);
+  assert.equal(elements.send.disabled, true);
+  assert.equal(elements.transaction.textContent, "");
+});
+
+test("overlapping connect and start drop stale clients without leaking", async () => {
+  const gates = [];
+  const closed = [];
+  const started = [];
+  class Client {
+    started = false;
+    constructor(_w, rpc) {
+      this.url = rpc.url;
+      this.rpc = {
+        blockCount: () => new Promise((resolve) => gates.push({ url: rpc.url, resolve })),
+      };
+    }
+    close() { this.started = false; closed.push(this.url); }
+    async start(height) {
+      this.started = true;
+      started.push({ url: this.url, height });
+      return { anchor: { index: height, hash: "0x" + this.url } };
+    }
+    async sync() { return { index: 10, hash: "0x" + this.url }; }
+    async tip() { return { index: 10 }; }
+  }
+  const { elements, fire } = loadPage(Client);
+  elements.rpc.value = "slow";
+  const c1 = fire("connect", "submit");
+  await new Promise((r) => setImmediate(r));
+  elements.rpc.value = "fast";
+  const c2 = fire("connect", "submit");
+  await new Promise((r) => setImmediate(r));
+  gates[1].resolve(11);
+  await c2;
+  gates[0].resolve(99);
+  await c1;
+  assert.ok(closed.includes("slow"));
+  assert.equal(elements.status.textContent, "Connected: the peer is at block 10.");
+
+  // Start on "fast", switch to "next" while blockCount is in flight.
+  const s1 = fire("start");
+  elements.rpc.value = "next";
+  const c3 = fire("connect", "submit");
+  await new Promise((r) => setImmediate(r));
+  gates[3].resolve(21);
+  await c3;
+  gates[2].resolve(11);
+  await s1;
+  assert.equal(started.length, 0);
+  assert.equal(elements.status.textContent, "Connected: the peer is at block 20.");
+});
+
+test("LightClient.sync deduplicates concurrent calls", async () => {
+  let heightCalls = 0;
+  let addCalls = 0;
+  let tipIndex = 1;
+  let releaseHeader;
+  const headerGate = new Promise((resolve) => { releaseHeader = resolve; });
+  const client = new LightClient(
+    {
+      request(method) {
+        if (method === "chain_tip") return { index: tipIndex, hash: "0x" + tipIndex };
+        if (method === "chain_add_header") {
+          addCalls++;
+          tipIndex++;
+          return { index: tipIndex, hash: "0x" + tipIndex };
+        }
+        return {};
+      },
+    },
+    {
+      async blockCount() { heightCalls++; return 3; },
+      async header() { await headerGate; return new Uint8Array([1]); },
+    },
+  );
+  const p1 = client.sync();
+  const p2 = client.sync();
+  releaseHeader();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(heightCalls, 1);
+  assert.equal(addCalls, 1);
+  assert.equal(r1.index, 2);
+  assert.equal(r2.index, 2);
+});
+
+test("estimate staleness and send double-click guards", async () => {
+  let releaseEstimate;
+  let releaseRelay;
+  let relayCalls = 0;
+  class Client {
+    started = true;
+    rpc = {
+      async blockCount() { return 16; },
+      relay() {
+        relayCalls++;
+        return new Promise((resolve) => { releaseRelay = resolve; });
+      },
+    };
+    close() {}
+    async tip() { return { index: 15 }; }
+    estimateFees() { return new Promise((resolve) => { releaseEstimate = resolve; }); }
+    async buildTransfer() { return { transaction: "u", hash: "0xh" }; }
+    async signTransfer() { return { transaction: "s", hash: "0xh" }; }
+  }
+  const { elements, fire } = loadPage(Client);
+  elements.token.value = "GAS";
+  elements.amount.value = "5";
+  elements["system-fee"].value = "0";
+  elements["network-fee"].value = "0";
+  elements.key.value = "0x" + "11".repeat(32);
+  await fire("connect", "submit");
+  await fire("import");
+
+  const est = fire("estimate");
+  await new Promise((r) => setImmediate(r));
+  elements.amount.value = "6";
+  elements.amount.input();
+  releaseEstimate({ systemFee: "999", networkFee: "888" });
+  await est;
+  assert.equal(elements["system-fee"].value, "0");
+  assert.equal(elements["network-fee"].value, "0");
+
+  await fire("build");
+  await fire("sign");
+  const send1 = fire("send");
+  assert.equal(elements.send.disabled, true);
+  await fire("send");
+  assert.equal(relayCalls, 1);
+  releaseRelay("0xtxhash");
+  await send1;
+  assert.equal(elements.transaction.textContent, "0xtxhash");
+});
