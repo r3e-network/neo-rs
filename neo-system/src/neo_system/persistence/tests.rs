@@ -2301,3 +2301,162 @@ async fn default_committed_handler_sees_fast_batch_runtime_cache() {
     assert_eq!(*observer.0.lock().unwrap(), vec![(1, 2), (2, 2)]);
     system.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn commit_fast_batch_flushes_deferred_blocks() {
+    let settings = ProtocolSettings::default_settings();
+    let system = NeoSystem::new(settings, None, None).expect("system");
+    let context = system.context();
+    let h0 = system.genesis_block().hash();
+    let b1 = empty_block_at(1, h0);
+    let h1 = b1.hash();
+    let b2 = empty_block_at(2, h1);
+    let h2 = b2.hash();
+
+    let store =
+        crate::neo_system::persistence::snapshot_store::SystemSnapshotStore::for_block_batch(
+            system.store(),
+            None,
+            2,
+        );
+    let batch = store.block_batch().expect("block batch");
+    let block_snapshot = batch.open_logical_snapshot();
+    let mut deferred = vec![(h1, b1)];
+    let mut staged = Vec::new();
+    let mut state_advanced = false;
+    system
+        .commit_fast_batch_logical_block(
+            &context,
+            batch.as_ref(),
+            &block_snapshot,
+            b2,
+            h2,
+            &[],
+            &mut staged,
+            false,
+            true,
+            false,
+            false,
+            &mut deferred,
+            &mut state_advanced,
+        )
+        .expect("commit fast batch logical block");
+
+    assert!(deferred.is_empty(), "deferred blocks must be flushed first");
+    assert!(
+        state_advanced,
+        "flushing runtime cache must mark state_advanced"
+    );
+    assert_eq!(system.current_block_index(), 2);
+    let ledger = context.ledger_handle();
+    assert_eq!(ledger.block_hash_at(1), Some(h1));
+    assert_eq!(ledger.block_hash_at(2), Some(h2));
+    system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_session_error_poisons_system() {
+    let settings = ProtocolSettings::testnet();
+    let mem = MemoryStore::new();
+    let provider1: Arc<dyn StoreProvider> = Arc::new(FlakyStoreProvider {
+        store: FlakyStore {
+            inner: mem.clone(),
+            fail_commits: Arc::new(AtomicBool::new(false)),
+        },
+    });
+    let state_settings = crate::state_service::StateServiceSettings {
+        full_state: true,
+        path: String::new(),
+        network: settings.network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: neo_primitives::UnhandledExceptionPolicy::StopPlugin,
+    };
+    let system1 = NeoSystem::new_with_state_service(
+        settings.clone(),
+        Some(provider1),
+        None,
+        Some(state_settings.clone()),
+    )
+    .expect("state-service system");
+    let genesis_hash = system1.genesis_block().hash();
+    system1.shutdown().await.expect("shutdown");
+
+    let provider2: Arc<dyn StoreProvider> = Arc::new(FlakyStoreProvider {
+        store: FlakyStore {
+            inner: mem.clone(),
+            fail_commits: Arc::new(AtomicBool::new(false)),
+        },
+    });
+    let system = NeoSystem::new_with_state_service(
+        settings.clone(),
+        Some(provider2),
+        None,
+        Some(state_settings),
+    )
+    .expect("reopened state-service system");
+    system.set_execution_mode(ExecutionMode::Auto);
+
+    // Delete all genesis MPT nodes AFTER reopen so startup recovery passes with
+    // `current_root_node == None` and empty `node_cache`, then `trie.apply_changes`
+    // fails inside `session.advance_block_changes` AFTER `b1` advances `LedgerContext`.
+    let mut node_prefix = Vec::with_capacity(5);
+    node_prefix.extend_from_slice(&i32::MIN.to_le_bytes());
+    node_prefix.push(crate::state_service::commit_handlers::PREFIX_TRIE_NODE);
+    let keys: Vec<Vec<u8>> = mem
+        .snapshot()
+        .find(Some(&node_prefix), SeekDirection::Forward)
+        .map(|(k, _)| k)
+        .collect();
+    assert!(!keys.is_empty(), "expected genesis trie nodes");
+    let mut writable = mem.clone();
+    for k in keys {
+        writable.delete(k).expect("delete trie node");
+    }
+
+    let sender = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let mut script = ScriptBuilder::new();
+    script
+        .emit_push_int(1)
+        .emit_push_int(2)
+        .emit_opcode(OpCode::ADD)
+        .emit_opcode(OpCode::DROP)
+        .emit_opcode(OpCode::RET);
+    let mut tx = Transaction::new();
+    tx.set_nonce(1);
+    tx.set_system_fee(100_000_000);
+    tx.set_network_fee(10_000);
+    tx.set_valid_until_block(100);
+    tx.set_signers(vec![Signer::new(sender, WitnessScope::CALLED_BY_ENTRY)]);
+    tx.set_witnesses(vec![Witness::new()]);
+    tx.set_script(script.to_array());
+
+    let mut header1 = Header::new();
+    header1.set_index(1);
+    header1.set_prev_hash(genesis_hash);
+    header1.set_next_consensus(UInt160::zero());
+    header1.set_timestamp(1_700_000_000_000);
+    header1.witness = Witness::new();
+    let mut b1 = Block {
+        header: header1,
+        transactions: vec![tx],
+    };
+    b1.rebuild_merkle_root();
+    let b2 = empty_block_at(2, b1.hash());
+
+    let err = expect_err(system.persist_block_batch(vec![b1, b2]));
+    assert!(
+        err.contains("MPT batch update failed"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        system.is_persistence_poisoned(),
+        "advance_block_changes failure after fallback persist must poison persistence"
+    );
+    let follow_err = expect_err(system.persist_block(empty_block_at(1, genesis_hash)));
+    assert!(
+        follow_err.to_lowercase().contains("poisoned"),
+        "unexpected follow-up error: {follow_err}"
+    );
+    system.shutdown().await.expect("shutdown");
+}

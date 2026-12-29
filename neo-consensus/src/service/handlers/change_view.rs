@@ -70,6 +70,7 @@ impl ConsensusService {
         if let Some((expected_view, _)) = self.context.change_views.get(&payload.validator_index)
             && new_view <= *expected_view
         {
+            self.try_advance_ready_change_view()?;
             return Ok(());
         }
 
@@ -294,6 +295,29 @@ impl ConsensusService {
         Ok(())
     }
 
+    /// Retries a view transition if recorded `ChangeView` votes already form a
+    /// quorum for a higher view (e.g. after a transient channel send error).
+    pub(in crate::service) fn try_advance_ready_change_view(&mut self) -> ConsensusResult<bool> {
+        if self.finalization_pending
+            || self.context.has_sent_commit()
+            || self.context.view_number == u8::MAX
+        {
+            return Ok(false);
+        }
+        let Some(max_view) = self.context.change_views.values().map(|&(v, _)| v).max() else {
+            return Ok(false);
+        };
+        if max_view > self.context.view_number
+            && let Some(target_view) = ((self.context.view_number + 1)..=max_view)
+                .rev()
+                .find(|&v| self.context.has_enough_change_views(v))
+        {
+            self.change_view(target_view)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Changes to a new view
     fn change_view(&mut self, new_view: u8) -> ConsensusResult<()> {
         let old_view = self.context.view_number;
@@ -345,6 +369,14 @@ impl ConsensusService {
             )?;
         }
 
+        // Publish `ViewChanged` before mutating round state so a bounded-channel
+        // failure leaves `view_number` and `pending_commits` intact for retry.
+        self.send_event(ConsensusEvent::ViewChanged {
+            block_index: self.context.block_index,
+            old_view,
+            new_view,
+        })?;
+
         // Preserve current-view pending commits (received before PrepareRequest
         // in the old view) across view change so they stay counted toward
         // committed-or-lost checks, block duplicates, and appear in Recovery.
@@ -363,17 +395,12 @@ impl ConsensusService {
             }
         }
         self.context.reset_for_new_view(new_view, timestamp);
+        self.prepare_response_pending = false;
         // Recovery replay uses the C# recovery-primary branch: the new primary
         // gets the full backoff interval instead of the initial proposal delay.
         if self.is_recovering && self.context.is_primary() {
             self.context.change_timer_for_view(timestamp, new_view);
         }
-
-        self.send_event(ConsensusEvent::ViewChanged {
-            block_index: self.context.block_index,
-            old_view,
-            new_view,
-        })?;
 
         // The new primary starts its proposal only after the initial timer.
         Ok(())

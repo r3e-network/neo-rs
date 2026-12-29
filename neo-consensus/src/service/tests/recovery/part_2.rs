@@ -1585,3 +1585,300 @@ async fn recovery_updates_last_seen_for_verified_inner_validators() {
         Some(&height)
     );
 }
+
+#[tokio::test]
+async fn test_backpressure_change_view_recovers() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service =
+        ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx.clone());
+    service.start(2, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Buffer a pre-proposal pending commit so we verify it is preserved on failure.
+    service
+        .pending_commits
+        .insert(2, (0, vec![0xAA; 64], vec![0xBB; 2]));
+
+    // Sub-case A: channel full when broadcasting ChangeAgreement inside change_view.
+    tx.try_send(ConsensusEvent::RequestTransactions {
+        block_index: 0,
+        max_count: 0,
+    })
+    .unwrap();
+    let mut last_err = None;
+    for validator_index in 1..=3 {
+        let msg = ChangeViewMessage::new(2, 0, validator_index, 1_500, ChangeViewReason::Timeout);
+        let mut payload = ConsensusPayload::new(
+            network,
+            2,
+            validator_index,
+            0,
+            ConsensusMessageType::ChangeView,
+            msg.serialize(),
+        );
+        sign_payload(&service, &mut payload, &keys[validator_index as usize]);
+        if let Err(err) = service.process_message(payload) {
+            last_err = Some(err);
+        }
+    }
+    assert!(matches!(
+        last_err,
+        Some(crate::ConsensusError::ChannelSendError(_))
+    ));
+    assert_eq!(service.context().view_number, 0);
+    assert!(service.pending_commits.contains_key(&2));
+
+    // First drain lets ChangeAgreement occupy the sole slot; ViewChanged still fails cleanly.
+    while rx.try_recv().is_ok() {}
+    assert!(matches!(
+        service.on_timer_tick(1_000),
+        Err(crate::ConsensusError::ChannelSendError(_))
+    ));
+    assert_eq!(service.context().view_number, 0);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ConsensusEvent::BroadcastMessage(p)) if p.message_type == ConsensusMessageType::ChangeView
+    ));
+    // Second tick needs only ViewChanged and completes the view transition.
+    service.on_timer_tick(1_000).unwrap();
+    assert_eq!(service.context().view_number, 1);
+    let mut saw_view_changed = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            ConsensusEvent::ViewChanged {
+                block_index: 2,
+                old_view: 0,
+                new_view: 1
+            }
+        ) {
+            saw_view_changed = true;
+        }
+    }
+    assert!(saw_view_changed, "timer tick must emit ViewChanged");
+
+    // Sub-case B: ChangeAgreement takes the sole slot and ViewChanged hits backpressure;
+    // duplicate ChangeView retries and completes the transition after drain.
+    let (tx2, mut rx2) = mpsc::channel(1);
+    let (validators2, keys2) = create_validators_with_keys(4);
+    let mut svc2 = ConsensusService::new(
+        network,
+        validators2,
+        Some(0),
+        keys2[0].to_vec(),
+        tx2.clone(),
+    );
+    svc2.start(3, 1_000, UInt256::zero(), 0).unwrap();
+    svc2.pending_commits
+        .insert(2, (0, vec![0xCC; 64], vec![0xDD; 2]));
+    let mut last_err2 = None;
+    for validator_index in 1..=3 {
+        let msg = ChangeViewMessage::new(3, 0, validator_index, 1_500, ChangeViewReason::Timeout);
+        let mut payload = ConsensusPayload::new(
+            network,
+            3,
+            validator_index,
+            0,
+            ConsensusMessageType::ChangeView,
+            msg.serialize(),
+        );
+        sign_payload(&svc2, &mut payload, &keys2[validator_index as usize]);
+        if let Err(err) = svc2.process_message(payload) {
+            last_err2 = Some(err);
+        }
+    }
+    assert!(matches!(
+        last_err2,
+        Some(crate::ConsensusError::ChannelSendError(_))
+    ));
+    assert_eq!(svc2.context().view_number, 0);
+    assert!(svc2.pending_commits.contains_key(&2));
+    // Verify ChangeAgreement occupied the single slot and ViewChanged was not dropped silently.
+    assert!(matches!(
+        rx2.try_recv(),
+        Ok(ConsensusEvent::BroadcastMessage(p)) if p.message_type == ConsensusMessageType::ChangeView
+    ));
+    let dup = ChangeViewMessage::new(3, 0, 1, 1_600, ChangeViewReason::Timeout);
+    let mut dup_payload = ConsensusPayload::new(
+        network,
+        3,
+        1,
+        0,
+        ConsensusMessageType::ChangeView,
+        dup.serialize(),
+    );
+    sign_payload(&svc2, &mut dup_payload, &keys2[1]);
+    svc2.process_message(dup_payload).unwrap();
+    assert_eq!(svc2.context().view_number, 1);
+    assert!(svc2.context().commits.contains_key(&2));
+    assert!(matches!(
+        rx2.try_recv(),
+        Ok(ConsensusEvent::ViewChanged {
+            block_index: 3,
+            old_view: 0,
+            new_view: 1
+        })
+    ));
+
+    // Sub-case C: RecoveryMessage retry after channel drain advances view.
+    let (tx3, mut rx3) = mpsc::channel(1);
+    let (validators3, keys3) = create_validators_with_keys(4);
+    let mut svc3 = ConsensusService::new(
+        network,
+        validators3,
+        Some(0),
+        keys3[0].to_vec(),
+        tx3.clone(),
+    );
+    svc3.start(4, 1_000, UInt256::zero(), 0).unwrap();
+    tx3.try_send(ConsensusEvent::RequestTransactions {
+        block_index: 0,
+        max_count: 0,
+    })
+    .unwrap();
+    for validator_index in 1..=3 {
+        let msg = ChangeViewMessage::new(4, 0, validator_index, 1_500, ChangeViewReason::Timeout);
+        let mut payload = ConsensusPayload::new(
+            network,
+            4,
+            validator_index,
+            0,
+            ConsensusMessageType::ChangeView,
+            msg.serialize(),
+        );
+        sign_payload(&svc3, &mut payload, &keys3[validator_index as usize]);
+        let _ = svc3.process_message(payload);
+    }
+    assert_eq!(svc3.context().view_number, 0);
+    while rx3.try_recv().is_ok() {}
+    let rec = RecoveryMessage::new(4, 1, 1);
+    let mut rec_payload = ConsensusPayload::new(
+        network,
+        4,
+        1,
+        1,
+        ConsensusMessageType::RecoveryMessage,
+        rec.serialize(),
+    );
+    sign_payload(&svc3, &mut rec_payload, &keys3[1]);
+    assert!(matches!(
+        svc3.process_message(rec_payload.clone()),
+        Err(crate::ConsensusError::ChannelSendError(_))
+    ));
+    assert_eq!(svc3.context().view_number, 0);
+    assert!(matches!(
+        rx3.try_recv(),
+        Ok(ConsensusEvent::BroadcastMessage(p)) if p.message_type == ConsensusMessageType::ChangeView
+    ));
+    svc3.process_message(rec_payload).unwrap();
+    assert_eq!(svc3.context().view_number, 1);
+}
+
+#[tokio::test]
+async fn test_backpressure_prepare_response_recovers() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (validators, keys) = create_validators_with_keys(4);
+    // Validator 1 is a backup in view 0 (primary is 0 for block 4, view 0).
+    let mut service = ConsensusService::new(
+        network,
+        validators.clone(),
+        Some(1),
+        keys[1].to_vec(),
+        tx.clone(),
+    );
+    service.start(4, 1_000, UInt256::zero(), 0).unwrap();
+    tx.try_send(ConsensusEvent::RequestTransactions {
+        block_index: 0,
+        max_count: 0,
+    })
+    .unwrap();
+
+    // Empty PrepareRequest triggers immediate send_prepare_response().
+    let primary = service.context().primary_index();
+    let req = PrepareRequestMessage::new(
+        4,
+        0,
+        primary,
+        service.context().version,
+        UInt256::zero(),
+        1_500,
+        42,
+        Vec::new(),
+    );
+    let mut req_payload = ConsensusPayload::new(
+        network,
+        4,
+        primary,
+        0,
+        ConsensusMessageType::PrepareRequest,
+        req.serialize(),
+    );
+    sign_payload(&service, &mut req_payload, &keys[primary as usize]);
+    let err = service.process_message(req_payload);
+    assert!(matches!(
+        err,
+        Err(crate::ConsensusError::ChannelSendError(_))
+    ));
+    assert!(service.prepare_response_pending);
+    assert!(!service.context().prepare_responses.contains_key(&1));
+
+    // Draining lets the next timer tick retry PrepareResponse before timing out.
+    while rx.try_recv().is_ok() {}
+    service.on_timer_tick(1_500).unwrap();
+    assert!(!service.prepare_response_pending);
+    assert!(service.context().prepare_responses.contains_key(&1));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ConsensusEvent::BroadcastMessage(p)) if p.message_type == ConsensusMessageType::PrepareResponse
+    ));
+
+    // Non-empty proposal via on_transactions_received recovers identically.
+    let (tx2, mut rx2) = mpsc::channel(1);
+    let mut svc2 =
+        ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx2.clone());
+    svc2.start(4, 1_000, UInt256::zero(), 0).unwrap();
+    let tx_hash = UInt256::from([0x55; 32]);
+    let req2 = PrepareRequestMessage::new(
+        4,
+        0,
+        primary,
+        svc2.context().version,
+        UInt256::zero(),
+        1_500,
+        99,
+        vec![tx_hash],
+    );
+    let mut req2_payload = ConsensusPayload::new(
+        network,
+        4,
+        primary,
+        0,
+        ConsensusMessageType::PrepareRequest,
+        req2.serialize(),
+    );
+    sign_payload(&svc2, &mut req2_payload, &keys[primary as usize]);
+    svc2.process_message(req2_payload).unwrap();
+    tx2.try_send(ConsensusEvent::RequestTransactions {
+        block_index: 0,
+        max_count: 0,
+    })
+    .unwrap();
+    let err2 = svc2.on_transactions_received(vec![tx_hash]);
+    assert!(matches!(
+        err2,
+        Err(crate::ConsensusError::ChannelSendError(_))
+    ));
+    assert!(svc2.prepare_response_pending);
+    assert!(!svc2.context().prepare_responses.contains_key(&1));
+
+    while rx2.try_recv().is_ok() {}
+    svc2.on_timer_tick(1_500).unwrap();
+    assert!(!svc2.prepare_response_pending);
+    assert!(svc2.context().prepare_responses.contains_key(&1));
+    assert!(matches!(
+        rx2.try_recv(),
+        Ok(ConsensusEvent::BroadcastMessage(p)) if p.message_type == ConsensusMessageType::PrepareResponse
+    ));
+}

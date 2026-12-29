@@ -96,6 +96,7 @@ impl ConsensusService {
         }
         self.pending_commits.clear();
         self.finalization_pending = false;
+        self.prepare_response_pending = false;
         self.context.prev_hash = prev_hash;
         self.context.prev_timestamp = persisted_timestamp.unwrap_or_default();
         self.context.version = version;
@@ -323,6 +324,27 @@ impl ConsensusService {
             }
             // The quorum was lost again (e.g. commits were purged as invalid),
             // so the round continues with the normal timer handling below.
+        }
+
+        if self.try_advance_ready_change_view()? {
+            return Ok(());
+        }
+
+        if self.prepare_response_pending {
+            if self.context.state == crate::context::ConsensusState::Committed
+                || self.context.not_accepting_payloads_due_to_view_changing()
+                || !self.context.prepare_request_received
+                || !self.context.transactions_available
+            {
+                self.prepare_response_pending = false;
+            } else {
+                self.send_prepare_response()?;
+                self.check_prepare_responses()?;
+                self.check_commits()?;
+                if !self.running {
+                    return Ok(());
+                }
+            }
         }
 
         if self.context.is_timed_out(timestamp) {

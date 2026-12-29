@@ -823,6 +823,7 @@ impl NeoSystem {
                                         defer_runtime_cache,
                                         parallel_enabled,
                                         &mut deferred_runtime_blocks,
+                                        &mut state_advanced,
                                     )?;
                                     if let Some(obs_block) = deferred_post_block {
                                         deferred_observer_blocks.push(obs_block);
@@ -884,6 +885,7 @@ impl NeoSystem {
                                         defer_runtime_cache,
                                         parallel_enabled,
                                         &mut deferred_runtime_blocks,
+                                        &mut state_advanced,
                                     )?;
                                     if let Some(obs_block) = deferred_post_block {
                                         deferred_observer_blocks.push(obs_block);
@@ -1095,6 +1097,7 @@ impl NeoSystem {
                                         defer_runtime_cache,
                                         false,
                                         &mut deferred_runtime_blocks,
+                                        &mut state_advanced,
                                     )?;
                                     if let Some(obs_block) = deferred_post_block {
                                         deferred_observer_blocks.push(obs_block);
@@ -1158,6 +1161,7 @@ impl NeoSystem {
                             Some(&[]),
                             Some(&native_engine_pool),
                         )?;
+                        state_advanced = true;
                         let captured_changes = batch.take_captured_logical_mpt_changes();
                         let session = state_root_session
                             .as_mut()
@@ -1600,7 +1604,7 @@ impl NeoSystem {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn commit_fast_batch_logical_block(
+    pub(super) fn commit_fast_batch_logical_block(
         &self,
         context: &Arc<NeoSystemContext>,
         batch: &super::write_back::BlockWriteBack,
@@ -1614,7 +1618,12 @@ impl NeoSystem {
         defer_runtime_cache: bool,
         parallel_enabled: bool,
         deferred_runtime_blocks: &mut Vec<(UInt256, neo_protocol::payloads::Block)>,
+        state_advanced: &mut bool,
     ) -> Result<(), String> {
+        if update_runtime_cache && !defer_runtime_cache && !deferred_runtime_blocks.is_empty() {
+            *state_advanced = true;
+            context.record_blocks_batch(std::mem::take(deferred_runtime_blocks));
+        }
         let stage = StageContext {
             block: &block,
             snapshot: block_snapshot,
@@ -1644,6 +1653,7 @@ impl NeoSystem {
         if !update_runtime_cache {
             context.ledger_handle().record_tip(block_height);
         } else if !defer_runtime_cache {
+            *state_advanced = true;
             context
                 .record_block(block.clone())
                 .map_err(|error| error.to_string())?;

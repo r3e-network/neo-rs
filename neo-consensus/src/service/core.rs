@@ -54,6 +54,10 @@ pub struct ConsensusService {
     /// and `ConsensusState::Committed` must not be recorded until the event is
     /// actually published.
     pub(super) finalization_pending: bool,
+    /// Set once a backup attempted to send `PrepareResponse` and failed before
+    /// delivery (e.g. signing or bounded channel backpressure), so timer ticks
+    /// retry it before advancing the view.
+    pub(super) prepare_response_pending: bool,
 }
 
 impl std::fmt::Debug for ConsensusService {
@@ -66,6 +70,7 @@ impl std::fmt::Debug for ConsensusService {
             .field("is_recovering", &self.is_recovering)
             .field("has_signer", &self.signer.is_some())
             .field("finalization_pending", &self.finalization_pending)
+            .field("prepare_response_pending", &self.prepare_response_pending)
             .finish_non_exhaustive()
     }
 }
@@ -108,6 +113,7 @@ impl ConsensusService {
             signature_verification_count: std::cell::Cell::new(0),
             pending_commits: HashMap::new(),
             finalization_pending: false,
+            prepare_response_pending: false,
             clock: None,
             nonce_source: None,
         }

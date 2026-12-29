@@ -189,6 +189,9 @@ impl ConsensusService {
             // dropping it — the dedup cache would otherwise refuse a
             // retransmission carrying the same content.
             if self.context.view_number < message_view {
+                self.try_advance_ready_change_view()?;
+            }
+            if self.context.view_number < message_view {
                 return Ok(());
             }
         }

@@ -314,14 +314,17 @@ impl ConsensusService {
     /// Sends our `PrepareResponse` if needed and not already sent.
     pub(in crate::service) fn send_prepare_response(&mut self) -> ConsensusResult<()> {
         if self.context.is_primary() {
+            self.prepare_response_pending = false;
             return Ok(());
         }
 
         let Some(my_index) = self.context.my_index else {
+            self.prepare_response_pending = false;
             return Ok(());
         };
 
         if self.context.prepare_responses.contains_key(&my_index) {
+            self.prepare_response_pending = false;
             return Ok(());
         }
 
@@ -332,6 +335,7 @@ impl ConsensusService {
             && self.context.commit_view_numbers.get(&my_index).copied()
                 != Some(self.context.view_number)
         {
+            self.prepare_response_pending = false;
             return Ok(());
         }
 
@@ -339,6 +343,7 @@ impl ConsensusService {
         // Without a PrepareRequest there is nothing to vote for, and sending
         // the default hash would legitimize an unverified proposal.
         let Some(preparation_hash) = self.context.preparation_hash else {
+            self.prepare_response_pending = false;
             return Ok(());
         };
         let response = PrepareResponseMessage::new(
@@ -348,11 +353,13 @@ impl ConsensusService {
             preparation_hash,
         );
 
+        self.prepare_response_pending = true;
         let response_payload =
             self.create_payload(ConsensusMessageType::PrepareResponse, response.serialize())?;
         let my_witness = response_payload.witness.clone();
         let invocation_script = invocation_script_from_signature(&my_witness);
         self.broadcast(response_payload)?;
+        self.prepare_response_pending = false;
         self.context.extend_timer_by_factor(self.now_ms(), 2);
 
         // Add our own response
