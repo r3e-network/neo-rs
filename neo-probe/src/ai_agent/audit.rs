@@ -493,13 +493,13 @@ pub fn verify_audit_tail_chain(events: &[AuditEvent]) -> Result<(), AuditError> 
     if first.compute_hash()? != first.event_hash {
         return Err(AuditError::BrokenChain(first.sequence));
     }
-    let mut expected_sequence = first.sequence.saturating_add(1);
+    let mut expected_sequence = first.sequence.checked_add(1);
     let mut previous_hash = first.event_hash.as_str();
     for event in rest {
         if event.schema_version != AUDIT_SCHEMA_VERSION {
             return Err(AuditError::UnsupportedVersion(event.schema_version));
         }
-        if event.sequence != expected_sequence || event.previous_hash != previous_hash {
+        if expected_sequence != Some(event.sequence) || event.previous_hash != previous_hash {
             return Err(AuditError::BrokenChain(event.sequence));
         }
         if event.kind == AuditEventKind::RotationCheckpoint && event.carries_payload() {
@@ -508,7 +508,7 @@ pub fn verify_audit_tail_chain(events: &[AuditEvent]) -> Result<(), AuditError> 
         if event.compute_hash()? != event.event_hash {
             return Err(AuditError::BrokenChain(event.sequence));
         }
-        expected_sequence = expected_sequence.saturating_add(1);
+        expected_sequence = event.sequence.checked_add(1);
         previous_hash = event.event_hash.as_str();
     }
     Ok(())

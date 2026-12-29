@@ -1279,11 +1279,12 @@ async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
     let gas_addr = WalletHelper::to_address(&gas_hash, ProtocolSettings::default().address_version);
     let key_b64_1 = neo_cryptography::Base64::encode([0x14u8, 0x01]);
     let key_b64_2 = neo_cryptography::Base64::encode([0x14u8, 0x02]);
+    let key_b64_3 = neo_cryptography::Base64::encode([0x14u8, 0x03]);
     let val_b64 = neo_cryptography::Base64::encode([0x42u8]);
     let pinned_root =
         "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string();
 
-    // Pinned fork: "-6" and N3 Base58 address must send canonical GasToken hash to `getstate`.
+    // Pinned fork: "-6", integer -6, and N3 Base58 address must send canonical GasToken hash to `getstate`.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind pinned");
@@ -1291,11 +1292,12 @@ async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
     let expected_hash = gas_hash_str.clone();
     let expected_key_1 = key_b64_1.clone();
     let expected_key_2 = key_b64_2.clone();
+    let expected_key_3 = key_b64_3.clone();
     let root_srv = pinned_root.clone();
     let val_srv = val_b64.clone();
     let srv = tokio::spawn(async move {
         let mut getstate_calls = 0usize;
-        for _ in 0..3 {
+        for _ in 0..4 {
             let (mut sock, _) = listener.accept().await.expect("accept");
             let req = read_http_req(&mut sock).await;
             let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
@@ -1309,10 +1311,10 @@ async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
                 .to_string(),
                 "getstate" => {
                     getstate_calls += 1;
-                    let expected_key = if getstate_calls == 1 {
-                        &expected_key_1
-                    } else {
-                        &expected_key_2
+                    let expected_key = match getstate_calls {
+                        1 => &expected_key_1,
+                        2 => &expected_key_2,
+                        _ => &expected_key_3,
                     };
                     let params = parsed["params"].as_array().expect("params");
                     assert_eq!(params[0].as_str(), Some(root_srv.as_str()));
@@ -1333,7 +1335,7 @@ async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
             );
             sock.write_all(resp.as_bytes()).await.expect("write");
         }
-        assert_eq!(getstate_calls, 2);
+        assert_eq!(getstate_calls, 3);
     });
 
     let mut pinned = ForkSandbox::new_in_memory(ProtocolSettings::default()).expect("sandbox");
@@ -1359,6 +1361,14 @@ async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
         .await
         .expect("pinned base58");
     assert_eq!(r_addr, serde_json::json!(val_b64));
+    let r_int = pinned
+        .dispatch_dev_rpc(
+            "getstorage",
+            &[serde_json::json!(gas_id), serde_json::json!(key_b64_3)],
+        )
+        .await
+        .expect("pinned integer id");
+    assert_eq!(r_int, serde_json::json!(val_b64));
     let err = pinned
         .dispatch_dev_rpc(
             "getstorage",
@@ -1401,6 +1411,14 @@ async fn getstorage_resolves_numeric_name_and_base58_contract_refs() {
         .await
         .expect("name resolves local override");
     assert_eq!(got, serde_json::json!(override_val));
+    let got_int = unpinned
+        .dispatch_dev_rpc(
+            "getstorage",
+            &[serde_json::json!(gas_id), serde_json::json!(key_b64_1)],
+        )
+        .await
+        .expect("integer id resolves local override");
+    assert_eq!(got_int, serde_json::json!(override_val));
     unpinned
         .dispatch_dev_rpc(
             "anvil_setStorageAt",

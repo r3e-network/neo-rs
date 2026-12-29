@@ -519,39 +519,35 @@ pub(crate) fn repair_torn_jsonl_tail(path: &Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     let raw = std::fs::read(path)?;
-    if raw.is_empty() {
+    if raw.is_empty() || raw.ends_with(b"\n") {
         return Ok(false);
     }
-    let text = String::from_utf8_lossy(&raw);
-    let mut good_lines = Vec::new();
-    let mut bad_lines = Vec::new();
-    let mut saw_bad = false;
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if !saw_bad && serde_json::from_str::<serde_json::Value>(line).is_ok() {
-            good_lines.push(line);
-        } else {
-            saw_bad = true;
-            bad_lines.push(line);
-        }
-    }
-    if !saw_bad {
+    let (prefix, tail) = match raw.iter().rposition(|&b| b == b'\n') {
+        Some(pos) => (&raw[..=pos], &raw[pos + 1..]),
+        None => (&[][..], raw.as_slice()),
+    };
+    if tail.is_empty() {
         return Ok(false);
     }
-    // Only auto-repair when strictly the final line(s) are torn (at most 1 trailing line),
-    // preserving fail-closed behavior if the middle of a file was corrupted.
-    if bad_lines.len() > 1 {
+    let Ok(prefix_str) = std::str::from_utf8(prefix) else {
+        return Ok(false);
+    };
+    if !prefix_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok())
+    {
+        return Ok(false);
+    }
+    if let Ok(tail_str) = std::str::from_utf8(tail)
+        && (tail_str.trim().is_empty()
+            || serde_json::from_str::<serde_json::Value>(tail_str).is_ok())
+    {
         return Ok(false);
     }
     let backup_path = std::path::PathBuf::from(format!("{}.corrupt-tail.bak", path.display()));
-    neo_primitives::durable_fs::write_file_durable(&backup_path, bad_lines.join("\n").as_bytes())?;
-    let mut repaired = good_lines.join("\n");
-    if !repaired.is_empty() {
-        repaired.push('\n');
-    }
-    neo_primitives::durable_fs::write_file_durable(path, repaired.as_bytes())?;
+    neo_primitives::durable_fs::write_file_durable(&backup_path, tail)?;
+    neo_primitives::durable_fs::write_file_durable(path, prefix)?;
     Ok(true)
 }
 

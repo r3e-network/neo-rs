@@ -767,9 +767,14 @@ pub(super) fn read_audit_tail(path: &str) -> JsonValue {
         }
         if let Some(err) = parse_err {
             (json!(false), JsonValue::Null, json!(err))
-        } else if let Some(pos) = parsed.iter().enumerate().skip(1).find_map(|(i, ev)| {
-            (ev.kind == neo_probe::ai_agent::AuditEventKind::RotationCheckpoint).then_some(i)
-        }) {
+        } else if let Some(pos) = parsed
+            .iter()
+            .enumerate()
+            .skip(usize::from(!truncated))
+            .find_map(|(i, ev)| {
+                (ev.kind == neo_probe::ai_agent::AuditEventKind::RotationCheckpoint).then_some(i)
+            })
+        {
             (
                 json!(false),
                 JsonValue::Null,
@@ -941,6 +946,62 @@ mod tests {
         std::fs::write(&combined_path, format!("{archive}{active}")).expect("write combined");
         let report = read_audit_tail(combined_path.to_str().expect("utf8 path"));
         assert_eq!(report["chain_valid"], json!(false));
+        assert!(
+            report["chain_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("mid-file rotation checkpoint")),
+            "unexpected report: {report}"
+        );
+    }
+
+    #[cfg(feature = "ai-diagnostics")]
+    #[tokio::test]
+    async fn read_audit_tail_rejects_truncated_leading_mid_file_checkpoint() {
+        use neo_probe::ai_agent::{
+            AuditEventKind, AuditInput, AuditLog, FileAuditLog, FileAuditLogOptions,
+        };
+        let make_input = |ts: u64| AuditInput {
+            timestamp_unix_ms: ts,
+            kind: AuditEventKind::DetectionCompleted,
+            observed_height: ts as u32,
+            evidence_refs: Vec::new(),
+            evidence_hashes: Vec::new(),
+            action: None,
+            target_hash: None,
+            rule_version: Some("v1".to_owned()),
+            outcome_code: "ok".to_owned(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let rotate_opts = FileAuditLogOptions {
+            rotate_max_bytes: 1024 * 1024,
+            rotate_max_events: 1,
+            generations: 2,
+            memory_window: 10,
+        };
+        let log = FileAuditLog::open_with_options(&path, rotate_opts.clone()).expect("open");
+        log.append(make_input(1)).await.expect("append 1");
+        log.append(make_input(2)).await.expect("append 2");
+        drop(log);
+        let log = FileAuditLog::open_with_options(
+            &path,
+            FileAuditLogOptions {
+                rotate_max_events: 1000,
+                ..rotate_opts
+            },
+        )
+        .expect("reopen");
+        for ts in 3u64..=200 {
+            log.append(make_input(ts)).await.expect("append rest");
+        }
+        drop(log);
+        let archive = std::fs::read_to_string(dir.path().join("audit.jsonl.1")).unwrap();
+        let active = std::fs::read_to_string(&path).unwrap();
+        let combined = dir.path().join("combined201.jsonl");
+        std::fs::write(&combined, format!("{archive}{active}")).unwrap();
+        let report = read_audit_tail(combined.to_str().unwrap());
+        assert_eq!(report["truncated"], json!(true), "{report}");
+        assert_eq!(report["chain_valid"], json!(false), "{report}");
         assert!(
             report["chain_error"]
                 .as_str()

@@ -666,15 +666,27 @@ impl ForkSandbox {
                 Ok(serde_json::json!(true))
             }
             "getstorage" => {
-                let contract = params
-                    .first()
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| {
-                        (
+                let contract: std::borrow::Cow<'_, str> = match params.first() {
+                    Some(serde_json::Value::String(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+                    Some(serde_json::Value::Number(n)) => {
+                        let id =
+                            n.as_i64()
+                                .and_then(|v| i32::try_from(v).ok())
+                                .ok_or_else(|| {
+                                    (
+                                        -32602,
+                                        "getstorage expects [contract, keyBase64]".to_string(),
+                                    )
+                                })?;
+                        std::borrow::Cow::Owned(id.to_string())
+                    }
+                    _ => {
+                        return Err((
                             -32602,
                             "getstorage expects [contract, keyBase64]".to_string(),
-                        )
-                    })?;
+                        ));
+                    }
+                };
                 let key_b64 = params
                     .get(1)
                     .and_then(serde_json::Value::as_str)
@@ -700,7 +712,7 @@ impl ForkSandbox {
                 }
                 // Check local overlay and tombstones first so `anvil_setStorageAt`
                 // overrides and deletions stay consistent with `ApplicationEngine`.
-                let (contract_id, canonical_hash) = self.resolve_contract_ref(contract);
+                let (contract_id, canonical_hash) = self.resolve_contract_ref(contract.as_ref());
                 if let Some(id) = contract_id {
                     let storage_key = StorageKey::new(id, key_bytes);
                     if let Some(item) = self.local.try_get(&storage_key) {
@@ -724,7 +736,7 @@ impl ForkSandbox {
                         .as_deref()
                         .ok_or_else(|| (-100, "unknown contract".to_string()))?
                 } else {
-                    canonical_hash.as_deref().unwrap_or(contract)
+                    canonical_hash.as_deref().unwrap_or(contract.as_ref())
                 };
                 match remote.fetch_storage_lazy(upstream_contract, key_b64).await {
                     Ok(Some(val)) => Ok(serde_json::json!(val)),

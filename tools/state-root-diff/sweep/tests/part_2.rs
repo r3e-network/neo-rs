@@ -523,3 +523,39 @@ fn stops_at_end_height_before_trailing_malformed_key() {
     assert_eq!(json["comparison"]["decode_errors"], 0);
     assert_eq!(json["comparison"]["compared_heights"], 5);
 }
+
+#[test]
+fn resume_and_missing_end_ignore_out_of_range_malformed_keys() {
+    let tmp = fixture();
+    let db = tmp.path().join("db");
+    let reference = tmp.path().join("reference.jsonl");
+    let output = tmp.path().join("result.json");
+    write_database(&db, &seeds(0, 6, 1), Some(6));
+    let mut bad_low = record_schema::state_root_record_key(4).to_array();
+    bad_low.push(0x00);
+    write_raw_value(&db, bad_low, vec![0xaa]);
+    write_reference(&reference, &seeds(0, 6, 1));
+    let mut run_args = args(&db, &reference, &output);
+    run_args.start_height = 5;
+    run_args.end_height = Some(6);
+    let res = run(&run_args).expect("sweep runs");
+    assert_eq!(res.exit_code, EXIT_OK);
+    let json = report(&output);
+    assert_eq!(json["comparison"]["decode_errors"], 0);
+    assert_eq!(json["comparison"]["compared_heights"], 2);
+
+    let db2 = tmp.path().join("db2");
+    let ref2 = tmp.path().join("ref2.jsonl");
+    let out2 = tmp.path().join("out2.json");
+    write_database(&db2, &seeds(0, 3, 1), Some(4));
+    let mut bad_high = record_schema::state_root_record_key(4).to_array();
+    bad_high.push(0x00);
+    write_raw_value(&db2, bad_high, vec![0xbb]);
+    write_reference(&ref2, &seeds(0, 4, 1));
+    let mut args2 = args(&db2, &ref2, &out2);
+    args2.end_height = Some(4);
+    let _ = run(&args2).expect("sweep runs");
+    let json2 = report(&out2);
+    assert_eq!(json2["comparison"]["decode_errors"], 0);
+    assert_eq!(json2["comparison"]["missing_local"], 1);
+}

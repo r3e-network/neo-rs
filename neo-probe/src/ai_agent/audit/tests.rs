@@ -378,4 +378,13 @@ async fn rejects_rotation_checkpoint_input_and_detects_payload() {
         verify_audit_tail_chain(std::slice::from_ref(&bad_cp)),
         Err(AuditError::BrokenChain(1))
     );
+
+    let mut max0 = AuditEvent::from_input(input(0), u64::MAX, GENESIS_HASH.to_owned()).unwrap();
+    max0.set_hash(max0.compute_hash().unwrap());
+    let mut max1 = AuditEvent::from_input(input(1), u64::MAX, max0.event_hash.clone()).unwrap();
+    max1.set_hash(max1.compute_hash().unwrap());
+    assert_eq!(
+        verify_audit_tail_chain(&[max0, max1]),
+        Err(AuditError::BrokenChain(u64::MAX))
+    );
 }

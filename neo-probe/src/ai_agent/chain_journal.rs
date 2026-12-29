@@ -226,7 +226,10 @@ impl ChainJournal {
                     total_entries,
                 )?;
                 tail_hash = record.hash().to_owned();
-                total_entries = record.sequence() + 1;
+                total_entries = record
+                    .sequence()
+                    .checked_add(1)
+                    .ok_or_else(|| R::Error::broken(record.sequence()))?;
                 replay(record, history_pruned)?;
             }
         }
@@ -350,6 +353,10 @@ impl ChainJournal {
         if self.needs_checkpoint && !record.is_checkpoint() {
             return Err(R::Error::unavailable());
         }
+        let next_total = record
+            .sequence()
+            .checked_add(1)
+            .ok_or_else(|| R::Error::broken(record.sequence()))?;
         let hash = record.compute_hash()?;
         record.set_hash(hash);
         let written = self.file.append(record).map_err(|error| match error {
@@ -359,7 +366,7 @@ impl ChainJournal {
         })?;
         self.file_bytes += written as u64;
         self.file_entries += 1;
-        self.total_entries = record.sequence() + 1;
+        self.total_entries = next_total;
         self.tail_hash = record.hash().to_owned();
         if record.is_checkpoint() {
             self.needs_checkpoint = false;
@@ -399,6 +406,7 @@ fn verify_record<R: ChainedRecord>(
     let anchored = first_in_file && first_retained && record.is_checkpoint();
     if anchored
         && (record.sequence() == 0
+            || record.sequence() == u64::MAX
             || !crate::ai_agent::store_files::valid_hash(record.previous_hash()))
     {
         return Err(broken());
@@ -451,7 +459,10 @@ pub(crate) fn verify_files<R: ChainedRecord>(path: &Path) -> Result<usize, R::Er
                 total_entries,
             )?;
             tail_hash = record.hash().to_owned();
-            total_entries = record.sequence() + 1;
+            total_entries = record
+                .sequence()
+                .checked_add(1)
+                .ok_or_else(|| R::Error::broken(record.sequence()))?;
             count += 1;
         }
     }
@@ -633,5 +644,9 @@ mod tests {
         let mut zero_prev = TestRec::rotation_checkpoint(5, GENESIS_HASH).unwrap();
         zero_prev.hash = zero_prev.compute_hash().unwrap();
         assert!(verify_record(&zero_prev, true, true, GENESIS_HASH, 0).is_err());
+
+        let mut max_seq = TestRec::rotation_checkpoint(u64::MAX, &valid_prev).unwrap();
+        max_seq.hash = max_seq.compute_hash().unwrap();
+        assert!(verify_record(&max_seq, true, true, GENESIS_HASH, 0).is_err());
     }
 }

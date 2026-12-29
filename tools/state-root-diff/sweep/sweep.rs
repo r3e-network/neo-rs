@@ -135,6 +135,8 @@ pub(crate) fn sweep(
     let prefix = record_schema::state_root_record_prefix();
     let mut lower = prefix.clone();
     lower.extend_from_slice(&config.start.to_be_bytes());
+    let mut upper = prefix.clone();
+    upper.extend_from_slice(&config.end.to_be_bytes());
 
     let prefix_key = StorageKey::from_bytes(&prefix);
     let cache = StoreCache::new_from_snapshot(db.snapshot());
@@ -167,6 +169,13 @@ pub(crate) fn sweep(
                 break;
             }
             cursor = Some(sk.clone());
+            if config.start > 0 && key.as_slice() < lower.as_slice() {
+                continue;
+            }
+            if key.as_slice() > upper.as_slice() {
+                reached_end = true;
+                break;
+            }
             if key.len() != prefix.len() + 4 {
                 outcome.decode_errors += 1;
                 continue;

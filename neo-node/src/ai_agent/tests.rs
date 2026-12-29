@@ -1115,6 +1115,16 @@ async fn ooda_throttles_rpc_flood_protects_loopback_and_handles_sre_chaos() {
         std::fs::read_to_string(&deferred).expect("read repaired"),
         "{\"ok\":true}\n"
     );
+    let committed_corrupt = dir.path().join("diagnostics-audit.jsonl.actions");
+    std::fs::write(&committed_corrupt, "{\"ok\":true}\n{corrupt}\n").expect("write corrupt");
+    assert!(
+        !crate::ops::doctor::repair_torn_jsonl_tail(&committed_corrupt)
+            .expect("must not strip newline-terminated corrupt record")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&committed_corrupt).expect("read intact"),
+        "{\"ok\":true}\n{corrupt}\n"
+    );
     let watermark = dir.path().join("consensus-watermark-00000000.jsonl");
     std::fs::write(&watermark, "{\"ok\":true}\n{\"broken\":").expect("write watermark");
     assert!(!crate::ops::doctor::repair_torn_jsonl_tail(&watermark).expect("refuse watermark"));
