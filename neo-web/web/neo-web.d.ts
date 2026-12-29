@@ -45,6 +45,7 @@ export declare class NeoRpc {
   proof(rootHash: string, scriptHash: string, key: ArrayLike<number>): Promise<string>;
   invokeScript(script: string, signers: readonly unknown[]): Promise<InvocationResult>;
   designatedByRole(role: number, index: number): Promise<string[]>;
+  nextBlockValidators(): Promise<string[]>;
   networkFee(transaction: string): Promise<string>;
   relay(transaction: string): Promise<string>;
 }
@@ -94,12 +95,15 @@ export declare class LightClient {
   readonly network: NeoNetwork;
   readonly started: boolean;
   constructor(neoWeb: NeoWeb, rpc: NeoRpc, network?: NeoNetwork);
-  start(anchorHeight?: number): Promise<{ anchor: ChainTip & { chain: number }; peerHeight: number }>;
+  start(
+    anchorHeight?: number,
+    verificationScript?: string | Uint8Array | null,
+  ): Promise<{ anchor: ChainTip & { chain: number }; peerHeight: number }>;
   close(): void;
   tip(): ChainTip;
   sync(onProgress?: (tip: ChainTip) => void): Promise<ChainTip>;
   /** Resolves to a verified amount in the smallest unit. Missing proofs reject the request. */
-  balance(account: string, token: { scriptHash: string; id?: number }): Promise<{ balance: string; index: number }>;
+  balance(account: string, token: { scriptHash: string; id: number }): Promise<{ balance: string; index: number }>;
   buildTransfer(transfer: Transfer): BuiltTransfer;
   signTransfer(transaction: string, key: string): { transaction: string; hash: string };
   estimateFees(

@@ -6,9 +6,12 @@ use neo_neofs::{
 };
 
 pub(super) fn parse_neofs_request(url: &str) -> Result<NeoFsRequest, String> {
-    let (_, suffix) = url
+    let (scheme, suffix) = url
         .split_once(':')
         .ok_or_else(|| "Invalid neofs url".to_string())?;
+    if !scheme.eq_ignore_ascii_case("neofs") {
+        return Err("Invalid neofs url".to_string());
+    }
     let mut path = suffix;
     if let Some((before, _)) = path.split_once('?') {
         path = before;
@@ -85,4 +88,23 @@ pub(super) fn parse_neofs_request_neogo(url: &str) -> Result<NeoFsRequest, Strin
         object: parsed.address.object,
         command,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_neofs_request_rejects_wrong_scheme() {
+        let err = parse_neofs_request(
+            "https:C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc/3nQH1L8u3eM9jt2mZCs6MyjzdjerdSzBkXCYYj4M4Znk",
+        );
+        assert!(err.is_err());
+        assert!(
+            parse_neofs_request(
+                "neofs:C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc/3nQH1L8u3eM9jt2mZCs6MyjzdjerdSzBkXCYYj4M4Znk",
+            )
+            .is_ok()
+        );
+    }
 }

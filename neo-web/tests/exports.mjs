@@ -36,12 +36,37 @@ if (
   web.parseAmount("1.5", 8) !== "150000000" ||
   web.parseAmount(".5", 8) !== "50000000" ||
   web.parseAmount("5.", 8) !== "500000000" ||
+  web.formatAmount("-5", 8) !== "-0.00000005" ||
+  web.formatAmount("-10000000", 8) !== "-0.1" ||
+  web.formatAmount("-0", 8) !== "0" ||
   web.toDatoshi("0") !== "0" ||
   web.toDatoshi("104293") !== "104293" ||
   web.toDatoshi("0.0104293") !== "1042930" ||
+  web.toDatoshi(0.0000001) !== "10" ||
+  web.toDatoshi(0.00000001) !== "1" ||
+  web.toDatoshi(0.00000015) !== "15" ||
   web.toDatoshi(42n) !== "42"
 ) {
   throw new Error("Valid amount failed");
+}
+for (const [fn, args] of [
+  [() => web.formatAmount("100", -1), "formatAmount negative decimals"],
+  [() => web.formatAmount("100", 1.5), "formatAmount fractional decimals"],
+  [() => web.formatAmount("100", 256), "formatAmount huge decimals"],
+  [() => web.formatAmount("", 8), "formatAmount empty"],
+  [() => web.parseAmount("1", 1e9), "parseAmount huge decimals"],
+  [() => web.parseAmount("1", NaN), "parseAmount NaN decimals"],
+  [() => web.parseAmount(/** @type {any} */ (123), 8), "parseAmount non-string"],
+  [() => web.toDatoshi(1e-9), "toDatoshi 1e-9"],
+  [() => web.toDatoshi(-1), "toDatoshi -1"],
+]) {
+  let threw = false;
+  try {
+    fn();
+  } catch {
+    threw = true;
+  }
+  if (!threw) throw new Error(`Expected throw: ${args}`);
 }
 for (const bad of ["", "   ", "."]) {
   let threw = false;

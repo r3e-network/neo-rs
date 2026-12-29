@@ -181,6 +181,11 @@
       client?.close();
       client = new LightClient(neoWeb, new NeoRpc($("rpc").value.trim()), $("network").value);
       // The chain of the peer before is not this one's.
+      transfer = undefined;
+      signed = undefined;
+      $("transaction").textContent = "";
+      $("sign").disabled = true;
+      $("send").disabled = true;
       $("sync").disabled = true;
       $("follow").disabled = true;
       $("build").disabled = true;
@@ -202,7 +207,9 @@
       const key = $("key").value.trim();
       const imported = neoWeb.request(
         "account_import",
-        key.startsWith("0x") ? { privateKey: key, network: client.network } : { wif: key, network: client.network },
+        /^[KL][1-9A-HJ-NP-Za-km-z]{51}$/.test(key)
+          ? { wif: key, network: client.network }
+          : { privateKey: key, network: client.network },
       );
       $("secret").hidden = true;
       showAccount(imported);
@@ -280,7 +287,7 @@
     }));
 
     $("sign").addEventListener("click", act(async () => {
-      signed = await client.signTransfer(transfer.transaction, $("key").value.trim());
+      signed = await client.signTransfer(transfer.transaction, account.key);
       $("send").disabled = false;
       show("Transaction signed. Sending it is final.");
     }));

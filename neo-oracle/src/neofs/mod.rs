@@ -126,6 +126,14 @@ impl OracleNeoFsProtocol {
         url: &str,
         oracle_key: Option<&KeyPair>,
     ) -> (OracleResponseCode, String) {
+        if !settings.is_url_allowed(url) {
+            tracing::warn!(
+                target: "neo::oracle",
+                url = %url,
+                "NeoFS URL blocked by policy"
+            );
+            return (OracleResponseCode::Forbidden, String::new());
+        }
         // C# dialect first (parity with Neo.Plugins.OracleService); the
         // ported neo-go dialect is the interop fallback for URLs produced
         // by neo-go nodes.

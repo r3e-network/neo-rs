@@ -411,3 +411,46 @@ test("LightClient.sync aborts if superseded by close and start reusing slot 0", 
   assert.deepEqual(calls, []);
   assert.deepEqual(oldProgress, []);
 });
+
+test("page resets stale transfer on reconnect and signs with account.key", async () => {
+  const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+  const script = html.split('from "./neo-web.js";')[1].split("</script>")[0];
+  const elements = Object.fromEntries(
+    [...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, {
+      value: "", textContent: "", disabled: false, classList: { toggle() {} },
+      addEventListener(action, handler) { this[action] = handler; },
+    }]),
+  );
+  const signedWith = [];
+  class Client {
+    started = true;
+    rpc = { async blockCount() { return 16; }, async relay() { return "0xtx"; } };
+    close() {}
+    async tip() { return { index: 15 }; }
+    async buildTransfer() { return { transaction: "unsigned", hash: "0xhash" }; }
+    async signTransfer(_tx, key) { signedWith.push(key); return { transaction: "signed", hash: "0xhash" }; }
+  }
+  runInNewContext(script, {
+    document: { getElementById: (id) => elements[id] },
+    loadNeoWeb: async () => ({ request: () => ({ address: "N1", scriptHash: account }) }),
+    clearInterval,
+    NeoRpc: class {}, LightClient: Client, NATIVE_TOKENS, formatAmount,
+    parseAmount: (v) => v || "0",
+  });
+  const fire = (id, event = "click") => elements[id][event]({ preventDefault() {} });
+  elements.token.value = "NEO";
+  elements.amount.value = "1";
+  elements.key.value = "0x" + "11".repeat(32);
+  await fire("connect", "submit");
+  await fire("import");
+  await fire("build");
+  assert.equal(elements.sign.disabled, false);
+  elements.key.value = "";
+  await fire("sign");
+  assert.deepEqual(signedWith, ["0x" + "11".repeat(32)]);
+  assert.equal(elements.send.disabled, false);
+  await fire("connect", "submit");
+  assert.equal(elements.transaction.textContent, "");
+  assert.equal(elements.sign.disabled, true);
+  assert.equal(elements.send.disabled, true);
+});

@@ -404,6 +404,10 @@ where
             .get(..6)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"neofs:"))
         {
+            if !self.settings.is_url_allowed(url) {
+                tracing::warn!(target: "neo::oracle", url = %url, "NeoFS URL blocked by policy");
+                return (OracleResponseCode::Forbidden, String::new());
+            }
             let token = self
                 .settings
                 .neofs_bearer_token

@@ -110,6 +110,26 @@ impl OracleServiceSettings {
     /// Validates a URL against whitelist and blacklist.
     /// Returns true if the URL is allowed.
     pub fn is_url_allowed(&self, url: &str) -> bool {
+        if url
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"neofs:"))
+        {
+            if self
+                .url_blacklist
+                .iter()
+                .any(|blocked| neofs_url_matches_rule(url, blocked))
+            {
+                return false;
+            }
+            if !self.url_whitelist.is_empty() {
+                return self
+                    .url_whitelist
+                    .iter()
+                    .any(|allowed| neofs_url_matches_rule(url, allowed));
+            }
+            return true;
+        }
         let Ok(parsed) = url::Url::parse(url) else {
             return false;
         };
@@ -217,7 +237,7 @@ fn normalize_host(raw: &str) -> String {
         canon.to_string()
     } else if let Ok(host) = url::Host::parse(&trimmed) {
         match host {
-            url::Host::Domain(domain) => domain,
+            url::Host::Domain(domain) => domain.trim_end_matches('.').to_string(),
             url::Host::Ipv4(v4) => v4.to_string(),
             url::Host::Ipv6(v6) => v6
                 .to_ipv4_mapped()
@@ -226,6 +246,87 @@ fn normalize_host(raw: &str) -> String {
     } else {
         trimmed
     }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_rule_path(raw: &str) -> String {
+    let decoded = percent_decode_path(raw);
+    let trailing_slash = decoded.ends_with('/');
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    if segs.is_empty() {
+        "/".to_string()
+    } else {
+        let mut out = String::with_capacity(decoded.len() + 1);
+        for seg in segs {
+            out.push('/');
+            out.push_str(seg);
+        }
+        if trailing_slash {
+            out.push('/');
+        }
+        out
+    }
+}
+
+fn neofs_url_matches_rule(url: &str, rule: &str) -> bool {
+    let rule = rule.trim();
+    if !rule
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"neofs:"))
+    {
+        return false;
+    }
+    fn strip(s: &str) -> &str {
+        let rest = &s[6..];
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+        rest.trim_matches('/')
+    }
+    let pat_path = strip(rule);
+    if pat_path.is_empty() {
+        return true;
+    }
+    let url_path = strip(url);
+    url_path == pat_path
+        || url_path
+            .strip_prefix(pat_path)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn url_matches_rule(parsed: &url::Url, host_lower: Option<&str>, rule: &str) -> bool {
@@ -247,13 +348,13 @@ fn url_matches_rule(parsed: &url::Url, host_lower: Option<&str>, rule: &str) -> 
         if parsed.port_or_known_default() != pat.port_or_known_default() {
             return false;
         }
-        let pat_path = pat.path();
+        let pat_path = normalize_rule_path(pat.path());
+        let parsed_path = normalize_rule_path(parsed.path());
         return pat_path == "/"
-            || parsed.path() == pat_path
-            || (pat_path.ends_with('/') && parsed.path().starts_with(pat_path))
-            || parsed
-                .path()
-                .strip_prefix(pat_path)
+            || parsed_path == pat_path
+            || (pat_path.ends_with('/') && parsed_path.starts_with(&pat_path))
+            || parsed_path
+                .strip_prefix(&pat_path)
                 .is_some_and(|rest| rest.starts_with('/'));
     }
     let host_pat = normalize_host(pattern.trim_start_matches("*."));
@@ -419,5 +520,51 @@ mod tests {
             ..Default::default()
         };
         assert!(allowed.is_url_allowed("https://münchen.de/api"));
+    }
+
+    #[test]
+    fn url_rules_normalize_paths_trailing_dots_and_neofs() {
+        let blocked = OracleServiceSettings {
+            url_blacklist: vec!["https://api.example.com/admin".to_string()],
+            ..Default::default()
+        };
+        for bypass in [
+            "https://api.example.com/%61dmin",
+            "https://api.example.com//admin",
+            "https://api.example.com/admin%2fsecret",
+            "https://api.example.com/public/..%2fadmin",
+        ] {
+            assert!(!blocked.is_url_allowed(bypass), "bypassed: {bypass}");
+        }
+        assert!(blocked.is_url_allowed("https://api.example.com/administrator"));
+
+        let dot_rules = OracleServiceSettings {
+            url_blacklist: vec!["münchen.de。".to_string(), "example.com%2e".to_string()],
+            ..Default::default()
+        };
+        assert!(!dot_rules.is_url_allowed("https://münchen.de/api"));
+        assert!(!dot_rules.is_url_allowed("https://example.com/api"));
+
+        let neofs_url = "neofs:C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc/3nQH1L8u3eM9jt2mZCs6MyjzdjerdSzBkXCYYj4M4Znk";
+        assert!(OracleServiceSettings::default().is_url_allowed(neofs_url));
+
+        let http_only = OracleServiceSettings {
+            url_whitelist: vec!["https://api.example.com".to_string()],
+            ..Default::default()
+        };
+        assert!(!http_only.is_url_allowed(neofs_url));
+
+        let neofs_allow = OracleServiceSettings {
+            url_whitelist: vec!["neofs:C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc".to_string()],
+            ..Default::default()
+        };
+        assert!(neofs_allow.is_url_allowed(neofs_url));
+        assert!(!neofs_allow.is_url_allowed("neofs:OtherContainer/Obj"));
+
+        let neofs_deny = OracleServiceSettings {
+            url_blacklist: vec!["neofs:".to_string()],
+            ..Default::default()
+        };
+        assert!(!neofs_deny.is_url_allowed(neofs_url));
     }
 }

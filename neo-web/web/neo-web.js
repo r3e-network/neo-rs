@@ -200,17 +200,58 @@ export const NATIVE_TOKENS = {
   GAS: { name: "GAS", id: -6, scriptHash: "0xd2a4cff31913016155e38e474a2c06d08be276cf", decimals: 8 },
 };
 
+function assertDecimals(decimals) {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) {
+    throw new Error(`Invalid decimals: ${decimals}`);
+  }
+}
+
+function expandScientific(text) {
+  const match = /^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(text);
+  if (!match) return null;
+  const intPart = match[1];
+  const fracPart = match[2] ?? "";
+  const exp = Number(match[3]);
+  if (!Number.isSafeInteger(exp)) return null;
+  const digits = intPart + fracPart;
+  const point = intPart.length + exp;
+  if (point <= 0) {
+    return `0.${"0".repeat(-point)}${digits}`;
+  }
+  if (point >= digits.length) {
+    if (point > 30) return null;
+    return digits + "0".repeat(point - digits.length);
+  }
+  return `${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
 /** A token amount (`balance`, an integer in the smallest unit) as a decimal string. */
 export function formatAmount(balance, decimals) {
-  if (decimals === 0) return balance;
-  const digits = balance.padStart(decimals + 1, "0");
-  const whole = digits.slice(0, -decimals);
+  assertDecimals(decimals);
+  if (typeof balance !== "string") {
+    throw new Error(`"${balance}" is not an integer amount`);
+  }
+  const trimmed = balance.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new Error(`"${balance}" is not an integer amount`);
+  }
+  const negative = trimmed.startsWith("-");
+  const abs = negative ? trimmed.slice(1) : trimmed;
+  if (/^0+$/.test(abs)) return "0";
+  const sign = negative ? "-" : "";
+  if (decimals === 0) return sign + abs.replace(/^0+/, "");
+  const digits = abs.padStart(decimals + 1, "0");
+  const whole = digits.slice(0, -decimals).replace(/^0+/, "") || "0";
   const fraction = digits.slice(-decimals).replace(/0+$/, "");
-  return fraction ? `${whole}.${fraction}` : whole;
+  return fraction ? `${sign}${whole}.${fraction}` : `${sign}${whole}`;
 }
 
 /** The smallest-unit integer of a token amount typed by a user, e.g. `"1.5"` with 8 decimals. */
 export function parseAmount(text, decimals) {
+  assertDecimals(decimals);
+  if (typeof text !== "string") {
+    throw new Error(`"${text}" is not a token amount`);
+  }
   const [whole, fraction = "", extra] = text.trim().split(".");
   if (
     extra !== undefined ||
@@ -227,6 +268,21 @@ export function parseAmount(text, decimals) {
 
 /** An integer in datoshi from what an RPC reports as GAS, e.g. `"0.0104293"`. */
 export function toDatoshi(value) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`"${value}" is not a datoshi amount`);
+    }
+    const raw = String(value);
+    const text = /[eE]/.test(raw) ? expandScientific(raw) : raw;
+    if (text === null) {
+      throw new Error(`"${value}" is not a datoshi amount`);
+    }
+    if (text.includes(".")) return parseAmount(text, DATOSHI_DECIMALS);
+    if (!/^\d+$/.test(text)) {
+      throw new Error(`"${value}" is not a datoshi amount`);
+    }
+    return BigInt(text).toString();
+  }
   const text = String(value).trim();
   if (text.includes(".")) return parseAmount(text, DATOSHI_DECIMALS);
   if (!/^\d+$/.test(text)) {
