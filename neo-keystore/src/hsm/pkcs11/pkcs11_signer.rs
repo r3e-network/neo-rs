@@ -404,12 +404,15 @@ impl HsmSigner for Pkcs11Signer {
         let timeout = inner.timeout;
         let epoch = inner.lock_epoch.load(Ordering::Acquire);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = CancelOnDrop {
+            cancelled: Arc::clone(&cancelled),
+            armed: true,
+        };
         let cancelled_worker = Arc::clone(&cancelled);
         let pin = Zeroizing::new(pin.to_string());
         let res = crate::hsm::runtime::spawn_hardware_blocking_with_timeout(timeout, move || {
             let mut guard = inner.session.lock();
             if should_abort_unlock(&cancelled_worker, &inner.lock_epoch, epoch) {
-                inner.state.lock();
                 return Err(HsmError::DeviceError(
                     "PKCS#11 unlock cancelled after timeout or lock".to_string(),
                 ));
@@ -440,9 +443,8 @@ impl HsmSigner for Pkcs11Signer {
             Ok(())
         })
         .await;
-        if res.is_err() {
-            cancelled.store(true, Ordering::Release);
-            self.inner.lock_epoch.fetch_add(1, Ordering::AcqRel);
+        if res.is_ok() {
+            cancel_guard.armed = false;
         }
         res
     }
@@ -568,6 +570,19 @@ impl HsmSigner for Pkcs11Signer {
     }
 }
 
+struct CancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn should_abort_unlock(
     cancelled: &AtomicBool,
     lock_epoch: &AtomicU64,
@@ -628,5 +643,26 @@ mod tests {
         lock_epoch.fetch_add(1, Ordering::AcqRel);
         assert!(should_abort_unlock(&cancelled, &lock_epoch, 3));
         assert!(!should_abort_unlock(&cancelled, &lock_epoch, 4));
+    }
+
+    #[test]
+    fn cancel_on_drop_sets_flag_unless_disarmed() {
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = CancelOnDrop {
+                cancelled: Arc::clone(&flag),
+                armed: true,
+            };
+            guard.armed = false;
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        {
+            let _guard = CancelOnDrop {
+                cancelled: Arc::clone(&flag),
+                armed: true,
+            };
+        }
+        assert!(flag.load(Ordering::Acquire));
     }
 }

@@ -1941,3 +1941,32 @@ fn sharded_ro_snapshot_serves_16_concurrent_readers_and_releases_slots() {
     );
     assert_eq!(store.try_get(&key).expect("new val").value(), &[0x22; 64]);
 }
+
+#[test]
+fn logical_export_rejects_reopened_unpinned_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MdbxStoreProvider::new(test_config(dir.path()))
+        .open_mdbx_store("")
+        .unwrap();
+    let key = StorageKey::new(1, vec![0x01]);
+    {
+        let mut snap = store.snapshot();
+        Arc::get_mut(&mut snap)
+            .unwrap()
+            .put(key.to_array(), vec![0xaa])
+            .unwrap();
+        Arc::get_mut(&mut snap).unwrap().try_commit().unwrap();
+    }
+
+    let snap = store.snapshot();
+    snap.try_visit_logical_entries(&mut |_, _| Ok(())).unwrap();
+    snap.release_read_pin();
+    snap.try_prepare_read().unwrap();
+    let err = snap
+        .try_visit_logical_entries(&mut |_, _| Ok(()))
+        .expect_err("reopened snapshot must reject logical export");
+    assert!(
+        err.to_string().contains("pinned"),
+        "unexpected error: {err}"
+    );
+}

@@ -489,15 +489,16 @@ impl PersistenceDataCache {
             layers.push(layer);
             cur = layer.commit_parent.as_deref();
         }
-        layers.reverse();
 
         let raw_arenas_may_match = match key_prefix {
             None => true,
             Some(prefix) => prefix.is_short_raw() || prefix.id == -4 || prefix.id == i32::MIN,
         };
-        let mut collected: Vec<(StorageKey, u64, Option<OverlayStorageItem>)> = Vec::new();
+        let mut collected: Vec<(StorageKey, usize, u64, Option<OverlayStorageItem>)> = Vec::new();
         let mut seq = 0u64;
-        for layer in layers {
+        // Traverse innermost-first so a concurrent `merge_from_child` cannot drop
+        // entries between reading the parent and reading the child.
+        for (depth, layer) in layers.into_iter().enumerate() {
             layer.refresh_if_store_changed();
             // Load raw masks before dictionary_non_empty (reversing commit_writable's Release order).
             let layer_has_raw = raw_arenas_may_match
@@ -541,18 +542,19 @@ impl PersistenceDataCache {
                                     .clone();
                                 collected.push((
                                     key.clone(),
+                                    depth,
                                     seq,
                                     Some(OverlayStorageItem::Live(cell)),
                                 ));
                                 seq += 1;
                             }
                             TrackState::Deleted => {
-                                collected.push((key.clone(), seq, None));
+                                collected.push((key.clone(), depth, seq, None));
                                 seq += 1;
                             }
                             TrackState::NotFound => {
                                 if layer_mirrors & Self::overlay_mirror_bit(key.id) != 0 {
-                                    collected.push((key.clone(), seq, None));
+                                    collected.push((key.clone(), depth, seq, None));
                                     seq += 1;
                                 }
                             }
@@ -565,6 +567,7 @@ impl PersistenceDataCache {
                         if matches_filters(&sk) {
                             collected.push((
                                 sk,
+                                depth,
                                 seq,
                                 Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
                             ));
@@ -576,6 +579,7 @@ impl PersistenceDataCache {
                         if matches_filters(&sk) {
                             collected.push((
                                 sk,
+                                depth,
                                 seq,
                                 Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
                             ));
@@ -587,6 +591,7 @@ impl PersistenceDataCache {
                         if matches_filters(&sk) {
                             collected.push((
                                 sk,
+                                depth,
                                 seq,
                                 Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
                             ));
@@ -606,18 +611,19 @@ impl PersistenceDataCache {
                             TrackState::Added | TrackState::Changed | TrackState::None => {
                                 collected.push((
                                     key.clone(),
+                                    depth,
                                     seq,
                                     Some(OverlayStorageItem::Owned(trackable.item.clone())),
                                 ));
                                 seq += 1;
                             }
                             TrackState::Deleted => {
-                                collected.push((key.clone(), seq, None));
+                                collected.push((key.clone(), depth, seq, None));
                                 seq += 1;
                             }
                             TrackState::NotFound => {
                                 if layer_mirrors & Self::overlay_mirror_bit(key.id) != 0 {
-                                    collected.push((key.clone(), seq, None));
+                                    collected.push((key.clone(), depth, seq, None));
                                     seq += 1;
                                 }
                             }
@@ -630,6 +636,7 @@ impl PersistenceDataCache {
                         if matches_filters(&sk) {
                             collected.push((
                                 sk,
+                                depth,
                                 seq,
                                 Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
                             ));
@@ -641,6 +648,7 @@ impl PersistenceDataCache {
                         if matches_filters(&sk) {
                             collected.push((
                                 sk,
+                                depth,
                                 seq,
                                 Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
                             ));
@@ -652,6 +660,7 @@ impl PersistenceDataCache {
                         if matches_filters(&sk) {
                             collected.push((
                                 sk,
+                                depth,
                                 seq,
                                 Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
                             ));
@@ -666,19 +675,23 @@ impl PersistenceDataCache {
             return Vec::new();
         }
         if collected.len() == 1 {
-            let (k, _, v) = collected.pop().expect("len == 1");
+            let (k, _, _, v) = collected.pop().expect("len == 1");
             return vec![(k, v)];
         }
 
         match direction {
             SeekDirection::Forward => {
                 collected.sort_unstable_by(|a, b| {
-                    a.0.compare_serialized(&b.0).then_with(|| a.1.cmp(&b.1))
+                    a.0.compare_serialized(&b.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.2.cmp(&b.2))
                 });
             }
             SeekDirection::Backward => {
                 collected.sort_unstable_by(|a, b| {
-                    b.0.compare_serialized(&a.0).then_with(|| a.1.cmp(&b.1))
+                    b.0.compare_serialized(&a.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.2.cmp(&b.2))
                 });
             }
         }
@@ -686,8 +699,8 @@ impl PersistenceDataCache {
         let mut overlays: Vec<(StorageKey, Option<OverlayStorageItem>)> =
             Vec::with_capacity(collected.len());
         let mut iter = collected.into_iter();
-        let (mut cur_k, _, mut cur_v) = iter.next().expect("non-empty");
-        for (k, _, v) in iter {
+        let (mut cur_k, _, _, mut cur_v) = iter.next().expect("non-empty");
+        for (k, _, _, v) in iter {
             if k == cur_k {
                 cur_v = v;
             } else {
@@ -785,22 +798,8 @@ impl PersistenceDataCache {
         const LEDGER_ID: i32 = -4;
         const STATE_SERVICE_ID: i32 = i32::MIN;
 
-        let mut base: Vec<(Vec<u8>, Vec<u8>)> = match &self.backing {
-            Some(super::StoreBacking::Snapshot(snapshot)) => snapshot.scan_plain_contract_state(),
-            Some(super::StoreBacking::Store(store)) => store.snapshot().scan_plain_contract_state(),
-            Some(super::StoreBacking::Callbacks(_)) => self
-                .backing_find(None, SeekDirection::Forward)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(k, _)| k.id != LEDGER_ID && k.id != STATE_SERVICE_ID)
-                .map(|(k, v)| (k.to_array(), v.into_bytes()))
-                .collect(),
-            None => match &self.commit_parent {
-                Some(parent) => parent.scan_plain_contract_state(),
-                None => Vec::new(),
-            },
-        };
-
+        // Read child overlay before querying backing/parent so a concurrent
+        // `merge_from_child` cannot hide writes between the two reads.
         let mut overlays: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
             let state = self.shared.inner.read();
             state
@@ -817,6 +816,22 @@ impl PersistenceDataCache {
                     (k.to_array(), val)
                 })
                 .collect()
+        };
+
+        let mut base: Vec<(Vec<u8>, Vec<u8>)> = match &self.backing {
+            Some(super::StoreBacking::Snapshot(snapshot)) => snapshot.scan_plain_contract_state(),
+            Some(super::StoreBacking::Store(store)) => store.snapshot().scan_plain_contract_state(),
+            Some(super::StoreBacking::Callbacks(_)) => self
+                .backing_find(None, SeekDirection::Forward)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(k, _)| k.id != LEDGER_ID && k.id != STATE_SERVICE_ID)
+                .map(|(k, v)| (k.to_array(), v.into_bytes()))
+                .collect(),
+            None => match &self.commit_parent {
+                Some(parent) => parent.scan_plain_contract_state(),
+                None => Vec::new(),
+            },
         };
 
         if overlays.is_empty() {

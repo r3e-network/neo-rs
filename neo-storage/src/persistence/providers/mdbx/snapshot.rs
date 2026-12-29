@@ -595,12 +595,12 @@ impl StoreSnapshot for MdbxSnapshot {
         };
         use std::borrow::Cow;
 
-        // Never reopen a released read transaction at a different epoch.
+        // Never reopen a released read transaction or export a newer epoch.
         let guard = self.tx.lock();
-        let Some((txn, _)) = guard
-            .as_ref()
-            .filter(|_| !self.has_pending_changes.load(Ordering::Acquire))
-        else {
+        let Some((txn, _)) = guard.as_ref().filter(|_| {
+            !self.has_pending_changes.load(Ordering::Acquire)
+                && self.mvcc_id.load(Ordering::Acquire) != 0
+        }) else {
             return Err(StorageError::invalid_operation(
                 "logical export requires a clean, pinned MDBX snapshot",
             ));

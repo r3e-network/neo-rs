@@ -2634,3 +2634,110 @@ fn concurrent_child_merge_keeps_key_visible_on_child() {
         r.join().unwrap();
     }
 }
+
+#[test]
+fn concurrent_merge_fresh_keys_keeps_scans_and_pending_visible() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    let store = Arc::new(MemoryStore::new());
+    let root = StoreCache::new_from_snapshot(store.snapshot());
+    let parent = root.data_cache_arc();
+    let child = Arc::new(parent.clone_cache_from_arc());
+    let seeded = Arc::new(AtomicU32::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let cid = 42i32;
+
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let ch = Arc::clone(&child);
+        let s = Arc::clone(&seeded);
+        let d = Arc::clone(&done);
+        readers.push(std::thread::spawn(move || {
+            while !d.load(Ordering::Relaxed) {
+                let target = s.load(Ordering::Acquire);
+                if target == 0 {
+                    continue;
+                }
+                let prefix = StorageKey::new(cid, target.to_le_bytes().to_vec());
+                let found = ch.find(Some(&prefix), SeekDirection::Forward).next();
+                assert!(
+                    found.is_some(),
+                    "find observed gap for key {target} during merge_from_child"
+                );
+                assert!(
+                    ch.has_pending_contract_writes(cid),
+                    "has_pending_contract_writes missed key {target}"
+                );
+                let raw_target = prefix.to_array();
+                let plain = ch.scan_plain_contract_state();
+                assert!(
+                    plain.iter().any(|(k, _)| k == &raw_target),
+                    "scan_plain_contract_state missed key {target}"
+                );
+            }
+        }));
+    }
+
+    for i in 1..=150u32 {
+        let k = StorageKey::new(cid, i.to_le_bytes().to_vec());
+        child.add(k, StorageItem::from_bytes(i.to_le_bytes().to_vec()));
+        seeded.store(i, Ordering::Release);
+        parent.merge_from_child(&child);
+    }
+    done.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+}
+
+#[test]
+fn concurrent_merge_vacant_delete_keeps_tombstone_visible() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    let store = Arc::new(MemoryStore::new());
+    {
+        let mut snap = store.snapshot();
+        let pending = Arc::get_mut(&mut snap).unwrap();
+        for i in 1..=100u32 {
+            let k = StorageKey::new(7, i.to_le_bytes().to_vec());
+            pending.put(k.to_array(), b"old".to_vec()).unwrap();
+        }
+        pending.try_commit().unwrap();
+    }
+    let root = StoreCache::new_from_snapshot(store.snapshot());
+    let parent = root.data_cache_arc();
+    let child = Arc::new(parent.clone_cache_from_arc());
+    let deleted = Arc::new(AtomicU32::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let ch = Arc::clone(&child);
+    let del = Arc::clone(&deleted);
+    let d = Arc::clone(&done);
+    let reader = std::thread::spawn(move || {
+        while !d.load(Ordering::Relaxed) {
+            let target = del.load(Ordering::Acquire);
+            if target == 0 {
+                continue;
+            }
+            let k_r = StorageKey::new(7, target.to_le_bytes().to_vec());
+            assert!(
+                ch.get(&k_r).is_none(),
+                "deleted key {target} reappeared during merge_from_child"
+            );
+        }
+    });
+
+    for i in 1..=100u32 {
+        let k = StorageKey::new(7, i.to_le_bytes().to_vec());
+        child.delete(&k);
+        deleted.store(i, Ordering::Release);
+        parent.merge_from_child(&child);
+        assert!(parent.get(&k).is_none());
+        assert!(child.get(&k).is_none());
+    }
+    done.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+}

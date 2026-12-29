@@ -330,15 +330,14 @@ impl Wallet for Nep6Wallet {
     }
 
     fn lock(&self) {
+        // Revoke secret access first so concurrent account unlocks observe the
+        // locked state before acquiring `self.accounts.write()`.
+        self.unlock_state.set_unlocked(false);
+        self.password.write().0 = None;
         let mut accounts = self.accounts.write();
         for account in accounts.values_mut() {
             account.inner.lock();
         }
-        // Revoke secret access for handles that outlived this wallet call. They
-        // share both the key material above and this flag, so a decrypted key
-        // they still hold is unreachable from now on.
-        self.unlock_state.set_unlocked(false);
-        self.password.write().0 = None;
     }
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {

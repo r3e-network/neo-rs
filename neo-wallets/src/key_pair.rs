@@ -275,6 +275,9 @@ impl KeyPair {
 
     /// Decodes a WIF string to a private key.
     fn decode_wif(wif: &str) -> WalletResult<Zeroizing<[u8; PRIVATE_KEY_SIZE]>> {
+        if wif.len() > 64 || !wif.is_ascii() {
+            return Err(WalletError::InvalidWif("invalid WIF format".to_string()));
+        }
         let data = Zeroizing::new(
             base58_check::decode_check(wif)
                 .map_err(|_| WalletError::InvalidWif("invalid WIF format".to_string()))?,
@@ -366,5 +369,14 @@ mod tests {
         let script = key_pair.get_verification_script();
         assert_eq!(script.len(), 40);
         assert_eq!(key_pair.get_script_hash(), UInt160::from_script(&script));
+    }
+
+    #[test]
+    fn test_decode_wif_rejects_oversized_input() {
+        let big = "K".repeat(10_000);
+        assert!(matches!(
+            KeyPair::from_wif(&big),
+            Err(WalletError::InvalidWif(_))
+        ));
     }
 }

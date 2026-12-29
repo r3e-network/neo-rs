@@ -496,6 +496,9 @@ impl WalletAccount for StandardWalletAccount {
         match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
             Ok(key_pair) if self.key_valid_for_account(&key_pair) => {
                 let mut secret = self.secrets.write();
+                if !self.unlock_state.is_unlocked() {
+                    return Err(WalletError::WalletLocked);
+                }
                 if secret.revoked {
                     return Ok(false);
                 }
@@ -754,5 +757,25 @@ mod tests {
         );
         assert!(ms_acc.key_matches_account(&key));
         assert!(!ms_acc.key_matches_account(&third));
+    }
+
+    #[test]
+    fn test_unlock_respects_concurrent_lock() {
+        let key = KeyPair::generate().unwrap();
+        let cfg = settings();
+        let params = ScryptParameters { n: 2, r: 1, p: 1 };
+        let nep2 = key
+            .to_nep2_with_params("pw", cfg.address_version, &params)
+            .unwrap();
+        let mut account =
+            StandardWalletAccount::new_from_encrypted(key.get_script_hash(), nep2, None, cfg);
+        account.set_scrypt_parameters(params);
+        account.unlock_state.set_unlocked(false);
+        assert!(matches!(
+            account.unlock("pw"),
+            Err(WalletError::WalletLocked)
+        ));
+        assert!(account.is_locked());
+        assert!(account.secrets.read().key_pair.is_none());
     }
 }
