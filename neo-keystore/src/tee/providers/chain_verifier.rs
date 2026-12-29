@@ -972,31 +972,13 @@ fn decode_pem_certificates(pem_bytes: &[u8]) -> TeeResult<Vec<Vec<u8>>> {
 }
 
 /// Shared pure-Rust Intel DCAP v3/v4 `QEReportCertificationData` verifier.
-fn verify_dcap_qecd_p256(
+fn verify_dcap_qecd_inner(
     pinned_intel_root_ca_der: &[u8],
     signed_prefix: &[u8],
-    sig_data: &[u8],
+    quote_sig: &[u8],
+    attest_key_xy: &[u8],
+    qecd: &[u8],
 ) -> TeeResult<bool> {
-    if sig_data.len() < 134 {
-        return Err(TeeError::AttestationFailed(
-            "DCAP signature_data too short".to_string(),
-        ));
-    }
-    let quote_sig = &sig_data[0..64];
-    let attest_key_xy = &sig_data[64..128];
-    let outer_cert_type = u16::from_le_bytes([sig_data[128], sig_data[129]]);
-    if outer_cert_type != 6 {
-        return Err(TeeError::AttestationFailed(format!(
-            "unsupported DCAP cert_data_type {outer_cert_type} (expected 6 = QE Report cert data)"
-        )));
-    }
-    let outer_cert_size = u32::from_le_bytes(sig_data[130..134].try_into().unwrap()) as usize;
-    let qecd_end = 134usize
-        .checked_add(outer_cert_size)
-        .ok_or_else(|| TeeError::AttestationFailed("DCAP outer_cert_size overflow".to_string()))?;
-    let qecd = sig_data.get(134..qecd_end).ok_or_else(|| {
-        TeeError::AttestationFailed("truncated DCAP QEReportCertificationData".to_string())
-    })?;
     if qecd.len() < QE_REPORT_LEN + 64 + 2 {
         return Err(TeeError::AttestationFailed(
             "DCAP QEReportCertificationData too short".to_string(),
@@ -1090,7 +1072,60 @@ fn verify_dcap_qecd_p256(
     Ok(true)
 }
 
-/// Pure-Rust Intel SGX Quote v3 (`ISVReport`, 384B) DCAP cryptographic chain
+/// SGX Quote v3 layout (`sgx_ql_ecdsa_sig_data_t`): `qecd` starts directly at byte 128.
+fn verify_dcap_qecd_v3_p256(
+    pinned_intel_root_ca_der: &[u8],
+    signed_prefix: &[u8],
+    sig_data: &[u8],
+) -> TeeResult<bool> {
+    if sig_data.len() < 128 {
+        return Err(TeeError::AttestationFailed(
+            "DCAP v3 signature_data too short".to_string(),
+        ));
+    }
+    verify_dcap_qecd_inner(
+        pinned_intel_root_ca_der,
+        signed_prefix,
+        &sig_data[0..64],
+        &sig_data[64..128],
+        &sig_data[128..],
+    )
+}
+
+/// Quote v4 layout (`sgx_ql_ecdsa_sig_data_t` v4): outer `cert_data_type == 6` TLV wraps `qecd`.
+fn verify_dcap_qecd_v4_p256(
+    pinned_intel_root_ca_der: &[u8],
+    signed_prefix: &[u8],
+    sig_data: &[u8],
+) -> TeeResult<bool> {
+    if sig_data.len() < 134 {
+        return Err(TeeError::AttestationFailed(
+            "DCAP v4 signature_data too short".to_string(),
+        ));
+    }
+    let outer_cert_type = u16::from_le_bytes([sig_data[128], sig_data[129]]);
+    if outer_cert_type != 6 {
+        return Err(TeeError::AttestationFailed(format!(
+            "unsupported DCAP cert_data_type {outer_cert_type} (expected 6 = QE Report cert data)"
+        )));
+    }
+    let outer_cert_size = u32::from_le_bytes(sig_data[130..134].try_into().unwrap()) as usize;
+    let qecd_end = 134usize
+        .checked_add(outer_cert_size)
+        .ok_or_else(|| TeeError::AttestationFailed("DCAP outer_cert_size overflow".to_string()))?;
+    let qecd = sig_data.get(134..qecd_end).ok_or_else(|| {
+        TeeError::AttestationFailed("truncated DCAP QEReportCertificationData".to_string())
+    })?;
+    verify_dcap_qecd_inner(
+        pinned_intel_root_ca_der,
+        signed_prefix,
+        &sig_data[0..64],
+        &sig_data[64..128],
+        qecd,
+    )
+}
+
+/// Pure-Rust Intel SGX Quote v3/v4 (`ISVReport`, 384B) DCAP cryptographic chain
 /// verifier (replaces `libloading` / `libsgx_dcap_quoteverify.so` for offline
 /// and cross-platform verification, including `wasm32`).
 #[derive(Clone)]
@@ -1132,7 +1167,7 @@ impl ChainVerifier for IntelSgxDcapVerifier {
         let version = u16::from_le_bytes([raw_evidence[0], raw_evidence[1]]);
         let att_key_type = u16::from_le_bytes([raw_evidence[2], raw_evidence[3]]);
         let tee_type = u32::from_le_bytes(raw_evidence[4..8].try_into().unwrap());
-        if version != 3 || att_key_type != 2 || tee_type != 0 {
+        if !matches!(version, 3 | 4) || att_key_type != 2 || tee_type != 0 {
             return Err(TeeError::AttestationFailed(format!(
                 "unsupported SGX quote header (version={version}, att_key_type={att_key_type}, tee_type={tee_type:#x})"
             )));
@@ -1144,16 +1179,24 @@ impl ChainVerifier for IntelSgxDcapVerifier {
         ) as usize;
         let sig_start = SGX_SIGNED_PREFIX_LEN + 4;
         let sig_end = sig_start.checked_add(sig_len).ok_or_else(|| {
-            TeeError::AttestationFailed("SGX Quote v3 signature_data length overflow".to_string())
+            TeeError::AttestationFailed("SGX Quote signature_data length overflow".to_string())
         })?;
         let sig_data = raw_evidence.get(sig_start..sig_end).ok_or_else(|| {
-            TeeError::AttestationFailed("truncated SGX Quote v3 signature_data".to_string())
+            TeeError::AttestationFailed("truncated SGX Quote signature_data".to_string())
         })?;
-        verify_dcap_qecd_p256(
-            &self.pinned_intel_root_ca_der,
-            &raw_evidence[0..SGX_SIGNED_PREFIX_LEN],
-            sig_data,
-        )
+        if version == 3 {
+            verify_dcap_qecd_v3_p256(
+                &self.pinned_intel_root_ca_der,
+                &raw_evidence[0..SGX_SIGNED_PREFIX_LEN],
+                sig_data,
+            )
+        } else {
+            verify_dcap_qecd_v4_p256(
+                &self.pinned_intel_root_ca_der,
+                &raw_evidence[0..SGX_SIGNED_PREFIX_LEN],
+                sig_data,
+            )
+        }
     }
 }
 
@@ -1208,7 +1251,7 @@ impl ChainVerifier for IntelTdxDcapVerifier {
         let sig_data = raw_evidence.get(sig_start..sig_end).ok_or_else(|| {
             TeeError::AttestationFailed("truncated TDX Quote v4 signature_data".to_string())
         })?;
-        verify_dcap_qecd_p256(
+        verify_dcap_qecd_v4_p256(
             &self.pinned_intel_root_ca_der,
             &raw_evidence[0..TDX_SIGNED_PREFIX_LEN],
             sig_data,
@@ -1570,14 +1613,14 @@ mod tests {
         quote[48 + 258..48 + 260].copy_from_slice(&2u16.to_le_bytes()); // isv_svn=2
         let q_sig = ak_signer.sign(&rng, &quote).unwrap();
 
-        let mut sig_data = Vec::new();
-        sig_data.extend_from_slice(q_sig.as_ref());
-        sig_data.extend_from_slice(ak_xy);
-        sig_data.extend_from_slice(&6u16.to_le_bytes());
-        sig_data.extend_from_slice(&(qecd.len() as u32).to_le_bytes());
-        sig_data.extend_from_slice(&qecd);
-        quote.extend_from_slice(&(sig_data.len() as u32).to_le_bytes());
-        quote.extend_from_slice(&sig_data);
+        // Genuine SGX Quote v3 has NO outer cert_data_type == 6 TLV wrapper.
+        let mut sig_data_v3 = Vec::new();
+        sig_data_v3.extend_from_slice(q_sig.as_ref());
+        sig_data_v3.extend_from_slice(ak_xy);
+        sig_data_v3.extend_from_slice(&qecd);
+        let mut quote_v3 = quote.clone();
+        quote_v3.extend_from_slice(&(sig_data_v3.len() as u32).to_le_bytes());
+        quote_v3.extend_from_slice(&sig_data_v3);
 
         let provider = IntelSgxProvider::new()
             .with_chain_verifier(std::sync::Arc::new(IntelSgxDcapVerifier::new(root_der)));
@@ -1587,14 +1630,40 @@ mod tests {
             ..TeeEvidencePolicy::default()
         };
         let m = provider
-            .verify_evidence(&quote, &policy)
-            .expect("pure-Rust SGX Quote v3 verifies without libloading");
+            .verify_evidence(&quote_v3, &policy)
+            .expect("pure-Rust SGX Quote v3 verifies without outer type-6 TLV");
         assert!(m.crypto_chain_verified);
         assert_eq!(m.svn, Some(2));
 
-        let mut tampered = quote;
+        let mut tampered = quote_v3;
         tampered[48 + 70] ^= 0x01;
         assert!(provider.verify_evidence(&tampered, &policy).is_err());
+
+        // SGX Quote v3 with an outer type-6 TLV must fail.
+        let mut sig_data_tlv = Vec::new();
+        sig_data_tlv.extend_from_slice(q_sig.as_ref());
+        sig_data_tlv.extend_from_slice(ak_xy);
+        sig_data_tlv.extend_from_slice(&6u16.to_le_bytes());
+        sig_data_tlv.extend_from_slice(&(qecd.len() as u32).to_le_bytes());
+        sig_data_tlv.extend_from_slice(&qecd);
+        let mut bad_v3 = quote.clone();
+        bad_v3.extend_from_slice(&(sig_data_tlv.len() as u32).to_le_bytes());
+        bad_v3.extend_from_slice(&sig_data_tlv);
+        assert!(provider.verify_evidence(&bad_v3, &policy).is_err());
+
+        // SGX Quote v4 uses the outer type-6 TLV wrapper and verifies.
+        let mut quote_v4 = quote;
+        quote_v4[0..2].copy_from_slice(&4u16.to_le_bytes());
+        let q_sig_v4 = ak_signer.sign(&rng, &quote_v4).unwrap();
+        let mut sig_data_v4 = Vec::new();
+        sig_data_v4.extend_from_slice(q_sig_v4.as_ref());
+        sig_data_v4.extend_from_slice(ak_xy);
+        sig_data_v4.extend_from_slice(&6u16.to_le_bytes());
+        sig_data_v4.extend_from_slice(&(qecd.len() as u32).to_le_bytes());
+        sig_data_v4.extend_from_slice(&qecd);
+        quote_v4.extend_from_slice(&(sig_data_v4.len() as u32).to_le_bytes());
+        quote_v4.extend_from_slice(&sig_data_v4);
+        assert!(provider.verify_evidence(&quote_v4, &policy).is_ok());
     }
 
     #[test]

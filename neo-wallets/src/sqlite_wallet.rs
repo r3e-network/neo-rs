@@ -38,7 +38,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
 type Aes256CbcEnc = cbc::Encryptor<Aes256>;
@@ -266,6 +266,9 @@ pub struct SqliteWalletAccount {
     cached_key: Arc<RwLock<Option<KeyPair>>>,
     unlock_state: Arc<UnlockState>,
     account_locked: Arc<AtomicBool>,
+    lock_epoch: Arc<AtomicU64>,
+    unlocked_epoch: Arc<AtomicU64>,
+    revoked: Arc<AtomicBool>,
     salt: [u8; SALT_LEN],
     password_hash: Arc<RwLock<[u8; 32]>>,
 }
@@ -294,10 +297,12 @@ impl SqliteWalletAccount {
         scrypt: ScryptParameters,
         protocol_settings: Arc<ProtocolSettings>,
         unlock_state: Arc<UnlockState>,
+        lock_epoch: Arc<AtomicU64>,
         salt: [u8; SALT_LEN],
         password_hash: Arc<RwLock<[u8; 32]>>,
     ) -> Self {
         let address = Helper::to_address(&script_hash, protocol_settings.address_version);
+        let current_epoch = lock_epoch.load(Ordering::Acquire);
         Self {
             script_hash,
             address,
@@ -314,6 +319,9 @@ impl SqliteWalletAccount {
             cached_key: Arc::new(RwLock::new(initial_key)),
             unlock_state,
             account_locked: Arc::new(AtomicBool::new(false)),
+            lock_epoch,
+            unlocked_epoch: Arc::new(AtomicU64::new(current_epoch)),
+            revoked: Arc::new(AtomicBool::new(false)),
             salt,
             password_hash,
         }
@@ -336,9 +344,18 @@ impl SqliteWalletAccount {
             cached_key: Arc::clone(&self.cached_key),
             unlock_state: Arc::clone(&self.unlock_state),
             account_locked: Arc::clone(&self.account_locked),
+            lock_epoch: Arc::clone(&self.lock_epoch),
+            unlocked_epoch: Arc::clone(&self.unlocked_epoch),
+            revoked: Arc::clone(&self.revoked),
             salt: self.salt,
             password_hash: Arc::clone(&self.password_hash),
         }
+    }
+
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.clear_cached_key();
+        self.account_locked.store(true, Ordering::Release);
     }
 
     fn ensure_unlocked(&self) -> WalletResult<()> {
@@ -379,6 +396,7 @@ impl SqliteWalletAccount {
         if let Some(key) = self.cached_key.read().as_ref() {
             return Ok(key.clone());
         }
+        let epoch = self.lock_epoch.load(Ordering::Acquire);
         let nep2 = self.nep2_key.as_deref().ok_or(WalletError::AccountLocked)?;
         let master_guard = self.master_key.read();
         let master = master_guard.as_ref().ok_or(WalletError::AccountLocked)?;
@@ -394,7 +412,14 @@ impl SqliteWalletAccount {
                 "decrypted key does not match account script hash or contract".to_string(),
             ));
         }
-        *self.cached_key.write() = Some(key.clone());
+        let mut cached = self.cached_key.write();
+        if self.revoked.load(Ordering::Acquire)
+            || self.account_locked.load(Ordering::Acquire)
+            || self.lock_epoch.load(Ordering::Acquire) != epoch
+        {
+            return Err(WalletError::AccountLocked);
+        }
+        *cached = Some(key.clone());
         Ok(key)
     }
 
@@ -430,8 +455,14 @@ impl WalletAccount for SqliteWalletAccount {
     }
 
     fn is_locked(&self) -> bool {
-        self.account_locked.load(Ordering::Acquire)
-            || (!self.unlock_state.is_unlocked() && self.cached_key.read().is_none())
+        if self.revoked.load(Ordering::Acquire) || self.account_locked.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.unlock_state.is_unlocked() {
+            return false;
+        }
+        self.unlocked_epoch.load(Ordering::Acquire) < self.lock_epoch.load(Ordering::Acquire)
+            || self.cached_key.read().is_none()
     }
 
     fn has_key(&self) -> bool {
@@ -455,12 +486,16 @@ impl WalletAccount for SqliteWalletAccount {
     }
 
     fn unlock(&mut self, password: &str) -> WalletResult<bool> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         if !self.verify_password(password)? {
             return Ok(false);
         }
         let Some(nep2) = self.nep2_key.as_deref() else {
             return Ok(false);
         };
+        let epoch = self.lock_epoch.load(Ordering::Acquire);
         let password_key = to_aes_key(password);
         let enc_master = self.encrypted_master_key.read();
         let master = decrypt_master_key(&enc_master, &password_key, &self.iv)?;
@@ -476,7 +511,13 @@ impl WalletAccount for SqliteWalletAccount {
                 "decrypted key does not match account script hash or contract".to_string(),
             ));
         }
-        *self.cached_key.write() = Some(key);
+        let mut cached = self.cached_key.write();
+        if self.revoked.load(Ordering::Acquire) || self.lock_epoch.load(Ordering::Acquire) != epoch
+        {
+            return Ok(false);
+        }
+        *cached = Some(key);
+        self.unlocked_epoch.store(epoch, Ordering::Release);
         self.account_locked.store(false, Ordering::Release);
         Ok(true)
     }
@@ -548,6 +589,7 @@ pub struct SqliteWallet {
     accounts: RwLock<HashMap<UInt160, SqliteWalletAccount>>,
     default_account: RwLock<Option<UInt160>>,
     unlock_state: Arc<UnlockState>,
+    lock_epoch: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for SqliteWallet {
@@ -615,6 +657,7 @@ impl SqliteWallet {
             .unwrap_or("wallet")
             .to_string();
         let unlock_state = Arc::new(UnlockState::new(true));
+        let lock_epoch = Arc::new(AtomicU64::new(0));
 
         Ok(Self {
             name,
@@ -631,6 +674,7 @@ impl SqliteWallet {
             accounts: RwLock::new(HashMap::new()),
             default_account: RwLock::new(None),
             unlock_state,
+            lock_epoch,
         })
     }
 
@@ -704,6 +748,7 @@ impl SqliteWallet {
         };
 
         let unlock_state = Arc::new(UnlockState::new(true));
+        let lock_epoch = Arc::new(AtomicU64::new(0));
         let mut accounts = HashMap::new();
 
         {
@@ -736,6 +781,7 @@ impl SqliteWallet {
                         scrypt,
                         Arc::clone(&settings),
                         Arc::clone(&unlock_state),
+                        Arc::clone(&lock_epoch),
                         salt,
                         Arc::clone(&password_hash_arc),
                     ),
@@ -795,6 +841,7 @@ impl SqliteWallet {
                         scrypt,
                         Arc::clone(&settings),
                         Arc::clone(&unlock_state),
+                        Arc::clone(&lock_epoch),
                         salt,
                         Arc::clone(&password_hash_arc),
                     )
@@ -820,6 +867,7 @@ impl SqliteWallet {
             accounts: RwLock::new(accounts),
             default_account: RwLock::new(None),
             unlock_state,
+            lock_epoch,
         })
     }
 
@@ -941,11 +989,14 @@ impl SqliteWallet {
             self.scrypt,
             Arc::clone(&self.protocol_settings),
             Arc::clone(&self.unlock_state),
+            Arc::clone(&self.lock_epoch),
             self.salt,
             Arc::clone(&self.password_hash),
         );
         let returned: Arc<dyn WalletAccount> = Arc::new(account.clone_handle());
-        accounts.insert(script_hash, account);
+        if let Some(old) = accounts.insert(script_hash, account) {
+            old.revoke();
+        }
         Ok(returned)
     }
 }
@@ -1037,6 +1088,9 @@ impl Wallet for SqliteWallet {
         .map_err(sqlite_err)?;
         tx.commit().map_err(sqlite_err)?;
         let removed = self.accounts.write().remove(script_hash);
+        if let Some(ref old) = removed {
+            old.revoke();
+        }
         let mut default = self.default_account.write();
         if default.as_ref() == Some(script_hash) {
             *default = None;
@@ -1252,9 +1306,11 @@ impl Wallet for SqliteWallet {
             decrypt_master_key(&enc_master, &password_key, &self.iv)?
         };
         let accounts = self.accounts.read();
+        let epoch = self.lock_epoch.load(Ordering::Acquire);
         *self.master_key.write() = Some(decrypted);
         self.unlock_state.set_unlocked(true);
         for acc in accounts.values() {
+            acc.unlocked_epoch.store(epoch, Ordering::Release);
             acc.account_locked.store(false, Ordering::Release);
         }
         Ok(true)
@@ -1263,6 +1319,7 @@ impl Wallet for SqliteWallet {
     fn lock(&self) {
         let _conn = self.conn.lock();
         let accounts = self.accounts.read();
+        self.lock_epoch.fetch_add(1, Ordering::AcqRel);
         self.unlock_state.set_unlocked(false);
         *self.master_key.write() = None;
         for acc in accounts.values() {
@@ -1775,5 +1832,49 @@ mod tests {
             .clone_handle();
         assert!(tampered_wallet.sign(b"m4", &sh).is_err());
         assert!(tampered.unlock("Pass1!").is_err());
+    }
+
+    #[test]
+    fn delete_replace_and_lock_epoch_revoke_handles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("revoke.db3");
+        let db_str = db_path.to_str().expect("utf8");
+        let settings = Arc::new(ProtocolSettings::testnet());
+
+        let wallet =
+            SqliteWallet::create(db_str, "Pass1!", Arc::clone(&settings), fast_scrypt()).unwrap();
+        let priv_key = [0x42u8; 32];
+        let old_handle = wallet.create_account(&priv_key).unwrap();
+        let sh = old_handle.script_hash();
+        assert!(!old_handle.is_locked());
+
+        // Overwriting via create_account revokes the previous handle.
+        let second_handle = wallet.create_account(&priv_key).unwrap();
+        assert!(old_handle.is_locked());
+        assert!(old_handle.export_wif().is_err());
+        assert!(old_handle.create_witness(b"msg").is_err());
+        assert!(!second_handle.is_locked());
+
+        // delete_account revokes the active handle immediately.
+        assert!(wallet.delete_account(&sh).unwrap());
+        assert!(second_handle.is_locked());
+        assert!(second_handle.export_wif().is_err());
+
+        // Lock epoch invalidates an individually unlocked handle when wallet locks.
+        let _third_handle = wallet.create_account(&priv_key).unwrap();
+        wallet.lock();
+        let mut cloned = wallet.accounts.read().get(&sh).unwrap().clone_handle();
+        assert!(cloned.unlock("Pass1!").unwrap());
+        assert!(!cloned.is_locked());
+        wallet.lock();
+        assert!(cloned.is_locked());
+        assert!(cloned.export_wif().is_err());
+
+        // Advancing lock_epoch invalidates an unlocked handle whose unlocked_epoch lags behind.
+        let mut raced = wallet.accounts.read().get(&sh).unwrap().clone_handle();
+        assert!(raced.unlock("Pass1!").unwrap());
+        assert!(!raced.is_locked());
+        wallet.lock_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(raced.is_locked());
     }
 }

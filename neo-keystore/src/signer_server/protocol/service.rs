@@ -1,4 +1,21 @@
 use super::*;
+
+pub(super) fn encode_attestation_evidence(
+    report: &crate::tee::attestation::AttestationReport,
+) -> SignResult<Vec<u8>> {
+    if report.report_type == crate::tee::attestation::ReportType::Remote
+        && !report.raw_report.is_empty()
+    {
+        return Ok(report.raw_report.clone());
+    }
+    serde_json::to_vec(report).map_err(|error| {
+        SignError::new(
+            SignErrorCode::InvalidRequest,
+            format!("failed to encode attestation report: {error}"),
+        )
+    })
+}
+
 impl SignerService {
     /// Builds the service: seals or unseals the signing key, initializes the
     /// neo-tee attestation service in simulation mode, replays the durable
@@ -320,12 +337,7 @@ impl SignerService {
         evidence.product_id = report.isv_prod_id;
         evidence.security_version = report.isv_svn;
         evidence.debug = report.attributes.debug;
-        evidence.evidence = serde_json::to_vec(&report).map_err(|error| {
-            SignError::new(
-                SignErrorCode::InvalidRequest,
-                format!("failed to encode attestation report: {error}"),
-            )
-        })?;
+        evidence.evidence = encode_attestation_evidence(&report)?;
 
         {
             let mut sessions = self.sessions.lock();
@@ -348,9 +360,10 @@ impl SignerService {
                 },
             );
         }
-        self.used_challenges
-            .lock()
-            .insert(challenge.challenge, expires_at_unix_ms);
+        self.used_challenges.lock().insert(
+            challenge.challenge,
+            expires_at_unix_ms.max(reservation_expires_at),
+        );
         self.attestation_sessions_issued
             .fetch_add(1, Ordering::SeqCst);
         Ok(evidence)

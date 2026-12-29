@@ -108,20 +108,20 @@ impl TeeProvider for IntelSgxProvider {
         evidence: &[u8],
         policy: &TeeEvidencePolicy,
     ) -> TeeResult<TeeMeasurement> {
-        // Pure-Rust DCAP Quote v3 path (zero `libloading` / C++ `.so` dependency).
+        // Pure-Rust DCAP Quote v3/v4 path (zero `libloading` / C++ `.so` dependency).
         if let Some(verifier) = &self.chain_verifier {
             const SGX_HEADER_LEN: usize = 48;
             const SGX_REPORT_LEN: usize = 384;
             if evidence.len() < SGX_HEADER_LEN + SGX_REPORT_LEN + 4 {
                 return Err(TeeError::AttestationFailed(
-                    "SGX Quote v3 too short".to_string(),
+                    "SGX Quote too short".to_string(),
                 ));
             }
             let version = u16::from_le_bytes([evidence[0], evidence[1]]);
             let tee_type = u32::from_le_bytes(evidence[4..8].try_into().unwrap());
-            if version != 3 || tee_type != 0 {
+            if !matches!(version, 3 | 4) || tee_type != 0 {
                 return Err(TeeError::AttestationFailed(format!(
-                    "expected SGX Quote v3 (version=3, tee_type=0), got version={version}, tee_type={tee_type:#x}"
+                    "expected SGX Quote v3/v4 (version=3|4, tee_type=0), got version={version}, tee_type={tee_type:#x}"
                 )));
             }
             let verified_chain = verifier.verify_chain(TeeBackend::IntelSgx, evidence)?;

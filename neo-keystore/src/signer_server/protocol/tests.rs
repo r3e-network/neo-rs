@@ -137,6 +137,35 @@ async fn attest_rejects_replayed_challenges() {
 }
 
 #[tokio::test]
+async fn attest_keeps_replay_reservation_past_short_session_lifetime() {
+    let (_dir, mut config) = service_dir("replay-short-ttl");
+    config.session_lifetime_ms = 50;
+    config.max_challenge_age_ms = 60_000;
+    let service = SignerService::new(config).expect("service");
+    let challenge = challenge(0x56);
+    assert!(service.attest(&identity(), &challenge).await.is_ok());
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let replayed = service
+        .attest(&identity(), &challenge)
+        .await
+        .expect_err("replay after short session expiry");
+    assert!(replayed.to_string().contains("replay"));
+}
+
+#[test]
+fn encode_attestation_evidence_preserves_remote_raw_report() {
+    let mut report = crate::tee::attestation::AttestationReport::simulated([0x33; 64]);
+    report.report_type = crate::tee::attestation::ReportType::Remote;
+    report.raw_report = vec![0xde, 0xad, 0xbe, 0xef];
+    let encoded = super::service::encode_attestation_evidence(&report).expect("encode");
+    assert_eq!(encoded, vec![0xde, 0xad, 0xbe, 0xef]);
+
+    report.report_type = crate::tee::attestation::ReportType::Simulated;
+    let json = super::service::encode_attestation_evidence(&report).expect("encode json");
+    assert!(json.starts_with(b"{"));
+}
+
+#[tokio::test]
 async fn attest_refuses_a_challenge_at_the_edge_of_the_time_range() {
     let (_dir, config) = service_dir("freshness");
     let service = SignerService::new(config).expect("service");

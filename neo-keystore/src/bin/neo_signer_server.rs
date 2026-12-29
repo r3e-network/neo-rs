@@ -162,6 +162,37 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    #[cfg(feature = "tee-sgx")]
+    neo_keystore::tee::sgx_env::configure_sgx_env(neo_keystore::tee::sgx_env::SgxRuntimeEnv {
+        quote_hex: std::env::var("NEO_TEE_SGX_QUOTE_HEX")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        quote_path: std::env::var("NEO_TEE_SGX_QUOTE_PATH")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        allow_host_sealing_key: env_truthy("NEO_TEE_ALLOW_HOST_SEALING_KEY"),
+        sealing_key_hex: std::env::var("NEO_TEE_SGX_SEALING_KEY_HEX")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        sealing_key_path: std::env::var("NEO_TEE_SGX_SEALING_KEY_PATH")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        qv_lib_path: std::env::var("NEO_TEE_SGX_QV_LIB_PATH")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        allow_non_terminal_qv: env_truthy("NEO_TEE_SGX_ALLOW_NON_TERMINAL_QV"),
+        allow_expired_collateral: env_truthy("NEO_TEE_SGX_ALLOW_EXPIRED_COLLATERAL"),
+        quote_service_enabled: env_truthy("NEO_TEE_SGX_QUOTE_SERVICE"),
+        quote_timeout_ms: std::env::var("NEO_TEE_SGX_QUOTE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok()),
+        quote_poll_ms: std::env::var("NEO_TEE_SGX_QUOTE_POLL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok()),
+    });
+
     let config = SignerServerConfig {
         bind_addr: args.bind,
         tls: TlsPaths {
