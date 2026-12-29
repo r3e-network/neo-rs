@@ -597,7 +597,7 @@ impl LocalNodeActor {
         endpoint: SocketAddr,
         is_trusted: bool,
     ) -> bool {
-        if !self.peer.begin_connect(endpoint, is_trusted) || self.state.is_pending(&endpoint) {
+        if self.state.is_pending(&endpoint) || !self.peer.begin_connect(endpoint, is_trusted) {
             return false;
         }
         self.state.track_pending(endpoint);

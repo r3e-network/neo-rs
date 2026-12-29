@@ -402,23 +402,31 @@ impl WalletManager {
             .create_wallet(old_wallet.name(), new_path, password, settings)
             .map_err(WalletError::Other)?;
 
-        for account in old_wallet.get_accounts() {
-            if let Some(key_pair) = account.get_key() {
-                if let Some(contract) = account.contract() {
-                    new_wallet.create_account_with_contract(contract.clone(), Some(key_pair))?;
+        let result = (|| -> WalletResult<()> {
+            for account in old_wallet.get_accounts() {
+                if let Some(key_pair) = account.get_key() {
+                    if let Some(contract) = account.contract() {
+                        new_wallet
+                            .create_account_with_contract(contract.clone(), Some(key_pair))?;
+                    } else {
+                        new_wallet.create_account(key_pair.private_key())?;
+                    }
+                } else if account.has_key() {
+                    return Err(WalletError::AccountLocked);
+                } else if let Some(contract) = account.contract() {
+                    new_wallet.create_account_with_contract(contract.clone(), None)?;
                 } else {
-                    new_wallet.create_account(key_pair.private_key())?;
+                    new_wallet.create_account_watch_only(account.script_hash())?;
                 }
-            } else if account.has_key() {
-                return Err(WalletError::AccountLocked);
-            } else if let Some(contract) = account.contract() {
-                new_wallet.create_account_with_contract(contract.clone(), None)?;
-            } else {
-                new_wallet.create_account_watch_only(account.script_hash())?;
             }
-        }
 
-        new_wallet.save()?;
+            new_wallet.save()
+        })();
+        if let Err(err) = result {
+            drop(new_wallet);
+            let _ = std::fs::remove_file(new_path);
+            return Err(err);
+        }
         Ok(new_wallet)
     }
 
@@ -595,6 +603,24 @@ mod tests {
             .err()
             .expect("locked keyed account must fail closed");
         assert!(matches!(err, WalletError::AccountLocked), "got {err:?}");
+        assert!(!out.exists(), "failed migration must remove target file");
+
+        assert!(
+            manager
+                .factories
+                .iter()
+                .find(|f| f.handle("src.old"))
+                .unwrap()
+                .open_wallet("src.old", "pw", &settings)
+                .unwrap()
+                .unlock("pw")
+                .unwrap()
+        );
+        let retried = manager
+            .migrate_wallet("src.old", out.to_str().unwrap(), "pw", &settings)
+            .expect("retry after unlock must succeed");
+        assert_eq!(retried.get_accounts().len(), 1);
+        assert!(out.exists());
 
         // Keyless contract account preserves contract metadata when migrated.
         let src_watch = dir.path().join("watch.json");

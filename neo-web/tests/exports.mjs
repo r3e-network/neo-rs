@@ -32,6 +32,35 @@ const units = web.parseAmount(amount, gas.decimals);
 if (web.formatAmount(units, gas.decimals) !== amount || web.toDatoshi(amount) !== units) {
   throw new Error("Amount lost precision");
 }
+if (
+  web.parseAmount("1.5", 8) !== "150000000" ||
+  web.parseAmount(".5", 8) !== "50000000" ||
+  web.parseAmount("5.", 8) !== "500000000" ||
+  web.toDatoshi("0") !== "0" ||
+  web.toDatoshi("104293") !== "104293" ||
+  web.toDatoshi("0.0104293") !== "1042930" ||
+  web.toDatoshi(42n) !== "42"
+) {
+  throw new Error("Valid amount failed");
+}
+for (const bad of ["", "   ", "."]) {
+  let threw = false;
+  try {
+    web.parseAmount(bad, 8);
+  } catch {
+    threw = true;
+  }
+  if (!threw) throw new Error(`parseAmount accepted ${JSON.stringify(bad)}`);
+}
+for (const bad of ["", "   ", "-1", "0x10", "1e3"]) {
+  let threw = false;
+  try {
+    web.toDatoshi(bad);
+  } catch {
+    threw = true;
+  }
+  if (!threw) throw new Error(`toDatoshi accepted ${JSON.stringify(bad)}`);
+}
 const bytes = new Uint8Array([0, 1, 254, 255]);
 if (web.toHex(web.fromBase64(web.toBase64(bytes))) !== "0001feff") {
   throw new Error("Byte conversion failed");

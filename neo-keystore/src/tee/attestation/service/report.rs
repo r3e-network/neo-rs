@@ -86,7 +86,9 @@ impl AttestationService {
             mrenclave,
             mrsigner: [0u8; 32],
             isv_prod_id: 0,
-            isv_svn: measurement.svn.unwrap_or(0) as u16,
+            isv_svn: measurement
+                .svn
+                .map_or(0, |s| u16::try_from(s).unwrap_or(u16::MAX)),
             report_data,
             timestamp: std::time::SystemTime::now(),
             cpu_svn: [0u8; 16],
@@ -197,5 +199,32 @@ impl AttestationService {
     fn generate_simulated_report(&self, report_data: [u8; 64]) -> TeeResult<AttestationReport> {
         trace_info!("Generating simulated attestation report");
         Ok(AttestationReport::simulated(report_data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tee::providers::{SecurityTier, TeeBackend, TeeMeasurement};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn report_svn_saturates_to_u16_max() {
+        let measurement = TeeMeasurement {
+            backend: TeeBackend::Software,
+            security_tier: SecurityTier::Software,
+            report_data: vec![0u8; 64],
+            primary_measurement: vec![1u8; 32],
+            secondary_measurements: BTreeMap::new(),
+            debug: false,
+            svn: Some(65_536),
+            crypto_chain_verified: false,
+            timestamp_secs: None,
+            raw_evidence: None,
+            aux_blob: None,
+            platform_claims: BTreeMap::new(),
+        };
+        let report = AttestationService::report_from_measurement(&measurement, [0u8; 64]);
+        assert_eq!(report.isv_svn, u16::MAX);
     }
 }

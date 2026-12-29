@@ -112,12 +112,16 @@ impl BanList {
         let duration = match self.bans.get(&ip) {
             Some(previous) if previous.is_expired() => {
                 self.prior_durations.remove(&ip);
-                duration.max(
-                    previous
-                        .duration
-                        .saturating_mul(2)
-                        .min(DEFAULT_BAN_DURATION),
-                )
+                if now.saturating_sub(previous.expires_at_unix()) < ESCALATION_MEMORY_SECS {
+                    duration.max(
+                        previous
+                            .duration
+                            .saturating_mul(2)
+                            .min(DEFAULT_BAN_DURATION),
+                    )
+                } else {
+                    duration
+                }
             }
             Some(previous) => {
                 self.prior_durations.remove(&ip);
@@ -470,6 +474,44 @@ mod ban_list_tests {
         assert!(
             !bans.is_banned(&other),
             "different /64 must remain unbanned"
+        );
+    }
+
+    #[test]
+    fn ban_list_skips_escalation_for_stale_expired_entry() {
+        let mut bans = BanList::new();
+        let now = unix_secs();
+        let stale_ip = test_ip(41);
+        let recent_ip = test_ip(42);
+        bans.bans.insert(
+            stale_ip,
+            BanEntry {
+                ip: stale_ip,
+                banned_at: now.saturating_sub(super::ESCALATION_MEMORY_SECS + 100),
+                duration: Duration::from_secs(60),
+                reason: "old".to_string(),
+            },
+        );
+        bans.bans.insert(
+            recent_ip,
+            BanEntry {
+                ip: recent_ip,
+                banned_at: now.saturating_sub(120),
+                duration: Duration::from_secs(60),
+                reason: "recent".to_string(),
+            },
+        );
+
+        bans.ban(stale_ip, Duration::from_secs(10), "again");
+        bans.ban(recent_ip, Duration::from_secs(10), "again");
+
+        assert_eq!(
+            bans.get_ban(&stale_ip).unwrap().duration,
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            bans.get_ban(&recent_ip).unwrap().duration,
+            Duration::from_secs(120)
         );
     }
 }

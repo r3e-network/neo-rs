@@ -214,6 +214,7 @@ export function parseAmount(text, decimals) {
   const [whole, fraction = "", extra] = text.trim().split(".");
   if (
     extra !== undefined ||
+    (!whole && !fraction) ||
     !/^\d*$/.test(whole) ||
     !/^\d*$/.test(fraction) ||
     fraction.length > decimals
@@ -226,8 +227,12 @@ export function parseAmount(text, decimals) {
 
 /** An integer in datoshi from what an RPC reports as GAS, e.g. `"0.0104293"`. */
 export function toDatoshi(value) {
-  const text = String(value);
-  return text.includes(".") ? parseAmount(text, DATOSHI_DECIMALS) : BigInt(text).toString();
+  const text = String(value).trim();
+  if (text.includes(".")) return parseAmount(text, DATOSHI_DECIMALS);
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`"${value}" is not a datoshi amount`);
+  }
+  return BigInt(text).toString();
 }
 
 export function toBase64(bytes) {

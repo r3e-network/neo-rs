@@ -215,6 +215,14 @@ fn normalize_host(raw: &str) -> String {
             std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
         };
         canon.to_string()
+    } else if let Ok(host) = url::Host::parse(&trimmed) {
+        match host {
+            url::Host::Domain(domain) => domain,
+            url::Host::Ipv4(v4) => v4.to_string(),
+            url::Host::Ipv6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or_else(|| v6.to_string(), |v4| v4.to_string()),
+        }
     } else {
         trimmed
     }
@@ -391,5 +399,25 @@ mod tests {
         };
         assert!(!blocked_only.is_url_allowed("https://[2001:db8::1]/secret"));
         assert!(!blocked_only.is_url_allowed("https://[2001:db8::2]/secret"));
+    }
+
+    #[test]
+    fn url_rules_normalize_idn_host_rules() {
+        for rule in ["münchen.de", "MÜNCHEN.DE", "*.münchen.de"] {
+            let blocked = OracleServiceSettings {
+                url_blacklist: vec![rule.to_string()],
+                ..Default::default()
+            };
+            if rule.starts_with("*.") {
+                assert!(!blocked.is_url_allowed("https://sub.münchen.de/api"));
+            } else {
+                assert!(!blocked.is_url_allowed("https://münchen.de/api"));
+            }
+        }
+        let allowed = OracleServiceSettings {
+            url_whitelist: vec!["MÜNCHEN.DE".to_string()],
+            ..Default::default()
+        };
+        assert!(allowed.is_url_allowed("https://münchen.de/api"));
     }
 }

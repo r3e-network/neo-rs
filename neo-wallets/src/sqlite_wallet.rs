@@ -977,7 +977,7 @@ impl SqliteWallet {
             .is_unlocked()
             .then(|| key_pair.cloned())
             .flatten();
-        let account = SqliteWalletAccount::new(
+        let mut account = SqliteWalletAccount::new(
             script_hash,
             contract.cloned(),
             key_pair.map(public_key_hash),
@@ -993,6 +993,7 @@ impl SqliteWallet {
             self.salt,
             Arc::clone(&self.password_hash),
         );
+        account.is_default = *self.default_account.read() == Some(script_hash);
         let returned: Arc<dyn WalletAccount> = Arc::new(account.clone_handle());
         if let Some(old) = accounts.insert(script_hash, account) {
             old.revoke();
@@ -1141,8 +1142,12 @@ impl Wallet for SqliteWallet {
     }
 
     fn set_default_account(&self, script_hash: &UInt160) -> WalletResult<()> {
-        if !self.accounts.read().contains_key(script_hash) {
+        let mut accounts = self.accounts.write();
+        if !accounts.contains_key(script_hash) {
             return Err(WalletError::AccountNotFound(*script_hash));
+        }
+        for (hash, acc) in accounts.iter_mut() {
+            acc.is_default = hash == script_hash;
         }
         *self.default_account.write() = Some(*script_hash);
         Ok(())
@@ -1365,6 +1370,10 @@ impl WalletFactory for SqliteWalletFactory {
         password: &str,
         settings: &Arc<ProtocolSettings>,
     ) -> Result<Box<dyn Wallet>, String> {
+        let target = Path::new(path);
+        if target.exists() || std::fs::symlink_metadata(target).is_ok() {
+            return Err("The wallet file already exists.".to_string());
+        }
         let mut wallet = SqliteWallet::create(
             path,
             password,
@@ -1876,5 +1885,43 @@ mod tests {
         assert!(!raced.is_locked());
         wallet.lock_epoch.fetch_add(1, Ordering::AcqRel);
         assert!(raced.is_locked());
+    }
+
+    #[test]
+    fn default_flag_syncs_and_factory_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("default.db3");
+        let db_str = db_path.to_str().expect("utf8");
+        let settings = Arc::new(ProtocolSettings::testnet());
+
+        let wallet =
+            SqliteWallet::create(db_str, "Pass1!", Arc::clone(&settings), fast_scrypt()).unwrap();
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let a1 = wallet.create_account(&k1).unwrap();
+        let a2 = wallet.create_account(&k2).unwrap();
+        let h1 = a1.script_hash();
+        let h2 = a2.script_hash();
+
+        wallet.set_default_account(&h1).unwrap();
+        assert!(wallet.get_account(&h1).unwrap().is_default());
+        assert!(!wallet.get_account(&h2).unwrap().is_default());
+
+        wallet.set_default_account(&h2).unwrap();
+        assert!(!wallet.get_account(&h1).unwrap().is_default());
+        assert!(wallet.get_account(&h2).unwrap().is_default());
+
+        let repersisted = wallet.create_account(&k2).unwrap();
+        assert!(repersisted.is_default());
+        assert!(wallet.get_account(&h2).unwrap().is_default());
+
+        let before = std::fs::read(&db_path).unwrap();
+        let factory = SqliteWalletFactory;
+        let err = factory
+            .create_wallet("dup", db_str, "Other1!", &settings)
+            .err()
+            .expect("existing db3 must be refused");
+        assert!(err.contains("already exists"));
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
     }
 }

@@ -109,3 +109,17 @@ async fn stop_background_tasks_cancels_tracked_background_tasks() {
         .expect("tracked background task did not stop promptly");
     assert!(actor.task_cancellation.is_cancelled());
 }
+
+#[tokio::test]
+async fn begin_tracked_connect_skips_peer_slot_when_already_pending() {
+    let settings = Arc::new(ProtocolSettings::default());
+    let node = Arc::new(LocalNode::new(settings, 10333, "/agent".to_string()));
+    let mut actor = LocalNodeActor::new(Arc::clone(&node));
+    let (tx, _rx) = mpsc::channel(1);
+    let handle = LocalNodeHandle::new(tx);
+    let ep: SocketAddr = "192.0.2.9:10333".parse().unwrap();
+
+    node.track_pending(ep);
+    assert!(!actor.begin_tracked_connect(&handle, ep, false));
+    assert!(actor.peer.connecting_endpoints().is_empty());
+}
