@@ -57,14 +57,18 @@ impl AssetDescriptor {
         }
 
         // Execute the script
+        let persisting_block =
+            crate::tokens_tracker::trackers::tracker_base::BalanceContext::new(cache)
+                .block(settings)
+                .cloned();
         let snapshot = Arc::new(cache.clone());
         let mut engine = ApplicationEngine::new(
             TriggerType::Application,
             None,
             snapshot,
-            None,
+            persisting_block,
             Arc::clone(settings),
-            10_000_000, // 0.1 GAS gas limit for metadata query
+            30_000_000, // 0.3 GAS gas limit for metadata query
             None,
             neo_execution::native::composition::default_native_services(),
         )
@@ -90,9 +94,11 @@ impl AssetDescriptor {
 
         // Read results from stack (symbol is on top, decimals below)
         let symbol_item = engine
+            .result_stack()
             .peek(0)
             .map_err(|e| format!("Failed to read symbol from stack: {e}"))?;
         let decimals_item = engine
+            .result_stack()
             .peek(1)
             .map_err(|e| format!("Failed to read decimals from stack: {e}"))?;
 
@@ -334,5 +340,66 @@ mod tests {
             })
         );
         assert_eq!(params[2], json!({ "type": "ByteArray" }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn query_nep17_metadata_supports_runtime_get_time() {
+        use neo_execution::contract_state::{ContractState, NefFile};
+        use neo_execution::manifest::{ContractAbi, ContractManifest, ContractMethodDescriptor};
+        use neo_execution::native::contract_management::{ContractManagement, PREFIX_CONTRACT};
+        use neo_primitives::ContractParameterType;
+        use neo_primitives::codec::Serializable;
+        use neo_storage::{StorageItem, StorageKey};
+
+        let system = crate::test_support::test_system();
+        let mut sb = ScriptBuilder::new();
+        sb.emit_syscall("System.Runtime.GetTime").expect("time");
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_push_int(8);
+        sb.emit_opcode(OpCode::RET);
+        let symbol_offset = sb.len() as i32;
+        sb.emit_push_string("TST");
+        sb.emit_opcode(OpCode::RET);
+
+        let nef = NefFile::new("time-token".to_string(), sb.to_array());
+        let mut manifest = ContractManifest::new("TimeToken".to_string());
+        manifest.supported_standards.push("NEP-17".to_string());
+        manifest.abi = ContractAbi::new(
+            vec![
+                ContractMethodDescriptor::new(
+                    "decimals".to_string(),
+                    vec![],
+                    ContractParameterType::Integer,
+                    0,
+                    true,
+                )
+                .expect("decimals"),
+                ContractMethodDescriptor::new(
+                    "symbol".to_string(),
+                    vec![],
+                    ContractParameterType::String,
+                    symbol_offset,
+                    true,
+                )
+                .expect("symbol"),
+            ],
+            vec![],
+        );
+        let hash = ContractState::calculate_hash(&UInt160::zero(), nef.checksum, &manifest.name);
+        let contract = ContractState::new(12, hash, nef, manifest);
+        let mut writer = neo_primitives::codec::BinaryWriter::new();
+        contract.serialize(&mut writer).expect("serialize");
+        let bytes = writer.into_bytes();
+
+        let store = system.try_read_snapshot().expect("snapshot");
+        let cache = store.data_cache().clone_cache();
+        cache.add(
+            StorageKey::create_with_uint160(ContractManagement::ID, PREFIX_CONTRACT, &hash),
+            StorageItem::from_bytes(bytes),
+        );
+        let settings = Arc::new(system.settings().clone());
+        let desc = AssetDescriptor::query_nep17_metadata(&cache, &settings, &hash)
+            .expect("metadata with GetTime");
+        assert_eq!(desc.decimals, 8);
     }
 }

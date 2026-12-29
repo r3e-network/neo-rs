@@ -53,7 +53,7 @@ pub(super) fn final_rpc_vm_state_string(state: VmState) -> Result<String, RpcErr
         .ok_or_else(|| internal_error(format!("non-final VM state for RPC result: {state:?}")))
 }
 
-pub(super) fn parse_signers_and_witnesses(
+pub(crate) fn parse_signers_and_witnesses(
     server: &RpcServer,
     value: Option<&Value>,
 ) -> Result<(Option<Vec<Signer>>, Option<Vec<Witness>>), RpcError> {
@@ -82,6 +82,21 @@ pub(super) fn parse_signers_and_witnesses(
         Some(parsed.witnesses().to_vec())
     };
     Ok((signers, witnesses))
+}
+
+pub(crate) fn canonical_signers_digest(signers: &[Signer]) -> [u8; 32] {
+    use neo_primitives::codec::{BinaryWriter, Serializable};
+
+    let mut writer = BinaryWriter::new();
+    let _ = writer.write_u32(signers.len() as u32);
+    for signer in signers {
+        let mut entry = BinaryWriter::new();
+        let _ = signer.serialize(&mut entry);
+        let bytes = entry.into_bytes();
+        let _ = writer.write_u32(bytes.len() as u32);
+        let _ = writer.write_bytes(&bytes);
+    }
+    neo_cryptography::Crypto::sha256(&writer.into_bytes())
 }
 
 pub(super) fn build_dynamic_call_script(

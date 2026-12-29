@@ -235,12 +235,21 @@ impl RpcServerWallet {
             }
         };
 
+        let (signers, _) = crate::smart_contract::helpers::parse_signers_and_witnesses(
+            server,
+            obj.get("signers"),
+        )?;
+        let signers_digest = signers
+            .as_deref()
+            .filter(|list| !list.is_empty())
+            .map(crate::smart_contract::helpers::canonical_signers_digest);
         let decision = server.policy_vault().evaluate(&VaultRequest {
             session_id,
             script_hash,
             fee_datoshi,
             spend_datoshi,
             simulation_ticket,
+            signers_digest,
             now_ms,
             human_approval,
         });
@@ -362,11 +371,22 @@ mod tests {
         }
 
         // 1. Produce a real simulationTicket via read-only agent simulation.
+        let signer_a = json!([{
+            "account": neo_primitives::UInt160::from([0x11; 20]).to_string(),
+            "scopes": "CalledByEntry",
+        }]);
+        let signer_b = json!([{
+            "account": neo_primitives::UInt160::from([0x22; 20]).to_string(),
+            "scopes": "CalledByEntry",
+        }]);
         let script = [OpCode::PUSH1 as u8, OpCode::RET as u8];
         let sim = call(
             &server,
             "experimental_agentsimulatetransaction",
-            json!([base64::engine::general_purpose::STANDARD.encode(script)]),
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(script),
+                signer_a
+            ]),
         );
         assert_eq!(sim["approved"], true);
         let ticket_hex = sim["simulationTicket"].as_str().expect("simulationTicket");
@@ -442,6 +462,34 @@ mod tests {
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
                 "simulationTicket": ticket_hex,
+                "signers": signer_b,
+            }]),
+        );
+        assert_eq!(approved["decision"], "denied");
+
+        let no_signer_eval = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "ai-ops-1",
+                "scriptHash": sim_hash,
+                "feeDatoshi": sim_fee,
+                "spendDatoshi": 400,
+                "simulationTicket": ticket_hex,
+            }]),
+        );
+        assert_eq!(no_signer_eval["decision"], "denied");
+
+        let approved = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "ai-ops-1",
+                "scriptHash": sim_hash,
+                "feeDatoshi": sim_fee,
+                "spendDatoshi": 400,
+                "simulationTicket": ticket_hex,
+                "signers": signer_a,
             }]),
         );
         assert_eq!(approved["decision"], "approved");
@@ -450,7 +498,10 @@ mod tests {
         let escalated_sim = call(
             &server,
             "experimental_agentsimulatetransaction",
-            json!([base64::engine::general_purpose::STANDARD.encode(script)]),
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(script),
+                signer_a
+            ]),
         );
         let escalated_ticket = escalated_sim["simulationTicket"]
             .as_str()
@@ -467,6 +518,7 @@ mod tests {
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
                 "simulationTicket": escalated_ticket,
+                "signers": signer_a,
             }]),
         );
         assert_eq!(escalated["decision"], "require_human_approval");
@@ -504,6 +556,7 @@ mod tests {
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
                 "simulationTicket": escalated_ticket,
+                "signers": signer_a,
                 "humanApproval": {
                     "signature": sig_hex,
                     "expiresAtMs": exp,
@@ -523,6 +576,7 @@ mod tests {
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
                 "simulationTicket": escalated_ticket,
+                "signers": signer_a,
                 "humanApproval": {
                     "signature": sig_hex,
                     "expiresAtMs": exp,
@@ -531,11 +585,11 @@ mod tests {
         );
         assert_eq!(replay["decision"], "denied");
 
-        // 8. Audit chain verifies intact across all 5 evaluations.
+        // 8. Audit chain verifies intact across all 7 evaluations.
         let audit = call(&server, "experimental_agentpolicyaudit", json!([0, 50]));
         assert_eq!(audit["chainValid"], true);
-        assert_eq!(audit["total"], 5);
-        assert_eq!(audit["entries"].as_array().unwrap().len(), 5);
+        assert_eq!(audit["total"], 7);
+        assert_eq!(audit["entries"].as_array().unwrap().len(), 7);
 
         // 9. Revocation immediately blocks future evaluations.
         let revoked = call(
@@ -570,12 +624,20 @@ mod tests {
         server.register_handlers(RpcServerSmartContract::register_handlers());
         server.register_handlers(RpcServerWallet::register_handlers());
 
+        let signer = json!([{
+            "account": neo_primitives::UInt160::from([0x11; 20]).to_string(),
+            "scopes": "CalledByEntry",
+        }]);
         let ok_script = [OpCode::PUSH1 as u8, OpCode::RET as u8];
         let ok_sim = call(
             &server,
             "experimental_agentsimulatetransaction",
-            json!([base64::engine::general_purpose::STANDARD.encode(ok_script)]),
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(ok_script),
+                signer
+            ]),
         );
+        assert_eq!(ok_sim["approved"], true);
         let ok_ticket = ok_sim["simulationTicket"].as_str().unwrap();
         let ok_hash = ok_sim["summary"]["scriptHash"].as_str().unwrap();
         let ok_fee: u64 = ok_sim["summary"]["gasConsumed"]
@@ -588,7 +650,10 @@ mod tests {
         let fault_sim = call(
             &server,
             "experimental_agentsimulatetransaction",
-            json!([base64::engine::general_purpose::STANDARD.encode(fault_script)]),
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(fault_script),
+                signer
+            ]),
         );
         assert_eq!(fault_sim["approved"], false);
         let fault_ticket = fault_sim["simulationTicket"].as_str().unwrap();
@@ -626,6 +691,7 @@ mod tests {
                     "feeDatoshi": fee,
                     "spendDatoshi": 1,
                     "simulationTicket": ticket,
+                    "signers": signer,
                 }]),
             );
             assert_eq!(res["decision"], "denied", "{label} must be denied");
@@ -651,13 +717,18 @@ mod tests {
             .expect("registered");
         assert!(sim_handler.descriptor().requires_auth());
 
+        let signer = json!([{
+            "account": neo_primitives::UInt160::from([0x11; 20]).to_string(),
+            "scopes": "CalledByEntry",
+        }]);
         let script = [OpCode::PUSH1 as u8, OpCode::RET as u8];
         let b64 = base64::engine::general_purpose::STANDARD.encode(script);
         let sim = call(
             &server,
             "experimental_agentsimulatetransaction",
-            json!([b64, [], { "sessionId": "sess-a" }]),
+            json!([b64, signer, { "sessionId": "sess-a" }]),
         );
+        assert_eq!(sim["approved"], true);
         let ticket = sim["simulationTicket"].as_str().unwrap();
         let hash = sim["summary"]["scriptHash"].as_str().unwrap();
         let fee: u64 = sim["summary"]["gasConsumed"]
@@ -692,6 +763,7 @@ mod tests {
                 "feeDatoshi": fee,
                 "spendDatoshi": 1,
                 "simulationTicket": ticket,
+                "signers": signer,
             }]),
         );
         assert_eq!(wrong_sess["decision"], "denied");
@@ -706,6 +778,7 @@ mod tests {
                 "feeDatoshi": fee,
                 "spendDatoshi": 1,
                 "simulationTicket": ticket,
+                "signers": signer,
             }]),
         );
         assert_eq!(ok["decision"], "approved");
@@ -718,6 +791,7 @@ mod tests {
                 "feeDatoshi": fee,
                 "spendDatoshi": 1,
                 "simulationTicket": ticket,
+                "signers": signer,
             }]),
         );
         assert_eq!(replay["decision"], "denied");
@@ -725,7 +799,7 @@ mod tests {
         // Suppressed MCP preview must NOT register a usable ticket.
         let preview = crate::smart_contract::invocation::agent_simulate_transaction_preview(
             &server,
-            &[json!(b64), json!([])],
+            &[json!(b64), signer.clone()],
         )
         .unwrap();
         let preview_ticket = preview["simulationTicket"].as_str().unwrap();
@@ -738,8 +812,71 @@ mod tests {
                 "feeDatoshi": fee,
                 "spendDatoshi": 1,
                 "simulationTicket": preview_ticket,
+                "signers": signer,
             }]),
         );
         assert_eq!(preview_eval["decision"], "denied");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn gas_transfer_false_and_missing_signers_rejected() {
+        let system = test_system();
+        let config = crate::RpcServerConfig {
+            allow_diagnostic: true,
+            ..Default::default()
+        };
+        let mut server = RpcServer::new(system, config);
+        server.register_handlers(RpcServerSmartContract::register_handlers());
+
+        let from = neo_primitives::UInt160::from([0x33; 20]);
+        let to = neo_primitives::UInt160::from([0x44; 20]);
+        let gas_hash = neo_execution::NativeContract::hash(&neo_execution::GasToken::new());
+        let mut sb = neo_vm::ScriptBuilder::new();
+        sb.emit_opcode(OpCode::PUSHNULL);
+        sb.emit_push_int(1);
+        sb.emit_push_byte_array(&to.as_bytes());
+        sb.emit_push_byte_array(&from.as_bytes());
+        sb.emit_push_int(4);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(i64::from(neo_primitives::CallFlags::ALL.bits()));
+        sb.emit_push_string("transfer");
+        sb.emit_push_byte_array(&gas_hash.as_bytes());
+        sb.emit_syscall("System.Contract.Call").expect("call");
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_opcode(OpCode::RET);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(sb.to_array());
+
+        let no_signer = call(
+            &server,
+            "experimental_agentsimulatetransaction",
+            json!([b64, []]),
+        );
+        assert_eq!(no_signer["approved"], false);
+        let risks = no_signer["summary"]["risks"].as_array().unwrap();
+        assert!(risks.contains(&json!("missing_signers")), "{risks:?}");
+        assert!(
+            risks.contains(&json!("witness_or_transfer_rejected")),
+            "{risks:?}"
+        );
+
+        let unrelated = json!([{
+            "account": neo_primitives::UInt160::from([0x55; 20]).to_string(),
+            "scopes": "CalledByEntry",
+        }]);
+        let bad_signer = call(
+            &server,
+            "experimental_agentsimulatetransaction",
+            json!([b64, unrelated]),
+        );
+        assert_eq!(bad_signer["approved"], false);
+        let bad_risks = bad_signer["summary"]["risks"].as_array().unwrap();
+        assert!(
+            !bad_risks.contains(&json!("missing_signers")),
+            "{bad_risks:?}"
+        );
+        assert!(
+            bad_risks.contains(&json!("witness_or_transfer_rejected")),
+            "{bad_risks:?}"
+        );
     }
 }

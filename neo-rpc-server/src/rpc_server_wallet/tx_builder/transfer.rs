@@ -44,6 +44,16 @@ pub fn make_transfer_transaction(
         grouped.entry(output.asset_id).or_default().push(output);
     }
 
+    let fallback_block = persisting_block
+        .is_none()
+        .then(|| {
+            crate::tokens_tracker::trackers::tracker_base::BalanceContext::new(snapshot)
+                .block(settings)
+                .cloned()
+        })
+        .flatten();
+    let persisting_block = persisting_block.or(fallback_block.as_ref());
+
     for (asset_id, group) in grouped {
         let mut balances: Vec<(UInt160, BigInt)> = Vec::new();
         for account in &accounts {
@@ -200,6 +210,16 @@ pub fn make_transaction(
     let attributes = attributes.unwrap_or(&[]);
     let cosigners = cosigners.unwrap_or(&[]);
 
+    let fallback_block = persisting_block
+        .is_none()
+        .then(|| {
+            crate::tokens_tracker::trackers::tracker_base::BalanceContext::new(snapshot)
+                .block(settings)
+                .cloned()
+        })
+        .flatten();
+    let persisting_block = persisting_block.or(fallback_block.as_ref());
+
     for (account, balance) in balances_gas {
         let mut tx = Transaction::new();
         tx.set_nonce(neo_primitives::random::random_u32());
@@ -287,7 +307,36 @@ fn price_transaction(
     persisting_block: Option<&neo_protocol::block::Block>,
     max_gas: i64,
 ) -> Result<(), WalletError> {
+    price_transaction_with_timeout(
+        tx,
+        wallet,
+        snapshot,
+        settings,
+        persisting_block,
+        max_gas,
+        crate::session::DEFAULT_RPC_VM_TIMEOUT,
+    )
+}
+
+fn price_transaction_with_timeout(
+    tx: &mut Transaction,
+    wallet: &dyn Wallet,
+    snapshot: &PersistenceDataCache,
+    settings: &ProtocolSettings,
+    persisting_block: Option<&neo_protocol::block::Block>,
+    max_gas: i64,
+    timeout: std::time::Duration,
+) -> Result<(), WalletError> {
     let creation_failed = WalletError::TransactionCreationFailed;
+    let fallback_block = persisting_block
+        .is_none()
+        .then(|| {
+            crate::tokens_tracker::trackers::tracker_base::BalanceContext::new(snapshot)
+                .block(settings)
+                .cloned()
+        })
+        .flatten();
+    let persisting_block = persisting_block.or(fallback_block.as_ref());
     let script_container: Arc<dyn Verifiable> = Arc::new(tx.clone());
     let mut engine = ApplicationEngine::new(
         TriggerType::Application,
@@ -300,6 +349,7 @@ fn price_transaction(
         default_native_services(),
     )
     .map_err(|e| creation_failed(e.to_string()))?;
+    engine.set_execution_deadline(Some(std::time::Instant::now() + timeout));
     engine
         .load_script(tx.script().to_vec(), CallFlags::ALL, None)
         .map_err(|e| creation_failed(e.to_string()))?;
@@ -404,5 +454,61 @@ fn reorder_signers(sender: UInt160, mut signers: Vec<Signer>) -> Vec<Signer> {
         list.push(Signer::new(sender, WitnessScope::NONE));
         list.extend(signers);
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_system;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn price_tx_uses_dummy_block_and_enforces_deadline() {
+        let system = test_system();
+        let store = system.try_read_snapshot().expect("snapshot");
+        let snapshot = store.data_cache();
+        let settings = system.settings();
+        let wallet = neo_wallets::nep6::Nep6Wallet::create(
+            Some("mem".to_string()),
+            None,
+            Arc::new(settings.clone()),
+        );
+        wallet.unlock("pw").expect("unlock");
+        let acct = wallet.create_account(&[0x01; 32]).expect("account");
+        let mut script = ScriptBuilder::new();
+        script.emit_syscall("System.Runtime.GetTime").expect("time");
+        script.emit_opcode(OpCode::DROP);
+        script.emit_opcode(OpCode::RET);
+
+        let mut tx = Transaction::new();
+        tx.set_script(script.to_array());
+        tx.set_valid_until_block(100);
+        tx.set_signers(vec![Signer::new(acct.script_hash(), WitnessScope::NONE)]);
+
+        let ok = price_transaction_with_timeout(
+            &mut tx,
+            &wallet,
+            snapshot,
+            settings,
+            None,
+            10_000_000,
+            std::time::Duration::from_secs(5),
+        );
+        assert!(ok.is_ok(), "expected GetTime to succeed: {ok:?}");
+        assert!(tx.system_fee() > 0);
+
+        let timed_out = price_transaction_with_timeout(
+            &mut tx,
+            &wallet,
+            snapshot,
+            settings,
+            None,
+            10_000_000,
+            std::time::Duration::ZERO,
+        );
+        assert!(
+            matches!(timed_out, Err(WalletError::TransactionCreationFailed(_))),
+            "expected deadline timeout error, got {timed_out:?}"
+        );
     }
 }

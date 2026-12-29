@@ -319,6 +319,10 @@ fn agent_simulate_transaction_inner(
         "invalid script payload",
     )?;
     let (signers, witnesses) = parse_signers_and_witnesses(server, params.get(1))?;
+    let signers_digest = signers
+        .as_deref()
+        .filter(|list| !list.is_empty())
+        .map(super::helpers::canonical_signers_digest);
     let max_fee_datoshi = parse_max_fee_datoshi(params.get(2))?;
     let session_id = parse_optional_session_id(params.get(2))?;
     let traced = {
@@ -347,8 +351,14 @@ fn agent_simulate_transaction_inner(
             .unwrap_or("0");
         let gas_datoshi = gas_str.parse::<i64>().unwrap_or(i64::MAX);
         let mut risks: Vec<&'static str> = Vec::new();
+        if register_ticket && signers_digest.is_none() {
+            push_risk(&mut risks, "missing_signers");
+        }
         if state != "HALT" {
             push_risk(&mut risks, "vm_fault");
+        }
+        if diag.saw_failed_witness_or_transfer() {
+            push_risk(&mut risks, "witness_or_transfer_rejected");
         }
         if let Some(limit) = max_fee_datoshi
             && gas_datoshi > limit
@@ -399,6 +409,7 @@ fn agent_simulate_transaction_inner(
                     min_fee_datoshi: u64::try_from(gas_datoshi.max(0)).unwrap_or(0),
                     min_spend_datoshi,
                     session_id,
+                    signers_digest,
                     expires_at_ms: now_ms
                         .saturating_add(neo_keystore::signing::DEFAULT_SIMULATION_TICKET_TTL_MS),
                 },

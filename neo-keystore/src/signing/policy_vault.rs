@@ -60,6 +60,8 @@ pub struct VaultRequest {
     pub spend_datoshi: u64,
     /// Simulation ticket returned by `experimental_agentsimulatetransaction`.
     pub simulation_ticket: Option<[u8; 32]>,
+    /// Optional SHA-256 digest binding the simulated signer list.
+    pub signers_digest: Option<[u8; 32]>,
     /// Current wall-clock timestamp (Unix ms).
     pub now_ms: i64,
     /// Optional Passkey/WebAuthn escalation approval.
@@ -191,6 +193,8 @@ pub struct SimulationTicketRecord {
     pub min_spend_datoshi: u64,
     /// Optional session ID binding restricting reuse across sessions.
     pub session_id: Option<String>,
+    /// Optional SHA-256 digest binding the simulated signer list.
+    pub signers_digest: Option<[u8; 32]>,
     /// Expiration timestamp (Unix ms) for this simulation ticket.
     pub expires_at_ms: i64,
 }
@@ -346,6 +350,11 @@ impl PolicyVault {
             if rec.script_hash != req.script_hash {
                 return VaultDecision::Denied {
                     reason: "simulation ticket script_hash mismatch".to_string(),
+                };
+            }
+            if rec.signers_digest != req.signers_digest {
+                return VaultDecision::Denied {
+                    reason: "simulation ticket signers mismatch".to_string(),
                 };
             }
             if req.fee_datoshi < rec.min_fee_datoshi {
@@ -555,6 +564,7 @@ mod tests {
                 min_fee_datoshi: 50,
                 min_spend_datoshi: 100,
                 session_id: Some("agent-1".to_string()),
+                signers_digest: None,
                 expires_at_ms: 10_000,
             },
             1_000,
@@ -566,6 +576,7 @@ mod tests {
                 min_fee_datoshi: 50,
                 min_spend_datoshi: 100,
                 session_id: Some("agent-1".to_string()),
+                signers_digest: None,
                 expires_at_ms: 10_000,
             },
             1_000,
@@ -578,6 +589,7 @@ mod tests {
                 fee_datoshi: 10,
                 spend_datoshi: 100,
                 simulation_ticket: None,
+                signers_digest: None,
                 now_ms: 1_000,
                 human_approval: None,
             }),
@@ -591,6 +603,7 @@ mod tests {
                 fee_datoshi: 50,
                 spend_datoshi: 100,
                 simulation_ticket: Some([0xEE; 32]),
+                signers_digest: None,
                 now_ms: 1_000,
                 human_approval: None,
             }),
@@ -604,6 +617,7 @@ mod tests {
                 fee_datoshi: 50,
                 spend_datoshi: 100,
                 simulation_ticket: Some(ticket),
+                signers_digest: None,
                 now_ms: 1_000,
                 human_approval: None,
             }),
@@ -617,6 +631,7 @@ mod tests {
                 fee_datoshi: 49,
                 spend_datoshi: 100,
                 simulation_ticket: Some(ticket),
+                signers_digest: None,
                 now_ms: 1_000,
                 human_approval: None,
             }),
@@ -631,6 +646,7 @@ mod tests {
                 fee_datoshi: 50,
                 spend_datoshi: 400,
                 simulation_ticket: Some(ticket),
+                signers_digest: None,
                 now_ms: 1_100,
                 human_approval: None,
             }),
@@ -646,6 +662,7 @@ mod tests {
                 min_fee_datoshi: 50,
                 min_spend_datoshi: 100,
                 session_id: Some("agent-1".to_string()),
+                signers_digest: None,
                 expires_at_ms: 10_000,
             },
             1_150,
@@ -659,6 +676,7 @@ mod tests {
                 fee_datoshi: 50,
                 spend_datoshi: 400,
                 simulation_ticket: Some(ticket_next),
+                signers_digest: None,
                 now_ms: 1_200,
                 human_approval: None,
             }),
@@ -682,6 +700,7 @@ mod tests {
                 fee_datoshi: 50,
                 spend_datoshi: 900,
                 simulation_ticket: Some(ticket_other),
+                signers_digest: None,
                 now_ms: 1_300,
                 human_approval: Some(approval.clone()),
             }),
@@ -696,6 +715,7 @@ mod tests {
                 fee_datoshi: 50,
                 spend_datoshi: 900,
                 simulation_ticket: Some(ticket_other),
+                signers_digest: None,
                 now_ms: 1_301,
                 human_approval: Some(approval),
             }),

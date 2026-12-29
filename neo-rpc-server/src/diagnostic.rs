@@ -35,6 +35,12 @@ struct DiagnosticState {
     current_trace: Option<usize>,
     trace_truncated: bool,
     saw_dynamic_script: bool,
+    saw_failed_witness_or_transfer: bool,
+    context_depth: usize,
+    pending_transfer_depth: Option<usize>,
+    open_transfer_depths: Vec<usize>,
+    checked_transfer_ret_depth: Option<usize>,
+    pending_implicit_transfer_rv: bool,
     captured_bytes: usize,
     opcode_counts: Box<[u64; 256]>,
     syscall_counts: BTreeMap<String, u64>,
@@ -50,6 +56,12 @@ impl Default for DiagnosticState {
             current_trace: None,
             trace_truncated: false,
             saw_dynamic_script: false,
+            saw_failed_witness_or_transfer: false,
+            context_depth: 0,
+            pending_transfer_depth: None,
+            open_transfer_depths: Vec::new(),
+            checked_transfer_ret_depth: None,
+            pending_implicit_transfer_rv: false,
             captured_bytes: 0,
             opcode_counts: Box::new([0u64; 256]),
             syscall_counts: BTreeMap::new(),
@@ -544,6 +556,10 @@ impl Diagnostic {
         self.inner.lock().saw_dynamic_script
     }
 
+    pub(crate) fn saw_failed_witness_or_transfer(&self) -> bool {
+        self.inner.lock().saw_failed_witness_or_transfer
+    }
+
     pub(crate) fn was_truncated(&self) -> bool {
         self.inner.lock().trace_truncated
     }
@@ -626,6 +642,13 @@ impl EngineDiagnostic for Diagnostic {
         };
 
         let mut inner = self.inner.lock();
+        let prev_depth = inner.context_depth;
+        inner.context_depth = prev_depth.saturating_add(1);
+        if inner.pending_transfer_depth == Some(prev_depth) {
+            inner.pending_transfer_depth = None;
+            let callee_depth = inner.context_depth;
+            inner.open_transfer_depths.push(callee_depth);
+        }
         if !inner.trace_truncated {
             let trace_idx = match inner.current_trace {
                 Some(idx) => idx,
@@ -647,8 +670,22 @@ impl EngineDiagnostic for Diagnostic {
         }
     }
 
-    fn context_unloaded(&mut self, _context: &ExecutionContext) {
+    fn context_unloaded(&mut self, context: &ExecutionContext) {
         let mut inner = self.inner.lock();
+        let unloaded_depth = inner.context_depth;
+        if inner.open_transfer_depths.contains(&unloaded_depth)
+            && inner.checked_transfer_ret_depth != Some(unloaded_depth)
+            && context.rvcount() != 0
+        {
+            inner.pending_implicit_transfer_rv = true;
+        }
+        inner.checked_transfer_ret_depth = None;
+        inner.context_depth = inner.context_depth.saturating_sub(1);
+        let depth = inner.context_depth;
+        inner.open_transfer_depths.retain(|&d| d <= depth);
+        if inner.pending_transfer_depth.is_some_and(|d| d > depth) {
+            inner.pending_transfer_depth = None;
+        }
         if !inner.trace_truncated
             && let Some(idx) = inner.current_trace
             && let Some(node) = inner.trace_nodes.get_mut(idx)
@@ -668,6 +705,8 @@ impl EngineDiagnostic for Diagnostic {
         instruction: &Instruction,
     ) {
         let mut inner = self.inner.lock();
+        inner.checked_transfer_ret_depth = None;
+        inner.pending_implicit_transfer_rv = false;
         let op_byte = instruction.opcode.byte() as usize;
         inner.opcode_counts[op_byte] = inner.opcode_counts[op_byte].saturating_add(1);
         if instruction.opcode == OpCode::SYSCALL {
@@ -680,6 +719,14 @@ impl EngineDiagnostic for Diagnostic {
                 );
             if name == "System.Runtime.LoadScript" {
                 inner.saw_dynamic_script = true;
+            } else if name == "System.Contract.Call"
+                && engine
+                    .peek(1)
+                    .ok()
+                    .and_then(|item| item.as_bytes().ok())
+                    .is_some_and(|bytes| bytes == b"transfer")
+            {
+                inner.pending_transfer_depth = Some(inner.context_depth);
             }
             *inner.syscall_counts.entry(name.clone()).or_insert(0) += 1;
             inner.pending_syscalls.push((name, engine.gas_consumed()));
@@ -688,6 +735,31 @@ impl EngineDiagnostic for Diagnostic {
         let Some(current_ctx) = engine.current_context() else {
             return;
         };
+
+        if instruction.opcode == OpCode::CALLT {
+            let state_arc = current_ctx
+                .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
+            let is_transfer = state_arc
+                .lock()
+                .contract
+                .as_ref()
+                .and_then(|c| c.nef.tokens.get(instruction.token_u16() as usize))
+                .is_some_and(|token| token.method == "transfer");
+            if is_transfer {
+                inner.pending_transfer_depth = Some(inner.context_depth);
+            }
+        } else if instruction.opcode == OpCode::RET
+            && inner.open_transfer_depths.contains(&inner.context_depth)
+        {
+            inner.checked_transfer_ret_depth = Some(inner.context_depth);
+            if current_ctx.rvcount() != 0
+                && current_ctx
+                    .peek(0)
+                    .is_ok_and(|top| matches!(top.as_bool(), Ok(false)))
+            {
+                inner.saw_failed_witness_or_transfer = true;
+            }
+        }
 
         if inner.trace_truncated {
             return;
@@ -930,11 +1002,31 @@ impl EngineDiagnostic for Diagnostic {
         engine: &ExecutionEngine,
         instruction: &Instruction,
     ) {
+        if instruction.opcode == OpCode::RET {
+            let mut inner = self.inner.lock();
+            if std::mem::take(&mut inner.pending_implicit_transfer_rv)
+                && engine
+                    .peek(0)
+                    .is_ok_and(|top| matches!(top.as_bool(), Ok(false)))
+            {
+                inner.saw_failed_witness_or_transfer = true;
+            }
+            return;
+        }
         if instruction.opcode != OpCode::SYSCALL {
             return;
         }
         let mut inner = self.inner.lock();
         if let Some((name, gas_before)) = inner.pending_syscalls.pop() {
+            let check_false = (name == "System.Runtime.CheckWitness"
+                || (name == "System.Contract.Call"
+                    && inner.pending_transfer_depth.take().is_some()))
+                && engine
+                    .peek(0)
+                    .is_ok_and(|top| matches!(top.as_bool(), Ok(false)));
+            if check_false {
+                inner.saw_failed_witness_or_transfer = true;
+            }
             let delta = engine.gas_consumed().saturating_sub(gas_before);
             let entry = inner.syscall_gas_inclusive.entry(name).or_insert(0);
             *entry = entry.saturating_add(delta);

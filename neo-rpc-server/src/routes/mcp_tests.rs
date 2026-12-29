@@ -849,6 +849,7 @@ async fn mcp_simulation_fee_is_an_optional_nonnegative_integer_in_rpc_options() 
         fee_datoshi: fee,
         spend_datoshi: 0,
         simulation_ticket: Some(ticket),
+        signers_digest: None,
         now_ms: 1_000,
         human_approval: None,
     });

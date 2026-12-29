@@ -136,6 +136,7 @@ impl RpcServerWallet {
     ) -> Result<Option<Vec<Signer>>, RpcError> {
         params
             .get(index)
+            .filter(|value| !value.is_null())
             .map(|value| Self::parse_signers(server, value))
             .transpose()
     }
@@ -194,3 +195,31 @@ impl RpcServerWallet {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod signer_opt_tests {
+    use super::*;
+    use crate::test_support::test_system;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn parse_optional_signers_handles_null_and_missing() {
+        let server = RpcServer::new(test_system(), crate::RpcServerConfig::default());
+        assert!(
+            RpcServerWallet::parse_optional_signers(&server, &[], 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            RpcServerWallet::parse_optional_signers(&server, &[Value::Null], 0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            RpcServerWallet::parse_optional_signers(&server, &[serde_json::json!([])], 0)
+                .unwrap()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+}
