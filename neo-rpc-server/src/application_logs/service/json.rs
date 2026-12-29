@@ -54,11 +54,7 @@ pub(super) fn notification_to_json(event: &NotifyEventArgs, max_stack_size: usiz
         .collect::<Vec<_>>();
 
     let mut state_obj = Map::new();
-    let container_type = if event.is_struct { "Struct" } else { "Array" };
-    state_obj.insert(
-        "type".to_string(),
-        Value::String(container_type.to_string()),
-    );
+    state_obj.insert("type".to_string(), Value::String("Array".to_string()));
     state_obj.insert("value".to_string(), Value::Array(state_values));
     notification.insert("state".to_string(), Value::Object(state_obj));
 
@@ -89,5 +85,18 @@ mod tests {
             .as_str()
             .expect("per-item error string inside state array");
         assert!(value.starts_with("error: "), "got: {value}");
+    }
+
+    #[test]
+    fn notification_to_json_emits_array_for_struct_event() {
+        let mut event = NotifyEventArgs::new_with_optional_container(
+            None,
+            UInt160::zero(),
+            "Transfer".to_string(),
+            vec![StackItem::from_int(1)],
+        );
+        event.is_struct = true;
+        let rendered = notification_to_json(&event, 65536);
+        assert_eq!(rendered["state"]["type"], "Array");
     }
 }

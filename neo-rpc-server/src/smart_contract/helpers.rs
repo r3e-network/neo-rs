@@ -427,12 +427,12 @@ pub(super) fn invoke_notification_to_json(
     if *remaining_budget == 0 {
         return Err(stack_item_error("Max size reached."));
     }
-    let state = invoke_stack_item_to_json(
-        &StackItem::from_array(notification.state),
-        None,
-        max_item_size,
-        remaining_budget,
-    )?;
+    let state_item = if notification.is_struct {
+        StackItem::from_struct(notification.state)
+    } else {
+        StackItem::from_array(notification.state)
+    };
+    let state = invoke_stack_item_to_json(&state_item, None, max_item_size, remaining_budget)?;
     let mut event = Map::with_capacity(3);
     event.insert(
         "eventname".into(),
@@ -641,5 +641,29 @@ mod tests {
         assert_eq!(out[1], out[3]);
         assert!(out[0].as_str().unwrap().contains("Max size reached."));
         assert_eq!(budget, 1024);
+    }
+
+    #[test]
+    fn invoke_notification_preserves_struct_and_array_type() {
+        let mut s_ev = NotifyEventArgs::new_with_optional_container(
+            None,
+            neo_primitives::UInt160::zero(),
+            "Evt".to_string(),
+            vec![StackItem::from_int(1)],
+        );
+        s_ev.is_struct = true;
+        let a_ev = NotifyEventArgs::new_with_optional_container(
+            None,
+            neo_primitives::UInt160::zero(),
+            "Evt".to_string(),
+            vec![StackItem::from_int(1)],
+        );
+        let mut budget_s = 1024;
+        let mut budget_a = 1024;
+        let s_json = invoke_notification_to_json(s_ev, 1024, &mut budget_s).unwrap();
+        let a_json = invoke_notification_to_json(a_ev, 1024, &mut budget_a).unwrap();
+        assert_eq!(s_json["state"]["type"], "Struct");
+        assert_eq!(a_json["state"]["type"], "Array");
+        assert_eq!(budget_a - budget_s, 1);
     }
 }

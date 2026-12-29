@@ -54,14 +54,13 @@ pub fn validate_webhook_url_with_policy(
     raw_url: &str,
     allow_private: bool,
 ) -> Result<(), RpcError> {
-    let trimmed = raw_url.trim();
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if raw_url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(RpcError::invalid_params()
             .with_data("webhook URL must not contain whitespace or control characters"));
     }
-    let Some(rest) = trimmed
+    let Some(rest) = raw_url
         .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| raw_url.strip_prefix("http://"))
     else {
         return Err(
             RpcError::invalid_params().with_data("webhook URL must start with https:// or http://")
@@ -72,7 +71,7 @@ pub fn validate_webhook_url_with_policy(
             RpcError::invalid_params().with_data("webhook URL must include a non-empty host")
         );
     }
-    let parsed = url::Url::parse(trimmed).map_err(|err| {
+    let parsed = url::Url::parse(raw_url).map_err(|err| {
         RpcError::invalid_params().with_data(format!("invalid webhook URL: {err}"))
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -781,6 +780,14 @@ mod tests {
         assert!(validate_webhook_url("https://#evil").is_err());
         assert!(validate_webhook_url("https://example.com/a b").is_err());
         assert!(validate_webhook_url("https://example.com/\r\nX-Injected: 1").is_err());
+        for bad in [
+            "https://hooks.example.com/neo\r\n",
+            " https://hooks.example.com/neo",
+            "https://hooks.example.com/neo\t",
+        ] {
+            assert!(validate_webhook_url_with_policy(bad, false).is_err());
+            assert!(WebhookTarget::new(bad, b"secret".to_vec(), vec![]).is_err());
+        }
     }
 
     #[test]

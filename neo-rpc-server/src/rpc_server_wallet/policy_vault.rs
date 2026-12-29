@@ -1021,4 +1021,129 @@ mod tests {
             "{risks:?}"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn finally_ret_rollback_inside_nep17_transfer_is_rejected() {
+        use neo_execution::contract_state::{ContractState, NefFile};
+        use neo_execution::manifest::{
+            ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
+        };
+        use neo_execution::native::contract_management::{ContractManagement, PREFIX_CONTRACT};
+        use neo_primitives::ContractParameterType;
+        use neo_primitives::codec::Serializable;
+        use neo_storage::StorageKey;
+
+        let system = test_system();
+        // INITSLOT 0, 4; TRY(catch=0, finally=+5) { PUSH1; THROW } finally { PUSH1; RET }
+        let transfer_script = vec![
+            OpCode::INITSLOT.byte(),
+            0,
+            4,
+            OpCode::TRY.byte(),
+            0,
+            5,
+            OpCode::PUSH1.byte(),
+            OpCode::THROW.byte(),
+            OpCode::PUSH1.byte(),
+            OpCode::RET.byte(),
+        ];
+        let nef = NefFile::new("finally-token".to_string(), transfer_script);
+        let mut manifest = ContractManifest::new("FinallyToken".to_string());
+        manifest.supported_standards.push("NEP-17".to_string());
+        manifest.abi = ContractAbi::new(
+            vec![
+                ContractMethodDescriptor::new(
+                    "transfer".to_string(),
+                    vec![
+                        ContractParameterDefinition::new(
+                            "from".to_string(),
+                            ContractParameterType::Hash160,
+                        )
+                        .unwrap(),
+                        ContractParameterDefinition::new(
+                            "to".to_string(),
+                            ContractParameterType::Hash160,
+                        )
+                        .unwrap(),
+                        ContractParameterDefinition::new(
+                            "amount".to_string(),
+                            ContractParameterType::Integer,
+                        )
+                        .unwrap(),
+                        ContractParameterDefinition::new(
+                            "data".to_string(),
+                            ContractParameterType::Any,
+                        )
+                        .unwrap(),
+                    ],
+                    ContractParameterType::Boolean,
+                    0,
+                    false,
+                )
+                .unwrap(),
+            ],
+            vec![],
+        );
+        let token_hash = ContractState::calculate_hash(
+            &neo_primitives::UInt160::zero(),
+            nef.checksum,
+            &manifest.name,
+        );
+        let contract = ContractState::new(16, token_hash, nef, manifest);
+        let mut writer = neo_primitives::codec::BinaryWriter::new();
+        contract.serialize(&mut writer).unwrap();
+        let store = system.store();
+        let mut snap = store.snapshot();
+        Arc::get_mut(&mut snap)
+            .unwrap()
+            .put(
+                StorageKey::create_with_uint160(
+                    ContractManagement::ID,
+                    PREFIX_CONTRACT,
+                    &token_hash,
+                )
+                .to_array(),
+                writer.into_bytes(),
+            )
+            .unwrap();
+        Arc::get_mut(&mut snap).unwrap().try_commit().unwrap();
+
+        let config = crate::RpcServerConfig {
+            allow_diagnostic: true,
+            ..Default::default()
+        };
+        let mut server = RpcServer::new(system, config);
+        server.register_handlers(RpcServerSmartContract::register_handlers());
+
+        let from = neo_primitives::UInt160::from([0x55; 20]);
+        let to = neo_primitives::UInt160::from([0x66; 20]);
+        let mut caller = neo_vm::ScriptBuilder::new();
+        caller.emit_opcode(OpCode::PUSHNULL);
+        caller.emit_push_int(1);
+        caller.emit_push_byte_array(&to.as_bytes());
+        caller.emit_push_byte_array(&from.as_bytes());
+        caller.emit_push_int(4);
+        caller.emit_opcode(OpCode::PACK);
+        caller.emit_push_int(i64::from(neo_primitives::CallFlags::ALL.bits()));
+        caller.emit_push_string("transfer");
+        caller.emit_push_byte_array(&token_hash.as_bytes());
+        caller.emit_syscall("System.Contract.Call").unwrap();
+        caller.emit_opcode(OpCode::DROP);
+        caller.emit_opcode(OpCode::RET);
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(caller.to_array());
+        let signer = json!([{ "account": from.to_string(), "scopes": "CalledByEntry" }]);
+        let sim = call(
+            &server,
+            "experimental_agentsimulatetransaction",
+            json!([b64, signer]),
+        );
+        assert_eq!(sim["summary"]["state"], "HALT", "{sim}");
+        assert_eq!(sim["approved"], false, "{sim}");
+        let risks = sim["summary"]["risks"].as_array().unwrap();
+        assert!(
+            risks.contains(&json!("witness_or_transfer_rejected")),
+            "{risks:?}"
+        );
+    }
 }

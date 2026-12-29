@@ -89,7 +89,7 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcErr
     };
 
     if scopes.contains(WitnessScope::CUSTOM_CONTRACTS)
-        && let Some(contracts_token) = obj.get("allowedcontracts")
+        && let Some(contracts_token) = obj.get("allowedcontracts").filter(|v| !v.is_null())
     {
         let array = expect_array(contracts_token)?;
         if array.len() > MAX_SIGNER_SUBITEMS {
@@ -108,7 +108,7 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcErr
     }
 
     if scopes.contains(WitnessScope::CUSTOM_GROUPS)
-        && let Some(groups_token) = obj.get("allowedgroups")
+        && let Some(groups_token) = obj.get("allowedgroups").filter(|v| !v.is_null())
     {
         let array = expect_array(groups_token)?;
         if array.len() > MAX_SIGNER_SUBITEMS {
@@ -129,7 +129,7 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcErr
     }
 
     if scopes.contains(WitnessScope::WITNESS_RULES)
-        && let Some(rules_token) = obj.get("rules")
+        && let Some(rules_token) = obj.get("rules").filter(|v| !v.is_null())
     {
         let array = expect_array(rules_token)?;
         if array.len() > MAX_SIGNER_SUBITEMS {
@@ -416,5 +416,23 @@ mod tests {
             panic!("expected CalledByGroup condition");
         };
         assert_eq!(group.as_slice(), compressed.as_slice());
+    }
+
+    #[test]
+    fn parse_signer_treats_null_scope_arrays_as_empty() {
+        let addr = UInt160::from([0x11; 20]).to_string();
+        let ctx = crate::parameter_converter::ConversionContext::new(53);
+        let value = json!([{
+            "account": addr,
+            "scopes": "CustomContracts,CustomGroups,WitnessRules",
+            "allowedcontracts": null,
+            "allowedgroups": null,
+            "rules": null,
+        }]);
+        let parsed = parse_signers_and_witnesses(&value, &ctx).expect("null scope arrays ok");
+        let signer = &parsed.signers()[0];
+        assert!(signer.allowed_contracts.is_empty());
+        assert!(signer.allowed_groups.is_empty());
+        assert!(signer.rules.is_empty());
     }
 }

@@ -582,7 +582,10 @@ fn extract_halt_transfers_from_log(
             let Some(state) = notif.get("state") else {
                 continue;
             };
-            if state.get("type").and_then(Value::as_str) != Some("Array") {
+            if !matches!(
+                state.get("type").and_then(Value::as_str),
+                Some("Array" | "Struct")
+            ) {
                 continue;
             }
             let Some(items) = state.get("value").and_then(Value::as_array) else {
@@ -1959,6 +1962,40 @@ mod tests {
             filtered11.is_empty(),
             "verified_only must filter out non-standard contracts"
         );
+
+        let struct_log = json!({
+            "txid": tx_halt.to_string(),
+            "executions": [{
+                "trigger": "Application",
+                "vmstate": "HALT",
+                "notifications": [{
+                    "contract": asset17,
+                    "eventname": "Transfer",
+                    "state": {
+                        "type": "Struct",
+                        "value": [
+                            { "type": "ByteString", "value": Base64::encode(from.as_byte_slice()) },
+                            { "type": "ByteString", "value": Base64::encode(to.as_byte_slice()) },
+                            { "type": "Integer", "value": "42" }
+                        ]
+                    }
+                }]
+            }]
+        });
+        let mut struct17 = Vec::new();
+        let mut struct11 = Vec::new();
+        extract_halt_transfers_from_log(
+            &struct_log,
+            Some(&tx_halt),
+            53,
+            &default_filter,
+            &mut standards,
+            &mut struct17,
+            &mut struct11,
+            &mut faulted,
+        )
+        .unwrap();
+        assert_eq!(struct17.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
