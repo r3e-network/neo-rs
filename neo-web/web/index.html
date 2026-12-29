@@ -49,8 +49,8 @@
       <div class="row">
         <label>Signing key <input id="key" class="wide" type="password" autocomplete="off"
           placeholder="WIF or 0x… private key; leave empty to create one"></label>
-        <button id="create">Create</button>
-        <button id="import">Import</button>
+        <button id="create" disabled>Create</button>
+        <button id="import" disabled>Import</button>
       </div>
       <div>Address <code id="address">none</code></div>
       <div>Script hash <code id="script-hash">&ndash;</code></div>
@@ -63,7 +63,7 @@
       <h2>Block headers</h2>
       <div class="row">
         <label>Anchor <input id="anchor" class="short" type="number" min="0" value="20"> blocks back</label>
-        <button id="start">Start</button>
+        <button id="start" disabled>Start</button>
         <button id="sync" disabled>Sync</button>
         <label><input id="follow" type="checkbox" disabled> Follow new blocks</label>
       </div>
@@ -82,7 +82,7 @@
           <option value="NEO">NEO</option>
           <option value="GAS">GAS</option>
         </select></label>
-        <button id="check">Check</button>
+        <button id="check" disabled>Check</button>
       </div>
       <div><output id="balance">&ndash;</output></div>
       <p class="note">Read from a state proof the peer serves, checked here against a state root
@@ -103,7 +103,7 @@
         <label>System fee (GAS) <input id="system-fee" class="short" value="0"></label>
         <label>Network fee (GAS) <input id="network-fee" class="short" value="0"></label>
         <label>Valid until block <input id="valid-until" class="short" inputmode="numeric" placeholder="tip + 1000"></label>
-        <button id="estimate">Estimate fees</button>
+        <button id="estimate" disabled>Estimate fees</button>
       </div>
       <div class="row">
         <button id="build" disabled>Build</button>
@@ -164,13 +164,41 @@
     $("balance-account").addEventListener("input", clearBalance);
     $("balance-token").addEventListener("change", clearBalance);
 
+    const clearTransfer = () => {
+      transfer = undefined;
+      signed = undefined;
+      $("transaction").textContent = "";
+      $("sign").disabled = true;
+      $("send").disabled = true;
+    };
+
+    const clearChainInfo = () => {
+      $("anchor-info").textContent = "none";
+      $("tip-info").textContent = "–";
+      $("valid-until").placeholder = `tip + ${VALID_FOR_BLOCKS}`;
+    };
+
+    const updateActionButtons = () => {
+      const connected = Boolean(client);
+      const started = Boolean(client?.started);
+      $("create").disabled = !connected;
+      $("import").disabled = !connected;
+      $("start").disabled = !connected;
+      $("sync").disabled = !started;
+      $("follow").disabled = !started;
+      $("check").disabled = !started;
+      const canTransfer = started && Boolean(account);
+      $("estimate").disabled = !canTransfer;
+      $("build").disabled = !canTransfer;
+    };
+
     const showAccount = (found) => {
       account = { ...found, key: $("key").value.trim() };
       $("address").textContent = found.address;
       $("script-hash").textContent = found.scriptHash;
       $("balance-account").value ||= found.address;
-      // A transfer expires at a block, so there has to be a verified tip.
-      $("build").disabled = !client.started;
+      clearTransfer();
+      updateActionButtons();
     };
 
     $("connect").addEventListener("submit", act(async () => {
@@ -178,18 +206,15 @@
       clearInterval(follow);
       $("follow").checked = false;
       clearBalance();
+      clearTransfer();
+      clearChainInfo();
       client?.close();
-      client = new LightClient(neoWeb, new NeoRpc($("rpc").value.trim()), $("network").value);
-      // The chain of the peer before is not this one's.
-      transfer = undefined;
-      signed = undefined;
-      $("transaction").textContent = "";
-      $("sign").disabled = true;
-      $("send").disabled = true;
-      $("sync").disabled = true;
-      $("follow").disabled = true;
-      $("build").disabled = true;
-      const height = (await client.rpc.blockCount()) - 1;
+      client = undefined;
+      updateActionButtons();
+      const nextClient = new LightClient(neoWeb, new NeoRpc($("rpc").value.trim()), $("network").value);
+      const height = (await nextClient.rpc.blockCount()) - 1;
+      client = nextClient;
+      updateActionButtons();
       show(`Connected: the peer is at block ${height}.`);
     }));
 
@@ -211,22 +236,23 @@
           ? { wif: key, network: client.network }
           : { privateKey: key, network: client.network },
       );
+      $("private-key").textContent = "";
+      $("wif").textContent = "";
       $("secret").hidden = true;
       showAccount(imported);
       show("Account imported.");
     }));
 
     $("start").addEventListener("click", act(async () => {
-      clearBalance();
-      client.close();
-      clearInterval(follow);
-      $("follow").checked = false;
       const back = Number($("anchor").value) || 0;
       const { anchor } = await client.start((await client.rpc.blockCount()) - 1 - back);
+      clearInterval(follow);
+      $("follow").checked = false;
+      clearBalance();
+      clearTransfer();
       $("anchor-info").textContent = `block ${anchor.index} ${anchor.hash}`;
-      $("sync").disabled = false;
-      $("follow").disabled = false;
-      $("build").disabled = !account;
+      showTip(anchor);
+      updateActionButtons();
       await sync();
     }));
 
@@ -271,6 +297,7 @@
     });
 
     $("estimate").addEventListener("click", act(async () => {
+      clearTransfer();
       const fees = await client.estimateFees(await transferRequest(), account.key);
       $("system-fee").value = formatAmount(fees.systemFee, 8);
       $("network-fee").value = formatAmount(fees.networkFee, 8);
@@ -278,6 +305,7 @@
     }));
 
     $("build").addEventListener("click", act(async () => {
+      clearTransfer();
       transfer = await client.buildTransfer(await transferRequest());
       signed = undefined;
       $("transaction").textContent = transfer.hash;
