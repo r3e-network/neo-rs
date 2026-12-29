@@ -436,3 +436,94 @@ async fn prepare_request_with_more_than_f_conflicting_responses_reconciles_with_
         "must accept the valid PrepareRequest and emit PrepareResponse"
     );
 }
+
+#[tokio::test]
+async fn primary_commit_blocks_reproposal() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(64);
+    let (validators, keys) = create_validators_with_keys(1);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+
+    service
+        .start(1, 1_000, UInt256::zero(), 0)
+        .expect("consensus service should start");
+    assert!(service.context().is_primary());
+
+    let b1 = UInt256::from([0x11; 32]);
+    let sig = sign_commit(network, &b1, &keys[0]);
+    let mut commit_payload = ConsensusPayload::new(
+        network,
+        1,
+        0,
+        0,
+        ConsensusMessageType::Commit,
+        CommitMessage::new(1, 0, 0, sig).serialize(),
+    );
+    sign_payload(&service, &mut commit_payload, &keys[0]);
+    service
+        .process_message(commit_payload)
+        .expect("own commit should buffer");
+    assert!(service.context().has_sent_commit());
+    assert!(!service.primary_proposal_pending());
+
+    let deadline = service.context().view_start_time + service.context().get_timeout();
+    service
+        .on_timer_tick(deadline.saturating_add(1))
+        .expect("timer tick should emit recovery");
+    let mut saw_req_tx = false;
+    let mut saw_recovery = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            ConsensusEvent::RequestTransactions { .. } => saw_req_tx = true,
+            ConsensusEvent::BroadcastMessage(payload)
+                if payload.message_type == ConsensusMessageType::RecoveryMessage =>
+            {
+                saw_recovery = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(!saw_req_tx);
+    assert!(saw_recovery);
+
+    service
+        .on_transactions_received(Vec::new())
+        .expect("reproposal must be skipped");
+    while let Ok(event) = rx.try_recv() {
+        if let ConsensusEvent::BroadcastMessage(payload) = event {
+            assert_ne!(payload.message_type, ConsensusMessageType::PrepareRequest);
+            assert_ne!(payload.message_type, ConsensusMessageType::Commit);
+        }
+    }
+    assert!(service.context().has_sent_commit());
+}
+
+#[tokio::test]
+async fn primary_view_changing_skips_proposal_timer() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(64);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+
+    service
+        .start(0, 1_000, UInt256::zero(), 0)
+        .expect("consensus service should start");
+    assert!(service.context().is_primary());
+
+    service
+        .request_change_view(ChangeViewReason::Timeout, 1_500)
+        .expect("change view should succeed");
+    assert!(service.context().view_changing());
+    assert!(!service.primary_proposal_pending());
+
+    let deadline = service.context().view_start_time + service.context().get_timeout();
+    service
+        .on_timer_tick(deadline.saturating_add(1))
+        .expect("timer tick should succeed");
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(event, ConsensusEvent::RequestTransactions { .. }),
+            "view-changing primary must not request transactions"
+        );
+    }
+}

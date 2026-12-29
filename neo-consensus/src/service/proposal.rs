@@ -49,7 +49,10 @@ impl ConsensusService {
             return Ok(());
         }
 
-        if self.context.is_primary() && !self.context.prepare_request_received {
+        if self.context.is_primary()
+            && !self.context.prepare_request_received
+            && !self.context.has_sent_commit()
+        {
             // C# `MakePrepareRequest`: max(now, PrevHeader.Timestamp + 1).
             // Using the local clock alone lets a slightly-behind primary emit
             // a timestamp that every validator rejects as non-increasing.

@@ -341,14 +341,23 @@ impl StateServiceCommitHandlers {
         let fold_batch_roots = config.fold_batch_roots;
         let journal_changesets = config.journal_changesets;
         let shared_node_cache = self.trie_state.lock().node_cache.clone();
+        let fh = Arc::clone(&self.flat_history);
+        let has_fh = Arc::clone(&self.has_flat_history);
+        let pending_fh = Arc::clone(&self.pending_batch_flat_history);
+        let detach_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            *fh.lock() = None;
+            has_fh.store(false, Ordering::Release);
+            pending_fh.lock().clear();
+        });
         let pipeline = Arc::new(
-            crate::state_service::async_pipeline::AsyncStateRootPipeline::start_with_history_and_cache(
+            crate::state_service::async_pipeline::AsyncStateRootPipeline::start_with_history_cache_and_detach(
                 store,
                 state_store,
                 config,
                 (!self.full_state).then(|| Arc::clone(&self.undo_ring)),
                 (!self.full_state).then(|| self.flat_history()).flatten(),
                 shared_node_cache,
+                Some(detach_cb),
             )?,
         );
         self.async_folds_batch_roots
@@ -601,6 +610,9 @@ impl StateServiceCommitHandlers {
                 "folded span {start_height}..={end_height} is not contiguous with committed state root {effective_committed_index:?}"
             )));
         }
+        let folded_span = start_height != end_height;
+        let pending_undo =
+            (!self.full_state && !folded_span).then(|| capture_reverse_changes(snapshot, &changes));
         let (root_hash, next_node) = match self.compute_state_root_from_state(
             snapshot,
             previous_root,
@@ -645,10 +657,17 @@ impl StateServiceCommitHandlers {
         snapshot
             .stage_bulk_raw_slice(&cursor_raw_key, &u64::from(end_height).to_be_bytes())
             .map_err(|e| StateServiceError::new(format!("stage folded local root cursor: {e}")))?;
-        let folded_span = start_height != end_height;
         if !self.full_state && !folded_span && self.has_flat_history.load(Ordering::Acquire) {
             stage_root_height_raw_in_snapshot(snapshot, &root_hash, end_height)?;
         }
+        *self.pending_undo.lock() = pending_undo.map(|reverse_changes| {
+            (
+                end_height,
+                previous_root.unwrap_or_else(UInt256::zero),
+                root_hash,
+                reverse_changes,
+            )
+        });
         {
             let mut trie_state = self.trie_state.lock();
             trie_state.scratch = scratch;
@@ -670,6 +689,7 @@ impl StateServiceCommitHandlers {
         committed: bool,
         state_store: Option<&dyn crate::state_service::StateStoreService>,
     ) {
+        let pending_undo = self.pending_undo.lock().take();
         let (pending_root, detach_history) = {
             let mut trie_state = self.trie_state.lock();
             let pending = trie_state.pending_state_root.take();
@@ -692,6 +712,20 @@ impl StateServiceCommitHandlers {
         if committed && detach_history {
             self.detach_flat_history();
             self.undo_ring.clear();
+        } else if committed
+            && let Some((undo_height, prev_root, new_root, reverse_changes)) = pending_undo
+        {
+            if self.has_flat_history.load(Ordering::Acquire) {
+                let record = neo_storage::persistence::providers::static_file::FlatHistoryRecord {
+                    height: undo_height,
+                    prev_root: prev_root.to_array(),
+                    new_root: new_root.to_array(),
+                    reverse_changes: reverse_changes.clone(),
+                };
+                self.append_or_stage_flat_history_records(vec![record], true);
+            }
+            self.undo_ring
+                .record_block(undo_height, prev_root, new_root, reverse_changes);
         }
         if committed && let (Some(root), Some(ss)) = (pending_root, state_store) {
             let _ = ss.on_local_root_committed(&root);

@@ -36,6 +36,8 @@ impl ConsensusService {
         self.context.is_primary()
             && !self.context.proposal_requested()
             && !self.context.prepare_request_received
+            && !self.context.has_sent_commit()
+            && !self.context.view_changing()
     }
 
     /// Records a transaction this validator rejected during proposal checking.

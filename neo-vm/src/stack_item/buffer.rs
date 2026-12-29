@@ -121,15 +121,20 @@ impl Buffer {
             if data.is_empty() {
                 return Ok(BigInt::from(0));
             }
+            if data.len() > crate::semantics::numeric::MAX_INTEGER_SIZE {
+                return Err(VmError::invalid_type_simple(
+                    "Buffer exceeds maximum integer size",
+                ));
+            }
             // Matches C# `new BigInteger(byte[])`: signed little-endian two's complement.
             Ok(BigInt::from_signed_bytes_le(data))
         })
     }
 
-    /// Converts the buffer to a boolean.
+    /// Converts the buffer to a boolean (always `true` for reference type `Buffer` in NeoVM).
     #[must_use]
-    pub fn to_boolean(&self) -> bool {
-        self.inner.lock().data.iter().any(|&byte| byte != 0)
+    pub const fn to_boolean(&self) -> bool {
+        true
     }
 
     /// Creates a deep copy of the buffer.
@@ -160,5 +165,18 @@ impl Ord for Buffer {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         let self_data = self.data();
         other.with_data(|other_data| self_data.as_slice().cmp(other_data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_to_boolean_and_to_integer_limits() {
+        assert!(Buffer::new(vec![]).to_boolean());
+        assert!(Buffer::new(vec![0, 0]).to_boolean());
+        assert!(Buffer::new(vec![1; 32]).to_integer().is_ok());
+        assert!(Buffer::new(vec![1; 33]).to_integer().is_err());
     }
 }

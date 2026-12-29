@@ -957,3 +957,189 @@ fn batch_session_detaches_flat_history_on_folded_span() {
     );
     assert_eq!(history.next_height(), 2, "block 1 history preserved");
 }
+
+#[test]
+fn sync_single_block_folded_span_updates_undo_and_flat_history() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers = StateServiceCommitHandlers::new_with_full_state(
+        Arc::new(StoreCache::new(store.clone())),
+        true,
+        false,
+    )
+    .unwrap();
+    let history = Arc::new(
+        neo_storage::persistence::providers::static_file::FlatHistoryStore::open(
+            dir.path(),
+            neo_storage::persistence::providers::static_file::StaticFileConfig::default(),
+            false,
+        )
+        .unwrap(),
+    );
+    handlers.set_flat_history(Some(Arc::clone(&history)));
+
+    // Commit heights 0 and 1 normally.
+    for (h, val) in [(0u32, b"v0".as_slice()), (1, b"v1")] {
+        let mut sc = StoreCache::new_from_snapshot(store.snapshot());
+        sc.data_cache()
+            .try_add(
+                StorageKey::new(1, vec![h as u8]),
+                StorageItem::from_bytes(val.to_vec()),
+            )
+            .unwrap();
+        handlers.commit_block(h, sc.data_cache()).unwrap();
+        sc.try_commit().unwrap();
+        finish_commit(&handlers, h, sc.data_cache());
+    }
+    assert_eq!(history.next_height(), 2);
+
+    // Commit height 2 via sync 1-block folded span.
+    let mut sc2 = StoreCache::new_from_snapshot(store.snapshot());
+    sc2.data_cache()
+        .try_add(
+            StorageKey::new(1, vec![2]),
+            StorageItem::from_bytes(b"v2".to_vec()),
+        )
+        .unwrap();
+    handlers
+        .stage_folded_span(2, 2, UInt256::from([2u8; 32]), sc2.data_cache(), None)
+        .unwrap();
+    sc2.try_commit().unwrap();
+    handlers.finish_folded_span(true, None);
+    assert!(handlers.flat_history().is_some());
+    assert_eq!(history.next_height(), 3);
+    assert_eq!(handlers.undo_ring.len(), 3);
+
+    // Commit height 3 normally; FlatHistoryStore must remain contiguous and attached.
+    let mut sc3 = StoreCache::new_from_snapshot(store.snapshot());
+    sc3.data_cache()
+        .try_add(
+            StorageKey::new(1, vec![3]),
+            StorageItem::from_bytes(b"v3".to_vec()),
+        )
+        .unwrap();
+    handlers.commit_block(3, sc3.data_cache()).unwrap();
+    sc3.try_commit().unwrap();
+    finish_commit(&handlers, 3, sc3.data_cache());
+    assert!(handlers.flat_history().is_some());
+    assert_eq!(history.next_height(), 4);
+    assert_eq!(handlers.undo_ring.len(), 4);
+    let r1 = handlers.get_state_root(1).unwrap().root_hash;
+    let r3 = handlers.get_state_root(3).unwrap().root_hash;
+    assert!(handlers.undo_ring.rollback_ops_for_root(r3, r1).is_some());
+}
+
+#[test]
+fn async_folded_span_and_fold_batch_detach_parent_flat_history() {
+    use crate::state_service::async_pipeline::{AsyncBlockWork, AsyncStateRootConfig};
+    use std::time::Duration;
+
+    // Case A: fold_batch_roots = false + folded span detaches parent flat_history.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let handlers = StateServiceCommitHandlers::new_with_full_state(
+            Arc::new(StoreCache::new(store.clone())),
+            true,
+            false,
+        )
+        .unwrap();
+        let history = Arc::new(
+            neo_storage::persistence::providers::static_file::FlatHistoryStore::open(
+                dir.path(),
+                neo_storage::persistence::providers::static_file::StaticFileConfig::default(),
+                false,
+            )
+            .unwrap(),
+        );
+        handlers.set_flat_history(Some(history));
+        handlers
+            .enable_async_pipeline(
+                store.clone(),
+                None,
+                AsyncStateRootConfig {
+                    fold_batch_roots: false,
+                    ..AsyncStateRootConfig::default()
+                },
+            )
+            .unwrap();
+        let p = handlers.async_pipeline.lock().clone().unwrap();
+        p.submit_batch(vec![
+            AsyncBlockWork {
+                span_start_height: 0,
+                height: 0,
+                block_hash: UInt256::from([0u8; 32]),
+                changeset: Vec::new(),
+                reverse_changes: Some(Vec::new()),
+                journaled: false,
+            },
+            AsyncBlockWork {
+                span_start_height: 1,
+                height: 3,
+                block_hash: UInt256::from([3u8; 32]),
+                changeset: Vec::new(),
+                reverse_changes: None,
+                journaled: false,
+            },
+        ])
+        .unwrap();
+        p.wait_until_height(3, Duration::from_secs(5)).unwrap();
+        assert!(handlers.flat_history().is_none());
+        assert!(handlers.history_context().2.is_none());
+    }
+
+    // Case B: fold_batch_roots = true + multi-block batch detaches before orphan 0xf6 on next block.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let handlers = StateServiceCommitHandlers::new_with_full_state(
+            Arc::new(StoreCache::new(store.clone())),
+            true,
+            false,
+        )
+        .unwrap();
+        let history = Arc::new(
+            neo_storage::persistence::providers::static_file::FlatHistoryStore::open(
+                dir.path(),
+                neo_storage::persistence::providers::static_file::StaticFileConfig::default(),
+                false,
+            )
+            .unwrap(),
+        );
+        handlers.set_flat_history(Some(history));
+        handlers
+            .enable_async_pipeline(
+                store.clone(),
+                None,
+                AsyncStateRootConfig {
+                    fold_batch_roots: true,
+                    ..AsyncStateRootConfig::default()
+                },
+            )
+            .unwrap();
+        let p = handlers.async_pipeline.lock().clone().unwrap();
+        p.submit_batch(vec![
+            AsyncBlockWork {
+                span_start_height: 0,
+                height: 0,
+                block_hash: UInt256::from([0u8; 32]),
+                changeset: Vec::new(),
+                reverse_changes: Some(Vec::new()),
+                journaled: false,
+            },
+            AsyncBlockWork {
+                span_start_height: 1,
+                height: 1,
+                block_hash: UInt256::from([1u8; 32]),
+                changeset: vec![(StorageKey::new(1, vec![1]).to_array(), Some(vec![1]))],
+                reverse_changes: Some(vec![(StorageKey::new(1, vec![1]).to_array(), None)]),
+                journaled: false,
+            },
+        ])
+        .unwrap();
+        p.wait_until_height(1, Duration::from_secs(5)).unwrap();
+        assert!(handlers.flat_history().is_none());
+        assert!(handlers.history_context().2.is_none());
+        assert!(!handlers.async_needs_reverse_changes());
+    }
+}

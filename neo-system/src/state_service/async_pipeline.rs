@@ -474,6 +474,7 @@ struct StageBWorker {
     blocks_since_dehydration: usize,
     undo_ring: Option<Arc<StateUndoRing>>,
     flat_history: Option<Arc<neo_storage::persistence::providers::static_file::FlatHistoryStore>>,
+    on_flat_history_detach: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Snapshot-backed MPT node adapter used strictly on the Stage-B worker thread.
@@ -590,6 +591,13 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
 }
 
 impl StageBWorker {
+    fn detach_flat_history(&mut self) {
+        self.flat_history = None;
+        if let Some(ref cb) = self.on_flat_history_detach {
+            cb();
+        }
+    }
+
     fn recover_and_init(
         store: Arc<dyn Store>,
         state_store: Option<Arc<dyn StateStoreService>>,
@@ -599,6 +607,7 @@ impl StageBWorker {
             Arc<neo_storage::persistence::providers::static_file::FlatHistoryStore>,
         >,
         shared_node_cache: Option<Arc<GlobalNodeCache>>,
+        on_flat_history_detach: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(Self, Option<u32>, Option<UInt256>), StateServiceError> {
         let cache = lightweight_store_cache(Arc::clone(&store), true);
         let recovered_horizon =
@@ -655,6 +664,7 @@ impl StageBWorker {
             blocks_since_dehydration: 0,
             undo_ring,
             flat_history,
+            on_flat_history_detach,
         };
 
         let (height, root) = if config.journal_changesets {
@@ -808,7 +818,14 @@ impl StageBWorker {
                 target: "neo::state_service",
                 "detaching flat history store during non-contiguous folded-span import"
             );
-            self.flat_history = None;
+            self.detach_flat_history();
+        }
+        if self.config.fold_batch_roots && batch.len() > 1 && self.flat_history.is_some() {
+            debug!(
+                target: "neo::state_service",
+                "detaching flat history store during fold_batch_roots multi-block batch"
+            );
+            self.detach_flat_history();
         }
         let mut undo_records: Vec<(
             u32,
@@ -1061,7 +1078,7 @@ impl StageBWorker {
                                 error = %err,
                                 "detaching flat history store after non-contiguous height jump"
                             );
-                            self.flat_history = None;
+                            self.detach_flat_history();
                         } else {
                             warn!(
                                 target: "neo::state_service",
@@ -1424,6 +1441,30 @@ impl AsyncStateRootPipeline {
         >,
         shared_node_cache: Option<Arc<GlobalNodeCache>>,
     ) -> Result<Self, StateServiceError> {
+        Self::start_with_history_cache_and_detach(
+            store,
+            state_store,
+            config,
+            undo_ring,
+            flat_history,
+            shared_node_cache,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::start_with_history_and_cache`] that notifies the parent
+    /// commit handler when Stage-B detaches `FlatHistoryStore` on a height jump.
+    pub fn start_with_history_cache_and_detach(
+        store: Arc<dyn Store>,
+        state_store: Option<Arc<dyn StateStoreService>>,
+        config: AsyncStateRootConfig,
+        undo_ring: Option<Arc<StateUndoRing>>,
+        flat_history: Option<
+            Arc<neo_storage::persistence::providers::static_file::FlatHistoryStore>,
+        >,
+        shared_node_cache: Option<Arc<GlobalNodeCache>>,
+        on_flat_history_detach: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, StateServiceError> {
         if config.full_state && config.fold_batch_roots {
             return Err(StateServiceError::new(
                 "async MPT pipeline cannot enable fold_batch_roots in full_state archive mode",
@@ -1446,6 +1487,7 @@ impl AsyncStateRootPipeline {
             undo_ring,
             flat_history,
             shared_node_cache,
+            on_flat_history_detach,
         )?;
         let next_submit_height = worker.expected_next_height;
         let shared = Arc::new(PipelineShared::new(recovered_height, recovered_root));
@@ -2504,6 +2546,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("recover");
         assert_eq!(height, Some(4));
@@ -2541,6 +2584,7 @@ mod tests {
                 journal_changesets: false,
                 ..AsyncStateRootConfig::default()
             },
+            None,
             None,
             None,
             None,
