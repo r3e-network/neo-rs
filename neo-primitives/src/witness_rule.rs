@@ -488,10 +488,7 @@ pub fn parse_group_bytes(value: &str) -> Result<Vec<u8>, String> {
             if bytes[0] != 0x04 {
                 return Err("Invalid uncompressed ECPoint prefix: expected 0x04".to_string());
             }
-            let mut compressed = Vec::with_capacity(ECPOINT_COMPRESSED_SIZE);
-            compressed.push(0x02 | (bytes[ECPOINT_UNCOMPRESSED_SIZE - 1] & 1));
-            compressed.extend_from_slice(&bytes[1..ECPOINT_COMPRESSED_SIZE]);
-            Ok(compressed)
+            Ok(bytes)
         }
         _ => Err(format!(
             "Invalid ECPoint length: expected {} or {} bytes, got {}",
@@ -573,5 +570,16 @@ mod tests {
         // need a budget of four and exceed the protocol default of three.
         assert!(!deep.is_valid(3));
         assert!(deep.is_valid(4));
+    }
+
+    #[test]
+    fn parse_group_bytes_preserves_uncompressed_point() {
+        let mut raw = vec![0x04u8];
+        raw.extend_from_slice(&[0x11; 32]);
+        raw.extend_from_slice(&[0x22; 32]);
+        let hex = crate::hex::encode(&raw);
+        let parsed = parse_group_bytes(&hex).unwrap();
+        assert_eq!(parsed.len(), ECPOINT_UNCOMPRESSED_SIZE);
+        assert_eq!(parsed, raw);
     }
 }

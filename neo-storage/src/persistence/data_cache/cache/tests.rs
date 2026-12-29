@@ -2154,3 +2154,126 @@ fn raw_write_commit_updates_live_cells() {
     assert_eq!(child_rows.len(), 1);
     assert_eq!(child_rows[0].1.read().value(), b"c1");
 }
+
+#[test]
+fn try_patch_in_place_preserves_staged_raw_writes() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{Store, StoreCache};
+
+    let store = Arc::new(MemoryStore::new());
+    let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+    let k_raw = StorageKey::new(i32::MIN, vec![0x06, 0x01]);
+    cache
+        .data_cache()
+        .stage_bulk_raw_slice(&k_raw.to_array(), b"v1")
+        .unwrap();
+    assert!(
+        !cache
+            .data_cache()
+            .try_patch_value_in_place(&k_raw, |_| true)
+    );
+    assert_eq!(cache.try_get(&k_raw).unwrap().to_value(), b"v1");
+    cache.try_commit().unwrap();
+    assert_eq!(
+        store.snapshot().try_get(&k_raw.to_array()).as_deref(),
+        Some(b"v1".as_slice())
+    );
+
+    let k_both = StorageKey::new(i32::MIN, vec![0x06, 0x02]);
+    let old_val = vec![0x11u8; 40];
+    cache.add(k_both.clone(), item(&old_val));
+    cache
+        .data_cache()
+        .stage_bulk_raw_slice(&k_both.to_array(), b"raw-new")
+        .unwrap();
+    assert!(
+        !cache
+            .data_cache()
+            .try_patch_value_in_place(&k_both, |bytes| {
+                bytes[0] = 0x22;
+                true
+            })
+    );
+    assert_eq!(cache.try_get(&k_both).unwrap().to_value(), b"raw-new");
+}
+
+#[test]
+fn update_then_delete_after_raw_stage_deletes_backing_key() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{Store, StoreCache};
+
+    let store = Arc::new(MemoryStore::new());
+    let k = StorageKey::new(i32::MIN, vec![0x07, 0x01]);
+    {
+        let mut init = StoreCache::new_from_snapshot(store.snapshot());
+        init.add(k.clone(), item(b"v0"));
+        init.try_commit().unwrap();
+    }
+
+    let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+    cache
+        .data_cache()
+        .stage_bulk_raw_slice(&k.to_array(), b"v1")
+        .unwrap();
+    cache.try_update(k.clone(), item(b"v2")).unwrap();
+    cache.try_delete(k.clone()).unwrap();
+    assert!(cache.try_get(&k).is_none());
+    cache.try_commit().unwrap();
+    assert!(store.snapshot().try_get(&k.to_array()).is_none());
+}
+
+#[test]
+fn merge_child_delete_then_raw_write_survives_fast_and_batch_merge() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{Store, StoreCache};
+
+    let k = StorageKey::new(i32::MIN, vec![0x08, 0x01]);
+    // Single-child fast merge via commit_and_drain.
+    let store1 = Arc::new(MemoryStore::new());
+    {
+        let mut init = StoreCache::new_from_snapshot(store1.snapshot());
+        init.add(k.clone(), item(b"old"));
+        init.try_commit().unwrap();
+    }
+    let mut parent1 = StoreCache::new_from_snapshot(store1.snapshot());
+    let child1 = parent1.data_cache_arc().clone_cache_from_arc();
+    child1.delete(&k);
+    child1
+        .stage_bulk_raw_slice(&k.to_array(), b"raw-after-del")
+        .unwrap();
+    assert_eq!(child1.try_get(&k).unwrap().to_value(), b"raw-after-del");
+    child1.commit_and_drain().unwrap();
+    assert_eq!(parent1.try_get(&k).unwrap().to_value(), b"raw-after-del");
+    parent1.try_commit().unwrap();
+    assert_eq!(
+        store1.snapshot().try_get(&k.to_array()).as_deref(),
+        Some(b"raw-after-del".as_slice())
+    );
+
+    // Multi-child batch merge via merge_from_children.
+    let store2 = Arc::new(MemoryStore::new());
+    {
+        let mut init = StoreCache::new_from_snapshot(store2.snapshot());
+        init.add(k.clone(), item(b"old"));
+        init.try_commit().unwrap();
+    }
+    let mut parent2 = StoreCache::new_from_snapshot(store2.snapshot());
+    let child2a = parent2.data_cache_arc().clone_cache_from_arc();
+    child2a.delete(&k);
+    child2a
+        .stage_bulk_raw_slice(&k.to_array(), b"batch-raw-after-del")
+        .unwrap();
+    let child2b = parent2.data_cache_arc().clone_cache_from_arc();
+    parent2
+        .data_cache()
+        .merge_from_children(&[Arc::new(child2a), Arc::new(child2b)]);
+    assert_eq!(
+        parent2.try_get(&k).unwrap().to_value(),
+        b"batch-raw-after-del"
+    );
+    parent2.try_commit().unwrap();
+    assert_eq!(
+        store2.snapshot().try_get(&k.to_array()).as_deref(),
+        Some(b"batch-raw-after-del".as_slice())
+    );
+}

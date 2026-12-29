@@ -59,6 +59,7 @@ impl TransactionRouter {
             relay,
             result,
             classified_witnesses,
+            precheck_height: None,
         }
     }
 
@@ -82,9 +83,9 @@ impl TransactionRouter {
                 survivors.push((tx, relay));
                 survivor_slots.push(slot);
             } else {
-                let (hash, result) = match tx.try_hash() {
-                    Ok(hash) => (hash, precheck),
-                    Err(_) => (UInt256::zero(), VerifyResult::Invalid),
+                let (hash, result, precheck_height) = match tx.try_hash() {
+                    Ok(hash) => (hash, precheck, Some(cache.height())),
+                    Err(_) => (UInt256::zero(), VerifyResult::Invalid, None),
                 };
                 results[slot] = Some(PreverifyCompleted {
                     hash,
@@ -92,6 +93,7 @@ impl TransactionRouter {
                     transaction: tx,
                     relay,
                     classified_witnesses: None,
+                    precheck_height,
                 });
             }
         }

@@ -532,4 +532,55 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn signer_from_json_rejects_off_curve_and_accepts_on_curve_uncompressed() {
+        let compressed =
+            Hex::decode("02486fd15702c4490a26703112a5cc1d0923fd697a33406bd5a1c00e0013b09a70")
+                .unwrap();
+        let on_curve = ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &compressed).unwrap();
+        let on_curve_uncomp = Hex::encode(on_curve.encode_point(false).unwrap());
+        let mut off_curve = vec![0x04];
+        off_curve.extend_from_slice(&compressed[1..33]);
+        off_curve.extend_from_slice(&[0u8; 32]);
+        let off_curve_hex = Hex::encode(&off_curve);
+
+        let good_json = serde_json::json!({
+            "account": UInt160::zero().to_string(),
+            "scopes": "CustomGroups,WitnessRules",
+            "allowedgroups": [on_curve_uncomp],
+            "rules": [{
+                "action": "Allow",
+                "condition": { "type": "Group", "group": on_curve_uncomp }
+            }]
+        });
+        let signer = Signer::from_json(&good_json).expect("on-curve uncompressed must pass");
+        assert_eq!(signer.allowed_groups, vec![on_curve]);
+        assert_eq!(
+            signer.rules[0].condition,
+            WitnessCondition::Group { group: compressed }
+        );
+
+        let bad_group = serde_json::json!({
+            "account": UInt160::zero().to_string(),
+            "scopes": "CustomGroups",
+            "allowedgroups": [off_curve_hex]
+        });
+        assert!(Signer::from_json(&bad_group).is_err());
+
+        for cond_type in ["Group", "CalledByGroup"] {
+            let bad_rule = serde_json::json!({
+                "account": UInt160::zero().to_string(),
+                "scopes": "WitnessRules",
+                "rules": [{
+                    "action": "Allow",
+                    "condition": { "type": cond_type, "group": off_curve_hex }
+                }]
+            });
+            assert!(
+                Signer::from_json(&bad_rule).is_err(),
+                "{cond_type} must reject off-curve uncompressed point"
+            );
+        }
+    }
 }

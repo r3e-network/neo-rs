@@ -388,7 +388,11 @@ impl PersistenceDataCache {
         match dictionary.entry(key) {
             Entry::Occupied(mut occupied) => {
                 let prev_state = if in_raw {
-                    TrackState::Added
+                    if occupied.get().state == TrackState::Added {
+                        TrackState::Added
+                    } else {
+                        TrackState::Changed
+                    }
                 } else {
                     occupied.get().state
                 };
@@ -421,7 +425,7 @@ impl PersistenceDataCache {
             }
             Entry::Vacant(vacant) => {
                 let prev_state = if in_raw {
-                    TrackState::Added
+                    TrackState::Changed
                 } else {
                     TrackState::NotFound
                 };
@@ -677,11 +681,9 @@ impl PersistenceDataCache {
                 && (!state.bulk_raw_writes.is_empty()
                     || !state.owned_raw_writes.is_empty()
                     || !state.singleton_raw_writes.is_empty())
+                && key.with_serialized_bytes(|raw_key| state.has_raw_key(raw_key))
             {
-                let evicted_raw = key.with_serialized_bytes(|raw_key| state.evict_raw_key(raw_key));
-                if evicted_raw && !state.live_cells.is_empty() {
-                    state.live_cells.remove(key);
-                }
+                return false;
             }
             let InnerState {
                 dictionary,

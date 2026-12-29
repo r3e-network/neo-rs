@@ -257,6 +257,7 @@ async fn run_transaction_router(
                                         transaction: env.transaction,
                                         relay: env.relay,
                                         classified_witnesses: None,
+                                        precheck_height: None,
                                     },
                                 )
                             })

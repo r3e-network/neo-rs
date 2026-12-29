@@ -301,6 +301,8 @@ pub struct PreverifyCompleted {
     pub relay: bool,
     /// Pre-classified standard witness outcomes when state-independent verification succeeded.
     pub classified_witnesses: Option<crate::ledger::ClassifiedWitnesses>,
+    /// Snapshot height when a state-dependent precheck produced `result` (`None` otherwise).
+    pub precheck_height: Option<u32>,
 }
 
 /// Typed handle for sending [`BlockchainCommand`] values to the blockchain loop.

@@ -764,3 +764,87 @@ async fn complete_persist_removes_block_header_before_mempool_reverification() {
         "surviving mempool tx must not be stranded in unverified"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_precheck_reverifies_and_precedence_matches_ledger_and_pool() {
+    use neo_execution::ledger::PreverifyCompleted;
+    use neo_protocol::payloads::{NotValidBefore, TransactionAttribute};
+
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+    let context = system.context();
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+    let keypair = KeyPair::generate().unwrap();
+    let mut store = StoreCache::new_from_store(system.store(), false);
+    seed_gas_balance(&mut store, keypair.get_script_hash(), 50_0000_0000);
+    seed_gas_total_supply(&mut store, settings.initial_gas_distribution);
+
+    // 1. Persisted tx with valid_until_block <= 1: stale Expired precheck must report AlreadyExists.
+    let confirmed = build_signed_transaction_with_attrs(&settings, &keypair, 1, Vec::new());
+    let mut block = PayloadBlock::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(system.genesis_block().hash());
+    block.header.set_timestamp(1);
+    block.transactions.push(confirmed.clone());
+    block.rebuild_merkle_root();
+    assert!(context.header_cache().add(block.header.clone()));
+    assert_eq!(
+        blockchain.on_new_block(Arc::new(block), true).await,
+        VerifyResult::Succeed
+    );
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    blockchain.handle_preverify_completed(
+        PreverifyCompleted {
+            hash: confirmed.hash(),
+            result: VerifyResult::Expired,
+            transaction: confirmed.clone(),
+            relay: false,
+            classified_witnesses: None,
+            precheck_height: Some(1),
+        },
+        Some(crate::blockchain::RelayReply::Oneshot(reply_tx)),
+    );
+    assert_eq!(reply_rx.await.unwrap().result, VerifyResult::AlreadyExists);
+
+    // 2. Stale height-0 InvalidAttribute (NotValidBefore(1)) arriving at height 1 reverifies and succeeds
+    //    without poisoning recent_rejects.
+    let future_tx = build_signed_transaction_with_attrs(
+        &settings,
+        &keypair,
+        20,
+        vec![TransactionAttribute::NotValidBefore(NotValidBefore::new(1))],
+    );
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    blockchain.handle_preverify_completed(
+        PreverifyCompleted {
+            hash: future_tx.hash(),
+            result: VerifyResult::InvalidAttribute,
+            transaction: future_tx.clone(),
+            relay: false,
+            classified_witnesses: None,
+            precheck_height: Some(0),
+        },
+        Some(crate::blockchain::RelayReply::Oneshot(reply_tx)),
+    );
+    assert_eq!(reply_rx.await.unwrap().result, VerifyResult::Succeed);
+    assert!(!context.is_recently_rejected(&future_tx.hash()));
+
+    // 3. Re-submitting tx already in pool with stale PolicyFail must report AlreadyInPool.
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    blockchain.handle_preverify_completed(
+        PreverifyCompleted {
+            hash: future_tx.hash(),
+            result: VerifyResult::PolicyFail,
+            transaction: future_tx,
+            relay: false,
+            classified_witnesses: None,
+            precheck_height: Some(1),
+        },
+        Some(crate::blockchain::RelayReply::Oneshot(reply_tx)),
+    );
+    assert_eq!(reply_rx.await.unwrap().result, VerifyResult::AlreadyInPool);
+
+    system.shutdown().await.unwrap();
+}

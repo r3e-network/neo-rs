@@ -946,6 +946,11 @@ impl PersistenceDataCache {
             // Fast path: merge directly from `child` into `self` while preserving
             // `child`'s backing Vec/RawWriteArena capacities across block reuse.
             let mut deferred_deletes: Vec<StorageKey> = Vec::new();
+            let mut deferred_raw: Option<(
+                RawWriteArena,
+                Vec<(Vec<u8>, Vec<u8>)>,
+                Vec<(Vec<u8>, Vec<u8>)>,
+            )> = None;
             {
                 let mut state = self.shared.inner.write();
                 let mut child_state = child.shared.inner.write();
@@ -969,25 +974,81 @@ impl PersistenceDataCache {
                         &mut deferred_deletes,
                     );
                 }
-                if raw_mask != 0 {
-                    if !child_state.bulk_raw_writes.is_empty() {
-                        state
-                            .bulk_raw_writes
-                            .append_arena(&child_state.bulk_raw_writes);
-                        child_state.bulk_raw_writes.clear();
-                    }
-                    if !child_state.owned_raw_writes.is_empty() {
-                        state
-                            .owned_raw_writes
-                            .append(&mut child_state.owned_raw_writes);
-                    }
+                if !deferred_deletes.is_empty() && (raw_mask != 0 || singleton_mask != 0) {
+                    let bulk = if raw_mask != 0 && !child_state.bulk_raw_writes.is_empty() {
+                        std::mem::take(&mut child_state.bulk_raw_writes)
+                    } else {
+                        RawWriteArena::default()
+                    };
+                    let owned = if raw_mask != 0 && !child_state.owned_raw_writes.is_empty() {
+                        std::mem::take(&mut child_state.owned_raw_writes)
+                    } else {
+                        Vec::new()
+                    };
+                    let singletons =
+                        if singleton_mask != 0 && !child_state.singleton_raw_writes.is_empty() {
+                            std::mem::take(&mut child_state.singleton_raw_writes)
+                        } else {
+                            Vec::new()
+                        };
                     child_state.raw_write_index.get_mut().clear();
+                    deferred_raw = Some((bulk, owned, singletons));
+                } else {
+                    if raw_mask != 0 {
+                        if !child_state.bulk_raw_writes.is_empty() {
+                            state
+                                .bulk_raw_writes
+                                .append_arena(&child_state.bulk_raw_writes);
+                            child_state.bulk_raw_writes.clear();
+                        }
+                        if !child_state.owned_raw_writes.is_empty() {
+                            state
+                                .owned_raw_writes
+                                .append(&mut child_state.owned_raw_writes);
+                        }
+                        child_state.raw_write_index.get_mut().clear();
+                        state.raw_write_index.get_mut().clear();
+                        self.shared
+                            .bulk_raw_prefix_mask
+                            .fetch_or(raw_mask, Ordering::Release);
+                    }
+                    if singleton_mask != 0 && !child_state.singleton_raw_writes.is_empty() {
+                        for (k, v) in child_state.singleton_raw_writes.drain(..) {
+                            if let Some((_, existing_val)) = state
+                                .singleton_raw_writes
+                                .iter_mut()
+                                .find(|(candidate, _)| candidate.as_slice() == k.as_slice())
+                            {
+                                *existing_val = v;
+                            } else {
+                                state.singleton_raw_writes.push((k, v));
+                            }
+                        }
+                        self.shared
+                            .singleton_raw_prefix_mask
+                            .fetch_or(singleton_mask, Ordering::Release);
+                    }
+                }
+            }
+            for key in deferred_deletes {
+                self.apply_delete(&key);
+            }
+            if let Some((bulk, mut owned, singletons)) = deferred_raw {
+                let mut state = self.shared.inner.write();
+                if raw_mask != 0 {
+                    if !bulk.is_empty() {
+                        state.bulk_raw_writes.append_arena(&bulk);
+                    }
+                    if !owned.is_empty() {
+                        state.owned_raw_writes.append(&mut owned);
+                    }
+                    state.raw_write_index.get_mut().clear();
                     self.shared
                         .bulk_raw_prefix_mask
                         .fetch_or(raw_mask, Ordering::Release);
                 }
-                if singleton_mask != 0 && !child_state.singleton_raw_writes.is_empty() {
-                    for (k, v) in child_state.singleton_raw_writes.drain(..) {
+                if singleton_mask != 0 && !singletons.is_empty() {
+                    for (k, v) in singletons {
                         if let Some((_, existing_val)) = state
                             .singleton_raw_writes
                             .iter_mut()
@@ -1002,9 +1063,6 @@ impl PersistenceDataCache {
                         .singleton_raw_prefix_mask
                         .fetch_or(singleton_mask, Ordering::Release);
                 }
-            }
-            for key in deferred_deletes {
-                self.apply_delete(&key);
             }
             return;
         }
@@ -1178,49 +1236,96 @@ impl PersistenceDataCache {
                     &mut deferred_deletes,
                 );
             }
-            if raw_mask != 0 {
-                if !child_state.bulk_raw_writes.is_empty() {
-                    state
-                        .bulk_raw_writes
-                        .append_arena(&child_state.bulk_raw_writes);
-                    child_state.bulk_raw_writes.clear();
-                }
-                if !child_state.owned_raw_writes.is_empty() {
-                    state
-                        .owned_raw_writes
-                        .append(&mut child_state.owned_raw_writes);
-                }
-                child_state.raw_write_index.get_mut().clear();
-                self.shared
-                    .bulk_raw_prefix_mask
-                    .fetch_or(raw_mask, Ordering::Release);
-            }
-            if singleton_mask != 0 && !child_state.singleton_raw_writes.is_empty() {
-                for (k, v) in child_state.singleton_raw_writes.drain(..) {
-                    if let Some((_, existing_val)) = state
-                        .singleton_raw_writes
-                        .iter_mut()
-                        .find(|(candidate, _)| candidate.as_slice() == k.as_slice())
-                    {
-                        *existing_val = v;
-                    } else {
-                        state.singleton_raw_writes.push((k, v));
-                    }
-                }
-                self.shared
-                    .singleton_raw_prefix_mask
-                    .fetch_or(singleton_mask, Ordering::Release);
-            }
-            drop(child_state);
-            // Drain deferred deletes before merging the next child so a later
-            // child's re-add of the same backing-store key transitions
-            // `Deleted -> Changed` instead of being wiped by an out-of-order delete.
             if !deferred_deletes.is_empty() {
+                let bulk = if raw_mask != 0 && !child_state.bulk_raw_writes.is_empty() {
+                    std::mem::take(&mut child_state.bulk_raw_writes)
+                } else {
+                    RawWriteArena::default()
+                };
+                let mut owned = if raw_mask != 0 && !child_state.owned_raw_writes.is_empty() {
+                    std::mem::take(&mut child_state.owned_raw_writes)
+                } else {
+                    Vec::new()
+                };
+                let singletons =
+                    if singleton_mask != 0 && !child_state.singleton_raw_writes.is_empty() {
+                        std::mem::take(&mut child_state.singleton_raw_writes)
+                    } else {
+                        Vec::new()
+                    };
+                child_state.raw_write_index.get_mut().clear();
+                drop(child_state);
                 drop(state);
+                // Drain deferred deletes before merging raw writes from this or a later child
+                // so a delete-then-raw-write (or later child's re-add) survives intact.
                 for key in deferred_deletes.drain(..) {
                     self.apply_delete(&key);
                 }
                 state = self.shared.inner.write();
+                if raw_mask != 0 {
+                    if !bulk.is_empty() {
+                        state.bulk_raw_writes.append_arena(&bulk);
+                    }
+                    if !owned.is_empty() {
+                        state.owned_raw_writes.append(&mut owned);
+                    }
+                    state.raw_write_index.get_mut().clear();
+                    self.shared
+                        .bulk_raw_prefix_mask
+                        .fetch_or(raw_mask, Ordering::Release);
+                }
+                if singleton_mask != 0 && !singletons.is_empty() {
+                    for (k, v) in singletons {
+                        if let Some((_, existing_val)) = state
+                            .singleton_raw_writes
+                            .iter_mut()
+                            .find(|(candidate, _)| candidate.as_slice() == k.as_slice())
+                        {
+                            *existing_val = v;
+                        } else {
+                            state.singleton_raw_writes.push((k, v));
+                        }
+                    }
+                    self.shared
+                        .singleton_raw_prefix_mask
+                        .fetch_or(singleton_mask, Ordering::Release);
+                }
+            } else {
+                if raw_mask != 0 {
+                    if !child_state.bulk_raw_writes.is_empty() {
+                        state
+                            .bulk_raw_writes
+                            .append_arena(&child_state.bulk_raw_writes);
+                        child_state.bulk_raw_writes.clear();
+                    }
+                    if !child_state.owned_raw_writes.is_empty() {
+                        state
+                            .owned_raw_writes
+                            .append(&mut child_state.owned_raw_writes);
+                    }
+                    child_state.raw_write_index.get_mut().clear();
+                    state.raw_write_index.get_mut().clear();
+                    self.shared
+                        .bulk_raw_prefix_mask
+                        .fetch_or(raw_mask, Ordering::Release);
+                }
+                if singleton_mask != 0 && !child_state.singleton_raw_writes.is_empty() {
+                    for (k, v) in child_state.singleton_raw_writes.drain(..) {
+                        if let Some((_, existing_val)) = state
+                            .singleton_raw_writes
+                            .iter_mut()
+                            .find(|(candidate, _)| candidate.as_slice() == k.as_slice())
+                        {
+                            *existing_val = v;
+                        } else {
+                            state.singleton_raw_writes.push((k, v));
+                        }
+                    }
+                    self.shared
+                        .singleton_raw_prefix_mask
+                        .fetch_or(singleton_mask, Ordering::Release);
+                }
+                drop(child_state);
             }
         }
         drop(state);

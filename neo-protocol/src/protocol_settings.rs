@@ -98,12 +98,11 @@ impl ProtocolSettings {
     ) -> Result<Self, String> {
         use crate::config::ProtocolConfigData as ConfigSettings;
 
-        let validators_count = standby_committee.len().min(7) as u32;
         let config = ConfigSettings {
             network: magic,
             address_version,
             standby_validators: standby_committee,
-            validators_count,
+            validators_count: 0,
             seed_list,
             ms_per_block: milliseconds_per_block as u64,
             max_transactions_per_block,
@@ -114,7 +113,9 @@ impl ProtocolSettings {
             hardforks: Default::default(),
         };
 
-        Self::from_config(config)
+        let mut settings = Self::from_config(config)?;
+        settings.validators_count = settings.standby_committee.len().min(7) as i32;
+        Ok(settings)
     }
 
     /// Create a new ProtocolSettings with basic parameters.
@@ -427,9 +428,28 @@ mod tests {
         assert_eq!(four.initial_gas_distribution, 5_200_000_000_000_000);
         assert_eq!(four.validators_count, 4);
 
-        let full = ProtocolSettings::new(12345, 53, keys, vec![], 512, 50_000, 15_000);
+        let full = ProtocolSettings::new(12345, 53, keys.clone(), vec![], 512, 50_000, 15_000);
         assert_eq!(full.initial_gas_distribution, 5_200_000_000_000_000);
         assert_eq!(full.validators_count, 7);
+
+        let sparse = ProtocolSettings::try_new(
+            12345,
+            53,
+            vec![keys[0].clone(), String::new(), "0x".into()],
+            vec![],
+            512,
+            50_000,
+            15_000,
+        )
+        .unwrap();
+        assert_eq!(sparse.standby_committee.len(), 1);
+        assert_eq!(sparse.validators_count, 1);
+
+        let empty =
+            ProtocolSettings::try_new(12345, 53, vec![String::new()], vec![], 512, 50_000, 15_000)
+                .unwrap();
+        assert_eq!(empty.standby_committee.len(), 0);
+        assert_eq!(empty.validators_count, 0);
 
         assert!(
             ProtocolSettings::try_new(

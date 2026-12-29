@@ -119,19 +119,6 @@ impl Blockchain {
             return;
         };
 
-        let result = if self.is_deep_catchup(context) {
-            VerifyResult::UnableToVerify
-        } else if task.result == VerifyResult::Succeed {
-            self.on_preverified_transaction_classified(
-                &task.transaction,
-                task.classified_witnesses
-                    .as_ref()
-                    .map(neo_execution::ledger::ClassifiedWitnesses::as_slice),
-            )
-        } else {
-            task.result
-        };
-
         let tx_hash = match task.transaction.try_hash() {
             Ok(hash) => hash,
             Err(error) => {
@@ -142,6 +129,40 @@ impl Blockchain {
                 );
                 return;
             }
+        };
+
+        let result = if self.is_deep_catchup(context) {
+            VerifyResult::UnableToVerify
+        } else if task.result == VerifyResult::Succeed {
+            self.on_preverified_transaction_classified(
+                &task.transaction,
+                task.classified_witnesses
+                    .as_ref()
+                    .map(neo_execution::ledger::ClassifiedWitnesses::as_slice),
+            )
+        } else if let Some(checked_height) = task.precheck_height {
+            use neo_primitives::contains_transaction_type::ContainsTransactionType;
+            match context.contains_transaction(&tx_hash) {
+                ContainsTransactionType::ExistsInPool => VerifyResult::AlreadyInPool,
+                ContainsTransactionType::ExistsInLedger => VerifyResult::AlreadyExists,
+                ContainsTransactionType::NotExist => {
+                    let signers: Vec<UInt160> = task
+                        .transaction
+                        .signers()
+                        .iter()
+                        .map(|s| s.account)
+                        .collect();
+                    if context.contains_conflict_hash(&tx_hash, &signers) {
+                        VerifyResult::HasConflicts
+                    } else if context.current_block_index() != checked_height {
+                        self.on_new_transaction(&task.transaction)
+                    } else {
+                        task.result
+                    }
+                }
+            }
+        } else {
+            task.result
         };
 
         context.remember_rejection_for_tx(&task.transaction, tx_hash, result);
