@@ -996,12 +996,14 @@ impl PersistenceDataCache {
                 } else {
                     if raw_mask != 0 {
                         if !child_state.bulk_raw_writes.is_empty() {
+                            self.demote_higher_tiers_to_bulk(&mut state);
                             state
                                 .bulk_raw_writes
                                 .append_arena(&child_state.bulk_raw_writes);
                             child_state.bulk_raw_writes.clear();
                         }
                         if !child_state.owned_raw_writes.is_empty() {
+                            self.demote_singletons_to_owned(&mut state);
                             state
                                 .owned_raw_writes
                                 .append(&mut child_state.owned_raw_writes);
@@ -1037,9 +1039,11 @@ impl PersistenceDataCache {
                 let mut state = self.shared.inner.write();
                 if raw_mask != 0 {
                     if !bulk.is_empty() {
+                        self.demote_higher_tiers_to_bulk(&mut state);
                         state.bulk_raw_writes.append_arena(&bulk);
                     }
                     if !owned.is_empty() {
+                        self.demote_singletons_to_owned(&mut state);
                         state.owned_raw_writes.append(&mut owned);
                     }
                     state.raw_write_index.get_mut().clear();
@@ -1264,9 +1268,11 @@ impl PersistenceDataCache {
                 state = self.shared.inner.write();
                 if raw_mask != 0 {
                     if !bulk.is_empty() {
+                        self.demote_higher_tiers_to_bulk(&mut state);
                         state.bulk_raw_writes.append_arena(&bulk);
                     }
                     if !owned.is_empty() {
+                        self.demote_singletons_to_owned(&mut state);
                         state.owned_raw_writes.append(&mut owned);
                     }
                     state.raw_write_index.get_mut().clear();
@@ -1293,12 +1299,14 @@ impl PersistenceDataCache {
             } else {
                 if raw_mask != 0 {
                     if !child_state.bulk_raw_writes.is_empty() {
+                        self.demote_higher_tiers_to_bulk(&mut state);
                         state
                             .bulk_raw_writes
                             .append_arena(&child_state.bulk_raw_writes);
                         child_state.bulk_raw_writes.clear();
                     }
                     if !child_state.owned_raw_writes.is_empty() {
+                        self.demote_singletons_to_owned(&mut state);
                         state
                             .owned_raw_writes
                             .append(&mut child_state.owned_raw_writes);

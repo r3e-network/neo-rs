@@ -661,7 +661,7 @@ impl TeeEnclave {
     fn derive_sealing_key(&self) -> TeeResult<[u8; 32]> {
         use crate::tee::providers::{TeeBackend, TeeProvider, TeeProviderRegistry};
 
-        if self.config.backend == TeeBackend::Software {
+        if self.config.backend == TeeBackend::Software && self.custom_provider.is_none() {
             warn!(
                 target: "neo::tee",
                 "deriving sealing key via explicit Software TEE backend \

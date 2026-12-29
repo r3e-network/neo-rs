@@ -1355,6 +1355,16 @@ fn mdbx_checkpoint_runs_lock_free_alongside_concurrent_writes() {
         "checkpoint must copy cold static segment files"
     );
 
+    // Repeating checkpoint onto an existing target fails without deleting it.
+    let err = store
+        .checkpoint(&ckpt_path)
+        .expect_err("existing checkpoint must be rejected");
+    assert!(
+        matches!(err, StorageError::InvalidOperation(_)),
+        "got {err:?}"
+    );
+    assert!(ckpt_path.join("mdbx.dat").exists());
+
     // Open restored checkpoint and verify every present block has its exact cold payload.
     let mut restored_cfg = test_config(&ckpt_path);
     restored_cfg.static_file.segment_max_bytes = 256;

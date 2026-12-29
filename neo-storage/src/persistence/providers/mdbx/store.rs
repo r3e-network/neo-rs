@@ -1043,18 +1043,28 @@ impl Store for MdbxStore {
     }
 
     fn checkpoint(&self, target: &Path) -> StorageResult<()> {
-        if target.exists() {
-            return Err(StorageError::invalid_operation(format!(
-                "checkpoint path {} already exists",
-                target.display()
-            )));
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                StorageError::io(format!(
+                    "failed to create checkpoint parent {}: {err}",
+                    parent.display()
+                ))
+            })?;
         }
-
-        fs::create_dir_all(target).map_err(|err| {
-            StorageError::io(format!(
-                "failed to create checkpoint directory {}: {err}",
-                target.display()
-            ))
+        fs::create_dir(target).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                StorageError::invalid_operation(format!(
+                    "checkpoint path {} already exists",
+                    target.display()
+                ))
+            } else {
+                StorageError::io(format!(
+                    "failed to create checkpoint directory {}: {err}",
+                    target.display()
+                ))
+            }
         })?;
 
         let result: StorageResult<()> = (|| {

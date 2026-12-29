@@ -492,12 +492,6 @@ impl FlatHistoryStore {
     /// `next_height * 16`, checkpointing segments, and durably writing
     /// `history_head.meta`.
     pub fn checkpoint(&self, target_dir: &Path) -> StorageResult<()> {
-        if target_dir.exists() {
-            return Err(StorageError::invalid_operation(format!(
-                "flat history checkpoint path {} already exists",
-                target_dir.display()
-            )));
-        }
         let (next_height, static_head, pin) = {
             let mut writer = self.writer.lock();
             if !self.read_only && writer.meta_dirty {
@@ -507,50 +501,74 @@ impl FlatHistoryStore {
             let pin = self.segments.pin_committed_head(head);
             (writer.next_height, head, pin)
         };
-        fs::create_dir_all(target_dir).map_err(|e| {
-            StorageError::io(format!(
-                "create flat history checkpoint {}: {e}",
-                target_dir.display()
-            ))
-        })?;
-        let index_bytes = u64::from(next_height).saturating_mul(INDEX_ENTRY_BYTES);
-        let dst_index_path = target_dir.join(HEIGHT_INDEX_FILE);
-        let mut dst_index = File::create(&dst_index_path).map_err(|e| {
-            StorageError::io(format!(
-                "create checkpoint flat history index {}: {e}",
-                dst_index_path.display()
-            ))
-        })?;
-        if index_bytes > 0 {
-            let src_index = File::open(&self.index_path).map_err(|e| {
+        if let Some(parent) = target_dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
                 StorageError::io(format!(
-                    "open flat history index {} for checkpoint: {e}",
-                    self.index_path.display()
+                    "create flat history checkpoint parent {}: {e}",
+                    parent.display()
                 ))
             })?;
-            super::copy_prefix_at(&src_index, &mut dst_index, index_bytes)
-                .map_err(|e| StorageError::io(format!("copy flat history index prefix: {e}")))?;
         }
-        dst_index
-            .sync_all()
-            .map_err(|e| StorageError::io(format!("sync checkpoint flat history index: {e}")))?;
-        drop(dst_index);
+        fs::create_dir(target_dir).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                StorageError::invalid_operation(format!(
+                    "flat history checkpoint path {} already exists",
+                    target_dir.display()
+                ))
+            } else {
+                StorageError::io(format!(
+                    "create flat history checkpoint {}: {e}",
+                    target_dir.display()
+                ))
+            }
+        })?;
+        let result: StorageResult<()> = (|| {
+            let index_bytes = u64::from(next_height).saturating_mul(INDEX_ENTRY_BYTES);
+            let dst_index_path = target_dir.join(HEIGHT_INDEX_FILE);
+            let mut dst_index = File::create(&dst_index_path).map_err(|e| {
+                StorageError::io(format!(
+                    "create checkpoint flat history index {}: {e}",
+                    dst_index_path.display()
+                ))
+            })?;
+            if index_bytes > 0 {
+                let src_index = File::open(&self.index_path).map_err(|e| {
+                    StorageError::io(format!(
+                        "open flat history index {} for checkpoint: {e}",
+                        self.index_path.display()
+                    ))
+                })?;
+                super::copy_prefix_at(&src_index, &mut dst_index, index_bytes).map_err(|e| {
+                    StorageError::io(format!("copy flat history index prefix: {e}"))
+                })?;
+            }
+            dst_index.sync_all().map_err(|e| {
+                StorageError::io(format!("sync checkpoint flat history index: {e}"))
+            })?;
+            drop(dst_index);
 
-        self.segments.checkpoint(target_dir, static_head)?;
-        drop(pin);
+            self.segments.checkpoint(target_dir, static_head)?;
+            drop(pin);
 
-        let dst_meta_path = target_dir.join(HEAD_META_FILE);
-        write_head_meta_atomic(
-            &dst_meta_path,
-            HistoryHeadMeta {
-                next_height,
-                static_head,
-            },
-            true,
-        )?;
-        neo_primitives::durable_fs::sync_parent_directory(&dst_meta_path)
-            .map_err(|e| StorageError::io(format!("sync flat history checkpoint dir: {e}")))?;
-        Ok(())
+            let dst_meta_path = target_dir.join(HEAD_META_FILE);
+            write_head_meta_atomic(
+                &dst_meta_path,
+                HistoryHeadMeta {
+                    next_height,
+                    static_head,
+                },
+                true,
+            )?;
+            neo_primitives::durable_fs::sync_parent_directory(&dst_meta_path)
+                .map_err(|e| StorageError::io(format!("sync flat history checkpoint dir: {e}")))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(target_dir);
+        }
+        result
     }
 
     /// Returns the lowest retained cold segment ID after sliding-window pruning.
@@ -983,6 +1001,13 @@ mod tests {
             .collect();
         store.append_blocks_batch(&recs, false).expect("append");
         store.checkpoint(&ckpt_dir).expect("checkpoint");
+        let err = store
+            .checkpoint(&ckpt_dir)
+            .expect_err("existing flat history checkpoint must fail");
+        assert!(
+            matches!(err, StorageError::InvalidOperation(_)),
+            "got {err:?}"
+        );
         let reopened = FlatHistoryStore::open(&ckpt_dir, cfg, false).expect("reopen ckpt");
         assert_eq!(reopened.next_height(), 3);
         assert!(reopened.read_block(2).expect("read h2").is_some());

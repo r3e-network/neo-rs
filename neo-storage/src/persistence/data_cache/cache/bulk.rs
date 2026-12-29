@@ -251,6 +251,46 @@ impl PersistenceDataCache {
         Some(results)
     }
 
+    pub(super) fn demote_higher_tiers_to_bulk(&self, state: &mut InnerState) {
+        if state.owned_raw_writes.is_empty() && state.singleton_raw_writes.is_empty() {
+            return;
+        }
+        if !state.owned_raw_writes.is_empty() {
+            for (k, v) in state.owned_raw_writes.drain(..) {
+                state.bulk_raw_writes.push(&k, &v);
+            }
+        }
+        if !state.singleton_raw_writes.is_empty() {
+            let mut mask = 0u64;
+            for (k, v) in state.singleton_raw_writes.drain(..) {
+                mask |= Self::raw_key_prefix_bit(&k);
+                state.bulk_raw_writes.push(&k, &v);
+            }
+            self.shared
+                .bulk_raw_prefix_mask
+                .fetch_or(mask, Ordering::Release);
+        }
+        state.raw_write_index.get_mut().clear();
+    }
+
+    pub(super) fn demote_singletons_to_owned(&self, state: &mut InnerState) {
+        if state.singleton_raw_writes.is_empty() {
+            return;
+        }
+        let mut mask = 0u64;
+        state
+            .owned_raw_writes
+            .reserve(state.singleton_raw_writes.len());
+        for (k, v) in state.singleton_raw_writes.drain(..) {
+            mask |= Self::raw_key_prefix_bit(&k);
+            state.owned_raw_writes.push((k, v));
+        }
+        self.shared
+            .bulk_raw_prefix_mask
+            .fetch_or(mask, Ordering::Release);
+        state.raw_write_index.get_mut().clear();
+    }
+
     /// Stages pre-serialized content-addressed raw `(key, value)` puts from an
     /// exact-size iterator directly into the raw side channel, avoiding an
     /// intermediate batch `Vec` on the common staged-write path.
@@ -274,6 +314,7 @@ impl PersistenceDataCache {
 
         let mut mask = 0u64;
         let mut state = self.shared.inner.write();
+        self.demote_singletons_to_owned(&mut state);
         state.owned_raw_writes.reserve(entries.len());
         for (key, value) in entries {
             mask |= Self::raw_key_prefix_bit(&key);
@@ -299,6 +340,7 @@ impl PersistenceDataCache {
 
         let mask = Self::raw_key_prefix_bit(key);
         let mut state = self.shared.inner.write();
+        self.demote_higher_tiers_to_bulk(&mut state);
         state.bulk_raw_writes.push(key, value);
         self.shared
             .bulk_raw_prefix_mask
@@ -350,6 +392,7 @@ impl PersistenceDataCache {
         }
         let mut heap_key = Vec::new();
         let mut state = self.shared.inner.write();
+        self.demote_higher_tiers_to_bulk(&mut state);
         state.bulk_raw_writes.reserve(
             count,
             count
@@ -400,6 +443,7 @@ impl PersistenceDataCache {
             mask |= Self::raw_key_prefix_bit(key);
         }
         let mut state = self.shared.inner.write();
+        self.demote_singletons_to_owned(&mut state);
         if state.owned_raw_writes.is_empty() {
             state.owned_raw_writes = entries;
         } else {
@@ -422,6 +466,7 @@ impl PersistenceDataCache {
 
         let mask = Self::raw_key_prefix_bit(&key);
         let mut state = self.shared.inner.write();
+        self.demote_singletons_to_owned(&mut state);
         state.owned_raw_writes.push((key, value));
         self.shared
             .bulk_raw_prefix_mask
@@ -457,6 +502,9 @@ impl PersistenceDataCache {
 
     pub(crate) fn merge_bulk_raw_arena(&self, arena: RawWriteArena, raw_mask: u64) {
         let mut state = self.shared.inner.write();
+        if !arena.is_empty() {
+            self.demote_higher_tiers_to_bulk(&mut state);
+        }
         if state.bulk_raw_writes.is_empty() {
             state.bulk_raw_writes = arena;
         } else {
@@ -469,6 +517,9 @@ impl PersistenceDataCache {
 
     pub(crate) fn merge_owned_raw_entries(&self, entries: Vec<(Vec<u8>, Vec<u8>)>, raw_mask: u64) {
         let mut state = self.shared.inner.write();
+        if !entries.is_empty() {
+            self.demote_singletons_to_owned(&mut state);
+        }
         if state.owned_raw_writes.is_empty() {
             state.owned_raw_writes = entries;
         } else {

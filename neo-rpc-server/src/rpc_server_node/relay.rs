@@ -219,10 +219,15 @@ fn parse_context_object(
             sb.emit_push_stack_value(&stack_val)
                 .map_err(|err| invalid_params(err.to_string()))?;
         }
-        witnesses.push(Witness::new_with_scripts(
-            sb.to_array(),
-            item.script.clone().unwrap_or_default(),
-        ));
+        let invocation = sb.to_array();
+        if invocation.len() > neo_protocol::witness::MAX_INVOCATION_SCRIPT {
+            return Err(invalid_params("Invocation script exceeds 1024 bytes"));
+        }
+        let verification = item.script.clone().unwrap_or_default();
+        if verification.len() > neo_protocol::witness::MAX_VERIFICATION_SCRIPT {
+            return Err(invalid_params("Verification script exceeds 1024 bytes"));
+        }
+        witnesses.push(Witness::new_with_scripts(invocation, verification));
     }
     tx.set_witnesses(witnesses);
     Ok(tx)
@@ -241,6 +246,11 @@ pub(super) fn relay(server: &RpcServer, params: &[Value]) -> Result<Value, RpcEr
             RpcError::invalid_size().with_data("Transaction size exceeds the maximum allowed.")
         );
     }
+    let wire = transaction
+        .try_to_bytes()
+        .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;
+    Transaction::from_bytes(&wire)
+        .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;
     super::admit_raw_transaction(server, transaction, size_bytes, "relay")
 }
 
@@ -301,5 +311,31 @@ mod tests {
             err2.to_string().contains("duplicate item script hash"),
             "{err2:?}"
         );
+    }
+
+    #[test]
+    fn relay_rejects_oversized_witness_scripts() {
+        let script = vec![neo_vm::OpCode::NOP as u8; 1025];
+        let hash = UInt160::from_script(&script);
+        let mut tx = Transaction::new();
+        tx.set_script(vec![neo_vm::OpCode::RET as u8]);
+        tx.set_signers(vec![Signer::new(hash, WitnessScope::NONE)]);
+        let mut writer = neo_primitives::codec::BinaryWriter::new();
+        tx.serialize_unsigned(&mut writer).unwrap();
+        let data_b64 = Base64::encode(writer.into_bytes());
+
+        let mut items = Map::new();
+        items.insert(
+            hash.to_string(),
+            json!({ "script": Base64::encode(&script), "parameters": [], "signatures": {} }),
+        );
+        let ctx = json!({
+            "type": TX_VERIFIABLE_TYPE,
+            "data": data_b64,
+            "network": 860_833_102u32,
+            "items": items,
+        });
+        let err = parse_context_object(ctx.as_object().unwrap(), 860_833_102).unwrap_err();
+        assert_eq!(err.code(), -32602);
     }
 }

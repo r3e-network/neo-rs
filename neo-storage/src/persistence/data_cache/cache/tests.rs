@@ -1229,26 +1229,29 @@ fn raw_write_index_handles_bulk_owned_precedence_and_incremental_updates() {
         vec![b'a', 10]
     );
 
-    // Overwrite key 10 via owned_raw_writes (higher precedence) and append newer bulk write for key 10
-    // (must NOT shadow owned_raw_writes because owned commits after bulk).
+    // Overwrite key 10 via owned_raw_writes, then overwrite again via trailing bulk slice
+    // (chronological last-write-wins demotes older owned writes before appending bulk).
     cache
-        .stage_bulk_raw_write(raw10.clone(), b"owned-wins".to_vec())
+        .stage_bulk_raw_write(raw10.clone(), b"owned-first".to_vec())
         .expect("stage owned overwrite");
     cache
-        .stage_bulk_raw_slice(&raw10, b"bulk-loses")
+        .stage_bulk_raw_slice(&raw10, b"bulk-later")
         .expect("stage trailing bulk");
-    // Also overwrite key 20 via trailing bulk slice (must win over earlier bulk slice).
+    // Also overwrite key 20 via trailing bulk slice, then via owned write (later owned wins).
     let key20 = StorageKey::from_prefix_and_suffix(i32::MIN, 0xf0, &20u32.to_be_bytes());
     let raw20 = key20.to_array();
     cache
         .stage_bulk_raw_slice(&raw20, b"bulk-updated")
         .expect("stage bulk update");
+    cache
+        .stage_bulk_raw_write(raw20.clone(), b"owned-later".to_vec())
+        .expect("stage owned update");
 
     let fetched = cache
         .try_multi_get_raw_uncached_for_state_root(&[&raw10, &raw20, &raw_missing])
         .expect("raw multi_get");
-    assert_eq!(fetched[0].as_deref(), Some(b"owned-wins".as_slice()));
-    assert_eq!(fetched[1].as_deref(), Some(b"bulk-updated".as_slice()));
+    assert_eq!(fetched[0].as_deref(), Some(b"bulk-later".as_slice()));
+    assert_eq!(fetched[1].as_deref(), Some(b"owned-later".as_slice()));
     assert_eq!(fetched[2], None);
 
     // Clear on reset must invalidate the index cleanly.
@@ -1263,6 +1266,8 @@ fn memory_store_commit_preserves_owned_raw_over_bulk_raw_precedence() {
 
     let key = StorageKey::from_prefix_and_suffix(i32::MIN, 0xf0, b"precedence-key");
     let raw_key = key.to_array();
+    let key2 = StorageKey::from_prefix_and_suffix(i32::MIN, 0xf0, b"precedence-key-2");
+    let raw_key2 = key2.to_array();
 
     // Case 1: shared commit path (`with_tracked_and_owned_raw_entries`).
     let store_shared = Arc::new(MemoryStore::new());
@@ -1274,19 +1279,33 @@ fn memory_store_commit_preserves_owned_raw_over_bulk_raw_precedence() {
         .expect("stage bulk");
     cache_shared
         .data_cache()
-        .stage_bulk_raw_write(raw_key.clone(), b"owned-wins".to_vec())
+        .stage_bulk_raw_write(raw_key.clone(), b"owned-mid".to_vec())
         .expect("stage owned");
-    // Trailing bulk write must still lose to owned_raw_writes (matching read precedence & RocksDB).
     cache_shared
         .data_cache()
-        .stage_bulk_raw_slice(&raw_key, b"bulk-trailing-loses")
+        .stage_bulk_raw_slice(&raw_key, b"bulk-last")
         .expect("stage trailing bulk");
+    cache_shared
+        .data_cache()
+        .stage_bulk_raw_slice(&raw_key2, b"bulk-first")
+        .expect("stage bulk 2");
+    cache_shared
+        .data_cache()
+        .stage_bulk_raw_write(raw_key2.clone(), b"owned-last".to_vec())
+        .expect("stage owned 2");
     assert_eq!(
         cache_shared
             .try_get(&key)
             .expect("in-cache read")
             .to_value(),
-        b"owned-wins"
+        b"bulk-last"
+    );
+    assert_eq!(
+        cache_shared
+            .try_get(&key2)
+            .expect("in-cache read 2")
+            .to_value(),
+        b"owned-last"
     );
     cache_shared.try_commit().expect("shared commit");
     assert_eq!(
@@ -1294,7 +1313,14 @@ fn memory_store_commit_preserves_owned_raw_over_bulk_raw_precedence() {
             .try_get(&key)
             .expect("committed value")
             .to_value(),
-        b"owned-wins"
+        b"bulk-last"
+    );
+    assert_eq!(
+        store_shared
+            .try_get(&key2)
+            .expect("committed value 2")
+            .to_value(),
+        b"owned-last"
     );
 
     // Case 2: exclusive owned commit path (`drain_owned_entry_changes`).
@@ -1307,12 +1333,20 @@ fn memory_store_commit_preserves_owned_raw_over_bulk_raw_precedence() {
         .expect("stage bulk");
     cache_owned
         .data_cache()
-        .stage_bulk_raw_write(raw_key.clone(), b"owned-wins".to_vec())
+        .stage_bulk_raw_write(raw_key.clone(), b"owned-mid".to_vec())
         .expect("stage owned");
     cache_owned
         .data_cache()
-        .stage_bulk_raw_slice(&raw_key, b"bulk-trailing-loses")
+        .stage_bulk_raw_slice(&raw_key, b"bulk-last")
         .expect("stage trailing bulk");
+    cache_owned
+        .data_cache()
+        .stage_bulk_raw_slice(&raw_key2, b"bulk-first")
+        .expect("stage bulk 2");
+    cache_owned
+        .data_cache()
+        .stage_bulk_raw_write(raw_key2.clone(), b"owned-last".to_vec())
+        .expect("stage owned 2");
     cache_owned
         .try_commit_releasing_read_pin()
         .expect("owned commit");
@@ -1321,7 +1355,14 @@ fn memory_store_commit_preserves_owned_raw_over_bulk_raw_precedence() {
             .try_get(&key)
             .expect("committed value")
             .to_value(),
-        b"owned-wins"
+        b"bulk-last"
+    );
+    assert_eq!(
+        store_owned
+            .try_get(&key2)
+            .expect("committed value 2")
+            .to_value(),
+        b"owned-last"
     );
 }
 
@@ -1605,7 +1646,7 @@ fn state_root_scans_match_point_reads_before_and_after_commit() {
         for direction in [SeekDirection::Forward, SeekDirection::Backward] {
             let mut expected = vec![
                 (key(1), vec![1]),
-                (key(2), vec![22]),
+                (key(2), vec![23]),
                 (key(3), vec![31]),
                 (key(5), vec![5]),
             ];
@@ -2275,5 +2316,69 @@ fn merge_child_delete_then_raw_write_survives_fast_and_batch_merge() {
     assert_eq!(
         store2.snapshot().try_get(&k.to_array()).as_deref(),
         Some(b"batch-raw-after-del".as_slice())
+    );
+}
+
+#[test]
+fn cross_tier_raw_writes_preserve_last_write_wins() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+    let k = StorageKey::create(i32::MIN, 0x05);
+
+    // Single cache: owned -> slice.
+    let store1 = Arc::new(MemoryStore::new());
+    let mut c1 = StoreCache::new_from_snapshot(store1.snapshot());
+    c1.data_cache()
+        .stage_bulk_raw_write(k.to_array(), b"v1".to_vec())
+        .unwrap();
+    c1.data_cache()
+        .stage_bulk_raw_slice(&k.to_array(), b"v2")
+        .unwrap();
+    assert_eq!(c1.try_get(&k).unwrap().to_value(), b"v2");
+    c1.try_commit().unwrap();
+    assert_eq!(
+        store1.snapshot().try_get(&k.to_array()).as_deref(),
+        Some(b"v2".as_slice())
+    );
+
+    // Single cache: singleton -> slice -> owned -> slice.
+    let store2 = Arc::new(MemoryStore::new());
+    let mut c2 = StoreCache::new_from_snapshot(store2.snapshot());
+    c2.data_cache()
+        .stage_bulk_raw_singleton_write(k.to_array(), b"s1".to_vec())
+        .unwrap();
+    c2.data_cache()
+        .stage_bulk_raw_slice(&k.to_array(), b"s2")
+        .unwrap();
+    assert_eq!(c2.try_get(&k).unwrap().to_value(), b"s2");
+    c2.data_cache()
+        .stage_bulk_raw_singleton_write(k.to_array(), b"s3".to_vec())
+        .unwrap();
+    c2.data_cache()
+        .stage_bulk_raw_write(k.to_array(), b"s4".to_vec())
+        .unwrap();
+    assert_eq!(c2.try_get(&k).unwrap().to_value(), b"s4");
+    c2.try_commit().unwrap();
+    assert_eq!(
+        store2.snapshot().try_get(&k.to_array()).as_deref(),
+        Some(b"s4".as_slice())
+    );
+
+    // Parent singleton + child slice.
+    let store3 = Arc::new(MemoryStore::new());
+    let mut parent = StoreCache::new_from_snapshot(store3.snapshot());
+    parent
+        .data_cache()
+        .stage_bulk_raw_singleton_write(k.to_array(), b"p1".to_vec())
+        .unwrap();
+    let child = parent.data_cache_arc().clone_cache_from_arc();
+    child.stage_bulk_raw_slice(&k.to_array(), b"c2").unwrap();
+    assert_eq!(child.try_get(&k).unwrap().to_value(), b"c2");
+    child.commit_and_drain().unwrap();
+    assert_eq!(parent.try_get(&k).unwrap().to_value(), b"c2");
+    parent.try_commit().unwrap();
+    assert_eq!(
+        store3.snapshot().try_get(&k.to_array()).as_deref(),
+        Some(b"c2".as_slice())
     );
 }

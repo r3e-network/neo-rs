@@ -484,6 +484,47 @@ async fn diagnostic_endpoints_fail_closed_when_allow_diagnostic_is_disabled() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn invokescript_preserves_explicit_empty_signers() {
+    let server = make_server(RpcServerConfig::default());
+    let handlers = RpcServerSmartContract::register_handlers();
+    let invokescript = find_handler(&handlers, "invokescript");
+
+    let mut sb = neo_vm::ScriptBuilder::new();
+    sb.emit_syscall("System.Runtime.CurrentSigners").unwrap();
+    let script_b64 = Base64::encode(sb.to_array());
+
+    // Omitted signers -> default [UInt160::zero()].
+    let default_res =
+        (invokescript.callback())(&server, &[Value::String(script_b64.clone())]).unwrap();
+    assert_eq!(default_res["state"], "HALT");
+    assert_eq!(
+        default_res["stack"][0]["value"].as_array().unwrap().len(),
+        1
+    );
+
+    // Explicit empty signers -> preserved as [] (matches C# v3.11.6).
+    let empty_res = (invokescript.callback())(
+        &server,
+        &[Value::String(script_b64), Value::Array(Vec::new())],
+    )
+    .unwrap();
+    assert_eq!(empty_res["state"], "HALT");
+    assert_eq!(empty_res["stack"][0]["value"].as_array().unwrap().len(), 0);
+
+    // GetScriptContainer with explicit empty signers faults on missing sender.
+    let mut sb2 = neo_vm::ScriptBuilder::new();
+    sb2.emit_syscall("System.Runtime.GetScriptContainer")
+        .unwrap();
+    let container_b64 = Base64::encode(sb2.to_array());
+    let fault_res = (invokescript.callback())(
+        &server,
+        &[Value::String(container_b64), Value::Array(Vec::new())],
+    )
+    .unwrap();
+    assert_eq!(fault_res["state"], "FAULT");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn invokescript_with_diagnostics_includes_invoked_contract() {
     let server = make_server(RpcServerConfig {
         allow_diagnostic: true,

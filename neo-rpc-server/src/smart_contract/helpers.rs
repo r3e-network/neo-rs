@@ -71,11 +71,7 @@ pub(crate) fn parse_signers_and_witnesses(
     }
     let ctx = ConversionContext::new(server.system().settings().address_version);
     let parsed = ParameterConverter::convert::<SignersAndWitnesses>(token_value, &ctx)?;
-    let signers = if parsed.signers().is_empty() {
-        None
-    } else {
-        Some(parsed.signers().to_vec())
-    };
+    let signers = Some(parsed.signers().to_vec());
     let witnesses = if parsed.witnesses().is_empty() {
         None
     } else {

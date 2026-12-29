@@ -43,24 +43,23 @@ impl AttestationService {
             return Ok(Self::report_from_measurement(&binding, report_data));
         }
 
+        if let Some(custom) = self._enclave.custom_provider() {
+            let measurement = custom.attest(&report_data)?;
+            return Ok(Self::report_from_measurement(&measurement, report_data));
+        }
+
         if backend == TeeBackend::Software {
             let provider = crate::tee::providers::SoftwareTeeProvider::new();
+            provider.derive_sealing_key(&self._enclave.config().sealed_data_path)?;
             let measurement = provider.attest(&report_data)?;
             return Ok(Self::report_from_measurement(&measurement, report_data));
         }
 
-        let provider: std::sync::Arc<dyn TeeProvider> =
-            if let Some(custom) = self._enclave.custom_provider() {
-                custom
-            } else {
-                TeeProviderRegistry::with_builtins()
-                    .get(backend)
-                    .ok_or_else(|| {
-                        TeeError::FeatureNotEnabled(format!(
-                            "TEE backend '{backend}' is not registered"
-                        ))
-                    })?
-            };
+        let provider: std::sync::Arc<dyn TeeProvider> = TeeProviderRegistry::with_builtins()
+            .get(backend)
+            .ok_or_else(|| {
+                TeeError::FeatureNotEnabled(format!("TEE backend '{backend}' is not registered"))
+            })?;
         let measurement = provider.attest(&report_data)?;
         Ok(Self::report_from_measurement(&measurement, report_data))
     }
@@ -226,5 +225,95 @@ mod tests {
         };
         let report = AttestationService::report_from_measurement(&measurement, [0u8; 64]);
         assert_eq!(report.isv_svn, u16::MAX);
+    }
+
+    #[test]
+    fn software_report_uses_sealed_root_key_and_custom_provider() {
+        use crate::tee::enclave::{EnclaveConfig, TeeEnclave};
+        use crate::tee::providers::{SoftwareTeeProvider, TeeEvidencePolicy, TeeProvider};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EnclaveConfig {
+            backend: TeeBackend::Software,
+            sealed_data_path: dir.path().to_path_buf(),
+            ..EnclaveConfig::default()
+        };
+        let enclave = Arc::new(TeeEnclave::new(cfg.clone()));
+        enclave.initialize().unwrap();
+        let svc = AttestationService::new(enclave).unwrap();
+        let report = svc.generate_report(b"nonce").unwrap();
+
+        let verifier = SoftwareTeeProvider::new();
+        verifier.derive_sealing_key(dir.path()).unwrap();
+        let policy = TeeEvidencePolicy {
+            allowed_backends: vec![TeeBackend::Software],
+            require_hardware: false,
+            require_crypto_chain_verified: false,
+            allow_debug: true,
+            ..TeeEvidencePolicy::default()
+        };
+        assert!(
+            verifier
+                .verify_evidence(&report.raw_report, &policy)
+                .is_ok()
+        );
+
+        struct CountingProvider {
+            inner: SoftwareTeeProvider,
+            seal_calls: AtomicUsize,
+            attest_calls: AtomicUsize,
+        }
+        impl TeeProvider for CountingProvider {
+            fn backend(&self) -> TeeBackend {
+                TeeBackend::Software
+            }
+            fn security_tier(&self) -> SecurityTier {
+                SecurityTier::Software
+            }
+            fn capabilities(&self) -> crate::tee::providers::TeeCapabilities {
+                self.inner.capabilities()
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn derive_sealing_key(
+                &self,
+                path: &std::path::Path,
+            ) -> TeeResult<zeroize::Zeroizing<[u8; 32]>> {
+                self.seal_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.derive_sealing_key(path)
+            }
+            fn attest(&self, data: &[u8; 64]) -> TeeResult<TeeMeasurement> {
+                self.attest_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.attest(data)
+            }
+            fn verify_evidence(
+                &self,
+                ev: &[u8],
+                pol: &TeeEvidencePolicy,
+            ) -> TeeResult<TeeMeasurement> {
+                self.inner.verify_evidence(ev, pol)
+            }
+        }
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let custom = Arc::new(CountingProvider {
+            inner: SoftwareTeeProvider::new(),
+            seal_calls: AtomicUsize::new(0),
+            attest_calls: AtomicUsize::new(0),
+        });
+        let cfg2 = EnclaveConfig {
+            backend: TeeBackend::Software,
+            sealed_data_path: dir2.path().to_path_buf(),
+            ..EnclaveConfig::default()
+        };
+        let enclave2 = Arc::new(TeeEnclave::new_with_provider(cfg2, custom.clone()));
+        enclave2.initialize().unwrap();
+        let svc2 = AttestationService::new(enclave2).unwrap();
+        let _ = svc2.generate_report(b"custom").unwrap();
+        assert!(custom.seal_calls.load(Ordering::Relaxed) >= 1);
+        assert_eq!(custom.attest_calls.load(Ordering::Relaxed), 1);
     }
 }
