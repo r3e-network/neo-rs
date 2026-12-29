@@ -1717,18 +1717,15 @@ fn mixed_state_root_pages_match_an_independent_byte_map_on_mdbx() {
         if i % 7 == 0 {
             dc.stage_bulk_raw_singleton_write(bytes.clone(), vec![4, i])
                 .unwrap();
+            expected.insert(bytes.clone(), vec![4, i]);
         }
         if i % 2 == 0 {
             dc.stage_bulk_raw_write(bytes.clone(), vec![3, i]).unwrap();
+            expected.insert(bytes.clone(), vec![3, i]);
         }
         if i % 5 == 0 {
             dc.stage_bulk_raw_slice(&bytes, &[2, i]).unwrap();
-        }
-        if let Some(tier) = [(7, 4), (2, 3), (5, 2)]
-            .into_iter()
-            .find_map(|(d, t)| (i % d == 0).then_some(t))
-        {
-            expected.insert(bytes, vec![tier, i]);
+            expected.insert(bytes, vec![2, i]);
         }
     }
     let check = |view: &PersistenceDataCache| {

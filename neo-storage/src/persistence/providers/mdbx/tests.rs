@@ -1360,7 +1360,7 @@ fn mdbx_checkpoint_runs_lock_free_alongside_concurrent_writes() {
         .checkpoint(&ckpt_path)
         .expect_err("existing checkpoint must be rejected");
     assert!(
-        matches!(err, StorageError::InvalidOperation(_)),
+        matches!(err, crate::StorageError::InvalidOperation { .. }),
         "got {err:?}"
     );
     assert!(ckpt_path.join("mdbx.dat").exists());

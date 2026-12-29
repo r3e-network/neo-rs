@@ -1005,7 +1005,7 @@ mod tests {
             .checkpoint(&ckpt_dir)
             .expect_err("existing flat history checkpoint must fail");
         assert!(
-            matches!(err, StorageError::InvalidOperation(_)),
+            matches!(err, StorageError::InvalidOperation { .. }),
             "got {err:?}"
         );
         let reopened = FlatHistoryStore::open(&ckpt_dir, cfg, false).expect("reopen ckpt");
