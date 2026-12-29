@@ -108,6 +108,10 @@ pub trait MempoolHost: Send + Sync {
     fn clear_mempool_anti_churn(&self) -> Result<(), String> {
         Ok(())
     }
+    /// Returns the currently active mempool anti-churn minimum fee-bump bps (`0` if inactive).
+    fn mempool_anti_churn_bps(&self) -> u32 {
+        0
+    }
     /// Returns `(micro_bump_total, conflict_replacements_total, active_bump_bps, pending_offenders)`.
     fn fee_escalation_telemetry(&self) -> (u64, u64, u32, Vec<String>) {
         (0, 0, 0, Vec::new())
@@ -192,6 +196,10 @@ pub trait RpcShieldHost: Send + Sync {
     /// Restores the dynamic RPC request-cost multiplier to baseline (`1`).
     fn restore_rate_limit_multiplier(&self) -> Result<u32, String> {
         Ok(1)
+    }
+    /// Returns the current dynamic RPC request-cost multiplier (`1..=10`).
+    fn rate_limit_multiplier(&self) -> u32 {
+        1
     }
 }
 

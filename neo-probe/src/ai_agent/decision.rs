@@ -125,6 +125,7 @@ fn execute_defense_action(
             let ip: IpAddr = ip_str
                 .parse()
                 .map_err(|_| "invalid peer IP target".to_string())?;
+            let ip = AiConstitution::normalize_ip(ip);
             runtime
                 .inner
                 .host
@@ -136,6 +137,7 @@ fn execute_defense_action(
             let ip: IpAddr = ip_str
                 .parse()
                 .map_err(|_| "invalid peer IP target".to_string())?;
+            let ip = AiConstitution::normalize_ip(ip);
             let _ = runtime.inner.host.network_defense.release_peer_ip(ip);
             Ok(())
         }
@@ -219,6 +221,7 @@ fn execute_defense_action(
             let ip: IpAddr = ip_str
                 .parse()
                 .map_err(|_| "invalid client IP target".to_string())?;
+            let ip = AiConstitution::normalize_ip(ip);
             runtime
                 .inner
                 .host
@@ -230,6 +233,7 @@ fn execute_defense_action(
             let ip: IpAddr = ip_str
                 .parse()
                 .map_err(|_| "invalid client IP target".to_string())?;
+            let ip = AiConstitution::normalize_ip(ip);
             let _ = runtime.inner.host.rpc_shield.release_client_ip(ip);
             Ok(())
         }
@@ -1153,6 +1157,18 @@ impl AiAgentRuntime {
                         reason: err,
                     }
                 })?
+            } else if matches!(
+                proposal.action,
+                OperationalAction::QuarantinePeerIp | OperationalAction::ThrottleRpcClientIp
+            ) {
+                let ip: IpAddr = target
+                    .trim()
+                    .parse()
+                    .map_err(|_| DefenseProposalRejection {
+                        code: "invalid_target",
+                        reason: format!("invalid IP target '{target}'"),
+                    })?;
+                AiConstitution::normalize_ip(ip).to_string()
             } else {
                 target.clone()
             };
@@ -1561,11 +1577,16 @@ impl AiAgentRuntime {
             return Err("mempool_fee_tuning_disabled: enable allow_mempool_fee_tuning".to_owned());
         }
         let protected = self.inner.host.network_defense.protected_peers();
-        let parsed_ip = match ip.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed_ip = match ip {
             Some(raw) => {
-                let addr: IpAddr = raw
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("ip must not be empty".to_owned());
+                }
+                let addr: IpAddr = trimmed
                     .parse()
-                    .map_err(|_| format!("invalid client IP address: '{raw}'"))?;
+                    .map_err(|_| format!("invalid client IP address: '{trimmed}'"))?;
+                let addr = AiConstitution::normalize_ip(addr);
                 if AiConstitution::is_protected_ip(addr, &protected) {
                     return Err(format!(
                         "refused to throttle constitutionally protected IP {addr}"
@@ -1649,8 +1670,13 @@ impl AiAgentRuntime {
         }
 
         let clean_reason = crate::ai_agent::taint::redact_secrets_in_text(reason);
+        let prev_multiplier =
+            cost_multiplier.map(|_| self.inner.host.rpc_shield.rate_limit_multiplier());
+        let prev_mempool_bump =
+            mempool_min_bump_bps.map(|_| self.inner.host.mempool.mempool_anti_churn_bps());
         let mut ip_applied = false;
         let mut multiplier_applied = false;
+        let mut mempool_applied = false;
         let apply_result: Result<(Option<u32>, Option<u32>), String> = (|| {
             if let Some(addr) = parsed_ip {
                 self.inner
@@ -1674,6 +1700,7 @@ impl AiAgentRuntime {
             let applied_mempool_bump = match mempool_min_bump_bps {
                 Some(0) => {
                     self.inner.host.mempool.clear_mempool_anti_churn()?;
+                    mempool_applied = true;
                     Some(0)
                 }
                 Some(bps) => {
@@ -1682,6 +1709,7 @@ impl AiAgentRuntime {
                         .host
                         .mempool
                         .set_mempool_anti_churn(clamped, Some(32))?;
+                    mempool_applied = true;
                     Some(clamped)
                 }
                 None => None,
@@ -1693,8 +1721,24 @@ impl AiAgentRuntime {
             Ok(vals) => vals,
             Err(err) => {
                 // Roll back any partial mutations and abort all granted leases.
+                if mempool_applied {
+                    let prev_bps = prev_mempool_bump.unwrap_or(0);
+                    if prev_bps == 0 {
+                        let _ = self.inner.host.mempool.clear_mempool_anti_churn();
+                    } else {
+                        let _ = self
+                            .inner
+                            .host
+                            .mempool
+                            .set_mempool_anti_churn(prev_bps, Some(32));
+                    }
+                }
                 if multiplier_applied {
-                    let _ = self.inner.host.rpc_shield.set_rate_limit_multiplier(1);
+                    let _ = self
+                        .inner
+                        .host
+                        .rpc_shield
+                        .set_rate_limit_multiplier(prev_multiplier.unwrap_or(1));
                 }
                 if ip_applied && let Some(addr) = parsed_ip {
                     let _ = self.inner.host.rpc_shield.release_client_ip(addr);
@@ -1706,6 +1750,24 @@ impl AiAgentRuntime {
                 return Err(err);
             }
         };
+
+        if applied_multiplier.is_some_and(|m| m <= 1) || applied_mempool_bump == Some(0) {
+            let mut mgr = self.inner.defense_leases.lock();
+            let revoke_ids: Vec<String> = mgr
+                .active_leases()
+                .into_iter()
+                .filter(|l| {
+                    (applied_multiplier.is_some_and(|m| m <= 1)
+                        && l.action == OperationalAction::TightenRpcRateLimits)
+                        || (applied_mempool_bump == Some(0)
+                            && l.action == OperationalAction::EnableMempoolAntiChurn)
+                })
+                .map(|l| l.lease_id)
+                .collect();
+            for id in revoke_ids {
+                let _ = mgr.revoke_lease(&id);
+            }
+        }
 
         let lease_ids: Vec<String> = granted_leases.into_iter().map(|l| l.lease_id).collect();
         Ok(serde_json::json!({
@@ -2276,5 +2338,176 @@ mod tests {
             .await
             .expect_err("global action with target must fail");
         assert_eq!(err.code, "unexpected_target");
+    }
+
+    #[tokio::test]
+    async fn direct_throttle_validates_ip_normalizes_v6_restores_prior_and_revokes_leases() {
+        use crate::ai_agent::{
+            AdmissionVerdict, MempoolHost, QuarantineConfig, QuarantineExpiryReview,
+            QuarantineMetadata, RpcShieldHost, SenderQuarantine,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        struct TestShield {
+            multiplier: AtomicU32,
+            throttled: parking_lot::Mutex<Vec<IpAddr>>,
+        }
+        impl RpcShieldHost for TestShield {
+            fn throttle_client_ip(
+                &self,
+                ip: IpAddr,
+                _ttl_ms: u64,
+                _reason: &str,
+            ) -> Result<(), String> {
+                self.throttled.lock().push(ip);
+                Ok(())
+            }
+            fn release_client_ip(&self, ip: IpAddr) -> bool {
+                let mut guard = self.throttled.lock();
+                let before = guard.len();
+                guard.retain(|x| *x != ip);
+                guard.len() < before
+            }
+            fn set_rate_limit_multiplier(&self, multiplier: u32) -> Result<u32, String> {
+                let clamped = multiplier.clamp(1, 10);
+                self.multiplier.store(clamped, Ordering::Release);
+                Ok(clamped)
+            }
+            fn restore_rate_limit_multiplier(&self) -> Result<u32, String> {
+                self.multiplier.store(1, Ordering::Release);
+                Ok(1)
+            }
+            fn rate_limit_multiplier(&self) -> u32 {
+                self.multiplier.load(Ordering::Acquire)
+            }
+        }
+
+        struct TestMempool {
+            bump_bps: AtomicU32,
+            fail_set: AtomicBool,
+        }
+        impl MempoolHost for TestMempool {
+            fn configure(
+                &self,
+                _config: QuarantineConfig,
+                _now_unix_ms: u64,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn resolve_target(&self, _target: &str, _now_unix_ms: u64) -> Option<String> {
+                None
+            }
+            fn is_quarantined(&self, _transaction_hash: &str, _now_unix_ms: u64) -> bool {
+                false
+            }
+            fn quarantine(
+                &self,
+                _metadata: QuarantineMetadata,
+                _now_unix_ms: u64,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn release(&self, _transaction_hash: &str) -> bool {
+                false
+            }
+            fn observe_admissions(&self, _observer: Arc<dyn Fn(AdmissionVerdict) + Send + Sync>) {}
+            fn quarantine_sender(
+                &self,
+                _request: SenderQuarantine,
+                _now_unix_ms: u64,
+            ) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn take_quarantine_expiry_reviews(
+                &self,
+                _now_unix_ms: u64,
+                _limit: usize,
+            ) -> Vec<QuarantineExpiryReview> {
+                Vec::new()
+            }
+            fn set_mempool_anti_churn(
+                &self,
+                min_bump_bps: u32,
+                _max_txs_per_sender: Option<usize>,
+            ) -> Result<(), String> {
+                if self.fail_set.load(Ordering::Acquire) {
+                    return Err("mempool boom".to_owned());
+                }
+                self.bump_bps.store(min_bump_bps, Ordering::Release);
+                Ok(())
+            }
+            fn clear_mempool_anti_churn(&self) -> Result<(), String> {
+                self.bump_bps.store(0, Ordering::Release);
+                Ok(())
+            }
+            fn mempool_anti_churn_bps(&self) -> u32 {
+                self.bump_bps.load(Ordering::Acquire)
+            }
+        }
+
+        let shield = Arc::new(TestShield {
+            multiplier: AtomicU32::new(2),
+            throttled: parking_lot::Mutex::new(Vec::new()),
+        });
+        let mempool = Arc::new(TestMempool {
+            bump_bps: AtomicU32::new(0),
+            fail_set: AtomicBool::new(true),
+        });
+        let mut section = enabled_section();
+        section.observe_only = false;
+        section.allow_rpc_shield = true;
+        section.allow_mempool_fee_tuning = true;
+        let mut h = host(50, None);
+        h.rpc_shield = shield.clone();
+        h.mempool = mempool.clone();
+        let rt = runtime(&section, h);
+
+        let err = rt
+            .throttle_traffic_direct_with_mempool(Some("   "), None, None, 30_000, "blank")
+            .unwrap_err();
+        assert!(err.contains("empty"), "err={err}");
+
+        // Failure on mempool anti-churn restores prior multiplier (2), releases IP, aborts leases.
+        let err = rt
+            .throttle_traffic_direct_with_mempool(
+                Some("::ffff:203.0.113.5"),
+                Some(4),
+                Some(500),
+                30_000,
+                "rollback",
+            )
+            .unwrap_err();
+        assert!(err.contains("mempool boom"), "err={err}");
+        assert_eq!(shield.rate_limit_multiplier(), 2);
+        assert!(shield.throttled.lock().is_empty());
+        assert!(rt.active_defense_leases().is_empty());
+
+        // Succeed with mapped IPv6, multiplier 4, and mempool anti-churn 500.
+        mempool.fail_set.store(false, Ordering::Release);
+        let ok = rt
+            .throttle_traffic_direct_with_mempool(
+                Some("::ffff:203.0.113.5"),
+                Some(4),
+                Some(500),
+                30_000,
+                "engage",
+            )
+            .unwrap();
+        let v4: IpAddr = "203.0.113.5".parse().unwrap();
+        assert_eq!(ok["ip"], "203.0.113.5");
+        assert_eq!(*shield.throttled.lock(), vec![v4]);
+        assert_eq!(rt.active_defense_leases().len(), 3);
+
+        // Relaxing multiplier to 1 and clearing anti-churn to 0 revokes those leases.
+        rt.throttle_traffic_direct_with_mempool(None, Some(1), Some(0), 30_000, "relax")
+            .unwrap();
+        let active = rt.active_defense_leases();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].action, OperationalAction::ThrottleRpcClientIp);
+        assert_eq!(active[0].target.as_deref(), Some("203.0.113.5"));
+
+        assert_eq!(rt.revoke_all_defense_leases(), 1);
+        assert!(shield.throttled.lock().is_empty());
     }
 }

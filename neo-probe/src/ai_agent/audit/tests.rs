@@ -349,4 +349,33 @@ async fn rejects_rotation_checkpoint_input_and_detects_payload() {
     cp.action = None;
     cp.outcome_code = "spoofed".to_owned();
     assert!(cp.carries_payload());
+
+    let mut seq0 = AuditEvent::rotation_checkpoint(0, GENESIS_HASH).unwrap();
+    seq0.set_hash(seq0.compute_hash().unwrap());
+    assert_eq!(
+        verify_audit_chain(std::slice::from_ref(&seq0)),
+        Err(AuditError::BrokenChain(0))
+    );
+    assert_eq!(
+        verify_audit_tail_chain(std::slice::from_ref(&seq0)),
+        Err(AuditError::BrokenChain(0))
+    );
+
+    let mut ev0 = AuditEvent::from_input(input(0), 0, GENESIS_HASH.to_owned()).unwrap();
+    ev0.set_hash(ev0.compute_hash().unwrap());
+    let mut bad_cp = AuditEvent::rotation_checkpoint(1, &ev0.event_hash).unwrap();
+    bad_cp.observed_height = 7;
+    bad_cp.set_hash(bad_cp.compute_hash().unwrap());
+    assert_eq!(
+        verify_audit_chain(&[ev0.clone(), bad_cp.clone()]),
+        Err(AuditError::BrokenChain(1))
+    );
+    assert_eq!(
+        verify_audit_tail_chain(&[ev0, bad_cp.clone()]),
+        Err(AuditError::BrokenChain(1))
+    );
+    assert_eq!(
+        verify_audit_tail_chain(std::slice::from_ref(&bad_cp)),
+        Err(AuditError::BrokenChain(1))
+    );
 }

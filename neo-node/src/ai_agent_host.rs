@@ -144,6 +144,7 @@ impl RpcShieldHost for RpcShieldBinding {
     }
 
     fn throttle_client_ip(&self, ip: IpAddr, ttl_ms: u64, _reason: &str) -> Result<(), String> {
+        let ip = AiConstitution::normalize_ip(ip);
         let protected = self.protected_peers.lock();
         if AiConstitution::is_protected_ip(ip, &protected) {
             return Err(format!(
@@ -163,6 +164,7 @@ impl RpcShieldHost for RpcShieldBinding {
     }
 
     fn release_client_ip(&self, ip: IpAddr) -> bool {
+        let ip = AiConstitution::normalize_ip(ip);
         self.server()
             .and_then(|s| s.read().rate_limiter())
             .is_some_and(|rl| rl.release_ip(&ip))
@@ -186,6 +188,12 @@ impl RpcShieldHost for RpcShieldBinding {
             return Err("RPC rate limiter is disabled".to_owned());
         };
         Ok(limiter.set_cost_multiplier(1))
+    }
+
+    fn rate_limit_multiplier(&self) -> u32 {
+        self.server()
+            .and_then(|s| s.read().rate_limiter())
+            .map_or(1, |rl| rl.cost_multiplier())
     }
 }
 
@@ -439,6 +447,7 @@ impl NetworkDefenseHost for SystemAiAgentHost {
     }
 
     fn quarantine_peer_ip(&self, ip: IpAddr, ttl_ms: u64, reason: &str) -> Result<(), String> {
+        let ip = AiConstitution::normalize_ip(ip);
         if AiConstitution::is_protected_ip(ip, &self.protected_peers) {
             return Err(format!("refused to ban constitutionally protected IP {ip}"));
         }
@@ -460,6 +469,7 @@ impl NetworkDefenseHost for SystemAiAgentHost {
     }
 
     fn release_peer_ip(&self, ip: IpAddr) -> bool {
+        let ip = AiConstitution::normalize_ip(ip);
         self.system
             .context()
             .local_node_service()
@@ -955,6 +965,10 @@ impl MempoolHost for SystemAiAgentHost {
     fn clear_mempool_anti_churn(&self) -> Result<(), String> {
         self.system.mempool().lock().clear_ai_anti_churn_policy();
         Ok(())
+    }
+
+    fn mempool_anti_churn_bps(&self) -> u32 {
+        self.system.mempool().lock().ai_anti_churn_bump_bps()
     }
 
     fn fee_escalation_telemetry(&self) -> (u64, u64, u32, Vec<String>) {

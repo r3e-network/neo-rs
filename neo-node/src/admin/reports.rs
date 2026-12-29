@@ -767,6 +767,17 @@ pub(super) fn read_audit_tail(path: &str) -> JsonValue {
         }
         if let Some(err) = parse_err {
             (json!(false), JsonValue::Null, json!(err))
+        } else if let Some(pos) = parsed.iter().enumerate().skip(1).find_map(|(i, ev)| {
+            (ev.kind == neo_probe::ai_agent::AuditEventKind::RotationCheckpoint).then_some(i)
+        }) {
+            (
+                json!(false),
+                JsonValue::Null,
+                json!(format!(
+                    "unexpected mid-file rotation checkpoint at entry {}",
+                    pos + 1
+                )),
+            )
         } else {
             let starts_with_checkpoint = parsed.first().is_some_and(|ev| {
                 ev.kind == neo_probe::ai_agent::AuditEventKind::RotationCheckpoint
@@ -888,5 +899,53 @@ mod tests {
                 .expect("tail must succeed across split UTF-8");
         assert!(truncated);
         assert_eq!(lines, vec!["second line", "third line"]);
+    }
+
+    #[cfg(feature = "ai-diagnostics")]
+    #[tokio::test]
+    async fn read_audit_tail_rejects_mid_file_rotation_checkpoint() {
+        use neo_probe::ai_agent::{
+            AuditEventKind, AuditInput, AuditLog, FileAuditLog, FileAuditLogOptions,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let log = FileAuditLog::open_with_options(
+            &path,
+            FileAuditLogOptions {
+                rotate_max_bytes: 1024 * 1024,
+                rotate_max_events: 1,
+                generations: 2,
+                memory_window: 10,
+            },
+        )
+        .expect("open audit");
+        for ts in [1u64, 2] {
+            log.append(AuditInput {
+                timestamp_unix_ms: ts,
+                kind: AuditEventKind::DetectionCompleted,
+                observed_height: 10 + ts as u32,
+                evidence_refs: Vec::new(),
+                evidence_hashes: Vec::new(),
+                action: None,
+                target_hash: None,
+                rule_version: Some("v1".to_owned()),
+                outcome_code: "ok".to_owned(),
+            })
+            .await
+            .expect("append event");
+        }
+        let archive = std::fs::read_to_string(dir.path().join("audit.jsonl.1"))
+            .expect("read rotated generation");
+        let active = std::fs::read_to_string(&path).expect("read active generation");
+        let combined_path = dir.path().join("combined.jsonl");
+        std::fs::write(&combined_path, format!("{archive}{active}")).expect("write combined");
+        let report = read_audit_tail(combined_path.to_str().expect("utf8 path"));
+        assert_eq!(report["chain_valid"], json!(false));
+        assert!(
+            report["chain_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("mid-file rotation checkpoint")),
+            "unexpected report: {report}"
+        );
     }
 }

@@ -1123,3 +1123,50 @@ async fn temporary_state_root_handler_disable_propagates_to_clones() {
 
     system.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dbft_recovery_writer_lock_blocks_alias_and_external_writer() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let ledger_dir = root.path().join("ledger");
+    let recovery_dir = root.path().join("recovery");
+    let settings = validator_settings(&[1; 32]);
+    let provider = Arc::new(NodeWalletProvider::new());
+    provider.set_wallet(Some(wallet(&settings, &[1; 32])));
+    let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let writers = crate::startup::writers::StorageWriters::default();
+    writers.acquire(&ledger_dir, "ledger").expect("lock ledger");
+    system
+        .add_service::<crate::startup::writers::StorageWriters, _>(writers)
+        .expect("add writers");
+
+    let mut aliased = dbft_settings(&root, 42).expect("dbft");
+    aliased.recovery_logs = ledger_dir.display().to_string();
+    let err =
+        maybe_enable_dbft_consensus(&Some(aliased), &settings, &system, Some(&provider), None)
+            .expect_err("aliased recovery path must be rejected");
+    assert!(err.to_string().contains("already in use"), "{err:#}");
+
+    let mut owned = dbft_settings(&root, 42).expect("dbft");
+    owned.recovery_logs = recovery_dir.display().to_string();
+    maybe_enable_dbft_consensus(&Some(owned), &settings, &system, Some(&provider), None)
+        .expect("separate recovery dir acquires lock");
+
+    let held = system
+        .get_service::<crate::startup::writers::StorageWriters>()
+        .expect("get writers")
+        .expect("writers present");
+    held.ensure_acquired(&recovery_dir, "dBFT recovery")
+        .expect("owning feature may reopen");
+    assert!(
+        held.ensure_acquired(&ledger_dir, "dBFT recovery").is_err(),
+        "different owner must not bypass ledger lock"
+    );
+
+    let external = crate::startup::writers::StorageWriters::default();
+    assert!(
+        external.acquire(&recovery_dir, "restore").is_err(),
+        "external writer must be blocked while recovery lock is held"
+    );
+
+    system.shutdown().await.expect("shutdown");
+}

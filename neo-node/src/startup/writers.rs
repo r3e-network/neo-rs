@@ -6,19 +6,20 @@ use anyhow::{Context, Result, ensure};
 use neo_primitives::durable_fs::ExclusiveFileLock;
 use parking_lot::Mutex;
 use std::fs::{self, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const LOCK_NAME: &str = ".neo-rs-writer.lock";
 
 #[derive(Default)]
-pub(super) struct StorageWriters {
-    files: Mutex<Vec<ExclusiveFileLock>>,
+pub(crate) struct StorageWriters {
+    files: Mutex<Vec<(PathBuf, String, ExclusiveFileLock)>>,
 }
 
 impl StorageWriters {
-    pub(super) fn acquire(&self, path: &Path, feature: &str) -> Result<()> {
+    pub(crate) fn acquire(&self, path: &Path, feature: &str) -> Result<()> {
         fs::create_dir_all(path)
             .with_context(|| format!("failed to create {feature} directory {}", path.display()))?;
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let lock = path.join(LOCK_NAME);
         // Never truncate or unlink a lock file. Other processes might have
         // the old inode open. The OS releases the lock even on abrupt exit.
@@ -45,8 +46,23 @@ impl StorageWriters {
                 });
             }
         };
-        self.files.lock().push(guard);
+        self.files
+            .lock()
+            .push((canonical, feature.to_owned(), guard));
         Ok(())
+    }
+
+    pub(crate) fn ensure_acquired(&self, path: &Path, feature: &str) -> Result<()> {
+        if let Ok(canonical) = fs::canonicalize(path)
+            && self
+                .files
+                .lock()
+                .iter()
+                .any(|(held, held_feature, _)| held == &canonical && held_feature == feature)
+        {
+            return Ok(());
+        }
+        self.acquire(path, feature)
     }
 }
 

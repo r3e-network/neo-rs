@@ -99,6 +99,9 @@ fn open_backup_recovery_store(
     if !metadata.is_file() || metadata.len() == 0 {
         bail!("invalid dBFT recovery mdbx.dat");
     }
+    if let Some(writers) = system.get_service::<crate::startup::writers::StorageWriters>()? {
+        writers.acquire(dir, "dBFT recovery")?;
+    }
     let store = system.store_provider().get_store(path)?;
     if !store.supports_durable_writes() {
         bail!("dBFT recovery requires a durable store");

@@ -16,7 +16,7 @@ mod run;
 pub(crate) mod services;
 mod signal;
 pub(crate) mod tasks;
-mod writers;
+pub(crate) mod writers;
 pub(crate) use writers::LOCK_NAME as STORE_WRITER_LOCK;
 
 // The admin console (outside this module) needs the task registry and the

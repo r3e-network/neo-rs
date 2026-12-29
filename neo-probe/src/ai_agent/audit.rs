@@ -462,6 +462,11 @@ pub fn verify_audit_chain(events: &[AuditEvent]) -> Result<(), AuditError> {
         if event.sequence != expected_sequence as u64 || event.previous_hash != previous_hash {
             return Err(AuditError::BrokenChain(event.sequence));
         }
+        if event.kind == AuditEventKind::RotationCheckpoint
+            && (event.sequence == 0 || event.carries_payload())
+        {
+            return Err(AuditError::BrokenChain(event.sequence));
+        }
         if event.compute_hash()? != event.event_hash {
             return Err(AuditError::BrokenChain(event.sequence));
         }
@@ -481,7 +486,7 @@ pub fn verify_audit_tail_chain(events: &[AuditEvent]) -> Result<(), AuditError> 
         return Err(AuditError::UnsupportedVersion(first.schema_version));
     }
     if first.kind == AuditEventKind::RotationCheckpoint
-        && (first.sequence == 0 || !valid_hash(&first.previous_hash))
+        && (first.sequence == 0 || !valid_hash(&first.previous_hash) || first.carries_payload())
     {
         return Err(AuditError::BrokenChain(first.sequence));
     }
@@ -495,6 +500,9 @@ pub fn verify_audit_tail_chain(events: &[AuditEvent]) -> Result<(), AuditError> 
             return Err(AuditError::UnsupportedVersion(event.schema_version));
         }
         if event.sequence != expected_sequence || event.previous_hash != previous_hash {
+            return Err(AuditError::BrokenChain(event.sequence));
+        }
+        if event.kind == AuditEventKind::RotationCheckpoint && event.carries_payload() {
             return Err(AuditError::BrokenChain(event.sequence));
         }
         if event.compute_hash()? != event.event_hash {

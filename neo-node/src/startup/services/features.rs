@@ -112,6 +112,12 @@ pub(crate) fn maybe_enable_dbft_consensus(
     }
 
     let signer = build_consensus_signer(system, settings, signer_runtime, wallet_provider)?;
+    let recovery_path = Path::new(settings.recovery_logs.trim());
+    if !recovery_path.is_file()
+        && let Some(writers) = system.get_service::<crate::startup::writers::StorageWriters>()?
+    {
+        writers.acquire(recovery_path, "dBFT recovery")?;
+    }
     let controller = Arc::new(DbftConsensusController::new_with_signer(
         system.clone(),
         settings.clone(),

@@ -33,6 +33,16 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 /// Result of a rate limit check
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitCheckResult {
@@ -362,6 +372,7 @@ impl GovernorRateLimiter {
     /// `RateLimitCheckResult::Blocked` if rate limited.
     #[must_use]
     pub fn check_with_tier(&self, ip: IpAddr, tier: RateLimitTier) -> RateLimitCheckResult {
+        let ip = normalize_ip(ip);
         // Explicit per-IP throttle applies immediately even before quota lookup.
         if self.is_ip_throttled(&ip) {
             self.record_blocked_hit(ip);
@@ -432,6 +443,7 @@ impl GovernorRateLimiter {
     /// Temporarily throttles all HTTP/RPC requests from `ip` for `ttl_ms`
     /// (clamped to `5s..=15m`).
     pub fn throttle_ip(&self, ip: IpAddr, ttl_ms: u64) -> u64 {
+        let ip = normalize_ip(ip);
         let now = now_unix_ms();
         let clamped_ttl = ttl_ms.clamp(MIN_THROTTLE_TTL_MS, MAX_THROTTLE_TTL_MS);
         let expires_at = now.saturating_add(clamped_ttl);
@@ -470,7 +482,8 @@ impl GovernorRateLimiter {
 
     /// Releases an explicit throttle on `ip`, returning `true` if one was active.
     pub fn release_ip(&self, ip: &IpAddr) -> bool {
-        if self.throttled_ips.remove(ip).is_some() {
+        let ip = normalize_ip(*ip);
+        if self.throttled_ips.remove(&ip).is_some() {
             self.throttled_ip_count.fetch_sub(1, Ordering::Release);
             true
         } else {
@@ -484,7 +497,8 @@ impl GovernorRateLimiter {
         if self.throttled_ip_count.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let Some(entry) = self.throttled_ips.get(ip) else {
+        let ip = normalize_ip(*ip);
+        let Some(entry) = self.throttled_ips.get(&ip) else {
             return false;
         };
         let expires_at = *entry.value();
@@ -495,7 +509,7 @@ impl GovernorRateLimiter {
         } else {
             if self
                 .throttled_ips
-                .remove_if(ip, |_, exp| *exp <= now)
+                .remove_if(&ip, |_, exp| *exp <= now)
                 .is_some()
             {
                 self.throttled_ip_count.fetch_sub(1, Ordering::Release);
@@ -528,6 +542,7 @@ impl GovernorRateLimiter {
 
     /// Records a blocked request hit for `ip` in the rolling 30-second strike window.
     pub fn record_blocked_hit(&self, ip: IpAddr) {
+        let ip = normalize_ip(ip);
         let now = now_unix_ms();
         self.blocked_total.fetch_add(1, Ordering::Relaxed);
         if !self.ip_blocked_strikes.contains_key(&ip)

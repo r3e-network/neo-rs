@@ -16,6 +16,26 @@ fn test_rate_limiter_allows_requests_within_limit() {
 }
 
 #[test]
+fn ipv4_mapped_ipv6_shares_throttle_and_quota_with_ipv4() {
+    let limiter = GovernorRateLimiter::new(RateLimitConfig {
+        max_rps: 1,
+        burst: 1,
+    });
+    let v4: IpAddr = "203.0.113.5".parse().unwrap();
+    let v4_mapped: IpAddr = "::ffff:203.0.113.5".parse().unwrap();
+
+    limiter.throttle_ip(v4_mapped, 30_000);
+    assert!(limiter.is_ip_throttled(&v4));
+    assert!(limiter.is_ip_throttled(&v4_mapped));
+    assert!(limiter.check(v4).is_blocked());
+    assert!(limiter.release_ip(&v4));
+    assert!(!limiter.is_ip_throttled(&v4_mapped));
+
+    assert!(limiter.check(v4_mapped).is_allowed());
+    assert!(limiter.check(v4).is_blocked());
+}
+
+#[test]
 fn test_rate_limiter_blocks_after_burst() {
     // Use a very low rate to ensure blocking happens quickly
     let config = RateLimitConfig {

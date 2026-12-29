@@ -213,6 +213,22 @@ pub(super) fn open_recovery_store(
     if path.is_empty() {
         return None;
     }
+    let dir = std::path::Path::new(path);
+    if !dir.is_file() {
+        match system.get_service::<crate::startup::writers::StorageWriters>() {
+            Ok(Some(writers)) => {
+                if let Err(err) = writers.ensure_acquired(dir, "dBFT recovery") {
+                    warn!(target: "neo", %err, "failed to lock consensus recovery store");
+                    return None;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(target: "neo", %err, "failed to inspect writer locks for consensus recovery store");
+                return None;
+            }
+        }
+    }
     match system.store_provider().get_store(path) {
         Ok(store) if store.supports_durable_writes() => Some(store),
         Ok(_) => {
