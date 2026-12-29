@@ -31,17 +31,17 @@ impl ProbeAdmissionState {
         if self.admitted_at.len() >= PROBE_GLOBAL_RATE_LIMIT {
             return Err(ProbeAdmissionError::GlobalRateLimited);
         }
-        let transaction_hash = &job.transaction.transaction_hash;
+        let transaction_hash = job.transaction.transaction_hash.to_ascii_lowercase();
         if self
             .transaction_last_admitted
-            .get(transaction_hash)
+            .get(&transaction_hash)
             .is_some_and(|last| now_unix_ms.saturating_sub(*last) < PROBE_TRANSACTION_COOLDOWN_MS)
         {
             return Err(ProbeAdmissionError::TransactionCooldown);
         }
         self.admitted_at.push_back(now_unix_ms);
         self.transaction_last_admitted
-            .insert(transaction_hash.clone(), now_unix_ms);
+            .insert(transaction_hash, now_unix_ms);
         self.transaction_last_admitted.retain(|_, admitted| {
             now_unix_ms.saturating_sub(*admitted) < PROBE_TRANSACTION_COOLDOWN_MS
         });

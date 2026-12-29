@@ -76,7 +76,7 @@ pub(in crate::sync::ncsp) fn collect_compact_ledger(
 }
 
 pub(in crate::sync::ncsp) fn stub_height(bytes: &[u8]) -> Result<u32> {
-    if bytes.first().copied() == Some(0x02) && bytes.len() >= 5 {
+    if bytes.first().copied() == Some(0x02) && bytes.len() == 5 {
         return Ok(u32::from_le_bytes(bytes[1..5].try_into().unwrap()));
     }
     if bytes.first().copied() == Some(0x41) && bytes.get(1).copied() == Some(1) {
@@ -88,13 +88,29 @@ pub(in crate::sync::ncsp) fn stub_height(bytes: &[u8]) -> Result<u32> {
         let len = *bytes
             .get(pos)
             .ok_or_else(|| anyhow::anyhow!("truncated conflict stub"))? as usize;
+        if len > 32 {
+            bail!("conflict stub integer exceeds 32 bytes");
+        }
         pos += 1;
-        let raw = bytes
-            .get(pos..pos + len)
-            .ok_or_else(|| anyhow::anyhow!("truncated conflict stub integer"))?;
+        if pos.checked_add(len) != Some(bytes.len()) {
+            bail!("malformed or trailing conflict stub bytes");
+        }
+        let raw = &bytes[pos..];
+        if raw.is_empty() {
+            return Ok(0);
+        }
+        if (raw[len - 1] & 0x80) != 0 {
+            bail!("negative conflict stub block index");
+        }
+        let mut sig = len;
+        while sig > 0 && raw[sig - 1] == 0 {
+            sig -= 1;
+        }
+        if sig > 4 {
+            bail!("conflict stub block index exceeds u32::MAX");
+        }
         let mut buf = [0u8; 4];
-        let copy = raw.len().min(4);
-        buf[..copy].copy_from_slice(&raw[..copy]);
+        buf[..sig].copy_from_slice(&raw[..sig]);
         return Ok(u32::from_le_bytes(buf));
     }
     bail!("unrecognized conflict stub encoding")
@@ -220,5 +236,18 @@ mod tests {
         }
         let (history, stubs) = collect_compact_ledger(original.as_ref(), 2).unwrap();
         assert!(history.is_empty() && stubs.is_empty());
+    }
+
+    #[test]
+    fn stub_height_rejects_trailing_negative_and_overflow() {
+        assert_eq!(stub_height(&conflict_stub_bytes(7)).unwrap(), 7);
+        assert_eq!(stub_height(&[0x02, 7, 0, 0, 0]).unwrap(), 7);
+        assert!(stub_height(&[0x02, 7, 0, 0, 0, 0xaa]).is_err());
+        assert!(stub_height(&[0x41, 1, 0x21, 1, 1, 0xaa]).is_err());
+        assert!(stub_height(&[0x41, 1, 0x21, 1, 0xff]).is_err());
+        assert!(stub_height(&[0x41, 1, 0x21, 5, 1, 0, 0, 0, 1]).is_err());
+        let mut over32 = vec![0x41, 1, 0x21, 33];
+        over32.extend(std::iter::repeat_n(0, 33));
+        assert!(stub_height(&over32).is_err());
     }
 }

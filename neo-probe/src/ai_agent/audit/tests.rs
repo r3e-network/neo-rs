@@ -405,7 +405,7 @@ fn verify_audit_tail_chain_validates_first_anchor_and_max_seq() {
         Err(AuditError::BrokenChain(0))
     );
 
-    for bad_prev in ["bad".to_owned(), GENESIS_HASH.to_owned()] {
+    for bad_prev in ["bad".to_owned(), GENESIS_HASH.to_owned(), "A".repeat(64)] {
         let mut ev = AuditEvent::from_input(input(1), 1, bad_prev).unwrap();
         ev.set_hash(ev.compute_hash().unwrap());
         assert_eq!(

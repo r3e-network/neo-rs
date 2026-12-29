@@ -408,6 +408,17 @@ fn preflight_validate_before_wipe(
         }
     }
 
+    for stub in &payload.stubs {
+        if stub.height == 0 || stub.height > manifest.cutoff_height {
+            bail!(
+                "NCSP v3 conflict stub {} has invalid height {} (cutoff {})",
+                stub.hash,
+                stub.height,
+                manifest.cutoff_height
+            );
+        }
+    }
+
     let ledger = LedgerContract::new();
     ledger
         .set_current_block_state(

@@ -160,6 +160,13 @@ impl Audit {
                                         "missing transaction body within indexed NCSP history"
                                     );
                                 }
+                            } else {
+                                ensure!(
+                                    crate::sync::ncsp::state_snapshot::ledger_records::stub_height(
+                                        value
+                                    )? <= tip,
+                                    "future NCSP conflict stub"
+                                );
                             }
                         } else {
                             ensure!(
@@ -493,5 +500,18 @@ mod tests {
                 .check_primary(&history(101), &temporary_key(1, 0), &stamp)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn future_32_byte_conflict_stub_is_rejected() {
+        let mut audit = Audit::default();
+        let h = history(6);
+        let mut key = (-4i32).to_le_bytes().to_vec();
+        key.push(PREFIX_TRANSACTION);
+        key.extend_from_slice(&[0x55; 32]);
+        let future_stub = [0x41, 1, 0x21, 1, 10];
+        assert!(audit.check_primary(&h, &key, &future_stub).is_err());
+        let ok_stub = [0x41, 1, 0x21, 1, 6];
+        audit.check_primary(&h, &key, &ok_stub).unwrap();
     }
 }

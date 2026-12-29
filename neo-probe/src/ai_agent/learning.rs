@@ -331,18 +331,16 @@ impl EpisodicMemoryLedger {
                 if let Some(record) = &entry.record {
                     let expected = hash_episode_record(record)?;
                     let valid_prev_hash = valid_hash(&record.previous_hash);
-                    if expected != record.episode_hash || record.sequence > entry.sequence {
+                    if expected != record.episode_hash
+                        || (pruned && !seen_first_record && record.sequence >= entry.sequence)
+                        || (!pruned && record.sequence > entry.sequence)
+                    {
                         return Err(EpisodicError::BrokenJournal(entry.sequence));
                     }
                     if pruned && !seen_first_record {
                         // Oldest retained generation starts after a RotationCheckpoint:
-                        // validate link format and re-anchor on this verified record.
-                        let valid_anchor = if record.sequence == 0 {
-                            record.previous_hash == GENESIS_HASH
-                        } else {
-                            valid_prev_hash
-                        };
-                        if !valid_anchor {
+                        // inner sequence must be >= 1 and strictly less than outer entry sequence.
+                        if record.sequence == 0 || !valid_prev_hash {
                             return Err(EpisodicError::BrokenJournal(entry.sequence));
                         }
                         total_episodes = record
@@ -376,6 +374,9 @@ impl EpisodicMemoryLedger {
                 Ok(())
             },
         )?;
+        if journal.next_sequence() > 0 && !seen_first_record {
+            return Err(EpisodicError::BrokenJournal(journal.next_sequence()));
+        }
         Ok(Self {
             journal: Some(journal),
             window,
@@ -952,19 +953,20 @@ mod tests {
             Err(EpisodicError::BrokenJournal(0))
         ));
 
-        // Pruned anchor with zero/invalid prev hash, seq=0 non-genesis, or u64::MAX sequence.
+        // Pruned anchor with zero/invalid/uppercase prev hash, seq=0, u64::MAX, or seq == entry.sequence.
         for (rec_seq, prev_hash) in [
             (1u64, GENESIS_HASH.to_owned()),
             (1u64, "bad".to_owned()),
+            (1u64, "A".repeat(64)),
             (u64::MAX, "a".repeat(64)),
-            (0u64, "a".repeat(64)),
+            (0u64, GENESIS_HASH.to_owned()),
+            (2u64, "a".repeat(64)),
         ] {
             let p = dir.path().join(format!(
                 "pruned_{rec_seq}_{}.jsonl",
                 prev_hash.chars().next().unwrap()
             ));
-            let cp = EpisodeJournalEntry::rotation_checkpoint(1, &"c".repeat(64)).unwrap();
-            let mut cp = cp;
+            let mut cp = EpisodeJournalEntry::rotation_checkpoint(1, &"c".repeat(64)).unwrap();
             cp.entry_hash = cp.compute_hash().unwrap();
             let mut r = rec.clone();
             r.sequence = rec_seq;
@@ -993,6 +995,17 @@ mod tests {
                 "expected failure for seq={rec_seq}"
             );
         }
+
+        // Checkpoint-only pruned journal must fail closed instead of resetting to genesis.
+        let cp_only = dir.path().join("cp_only.jsonl");
+        let mut cp = EpisodeJournalEntry::rotation_checkpoint(5, &"c".repeat(64)).unwrap();
+        cp.entry_hash = cp.compute_hash().unwrap();
+        std::fs::write(
+            &cp_only,
+            format!("{}\n", serde_json::to_string(&cp).unwrap()),
+        )
+        .unwrap();
+        assert!(EpisodicMemoryLedger::open(&cp_only).is_err());
 
         // append_outcome rejects u64::MAX before mutating ledger.
         let mut ledger = EpisodicMemoryLedger::in_memory();

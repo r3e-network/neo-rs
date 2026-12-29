@@ -94,7 +94,11 @@ pub(crate) fn hash_json_value<E: StoreFileError>(value: &impl Serialize) -> Resu
 /// peers or callers; the all-zero digest is reserved for "unset" and must never
 /// be accepted as a real one.
 pub fn valid_hash(hash: &str) -> bool {
-    hash.len() == 64 && hash != "00".repeat(32) && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    hash.len() == 64
+        && hash != "00".repeat(32)
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]
@@ -115,5 +119,12 @@ mod tests {
             found,
             vec![generation_path(&base, 2), generation_path(&base, 10)]
         );
+    }
+
+    #[test]
+    fn valid_hash_requires_lowercase_hex() {
+        assert!(valid_hash(&"a".repeat(64)));
+        assert!(!valid_hash(&"A".repeat(64)));
+        assert!(!valid_hash(&"0".repeat(64)));
     }
 }

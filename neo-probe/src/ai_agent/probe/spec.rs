@@ -72,7 +72,7 @@ impl ProbeTransaction {
         if self.transaction_bytes.is_empty()
             || self.transaction_bytes.len() > MAX_PROBE_TRANSACTION_BYTES
             || !valid_hash(&self.transaction_hash)
-            || hex_sha256(&self.transaction_bytes) != self.transaction_hash.to_ascii_lowercase()
+            || hex_sha256(&self.transaction_bytes) != self.transaction_hash
         {
             return Err(ProbeContractError::InvalidTransaction);
         }
