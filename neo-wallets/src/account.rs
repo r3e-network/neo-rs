@@ -358,21 +358,23 @@ impl StandardWalletAccount {
         };
         let version = self.protocol_settings.address_version;
         match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
-            Ok(key_pair) => {
-                let valid = match self.contract.as_ref() {
-                    None => key_pair.get_script_hash() == self.script_hash,
-                    Some(contract)
-                        if ContractHelper::is_signature_contract(&contract.script)
-                            || ContractHelper::parse_multi_sig_contract(&contract.script)
-                                .is_some() =>
-                    {
-                        self.key_matches_account(&key_pair)
-                    }
-                    Some(contract) => contract.script_hash() == self.script_hash,
-                };
-                if valid { Ok(Some(key_pair)) } else { Ok(None) }
+            Ok(key_pair) if self.key_valid_for_account(&key_pair) => Ok(Some(key_pair)),
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
+
+    /// Returns whether `key_pair` may unlock this account, allowing custom
+    /// verification contracts bound to `self.script_hash` (matching C# NEP-6).
+    fn key_valid_for_account(&self, key_pair: &KeyPair) -> bool {
+        match self.contract.as_ref() {
+            None => key_pair.get_script_hash() == self.script_hash,
+            Some(contract)
+                if ContractHelper::is_signature_contract(&contract.script)
+                    || ContractHelper::parse_multi_sig_contract(&contract.script).is_some() =>
+            {
+                self.key_matches_account(key_pair)
             }
-            Err(_) => Ok(None),
+            Some(contract) => contract.script_hash() == self.script_hash,
         }
     }
 
@@ -492,7 +494,7 @@ impl WalletAccount for StandardWalletAccount {
         let version = self.protocol_settings.address_version;
         let params = self.scrypt_parameters();
         match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
-            Ok(key_pair) if self.key_matches_account(&key_pair) => {
+            Ok(key_pair) if self.key_valid_for_account(&key_pair) => {
                 let mut secret = self.secrets.write();
                 if secret.revoked {
                     return Ok(false);

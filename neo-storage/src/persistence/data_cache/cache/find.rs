@@ -317,6 +317,15 @@ impl PersistenceDataCache {
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
 
         if self.has_backing_find() || self.commit_parent.is_some() {
+            // Load raw masks before dictionary flags (reversing commit_writable's Release order).
+            let raw_may_match = key_prefix
+                .is_none_or(|prefix| prefix.is_short_raw() || prefix.id == i32::MIN)
+                && (self
+                    .shared
+                    .singleton_raw_prefix_mask
+                    .load(Ordering::Acquire)
+                    | self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire))
+                    != 0;
             let skip_dictionary_scan = !self.shared.dictionary_non_empty.load(Ordering::Acquire)
                 || key_prefix
                     .and_then(|prefix| Self::native_contract_bit(prefix.id))
@@ -326,14 +335,6 @@ impl PersistenceDataCache {
                                 & u64::from(bit)
                                 == 0
                     });
-            let raw_may_match = key_prefix
-                .is_none_or(|prefix| prefix.is_short_raw() || prefix.id == i32::MIN)
-                && (self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire)
-                    | self
-                        .shared
-                        .singleton_raw_prefix_mask
-                        .load(Ordering::Acquire))
-                    != 0;
             let overlays = if skip_dictionary_scan && !raw_may_match {
                 Vec::new()
             } else {
@@ -498,14 +499,15 @@ impl PersistenceDataCache {
         let mut seq = 0u64;
         for layer in layers {
             layer.refresh_if_store_changed();
-            let layer_has_dict = layer.shared.dictionary_non_empty.load(Ordering::Acquire);
+            // Load raw masks before dictionary_non_empty (reversing commit_writable's Release order).
             let layer_has_raw = raw_arenas_may_match
-                && ((layer.shared.bulk_raw_prefix_mask.load(Ordering::Acquire)
-                    | layer
-                        .shared
-                        .singleton_raw_prefix_mask
-                        .load(Ordering::Acquire))
+                && ((layer
+                    .shared
+                    .singleton_raw_prefix_mask
+                    .load(Ordering::Acquire)
+                    | layer.shared.bulk_raw_prefix_mask.load(Ordering::Acquire))
                     != 0);
+            let layer_has_dict = layer.shared.dictionary_non_empty.load(Ordering::Acquire);
             if !layer_has_dict && !layer_has_raw {
                 continue;
             }
@@ -513,9 +515,9 @@ impl PersistenceDataCache {
             // Only `self` exposes live mutable cells; ancestors take shared read locks
             // (preventing root-cache write contention under Block-STM) and return owned clones.
             let is_self = std::ptr::eq(layer, self);
-            let layer_mirrors = layer.shared.overlay_mirrors_mask.load(Ordering::Acquire);
             if is_self {
                 let mut state = layer.shared.inner.write();
+                let layer_mirrors = layer.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
                 let InnerState {
                     dictionary,
                     live_cells,
@@ -526,7 +528,7 @@ impl PersistenceDataCache {
                 } = &mut *state;
                 // Match commit-side precedence (`commit.rs` / `construct.rs`):
                 // `dictionary` < `bulk_raw_writes` < `owned_raw_writes` < `singleton_raw_writes`.
-                if layer_has_dict {
+                if !dictionary.is_empty() {
                     for (key, trackable) in dictionary.iter() {
                         if !matches_filters(key) {
                             continue;
@@ -557,7 +559,7 @@ impl PersistenceDataCache {
                         }
                     }
                 }
-                if layer_has_raw {
+                if raw_arenas_may_match {
                     for (raw_k, raw_v) in bulk_raw_writes.iter() {
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
@@ -594,7 +596,8 @@ impl PersistenceDataCache {
                 }
             } else {
                 let state = layer.shared.inner.read();
-                if layer_has_dict {
+                let layer_mirrors = layer.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
+                if !state.dictionary.is_empty() {
                     for (key, trackable) in &state.dictionary {
                         if !matches_filters(key) {
                             continue;
@@ -621,7 +624,7 @@ impl PersistenceDataCache {
                         }
                     }
                 }
-                if layer_has_raw {
+                if raw_arenas_may_match {
                     for (raw_k, raw_v) in state.bulk_raw_writes.iter() {
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {

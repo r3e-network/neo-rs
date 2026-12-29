@@ -389,8 +389,11 @@ impl Nep6Wallet {
                 account.parameter_names = existing.parameter_names.clone();
                 account.deployed = existing.deployed;
             } else if existing.inner.contract().is_some() {
-                if account.parameter_names.is_none() {
-                    account.parameter_names = existing.parameter_names.clone();
+                if let (Some(existing_names), Some(contract)) =
+                    (existing.parameter_names.as_ref(), account.inner.contract())
+                    && existing_names.len() == contract.parameter_list.len()
+                {
+                    account.parameter_names = Some(existing_names.clone());
                 }
                 account.deployed = account.deployed || existing.deployed;
             }

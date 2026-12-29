@@ -2531,3 +2531,106 @@ fn concurrent_reader_sees_child_raw_key_across_commit() {
         r.join().unwrap();
     }
 }
+
+#[test]
+fn concurrent_find_and_overlay_snapshot_survive_commit_and_merge() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{SeekDirection, StoreCache};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Arc::new(MemoryStore::new());
+    let root = StoreCache::new_from_snapshot(store.snapshot());
+    let parent = root.data_cache_arc();
+    let child = Arc::new(parent.clone_cache_from_arc());
+    let k = StorageKey::create(i32::MIN, 0x07);
+    let raw_k = k.to_array();
+    let prefix = StorageKey::create(i32::MIN, 0x07);
+    child
+        .stage_bulk_raw_singleton_write(raw_k.clone(), b"init".to_vec())
+        .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let ch = Arc::clone(&child);
+        let p = prefix.clone();
+        let k_r = k.clone();
+        let d = Arc::clone(&done);
+        readers.push(std::thread::spawn(move || {
+            while !d.load(Ordering::Relaxed) {
+                let rows: Vec<_> = ch.find(Some(&p), SeekDirection::Forward).collect();
+                assert!(
+                    rows.iter().any(|(rk, _)| rk == &k_r),
+                    "find missed raw key across commit/merge"
+                );
+                let snap = ch.capture_live_overlay_snapshot(Some(&p), None, SeekDirection::Forward);
+                assert!(
+                    snap.iter().any(|(rk, item)| rk == &k_r && item.is_some()),
+                    "capture_live_overlay_snapshot missed raw key across commit/merge"
+                );
+                let _ = ch.immutable_backing_view();
+                let _ = ch.has_pending_changes();
+            }
+        }));
+    }
+
+    for i in 1..=100u32 {
+        child
+            .stage_bulk_raw_singleton_write(raw_k.clone(), i.to_le_bytes().to_vec())
+            .unwrap();
+        child.commit();
+        parent.merge_from_child(&child);
+        // Re-stage immediately on child so key remains continuously visible on `child` -> `parent`.
+        child
+            .stage_bulk_raw_singleton_write(raw_k.clone(), i.to_le_bytes().to_vec())
+            .unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+}
+
+#[test]
+fn concurrent_child_merge_keeps_key_visible_on_child() {
+    use crate::persistence::StoreCache;
+    use crate::persistence::providers::MemoryStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Arc::new(MemoryStore::new());
+    let root = StoreCache::new_from_snapshot(store.snapshot());
+    let parent = root.data_cache_arc();
+    let child = Arc::new(parent.clone_cache_from_arc());
+    let k = StorageKey::create(i32::MIN, 0x09);
+    let raw_k = k.to_array();
+    child
+        .stage_bulk_raw_singleton_write(raw_k.clone(), b"seed".to_vec())
+        .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let ch = Arc::clone(&child);
+        let k_r = k.clone();
+        let d = Arc::clone(&done);
+        readers.push(std::thread::spawn(move || {
+            while !d.load(Ordering::Relaxed) {
+                assert!(
+                    ch.get(&k_r).is_some(),
+                    "child.get observed visibility gap during merge_from_child"
+                );
+            }
+        }));
+    }
+
+    for i in 1..=200u32 {
+        parent.merge_from_child(&child);
+        child
+            .stage_bulk_raw_singleton_write(raw_k.clone(), i.to_le_bytes().to_vec())
+            .unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+}

@@ -40,13 +40,14 @@ impl PersistenceDataCache {
 
     /// Returns true if there are any pending changes.
     pub fn has_pending_changes(&self) -> bool {
-        if !self.shared.dictionary_non_empty.load(Ordering::Acquire)
+        // Load raw masks before dictionary_non_empty (reversing commit_writable's Release order).
+        if self
+            .shared
+            .singleton_raw_prefix_mask
+            .load(Ordering::Acquire)
+            == 0
             && self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) == 0
-            && self
-                .shared
-                .singleton_raw_prefix_mask
-                .load(Ordering::Acquire)
-                == 0
+            && !self.shared.dictionary_non_empty.load(Ordering::Acquire)
         {
             return false;
         }

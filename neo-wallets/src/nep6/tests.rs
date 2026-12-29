@@ -924,6 +924,20 @@ fn custom_contract_keyed_account_unlocks_and_reopens() {
     drop(wallet);
 
     let reopened = Nep6Wallet::open(path_str, "pw", cfg).unwrap();
+    // Freshly reopened account is locked at the account level until unlocked directly.
+    let mut custom_acc = reopened
+        .accounts
+        .read()
+        .get(&custom_hash)
+        .cloned()
+        .expect("custom account");
+    custom_acc
+        .inner
+        .set_unlock_state(Arc::new(crate::account::UnlockState::new(true)));
+    custom_acc.inner.lock();
+    assert!(custom_acc.is_locked());
+    assert!(custom_acc.unlock("pw").unwrap());
+    assert!(!custom_acc.is_locked());
     assert!(reopened.verify_password("pw").unwrap());
     assert!(reopened.sign(b"m3", &std_hash).is_ok());
     assert!(reopened.sign(b"m4", &custom_hash).is_ok());
@@ -983,4 +997,12 @@ fn nep6_round_trip_preserves_deployed_and_parameter_names() {
     let contract2 = doc2.accounts[0].contract.as_ref().unwrap();
     assert!(contract2.deployed);
     assert_eq!(contract2.parameters[0].name, "ownerSig");
+
+    // Re-importing the key must preserve custom parameter_names and deployed flag.
+    wallet.unlock("pw").unwrap();
+    let _ = wallet.import_wif(&key.to_wif()).unwrap();
+    let doc3: Nep6WalletFile = serde_json::from_str(&wallet.to_json("").unwrap()).unwrap();
+    let contract3 = doc3.accounts[0].contract.as_ref().unwrap();
+    assert!(contract3.deployed);
+    assert_eq!(contract3.parameters[0].name, "ownerSig");
 }

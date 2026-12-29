@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
 use cryptoki::{
@@ -71,6 +72,7 @@ struct Pkcs11Inner {
     /// compound sequences such as "find the key object, then sign with it"
     /// cannot interleave with another caller's PKCS#11 calls.
     session: Mutex<Option<ThreadSafeSession>>,
+    lock_epoch: AtomicU64,
     timeout: std::time::Duration,
     state: DeviceState,
 }
@@ -147,6 +149,7 @@ impl Pkcs11Signer {
                 ctx: ThreadSafePkcs11(ctx),
                 slot_index: slot,
                 session: Mutex::new(None),
+                lock_epoch: AtomicU64::new(0),
                 timeout,
                 state: DeviceState::new(),
             }),
@@ -399,9 +402,18 @@ impl HsmSigner for Pkcs11Signer {
     async fn unlock(&self, pin: &str) -> HsmResult<()> {
         let inner = Arc::clone(&self.inner);
         let timeout = inner.timeout;
+        let epoch = inner.lock_epoch.load(Ordering::Acquire);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_worker = Arc::clone(&cancelled);
         let pin = Zeroizing::new(pin.to_string());
-        crate::hsm::runtime::spawn_hardware_blocking_with_timeout(timeout, move || {
+        let res = crate::hsm::runtime::spawn_hardware_blocking_with_timeout(timeout, move || {
             let mut guard = inner.session.lock();
+            if should_abort_unlock(&cancelled_worker, &inner.lock_epoch, epoch) {
+                inner.state.lock();
+                return Err(HsmError::DeviceError(
+                    "PKCS#11 unlock cancelled after timeout or lock".to_string(),
+                ));
+            }
             if let Some(prev) = guard.take() {
                 let _ = prev.0.logout();
                 drop(prev);
@@ -413,13 +425,26 @@ impl HsmSigner for Pkcs11Signer {
                     return Err(err);
                 }
             };
+            if should_abort_unlock(&cancelled_worker, &inner.lock_epoch, epoch) {
+                let _ = session.logout();
+                drop(session);
+                inner.state.lock();
+                return Err(HsmError::DeviceError(
+                    "PKCS#11 unlock cancelled after timeout or lock".to_string(),
+                ));
+            }
 
             *guard = Some(ThreadSafeSession(session));
             inner.state.activated("PKCS#11", &inner.device_info);
 
             Ok(())
         })
-        .await
+        .await;
+        if res.is_err() {
+            cancelled.store(true, Ordering::Release);
+            self.inner.lock_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        res
     }
 
     async fn verify_pin(&self, pin: &str) -> HsmResult<()> {
@@ -444,6 +469,7 @@ impl HsmSigner for Pkcs11Signer {
     }
 
     fn lock(&self) {
+        self.inner.lock_epoch.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.inner.session.lock();
         if let Some(session) = guard.take() {
             let _ = session.0.logout();
@@ -542,6 +568,14 @@ impl HsmSigner for Pkcs11Signer {
     }
 }
 
+fn should_abort_unlock(
+    cancelled: &AtomicBool,
+    lock_epoch: &AtomicU64,
+    expected_epoch: u64,
+) -> bool {
+    cancelled.load(Ordering::Acquire) || lock_epoch.load(Ordering::Acquire) != expected_epoch
+}
+
 fn resolve_key_identity(
     label: Option<Vec<u8>>,
     id: Option<Vec<u8>>,
@@ -579,5 +613,20 @@ mod tests {
             resolve_key_identity(None, None),
             Err(HsmError::Pkcs11Error(_))
         ));
+    }
+
+    #[test]
+    fn unlock_abort_guard_trips_on_cancel_or_lock_epoch() {
+        let cancelled = AtomicBool::new(false);
+        let lock_epoch = AtomicU64::new(3);
+        assert!(!should_abort_unlock(&cancelled, &lock_epoch, 3));
+
+        cancelled.store(true, Ordering::Release);
+        assert!(should_abort_unlock(&cancelled, &lock_epoch, 3));
+
+        cancelled.store(false, Ordering::Release);
+        lock_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(should_abort_unlock(&cancelled, &lock_epoch, 3));
+        assert!(!should_abort_unlock(&cancelled, &lock_epoch, 4));
     }
 }

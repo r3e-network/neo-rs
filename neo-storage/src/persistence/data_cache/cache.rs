@@ -590,12 +590,12 @@ impl PersistenceDataCache {
         // Match commit-side precedence: staged raw arenas (`singleton` > `owned` > `bulk`)
         // take priority over `dictionary` entries before falling back to backing store.
         let mut dict_check_indices = Vec::new();
-        let has_raw = self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) != 0
-            || self
-                .shared
-                .singleton_raw_prefix_mask
-                .load(Ordering::Acquire)
-                != 0;
+        let has_raw = self
+            .shared
+            .singleton_raw_prefix_mask
+            .load(Ordering::Acquire)
+            != 0
+            || self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) != 0;
         if has_raw {
             for (idx, key) in keys.iter().enumerate() {
                 if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
