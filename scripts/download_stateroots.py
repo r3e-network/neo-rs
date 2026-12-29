@@ -3,9 +3,9 @@ import argparse
 import json
 import urllib.request
 import time
-import gzip
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from ops_safety import read_rpc_bytes
 
 def rpc_call(url: str, method: str, params: list, timeout=20, retries=10):
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
@@ -13,9 +13,7 @@ def rpc_call(url: str, method: str, params: list, timeout=20, retries=10):
     for attempt in range(retries):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                if raw.startswith(b"\x1f\x8b"):
-                    raw = gzip.decompress(raw)
+                raw = read_rpc_bytes(resp)
                 result = json.loads(raw.decode("utf-8"))
             if "error" in result:
                 return None, result["error"]

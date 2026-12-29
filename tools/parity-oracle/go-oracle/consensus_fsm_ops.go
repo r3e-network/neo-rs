@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"iter"
+	"sort"
 	"time"
 
 	"github.com/nspcc-dev/dbft"
@@ -211,11 +212,12 @@ func handleConsensusFsm(req map[string]any) map[string]any {
 	if !ok || len(privRawList) == 0 {
 		return map[string]any{"harness_error": "missing validator_privkeys_hex"}
 	}
-	privs := make([]*keys.PrivateKey, 0, len(privRawList))
-	pubs := make([]dbft.PublicKey, 0, len(privRawList))
-	keyList := make(keys.PublicKeys, 0, len(privRawList))
-	hashToIdx := make(map[util.Uint160]uint16, len(privRawList))
-	for i, x := range privRawList {
+	type keyPair struct {
+		priv *keys.PrivateKey
+		pub  *keys.PublicKey
+	}
+	pairs := make([]keyPair, 0, len(privRawList))
+	for _, x := range privRawList {
 		b, err := hex.DecodeString(x.(string))
 		if err != nil || len(b) != 32 {
 			return map[string]any{"harness_error": "bad validator private key"}
@@ -224,11 +226,20 @@ func handleConsensusFsm(req map[string]any) map[string]any {
 		if err != nil {
 			return map[string]any{"harness_error": err.Error()}
 		}
-		pub := pk.PublicKey()
-		privs = append(privs, pk)
-		pubs = append(pubs, pub)
-		keyList = append(keyList, pub)
-		hashToIdx[pub.GetScriptHash()] = uint16(i)
+		pairs = append(pairs, keyPair{priv: pk, pub: pk.PublicKey()})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		return pairs[i].pub.Cmp(pairs[j].pub) < 0
+	})
+	privs := make([]*keys.PrivateKey, 0, len(pairs))
+	pubs := make([]dbft.PublicKey, 0, len(pairs))
+	keyList := make(keys.PublicKeys, 0, len(pairs))
+	hashToIdx := make(map[util.Uint160]uint16, len(pairs))
+	for i, p := range pairs {
+		privs = append(privs, p.priv)
+		pubs = append(pubs, p.pub)
+		keyList = append(keyList, p.pub)
+		hashToIdx[p.pub.GetScriptHash()] = uint16(i)
 	}
 	if myIndex < 0 || myIndex >= len(privs) {
 		return map[string]any{"harness_error": "my_index out of range"}

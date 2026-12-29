@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import gzip
 import http.client
 import json
 import os
@@ -35,6 +34,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+try:
+    from ops_safety import _decompress_gzip_bounded, read_bounded
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ops_safety import _decompress_gzip_bounded, read_bounded
 from typing import Callable
 from urllib.parse import ParseResult, urlparse
 
@@ -411,14 +416,14 @@ def rpc_call(
         conn = connection_cls(parsed.hostname, port, timeout=timeout)
         conn.request("POST", path, json.dumps(payload), headers)
         response = conn.getresponse()
-        raw = response.read()
+        raw = read_bounded(response)
         status = response.status
         reason = response.reason
         content_encoding = response.getheader("Content-Encoding", "")
         conn.close()
 
         if content_encoding.lower() == "gzip" or raw[:2] == b"\x1f\x8b":
-            raw = gzip.decompress(raw)
+            raw = _decompress_gzip_bounded(raw)
 
         body = raw.decode("utf-8") if raw else ""
         if status >= 400:

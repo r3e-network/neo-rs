@@ -44,7 +44,6 @@ claiming run.
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import http.client
 import ipaddress
@@ -62,6 +61,12 @@ from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import SimpleQueue
+
+try:
+    from ops_safety import _decompress_gzip_bounded, read_bounded
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ops_safety import _decompress_gzip_bounded, read_bounded
 
 # Synthetic marker for the negative control. The alternate handles an equal reference.
 SENTINEL_ROOT = "0x" + "de" * 32
@@ -157,7 +162,7 @@ class PooledRpcClient:
                 conn.request("POST", self.path, body=body, headers=headers)
                 resp = conn.getresponse()
                 status = resp.status
-                raw = resp.read()
+                raw = read_bounded(resp)
                 if status != 200:
                     # A connection-scoped failure: drop the socket and retry.
                     self._drop()
@@ -165,7 +170,7 @@ class PooledRpcClient:
                         f"HTTP {status} from {self.url}: {raw[:200]!r}"
                     )
                 if raw.startswith(b"\x1f\x8b"):
-                    raw = gzip.decompress(raw)
+                    raw = _decompress_gzip_bounded(raw)
                 try:
                     obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
                 except DuplicateField as exc:

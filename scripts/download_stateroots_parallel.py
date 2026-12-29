@@ -15,10 +15,9 @@ import os
 import sys
 import time
 import urllib.request
-import gzip
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from ops_safety import safe_output_path, validate_rpc_url
+from ops_safety import read_rpc_bytes, safe_output_path, validate_rpc_url
 
 SEEDS = [f"http://seed{i}.neo.org:10332" for i in (1, 2, 3, 4, 5)]
 
@@ -36,9 +35,7 @@ def rpc_state_root(url, height, timeout=15, retries=5):
     for attempt in range(retries):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                if raw.startswith(b"\x1f\x8b"):
-                    raw = gzip.decompress(raw)
+                raw = read_rpc_bytes(resp)
                 result = json.loads(raw.decode())
             if "error" in result:
                 return None, result["error"]

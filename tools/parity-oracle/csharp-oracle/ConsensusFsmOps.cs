@@ -170,7 +170,23 @@ internal static class ConsensusFsmOps
             })
             .Build();
         var dbftSettings = new DbftSettings(config.GetSection("Dbft"));
-        var signer = new KeySigner(baseKeys[myIndex]);
+        var keysByPub = baseKeys.ToDictionary(k => new Neo.Wallets.KeyPair(k).PublicKey, k => k);
+        var sortedValidators = NativeContract.NEO.GetNextBlockValidators(system.StoreView, settings.ValidatorsCount);
+        if (myIndex < 0 || myIndex >= sortedValidators.Length)
+        {
+            return new JsonObject
+            {
+                ["harness_error"] = $"my_index {myIndex} out of bounds for {sortedValidators.Length} validators",
+            };
+        }
+        if (!keysByPub.TryGetValue(sortedValidators[myIndex], out var myKey))
+        {
+            return new JsonObject
+            {
+                ["harness_error"] = $"no private key matching validator {myIndex}",
+            };
+        }
+        var signer = new KeySigner(myKey);
         var ctx = new ConsensusContext(system, dbftSettings, signer);
 
         var serviceRef = system.ActorSystem.ActorOf(Props.Create<HarnessConsensusService>(system, dbftSettings, ctx, captureRef));

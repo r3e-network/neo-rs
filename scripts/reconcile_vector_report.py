@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import gzip
 import json
 import sys
 import urllib.request
 from pathlib import Path
+from ops_safety import read_rpc_bytes
 
 
 POLICY_VECTORS = {
@@ -27,9 +27,7 @@ def rpc_call(rpc: str, method: str, params: list):
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
-        raw = resp.read()
-    if raw.startswith(b"\x1f\x8b"):
-        raw = gzip.decompress(raw)
+        raw = read_rpc_bytes(resp)
     parsed = json.loads(raw.decode("utf-8"))
     if "error" in parsed:
         raise RuntimeError(f"rpc error {method}: {parsed['error']}")

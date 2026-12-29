@@ -2,7 +2,7 @@
 //! instruction-level 3-way `exec_trace` alignment, and high-resolution root-cause
 //! clustering for `neo-parity-fuzz`.
 
-use crate::oracle_pool::{ThreeWayTrio, TriState, normalize_l1};
+use crate::oracle_pool::{ThreeWayTrio, TriState, normalize_l1_with_req};
 use neo_cryptography::Crypto;
 use neo_execution::native::NativeContract;
 use neo_execution::{
@@ -390,9 +390,81 @@ fn numeric_field_delta(a: &Option<Value>, b: &Option<Value>) -> Option<String> {
 #[must_use]
 pub(crate) fn analyze_divergence(req: &Value, r_cs: &Value, r_go: &Value, r_rs: &Value) -> Value {
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
-    let n_cs = normalize_l1(op, r_cs);
-    let n_go = normalize_l1(op, r_go);
-    let n_rs = normalize_l1(op, r_rs);
+    let n_cs = normalize_l1_with_req(op, Some(req), r_cs);
+    let n_go = normalize_l1_with_req(op, Some(req), r_go);
+    let n_rs = normalize_l1_with_req(op, Some(req), r_rs);
+
+    let analyze_single_block = |blk_idx: u64,
+                                bc: Option<&Value>,
+                                bg: Option<&Value>,
+                                br: Option<&Value>|
+     -> Value {
+        let h_c = bc.and_then(|b| b.get("hash"));
+        let h_g = bg.and_then(|b| b.get("hash"));
+        let h_r = br.and_then(|b| b.get("hash"));
+        if h_c != h_g || h_c != h_r {
+            return json!({
+                "causal_phase": "block_hash_split",
+                "severity": "CRITICAL_CONSENSUS_FORK",
+                "first_bad_block": blk_idx,
+                "cs_hash": h_c,
+                "go_hash": h_g,
+                "rs_hash": h_r,
+            });
+        }
+        // Check tx_results before state_root to separate tx bugs from OnPersist/PostPersist/MPT.
+        let txs_c = bc
+            .and_then(|b| b.get("tx_results"))
+            .and_then(Value::as_array);
+        let txs_g = bg
+            .and_then(|b| b.get("tx_results"))
+            .and_then(Value::as_array);
+        let txs_r = br
+            .and_then(|b| b.get("tx_results"))
+            .and_then(Value::as_array);
+        if txs_c != txs_g || txs_c != txs_r {
+            let tx_len = txs_c
+                .map_or(0, Vec::len)
+                .max(txs_g.map_or(0, Vec::len))
+                .max(txs_r.map_or(0, Vec::len));
+            for ti in 0..tx_len {
+                let tc = txs_c.and_then(|v| v.get(ti));
+                let tg = txs_g.and_then(|v| v.get(ti));
+                let tr = txs_r.and_then(|v| v.get(ti));
+                if tc == tg && tc == tr {
+                    continue;
+                }
+                let mut detail = analyze_tx_like_diff(tc, tg, tr);
+                detail["first_bad_block"] = json!(blk_idx);
+                detail["tx_index"] = json!(ti);
+                if detail.get("causal_phase").and_then(Value::as_str) == Some("vm_state_split") {
+                    detail["causal_phase"] = json!("tx_vm_state_split");
+                } else if detail.get("causal_phase").and_then(Value::as_str) == Some("gas_split") {
+                    detail["causal_phase"] = json!("tx_gas_split");
+                } else {
+                    detail["causal_phase"] = json!("tx_stack_or_notification_split");
+                }
+                return detail;
+            }
+        }
+        let sr_c = bc.and_then(|b| b.get("state_root"));
+        let sr_g = bg.and_then(|b| b.get("state_root"));
+        let sr_r = br.and_then(|b| b.get("state_root"));
+        if sr_c != sr_g || sr_c != sr_r {
+            return json!({
+                "causal_phase": "system_persist_hook_or_mpt_split",
+                "severity": "CRITICAL_CONSENSUS_FORK",
+                "first_bad_block": blk_idx,
+                "cs_state_root": sr_c,
+                "go_state_root": sr_g,
+                "rs_state_root": sr_r,
+            });
+        }
+        json!({
+            "causal_phase": "block_metadata_split",
+            "first_bad_block": blk_idx,
+        })
+    };
 
     match op {
         "exec_blocks" => {
@@ -422,75 +494,7 @@ pub(crate) fn analyze_divergence(req: &Value, r_cs: &Value, r_go: &Value, r_rs: 
                     .and_then(|b| b.get("index"))
                     .and_then(Value::as_u64)
                     .unwrap_or(i as u64);
-                let h_c = bc.and_then(|b| b.get("hash"));
-                let h_g = bg.and_then(|b| b.get("hash"));
-                let h_r = br.and_then(|b| b.get("hash"));
-                if h_c != h_g || h_c != h_r {
-                    return json!({
-                        "causal_phase": "block_hash_split",
-                        "severity": "CRITICAL_CONSENSUS_FORK",
-                        "first_bad_block": blk_idx,
-                        "cs_hash": h_c,
-                        "go_hash": h_g,
-                        "rs_hash": h_r,
-                    });
-                }
-                // Check tx_results before state_root to separate tx bugs from OnPersist/PostPersist/MPT.
-                let txs_c = bc
-                    .and_then(|b| b.get("tx_results"))
-                    .and_then(Value::as_array);
-                let txs_g = bg
-                    .and_then(|b| b.get("tx_results"))
-                    .and_then(Value::as_array);
-                let txs_r = br
-                    .and_then(|b| b.get("tx_results"))
-                    .and_then(Value::as_array);
-                if txs_c != txs_g || txs_c != txs_r {
-                    let tx_len = txs_c
-                        .map_or(0, Vec::len)
-                        .max(txs_g.map_or(0, Vec::len))
-                        .max(txs_r.map_or(0, Vec::len));
-                    for ti in 0..tx_len {
-                        let tc = txs_c.and_then(|v| v.get(ti));
-                        let tg = txs_g.and_then(|v| v.get(ti));
-                        let tr = txs_r.and_then(|v| v.get(ti));
-                        if tc == tg && tc == tr {
-                            continue;
-                        }
-                        let mut detail = analyze_tx_like_diff(tc, tg, tr);
-                        detail["first_bad_block"] = json!(blk_idx);
-                        detail["tx_index"] = json!(ti);
-                        if detail.get("causal_phase").and_then(Value::as_str)
-                            == Some("vm_state_split")
-                        {
-                            detail["causal_phase"] = json!("tx_vm_state_split");
-                        } else if detail.get("causal_phase").and_then(Value::as_str)
-                            == Some("gas_split")
-                        {
-                            detail["causal_phase"] = json!("tx_gas_split");
-                        } else {
-                            detail["causal_phase"] = json!("tx_stack_or_notification_split");
-                        }
-                        return detail;
-                    }
-                }
-                let sr_c = bc.and_then(|b| b.get("state_root"));
-                let sr_g = bg.and_then(|b| b.get("state_root"));
-                let sr_r = br.and_then(|b| b.get("state_root"));
-                if sr_c != sr_g || sr_c != sr_r {
-                    return json!({
-                        "causal_phase": "system_persist_hook_or_mpt_split",
-                        "severity": "CRITICAL_CONSENSUS_FORK",
-                        "first_bad_block": blk_idx,
-                        "cs_state_root": sr_c,
-                        "go_state_root": sr_g,
-                        "rs_state_root": sr_r,
-                    });
-                }
-                return json!({
-                    "causal_phase": "block_metadata_split",
-                    "first_bad_block": blk_idx,
-                });
+                return analyze_single_block(blk_idx, bc, bg, br);
             }
             if let Some(ledger_diff) = check_cs_rs_ledger_storage(op, r_cs, r_rs) {
                 return json!({
@@ -504,7 +508,30 @@ pub(crate) fn analyze_divergence(req: &Value, r_cs: &Value, r_go: &Value, r_rs: 
                 "severity": "CRITICAL_CONSENSUS_FORK",
             })
         }
-        "exec_script" | "exec_block" => analyze_tx_like_diff(Some(&n_cs), Some(&n_go), Some(&n_rs)),
+        "exec_script" => analyze_tx_like_diff(Some(&n_cs), Some(&n_go), Some(&n_rs)),
+        "exec_block" => {
+            let blk_idx = n_rs
+                .get("index")
+                .or_else(|| n_cs.get("index"))
+                .or_else(|| n_go.get("index"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let detail = analyze_single_block(blk_idx, Some(&n_cs), Some(&n_go), Some(&n_rs));
+            if detail.get("causal_phase").and_then(Value::as_str) != Some("block_metadata_split") {
+                return detail;
+            }
+            if let Some(ledger_diff) = check_cs_rs_ledger_storage(op, r_cs, r_rs) {
+                return json!({
+                    "causal_phase": "cs_rs_ledger_storage_split",
+                    "severity": "HIGH_LEDGER_DIVERGENCE",
+                    "ledger_diff": ledger_diff,
+                });
+            }
+            json!({
+                "causal_phase": "final_storage_only_split",
+                "severity": "CRITICAL_CONSENSUS_FORK",
+            })
+        }
         "p2p_decode" | "dbft_decode" | "verify_signer" | "verify_tx" | "verify_header" => {
             json!({
                 "causal_phase": "wire_accept_reject_partition",
@@ -1387,5 +1414,21 @@ mod tests {
         let info = analyze_divergence(&req, &cs, &go, &rs);
         assert_eq!(info["first_bad_step"], 1);
         assert_eq!(info["action"], "evict");
+    }
+
+    #[test]
+    fn analyze_exec_block_reports_tx_and_state_root_splits() {
+        let req = json!({"op": "exec_block"});
+        let cs = json!({"index": 5, "hash": "0xaa", "tx_results": [{"vm_state": "HALT", "fee_consumed": 1}], "state_root": "0x11"});
+        let go = json!({"index": 5, "hash": "0xaa", "tx_results": [{"vm_state": "HALT", "fee_consumed": 1}], "state_root": "0x11"});
+        let rs_sr = json!({"index": 5, "hash": "0xaa", "tx_results": [{"vm_state": "HALT", "fee_consumed": 1}], "state_root": "0x22"});
+        let info = analyze_divergence(&req, &cs, &go, &rs_sr);
+        assert_eq!(info["causal_phase"], "system_persist_hook_or_mpt_split");
+        assert_eq!(info["first_bad_block"], 5);
+
+        let rs_tx = json!({"index": 5, "hash": "0xaa", "tx_results": [{"vm_state": "FAULT", "fee_consumed": 1}], "state_root": "0x11"});
+        let info2 = analyze_divergence(&req, &cs, &go, &rs_tx);
+        assert_eq!(info2["causal_phase"], "tx_vm_state_split");
+        assert_eq!(info2["tx_index"], 0);
     }
 }

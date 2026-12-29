@@ -40,8 +40,8 @@ def rpc_height(url: str) -> int | None:
     except Exception:
         pass
 
-    import gzip
     import urllib.request
+    from ops_safety import read_rpc_bytes
 
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": "getblockcount", "params": []}
@@ -58,9 +58,7 @@ def rpc_height(url: str) -> int | None:
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read()
-        if raw.startswith(b"\x1f\x8b"):
-            raw = gzip.decompress(raw)
+            raw = read_rpc_bytes(resp)
         body = json.loads(raw.decode())
         if "error" in body:
             return None

@@ -24,7 +24,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ops_safety import (
-    checked_state_root, decode_rpc_reply, rpc_endpoint_label, safe_output_path, validate_rpc_url,
+    checked_state_root, decode_rpc_reply, read_bounded, rpc_endpoint_label, safe_output_path,
+    validate_rpc_url,
 )
 
 
@@ -44,7 +45,7 @@ def rpc_call(url: str, method: str, params: list | None = None, timeout: float =
             response = conn.getresponse()
             if response.status != 200:
                 return None, "RPC request failed"
-            return decode_rpc_reply(response.read())
+            return decode_rpc_reply(read_bounded(response))
     except (ValueError, OSError, http.client.HTTPException):
         return None, "RPC request failed"
 

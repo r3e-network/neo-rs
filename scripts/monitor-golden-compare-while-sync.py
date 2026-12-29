@@ -17,9 +17,9 @@ LIVE = "## Live sync verification"
 
 
 def tip(local: str) -> int | None:
-    import gzip
     import json
     import urllib.request
+    from ops_safety import read_rpc_bytes
 
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": "getblockcount", "params": []}
@@ -31,9 +31,7 @@ def tip(local: str) -> int | None:
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read()
-        if raw.startswith(b"\x1f\x8b"):
-            raw = gzip.decompress(raw)
+            raw = read_rpc_bytes(resp)
         return int(json.loads(raw.decode())["result"]) - 1
     except Exception:
         return None

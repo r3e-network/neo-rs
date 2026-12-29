@@ -44,7 +44,22 @@ def rpc_endpoint_label(url):
     return urlunsplit((parsed.scheme, host, parsed.path, query, ""))
 
 
-def _decompress_gzip_bounded(raw, max_bytes):
+DEFAULT_MAX_RPC_BYTES = 256 * 1024 * 1024
+
+
+def read_bounded(stream, max_bytes=DEFAULT_MAX_RPC_BYTES):
+    """Read at most ``max_bytes`` from an HTTP response stream."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError("response exceeds limit")
+    return raw
+
+
+def _decompress_gzip_bounded(raw, max_bytes=DEFAULT_MAX_RPC_BYTES):
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
     out = bytearray()
     data = raw
     while data:
@@ -62,7 +77,15 @@ def _decompress_gzip_bounded(raw, max_bytes):
     return bytes(out)
 
 
-def decode_rpc_reply(raw, max_bytes=256 * 1024 * 1024):
+def read_rpc_bytes(stream, max_bytes=DEFAULT_MAX_RPC_BYTES):
+    """Read an HTTP response and decompress gzip with bounded output size."""
+    raw = read_bounded(stream, max_bytes)
+    if raw.startswith(b"\x1f\x8b"):
+        raw = _decompress_gzip_bounded(raw, max_bytes)
+    return raw
+
+
+def decode_rpc_reply(raw, max_bytes=DEFAULT_MAX_RPC_BYTES):
     """Read the unambiguous result of one JSON-RPC request with numeric id 1."""
     def unique_fields(pairs):
         item = dict(pairs)
@@ -70,6 +93,8 @@ def decode_rpc_reply(raw, max_bytes=256 * 1024 * 1024):
             raise ValueError("duplicate JSON field")
         return item
 
+    if max_bytes < 0 or len(raw) > max_bytes:
+        return None, "invalid JSON-RPC response"
     try:
         if raw.startswith(b"\x1f\x8b"):
             raw = _decompress_gzip_bounded(raw, max_bytes)

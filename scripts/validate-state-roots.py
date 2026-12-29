@@ -23,7 +23,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 from ops_safety import (
-    checked_state_root, decode_rpc_reply, rpc_endpoint_label, safe_output_path, validate_rpc_url,
+    checked_state_root, decode_rpc_reply, read_bounded, rpc_endpoint_label, safe_output_path,
+    validate_rpc_url,
 )
 
 
@@ -40,7 +41,7 @@ def rpc_call(url, method, params=None, timeout=30):
         req = urllib.request.Request(validate_rpc_url(url), data=data,
                                      headers={"Content-Type": "application/json", "Accept-Encoding": "identity"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return decode_rpc_reply(resp.read())
+            return decode_rpc_reply(read_bounded(resp))
     except (ValueError, OSError, http.client.HTTPException):
         return None, "RPC request failed"
 

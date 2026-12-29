@@ -1500,6 +1500,19 @@ fn parse_storage_rpc_result_classifies_errors() {
         None
     );
     assert_eq!(
+        remote::parse_storage_rpc_result(&serde_json::json!({"error": {"code": -102}})).unwrap(),
+        None
+    );
+    assert!(
+        remote::parse_storage_rpc_result(&serde_json::json!({"error": {"code": -103}})).is_err()
+    );
+    assert_eq!(
+        remote::parse_storage_rpc_result(&serde_json::json!({"result": null})).unwrap(),
+        None
+    );
+    assert!(remote::parse_storage_rpc_result(&serde_json::json!({"result": 123})).is_err());
+    assert!(remote::parse_storage_rpc_result(&serde_json::json!({})).is_err());
+    assert_eq!(
         remote::parse_storage_rpc_result(
             &serde_json::json!({"error": {"code": -32602, "message": "Unknown storage key"}})
         )

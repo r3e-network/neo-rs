@@ -514,12 +514,6 @@ pub(crate) fn has_cs_rs_divergence(op: &str, req: &Value, r_cs: &Value, r_rs: &V
         || crate::analysis::check_cs_rs_ledger_storage(op, r_cs, r_rs).is_some()
 }
 
-/// Normalizes L1 consensus fields by masking human-readable fault/error strings.
-#[must_use]
-pub(crate) fn normalize_l1(op: &str, resp: &Value) -> Value {
-    normalize_l1_with_req(op, None, resp)
-}
-
 fn b64_decode_std(input: &str) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u32> {
         match b {

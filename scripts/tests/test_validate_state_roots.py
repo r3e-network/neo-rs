@@ -103,3 +103,21 @@ class StateRootRange(unittest.TestCase):
                 with self.assertRaises(SystemExit) as status:
                     validator.main()
                 self.assertEqual(status.exception.code, 2)
+
+    def test_oversized_uncompressed_and_gzip_replies_are_rejected(self):
+        import gzip
+        with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            import ops_safety
+
+        raw_big = b'{"jsonrpc":"2.0","id":1,"result":"' + b"a" * 256 + b'"}'
+        val, err = ops_safety.decode_rpc_reply(raw_big, max_bytes=128)
+        self.assertIsNone(val)
+        self.assertTrue(err)
+
+        gz_bomb = gzip.compress(b"0" * 4096)
+        val2, err2 = ops_safety.decode_rpc_reply(gz_bomb, max_bytes=128)
+        self.assertIsNone(val2)
+        self.assertTrue(err2)
+
+        with self.assertRaises(ValueError):
+            ops_safety.read_bounded(io.BytesIO(b"x" * 20), max_bytes=10)

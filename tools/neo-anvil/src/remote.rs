@@ -299,7 +299,7 @@ impl RemoteForkSource {
         height: u32,
         payload: &serde_json::Value,
     ) -> Result<Option<String>> {
-        if let Some(err) = payload.get("error") {
+        if let Some(err) = non_null_error(payload) {
             bail!(
                 "upstream fork RPC refused getstateroot({height}) required for deterministic \
                  pinned_block fork: {err}"
@@ -349,13 +349,10 @@ impl RemoteForkSource {
                 "getstate",
                 serde_json::json!([root_hash, cm_hash, cm_key_b64]),
             )?;
-            if payload.get("error").is_some() {
-                return Ok(None);
-            }
-            let Some(val_b64) = payload.get("result").and_then(serde_json::Value::as_str) else {
+            let Some(val_b64) = parse_storage_rpc_result(&payload)? else {
                 return Ok(None);
             };
-            let raw_bytes = neo_cryptography::Base64::decode(val_b64).map_err(|e| {
+            let raw_bytes = neo_cryptography::Base64::decode(&val_b64).map_err(|e| {
                 anyhow::anyhow!("invalid base64 contract state from pinned getstate: {e}")
             })?;
             let contract =
@@ -385,11 +382,16 @@ impl RemoteForkSource {
 
         let payload =
             self.call_blocking("getcontractstate", serde_json::json!([contract_hash_hex]))?;
-        if payload.get("error").is_some() {
-            return Ok(None);
+        if let Some(err) = non_null_error(&payload) {
+            if is_absent_rpc_error(err, &[-102, -100]) {
+                return Ok(None);
+            }
+            bail!("upstream getcontractstate error for {contract_hash_hex}: {err}");
         }
-        let Some(result) = payload.get("result").and_then(serde_json::Value::as_object) else {
-            return Ok(None);
+        let result = match payload.get("result") {
+            Some(serde_json::Value::Object(obj)) => obj,
+            Some(serde_json::Value::Null) => return Ok(None),
+            other => bail!("upstream getcontractstate returned unexpected result: {other:?}"),
         };
         let contract = parse_upstream_contract_state(result)?;
         if contract.hash != requested_hash {
@@ -419,7 +421,7 @@ impl RemoteForkSource {
         // Unpinned live fork: query the latest validated/local state root ephemerally
         // without pinning `storage_cache` or `getstorage` calls to it.
         let height_payload = match self.call_blocking("getstateheight", serde_json::json!([])) {
-            Ok(p) if p.get("error").is_none() => p,
+            Ok(p) if non_null_error(&p).is_none() => p,
             _ => return Ok(None),
         };
         let Some(result) = height_payload.get("result") else {
@@ -437,7 +439,7 @@ impl RemoteForkSource {
             return Ok(None);
         };
         let root_payload = self.call_blocking("getstateroot", serde_json::json!([height]))?;
-        if root_payload.get("error").is_some() {
+        if non_null_error(&root_payload).is_some() {
             return Ok(None);
         }
         Ok(root_payload
@@ -477,7 +479,7 @@ impl RemoteForkSource {
                 Some(cursor) => serde_json::json!([root_hash, contract_hash, prefix_b64, cursor]),
             };
             let payload = self.call_blocking("findstates", params)?;
-            if let Some(err) = payload.get("error") {
+            if let Some(err) = non_null_error(&payload) {
                 bail!("upstream findstates failed for {contract_hash}: {err}");
             }
             let Some(result) = payload.get("result").and_then(serde_json::Value::as_object) else {
@@ -610,25 +612,33 @@ impl RemoteForkSource {
     }
 }
 
+fn non_null_error(payload: &serde_json::Value) -> Option<&serde_json::Value> {
+    payload.get("error").filter(|v| !v.is_null())
+}
+
+fn is_absent_rpc_error(err: &serde_json::Value, codes: &[i64]) -> bool {
+    let code = err.get("code").and_then(serde_json::Value::as_i64);
+    code.is_some_and(|c| codes.contains(&c))
+        || (code == Some(-32602)
+            && ["message", "data"].iter().any(|field| {
+                err.get(*field)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("unknown"))
+            }))
+}
+
 pub(super) fn parse_storage_rpc_result(payload: &serde_json::Value) -> Result<Option<String>> {
-    if let Some(err) = payload.get("error").filter(|v| !v.is_null()) {
-        let code = err.get("code").and_then(serde_json::Value::as_i64);
-        let is_absent = matches!(code, Some(-104 | -103 | -100))
-            || (code == Some(-32602)
-                && ["message", "data"].iter().any(|field| {
-                    err.get(*field)
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|s| s.to_ascii_lowercase().contains("unknown"))
-                }));
-        if is_absent {
+    if let Some(err) = non_null_error(payload) {
+        if is_absent_rpc_error(err, &[-104, -102, -100]) {
             return Ok(None);
         }
         bail!("upstream storage RPC error: {err}");
     }
-    Ok(payload
-        .get("result")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string))
+    match payload.get("result") {
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(serde_json::Value::Null) => Ok(None),
+        other => bail!("upstream storage RPC returned unexpected result: {other:?}"),
+    }
 }
 
 pub(super) async fn call_upstream_jsonrpc(

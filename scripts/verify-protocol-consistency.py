@@ -18,12 +18,12 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
-import gzip
 import json
 import sys
 import time
 import urllib.error
 import urllib.request
+from ops_safety import read_rpc_bytes
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -91,9 +91,7 @@ def rpc_call(url: str, method: str, params: list, timeout: float = 30.0, retries
     for attempt in range(retries):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-            if raw.startswith(b"\x1f\x8b"):
-                raw = gzip.decompress(raw)
+                raw = read_rpc_bytes(resp)
             body = json.loads(raw.decode("utf-8"))
             if "error" in body:
                 raise RuntimeError(f"{method} error from {url}: {body['error']}")

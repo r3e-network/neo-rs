@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 
-import gzip
+from ops_safety import read_rpc_bytes
 
 def rpc_call(url: str, method: str, params: list):
     """Make JSON-RPC call."""
@@ -15,9 +15,7 @@ def rpc_call(url: str, method: str, params: list):
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read()
-            if raw.startswith(b"\x1f\x8b"):
-                raw = gzip.decompress(raw)
+            raw = read_rpc_bytes(resp)
             result = json.loads(raw.decode())
         return result.get("result")
     except Exception as e:

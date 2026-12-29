@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 import argparse
 import copy
-import gzip
 import json
 import sys
 import urllib.request
+from ops_safety import read_rpc_bytes
 
 
 def rpc_call(url: str, method: str, params: list):
@@ -18,9 +18,7 @@ def rpc_call(url: str, method: str, params: list):
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
-        raw = resp.read()
-    if raw.startswith(b"\x1f\x8b"):
-        raw = gzip.decompress(raw)
+        raw = read_rpc_bytes(resp)
     parsed = json.loads(raw.decode("utf-8"))
     return parsed.get("result") if "error" not in parsed else {"error": parsed["error"]}
 
