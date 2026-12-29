@@ -758,3 +758,85 @@ test("LightClient.sync fans out progress and failed start does not poison next s
   releaseSync2(3);
   await assert.rejects(() => oldSync, /superseded/);
 });
+
+test("LightClient.sync isolates duplicate and throwing listeners per run", async () => {
+  let tipIndex = 1;
+  let releaseHeader;
+  const headerGate = new Promise((resolve) => { releaseHeader = resolve; });
+  const client = new LightClient(
+    {
+      request(method) {
+        if (method === "chain_tip") return { index: tipIndex, hash: "0x" + tipIndex };
+        if (method === "chain_add_header") {
+          tipIndex++;
+          return { index: tipIndex, hash: "0x" + tipIndex };
+        }
+        return {};
+      },
+    },
+    {
+      async blockCount() { return 3; },
+      async header() { await headerGate; return new Uint8Array([1]); },
+    },
+  );
+  const calls = [];
+  const shared = (tip) => calls.push(tip.index);
+  const p1 = client.sync(shared);
+  const p2 = client.sync(shared);
+  const p3 = client.sync(() => { throw new Error("listener boom"); });
+  releaseHeader();
+  await Promise.all([p1, p2, p3]);
+  assert.deepEqual(calls, [2, 2]);
+});
+
+test("page disables sign during send and resets stale sync state on superseded start", async () => {
+  let rejectRelay;
+  let startCalls = 0;
+  let releaseFirstStart;
+  class Client {
+    started = true;
+    rpc = {
+      async blockCount() { return 16; },
+      relay() { return new Promise((_res, rej) => { rejectRelay = rej; }); },
+    };
+    close() {}
+    start() {
+      startCalls++;
+      if (startCalls === 1) {
+        return new Promise((resolve) => {
+          releaseFirstStart = () => resolve({ anchor: { index: 1, hash: "0x1" } });
+        });
+      }
+      return Promise.resolve({ anchor: { index: 2, hash: "0x2" } });
+    }
+    async sync() { return { index: 15, hash: "0x15" }; }
+    async tip() { return { index: 15 }; }
+    async buildTransfer() { return { transaction: "unsigned", hash: "0xtx" }; }
+    async signTransfer() { return { transaction: "signed", hash: "0xtx" }; }
+  }
+  const { elements, fire } = loadPage(Client);
+  elements.token.value = "GAS";
+  elements.amount.value = "1";
+  elements.key.value = "0x" + "11".repeat(32);
+  await fire("connect", "submit");
+  await fire("import");
+  await fire("build");
+  await fire("sign");
+  const sendPromise = fire("send");
+  assert.equal(elements.sign.disabled, true);
+  assert.equal(elements.send.disabled, true);
+  rejectRelay(new Error("relay down"));
+  await sendPromise;
+  assert.equal(elements.sign.disabled, false);
+  assert.equal(elements.send.disabled, false);
+
+  elements.follow.checked = true;
+  const s1 = fire("start");
+  await new Promise((r) => setImmediate(r));
+  await fire("start");
+  elements.follow.checked = true;
+  releaseFirstStart();
+  await s1;
+  assert.equal(elements.follow.checked, false);
+  assert.equal(elements.transaction.textContent, "");
+});

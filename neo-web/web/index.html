@@ -291,6 +291,12 @@
         }
         if (sSeq !== startSeq) {
           targetClient.close();
+          syncSeq++;
+          syncing = false;
+          clearInterval(follow);
+          $("follow").checked = false;
+          clearBalance();
+          clearTransfer();
           clearChainInfo();
           updateActionButtons();
           return;
@@ -317,7 +323,10 @@
       const sSeq = startSeq;
       const mySyncSeq = ++syncSeq;
       const isCurrent = () =>
-        cSeq === connectSeq && sSeq === startSeq && client === targetClient;
+        cSeq === connectSeq &&
+        sSeq === startSeq &&
+        mySyncSeq === syncSeq &&
+        client === targetClient;
       syncing = true;
       updateActionButtons();
       try {
@@ -423,11 +432,12 @@
     }));
 
     $("sign").addEventListener("click", act(async () => {
+      const built = transfer;
+      if (!built || $("sign").disabled) return;
       const tSeq = transferSeq;
       const cSeq = connectSeq;
       const sSeq = startSeq;
       const targetClient = client;
-      const built = transfer;
       const key = account.key;
       const isCurrent = () =>
         tSeq === transferSeq &&
@@ -460,6 +470,7 @@
         client === targetClient &&
         signed === toSend;
       $("send").disabled = true;
+      $("sign").disabled = true;
       try {
         const hash = await targetClient.rpc.relay(toSend.transaction);
         if (!isCurrent()) return;
@@ -468,6 +479,7 @@
       } catch (error) {
         if (isCurrent()) {
           $("send").disabled = false;
+          $("sign").disabled = !transfer;
           throw error;
         }
       }

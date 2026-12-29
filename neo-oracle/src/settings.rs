@@ -376,6 +376,36 @@ fn resolve_dot_segments_rfc3986(input: &str) -> String {
     }
 }
 
+fn percent_decode_backslash_only(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded == b'/' {
+                out.extend_from_slice(&bytes[i..i + 3]);
+            } else if decoded == b'\\' {
+                out.push(b'/');
+            } else {
+                out.push(decoded);
+            }
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            out.push(b'/');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn normalize_wire_path(raw: &str) -> String {
     resolve_dot_segments(&percent_decode_non_slash_path(raw))
 }
@@ -384,8 +414,19 @@ fn normalize_decoded_path(raw: &str) -> String {
     resolve_dot_segments(&percent_decode_path(raw).replace('\\', "/"))
 }
 
-fn normalize_rfc3986_decoded_path(raw: &str) -> String {
-    resolve_dot_segments_rfc3986(&percent_decode_path(raw).replace('\\', "/"))
+fn path_views(raw: &str) -> [String; 7] {
+    let decoded_unix = percent_decode_path(raw);
+    let decoded_backslash = percent_decode_backslash_only(raw);
+    let decoded_both = decoded_unix.replace('\\', "/");
+    [
+        normalize_wire_path(raw),
+        resolve_dot_segments(&decoded_unix),
+        resolve_dot_segments_rfc3986(&decoded_unix),
+        resolve_dot_segments(&decoded_backslash),
+        resolve_dot_segments_rfc3986(&decoded_backslash),
+        resolve_dot_segments(&decoded_both),
+        resolve_dot_segments_rfc3986(&decoded_both),
+    ]
 }
 
 #[derive(Clone, Copy)]
@@ -462,20 +503,10 @@ fn url_matches_rule(
             return false;
         }
         let pat_path = normalize_decoded_path(pat.path());
-        let wire_path = normalize_wire_path(parsed.path());
-        let decoded_path = normalize_decoded_path(parsed.path());
-        let rfc3986_path = normalize_rfc3986_decoded_path(parsed.path());
+        let views = path_views(parsed.path());
         return match mode {
-            PathMatchMode::AnyView => {
-                path_matches_rule_path(&wire_path, &pat_path)
-                    || path_matches_rule_path(&decoded_path, &pat_path)
-                    || path_matches_rule_path(&rfc3986_path, &pat_path)
-            }
-            PathMatchMode::AllViews => {
-                path_matches_rule_path(&wire_path, &pat_path)
-                    && path_matches_rule_path(&decoded_path, &pat_path)
-                    && path_matches_rule_path(&rfc3986_path, &pat_path)
-            }
+            PathMatchMode::AnyView => views.iter().any(|v| path_matches_rule_path(v, &pat_path)),
+            PathMatchMode::AllViews => views.iter().all(|v| path_matches_rule_path(v, &pat_path)),
         };
     }
     let host_pat = normalize_host(pattern.trim_start_matches("*."));
@@ -713,6 +744,24 @@ mod tests {
             ..Default::default()
         };
         assert!(!range_deny.is_url_allowed(neofs_range_encoded));
+
+        let secret_deny = OracleServiceSettings {
+            url_blacklist: vec!["https://api.example.com/secret".to_string()],
+            ..Default::default()
+        };
+        let public_allow = OracleServiceSettings {
+            url_whitelist: vec!["https://api.example.com/public".to_string()],
+            ..Default::default()
+        };
+        for mixed in [
+            "https://api.example.com/public/a%5cb%2f..%2f..%2fsecret",
+            "https://api.example.com/admin%2f..%5csecret",
+            "https://api.example.com/public/a%2fb%5c..%5c..%5csecret",
+            "https://api.example.com/admin%5c..%2fsecret",
+        ] {
+            assert!(!secret_deny.is_url_allowed(mixed), "deny missed {mixed}");
+            assert!(!public_allow.is_url_allowed(mixed), "allow missed {mixed}");
+        }
         let range_allow = OracleServiceSettings {
             url_whitelist: vec![neofs_range_rule.to_string()],
             ..Default::default()
