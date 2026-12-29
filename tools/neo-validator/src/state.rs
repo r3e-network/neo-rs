@@ -96,7 +96,7 @@ struct PersistedGateState {
     incident: Option<Incident>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct GateState {
     phase: ValidationPhase,
     verified: Option<VerifiedPoint>,
@@ -197,6 +197,11 @@ impl GateRegistry {
         })
     }
 
+    /// Returns whether this registry persists state to disk.
+    pub fn is_persistent(&self) -> bool {
+        self.inner.state.read().state_path.is_some()
+    }
+
     /// Returns whether durable gate state was loaded from disk on startup.
     pub fn has_persisted_state(&self) -> bool {
         self.inner.state.read().loaded_from_disk
@@ -251,31 +256,37 @@ impl GateRegistry {
     }
 
     /// Records a new verified watermark, clears active incidents, and opens proxy gates.
-    pub fn mark_verified(&self, point: VerifiedPoint) {
+    ///
+    /// Persists to disk before transitioning in-memory gates to `Healthy`.
+    pub fn mark_verified(&self, point: VerifiedPoint) -> Result<()> {
         let mut state = self.inner.state.write();
-        state.verified = Some(point);
-        state.incident = None;
-        state.phase = ValidationPhase::Healthy;
-        state.upstreams.fill(UpstreamStatus {
+        let mut next = state.clone();
+        next.verified = Some(point);
+        next.incident = None;
+        next.phase = ValidationPhase::Healthy;
+        next.upstreams.fill(UpstreamStatus {
             available: true,
             detail: None,
         });
-        state.generation = state.generation.saturating_add(1);
-        if let Err(err) = persist_gate_state(&state) {
-            tracing::error!(target: "neo_validator", error = %err, "failed to persist verified gate state");
-        } else if state.state_path.is_some() {
-            state.loaded_from_disk = true;
+        next.generation = next.generation.saturating_add(1);
+        persist_gate_state(&next)?;
+        if next.state_path.is_some() {
+            next.loaded_from_disk = true;
         }
+        *state = next;
+        Ok(())
     }
 
-    /// Records an incident, transitions to `phase`, and closes all upstream proxy gates.
+    /// Records an incident, closes all upstream proxy gates immediately, and persists it.
+    ///
+    /// In-memory gates remain closed even if disk persistence fails.
     pub fn quarantine(
         &self,
         phase: ValidationPhase,
         height: u32,
         code: impl Into<String>,
         detail: impl Into<String>,
-    ) -> Incident {
+    ) -> Result<Incident> {
         let code = code.into();
         let detail = detail.into();
         let mut state = self.inner.state.write();
@@ -294,12 +305,11 @@ impl GateRegistry {
             detail: Some(detail),
         });
         state.generation = generation;
-        if let Err(err) = persist_gate_state(&state) {
-            tracing::error!(target: "neo_validator", error = %err, "failed to persist quarantine gate state");
-        } else if state.state_path.is_some() {
+        persist_gate_state(&state)?;
+        if state.state_path.is_some() {
             state.loaded_from_disk = true;
         }
-        incident
+        Ok(incident)
     }
 
     /// Issues a [`ProxyPermit`] for `kind` only when the validator and upstream are healthy.
@@ -440,17 +450,21 @@ mod tests {
     #[test]
     fn permit_is_revoked_when_incident_occurs_during_request() {
         let gates = GateRegistry::default();
-        gates.mark_verified(point());
+        gates.mark_verified(point()).unwrap();
         let permit = gates.proxy_permit(NodeKind::NeoCli).unwrap();
-        gates.quarantine(ValidationPhase::Mismatch, 8, "root_mismatch", "test");
+        gates
+            .quarantine(ValidationPhase::Mismatch, 8, "root_mismatch", "test")
+            .unwrap();
         assert!(!gates.permit_is_current(NodeKind::NeoCli, permit));
     }
 
     #[test]
     fn recovery_requires_exact_incident_and_storage_baseline() {
         let gates = GateRegistry::default();
-        gates.mark_verified(point());
-        let incident = gates.quarantine(ValidationPhase::Mismatch, 8, "root_mismatch", "test");
+        gates.mark_verified(point()).unwrap();
+        let incident = gates
+            .quarantine(ValidationPhase::Mismatch, 8, "root_mismatch", "test")
+            .unwrap();
         assert!(
             gates
                 .resume(&incident.id, 7, &UInt256::zero(), Some(8))
@@ -471,8 +485,8 @@ mod tests {
             ValidationPhase::ExecutorError,
         ] {
             let gates = GateRegistry::default();
-            gates.mark_verified(point());
-            gates.quarantine(phase, 8, "incident", "test");
+            gates.mark_verified(point()).unwrap();
+            gates.quarantine(phase, 8, "incident", "test").unwrap();
             let gen_before = gates.status().generation;
             gates.begin_verifying();
             assert_eq!(gates.status().phase, phase);
@@ -486,8 +500,10 @@ mod tests {
         let path = dir.path().join("gate_state.json");
         let gates = GateRegistry::open(&path).unwrap();
         assert!(!gates.has_persisted_state());
-        gates.mark_verified(point());
-        let incident = gates.quarantine(ValidationPhase::Mismatch, 8, "receipt_diff", "bad");
+        gates.mark_verified(point()).unwrap();
+        let incident = gates
+            .quarantine(ValidationPhase::Mismatch, 8, "receipt_diff", "bad")
+            .unwrap();
         drop(gates);
 
         let reopened = GateRegistry::open(&path).unwrap();
@@ -498,5 +514,24 @@ mod tests {
             reopened.status().incident.as_ref().map(|i| i.id.as_str()),
             Some(incident.id.as_str())
         );
+    }
+
+    #[test]
+    fn mark_verified_and_quarantine_fail_closed_on_persist_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate_state.json");
+        let gates = GateRegistry::open(&path).unwrap();
+        // Make persistence fail by placing a directory at the target file path.
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(gates.mark_verified(point()).is_err());
+        assert_eq!(gates.status().phase, ValidationPhase::NotReady);
+
+        assert!(
+            gates
+                .quarantine(ValidationPhase::Mismatch, 9, "bad", "persist fail")
+                .is_err()
+        );
+        assert_eq!(gates.status().phase, ValidationPhase::Mismatch);
+        assert!(gates.proxy_permit(NodeKind::NeoCli).is_err());
     }
 }

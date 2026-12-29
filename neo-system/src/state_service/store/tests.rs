@@ -815,3 +815,62 @@ fn test_future_root_no_squat() {
         .expect("real future root promoted");
     assert_eq!(validated.root_hash, real_hash);
 }
+
+#[test]
+fn recover_progress_validated_checks_0xf4_and_rejects_unsigned_0xf0() {
+    use crate::state_service::commit_handlers::{
+        PREFIX_VALIDATED_STATE_ROOT, serialize_state_root_record,
+    };
+
+    // Case A: 0xf4 exists without 0xf0 -> succeeds.
+    let store_a: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut writer_a = StoreCache::new(store_a.clone());
+    let mut signed = StateRoot::new_current(5, UInt256::from([0x11; 32]));
+    signed.witness = Some(Witness::new_with_scripts(vec![1], vec![2]));
+    let mut vkey = vec![PREFIX_VALIDATED_STATE_ROOT];
+    vkey.extend_from_slice(&5u32.to_be_bytes());
+    writer_a
+        .data_cache()
+        .try_add(
+            StorageKey::new(STATE_ROOT_STORAGE_ID, vkey),
+            StorageItem::from_bytes(serialize_state_root_record(&signed)),
+        )
+        .unwrap();
+    writer_a
+        .data_cache()
+        .try_add(
+            StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_VALIDATED_ROOT_INDEX]),
+            StorageItem::from_bytes(5u64.to_be_bytes().to_vec()),
+        )
+        .unwrap();
+    writer_a.try_commit().unwrap();
+    let cache_a = StoreCache::new(store_a);
+    assert_eq!(
+        recover_progress(&cache_a, PREFIX_VALIDATED_ROOT_INDEX, true).unwrap(),
+        Some(5)
+    );
+
+    // Case B: only unsigned 0xf0 exists with 0xf3 pointing to it -> fails closed.
+    let store_b: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut writer_b = StoreCache::new(store_b.clone());
+    let unsigned = StateRoot::new_current(5, UInt256::from([0x22; 32]));
+    let mut ukey = vec![PREFIX_STATE_ROOT];
+    ukey.extend_from_slice(&5u32.to_be_bytes());
+    writer_b
+        .data_cache()
+        .try_add(
+            StorageKey::new(STATE_ROOT_STORAGE_ID, ukey),
+            StorageItem::from_bytes(serialize_state_root_record(&unsigned)),
+        )
+        .unwrap();
+    writer_b
+        .data_cache()
+        .try_add(
+            StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_VALIDATED_ROOT_INDEX]),
+            StorageItem::from_bytes(5u64.to_be_bytes().to_vec()),
+        )
+        .unwrap();
+    writer_b.try_commit().unwrap();
+    let cache_b = StoreCache::new(store_b);
+    assert!(recover_progress(&cache_b, PREFIX_VALIDATED_ROOT_INDEX, true).is_err());
+}

@@ -371,7 +371,7 @@ impl PeerConnection {
             .await?;
 
         let message_len = message_bytes.len();
-        let message = if message_len > 64 * 1024 {
+        let message = if should_offload_decode(&message_bytes) {
             let owned = message_bytes.to_vec();
             tokio::task::spawn_blocking(move || {
                 NetworkMessage::from_bytes_with_handshake(&owned, handshake_complete)
@@ -424,7 +424,7 @@ impl PeerConnection {
         {
             FrameReadStep::Frame(bytes) => {
                 let bytes_len = bytes.len();
-                let message = if bytes_len > 64 * 1024 {
+                let message = if should_offload_decode(&bytes) {
                     tokio::task::spawn_blocking(move || {
                         NetworkMessage::from_bytes_with_handshake(&bytes, handshake_complete)
                     })

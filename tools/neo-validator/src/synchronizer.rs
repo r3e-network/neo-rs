@@ -23,8 +23,9 @@ pub enum LoopOutcome {
     Quarantined,
 }
 
+/// Error returned after an incident has been recorded and gates quarantined.
 #[derive(Debug)]
-struct RecordedIncidentError(String);
+pub struct RecordedIncidentError(String);
 
 impl std::fmt::Display for RecordedIncidentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -84,6 +85,15 @@ impl Synchronizer {
 
     /// Validates upstream protocol identities and reconciles any existing local checkpoint.
     pub async fn initialize(&self) -> Result<()> {
+        if matches!(
+            self.gates.status().phase,
+            ValidationPhase::Mismatch
+                | ValidationPhase::CapabilityError
+                | ValidationPhase::ExecutorError
+        ) {
+            return Ok(());
+        }
+
         for node in [&self.neo_cli, &self.neo_go] {
             let identity = node
                 .protocol_identity()
@@ -98,21 +108,13 @@ impl Synchronizer {
             self.gates.mark_upstream(node.kind(), true, None);
         }
 
-        if matches!(
-            self.gates.status().phase,
-            ValidationPhase::Mismatch
-                | ValidationPhase::CapabilityError
-                | ValidationPhase::ExecutorError
-        ) {
-            return Ok(());
-        }
-
         if let Some(checkpoint) = self.executor.checkpoint()? {
-            if self.gates.has_persisted_state()
-                && self
-                    .gates
-                    .persisted_verified_height()
-                    .is_none_or(|vh| checkpoint.height > vh)
+            if self.gates.is_persistent()
+                && (!self.gates.has_persisted_state()
+                    || self
+                        .gates
+                        .persisted_verified_height()
+                        .is_none_or(|vh| checkpoint.height > vh))
             {
                 self.fail(
                     ValidationPhase::Mismatch,
@@ -122,7 +124,14 @@ impl Synchronizer {
                 )?;
             }
             let (cli, go) = self.fetch_pair(checkpoint.height).await?;
-            compare_remote(checkpoint.height, &cli, &go)?;
+            if let Err(err) = compare_remote(checkpoint.height, &cli, &go) {
+                self.fail(
+                    ValidationPhase::Mismatch,
+                    checkpoint.height,
+                    "restart_remote_mismatch",
+                    err.to_string(),
+                )?;
+            }
             if cli.block_hash != checkpoint.block_hash {
                 self.fail(
                     ValidationPhase::Mismatch,
@@ -139,7 +148,7 @@ impl Synchronizer {
                     "persisted state root differs from both upstreams",
                 )?;
             }
-            self.gates.mark_verified(checkpoint);
+            self.gates.mark_verified(checkpoint)?;
         }
         Ok(())
     }
@@ -226,12 +235,7 @@ impl Synchronizer {
                 .executor
                 .checkpoint()?
                 .ok_or_else(|| anyhow::anyhow!("caught-up validator has no checkpoint"))?;
-            let current = self.gates.status();
-            if current.phase != ValidationPhase::Healthy
-                || current.verified.as_ref() != Some(&point)
-            {
-                self.gates.mark_verified(point);
-            }
+            self.verify_caught_up_checkpoint(point).await?;
             return Ok(LoopOutcome::Waiting);
         };
         if next > common_tip {
@@ -239,12 +243,7 @@ impl Synchronizer {
                 .executor
                 .checkpoint()?
                 .ok_or_else(|| anyhow::anyhow!("caught-up validator has no checkpoint"))?;
-            let current = self.gates.status();
-            if current.phase != ValidationPhase::Healthy
-                || current.verified.as_ref() != Some(&point)
-            {
-                self.gates.mark_verified(point);
-            }
+            self.verify_caught_up_checkpoint(point).await?;
             return Ok(LoopOutcome::Waiting);
         }
         self.gates.begin_verifying();
@@ -370,7 +369,40 @@ impl Synchronizer {
             height,
             block_hash: outcome.block_hash,
             state_root: outcome.state_root,
-        });
+        })?;
+        Ok(())
+    }
+
+    async fn verify_caught_up_checkpoint(&self, point: VerifiedPoint) -> Result<()> {
+        let (cli, go) = self.fetch_pair(point.height).await?;
+        if let Err(err) = compare_remote(point.height, &cli, &go) {
+            self.fail(
+                ValidationPhase::Mismatch,
+                point.height,
+                "tip_remote_mismatch",
+                err.to_string(),
+            )?;
+        }
+        if cli.block_hash != point.block_hash {
+            self.fail(
+                ValidationPhase::Mismatch,
+                point.height,
+                "tip_block_mismatch",
+                "caught-up block hash differs from both upstreams",
+            )?;
+        }
+        if cli.state_root != point.state_root {
+            self.fail(
+                ValidationPhase::Mismatch,
+                point.height,
+                "tip_state_root_mismatch",
+                "caught-up state root differs from both upstreams",
+            )?;
+        }
+        let current = self.gates.status();
+        if current.phase != ValidationPhase::Healthy || current.verified.as_ref() != Some(&point) {
+            self.gates.mark_verified(point)?;
+        }
         Ok(())
     }
 
@@ -398,7 +430,7 @@ impl Synchronizer {
         code: &str,
         detail: impl Into<String>,
     ) -> Result<()> {
-        let incident = self.gates.quarantine(phase, height, code, detail);
+        let incident = self.gates.quarantine(phase, height, code, detail)?;
         tracing::error!(
             target: "neo_validator",
             height,

@@ -229,6 +229,8 @@ pub struct TaskManager {
     last_persisted_at: std::time::Instant,
     global_inv_tasks: TaskCounter<UInt256>,
     global_index_tasks: TaskCounter<u32>,
+    /// Non-frontier heights whose eviction/duplicate release waits until tip advances.
+    deferred_block_heights: std::collections::HashSet<u32>,
     /// Download counters reported by, and reset after, each timer tick.
     tick: TickStats,
     timer_interval: Duration,
@@ -276,6 +278,7 @@ impl TaskManager {
             last_persisted_at: std::time::Instant::now(),
             global_inv_tasks: TaskCounter::with_capacity(256),
             global_index_tasks: TaskCounter::with_capacity(BLOCK_INDEX_LOOKAHEAD as usize),
+            deferred_block_heights: std::collections::HashSet::new(),
             tick: TickStats::default(),
             timer_interval: TIMER_INTERVAL,
             task_timeout: TASK_TIMEOUT,

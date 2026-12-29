@@ -235,7 +235,7 @@ fn parse_group(obj: &Map<String, Value>) -> Result<ContractGroup> {
         .map_err(|e| Error::invalid_data(format!("Invalid group pubkey: {e}")))?;
 
     let sig_str = required_string(obj, "signature")?;
-    let signature = Base64::decode(&sig_str)
+    let signature = Base64::decode_dotnet_semantics(&sig_str)
         .map_err(|e| Error::invalid_data(format!("Invalid group signature base64: {e}")))?;
     if signature.len() != 64 {
         return Err(Error::invalid_data(format!(
@@ -246,32 +246,60 @@ fn parse_group(obj: &Map<String, Value>) -> Result<ContractGroup> {
     Ok(ContractGroup::new(pub_key, signature))
 }
 
-fn parse_csharp_parameter_type(s: &str) -> Result<ContractParameterType> {
-    match s {
-        "Any" => Ok(ContractParameterType::Any),
-        "Boolean" => Ok(ContractParameterType::Boolean),
-        "Integer" => Ok(ContractParameterType::Integer),
-        "ByteArray" => Ok(ContractParameterType::ByteArray),
-        "String" => Ok(ContractParameterType::String),
-        "Hash160" => Ok(ContractParameterType::Hash160),
-        "Hash256" => Ok(ContractParameterType::Hash256),
-        "PublicKey" => Ok(ContractParameterType::PublicKey),
-        "Signature" => Ok(ContractParameterType::Signature),
-        "Array" => Ok(ContractParameterType::Array),
-        "Map" => Ok(ContractParameterType::Map),
-        "InteropInterface" => Ok(ContractParameterType::InteropInterface),
-        "Void" => Ok(ContractParameterType::Void),
-        _ => {
-            if let Ok(byte) = s.parse::<u8>()
-                && let Some(parsed) = ContractParameterType::from_byte(byte)
-            {
-                return Ok(parsed);
-            }
-            Err(Error::serialization(format!(
-                "Invalid ContractParameterType: {s}"
-            )))
-        }
+fn parse_param_name(name: &str) -> Option<u8> {
+    match name {
+        "Any" => Some(ContractParameterType::Any as u8),
+        "Boolean" => Some(ContractParameterType::Boolean as u8),
+        "Integer" => Some(ContractParameterType::Integer as u8),
+        "ByteArray" => Some(ContractParameterType::ByteArray as u8),
+        "String" => Some(ContractParameterType::String as u8),
+        "Hash160" => Some(ContractParameterType::Hash160 as u8),
+        "Hash256" => Some(ContractParameterType::Hash256 as u8),
+        "PublicKey" => Some(ContractParameterType::PublicKey as u8),
+        "Signature" => Some(ContractParameterType::Signature as u8),
+        "Array" => Some(ContractParameterType::Array as u8),
+        "Map" => Some(ContractParameterType::Map as u8),
+        "InteropInterface" => Some(ContractParameterType::InteropInterface as u8),
+        "Void" => Some(ContractParameterType::Void as u8),
+        _ => None,
     }
+}
+
+fn parse_csharp_parameter_type(s: &str) -> Result<ContractParameterType> {
+    let trimmed = s.trim();
+    if let Some(first) = trimmed.as_bytes().first() {
+        if first.is_ascii_digit() || *first == b'+' || *first == b'-' {
+            let byte = if let Some(rest) = trimmed.strip_prefix('-') {
+                if !rest.is_empty() && rest.bytes().all(|b| b == b'0') {
+                    0u8
+                } else {
+                    return Err(Error::serialization(format!(
+                        "Invalid ContractParameterType: {s}"
+                    )));
+                }
+            } else {
+                trimmed.parse::<u8>().map_err(|_| {
+                    Error::serialization(format!("Invalid ContractParameterType: {s}"))
+                })?
+            };
+            return ContractParameterType::from_byte(byte).ok_or_else(|| {
+                Error::serialization(format!("Invalid ContractParameterType: {s}"))
+            });
+        }
+        let mut acc = 0u8;
+        for part in trimmed.split(',') {
+            let name = part.trim();
+            let val = parse_param_name(name).ok_or_else(|| {
+                Error::serialization(format!("Invalid ContractParameterType: {s}"))
+            })?;
+            acc |= val;
+        }
+        return ContractParameterType::from_byte(acc)
+            .ok_or_else(|| Error::serialization(format!("Invalid ContractParameterType: {s}")));
+    }
+    Err(Error::serialization(format!(
+        "Invalid ContractParameterType: {s}"
+    )))
 }
 
 fn parse_param(obj: &Map<String, Value>) -> Result<ContractParameterDefinition> {
@@ -448,4 +476,84 @@ fn parse_permission(obj: &Map<String, Value>) -> Result<ContractPermission> {
         }
     }
     Ok(ContractPermission::new(contract, methods))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_cryptography::Secp256r1Crypto;
+    use serde_json::json;
+
+    #[test]
+    fn parse_group_accepts_dotnet_base64_variants() {
+        let sk = Secp256r1Crypto::generate_private_key();
+        let pk = Secp256r1Crypto::derive_public_key(&sk).expect("pubkey");
+        let sig = [0x5Au8; 64];
+        let b64 = Base64::encode(sig);
+        let wrapped = format!("{}\r\n  {}\n", &b64[..40], &b64[40..]);
+        let mut chars: Vec<char> = b64.chars().collect();
+        // Flip unused low bit in char 85 before "==" padding.
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let pos = alphabet.find(chars[85]).expect("base64 char");
+        chars[85] = alphabet.chars().nth(pos ^ 1).expect("mutated char");
+        let non_canonical: String = chars.into_iter().collect();
+
+        for encoded in [wrapped, non_canonical] {
+            let val = json!({
+                "pubkey": Hex::encode(&pk),
+                "signature": encoded,
+            });
+            let group = parse_group(val.as_object().expect("obj")).expect("dotnet base64");
+            assert_eq!(group.signature, sig);
+        }
+    }
+
+    #[test]
+    fn parse_csharp_parameter_type_matches_dotnet_enum_parse() {
+        let ok_cases = [
+            ("Integer", ContractParameterType::Integer),
+            (" Integer ", ContractParameterType::Integer),
+            ("\t17\r\n", ContractParameterType::Integer),
+            ("\u{00A0}Integer\u{00A0}", ContractParameterType::Integer),
+            (" +017 ", ContractParameterType::Integer),
+            ("017", ContractParameterType::Integer),
+            ("-0", ContractParameterType::Any),
+            (" -00 ", ContractParameterType::Any),
+            ("255", ContractParameterType::Void),
+            ("Any, Integer", ContractParameterType::Integer),
+            ("Boolean, ByteArray", ContractParameterType::ByteArray),
+            ("ByteArray, Integer", ContractParameterType::String),
+            ("Boolean, Boolean", ContractParameterType::Boolean),
+            ("Boolean, Void", ContractParameterType::Void),
+        ];
+        for (input, expected) in ok_cases {
+            assert_eq!(
+                parse_csharp_parameter_type(input).expect(input),
+                expected,
+                "input={input:?}"
+            );
+        }
+        let err_cases = [
+            "",
+            "   ",
+            "+ 17",
+            "-1",
+            "0x11",
+            "256",
+            "Any, 0",
+            "0, Any",
+            "16, 18",
+            "Any, 17",
+            "17, Integer",
+            "Any,",
+            ",Any",
+            "integer",
+        ];
+        for input in err_cases {
+            assert!(
+                parse_csharp_parameter_type(input).is_err(),
+                "expected err for {input:?}"
+            );
+        }
+    }
 }

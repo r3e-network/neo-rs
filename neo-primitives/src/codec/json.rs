@@ -741,8 +741,9 @@ fn write_csharp_json_number<W: Write>(writer: &mut W, value: f64) -> Result<(), 
         writer.write_all(b"-").map_err(io_err)?;
     }
     let abs = value.abs();
-    // Fast path for exact non-negative integers within C# fixed-point range (< 1e17).
-    if abs.fract() == 0.0 && abs < 1e17 {
+    // Fast path for exact IEEE-754 safe integers (<= 2^53). Larger values must use
+    // shortest round-trip formatting to match .NET 10 Utf8JsonWriter.
+    if abs.fract() == 0.0 && abs <= 9_007_199_254_740_992.0 {
         let mut num_buf = StackFmtBuf::<24>::new();
         let _ = fmt::Write::write_fmt(&mut num_buf, format_args!("{}", abs as u64));
         return writer
@@ -838,5 +839,24 @@ mod tests {
         );
         let err = write_csharp_json_slice_bounded(&[&value], 16).unwrap_err();
         assert!(matches!(err, JsonError::OutputTooLarge(16)));
+    }
+
+    #[test]
+    fn csharp_writer_formats_large_integers_like_dotnet10() {
+        let cases = [
+            (9_007_199_254_740_992.0_f64, "9007199254740992"),
+            (18_014_398_509_481_984.0_f64, "18014398509481984"),
+            (36_028_797_018_963_968.0_f64, "36028797018963970"),
+            (50_000_000_000_000_008.0_f64, "50000000000000010"),
+            (72_057_594_037_927_936.0_f64, "72057594037927940"),
+            (99_999_999_999_999_984.0_f64, "99999999999999980"),
+            (-36_028_797_018_963_968.0_f64, "-36028797018963970"),
+            (1e17_f64, "1E+17"),
+        ];
+        for (input, expected) in cases {
+            let mut out = Vec::new();
+            write_csharp_json_number(&mut out, input).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "input={input}");
+        }
     }
 }

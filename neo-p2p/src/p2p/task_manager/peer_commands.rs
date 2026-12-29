@@ -53,6 +53,11 @@ pub(super) fn disconnect(
     peer.try_send(RemoteNodeCommand::Disconnect { reason, fault })
 }
 
+/// Allows one repeated delivery of `hash` by `peer` after cache eviction.
+pub(super) fn expect_repeat(peer: &PeerRef, hash: UInt256) -> ChannelResult<()> {
+    peer.try_send(RemoteNodeCommand::ExpectRepeat { hash })
+}
+
 fn send_protocol_message(peer: &PeerRef, message: ProtocolMessage) -> ChannelResult<()> {
     peer.try_send(RemoteNodeCommand::Send(NetworkMessage::new(message)))
 }

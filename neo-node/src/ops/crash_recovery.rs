@@ -363,13 +363,32 @@ pub(crate) fn clear_running_lock(storage_dir: &Path) {
     }
 }
 
+/// Returns whether a prior crash marker or recovery env var requests startup reconciliation.
+pub(crate) fn has_recovery_trigger(storage_dir: &Path) -> bool {
+    storage_dir.join(CRASH_LATEST_FILE).exists()
+        || storage_dir.join(RUNNING_LOCK_FILE).exists()
+        || std::env::var_os(crate::ops::supervisor::RECOVER_AFTER_CRASH_ENV).is_some()
+}
+
 /// Detects an unhandled prior crash (`crash-latest.json` or stale `RUNNING.lock`),
 /// quarantines any in-flight poison-pill unconfirmed transaction into `TxAnomalyFirewall`,
 /// archives the bundle, and returns a sanitized [`CrashPostmortem`].
+#[cfg(test)]
 pub(crate) fn reconcile_previous_boot(
     storage_dir: &Path,
     backend: &str,
     system: &Arc<NeoSystem>,
+) -> Option<CrashPostmortem> {
+    reconcile_previous_boot_with_repairs(storage_dir, backend, system, None)
+}
+
+/// Same as [`reconcile_previous_boot`], reusing `pre_repaired` when JSONL tails
+/// were already repaired before operational services opened their handles.
+pub(crate) fn reconcile_previous_boot_with_repairs(
+    storage_dir: &Path,
+    backend: &str,
+    system: &Arc<NeoSystem>,
+    pre_repaired: Option<Vec<String>>,
 ) -> Option<CrashPostmortem> {
     let latest_path = storage_dir.join(CRASH_LATEST_FILE);
     let lock_path = storage_dir.join(RUNNING_LOCK_FILE);
@@ -382,7 +401,9 @@ pub(crate) fn reconcile_previous_boot(
         return None;
     }
 
-    let heal_report = crate::ops::doctor::run_startup_self_heal(storage_dir, backend);
+    let repaired_files = pre_repaired.unwrap_or_else(|| {
+        crate::ops::doctor::run_startup_self_heal(storage_dir, backend).repaired_files
+    });
     let now_ms = unix_millis();
     let mut quarantined_targets = Vec::new();
     let (kind, message, block_height) = if has_crash_bundle {
@@ -449,7 +470,7 @@ pub(crate) fn reconcile_previous_boot(
         message,
         block_height,
         quarantined_targets,
-        repaired_files: heal_report.repaired_files,
+        repaired_files,
     };
     warn!(
         target: "neo::crash",

@@ -215,7 +215,8 @@ impl StoreCache {
                     )),
                 };
             }
-            if let Some(commit_result) = if store_arc.supports_owned_raw_commit() {
+            if let Some(commit_result) = if consumed_owned && store_arc.supports_owned_raw_commit()
+            {
                 self.data_cache
                     .with_tracked_and_owned_raw_entries(|entries, raw_puts| {
                         store_arc.commit_tracked_and_owned_raw_entries(

@@ -161,6 +161,7 @@ fn fetch_external_tip_anchors_blocking(
     height: u32,
 ) -> Result<Vec<ExternalTipAnchor>> {
     let client = reqwest::blocking::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())

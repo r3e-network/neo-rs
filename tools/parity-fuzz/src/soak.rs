@@ -580,13 +580,18 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
     let elapsed = started.elapsed();
     state.print_telemetry(elapsed);
     state.save_checkpoint(&cfg.corpus_dir, &cfg.out_dir, elapsed);
+    if state.internal_bugs.load(Ordering::Relaxed) > 0 {
+        return Err("soak detected internal neo-rs bugs".to_string());
+    }
+    if state.rs_outliers.load(Ordering::Relaxed) > 0 {
+        return Err("soak detected neo-rs consensus outliers".to_string());
+    }
+    if !cfg.no_oracle && state.oracle_checked.load(Ordering::Relaxed) == 0 {
+        return Err("soak completed with zero oracle checks".to_string());
+    }
     println!(
         "[soak] finished cleanly -> {}",
         cfg.out_dir.join("soak_summary.json").display()
     );
-
-    if state.internal_bugs.load(Ordering::Relaxed) > 0 {
-        return Err("soak detected internal neo-rs bugs".to_string());
-    }
     Ok(())
 }

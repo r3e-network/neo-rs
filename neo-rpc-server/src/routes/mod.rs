@@ -1125,8 +1125,10 @@ pub(crate) fn build_discovery_and_mcp_routes(
                 if let Some(limit) = max_fee_datoshi {
                     params.push(json!({ "maxFeeDatoshi": limit }));
                 }
-                self.call_rpc("experimental_agentsimulatetransaction", &params)
-                    .map_err(Self::chain_error)
+                crate::smart_contract::invocation::with_suppressed_ticket_registration(|| {
+                    self.call_rpc("experimental_agentsimulatetransaction", &params)
+                })
+                .map_err(Self::chain_error)
             }
         }
 

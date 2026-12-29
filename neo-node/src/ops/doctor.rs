@@ -476,11 +476,9 @@ const RECOVERABLE_JSONL_FILES: &[&str] = &[
     "diagnostics-audit.jsonl.episodes",
 ];
 
-/// Runs non-destructive self-healing over recoverable operational JSONL tails
-/// (backing up any stripped trailing bytes to `<file>.corrupt-tail.bak`) while
-/// never modifying `consensus-watermark-*.jsonl` or MDBX ledger data.
-pub(crate) fn run_startup_self_heal(storage_dir: &Path, backend: &str) -> SelfHealReport {
-    let mut report = SelfHealReport::default();
+/// Repairs recoverable operational JSONL tails before services open those files.
+pub(crate) fn repair_recoverable_jsonl_tails(storage_dir: &Path) -> Vec<String> {
+    let mut repaired_files = Vec::new();
     for file_name in RECOVERABLE_JSONL_FILES {
         // Explicit defense-in-depth guard: never touch consensus watermarks.
         if file_name.starts_with("consensus-watermark-") {
@@ -488,9 +486,20 @@ pub(crate) fn run_startup_self_heal(storage_dir: &Path, backend: &str) -> SelfHe
         }
         let path = storage_dir.join(file_name);
         if repair_torn_jsonl_tail(&path).unwrap_or(false) {
-            report.repaired_files.push((*file_name).to_owned());
+            repaired_files.push((*file_name).to_owned());
         }
     }
+    repaired_files
+}
+
+/// Runs non-destructive self-healing over recoverable operational JSONL tails
+/// (backing up any stripped trailing bytes to `<file>.corrupt-tail.bak`) while
+/// never modifying `consensus-watermark-*.jsonl` or MDBX ledger data.
+pub(crate) fn run_startup_self_heal(storage_dir: &Path, backend: &str) -> SelfHealReport {
+    let mut report = SelfHealReport {
+        repaired_files: repair_recoverable_jsonl_tails(storage_dir),
+        checks_failed: 0,
+    };
     let checks = run_local_diagnostics(Some(storage_dir), backend);
     report.checks_failed = checks
         .iter()

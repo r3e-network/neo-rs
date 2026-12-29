@@ -406,7 +406,7 @@ impl RemoteNode {
             return Ok(());
         }
 
-        if !self.known_hashes.try_add(hash) {
+        if !self.known_hashes.try_add(hash) && !self.expected_repeats.remove(&hash) {
             let contiguous_frontier = self.reprocess_frontier > current_height
                 && should_reprocess_known_block(block_idx, self.reprocess_frontier);
             if !should_reprocess_known_block(block_idx, current_height) && !contiguous_frontier {

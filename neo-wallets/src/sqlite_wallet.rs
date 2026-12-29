@@ -345,6 +345,25 @@ impl SqliteWalletAccount {
         }
     }
 
+    fn key_matches_account(&self, key_pair: &KeyPair) -> bool {
+        if key_pair.get_script_hash() == self.script_hash {
+            return true;
+        }
+        let Some(contract) = self.contract.as_ref() else {
+            return false;
+        };
+        if ContractHelper::is_signature_contract(&contract.script) {
+            return contract.script == key_pair.get_verification_script();
+        }
+        if let Some((_, pubkeys)) = ContractHelper::parse_multi_sig_contract(&contract.script) {
+            let compressed = key_pair.compressed_public_key();
+            return pubkeys
+                .iter()
+                .any(|pk| pk.as_slice() == compressed.as_slice());
+        }
+        false
+    }
+
     fn resolve_key(&self) -> WalletResult<KeyPair> {
         self.ensure_unlocked()?;
         if let Some(key) = self.cached_key.read().as_ref() {
@@ -360,6 +379,11 @@ impl SqliteWalletAccount {
             &self.scrypt,
         )?);
         let key = KeyPair::from_private_key(raw.as_slice())?;
+        if !self.key_matches_account(&key) {
+            return Err(WalletError::InvalidPrivateKey(
+                "decrypted key does not match account script hash or contract".to_string(),
+            ));
+        }
         *self.cached_key.write() = Some(key.clone());
         Ok(key)
     }
@@ -437,6 +461,11 @@ impl WalletAccount for SqliteWalletAccount {
             &self.scrypt,
         )?);
         let key = KeyPair::from_private_key(raw.as_slice())?;
+        if !self.key_matches_account(&key) {
+            return Err(WalletError::InvalidPrivateKey(
+                "decrypted key does not match account script hash or contract".to_string(),
+            ));
+        }
         *self.cached_key.write() = Some(key);
         self.account_locked.store(false, Ordering::Release);
         Ok(true)
@@ -806,6 +835,18 @@ impl SqliteWallet {
 
         // Single lock order: conn -> accounts -> master_key / encrypted_master_key / password_hash.
         let mut conn = self.conn.lock();
+        if contract.is_none()
+            && key_pair.is_none()
+            && self
+                .accounts
+                .read()
+                .get(&script_hash)
+                .is_some_and(|existing| existing.contract().is_some())
+        {
+            return Err(WalletError::Other(
+                "Account.Contract requires Account.Key in C# SQLiteWallet schema".to_string(),
+            ));
+        }
         let nep2_key = if let Some(existing) = existing_nep2 {
             Some(existing)
         } else if let Some(key) = key_pair {
@@ -1612,5 +1653,47 @@ mod tests {
         wallet.lock();
         assert!(wallet.unlock("Final3!").unwrap());
         assert!(wallet.sign(b"check2", &sh).is_ok());
+    }
+
+    #[test]
+    fn test_watch_only_collision_preserves_keyed_account_and_mismatch_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("collision.db3");
+        let db_str = db_path.to_str().expect("utf8");
+        let settings = Arc::new(ProtocolSettings::testnet());
+
+        let wallet =
+            SqliteWallet::create(db_str, "Pass1!", Arc::clone(&settings), fast_scrypt()).unwrap();
+        let acc = wallet.create_account(&[0x61u8; 32]).unwrap();
+        let sh = acc.script_hash();
+        assert!(wallet.create_account_watch_only(sh).is_err());
+        let live = wallet.get_account(&sh).expect("still present");
+        assert!(live.has_key());
+        assert!(live.contract().is_some());
+
+        // Tamper Nep2key with another key and verify resolve_key / unlock reject it.
+        let other = KeyPair::from_private_key(&[0x62u8; 32]).unwrap();
+        let master = wallet.master_key.read().clone().unwrap();
+        let wrong_nep2 = nep2::encrypt_to_string_with_key_bytes(
+            other.private_key(),
+            master.as_slice(),
+            settings.address_version,
+            &fast_scrypt(),
+        )
+        .unwrap();
+        drop(master);
+        wallet
+            .conn
+            .lock()
+            .execute(
+                r#"UPDATE "Account" SET "Nep2key" = ?1"#,
+                params![wrong_nep2],
+            )
+            .unwrap();
+        drop(wallet);
+        let reopened = SqliteWallet::open(db_str, "Pass1!", settings).unwrap();
+        let mut tampered = reopened.accounts.read().get(&sh).unwrap().clone_handle();
+        assert!(reopened.sign(b"msg", &sh).is_err());
+        assert!(tampered.unlock("Pass1!").is_err());
     }
 }

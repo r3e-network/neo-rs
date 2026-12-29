@@ -965,5 +965,54 @@ async fn rejected_unverified_block_notifies_originating_peer() {
     assert_eq!(outcome.hash, bad_hash);
     assert_eq!(outcome.block_index, Some(1));
     assert_eq!(outcome.result, VerifyResult::Invalid);
-    assert!(!blockchain.unverified_replies.lock().contains_key(&bad_hash));
+    assert!(blockchain.unverified_replies.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn witness_variant_rejection_penalizes_only_bad_peer() {
+    let settings = ProtocolSettings::mainnet();
+    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
+    let context = system.context();
+    timeout(Duration::from_secs(2), async {
+        while system.ledger_context().block_hash_at(0).is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("genesis persisted");
+
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+
+    let mut good_copy = neo_protocol::payloads::Block::new();
+    good_copy.header.set_index(1);
+    good_copy.header.set_nonce(77);
+    good_copy.header.witness = neo_protocol::witness::Witness::new_with_scripts(vec![1], vec![2]);
+    let mut bad_copy = good_copy.clone();
+    bad_copy.header.witness = neo_protocol::witness::Witness::new_with_scripts(vec![9], vec![9]);
+    let shared_hash = good_copy.hash();
+    assert_eq!(bad_copy.hash(), shared_hash);
+
+    let (honest_tx, mut honest_rx) = mpsc::channel(4);
+    let (bad_tx, mut bad_rx) = mpsc::channel(4);
+    assert!(blockchain.add_unverified_block_from_sender(
+        Arc::new(good_copy),
+        Some("honest"),
+        Some(honest_tx),
+    ));
+    assert!(blockchain.add_unverified_block_from_sender(
+        Arc::new(bad_copy),
+        Some("attacker"),
+        Some(bad_tx),
+    ));
+
+    let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+    blockchain.handle_drain_unverified(&cmd_tx).await;
+    // LIFO pops attacker's variant first; both fail unsigned header check,
+    // each receiving its own rejection instead of blaming honest twice or wrong peer.
+    let bad_outcome = bad_rx.try_recv().expect("attacker penalized");
+    assert_eq!(bad_outcome.hash, shared_hash);
+    assert_eq!(bad_outcome.result, VerifyResult::Invalid);
+    let _ = honest_rx.try_recv();
+    assert!(blockchain.unverified_replies.lock().is_empty());
 }

@@ -1874,3 +1874,46 @@ fn overlay_read_precedence_matches_commit_order_across_all_arenas() {
         Some(b"singleton-v4".to_vec())
     );
 }
+
+#[test]
+fn raw_commit_without_pre_read_preserves_post_commit_views() {
+    use crate::persistence::{StoreCache, providers::MemoryStore, write_store::WriteStore};
+
+    let mut store = MemoryStore::new();
+    let key = StorageKey::create(i32::MIN, 4);
+    store.put(key.to_array(), vec![1]).unwrap();
+    let mut writer = StoreCache::new_from_snapshot(store.snapshot());
+    let root = writer.data_cache_arc();
+    assert!(root.pinned_view_for_contract(i32::MIN).is_some());
+    root.stage_bulk_raw_slice(&key.to_array(), &[2]).unwrap();
+    writer.try_commit().unwrap();
+    assert_eq!(root.get(&key), Some(item(&[2])));
+    assert_eq!(root.pinned_view_for_contract(i32::MIN), None);
+    assert_eq!(
+        root.seek_limited(Some(&key), None, SeekDirection::Forward, 1),
+        vec![(key, item(&[2]))]
+    );
+}
+
+#[test]
+fn delete_readd_delete_after_commit_does_not_resurrect_snapshot() {
+    use crate::persistence::{StoreCache, providers::MemoryStore, write_store::WriteStore};
+
+    for unchecked in [false, true] {
+        let mut store = MemoryStore::new();
+        let key = StorageKey::new(7, b"k".to_vec());
+        store.put(key.to_array(), vec![0xAA]).unwrap();
+        let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+        cache.delete(key.clone());
+        cache.try_commit().unwrap();
+        assert_eq!(cache.get(&key), None);
+        cache.add(key.clone(), item(&[0xBB]));
+        assert_eq!(cache.get(&key), Some(item(&[0xBB])));
+        if unchecked {
+            cache.data_cache().delete_unchecked(key.clone()).unwrap();
+        } else {
+            cache.delete(key.clone());
+        }
+        assert_eq!(cache.get(&key), None, "unchecked={unchecked}");
+    }
+}

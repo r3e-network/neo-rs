@@ -38,7 +38,9 @@ impl StateServiceCommitHandlers {
         let height = block.index();
         let retain_pending_changes =
             context.is_some_and(StateCommitContext::has_post_persist_subscribers);
-        if self.is_catchup_mpt_deferred() && !retain_pending_changes {
+        let has_validated_subscribers =
+            context.is_some_and(StateCommitContext::has_validated_root_persisted_subscribers);
+        if self.is_catchup_mpt_deferred() && !retain_pending_changes && !has_validated_subscribers {
             self.catchup_deferred_dirty.store(true, Ordering::Release);
             return;
         }
@@ -121,7 +123,9 @@ impl StateServiceCommitHandlers {
         let height = block.index();
         let retain_pending_changes =
             context.is_some_and(StateCommitContext::has_post_persist_subscribers);
-        if self.is_catchup_mpt_deferred() && !retain_pending_changes {
+        let has_validated_subscribers =
+            context.is_some_and(StateCommitContext::has_validated_root_persisted_subscribers);
+        if self.is_catchup_mpt_deferred() && !retain_pending_changes && !has_validated_subscribers {
             self.catchup_deferred_dirty.store(true, Ordering::Release);
             return Ok(());
         }
@@ -212,7 +216,9 @@ impl StateServiceCommitHandlers {
         let index = block.index();
 
         if self.is_catchup_mpt_deferred()
-            && !context.is_some_and(StateCommitContext::has_post_persist_subscribers)
+            && !context.is_some_and(|c| {
+                c.has_post_persist_subscribers() || c.has_validated_root_persisted_subscribers()
+            })
         {
             return;
         }

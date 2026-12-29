@@ -57,7 +57,7 @@ pub fn openapi_spec_for(node_version: &str, caps: DiscoveryCapabilities) -> Valu
     }
     if caps.experimental {
         rpc_desc.push_str(
-            ", and extensions (experimental_debugtracescript, experimental_debugtracetransaction, experimental_debugtraceblock, experimental_agentsimulatetransaction, experimental_getstoragewithproof, experimental_getblockapplicationlogs, experimental_getblocktransfers, experimental_getblocktransfersrange, experimental_gettransactionstatus, experimental_getfeeinfo, experimental_validaterawtransaction, experimental_getbatchnep17balances, experimental_agentpolicyregister [auth], experimental_agentpolicyrevoke [auth], experimental_agentpolicyevaluate [auth], experimental_agentpolicyaudit [auth])",
+            ", and extensions (experimental_debugtracescript, experimental_debugtracetransaction, experimental_debugtraceblock, experimental_agentsimulatetransaction [auth], experimental_getstoragewithproof, experimental_getblockapplicationlogs, experimental_getblocktransfers, experimental_getblocktransfersrange, experimental_gettransactionstatus, experimental_getfeeinfo, experimental_validaterawtransaction, experimental_getbatchnep17balances, experimental_agentpolicyregister [auth], experimental_agentpolicyrevoke [auth], experimental_agentpolicyevaluate [auth], experimental_agentpolicyaudit [auth])",
         );
     }
     rpc_desc.push('.');
@@ -313,7 +313,7 @@ pub fn llms_txt_for(node_version: &str, caps: DiscoveryCapabilities) -> String {
     }
     if caps.experimental {
         rpc_methods.push_str(
-            ", `experimental_debugtracescript`, `experimental_debugtracetransaction`, `experimental_debugtraceblock`, `experimental_agentsimulatetransaction`, `experimental_getstoragewithproof`, `experimental_getblockapplicationlogs`, `experimental_getblocktransfers`, `experimental_getblocktransfersrange`, `experimental_gettransactionstatus`, `experimental_getfeeinfo`, `experimental_validaterawtransaction`, `experimental_getbatchnep17balances`, `experimental_agentpolicyregister` [auth], `experimental_agentpolicyrevoke` [auth], `experimental_agentpolicyevaluate` [auth], `experimental_agentpolicyaudit` [auth]",
+            ", `experimental_debugtracescript`, `experimental_debugtracetransaction`, `experimental_debugtraceblock`, `experimental_agentsimulatetransaction` [auth], `experimental_getstoragewithproof`, `experimental_getblockapplicationlogs`, `experimental_getblocktransfers`, `experimental_getblocktransfersrange`, `experimental_gettransactionstatus`, `experimental_getfeeinfo`, `experimental_validaterawtransaction`, `experimental_getbatchnep17balances`, `experimental_agentpolicyregister` [auth], `experimental_agentpolicyrevoke` [auth], `experimental_agentpolicyevaluate` [auth], `experimental_agentpolicyaudit` [auth]",
         );
     }
     let mcp_line = if caps.mcp_active() {

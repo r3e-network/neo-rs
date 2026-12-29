@@ -207,6 +207,7 @@ impl ConsensusService {
         // for the identical proposal (while earlier-view commits stay locked).
         self.reconcile_current_view_commits();
         self.promote_pending_commits()?;
+        self.check_commits()?;
 
         // If there are no transactions and we are not already finalized, respond immediately.
         if self.context.proposed_tx_hashes.is_empty()

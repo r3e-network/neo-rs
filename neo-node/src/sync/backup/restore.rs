@@ -25,7 +25,7 @@ fn occupied(path: &Path) -> Result<bool, String> {
 
 // Resolve existing parents without creating new directories during dry-run.
 // Use the resulting path for both comparison and publication.
-fn destination(path: &Path) -> Result<PathBuf, String> {
+pub(super) fn destination(path: &Path) -> Result<PathBuf, String> {
     let abs = absolute_target(path)?;
     if occupied(&abs)? && !fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
         return Err(format!(
@@ -61,7 +61,7 @@ fn destination(path: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-fn overlaps(a: &Path, b: &Path) -> bool {
+pub(super) fn overlaps(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     let (a, b) = (
         PathBuf::from(a.to_string_lossy().to_lowercase()),

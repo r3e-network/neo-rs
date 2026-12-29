@@ -39,7 +39,11 @@ impl TaskManager {
     /// Releases the index tasks of blocks a session dropped without persisting
     /// them, so other peers can be asked for those heights again.
     pub(super) fn release_evicted_received(session: &mut TaskSession, manager: &mut Self) {
+        let frontier = manager.last_seen_persisted_index.saturating_add(1);
         for index in session.drain_evicted_received_blocks() {
+            if index > frontier && manager.deferred_block_heights.len() < 4096 {
+                manager.deferred_block_heights.insert(index);
+            }
             if session.complete_index_task(index) {
                 manager.decrement_index_task(index);
             }

@@ -195,9 +195,7 @@ pub async fn ws_handler_with_replay_timeout(
 
                         match serde_json::from_str::<WsRequest>(text.as_str()) {
                             Ok(req) => {
-                                let (response, replay_from_block) =
-                                    handle_request(&req, &subscription_mgr, &mut subscription);
-                                if replay_from_block.is_some() && replay_bridge.is_some() {
+                                if replay_bridge.is_some() && request_wants_replay(&req) {
                                     let on_cooldown = last_replay.is_some_and(|prev| {
                                         now.saturating_duration_since(prev) < WS_REPLAY_COOLDOWN
                                     });
@@ -222,6 +220,8 @@ pub async fn ws_handler_with_replay_timeout(
                                     tokens -= WS_REPLAY_TOKEN_COST;
                                     last_replay = Some(now);
                                 }
+                                let (response, replay_from_block) =
+                                    handle_request(&req, &subscription_mgr, &mut subscription);
                                 if !send_ws_with_timeout(
                                     &mut tx,
                                     Message::Text(response.to_json().into()),
@@ -391,6 +391,12 @@ fn parse_event_types(params: &[serde_json::Value]) -> Vec<WsEventType> {
         .iter()
         .filter_map(|param| param.as_str()?.parse::<WsEventType>().ok())
         .collect()
+}
+
+fn request_wants_replay(req: &WsRequest) -> bool {
+    req.jsonrpc == "2.0"
+        && req.method == "subscribe"
+        && req.params.as_deref().and_then(parse_from_block).is_some()
 }
 
 fn parse_from_block(params: &[serde_json::Value]) -> Option<u32> {
@@ -583,6 +589,27 @@ mod tests {
         };
         let (_, replay2) = handle_request(&req_num, &mgr, &mut sub_id);
         assert_eq!(replay2, Some(99));
+    }
+
+    #[test]
+    fn request_wants_replay_prechecks_before_mutating_subscription() {
+        let with_replay = WsRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "subscribe".to_string(),
+            params: Some(vec![
+                serde_json::json!("block_added"),
+                serde_json::json!({ "from_block": 10 }),
+            ]),
+        };
+        let without_replay = WsRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(2)),
+            method: "subscribe".to_string(),
+            params: Some(vec![serde_json::json!("block_added")]),
+        };
+        assert!(request_wants_replay(&with_replay));
+        assert!(!request_wants_replay(&without_replay));
     }
 
     #[test]

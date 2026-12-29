@@ -447,6 +447,15 @@ mod tests {
         assert_eq!(approved["decision"], "approved");
         assert_eq!(approved["approved"], true);
 
+        let escalated_sim = call(
+            &server,
+            "experimental_agentsimulatetransaction",
+            json!([base64::engine::general_purpose::STANDARD.encode(script)]),
+        );
+        let escalated_ticket = escalated_sim["simulationTicket"]
+            .as_str()
+            .expect("escalated simulationTicket");
+
         // 5. Over rolling window escalates with exact challengeExpiresAtMs & digest.
         server.set_policy_vault_now_ms_for_test(1_200);
         let escalated = call(
@@ -457,7 +466,7 @@ mod tests {
                 "scriptHash": sim_hash,
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
-                "simulationTicket": ticket_hex,
+                "simulationTicket": escalated_ticket,
             }]),
         );
         assert_eq!(escalated["decision"], "require_human_approval");
@@ -468,7 +477,7 @@ mod tests {
             .as_str()
             .expect("challengeDigest");
         let hash_val = RpcServerWallet::parse_script_hash(&server, sim_hash).expect("hash");
-        let ticket_bytes = parse_fixed_hex::<32>(ticket_hex, "ticket").expect("ticket");
+        let ticket_bytes = parse_fixed_hex::<32>(escalated_ticket, "ticket").expect("ticket");
         let challenge = build_approval_challenge(
             "ai-ops-1",
             &hash_val,
@@ -494,7 +503,7 @@ mod tests {
                 "scriptHash": sim_hash,
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
-                "simulationTicket": ticket_hex,
+                "simulationTicket": escalated_ticket,
                 "humanApproval": {
                     "signature": sig_hex,
                     "expiresAtMs": exp,
@@ -513,7 +522,7 @@ mod tests {
                 "scriptHash": sim_hash,
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
-                "simulationTicket": ticket_hex,
+                "simulationTicket": escalated_ticket,
                 "humanApproval": {
                     "signature": sig_hex,
                     "expiresAtMs": exp,
@@ -621,5 +630,119 @@ mod tests {
             );
             assert_eq!(res["decision"], "denied", "{label} must be denied");
         }
+    }
+
+    #[tokio::test]
+    async fn single_use_ticket_session_binding_and_suppressed_mcp_preview() {
+        let system = test_system();
+        let config = crate::RpcServerConfig {
+            allow_diagnostic: true,
+            ..Default::default()
+        };
+        let mut server = RpcServer::new(system, config);
+        server.register_handlers(RpcServerSmartContract::register_handlers());
+        server.register_handlers(RpcServerWallet::register_handlers());
+
+        // Protected metadata check on experimental_agentsimulatetransaction.
+        let sc_handlers = RpcServerSmartContract::register_handlers();
+        let sim_handler = sc_handlers
+            .iter()
+            .find(|h| h.descriptor().name == "experimental_agentsimulatetransaction")
+            .expect("registered");
+        assert!(sim_handler.descriptor().requires_auth());
+
+        let script = [OpCode::PUSH1 as u8, OpCode::RET as u8];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(script);
+        let sim = call(
+            &server,
+            "experimental_agentsimulatetransaction",
+            json!([b64, [], { "sessionId": "sess-a" }]),
+        );
+        let ticket = sim["simulationTicket"].as_str().unwrap();
+        let hash = sim["summary"]["scriptHash"].as_str().unwrap();
+        let fee: u64 = sim["summary"]["gasConsumed"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        for sid in ["sess-a", "sess-b"] {
+            let _ = call(
+                &server,
+                "experimental_agentpolicyregister",
+                json!([{
+                    "sessionId": sid,
+                    "expiresAtMs": 100_000,
+                    "maxFeePerTxDatoshi": fee.saturating_add(100),
+                    "maxSpendPerTxDatoshi": 500,
+                    "maxSpendPerWindowDatoshi": 1000,
+                    "windowMs": 5_000,
+                    "allowedContracts": [hash],
+                    "requireSimulationTicket": true,
+                }]),
+            );
+        }
+        server.set_policy_vault_now_ms_for_test(1_000);
+        // Cross-session reuse denied.
+        let wrong_sess = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "sess-b",
+                "scriptHash": hash,
+                "feeDatoshi": fee,
+                "spendDatoshi": 1,
+                "simulationTicket": ticket,
+            }]),
+        );
+        assert_eq!(wrong_sess["decision"], "denied");
+
+        // Matching session succeeds once, replay denied.
+        let ok = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "sess-a",
+                "scriptHash": hash,
+                "feeDatoshi": fee,
+                "spendDatoshi": 1,
+                "simulationTicket": ticket,
+            }]),
+        );
+        assert_eq!(ok["decision"], "approved");
+        let replay = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "sess-a",
+                "scriptHash": hash,
+                "feeDatoshi": fee,
+                "spendDatoshi": 1,
+                "simulationTicket": ticket,
+            }]),
+        );
+        assert_eq!(replay["decision"], "denied");
+
+        // Suppressed MCP preview must NOT register a usable ticket.
+        let preview =
+            crate::smart_contract::invocation::with_suppressed_ticket_registration(|| {
+                call(
+                    &server,
+                    "experimental_agentsimulatetransaction",
+                    json!([b64, []]),
+                )
+            });
+        let preview_ticket = preview["simulationTicket"].as_str().unwrap();
+        let preview_eval = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "sess-a",
+                "scriptHash": hash,
+                "feeDatoshi": fee,
+                "spendDatoshi": 1,
+                "simulationTicket": preview_ticket,
+            }]),
+        );
+        assert_eq!(preview_eval["decision"], "denied");
     }
 }

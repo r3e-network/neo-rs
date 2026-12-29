@@ -342,7 +342,7 @@ impl ThreeWayTrio {
                 root_param.to_string()
             };
 
-            let extract_proofs = |resp: &Value| -> Vec<String> {
+            let extract_proofs = |resp: &Value| -> Vec<(String, Option<String>)> {
                 let Some(entry) = resp
                     .get("responses")
                     .and_then(Value::as_array)
@@ -354,15 +354,26 @@ impl ThreeWayTrio {
                     entry
                         .get("result")
                         .and_then(Value::as_str)
-                        .map_or_else(Vec::new, |s| vec![s.to_string()])
+                        .map_or_else(Vec::new, |s| vec![(s.to_string(), None)])
                 } else {
                     let mut out = Vec::new();
                     if let Some(obj) = entry.get("result").and_then(Value::as_object) {
-                        for k in ["firstProof", "lastProof"] {
+                        let results = obj.get("results").and_then(Value::as_array);
+                        let first_val = results
+                            .and_then(|a| a.first())
+                            .and_then(|e| e.get("value"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let last_val = results
+                            .and_then(|a| a.last())
+                            .and_then(|e| e.get("value"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        for (k, expected) in [("firstProof", first_val), ("lastProof", last_val)] {
                             if let Some(s) = obj.get(k).and_then(Value::as_str)
                                 && !s.is_empty()
                             {
-                                out.push(s.to_string());
+                                out.push((s.to_string(), expected));
                             }
                         }
                     }
@@ -376,7 +387,8 @@ impl ThreeWayTrio {
                 ("rs", extract_proofs(r_rs)),
             ];
             for (producer, proofs) in &producer_sets {
-                for proof_b64 in proofs {
+                for (proof_b64, expected_value) in proofs {
+                    let mut verified_values: Vec<(&str, String)> = Vec::new();
                     for verifier in ["cs", "go", "rs"] {
                         if *producer == verifier {
                             continue;
@@ -395,15 +407,23 @@ impl ThreeWayTrio {
                             "go" => self.go.call(&vreq),
                             _ => self.rs.call(&vreq),
                         };
-                        let ok = vresp.as_ref().is_ok_and(|vr| {
+                        let value = vresp.as_ref().ok().and_then(|vr| {
                             vr.get("responses")
                                 .and_then(Value::as_array)
                                 .and_then(|a| a.first())
-                                .is_some_and(|item| {
-                                    item.get("result").is_some_and(|v| !v.is_null())
-                                        && item.get("error").is_none_or(Value::is_null)
-                                })
+                                .filter(|item| item.get("error").is_none_or(Value::is_null))
+                                .and_then(|item| item.get("result"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
                         });
+                        let ok = match (value.as_deref(), expected_value.as_deref()) {
+                            (Some(actual), Some(expected)) => actual == expected,
+                            (Some(_), None) => true,
+                            (None, _) => false,
+                        };
+                        if let Some(v) = value {
+                            verified_values.push((verifier, v));
+                        }
                         if !ok {
                             issues.push(json!({
                                 "direction": format!("{producer}->{verifier}"),
@@ -411,6 +431,13 @@ impl ThreeWayTrio {
                                 "root_hash": root_hash,
                             }));
                         }
+                    }
+                    if verified_values.len() >= 2 && verified_values[0].1 != verified_values[1].1 {
+                        issues.push(json!({
+                            "direction": format!("{producer}->disagree"),
+                            "method": method,
+                            "root_hash": root_hash,
+                        }));
                     }
                 }
             }
@@ -867,6 +894,40 @@ impl ClusterLedger {
 ///    `RecoveryMessage` (liveness hardening, `lifecycle.rs`).
 /// 3. `consensus_fsm` suppressing `PrepareResponse` while holding an unverified
 ///    future-view self-`Commit` (`commit_view > current_view`, cross-view lock).
+fn is_ping_pong_with_trailing_bytes(msg_hex: &str, r_rs: &Value) -> bool {
+    let err = r_rs.get("error").and_then(Value::as_str).unwrap_or("");
+    if !err.to_ascii_lowercase().contains("trailing") {
+        return false;
+    }
+    let Ok(bytes) = hex::decode(msg_hex) else {
+        return false;
+    };
+    if bytes.len() < 3 || !matches!(bytes[1], 0x18 | 0x19) {
+        return false;
+    }
+    let compressed = (bytes[0] & 0x01) != 0;
+    let mut reader = neo_primitives::codec::MemoryReader::new(&bytes[2..]);
+    let Ok(payload_len) = reader.read_var_int(neo_p2p::p2p::PAYLOAD_MAX_SIZE as u64) else {
+        return false;
+    };
+    let pos = reader.position();
+    let Ok(payload_len) = usize::try_from(payload_len) else {
+        return false;
+    };
+    let Some(end) = (2 + pos).checked_add(payload_len) else {
+        return false;
+    };
+    let Some(raw) = bytes.get(2 + pos..end) else {
+        return false;
+    };
+    if compressed {
+        neo_primitives::codec::compression::decompress_lz4(raw, neo_p2p::p2p::PAYLOAD_MAX_SIZE)
+            .is_ok_and(|out| out.len() > 12)
+    } else {
+        raw.len() > 12
+    }
+}
+
 #[must_use]
 pub(crate) fn known_intentional_neors_policy(
     op: &str,
@@ -877,10 +938,9 @@ pub(crate) fn known_intentional_neors_policy(
 ) -> Option<&'static str> {
     if op == "p2p_decode" {
         let hex_s = req.get("msg_hex").and_then(Value::as_str).unwrap_or("");
-        if hex_s.len() >= 4
-            && matches!(hex_s.get(2..4), Some("18" | "19"))
-            && r_rs.get("ok").and_then(Value::as_bool) == Some(false)
+        if r_rs.get("ok").and_then(Value::as_bool) == Some(false)
             && r_cs.get("ok").and_then(Value::as_bool) == Some(true)
+            && is_ping_pong_with_trailing_bytes(hex_s, r_rs)
         {
             return Some("p2p_ping_pong_trailing_bytes");
         }
@@ -1025,13 +1085,24 @@ mod tests {
 
     #[test]
     fn known_intentional_policy_filters_only_audited_cases() {
-        // 1. Ping/Pong trailing bytes.
-        let ping_req = json!({ "op": "p2p_decode", "msg_hex": "0018010203" });
+        // 1. Ping/Pong trailing bytes (real 13-byte payload + trailing error).
+        let ping_req = json!({ "op": "p2p_decode", "msg_hex": "00180d00000000000000000000000000" });
         let ok = json!({ "ok": true });
-        let err = json!({ "ok": false });
+        let err = json!({ "ok": false, "error": "trailing bytes in Ping payload" });
         assert_eq!(
             known_intentional_neors_policy("p2p_decode", &ping_req, &ok, &ok, &err),
             Some("p2p_ping_pong_trailing_bytes")
+        );
+        // Valid 12-byte Ping or non-trailing error must NOT be suppressed.
+        let valid_ping = json!({ "op": "p2p_decode", "msg_hex": "00180c000000000000000000000000" });
+        assert_eq!(
+            known_intentional_neors_policy("p2p_decode", &valid_ping, &ok, &ok, &err),
+            None
+        );
+        let non_trailing = json!({ "ok": false, "error": "truncated" });
+        assert_eq!(
+            known_intentional_neors_policy("p2p_decode", &ping_req, &ok, &ok, &non_trailing),
+            None
         );
         // Other P2P command must NOT be suppressed.
         let other_req = json!({ "op": "p2p_decode", "msg_hex": "001100" });

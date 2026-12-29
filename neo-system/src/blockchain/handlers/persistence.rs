@@ -209,7 +209,9 @@ impl Blockchain {
                 });
         }
 
-        self.unverified_replies.lock().remove(&hash);
+        self.unverified_replies
+            .lock()
+            .retain(|_, (h, bh, _)| *h != index && *bh != hash);
         self.clear_unverified_replies_for(self.cache.remove_unverified_index(index));
         self.prune_unverified_senders_up_to(index);
 
@@ -246,7 +248,9 @@ impl Blockchain {
                     self.ledger.remove_transaction(&tx_hash);
                 }
             }
-            self.unverified_replies.lock().remove(&hash);
+            self.unverified_replies
+                .lock()
+                .retain(|_, (h, bh, _)| *h != index && *bh != hash);
             self.clear_unverified_replies_for(self.cache.remove_unverified_index(index));
         }
         self.prune_unverified_senders_up_to(last_index);
@@ -318,7 +322,7 @@ impl Blockchain {
     }
 
     fn repark_block(&self, retained: RetainedBlock) {
-        let (_, evicted) = self.cache.admit_unverified_with_evictions(
+        let (_, _, evicted) = self.cache.admit_unverified_with_evictions(
             Arc::clone(&retained.block),
             retained.hash,
             Some(retained),
@@ -442,7 +446,7 @@ impl Blockchain {
                     "batch pre-verify: dropping invalid cached block"
                 );
                 self.cache.discard_verified_twin(&retained);
-                self.penalize_rejected_unverified(bad_height, retained.hash);
+                self.penalize_rejected_unverified(retained.entry_id, bad_height, retained.hash);
                 let _ = context.task_manager.forget_hash(retained.hash);
                 self.unverified_senders.lock().remove(&bad_height);
                 drop(retained);
@@ -479,12 +483,14 @@ impl Blockchain {
             && !context
                 .event_bus()
                 .has_validated_root_persisted_subscribers();
-        if mpt_defer_eligible
-            && let Some(handlers) = system.state_commit_handlers()
-            && handlers.can_defer_mpt_for_catchup()
-            && catchup_lag > CATCHUP_DEFER_MPT_LAG_BLOCKS
-        {
-            handlers.set_catchup_defer_mpt(true);
+        if let Some(handlers) = system.state_commit_handlers() {
+            if !mpt_defer_eligible {
+                handlers.set_catchup_defer_mpt(false);
+            } else if handlers.can_defer_mpt_for_catchup()
+                && catchup_lag > CATCHUP_DEFER_MPT_LAG_BLOCKS
+            {
+                handlers.set_catchup_defer_mpt(true);
+            }
         }
         let exec_blocks = persisted_arcs.clone();
         let started = std::time::Instant::now();

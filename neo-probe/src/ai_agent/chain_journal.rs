@@ -47,7 +47,10 @@ impl Default for RotationPolicy {
 
 impl RotationPolicy {
     fn is_valid(self) -> bool {
-        self.generations != 0 && self.max_bytes != 0 && self.max_entries != 0
+        self.generations != 0
+            && self.generations < u32::MAX
+            && self.max_bytes != 0
+            && self.max_entries != 0
     }
 }
 
@@ -286,14 +289,16 @@ impl ChainJournal {
         self.file.close();
         let shift_result = (|| {
             // Drop generations beyond the retention count (e.g. after the policy shrank).
-            let mut stale = self.policy.generations + 1;
-            loop {
-                let candidate = generation_path(&self.path, stale);
-                if !candidate.exists() {
-                    break;
+            let max_keep = self.policy.generations;
+            for candidate in discover_generations(&self.path) {
+                let gen_num = candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.rsplit('.').next())
+                    .and_then(|s| s.parse::<u32>().ok());
+                if gen_num.is_some_and(|g| g > max_keep) {
+                    std::fs::remove_file(candidate).map_err(|_| E::unavailable())?;
                 }
-                std::fs::remove_file(candidate).map_err(|_| E::unavailable())?;
-                stale += 1;
             }
             // Drop the oldest retained generation and shift the remaining ones down.
             let generations = self.policy.generations;
@@ -309,6 +314,8 @@ impl ChainJournal {
                 }
             }
             std::fs::rename(&self.path, generation_path(&self.path, 1))
+                .map_err(|_| E::unavailable())?;
+            neo_primitives::durable_fs::sync_parent_directory(&self.path)
                 .map_err(|_| E::unavailable())?;
             self.file.reopen().map_err(|_| E::unavailable())?;
             Ok::<(), E>(())

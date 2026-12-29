@@ -71,11 +71,13 @@ async fn block_advanced_during_forward_discards_upstream_response() {
 
 fn healthy_gates() -> GateRegistry {
     let gates = GateRegistry::default();
-    gates.mark_verified(VerifiedPoint {
-        height: 7,
-        block_hash: UInt256::zero(),
-        state_root: UInt256::zero(),
-    });
+    gates
+        .mark_verified(VerifiedPoint {
+            height: 7,
+            block_hash: UInt256::zero(),
+            state_root: UInt256::zero(),
+        })
+        .unwrap();
     gates
 }
 
@@ -134,12 +136,14 @@ async fn spawn_upstream(
                     let request: Value = serde_json::from_slice(&bytes).unwrap();
                     let id = request["id"].clone();
                     if call == 2 && incident {
-                        gates.quarantine(
-                            ValidationPhase::Mismatch,
-                            8,
-                            "in_flight_test",
-                            "incident while forwarding",
-                        );
+                        gates
+                            .quarantine(
+                                ValidationPhase::Mismatch,
+                                8,
+                                "in_flight_test",
+                                "incident while forwarding",
+                            )
+                            .unwrap();
                     }
                     if call == 2 && advance {
                         height.fetch_add(1, Ordering::SeqCst);

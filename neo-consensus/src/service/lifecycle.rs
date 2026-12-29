@@ -312,7 +312,10 @@ impl ConsensusService {
         // `BlockCommitted` event could not be published (bounded channel) is
         // retried first. The round is decided, so advancing the view here would
         // abandon a finalized block.
-        if self.finalization_pending {
+        if self.finalization_pending
+            || (self.context.has_enough_commits()
+                && self.context.state != crate::context::ConsensusState::Committed)
+        {
             self.check_commits()?;
             if !self.running {
                 // Publication succeeded; the block is now committed.

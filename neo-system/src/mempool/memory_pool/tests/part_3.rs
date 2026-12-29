@@ -1141,3 +1141,65 @@ fn test_conflicts_cap_evicts_lower_priority_non_signer() {
     assert!(pool.verified.contains_key(&high_hash));
     assert_eq!(pool.conflicts.get(&target).map(HashSet::len), Some(256));
 }
+
+#[test]
+fn test_conflicts_cap_evicts_lowest_priority_not_unrelated_signer() {
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 512,
+        ..Default::default()
+    };
+    let snapshot = PersistenceDataCache::new(false);
+    let mut pool = test_balance_pool(&settings);
+    let target = UInt256::from([0x99; 32]);
+
+    // Alice has a higher-fee transaction referencing `target`.
+    let alice_tx = build_signed_transaction_with_valid_until(
+        &settings,
+        [0xAAu8; 32],
+        1_000_000,
+        1,
+        vec![TransactionAttribute::Conflicts(
+            neo_protocol::payloads::conflicts::Conflicts::new(target),
+        )],
+        50,
+    );
+    let alice_hash = alice_tx.hash();
+    add_succeed(&mut pool, alice_tx, &snapshot, &settings);
+
+    // Bob fills the remaining 255 slots with cheaper spam referencing `target`.
+    let bob_key = [0xBBu8; 32];
+    for i in 0..255u32 {
+        let tx = build_signed_transaction_with_valid_until(
+            &settings,
+            bob_key,
+            500_000,
+            i64::from(i + 1),
+            vec![TransactionAttribute::Conflicts(
+                neo_protocol::payloads::conflicts::Conflicts::new(target),
+            )],
+            50,
+        );
+        add_succeed(&mut pool, tx, &snapshot, &settings);
+    }
+    assert_eq!(pool.conflicts.get(&target).map(HashSet::len), Some(256));
+
+    // Bob submits a higher-fee tx referencing `target`; Bob's spam must be evicted, not Alice.
+    let bob_high = build_signed_transaction_with_valid_until(
+        &settings,
+        bob_key,
+        2_000_000,
+        999,
+        vec![TransactionAttribute::Conflicts(
+            neo_protocol::payloads::conflicts::Conflicts::new(target),
+        )],
+        50,
+    );
+    let bob_high_hash = bob_high.hash();
+    add_succeed(&mut pool, bob_high, &snapshot, &settings);
+    assert!(pool.verified.contains_key(&bob_high_hash));
+    assert!(
+        pool.verified.contains_key(&alice_hash),
+        "Alice's higher-priority tx must not be evicted by Bob's cheaper spam"
+    );
+    assert_eq!(pool.conflicts.get(&target).map(HashSet::len), Some(256));
+}

@@ -95,9 +95,16 @@ pub struct Blockchain {
     cache: BlockCachePolicy,
     /// Tracks which peer/sender IDs have already submitted an unverified candidate per height.
     unverified_senders: parking_lot::Mutex<std::collections::BTreeMap<u32, HashSet<String>>>,
-    /// Retains originating peer reply channels for parked unverified block candidates.
+    /// Retains originating peer reply channels keyed by unique unverified entry ID.
     unverified_replies: parking_lot::Mutex<
-        std::collections::HashMap<UInt256, mpsc::Sender<neo_execution::ledger::RelayOutcome>>,
+        std::collections::HashMap<
+            u64,
+            (
+                u32,
+                UInt256,
+                mpsc::Sender<neo_execution::ledger::RelayOutcome>,
+            ),
+        >,
     >,
     _extensible_witness_white_list: Arc<RwLock<HashSet<UInt160>>>,
     _inventory_cache: Arc<RwLock<LruCache<InventoryCacheKey, InventoryPayload>>>,

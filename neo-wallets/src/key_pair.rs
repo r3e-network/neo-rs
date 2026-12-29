@@ -65,7 +65,7 @@ impl KeyPair {
     ///
     /// Returns [`WalletError`] if the generated scalar cannot be turned into a key pair.
     pub fn generate() -> WalletResult<Self> {
-        let private_key = Zeroizing::new(Secp256r1Crypto::generate_private_key());
+        let private_key = Secp256r1Crypto::generate_private_key();
         Self::from_private_key(private_key.as_ref())
     }
 

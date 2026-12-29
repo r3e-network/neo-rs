@@ -563,3 +563,37 @@ fn neofs_json_session_token_matches_csharp_format() {
     );
     assert_eq!(json, expected);
 }
+
+#[test]
+fn validate_range_response_enforces_206_and_content_range() {
+    use super::http::validate_range_response;
+    use crate::neofs::NeoFsRange;
+
+    let range = NeoFsRange {
+        offset: 5,
+        length: 4,
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 5-8/20"),
+    );
+    assert!(validate_range_response(StatusCode::PARTIAL_CONTENT, &headers, range).is_ok());
+    assert_eq!(
+        validate_range_response(StatusCode::OK, &headers, range),
+        Err(OracleResponseCode::Error)
+    );
+    assert_eq!(
+        validate_range_response(StatusCode::PARTIAL_CONTENT, &HeaderMap::new(), range),
+        Err(OracleResponseCode::Error)
+    );
+    let mut bad = HeaderMap::new();
+    bad.insert(
+        reqwest::header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 5-7/20"),
+    );
+    assert_eq!(
+        validate_range_response(StatusCode::PARTIAL_CONTENT, &bad, range),
+        Err(OracleResponseCode::Error)
+    );
+}

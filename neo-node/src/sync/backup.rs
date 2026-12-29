@@ -78,16 +78,9 @@ pub(crate) fn create_backup(
 ) -> Result<BackupReport, String> {
     let target = absolute_target(target)?;
     if let Some(storage_str) = storage_path {
-        let storage_abs = absolute_target(Path::new(storage_str))?;
-        let resolved_storage = fs::canonicalize(&storage_abs).unwrap_or(storage_abs);
-        let resolved_target = target
-            .parent()
-            .and_then(|p| fs::canonicalize(p).ok())
-            .and_then(|parent| target.file_name().map(|name| parent.join(name)))
-            .unwrap_or_else(|| target.clone());
-        if resolved_target.starts_with(&resolved_storage)
-            || resolved_storage.starts_with(&resolved_target)
-        {
+        let resolved_storage = restore::destination(Path::new(storage_str))?;
+        let resolved_target = restore::destination(&target)?;
+        if restore::overlaps(&resolved_target, &resolved_storage) {
             return Err(format!(
                 "backup target {} must not overlap active storage directory {}",
                 target.display(),
@@ -701,33 +694,60 @@ fn check_signing_records(
 /// Merges lines from `existing_wm` into `restored_wm` without deleting any
 /// pre-existing watermark records, ensuring a restore never rolls back a
 /// higher local dBFT/StateRoot double-sign watermark.
-fn preserve_higher_watermark_file(existing_wm: &Path, restored_wm: &Path) -> Result<(), String> {
-    let existing = fs::read_to_string(existing_wm).map_err(|err| {
-        format!(
-            "failed to read existing watermark {}: {err}",
-            existing_wm.display()
-        )
-    })?;
-    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut merged = Vec::new();
-    if restored_wm.is_file() {
-        let restored = fs::read_to_string(restored_wm).map_err(|err| {
-            format!(
-                "failed to read restored watermark {}: {err}",
-                restored_wm.display()
-            )
-        })?;
-        for line in restored.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                merged.push(trimmed.to_string());
+fn parse_watermark_lines(path: &Path) -> Result<Vec<String>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read watermark {}: {err}", path.display()))?;
+    let ends_with_newline = raw.ends_with('\n');
+    let mut lines = Vec::new();
+    let segments: Vec<&str> = raw.split('\n').collect();
+    let is_jsonl = segments.iter().any(|s| s.trim_start().starts_with('{'));
+    let last_idx = segments.len().saturating_sub(1);
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !is_jsonl {
+            lines.push(trimmed.to_string());
+            continue;
+        }
+        let is_unterminated_tail = !ends_with_newline && idx == last_idx;
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(serde_json::Value::Object(_)) => lines.push(trimmed.to_string()),
+            Ok(_) | Err(_) if is_unterminated_tail => {}
+            Ok(_) => {
+                return Err(format!(
+                    "corrupt non-object watermark record in {} at line {}",
+                    path.display(),
+                    idx + 1
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "corrupt watermark record in {} at line {}: {err}",
+                    path.display(),
+                    idx + 1
+                ));
             }
         }
     }
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-            merged.push(trimmed.to_string());
+    Ok(lines)
+}
+
+fn preserve_higher_watermark_file(existing_wm: &Path, restored_wm: &Path) -> Result<(), String> {
+    let existing_lines = parse_watermark_lines(existing_wm)?;
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut merged = Vec::new();
+    if restored_wm.is_file() {
+        for line in parse_watermark_lines(restored_wm)? {
+            if seen.insert(line.clone()) {
+                merged.push(line);
+            }
+        }
+    }
+    for line in existing_lines {
+        if seen.insert(line.clone()) {
+            merged.push(line);
         }
     }
     let mut out = merged.join("\n");
@@ -1363,5 +1383,31 @@ mod drill {
         assert_eq!(restored_system.current_block_index(), 0);
         assert_eq!(restored_system.block_hash_at(0), Some(genesis));
         restored_system.shutdown().await.expect("shutdown restored");
+    }
+
+    #[test]
+    fn watermark_merge_drops_torn_eof_and_rejects_mid_file_corrupt() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing = tmp.path().join("existing.jsonl");
+        let restored = tmp.path().join("restored.jsonl");
+        fs::write(&existing, "{\"view\":2}\n{\"view\":3").expect("existing");
+        fs::write(&restored, "{\"view\":1}\n").expect("restored");
+        preserve_higher_watermark_file(&existing, &restored).expect("merge");
+        let merged = fs::read_to_string(&restored).expect("read merged");
+        assert_eq!(merged, "{\"view\":1}\n{\"view\":2}\n");
+
+        fs::write(&existing, "{\"view\":2}\n{bad\n{\"view\":3}\n").expect("corrupt");
+        assert!(preserve_higher_watermark_file(&existing, &restored).is_err());
+    }
+
+    #[test]
+    fn create_backup_rejects_nested_nonexistent_target_under_storage() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let storage = tmp.path().join("data");
+        fs::create_dir_all(&storage).expect("storage");
+        let nested = storage.join("history").join("new_sub").join("snap1");
+        let resolved_storage = restore::destination(&storage).expect("storage dst");
+        let resolved_target = restore::destination(&nested).expect("nested dst");
+        assert!(restore::overlaps(&resolved_target, &resolved_storage));
     }
 }

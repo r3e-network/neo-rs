@@ -453,10 +453,20 @@ where
                 );
                 return (OracleResponseCode::Error, String::new());
             }
-            return self
-                .neofs
-                .process(&self.settings, url, oracle_key.as_ref())
-                .await;
+            let timeout = std::cmp::min(self.settings.max_oracle_timeout, Duration::from_secs(60));
+            let fut = self.neofs.process(&self.settings, url, oracle_key.as_ref());
+            return match tokio::time::timeout(timeout, fut).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        target: "neo::oracle",
+                        url = %url,
+                        timeout_secs = timeout.as_secs(),
+                        "NeoFS Oracle request timed out"
+                    );
+                    (OracleResponseCode::Error, String::new())
+                }
+            };
         }
 
         // Parse and validate URL

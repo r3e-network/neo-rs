@@ -1323,3 +1323,79 @@ async fn test_pending_self_commit_replays_recovery_prepare() {
     assert!(service.context().commits.contains_key(&0));
     assert!(!service.pending_commits.contains_key(&0));
 }
+
+#[tokio::test]
+async fn test_backpressure_on_own_commit_recovers_on_tick() {
+    let network = 0x4E454F;
+    // Bounded channel of size 1 lets us fill it to force ChannelSendError on own Commit broadcast.
+    let (tx, mut rx) = mpsc::channel(1);
+    let (validators, keys) = create_validators_with_keys(1);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(2, 1_000, UInt256::zero(), 0).unwrap();
+    service.context.mark_proposal_requested();
+
+    // Propose an empty block (N=1 -> quorum M=1). PrepareRequest fills the
+    // capacity-1 channel so our own Commit broadcast hits ChannelSendError.
+    let err = service.on_transactions_received(Vec::new());
+    assert!(err.is_err(), "full channel must surface send error");
+    assert!(service.finalization_pending);
+    assert!(service.context.has_enough_commits());
+
+    // Drain channel so the next timer tick retries check_commits and finalizes the block.
+    while rx.try_recv().is_ok() {}
+    service
+        .on_timer_tick_with_reason(2_000, ChangeViewReason::Timeout)
+        .unwrap();
+    assert!(!service.running);
+    let mut committed = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, ConsensusEvent::BlockCommitted { .. }) {
+            committed = true;
+        }
+    }
+    assert!(committed, "timer tick must finalize wedged commit quorum");
+}
+
+#[tokio::test]
+async fn test_n7_recovery_confirms_txs_after_self_change_view_and_commit() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(7);
+    let mut service = ConsensusService::new(
+        network,
+        validators.clone(),
+        Some(1),
+        keys[1].to_vec(),
+        tx.clone(),
+    );
+    service.start(4, 1_000, UInt256::zero(), 0).unwrap();
+    service
+        .context
+        .add_change_view(1, 1, ChangeViewReason::Timeout, 2_000)
+        .unwrap();
+    service.context.prepare_request_received = true;
+    service.context.proposed_tx_hashes = vec![UInt256::from([0xAB; 32])];
+    service.context.proposed_block_hash = Some(UInt256::from([0xCD; 32]));
+    service.context.transactions_available = false;
+    let sig = sign_commit(network, &UInt256::from([0xCD; 32]), &keys[1]);
+    service.context.add_commit(1, 0, sig).unwrap();
+    let saved = service.context.to_bytes().unwrap();
+
+    // Simulate restart where `transactions_available` is false and `last_seen_messages` is reset.
+    let mut restored =
+        ConsensusService::new(network, validators.clone(), Some(1), keys[1].to_vec(), tx);
+    restored.context =
+        crate::context::ConsensusContext::from_bytes(&saved, validators, Some(1)).unwrap();
+    restored.resume(1_000, UInt256::zero(), 0).unwrap();
+    assert!(!restored.context.transactions_available);
+    assert!(
+        restored
+            .context
+            .not_accepting_payloads_due_to_view_changing()
+    );
+
+    restored
+        .on_transactions_received(vec![UInt256::from([0xAB; 32])])
+        .unwrap();
+    assert!(restored.context.transactions_available);
+}

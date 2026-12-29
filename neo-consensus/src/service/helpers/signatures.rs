@@ -187,11 +187,15 @@ impl ConsensusService {
                 .insert(my_index, commit_invocation);
         }
         self.context.seal_commit_persistence_permit()?;
-        self.broadcast(payload)?;
+        let broadcast_result = self.broadcast(payload);
         self.context
             .change_timer(self.now_ms(), self.context.effective_block_time());
-        self.check_commits()?;
-        Ok(())
+        if self.context.has_enough_commits() {
+            self.finalization_pending = true;
+        }
+        let check_result = self.check_commits();
+        broadcast_result?;
+        check_result
     }
 
     /// Verifies a signature against a public key

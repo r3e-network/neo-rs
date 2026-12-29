@@ -10,4 +10,5 @@ pub mod executor;
 pub mod gateway;
 pub mod state;
 pub mod synchronizer;
+pub use synchronizer::RecordedIncidentError;
 pub mod upstream;

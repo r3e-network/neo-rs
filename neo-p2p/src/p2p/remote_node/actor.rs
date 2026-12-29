@@ -26,6 +26,10 @@ impl RemoteNode {
             }
             RemoteNodeCommand::Inbound(message) => self.on_inbound(message, self_ref, parent).await,
             RemoteNodeCommand::ConnectionError { error } => self.fail(parent, error).await,
+            RemoteNodeCommand::ExpectRepeat { hash } => {
+                self.expected_repeats.try_add(hash);
+                Ok(())
+            }
             RemoteNodeCommand::ForgetTimedOutTransactionHash { hash } => {
                 // The manager and this session process their queues independently.
                 // Recheck before dropping a receipt. Keep pending requests intact.
@@ -149,6 +153,11 @@ pub enum RemoteNodeCommand {
     SendFullNode(NetworkMessage),
     /// Delivers a message received from the peer.
     Inbound(NetworkMessage),
+    /// Allows one repeated delivery of an evicted/released block hash.
+    ExpectRepeat {
+        /// Block hash expected to be delivered again.
+        hash: UInt256,
+    },
     /// Release cached inventory after a local witness eviction, without sending a message.
     ForgetTimedOutTransactionHash {
         /// The transaction ID to reconsider on the next announcement.

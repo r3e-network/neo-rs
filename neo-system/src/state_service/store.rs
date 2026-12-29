@@ -794,13 +794,23 @@ fn recover_progress(
     validated: bool,
 ) -> Result<Option<u32>, StateServiceError> {
     if let Some(index) = read_progress(cache, progress_prefix)? {
-        let record = read_state_root_record(cache, index)
-            .map_err(StateServiceError::new)?
-            .ok_or_else(|| {
-                StateServiceError::new(format!(
-                    "state-root progress 0x{progress_prefix:02x} references missing height {index}"
-                ))
-            })?;
+        let record = if validated {
+            match super::commit_handlers::read_validated_state_root_record(cache, index)
+                .map_err(StateServiceError::new)?
+            {
+                Some(r) => Some(r),
+                None => read_state_root_record(cache, index)
+                    .map_err(StateServiceError::new)?
+                    .filter(|r| r.witness.is_some()),
+            }
+        } else {
+            read_state_root_record(cache, index).map_err(StateServiceError::new)?
+        }
+        .ok_or_else(|| {
+            StateServiceError::new(format!(
+                "state-root progress 0x{progress_prefix:02x} references missing height {index}"
+            ))
+        })?;
         if record.version != CURRENT_VERSION {
             return Err(StateServiceError::new(format!(
                 "state-root progress 0x{progress_prefix:02x} references unsupported version at height {index}"

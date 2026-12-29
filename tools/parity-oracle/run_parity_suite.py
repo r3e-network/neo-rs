@@ -448,6 +448,13 @@ def compare_case(
     cs = cs_worker.call(req)
     rs = rs_worker.call(req)
 
+    if (isinstance(cs, dict) and "harness_error" in cs) or (
+        isinstance(rs, dict) and "harness_error" in rs
+    ):
+        diff = f"harness_error: cs={cs.get('harness_error') if isinstance(cs, dict) else None!r} rs={rs.get('harness_error') if isinstance(rs, dict) else None!r}"
+        failures.append({"suite": suite, "name": name, "diff": diff, "req": req, "cs": cs, "rs": rs})
+        return False
+
     # Compare normalized view (skip raw fault string text mismatch since error phrasing differs).
     def norm(res: dict[str, Any]) -> dict[str, Any]:
         out = dict(res)

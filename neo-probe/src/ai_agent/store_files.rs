@@ -34,18 +34,38 @@ pub(crate) fn generation_path(path: &Path, generation: u32) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Discovers retained generations (`.1` newest first) with a defensive scan cap.
+/// Discovers all retained generations (`.1` newest first), including past any
+/// numbering gap left by an interrupted rotation.
 pub(crate) fn discover_generations(path: &Path) -> Vec<PathBuf> {
-    const MAX_GENERATION_SCAN: u32 = 10_000;
-    let mut generations = Vec::new();
-    for generation in 1..=MAX_GENERATION_SCAN {
-        let candidate = generation_path(path, generation);
-        if !candidate.exists() {
-            break;
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{file_name}.");
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(generation) = suffix.parse::<u32>() else {
+            continue;
+        };
+        if generation >= 1 && generation.to_string() == suffix {
+            found.push((generation, entry.path()));
         }
-        generations.push(candidate);
     }
-    generations
+    found.sort_by_key(|(generation, _)| *generation);
+    found.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Milliseconds since the Unix epoch, clamped to at least 1.
@@ -75,4 +95,25 @@ pub(crate) fn hash_json_value<E: StoreFileError>(value: &impl Serialize) -> Resu
 /// be accepted as a real one.
 pub fn valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash != "00".repeat(32) && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_generations_finds_entries_past_gap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("audit.jsonl");
+        std::fs::write(&base, b"{}\n").expect("active");
+        std::fs::write(generation_path(&base, 2), b"{}\n").expect("gen2");
+        std::fs::write(generation_path(&base, 10), b"{}\n").expect("gen10");
+        std::fs::write(dir.path().join("audit.jsonl.02"), b"{}\n").expect("non-canonical");
+        std::fs::write(dir.path().join("audit.jsonl.bak"), b"{}\n").expect("non-numeric");
+        let found = discover_generations(&base);
+        assert_eq!(
+            found,
+            vec![generation_path(&base, 2), generation_path(&base, 10)]
+        );
+    }
 }

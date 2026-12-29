@@ -95,18 +95,44 @@ impl PersistenceDataCache {
                             let prev_state = occupied.get().state;
                             match prev_state {
                                 TrackState::Added => {
-                                    let (removed_key, _) = occupied.remove_entry();
-                                    if !live_cells.is_empty() {
-                                        live_cells.remove(&removed_key);
+                                    let contract_id = occupied.key().id;
+                                    if self.has_overlay_mirror_for(contract_id) {
+                                        if contract_id == i32::MIN {
+                                            *state_root_dict_prefix_mask |=
+                                                Self::storage_key_raw_prefix_bit(occupied.key());
+                                        }
+                                        let removed_key = occupied.key().clone();
+                                        let entry = occupied.get_mut();
+                                        entry.item = StorageItem::default();
+                                        entry.state = TrackState::NotFound;
+                                        self.shared
+                                            .dictionary_non_empty
+                                            .store(true, Ordering::Release);
+                                        if !live_cells.is_empty() {
+                                            live_cells.remove(&removed_key);
+                                        }
+                                        log_watched_storage_event(
+                                            "delete",
+                                            "apply_delete_added",
+                                            &removed_key,
+                                            Some(prev_state),
+                                            Some(TrackState::NotFound),
+                                            None,
+                                        );
+                                    } else {
+                                        let (removed_key, _) = occupied.remove_entry();
+                                        if !live_cells.is_empty() {
+                                            live_cells.remove(&removed_key);
+                                        }
+                                        log_watched_storage_event(
+                                            "delete",
+                                            "apply_delete_added",
+                                            &removed_key,
+                                            Some(prev_state),
+                                            Some(TrackState::NotFound),
+                                            None,
+                                        );
                                     }
-                                    log_watched_storage_event(
-                                        "delete",
-                                        "apply_delete_added",
-                                        &removed_key,
-                                        Some(prev_state),
-                                        Some(TrackState::NotFound),
-                                        None,
-                                    );
                                 }
                                 TrackState::Changed | TrackState::None => {
                                     let contract_id = occupied.key().id;
@@ -221,6 +247,13 @@ impl PersistenceDataCache {
         self.ensure_writable()?;
         self.commit_writable();
         Ok(())
+    }
+
+    #[inline]
+    fn has_overlay_mirror_for(&self, contract_id: i32) -> bool {
+        self.shared.overlay_mirrors_mask.load(Ordering::Acquire)
+            & Self::overlay_mirror_bit(contract_id)
+            != 0
     }
 
     pub(super) fn ensure_writable(&self) -> DataCacheResult {
@@ -715,14 +748,31 @@ impl PersistenceDataCache {
                     let prev_state = occupied.get().state;
                     match prev_state {
                         TrackState::Added => {
-                            let (removed_key, _) = occupied.remove_entry();
-                            if !live_cells.is_empty() {
-                                live_cells.remove(&removed_key);
-                            }
-                            if dictionary.is_empty() {
+                            let contract_id = occupied.key().id;
+                            let removed_key = if self.has_overlay_mirror_for(contract_id) {
+                                if contract_id == i32::MIN {
+                                    *state_root_dict_prefix_mask |=
+                                        Self::storage_key_raw_prefix_bit(occupied.key());
+                                }
+                                let removed_key = occupied.key().clone();
+                                let entry = occupied.get_mut();
+                                entry.item = StorageItem::default();
+                                entry.state = TrackState::NotFound;
                                 self.shared
                                     .dictionary_non_empty
-                                    .store(false, Ordering::Release);
+                                    .store(true, Ordering::Release);
+                                removed_key
+                            } else {
+                                let (removed_key, _) = occupied.remove_entry();
+                                if dictionary.is_empty() {
+                                    self.shared
+                                        .dictionary_non_empty
+                                        .store(false, Ordering::Release);
+                                }
+                                removed_key
+                            };
+                            if !live_cells.is_empty() {
+                                live_cells.remove(&removed_key);
                             }
                             log_watched_storage_event(
                                 "delete",
@@ -807,11 +857,24 @@ impl PersistenceDataCache {
             .map_or(TrackState::NotFound, |t| t.state);
         match current_state {
             TrackState::Added => {
-                state.dictionary.remove(key);
-                if state.dictionary.is_empty() {
+                if self.has_overlay_mirror_for(key.id) {
+                    if key.id == i32::MIN {
+                        state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
+                    }
+                    if let Some(entry) = state.dictionary.get_mut(key) {
+                        entry.item = StorageItem::default();
+                        entry.state = TrackState::NotFound;
+                    }
                     self.shared
                         .dictionary_non_empty
-                        .store(false, Ordering::Release);
+                        .store(true, Ordering::Release);
+                } else {
+                    state.dictionary.remove(key);
+                    if state.dictionary.is_empty() {
+                        self.shared
+                            .dictionary_non_empty
+                            .store(false, Ordering::Release);
+                    }
                 }
                 log_watched_storage_event(
                     "delete",
@@ -877,11 +940,24 @@ impl PersistenceDataCache {
             .map_or(TrackState::NotFound, |t| t.state);
         match current_state {
             TrackState::Added => {
-                state.dictionary.remove(key);
-                if state.dictionary.is_empty() {
+                if self.has_overlay_mirror_for(key.id) {
+                    if key.id == i32::MIN {
+                        state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
+                    }
+                    if let Some(entry) = state.dictionary.get_mut(key) {
+                        entry.item = StorageItem::default();
+                        entry.state = TrackState::NotFound;
+                    }
                     self.shared
                         .dictionary_non_empty
-                        .store(false, Ordering::Release);
+                        .store(true, Ordering::Release);
+                } else {
+                    state.dictionary.remove(key);
+                    if state.dictionary.is_empty() {
+                        self.shared
+                            .dictionary_non_empty
+                            .store(false, Ordering::Release);
+                    }
                 }
             }
             TrackState::Changed | TrackState::None | TrackState::NotFound => {
@@ -931,11 +1007,25 @@ impl PersistenceDataCache {
             let current_state = state.dictionary.get(&key).map(|t| t.state);
             match current_state {
                 Some(TrackState::Added) => {
-                    state.dictionary.remove(&key);
-                    if state.dictionary.is_empty() {
+                    if self.has_overlay_mirror_for(key.id) {
+                        if key.id == i32::MIN {
+                            state.state_root_dict_prefix_mask |=
+                                Self::storage_key_raw_prefix_bit(&key);
+                        }
+                        if let Some(entry) = state.dictionary.get_mut(&key) {
+                            entry.item = StorageItem::default();
+                            entry.state = TrackState::NotFound;
+                        }
                         self.shared
                             .dictionary_non_empty
-                            .store(false, Ordering::Release);
+                            .store(true, Ordering::Release);
+                    } else {
+                        state.dictionary.remove(&key);
+                        if state.dictionary.is_empty() {
+                            self.shared
+                                .dictionary_non_empty
+                                .store(false, Ordering::Release);
+                        }
                     }
                 }
                 Some(TrackState::Deleted) => {}
@@ -1103,6 +1193,9 @@ impl PersistenceDataCache {
         // snapshot-backed caches keep read-your-writes consistency post-commit.
         let mut migrate_raw = |raw_k: &[u8], raw_v: &[u8]| {
             let sk = StorageKey::from_bytes(raw_k);
+            if let Some(ref cache) = self.hot_key_cache {
+                cache.invalidate(&sk);
+            }
             mirrors |= Self::overlay_mirror_bit(sk.id);
             dictionary.insert(
                 sk,

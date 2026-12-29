@@ -239,6 +239,7 @@ impl TaskManager {
             };
             let runs = plan_block_index_runs(current_height, scan_height, |index| {
                 self.global_index_tasks.is_tracked(&index)
+                    || (index > next_height && self.deferred_block_heights.contains(&index))
             });
 
             // Persistence frees one window slot per block. Asking for each slot

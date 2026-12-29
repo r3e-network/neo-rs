@@ -86,10 +86,21 @@ async fn main() -> Result<()> {
         Duration::from_millis(config.validator.poll_interval_ms),
         config.validator.max_catch_up_blocks,
     ));
-    synchronizer
-        .initialize()
-        .await
-        .context("validator initialization failed")?;
+    if let Err(error) = synchronizer.initialize().await {
+        if error
+            .downcast_ref::<neo_validator::RecordedIncidentError>()
+            .is_some()
+        {
+            tracing::error!(
+                target: "neo_validator",
+                error = %error,
+                "validator started quarantined; keeping admin API live with fail-closed proxies"
+            );
+        } else {
+            let _ = executor.shutdown().await;
+            return Err(error.context("validator initialization failed"));
+        }
+    }
 
     let allowed_methods = Arc::new(config.security.allowed_methods.clone());
     let proxy_token = config

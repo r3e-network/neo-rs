@@ -89,10 +89,14 @@ export class NeoWeb {
     // grown its memory while running, so its buffer is read only now.
     const view = new DataView(exports.memory.buffer);
     const length = view.getUint32(pointer, true);
-    const response = JSON.parse(
-      new TextDecoder().decode(new Uint8Array(view.buffer, pointer + 4, length)),
-    );
-    exports.neo_web_free(pointer, length + 4);
+    let response;
+    try {
+      response = JSON.parse(
+        new TextDecoder().decode(new Uint8Array(view.buffer, pointer + 4, length)),
+      );
+    } finally {
+      exports.neo_web_free(pointer, length + 4);
+    }
 
     if (response.error) {
       throw new NeoWebError(response.error.code, response.error.message);
@@ -352,10 +356,18 @@ export class LightClient {
     } else {
       opened = this.neoWeb.request("chain_open", params);
     }
+    this.close();
     this.#chain = opened.chain;
     // The peer has to agree with itself: the header it served must hash to the
     // block hash it reports.
-    if (opened.hash !== (await this.rpc.blockHash(index))) {
+    let reportedHash;
+    try {
+      reportedHash = await this.rpc.blockHash(index);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+    if (opened.hash !== reportedHash) {
       this.close();
       throw new Error(`the header of block ${index} does not match the block hash of the peer`);
     }
@@ -384,14 +396,20 @@ export class LightClient {
     // Headers are fetched in parallel but verified in order, each against the
     // tip before it.
     const queue = [];
-    for (let index = next; index <= height; index++) {
-      queue.push(this.rpc.header(index));
-      if (queue.length === HEADER_FETCHES) {
+    try {
+      for (let index = next; index <= height; index++) {
+        queue.push(this.rpc.header(index));
+        if (queue.length === HEADER_FETCHES) {
+          await this.#addHeader(queue.shift(), onProgress);
+        }
+      }
+      while (queue.length > 0) {
         await this.#addHeader(queue.shift(), onProgress);
       }
-    }
-    while (queue.length > 0) {
-      await this.#addHeader(queue.shift(), onProgress);
+    } finally {
+      for (const pending of queue) {
+        pending.catch(() => {});
+      }
     }
     return this.tip();
   }

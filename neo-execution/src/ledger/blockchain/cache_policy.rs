@@ -138,6 +138,8 @@ pub struct RetainedBlock {
     pub hash: UInt256,
     /// Budget cost of the block, computed once when it was admitted.
     pub cost: usize,
+    /// Unique identifier assigned when parked in the unverified cache (`0` if never parked).
+    pub entry_id: u64,
     reservation: Arc<BlockCacheReservation>,
 }
 
@@ -155,6 +157,7 @@ impl RetainedBlock {
             block,
             hash,
             cost,
+            entry_id: 0,
             reservation: Arc::new(reservation),
         })
     }
@@ -174,6 +177,8 @@ impl RetainedBlock {
 /// Identity of a block evicted from the verified or unverified block cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvictedBlock {
+    /// Unique unverified-cache entry ID (`0` when evicted from the verified cache only).
+    pub entry_id: u64,
     /// Block height of the evicted entry.
     pub height: u32,
     /// Block hash of the evicted entry.
@@ -197,6 +202,8 @@ pub struct BlockCachePolicy {
     unverified_bytes: AtomicUsize,
     /// Total number of blocks currently held in `unverified`.
     unverified_blocks: AtomicUsize,
+    /// Monotonic identifier for parked unverified candidates (distinguishes witness variants).
+    next_entry_id: std::sync::atomic::AtomicU64,
 }
 
 impl BlockCachePolicy {
@@ -209,6 +216,7 @@ impl BlockCachePolicy {
             unverified: DashMap::with_capacity(256),
             unverified_bytes: AtomicUsize::new(0),
             unverified_blocks: AtomicUsize::new(0),
+            next_entry_id: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -322,6 +330,7 @@ impl BlockCachePolicy {
             block,
             hash,
             cost,
+            entry_id: 0,
             reservation: Arc::new(reservation),
         });
         (retained, evicted)
@@ -358,6 +367,7 @@ impl BlockCachePolicy {
             if let Some(removed) = self.remove_unverified_index(height) {
                 for entry in removed {
                     evicted.push(EvictedBlock {
+                        entry_id: entry.entry_id,
                         height,
                         hash: entry.hash,
                     });
@@ -365,7 +375,11 @@ impl BlockCachePolicy {
             }
             for hash in hashes {
                 if self.verified.remove(&hash).is_some() {
-                    evicted.push(EvictedBlock { height, hash });
+                    evicted.push(EvictedBlock {
+                        entry_id: 0,
+                        height,
+                        hash,
+                    });
                 }
             }
             if let Some(reservation) = self.budget.try_reserve(cost) {
@@ -579,14 +593,17 @@ impl BlockCachePolicy {
             .0
     }
 
-    /// Parks `block` in the unverified cache and returns `(admitted, evicted)`.
+    /// Parks `block` in the unverified cache and returns `(admitted, entry_id, evicted)`.
+    ///
+    /// `entry_id` is `Some(id)` when the candidate is parked (newly or via repark)
+    /// and `None` when dropped or deduplicated against an identical witness copy.
     pub fn admit_unverified_with_evictions(
         &self,
         block: Arc<Block>,
         block_hash: UInt256,
         retained: Option<RetainedBlock>,
         bodies: &dyn PersistedBodyCache,
-    ) -> (bool, Vec<EvictedBlock>) {
+    ) -> (bool, Option<u64>, Vec<EvictedBlock>) {
         let mut evicted = Vec::new();
         let index = block.index();
         let cost = retained.as_ref().map_or_else(
@@ -602,7 +619,7 @@ impl BlockCachePolicy {
                 limit = MAX_UNVERIFIED_CACHE_BYTES,
                 "unverified block exceeds cache byte budget, dropping block"
             );
-            return (false, evicted);
+            return (false, None, evicted);
         }
 
         // Deduplicate by hash and bound the number of fork candidates kept for
@@ -618,7 +635,7 @@ impl BlockCachePolicy {
             if existing.iter().any(|candidate| {
                 candidate.hash == block_hash && blocks_same_witnesses(&candidate.block, &block)
             }) {
-                return (true, evicted);
+                return (true, None, evicted);
             }
             if existing.len() >= MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT {
                 replaced = existing.first().map(|oldest| (oldest.hash, oldest.cost));
@@ -635,7 +652,7 @@ impl BlockCachePolicy {
                 cost,
                 "unable to free space in unverified block cache, dropping block"
             );
-            return (false, evicted);
+            return (false, None, evicted);
         }
         if retained.is_none()
             && !self.can_make_room(index, cost, replaced.map(|(hash, _)| hash), bodies)
@@ -646,7 +663,7 @@ impl BlockCachePolicy {
                 cost,
                 "block cache budget cannot hold unverified block, dropping block"
             );
-            return (false, evicted);
+            return (false, None, evicted);
         }
 
         if let Some((oldest, oldest_cost)) = replaced {
@@ -659,6 +676,7 @@ impl BlockCachePolicy {
             if let Some(entry) = removed {
                 self.release_unverified(oldest_cost, 1);
                 evicted.push(EvictedBlock {
+                    entry_id: entry.entry_id,
                     height: index,
                     hash: entry.hash,
                 });
@@ -672,10 +690,10 @@ impl BlockCachePolicy {
                 cost,
                 "unable to free space in unverified block cache, dropping block"
             );
-            return (false, evicted);
+            return (false, None, evicted);
         }
 
-        let retained = match retained {
+        let mut retained = match retained {
             Some(entry) => entry,
             None => {
                 let (maybe_retained, mut retain_evicted) =
@@ -688,16 +706,20 @@ impl BlockCachePolicy {
                         cost,
                         "block cache budget cannot hold unverified block, dropping block"
                     );
-                    return (false, evicted);
+                    return (false, None, evicted);
                 };
                 entry
             }
         };
 
+        if retained.entry_id == 0 {
+            retained.entry_id = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
+        }
+        let entry_id = retained.entry_id;
         self.unverified.entry(index).or_default().push(retained);
         self.unverified_bytes.fetch_add(cost, Ordering::Relaxed);
         self.unverified_blocks.fetch_add(1, Ordering::Relaxed);
-        (true, evicted)
+        (true, Some(entry_id), evicted)
     }
 
     /// Whether the block-count and byte caps of the unverified cache can take
@@ -774,6 +796,7 @@ impl BlockCachePolicy {
             };
             for entry in removed {
                 evicted.push(EvictedBlock {
+                    entry_id: entry.entry_id,
                     height: max_index,
                     hash: entry.hash,
                 });
@@ -788,9 +811,10 @@ impl BlockCachePolicy {
     /// Meant for tests that reach a byte cap without allocating that much.
     pub fn park_unverified_costing(&self, index: u32, block: Arc<Block>, cost: usize) -> bool {
         let hash = block.hash();
-        let Some(retained) = RetainedBlock::charge(block, hash, cost, &self.budget) else {
+        let Some(mut retained) = RetainedBlock::charge(block, hash, cost, &self.budget) else {
             return false;
         };
+        retained.entry_id = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
         self.unverified.entry(index).or_default().push(retained);
         self.unverified_bytes.fetch_add(cost, Ordering::Relaxed);
         self.unverified_blocks.fetch_add(1, Ordering::Relaxed);
@@ -818,21 +842,24 @@ mod tests {
         let budget = BlockCacheBudget::new(MAX_UNVERIFIED_CACHE_BYTES);
         let policy = BlockCachePolicy::new(budget);
         let mut hashes = Vec::new();
+        let mut ids = Vec::new();
         for nonce in 0..=MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT {
             let mut block = Block::new();
             block.header.set_index(5);
             block.header.set_nonce(nonce as u64);
             let hash = block.hash();
             hashes.push(hash);
-            let (admitted, evicted) =
+            let (admitted, entry_id, evicted) =
                 policy.admit_unverified_with_evictions(Arc::new(block), hash, None, &NoBodies);
             assert!(admitted);
+            ids.push(entry_id.expect("parked id"));
             if nonce < MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT {
                 assert!(evicted.is_empty());
             } else {
                 assert_eq!(
                     evicted,
                     vec![EvictedBlock {
+                        entry_id: ids[0],
                         height: 5,
                         hash: hashes[0]
                     }]

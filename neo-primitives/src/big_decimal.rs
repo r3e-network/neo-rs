@@ -203,6 +203,11 @@ impl BigDecimal {
     /// zeros are trimmed **before** the decimal point is removed, so the integer
     /// part is never truncated (e.g. `"100.0"` -> `100.00000000`, not an error).
     pub fn parse(s: &str, decimals: u8) -> PrimitiveResult<Self> {
+        if s.contains('_') {
+            return Err(PrimitiveError::InvalidFormat {
+                message: format!("Failed to parse BigDecimal from '{s}'"),
+            });
+        }
         let mut e: i32 = 0;
         let mut s = s;
 
@@ -514,5 +519,12 @@ mod tests {
         let z2 = BigDecimal::new(BigInt::from(0), 0);
         assert_eq!(z1, z2);
         assert_eq!(hash_of(&z1), hash_of(&z2));
+    }
+
+    #[test]
+    fn parse_rejects_underscores() {
+        for bad in ["1.2_3", "1.5_", "1_000", "1e1_0"] {
+            assert!(BigDecimal::parse(bad, 8).is_err(), "expected err for {bad}");
+        }
     }
 }

@@ -178,6 +178,10 @@ impl OracleHttpsProtocol {
                             return (OracleResponseCode::ProtocolNotSupported, String::new());
                         }
 
+                        if redirects == 0 {
+                            return (OracleResponseCode::Timeout, String::new());
+                        }
+
                         // Redirect targets always re-validate scheme/host SSRF policy.
                         if !settings.is_url_allowed(next_uri.as_str())
                             || validate_url_for_ssrf_with_policy(next_uri.as_str(), ssrf_policy)
@@ -192,11 +196,8 @@ impl OracleHttpsProtocol {
                         }
 
                         uri = next_uri;
-                        if redirects > 0 {
-                            redirects -= 1;
-                            continue;
-                        }
-                        return (OracleResponseCode::Timeout, String::new());
+                        redirects -= 1;
+                        continue;
                     }
                     return (OracleResponseCode::ProtocolNotSupported, String::new());
                 }
@@ -712,5 +713,47 @@ mod tests {
             .expect("private client builds with SSRF DNS guard");
         // Smoke: client exists and is distinct from the strict client handle.
         assert!(!std::ptr::eq(client, protocol.client()));
+    }
+
+    #[tokio::test]
+    async fn final_redirect_to_private_host_returns_timeout_matching_csharp() {
+        use super::{OracleHttpsProtocol, OracleResponseCode, OracleServiceSettings};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut settings = OracleServiceSettings {
+            allow_private_host: true,
+            network: 0x3554_334E,
+            ..Default::default()
+        };
+        settings.url_blacklist.clear();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let max_redirects = settings.max_redirects;
+        let server = tokio::spawn(async move {
+            for i in 0..=max_redirects {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0u8; 1024];
+                let _ = socket.read(&mut req_buf).await;
+                let loc = if i == max_redirects {
+                    "https://127.0.0.1/blocked".to_string()
+                } else {
+                    format!("http://{addr}/step{}", i + 1)
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(resp.as_bytes()).await.expect("write");
+                let _ = socket.shutdown().await;
+            }
+        });
+        let (code, _) = OracleHttpsProtocol::new()
+            .process(
+                &settings,
+                url::Url::parse(&format!("http://{addr}/step0")).unwrap(),
+            )
+            .await;
+        server.await.expect("server");
+        assert_eq!(code, OracleResponseCode::Timeout);
     }
 }

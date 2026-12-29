@@ -731,3 +731,44 @@ fn test_pruned_missing_baseline_rebuilds_trie() {
     pruned.commit_block(1, snap1_sc.data_cache()).unwrap();
     assert_eq!(pending_root(&pruned), expected_root);
 }
+
+#[test]
+fn test_deferred_mpt_does_not_skip_when_validated_subscriber_attached() {
+    struct ValidatedListener;
+    impl crate::state_service::context::StateCommitContext for ValidatedListener {
+        fn state_store(
+            &self,
+        ) -> Result<
+            Option<Arc<dyn crate::state_service::services::StateStoreService>>,
+            StateServiceError,
+        > {
+            Ok(None)
+        }
+        fn publish_validated_root_persisted(
+            &self,
+            _event: crate::state_service::ValidatedRootPersisted,
+        ) {
+        }
+        fn has_validated_root_persisted_subscribers(&self) -> bool {
+            true
+        }
+    }
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers = StateServiceCommitHandlers::new_with_full_state(
+        Arc::new(StoreCache::new(store)),
+        true,
+        false,
+    )
+    .unwrap();
+    handlers.set_catchup_defer_mpt(true);
+    let snap = snapshot_with_changes(&[(1, b"k".to_vec(), b"v".to_vec())]);
+    let block = Block::new();
+    handlers
+        .try_blockchain_committing_handler(Some(&ValidatedListener), &block, &snap, &[])
+        .unwrap();
+    assert!(
+        !handlers.catchup_deferred_dirty.load(Ordering::Acquire),
+        "validated subscriber must prevent deferred skip"
+    );
+}

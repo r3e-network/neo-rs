@@ -77,7 +77,9 @@ async fn read_limited_body(
     Ok(body)
 }
 
-async fn hash_response_body(response: reqwest::Response) -> Result<UInt256, OracleResponseCode> {
+async fn hash_response_body(
+    response: reqwest::Response,
+) -> Result<(UInt256, u64), OracleResponseCode> {
     const MAX_HASH_BODY_BYTES: usize = 64 * 1024 * 1024;
     if let Some(len) = response.content_length()
         && usize::try_from(len).unwrap_or(usize::MAX) > MAX_HASH_BODY_BYTES
@@ -99,7 +101,33 @@ async fn hash_response_body(response: reqwest::Response) -> Result<UInt256, Orac
     }
 
     let digest = hasher.finalize();
-    UInt256::from_bytes(&digest).map_err(|_| OracleResponseCode::Error)
+    let hash = UInt256::from_bytes(&digest).map_err(|_| OracleResponseCode::Error)?;
+    Ok((hash, total_read as u64))
+}
+
+pub(super) fn validate_range_response(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    range: NeoFsRange,
+) -> Result<(), OracleResponseCode> {
+    if status != StatusCode::PARTIAL_CONTENT {
+        return Err(OracleResponseCode::Error);
+    }
+    let Some(content_range) = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(OracleResponseCode::Error);
+    };
+    let end = range
+        .offset
+        .checked_add(range.length.saturating_sub(1))
+        .ok_or(OracleResponseCode::Error)?;
+    let expected = format!("bytes {}-{end}/", range.offset);
+    if !content_range.trim().starts_with(&expected) {
+        return Err(OracleResponseCode::Error);
+    }
+    Ok(())
 }
 
 async fn finish_get(builder: reqwest::RequestBuilder) -> (OracleResponseCode, String) {
@@ -257,7 +285,27 @@ impl OracleNeoFsProtocol {
         else {
             return (OracleResponseCode::Error, String::new());
         };
-        finish_get(builder.header(reqwest::header::RANGE, header)).await
+        let response = match builder.header(reqwest::header::RANGE, header).send().await {
+            Ok(response) => response,
+            Err(err) => return (map_send_error(&err), String::new()),
+        };
+        if let Some(code) = map_neofs_status(response.status()) {
+            return (code, String::new());
+        }
+        if let Err(code) = validate_range_response(response.status(), response.headers(), range) {
+            return (code, String::new());
+        }
+        let body = match read_limited_body(response, MAX_RESULT_SIZE).await {
+            Ok(body) => body,
+            Err(code) => return (code, String::new()),
+        };
+        if body.len() as u64 != range.length {
+            return (OracleResponseCode::Error, String::new());
+        }
+        match String::from_utf8(body) {
+            Ok(text) => (OracleResponseCode::Success, text),
+            Err(_) => (OracleResponseCode::Error, String::new()),
+        }
     }
 
     async fn fetch_hash(
@@ -286,11 +334,21 @@ impl OracleNeoFsProtocol {
         if let Some(code) = map_neofs_status(response.status()) {
             return (code, String::new());
         }
+        if let Some(range) = range
+            && let Err(code) = validate_range_response(response.status(), response.headers(), range)
+        {
+            return (code, String::new());
+        }
 
-        let hash = match hash_response_body(response).await {
-            Ok(hash) => hash,
+        let (hash, total_read) = match hash_response_body(response).await {
+            Ok(res) => res,
             Err(code) => return (code, String::new()),
         };
+        if let Some(range) = range
+            && total_read != range.length
+        {
+            return (OracleResponseCode::Error, String::new());
+        }
         (OracleResponseCode::Success, format!("\"{hash}\""))
     }
 }

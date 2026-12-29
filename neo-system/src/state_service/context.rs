@@ -27,6 +27,12 @@ pub trait StateCommitContext: Send + Sync {
         false
     }
 
+    /// Returns whether any runtime subscriber listens for validated-root
+    /// persistence events. The default assumes none.
+    fn has_validated_root_persisted_subscribers(&self) -> bool {
+        false
+    }
+
     /// Broadcasts the post-persist commit observation (block, state root,
     /// changeset) on the runtime event stream. Best-effort by contract: it
     /// must never block and never affect the canonical result. The default is
@@ -54,6 +60,10 @@ impl StateCommitContext for crate::neo_system::NeoSystemContext {
 
     fn has_post_persist_subscribers(&self) -> bool {
         self.event_bus().has_post_persist_subscribers()
+    }
+
+    fn has_validated_root_persisted_subscribers(&self) -> bool {
+        self.event_bus().has_validated_root_persisted_subscribers()
     }
 
     fn publish_post_persist_commit(&self, event: PostPersistCommit) {

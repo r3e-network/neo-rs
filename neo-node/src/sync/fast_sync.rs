@@ -248,6 +248,7 @@ fn fast_sync_http_client_builder_with_policy(
     policy: neo_oracle::SsrfHostPolicy,
 ) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .no_proxy()
         .dns_resolver(Arc::new(neo_oracle::SsrfGuardDnsResolver::new(policy)))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= FAST_SYNC_MAX_REDIRECTS {

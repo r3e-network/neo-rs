@@ -189,6 +189,8 @@ pub struct SimulationTicketRecord {
     pub min_fee_datoshi: u64,
     /// Minimum required outflow (simulated transfer sum in datoshi).
     pub min_spend_datoshi: u64,
+    /// Optional session ID binding restricting reuse across sessions.
+    pub session_id: Option<String>,
     /// Expiration timestamp (Unix ms) for this simulation ticket.
     pub expires_at_ms: i64,
 }
@@ -332,6 +334,15 @@ impl PolicyVault {
                     reason: "unknown or expired simulation ticket".to_string(),
                 };
             };
+            if rec
+                .session_id
+                .as_deref()
+                .is_some_and(|s| s != req.session_id)
+            {
+                return VaultDecision::Denied {
+                    reason: "simulation ticket session_id mismatch".to_string(),
+                };
+            }
             if rec.script_hash != req.script_hash {
                 return VaultDecision::Denied {
                     reason: "simulation ticket script_hash mismatch".to_string(),
@@ -448,6 +459,9 @@ impl PolicyVault {
                 .insert(approval_id, approval.expires_at_ms);
         }
 
+        if let Some(ref ticket) = req.simulation_ticket {
+            state.simulation_tickets.remove(ticket);
+        }
         if req.spend_datoshi > 0 {
             let window = state
                 .spend_windows
@@ -540,6 +554,7 @@ mod tests {
                 script_hash: target,
                 min_fee_datoshi: 50,
                 min_spend_datoshi: 100,
+                session_id: Some("agent-1".to_string()),
                 expires_at_ms: 10_000,
             },
             1_000,
@@ -550,6 +565,7 @@ mod tests {
                 script_hash: other,
                 min_fee_datoshi: 50,
                 min_spend_datoshi: 100,
+                session_id: Some("agent-1".to_string()),
                 expires_at_ms: 10_000,
             },
             1_000,
@@ -621,6 +637,20 @@ mod tests {
             VaultDecision::Approved
         );
 
+        // Re-register a fresh ticket because the previous ticket was consumed on approval.
+        let ticket_next = [0xAE; 32];
+        vault.register_simulation_ticket(
+            ticket_next,
+            SimulationTicketRecord {
+                script_hash: target,
+                min_fee_datoshi: 50,
+                min_spend_datoshi: 100,
+                session_id: Some("agent-1".to_string()),
+                expires_at_ms: 10_000,
+            },
+            1_150,
+        );
+
         // Next spend pushes rolling window to 400 + 400 = 800 > 700 -> escalates.
         assert!(matches!(
             vault.evaluate(&VaultRequest {
@@ -628,7 +658,7 @@ mod tests {
                 script_hash: target,
                 fee_datoshi: 50,
                 spend_datoshi: 400,
-                simulation_ticket: Some(ticket),
+                simulation_ticket: Some(ticket_next),
                 now_ms: 1_200,
                 human_approval: None,
             }),

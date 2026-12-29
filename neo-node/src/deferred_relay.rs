@@ -181,6 +181,7 @@ struct PoolInner {
     journal: JsonlJournal,
     state: EscrowState,
     journal_lines: usize,
+    last_committed_height: Option<u32>,
 }
 
 /// Durable future-transaction escrow queue.
@@ -261,6 +262,7 @@ impl DeferredRelayPool {
                 journal,
                 state,
                 journal_lines,
+                last_committed_height: None,
             }),
         };
         {
@@ -343,6 +345,19 @@ impl DeferredRelayPool {
         let sender_bytes = sender.as_bytes();
         let tx_bytes = tx.to_bytes();
         let mut guard = self.inner.lock();
+        let effective_tip = current_tip.max(guard.last_committed_height.unwrap_or(0));
+        if valid_until_block <= effective_tip {
+            return Err(DeferredRelayError::AlreadyExpired {
+                tip: effective_tip,
+                valid_until_block,
+            });
+        }
+        if not_valid_before <= effective_tip {
+            return Err(DeferredRelayError::AlreadyMature {
+                tip: effective_tip,
+                height: not_valid_before,
+            });
+        }
         if guard.state.items.contains_key(&tx_hash) {
             return Ok(false);
         }
@@ -388,6 +403,11 @@ impl DeferredRelayPool {
         current_tip: u32,
     ) -> Result<Vec<(UInt256, Transaction)>, DeferredRelayError> {
         let mut guard = self.inner.lock();
+        guard.last_committed_height = Some(
+            guard
+                .last_committed_height
+                .map_or(current_tip, |prev| prev.max(current_tip)),
+        );
         let due_hashes: Vec<[u8; 32]> = guard
             .state
             .items
@@ -797,5 +817,25 @@ mod tests {
         }
         assert_eq!(pool.len(), 0);
         assert_eq!(std::fs::metadata(&path).expect("meta").len(), 0);
+    }
+
+    #[test]
+    fn test_deferred_relay_h_plus_1_toctou_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("toctou.jsonl");
+        let tx = make_nvb_tx(9, 11);
+        let pool = DeferredRelayPool::open(&path, 16).expect("open");
+        // Block 11 committed before escrow locked `inner` with stale tip 10.
+        assert!(pool.peek_mature(11).expect("peek").is_empty());
+        let err = pool
+            .escrow(&tx, 10)
+            .expect_err("stale tip 10 must see committed height 11");
+        assert!(matches!(
+            err,
+            DeferredRelayError::AlreadyMature {
+                tip: 11,
+                height: 11
+            }
+        ));
     }
 }

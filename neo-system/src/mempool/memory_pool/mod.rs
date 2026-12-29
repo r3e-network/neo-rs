@@ -566,9 +566,10 @@ impl MemoryPool {
                                 Some((has_common, item))
                             })
                             .min_by(|(a_common, a_item), (b_common, b_item)| {
-                                a_common
-                                    .cmp(b_common)
-                                    .then_with(|| a_item.priority.cmp(&b_item.priority))
+                                a_item
+                                    .priority
+                                    .cmp(&b_item.priority)
+                                    .then_with(|| b_common.cmp(a_common))
                             });
                         let Some((has_common, victim_item)) = victim else {
                             return Err(VerifyResult::HasConflicts);

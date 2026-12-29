@@ -34,6 +34,7 @@ pub fn build_pinned_mtls_client(
     let identity = Identity::from_pem(&identity_pem)
         .context("remote signer client certificate/key is not valid PEM identity material")?;
     Client::builder()
+        .no_proxy()
         .use_rustls_tls()
         .https_only(true)
         .tls_built_in_root_certs(false)

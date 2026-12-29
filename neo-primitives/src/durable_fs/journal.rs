@@ -30,6 +30,8 @@ pub struct JsonlJournal {
     file: Option<File>,
     /// Repair the last open performed on the file.
     repaired: TailRepair,
+    /// Set if a partial write could not be rolled back cleanly.
+    poisoned: bool,
 }
 
 /// Repair an open performed on the end of the journal file.
@@ -190,6 +192,7 @@ impl JsonlJournal {
             path: path.to_path_buf(),
             file: Some(open_append(path).map_err(io)?),
             repaired,
+            poisoned: false,
         };
         if !existed {
             super::sync_parent_directory(path).map_err(io)?;
@@ -212,10 +215,12 @@ impl JsonlJournal {
         create_parent_dir(path)?;
         let mut repaired = TailRepair::None;
         // A journal of nothing but a torn record is emptied: no line of it is known to be complete.
-        if let Ok(data) = std::fs::read(path)
-            && !data.is_empty()
-            && !data.ends_with(b"\n")
-        {
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if !data.is_empty() && !data.ends_with(b"\n") {
             let valid_length = data
                 .iter()
                 .rposition(|byte| *byte == b'\n')
@@ -232,6 +237,7 @@ impl JsonlJournal {
             path: path.to_path_buf(),
             file: Some(file),
             repaired,
+            poisoned: false,
         })
     }
 
@@ -249,12 +255,35 @@ impl JsonlJournal {
     ///
     /// Returns the number of bytes written, line break included.
     pub fn append(&mut self, record: &impl Serialize) -> Result<usize, AppendError> {
+        if self.poisoned {
+            return Err(AppendError::Io(io::Error::other(
+                "journal poisoned after partial write",
+            )));
+        }
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
-        let file = self.handle()?;
-        file.write_all(&line)?;
-        file.sync_data()?;
+        let start_len = self.handle()?.metadata()?.len();
+        if let Err(err) = self.handle()?.write_all(&line) {
+            self.rollback_partial_write(start_len);
+            return Err(AppendError::Io(err));
+        }
+        self.handle()?.sync_data()?;
         Ok(line.len())
+    }
+
+    fn rollback_partial_write(&mut self, start_len: u64) {
+        // Release the append handle first: on Windows it blocks or lacks rights for set_len.
+        self.file = None;
+        let rolled_back = OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .and_then(|file| {
+                file.set_len(start_len)?;
+                file.sync_all()
+            });
+        if rolled_back.is_err() {
+            self.poisoned = true;
+        }
     }
 
     /// Synchronizes the file and its metadata to stable storage.
@@ -465,5 +494,49 @@ mod tests {
         journal.append(&Record { id: 7 }).expect("append reopens");
         drop(journal);
         assert_eq!(records(&path), [7]);
+    }
+
+    #[test]
+    fn create_propagates_non_not_found_errors() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert!(JsonlJournal::create(dir.path()).is_err());
+    }
+
+    #[test]
+    fn rollback_partial_write_prevents_fusing_next_record() {
+        let (dir, path) = journal("partial.jsonl", b"{\"id\":1}\n");
+        let mut journal =
+            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), std::convert::Infallible>(()))
+                .expect("open");
+        let start_len = std::fs::metadata(&path).expect("len").len();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("append")
+            .write_all(b"{\"id\":2")
+            .expect("torn write");
+        journal.rollback_partial_write(start_len);
+        journal
+            .append(&Record { id: 3 })
+            .expect("append after rollback");
+        drop(journal);
+        assert_eq!(records(&path), [1, 3]);
+        drop(dir);
+    }
+
+    #[test]
+    fn failed_rollback_poisons_journal_against_future_appends() {
+        let (dir, path) = journal("poison.jsonl", b"{\"id\":1}\n");
+        let mut journal =
+            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), std::convert::Infallible>(()))
+                .expect("open");
+        journal.path = dir.path().join("missing-dir").join("gone.jsonl");
+        journal.rollback_partial_write(0);
+        assert!(journal.poisoned);
+        let err = journal
+            .append(&Record { id: 2 })
+            .expect_err("must stay poisoned");
+        assert!(err.to_string().contains("poisoned"), "{err}");
+        drop(dir);
     }
 }

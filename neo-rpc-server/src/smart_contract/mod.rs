@@ -26,7 +26,7 @@ impl RpcServerSmartContract {
     /// produces a witness must not live here: it belongs in the wallet module,
     /// behind `rpc_handlers![protected; ...]` and the unified signer service.
     pub fn register_handlers() -> Vec<RpcHandler> {
-        super::rpc_handlers![
+        let mut handlers = super::rpc_handlers![
             "invokefunction" => invocation::invoke_function,
             "invokescript" => invocation::invoke_script,
             "invokecontractverify" => contract_verify::invoke_contract_verify,
@@ -34,7 +34,10 @@ impl RpcServerSmartContract {
             "terminatesession" => iterators::terminate_session,
             "getunclaimedgas" => unclaimed_gas::get_unclaimed_gas,
             "experimental_debugtracescript" => invocation::debug_trace_script,
+        ];
+        handlers.extend(super::rpc_handlers![protected;
             "experimental_agentsimulatetransaction" => invocation::agent_simulate_transaction,
-        ]
+        ]);
+        handlers
     }
 }

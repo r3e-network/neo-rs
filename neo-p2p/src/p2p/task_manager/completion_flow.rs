@@ -155,6 +155,16 @@ impl TaskManager {
         // globally (persisted block or non-block inventory).
         let mut supplied = allow_empty_block_supply && block.is_none();
         let mut should_request = true;
+        if !allow_empty_block_supply
+            && block.is_none()
+            && let Some(idx) = index
+            && idx > self.last_seen_persisted_index.saturating_add(1)
+        {
+            if self.deferred_block_heights.len() < 4096 {
+                self.deferred_block_heights.insert(idx);
+            }
+            should_request = false;
+        }
         let mut disconnect = None;
 
         if let Some(block_payload) = block {
@@ -276,6 +286,9 @@ impl TaskManager {
         let previous_index = self.last_seen_persisted_index;
         self.last_seen_persisted_index = block.index();
         self.last_persisted_at = std::time::Instant::now();
+        if block.index() > previous_index {
+            self.deferred_block_heights.clear();
+        }
         let index = block.index();
         let hash = match persisted_block_hash(block) {
             Ok(hash) => hash,
@@ -360,20 +373,37 @@ impl TaskManager {
             return;
         }
         let session_ids: Vec<crate::p2p::PeerId> = self.sessions.keys().copied().collect();
+        let mut has_frontier = false;
+        let frontier = self.last_seen_persisted_index.saturating_add(1);
         for &index in heights {
+            if index > frontier {
+                if self.deferred_block_heights.len() < 4096 {
+                    self.deferred_block_heights.insert(index);
+                }
+            } else {
+                has_frontier = true;
+            }
             for &peer_id in &session_ids {
+                let mut repeat = None;
                 self.with_session_mut(peer_id, |entry, this| {
                     entry.session.note_height_supplied(index);
-                    entry.session.remove_received_block(index);
+                    if let Some(hash) = entry.session.remove_received_block(index) {
+                        repeat = Some((entry.peer.clone(), hash));
+                    }
                     if entry.session.complete_index_task(index) {
                         this.decrement_index_task(index);
                     }
                 });
+                if let Some((peer, hash)) = repeat {
+                    let _ = super::peer_commands::expect_repeat(&peer, hash);
+                }
             }
         }
-        let ordered = self.ordered_sessions();
-        for peer_id in ordered {
-            self.request_tasks_for_peer(peer_id);
+        if has_frontier {
+            let ordered = self.ordered_sessions();
+            for peer_id in ordered {
+                self.request_tasks_for_peer(peer_id);
+            }
         }
     }
 
@@ -393,6 +423,7 @@ impl TaskManager {
             if index > self.last_seen_persisted_index {
                 self.last_seen_persisted_index = index;
                 self.last_persisted_at = std::time::Instant::now();
+                self.deferred_block_heights.clear();
             }
             let Ok(hash) = persisted_block_hash(block.as_ref()) else {
                 continue;
@@ -454,6 +485,7 @@ impl TaskManager {
         if current_height > self.last_seen_persisted_index {
             self.last_seen_persisted_index = current_height;
             self.last_persisted_at = std::time::Instant::now();
+            self.deferred_block_heights.clear();
         }
         self.global_index_tasks
             .retain_tracked(|idx| *idx > current_height);

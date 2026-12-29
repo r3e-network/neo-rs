@@ -182,3 +182,74 @@ test("v1 anchor without verification script resolves committeeValidators with fa
   assert.equal(fallbackCalls.length, 2);
   assert.equal(fallbackCalls[1].committeeValidators, undefined);
 });
+
+test("NeoWeb.call frees response buffer even when JSON.parse throws", () => {
+  const buf = new ArrayBuffer(64);
+  const view = new DataView(buf);
+  const bad = new TextEncoder().encode("{bad");
+  view.setUint32(32, bad.length, true);
+  new Uint8Array(buf, 36, bad.length).set(bad);
+  const freed = [];
+  const web = new NeoWeb({
+    memory: { buffer: buf },
+    neo_web_alloc: () => 4,
+    neo_web_call: () => 32,
+    neo_web_free: (ptr, len) => freed.push([ptr, len]),
+  });
+  assert.throws(() => web.call({ method: "chain_tip" }), SyntaxError);
+  assert.deepEqual(freed, [[4, 22], [32, 4 + bad.length]]);
+});
+
+test("LightClient.start closes old handle on restart and on blockHash error", async () => {
+  const closed = [];
+  let nextId = 1;
+  let failHash = false;
+  const client = new LightClient({
+    request(method, payload) {
+      if (method === "chain_close") {
+        closed.push(payload.chain);
+        return {};
+      }
+      return { chain: nextId++, index: 5, hash: "0xabc" };
+    },
+  }, {
+    async blockCount() { return 6; },
+    async header() { return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash() {
+      if (failHash) throw new Error("rpc down");
+      return "0xabc";
+    },
+  });
+  await client.start(5);
+  await client.start(5);
+  assert.deepEqual(closed, [1]);
+  failHash = true;
+  await assert.rejects(() => client.start(5), /rpc down/);
+  assert.deepEqual(closed, [1, 2, 3]);
+  assert.equal(client.started, false);
+});
+
+test("LightClient.sync attaches rejection handlers to queued header fetches", async () => {
+  let rejectedHandlers = 0;
+  const client = new LightClient({
+    request(method) {
+      if (method === "chain_tip") return { index: 0 };
+      throw new Error("bad header");
+    },
+  }, {
+    async blockCount() { return 5; },
+    header(index) {
+      if (index === 1) return Promise.resolve(new Uint8Array(10));
+      const p = Promise.reject(new Error(`late-${index}`));
+      const origCatch = p.catch.bind(p);
+      p.catch = (...args) => {
+        rejectedHandlers++;
+        return origCatch(...args);
+      };
+      return p;
+    },
+  });
+  await assert.rejects(() => client.sync(), /bad header/);
+  assert.ok(rejectedHandlers >= 1);
+});

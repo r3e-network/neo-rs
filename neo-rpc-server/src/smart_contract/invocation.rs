@@ -187,8 +187,130 @@ pub(super) fn debug_trace_script(server: &RpcServer, params: &[Value]) -> Result
     trace_script_with_diagnostic(server, script, signers, witnesses)
 }
 
-/// Read-only AI-Agent intent pre-simulation returning human-readable transfer
-/// flows, risk flags, and a deterministic SHA-256 `simulationTicket`.
+thread_local! {
+    static SUPPRESS_TICKET_REGISTRATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg_attr(not(any(feature = "mcp", test)), allow(dead_code))]
+struct SuppressTicketGuard(bool);
+
+impl Drop for SuppressTicketGuard {
+    fn drop(&mut self) {
+        SUPPRESS_TICKET_REGISTRATION.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Runs `f` without registering simulation tickets in [`neo_keystore::signing::PolicyVault`].
+#[cfg_attr(not(any(feature = "mcp", test)), allow(dead_code))]
+pub(crate) fn with_suppressed_ticket_registration<T>(f: impl FnOnce() -> T) -> T {
+    let prev = SUPPRESS_TICKET_REGISTRATION.with(|flag| {
+        let old = flag.get();
+        flag.set(true);
+        old
+    });
+    let _guard = SuppressTicketGuard(prev);
+    f()
+}
+
+fn ticket_registration_suppressed() -> bool {
+    SUPPRESS_TICKET_REGISTRATION.with(std::cell::Cell::get)
+}
+
+fn parse_optional_session_id(arg: Option<&Value>) -> Result<Option<String>, RpcError> {
+    let Some(obj) = arg.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(val) = obj.get("sessionId") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .ok_or_else(|| invalid_params("sessionId must be a string of 1..=128 bytes"))?;
+    Ok(Some(raw.to_string()))
+}
+
+fn parse_transfer_amount_bigint(val: &Value) -> Option<num_bigint::BigInt> {
+    let ty = val.get("type").and_then(Value::as_str)?;
+    match ty {
+        "Integer" => {
+            let inner = val.get("value")?;
+            if let Some(s) = inner.as_str() {
+                s.parse::<num_bigint::BigInt>().ok()
+            } else {
+                inner.as_i64().map(num_bigint::BigInt::from)
+            }
+        }
+        "ByteString" | "Buffer" => {
+            let b64 = val.get("value").and_then(Value::as_str)?;
+            let bytes = Base64::decode(b64).ok()?;
+            if bytes.len() > 32 {
+                return None;
+            }
+            if bytes.is_empty() {
+                return Some(num_bigint::BigInt::from(0));
+            }
+            Some(num_bigint::BigInt::from_signed_bytes_le(&bytes))
+        }
+        _ => None,
+    }
+}
+
+fn push_risk(risks: &mut Vec<&'static str>, flag: &'static str) {
+    if !risks.contains(&flag) {
+        risks.push(flag);
+    }
+}
+
+fn inspect_simulation_notifications(notifications: &[Value], risks: &mut Vec<&'static str>) -> u64 {
+    let mut min_spend_datoshi = 0u64;
+    for notif in notifications {
+        let Some(obj) = notif.as_object() else {
+            push_risk(risks, "notifications_truncated");
+            continue;
+        };
+        if obj.get("eventname").and_then(Value::as_str) != Some("Transfer") {
+            continue;
+        }
+        let Some(values) = obj
+            .get("state")
+            .and_then(|s| s.get("value"))
+            .and_then(Value::as_array)
+        else {
+            push_risk(risks, "notifications_truncated");
+            continue;
+        };
+        if values.len() != 3 && values.len() != 4 {
+            push_risk(risks, "notifications_truncated");
+            continue;
+        }
+        match parse_transfer_amount_bigint(&values[2]) {
+            Some(amount) if amount.sign() == num_bigint::Sign::Minus => {
+                push_risk(risks, "invalid_transfer_amount");
+            }
+            Some(amount) => match u64::try_from(&amount) {
+                Ok(n) => {
+                    min_spend_datoshi = min_spend_datoshi.saturating_add(n);
+                }
+                Err(_) => {
+                    min_spend_datoshi = u64::MAX;
+                    push_risk(risks, "transfer_amount_overflow");
+                }
+            },
+            None => {
+                push_risk(risks, "invalid_transfer_amount");
+            }
+        }
+    }
+    min_spend_datoshi
+}
+
+/// Protected AI-Agent intent pre-simulation returning human-readable transfer
+/// flows, risk flags, and a single-use nonce-bound SHA-256 `simulationTicket`.
 pub(super) fn agent_simulate_transaction(
     server: &RpcServer,
     params: &[Value],
@@ -205,6 +327,7 @@ pub(super) fn agent_simulate_transaction(
     )?;
     let (signers, witnesses) = parse_signers_and_witnesses(server, params.get(1))?;
     let max_fee_datoshi = parse_max_fee_datoshi(params.get(2))?;
+    let session_id = parse_optional_session_id(params.get(2))?;
     let traced = {
         let invoked = execute_script_with_diagnostic(
             server,
@@ -230,22 +353,23 @@ pub(super) fn agent_simulate_transaction(
         let gas_datoshi = gas_str.parse::<i64>().unwrap_or(i64::MAX);
         let mut risks: Vec<&'static str> = Vec::new();
         if state != "HALT" {
-            risks.push("vm_fault");
+            push_risk(&mut risks, "vm_fault");
         }
         if let Some(limit) = max_fee_datoshi
             && gas_datoshi > limit
         {
-            risks.push("exceeds_declared_max_fee");
+            push_risk(&mut risks, "exceeds_declared_max_fee");
         }
         if gas_datoshi >= 10_000_000_000 {
-            risks.push("high_gas_consumption");
+            push_risk(&mut risks, "high_gas_consumption");
         }
+        let min_spend_datoshi = inspect_simulation_notifications(notifications, &mut risks);
         let has_dynamic = invoked
             .get("diagnostics")
             .and_then(|d| d.get("traces"))
             .is_some_and(trace_contains_dynamic_call);
         if has_dynamic {
-            risks.push("dynamic_script_execution");
+            push_risk(&mut risks, "dynamic_script_execution");
         }
         if !transfers.is_empty() {
             let store_cache = server
@@ -254,9 +378,7 @@ pub(super) fn agent_simulate_transaction(
                 .map_err(super::helpers::internal_error)?;
             let snapshot = store_cache.data_cache();
             for flag in inspect_transfer_firewall_risks(snapshot, &transfers) {
-                if !risks.contains(&flag) {
-                    risks.push(flag);
-                }
+                push_risk(&mut risks, flag);
             }
         }
         let script_hash = neo_cryptography::Crypto::hash160(&script);
@@ -267,13 +389,13 @@ pub(super) fn agent_simulate_transaction(
             "transfers": transfers,
             "risks": risks,
         });
-        let ticket_bytes = neo_cryptography::Crypto::sha256(summary_json.to_string().as_bytes());
+        let mut preimage = summary_json.to_string().into_bytes();
+        let mut nonce = [0u8; 16];
+        neo_primitives::random::fill_bytes(&mut nonce);
+        preimage.extend_from_slice(&nonce);
+        let ticket_bytes = neo_cryptography::Crypto::sha256(&preimage);
         let approved = risks.is_empty();
-        if approved {
-            let min_spend_datoshi = transfers.iter().fold(0u64, |acc, item| {
-                let amount = item.amount.parse::<u64>().unwrap_or(0);
-                acc.saturating_add(amount)
-            });
+        if approved && !ticket_registration_suppressed() {
             let now_ms = server.policy_vault_now_ms();
             server.policy_vault().register_simulation_ticket(
                 ticket_bytes,
@@ -281,6 +403,7 @@ pub(super) fn agent_simulate_transaction(
                     script_hash: neo_primitives::UInt160::from(script_hash),
                     min_fee_datoshi: u64::try_from(gas_datoshi.max(0)).unwrap_or(0),
                     min_spend_datoshi,
+                    session_id,
                     expires_at_ms: now_ms
                         .saturating_add(neo_keystore::signing::DEFAULT_SIMULATION_TICKET_TTL_MS),
                 },
@@ -1008,5 +1131,62 @@ mod firewall_tests {
             arr.push(interop).unwrap();
         }
         assert!(stack_item_contains_interop(&holder));
+    }
+
+    #[test]
+    fn inspect_simulation_notifications_handles_truncation_bytestring_and_overflow() {
+        let mut risks = Vec::new();
+        let trunc = vec![Value::String("error: Max size reached.".to_string())];
+        assert_eq!(inspect_simulation_notifications(&trunc, &mut risks), 0);
+        assert!(risks.contains(&"notifications_truncated"));
+
+        let mut risks2 = Vec::new();
+        let bytestring_500 = Base64::encode(500u16.to_le_bytes());
+        let notifs = vec![json!({
+            "eventname": "Transfer",
+            "state": {
+                "type": "Array",
+                "value": [
+                    { "type": "Any", "value": null },
+                    { "type": "Any", "value": null },
+                    { "type": "ByteString", "value": bytestring_500 }
+                ]
+            }
+        })];
+        assert_eq!(inspect_simulation_notifications(&notifs, &mut risks2), 500);
+        assert!(risks2.is_empty());
+
+        let mut risks3 = Vec::new();
+        let huge = json!([{
+            "eventname": "Transfer",
+            "state": {
+                "type": "Array",
+                "value": [
+                    { "type": "Any", "value": null },
+                    { "type": "Any", "value": null },
+                    { "type": "Integer", "value": "340282366920938463463374607431768211456" }
+                ]
+            }
+        }]);
+        assert_eq!(
+            inspect_simulation_notifications(huge.as_array().unwrap(), &mut risks3),
+            u64::MAX
+        );
+        assert!(risks3.contains(&"transfer_amount_overflow"));
+
+        let mut risks4 = Vec::new();
+        let neg = json!([{
+            "eventname": "Transfer",
+            "state": {
+                "type": "Array",
+                "value": [
+                    { "type": "Any", "value": null },
+                    { "type": "Any", "value": null },
+                    { "type": "Integer", "value": "-5" }
+                ]
+            }
+        }]);
+        let _ = inspect_simulation_notifications(neg.as_array().unwrap(), &mut risks4);
+        assert!(risks4.contains(&"invalid_transfer_amount"));
     }
 }

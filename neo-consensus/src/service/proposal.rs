@@ -41,7 +41,11 @@ impl ConsensusService {
                 return Ok(());
             }
         }
-        if self.context.not_accepting_payloads_due_to_view_changing() {
+        let confirming_committed = self.context.prepare_request_received
+            && self
+                .context
+                .has_sent_commit_for_view(self.context.view_number);
+        if !confirming_committed && self.context.not_accepting_payloads_due_to_view_changing() {
             return Ok(());
         }
 

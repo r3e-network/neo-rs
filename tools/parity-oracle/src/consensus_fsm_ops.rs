@@ -151,7 +151,20 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
             script_hash: script_hash_from_pubkey(pt.as_bytes()),
         })
         .collect();
-    let my_script_hash = validators[usize::from(my_index)].script_hash;
+    let idx = usize::from(my_index);
+    let Some(my_validator) = validators.get(idx) else {
+        let _ = rt.block_on(system.shutdown());
+        return json!({
+            "harness_error": format!("my_index {my_index} out of bounds for {} validators", validators.len())
+        });
+    };
+    let Some(&my_priv_key) = priv_keys.get(idx) else {
+        let _ = rt.block_on(system.shutdown());
+        return json!({
+            "harness_error": format!("my_index {my_index} out of bounds for {} priv_keys", priv_keys.len())
+        });
+    };
+    let my_script_hash = my_validator.script_hash;
 
     let clock_ms = Arc::new(AtomicU64::new(start_ts));
     let clock_ref = Arc::clone(&clock_ms);
@@ -160,7 +173,7 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
         ConsensusService::new(settings.network, validators, Some(my_index), Vec::new(), tx);
     service.set_signer(Some(Arc::new(TestKeySigner {
         script_hash: my_script_hash,
-        priv_key: priv_keys[usize::from(my_index)],
+        priv_key: my_priv_key,
     })));
     service.set_clock(Some(Arc::new(move || clock_ref.load(Ordering::Relaxed))));
     service.set_nonce_source(Some(Arc::new(|| 0u64)));

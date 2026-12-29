@@ -281,6 +281,13 @@ pub(super) fn validate_neofs_response<B: Message>(
     Ok(())
 }
 
+fn normalize_p256_pubkey(key: &[u8]) -> Option<Vec<u8>> {
+    neo_cryptography::ECPoint::decode(key, neo_cryptography::ECCurve::Secp256r1)
+        .ok()?
+        .encode_compressed()
+        .ok()
+}
+
 fn verify_neofs_matryoshka<B: Message>(
     body: &B,
     meta: &neofs_v2::session::ResponseMetaHeader,
@@ -290,6 +297,9 @@ fn verify_neofs_matryoshka<B: Message>(
     let mut current_verify = verify;
     for _depth in 0..MAX_MATRYOSHKA_DEPTH {
         let Some(meta_sig) = current_verify.meta_signature.as_ref() else {
+            return false;
+        };
+        let Some(meta_key) = normalize_p256_pubkey(&meta_sig.key) else {
             return false;
         };
         if !verify_neofs_signature_bytes(meta_sig, &current_meta.encode_to_vec()) {
@@ -303,14 +313,29 @@ fn verify_neofs_matryoshka<B: Message>(
         let Some(origin_sig) = current_verify.origin_signature.as_ref() else {
             return false;
         };
+        let Some(origin_key) = normalize_p256_pubkey(&origin_sig.key) else {
+            return false;
+        };
+        if origin_key != meta_key {
+            return false;
+        }
         if !verify_neofs_signature_bytes(origin_sig, &origin_bytes) {
             return false;
         }
 
         let Some(next_verify) = current_verify.origin.as_deref() else {
+            if current_meta.origin.is_some() {
+                return false;
+            }
             let Some(body_sig) = current_verify.body_signature.as_ref() else {
                 return false;
             };
+            let Some(body_key) = normalize_p256_pubkey(&body_sig.key) else {
+                return false;
+            };
+            if body_key != meta_key {
+                return false;
+            }
             return verify_neofs_signature_bytes(body_sig, &body.encode_to_vec());
         };
 
@@ -469,5 +494,58 @@ mod tests {
             };
             assert!(!verify_neofs_signature_bytes(&unsupported, data));
         }
+    }
+
+    #[test]
+    fn matryoshka_rejects_mismatched_hop_keys_and_leaf_meta_origin() {
+        let priv_a = Secp256r1Crypto::generate_private_key();
+        let key_a = KeyPair::from_private_key(&*priv_a).expect("key a");
+        let priv_b = Secp256r1Crypto::generate_private_key();
+        let key_b = KeyPair::from_private_key(&*priv_b).expect("key b");
+        let sign = |key: &KeyPair, bytes: &[u8]| neofs_v2::refs::Signature {
+            key: key.compressed_public_key(),
+            sign: sign_neofs_sha512(bytes, key).expect("sign"),
+            scheme: neofs_v2::refs::SignatureScheme::EcdsaSha512 as i32,
+        };
+        let body = neofs_v2::object::GetResponse {
+            body: None,
+            meta_header: None,
+            verify_header: None,
+        };
+        let meta = neofs_v2::session::ResponseMetaHeader {
+            version: None,
+            epoch: 1,
+            ttl: 2,
+            x_headers: Vec::new(),
+            origin: None,
+            status: None,
+        };
+        let ok_verify = neofs_v2::session::ResponseVerificationHeader {
+            body_signature: Some(sign(&key_a, &body.encode_to_vec())),
+            meta_signature: Some(sign(&key_a, &meta.encode_to_vec())),
+            origin_signature: Some(sign(&key_a, &[])),
+            origin: None,
+        };
+        assert!(verify_neofs_matryoshka(&body, &meta, &ok_verify));
+
+        let mixed_verify = neofs_v2::session::ResponseVerificationHeader {
+            body_signature: Some(sign(&key_b, &body.encode_to_vec())),
+            ..ok_verify.clone()
+        };
+        assert!(!verify_neofs_matryoshka(&body, &meta, &mixed_verify));
+
+        let meta_with_origin = neofs_v2::session::ResponseMetaHeader {
+            origin: Some(Box::new(meta.clone())),
+            ..meta
+        };
+        let trailing_verify = neofs_v2::session::ResponseVerificationHeader {
+            meta_signature: Some(sign(&key_a, &meta_with_origin.encode_to_vec())),
+            ..ok_verify
+        };
+        assert!(!verify_neofs_matryoshka(
+            &body,
+            &meta_with_origin,
+            &trailing_verify
+        ));
     }
 }

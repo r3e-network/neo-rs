@@ -549,6 +549,12 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
         persistent_storage_dir.clone(),
         rss_budget_bytes,
     );
+    // Repair recoverable JSONL tails BEFORE AiAgentRuntime, OracleService, or
+    // DeferredRelayService open those files.
+    let pre_repaired_files = persistent_storage_dir.as_deref().and_then(|dir| {
+        crate::ops::crash_recovery::has_recovery_trigger(dir)
+            .then(|| crate::ops::doctor::repair_recoverable_jsonl_tails(dir))
+    });
     #[cfg(feature = "ai-diagnostics")]
     let ai_agent_runtime = Arc::new(
         AiAgentRuntime::new_with_host(&diagnostics_config, ai_runtime_host)
@@ -826,7 +832,12 @@ pub(crate) async fn run(mut cli: NodeCli) -> Result<StartupOutcome> {
     // any in-flight poison-pill tx is quarantined into TxAnomalyFirewall first.
     let crash_postmortem = persistent_storage_dir.as_deref().and_then(|dir| {
         let backend = backend_name.as_deref().unwrap_or("mdbx");
-        crate::ops::crash_recovery::reconcile_previous_boot(dir, backend, &system)
+        crate::ops::crash_recovery::reconcile_previous_boot_with_repairs(
+            dir,
+            backend,
+            &system,
+            pre_repaired_files,
+        )
     });
     #[cfg(feature = "ai-diagnostics")]
     if let Some(ref pm) = crash_postmortem {

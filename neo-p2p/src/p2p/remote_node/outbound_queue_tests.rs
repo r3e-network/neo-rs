@@ -620,3 +620,32 @@ fn test_outbound_exact_size() {
     assert!(est >= 64 + msg.payload.wire_payload_size());
     assert!(est >= msg.wire_size());
 }
+
+#[test]
+fn allows_single_oversized_message_when_queue_empty() {
+    use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
+
+    let mut queues = OutboundQueues::default();
+    let mut ext = ExtensiblePayload::new();
+    ext.data = vec![0u8; 9 * 1024 * 1024];
+    let big = NetworkMessage::new(ProtocolMessage::Extensible(ext));
+    assert!(
+        queues
+            .push_back_as(
+                big.clone(),
+                OutboundClass::Immediate,
+                RemoteNode::MAX_QUEUE_SIZE,
+                RemoteNode::MAX_MEMORY_PER_PEER,
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        queues.push_back_as(
+            big,
+            OutboundClass::Immediate,
+            RemoteNode::MAX_QUEUE_SIZE,
+            RemoteNode::MAX_MEMORY_PER_PEER,
+        ),
+        Err(QueuePushError::MemoryLimit)
+    );
+}
