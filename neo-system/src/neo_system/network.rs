@@ -90,6 +90,14 @@ impl NeoSystem {
         self.local_node.peers().await.map_err(to_core_error)
     }
 
+    /// Returns the socket addresses for connected outbound peers only.
+    pub async fn outbound_peers(&self) -> CoreResult<Vec<SocketAddr>> {
+        self.local_node
+            .outbound_peers()
+            .await
+            .map_err(to_core_error)
+    }
+
     /// Returns detailed snapshots for the connected peers.
     pub async fn remote_node_snapshots(&self) -> CoreResult<Vec<RemoteNodeSnapshot>> {
         self.local_node

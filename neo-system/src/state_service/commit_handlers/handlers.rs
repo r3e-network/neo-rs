@@ -434,6 +434,22 @@ impl StateServiceCommitHandlers {
         }
         let reverse_changes = (start_height == end_height && self.async_needs_reverse_changes())
             .then(|| capture_reverse_changes(cumulative_for_reverse, &changes));
+        let write_journal = self.async_journals_changesets.load(Ordering::Acquire)
+            && !self.async_fast_sync_skip_journal.load(Ordering::Acquire);
+        if write_journal {
+            let payload = crate::state_service::async_pipeline::encode_changeset_journal(&changes)?;
+            let raw_key = crate::state_service::async_pipeline::pending_changeset_span_raw_key(
+                start_height,
+                end_height,
+            );
+            cumulative_for_reverse
+                .stage_bulk_raw_slice(&raw_key, &payload)
+                .map_err(|e| {
+                    StateServiceError::new(format!(
+                        "failed to stage async folded span journal {start_height}..={end_height}: {e}"
+                    ))
+                })?;
+        }
         self.submit_or_stage_async_work(
             crate::state_service::async_pipeline::AsyncBlockWork {
                 span_start_height: start_height,
@@ -441,7 +457,7 @@ impl StateServiceCommitHandlers {
                 block_hash: end_block_hash,
                 changeset: changes,
                 reverse_changes,
-                journaled: false,
+                journaled: write_journal,
             },
             true,
         )
@@ -480,6 +496,23 @@ impl StateServiceCommitHandlers {
         if self.has_async_pipeline.load(Ordering::Acquire) {
             let need_reverse = start_height == end_height && self.async_needs_reverse_changes();
             let reverse_changes = need_reverse.then(|| capture_reverse_changes(snapshot, &changes));
+            let write_journal = self.async_journals_changesets.load(Ordering::Acquire)
+                && !self.async_fast_sync_skip_journal.load(Ordering::Acquire);
+            if write_journal {
+                let payload =
+                    crate::state_service::async_pipeline::encode_changeset_journal(&changes)?;
+                let raw_key = crate::state_service::async_pipeline::pending_changeset_span_raw_key(
+                    start_height,
+                    end_height,
+                );
+                snapshot
+                    .stage_bulk_raw_slice(&raw_key, &payload)
+                    .map_err(|e| {
+                        StateServiceError::new(format!(
+                            "failed to stage async folded span journal {start_height}..={end_height}: {e}"
+                        ))
+                    })?;
+            }
             self.submit_or_stage_async_work(
                 crate::state_service::async_pipeline::AsyncBlockWork {
                     span_start_height: start_height,
@@ -487,7 +520,7 @@ impl StateServiceCommitHandlers {
                     block_hash: end_block_hash,
                     changeset: changes,
                     reverse_changes,
-                    journaled: false,
+                    journaled: write_journal,
                 },
                 true,
             )?;
@@ -983,9 +1016,7 @@ impl StateServiceCommitHandlers {
         };
         let pruned_height_gap = !self.full_state
             && (self.catchup_deferred_dirty.load(Ordering::Acquire)
-                || (height > 0
-                    && effective_committed_index
-                        .is_some_and(|cur| cur.saturating_add(1) != height)));
+                || (height > 0 && effective_committed_index != Some(height - 1)));
 
         // Capture contract changes before adding state-service entries to the snapshot.
         // Neo's MPT commits contract storage only. LedgerContract indexes (-4)

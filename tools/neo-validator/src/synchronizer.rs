@@ -98,7 +98,29 @@ impl Synchronizer {
             self.gates.mark_upstream(node.kind(), true, None);
         }
 
+        if matches!(
+            self.gates.status().phase,
+            ValidationPhase::Mismatch
+                | ValidationPhase::CapabilityError
+                | ValidationPhase::ExecutorError
+        ) {
+            return Ok(());
+        }
+
         if let Some(checkpoint) = self.executor.checkpoint()? {
+            if self.gates.has_persisted_state()
+                && self
+                    .gates
+                    .persisted_verified_height()
+                    .is_none_or(|vh| checkpoint.height > vh)
+            {
+                self.fail(
+                    ValidationPhase::Mismatch,
+                    checkpoint.height,
+                    "unverified_persisted_block",
+                    "persisted block exceeds durable verified watermark",
+                )?;
+            }
             let (cli, go) = self.fetch_pair(checkpoint.height).await?;
             compare_remote(checkpoint.height, &cli, &go)?;
             if cli.block_hash != checkpoint.block_hash {

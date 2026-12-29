@@ -308,6 +308,10 @@ impl LocalNodeActor {
                 let peers = self.state.get_peers();
                 let _ = reply.send(peers);
             }
+            LocalNodeCommand::GetOutboundPeers { reply } => {
+                let peers = self.state.outbound_peers();
+                let _ = reply.send(peers);
+            }
             LocalNodeCommand::GetRemoteNodes { reply } => {
                 let nodes = self.state.remote_nodes();
                 let _ = reply.send(nodes);

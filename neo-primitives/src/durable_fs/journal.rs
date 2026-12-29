@@ -197,7 +197,7 @@ impl JsonlJournal {
         if repaired == TailRepair::Terminated {
             // Without the terminator the next append would share a line with
             // this record and both would be unreadable on the next open.
-            let file = journal.handle();
+            let file = journal.handle().map_err(io)?;
             file.write_all(b"\n").map_err(io)?;
             file.sync_data().map_err(io)?;
         }
@@ -251,7 +251,7 @@ impl JsonlJournal {
     pub fn append(&mut self, record: &impl Serialize) -> Result<usize, AppendError> {
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
-        let file = self.handle();
+        let file = self.handle()?;
         file.write_all(&line)?;
         file.sync_data()?;
         Ok(line.len())
@@ -259,7 +259,7 @@ impl JsonlJournal {
 
     /// Synchronizes the file and its metadata to stable storage.
     pub fn sync(&mut self) -> io::Result<()> {
-        self.handle().sync_all()
+        self.handle()?.sync_all()
     }
 
     /// Releases the file handle so the file can be renamed or replaced.
@@ -273,10 +273,11 @@ impl JsonlJournal {
         Ok(())
     }
 
-    fn handle(&mut self) -> &mut File {
-        self.file
-            .as_mut()
-            .expect("the journal handle is open between close and reopen")
+    fn handle(&mut self) -> io::Result<&mut File> {
+        if self.file.is_none() {
+            self.reopen()?;
+        }
+        Ok(self.file.as_mut().expect("handle reopened"))
     }
 }
 
@@ -449,5 +450,20 @@ mod tests {
         drop(journal);
         assert_eq!(records(&path), [1]);
         drop(dir);
+    }
+
+    #[test]
+    fn test_journal_append_reopens_after_close() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("reopen.jsonl");
+        let mut journal =
+            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), std::convert::Infallible>(()))
+                .expect("open");
+        journal.close();
+        journal.sync().expect("sync reopens");
+        journal.close();
+        journal.append(&Record { id: 7 }).expect("append reopens");
+        drop(journal);
+        assert_eq!(records(&path), [7]);
     }
 }

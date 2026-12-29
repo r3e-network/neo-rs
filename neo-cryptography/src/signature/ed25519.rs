@@ -17,12 +17,12 @@ pub struct Ed25519Crypto;
 
 impl Ed25519Crypto {
     /// Generates a new random private key using cryptographically secure RNG.
-    pub fn generate_private_key() -> [u8; 32] {
+    pub fn generate_private_key() -> Zeroizing<[u8; 32]> {
         // ed25519-dalek 3 takes its randomness from `rand_core` 0.10, which this
         // workspace does not link; a seed is any 32 random bytes.
         let mut seed = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut *seed);
-        Ed25519SigningKey::from_bytes(&seed).to_bytes()
+        Zeroizing::new(Ed25519SigningKey::from_bytes(&seed).to_bytes())
     }
 
     /// Derives public key from private key.

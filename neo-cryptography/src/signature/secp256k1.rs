@@ -200,13 +200,13 @@ impl Secp256k1Crypto {
     /// # Errors
     /// Returns an error if a valid key cannot be generated after `MAX_KEY_GEN_ATTEMPTS` attempts.
     /// This should only occur if the system RNG is misbehaving.
-    pub fn generate_private_key() -> CryptoResult<[u8; 32]> {
+    pub fn generate_private_key() -> CryptoResult<Zeroizing<[u8; 32]>> {
         let mut rng = OsRng;
         for _ in 0..MAX_KEY_GEN_ATTEMPTS {
             let mut candidate = Zeroizing::new([0u8; 32]);
             rng.fill_bytes(candidate.as_mut());
             if let Ok(secret_key) = K256SigningKey::from_slice(candidate.as_ref()) {
-                return Ok(secret_key.to_bytes().into());
+                return Ok(Zeroizing::new(secret_key.to_bytes().into()));
             }
         }
         Err(CryptoError::key_generation_failed(format!(

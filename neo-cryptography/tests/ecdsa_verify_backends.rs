@@ -13,7 +13,7 @@ const ORDER: [u8; 32] = [
 fn key_pair() -> ([u8; 32], Vec<u8>) {
     let private_key = Secp256r1Crypto::generate_private_key();
     let public_key = Secp256r1Crypto::derive_public_key(&private_key).expect("derive public key");
-    (private_key, public_key)
+    (*private_key, public_key)
 }
 
 fn sign(message: &[u8], private_key: &[u8; 32]) -> [u8; 64] {

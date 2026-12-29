@@ -30,6 +30,13 @@ use tokio::{
     },
 };
 
+fn should_offload_decode(message_bytes: &[u8]) -> bool {
+    message_bytes.len() > 64 * 1024
+        || message_bytes
+            .first()
+            .is_some_and(|&flag| crate::MessageFlags::from_byte(flag).is_compressed())
+}
+
 /// Result of one stepwise receive attempt (see [`PeerConnection::receive_message_step`]).
 // `Message` carries the full decoded frame while the other variants are
 // dataless states; boxing `NetworkMessage` would add an indirection on the
@@ -637,7 +644,7 @@ impl PeerReader {
             .await?;
 
         let frame_len = message_bytes.len();
-        let message = if frame_len > 64 * 1024 {
+        let message = if should_offload_decode(&message_bytes) {
             tokio::task::spawn_blocking(move || {
                 NetworkMessage::from_bytes_with_handshake(&message_bytes, handshake_complete)
             })

@@ -271,7 +271,7 @@ fn p256_verify_uses_decompression_cache_and_matches_verify_prehash() {
 #[test]
 fn verify_ecdsa_supports_65_byte_secp256k1_and_rejects_unsupported_hash() {
     let priv_key = Secp256k1Crypto::generate_private_key().unwrap();
-    let sk = K256SigningKey::from_slice(&priv_key).unwrap();
+    let sk = K256SigningKey::from_slice(priv_key.as_slice()).unwrap();
     let pk65: [u8; 65] = sk
         .verifying_key()
         .to_sec1_point(false)
@@ -331,7 +331,7 @@ fn secp256k1_verify_accepts_high_s_signatures_on_sha256_and_keccak256() {
     );
 
     let keccak_digest = Crypto::keccak256(message);
-    let sk = K256SigningKey::from_slice(&priv_key).unwrap();
+    let sk = K256SigningKey::from_slice(priv_key.as_slice()).unwrap();
     let raw_keccak_sig: K256Signature = sk.sign_prehash(&keccak_digest).unwrap();
     let keccak_sig = flip_high_s(raw_keccak_sig.to_bytes().into());
     assert!(

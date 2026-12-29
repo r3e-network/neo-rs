@@ -782,6 +782,15 @@ impl SqliteWallet {
         Ok(())
     }
 
+    fn verify_password_locked(&self, conn: &Connection, password: &str) -> WalletResult<bool> {
+        let Some(stored_hash) = load_key_value(conn, KEY_NAME_PASSWORD_HASH)? else {
+            return Ok(false);
+        };
+        let key = to_aes_key(password);
+        let computed = compute_password_hash(&key, &self.salt);
+        Ok(ct_hash_slice_eq(&stored_hash, &computed))
+    }
+
     fn persist_account(
         &self,
         script_hash: UInt160,
@@ -789,6 +798,14 @@ impl SqliteWallet {
         key_pair: Option<&KeyPair>,
         existing_nep2: Option<String>,
     ) -> WalletResult<Arc<dyn WalletAccount>> {
+        if contract.is_some() && key_pair.is_none() {
+            return Err(WalletError::Other(
+                "Account.Contract requires Account.Key in C# SQLiteWallet schema".to_string(),
+            ));
+        }
+
+        // Single lock order: conn -> accounts -> master_key / encrypted_master_key / password_hash.
+        let mut conn = self.conn.lock();
         let nep2_key = if let Some(existing) = existing_nep2 {
             Some(existing)
         } else if let Some(key) = key_pair {
@@ -804,14 +821,7 @@ impl SqliteWallet {
             None
         };
 
-        if contract.is_some() && key_pair.is_none() {
-            return Err(WalletError::Other(
-                "Account.Contract requires Account.Key in C# SQLiteWallet schema".to_string(),
-            ));
-        }
-
         {
-            let mut conn = self.conn.lock();
             let tx = conn.transaction().map_err(sqlite_err)?;
 
             if let (Some(key), Some(nep2)) = (key_pair, nep2_key.as_deref()) {
@@ -851,11 +861,17 @@ impl SqliteWallet {
             tx.commit().map_err(sqlite_err)?;
         }
 
+        let mut accounts = self.accounts.write();
+        let initial_key = self
+            .unlock_state
+            .is_unlocked()
+            .then(|| key_pair.cloned())
+            .flatten();
         let account = SqliteWalletAccount::new(
             script_hash,
             contract.cloned(),
             nep2_key,
-            key_pair.cloned(),
+            initial_key,
             Arc::clone(&self.master_key),
             Arc::clone(&self.encrypted_master_key),
             self.iv,
@@ -866,7 +882,7 @@ impl SqliteWallet {
             Arc::clone(&self.password_hash),
         );
         let returned: Arc<dyn WalletAccount> = Arc::new(account.clone_handle());
-        self.accounts.write().insert(script_hash, account);
+        accounts.insert(script_hash, account);
         Ok(returned)
     }
 }
@@ -1037,32 +1053,90 @@ impl Wallet for SqliteWallet {
     }
 
     fn export(&self, path: &str, password: &str) -> WalletResult<()> {
-        let mut target = Self::create(
-            path,
-            password,
-            Arc::clone(&self.protocol_settings),
-            self.scrypt,
-        )?;
-        target.set_name(&self.name)?;
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let dest_path = Path::new(path);
+        let self_path = Path::new(&self.path);
+        let same_path = dest_path == self_path
+            || match (
+                std::fs::canonicalize(dest_path),
+                std::fs::canonicalize(self_path),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+        if same_path {
+            return Err(WalletError::Other(
+                "cannot export SQLite wallet over itself".to_string(),
+            ));
+        }
+
+        // Snapshot and decrypt every keyed account before touching destination.
         let snapshot: Vec<SqliteWalletAccount> = self
             .accounts
             .read()
             .values()
             .map(SqliteWalletAccount::clone_handle)
             .collect();
+        let mut entries: Vec<(UInt160, Option<(Contract, KeyPair)>)> =
+            Vec::with_capacity(snapshot.len());
         for acc in snapshot {
             if let Some(contract) = acc.contract.as_ref() {
                 let key = acc.resolve_key()?;
-                target.create_account_with_contract(contract.clone(), Some(key))?;
+                entries.push((acc.script_hash, Some((contract.clone(), key))));
             } else {
-                target.create_account_watch_only(acc.script_hash)?;
+                entries.push((acc.script_hash, None));
             }
         }
-        Ok(())
+
+        let parent = dest_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.exists() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file_name = dest_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("wallet.db3");
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(
+            ".{file_name}.export.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        let temp_str = temp_path
+            .to_str()
+            .ok_or_else(|| WalletError::Other("non-UTF-8 export temp path".to_string()))?;
+
+        let write_result = (|| -> WalletResult<()> {
+            let mut target = Self::create(
+                temp_str,
+                password,
+                Arc::clone(&self.protocol_settings),
+                self.scrypt,
+            )?;
+            target.set_name(&self.name)?;
+            for (script_hash, contract_and_key) in entries {
+                if let Some((contract, key)) = contract_and_key {
+                    target.create_account_with_contract(contract, Some(key))?;
+                } else {
+                    target.create_account_watch_only(script_hash)?;
+                }
+            }
+            drop(target);
+            neo_primitives::durable_fs::replace_file_durable(&temp_path, dest_path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        write_result
     }
 
     fn change_password(&self, old_password: &str, new_password: &str) -> WalletResult<bool> {
-        if !self.verify_password(old_password)? {
+        let mut conn = self.conn.lock();
+        if !self.verify_password_locked(&conn, old_password)? {
             return Ok(false);
         }
         let old_key = to_aes_key(old_password);
@@ -1079,7 +1153,6 @@ impl Wallet for SqliteWallet {
                 }
             }
         };
-        let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;
         tx.execute(
             r#"UPDATE "Key" SET "Value" = ?1 WHERE "Name" = ?2"#,
@@ -1106,36 +1179,37 @@ impl Wallet for SqliteWallet {
     }
 
     fn unlock(&self, password: &str) -> WalletResult<bool> {
-        if !self.verify_password(password)? {
+        let conn = self.conn.lock();
+        if !self.verify_password_locked(&conn, password)? {
             return Ok(false);
         }
         let password_key = to_aes_key(password);
-        let enc_master = self.encrypted_master_key.read();
-        let decrypted = decrypt_master_key(&enc_master, &password_key, &self.iv)?;
+        let decrypted = {
+            let enc_master = self.encrypted_master_key.read();
+            decrypt_master_key(&enc_master, &password_key, &self.iv)?
+        };
+        let accounts = self.accounts.read();
         *self.master_key.write() = Some(decrypted);
         self.unlock_state.set_unlocked(true);
-        for acc in self.accounts.read().values() {
+        for acc in accounts.values() {
             acc.account_locked.store(false, Ordering::Release);
         }
         Ok(true)
     }
 
     fn lock(&self) {
+        let _conn = self.conn.lock();
+        let accounts = self.accounts.read();
         self.unlock_state.set_unlocked(false);
         *self.master_key.write() = None;
-        for acc in self.accounts.read().values() {
+        for acc in accounts.values() {
             acc.clear_cached_key();
         }
     }
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
         let conn = self.conn.lock();
-        let Some(stored_hash) = load_key_value(&conn, KEY_NAME_PASSWORD_HASH)? else {
-            return Ok(false);
-        };
-        let key = to_aes_key(password);
-        let computed = compute_password_hash(&key, &self.salt);
-        Ok(ct_hash_slice_eq(&stored_hash, &computed))
+        self.verify_password_locked(&conn, password)
     }
 
     fn save(&self) -> WalletResult<()> {
@@ -1487,5 +1561,56 @@ mod tests {
         assert!(!wallet.unlock_state.is_unlocked());
         assert!(!wallet.get_account(&sh_a).unwrap().is_locked());
         assert!(wallet.get_account(&sh_b).unwrap().is_locked());
+    }
+
+    #[test]
+    fn test_export_rejects_self_path_and_preserves_dest_when_locked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("src.db3");
+        let dst_path = dir.path().join("dst.db3");
+        let src_str = src_path.to_str().expect("utf8");
+        let dst_str = dst_path.to_str().expect("utf8");
+        let settings = Arc::new(ProtocolSettings::testnet());
+
+        let wallet =
+            SqliteWallet::create(src_str, "Pass1!", Arc::clone(&settings), fast_scrypt()).unwrap();
+        let acc = wallet.create_account(&[0x51u8; 32]).unwrap();
+        let sh = acc.script_hash();
+
+        assert!(wallet.export(src_str, "Pass2!").is_err());
+
+        std::fs::write(&dst_path, b"sentinel").expect("write sentinel");
+        wallet.lock();
+        assert!(wallet.export(dst_str, "Pass2!").is_err());
+        assert_eq!(std::fs::read(&dst_path).unwrap(), b"sentinel");
+
+        assert!(wallet.unlock("Pass1!").unwrap());
+        wallet.export(dst_str, "Pass2!").expect("atomic export");
+        let reopened = SqliteWallet::open(dst_str, "Pass2!", settings).expect("reopen export");
+        assert!(reopened.contains(&sh));
+        assert!(reopened.sign(b"ok", &sh).is_ok());
+    }
+
+    #[test]
+    fn test_unlock_change_password_lock_serialized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("serial.db3");
+        let db_str = db_path.to_str().expect("utf8");
+        let settings = Arc::new(ProtocolSettings::testnet());
+
+        let wallet =
+            SqliteWallet::create(db_str, "Init1!", Arc::clone(&settings), fast_scrypt()).unwrap();
+        let acc = wallet.create_account(&[0x52u8; 32]).unwrap();
+        let sh = acc.script_hash();
+
+        assert!(wallet.change_password("Init1!", "Next2!").unwrap());
+        wallet.lock();
+        assert!(!wallet.unlock("Init1!").unwrap());
+        assert!(wallet.unlock("Next2!").unwrap());
+        assert!(wallet.sign(b"check", &sh).is_ok());
+        assert!(wallet.change_password("Next2!", "Final3!").unwrap());
+        wallet.lock();
+        assert!(wallet.unlock("Final3!").unwrap());
+        assert!(wallet.sign(b"check2", &sh).is_ok());
     }
 }

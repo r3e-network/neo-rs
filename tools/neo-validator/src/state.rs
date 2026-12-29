@@ -7,6 +7,7 @@ use neo_primitives::time_provider::unix_millis;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::array;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Operational phase of the validator state machine.
@@ -88,6 +89,13 @@ pub struct ProxyPermit {
     pub verified_height: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedGateState {
+    phase: ValidationPhase,
+    verified: Option<VerifiedPoint>,
+    incident: Option<Incident>,
+}
+
 #[derive(Debug)]
 struct GateState {
     phase: ValidationPhase,
@@ -95,6 +103,22 @@ struct GateState {
     incident: Option<Incident>,
     upstreams: [UpstreamStatus; 2],
     generation: u64,
+    state_path: Option<PathBuf>,
+    loaded_from_disk: bool,
+}
+
+fn persist_gate_state(state: &GateState) -> Result<()> {
+    let Some(path) = state.state_path.as_deref() else {
+        return Ok(());
+    };
+    let snapshot = PersistedGateState {
+        phase: state.phase,
+        verified: state.verified.clone(),
+        incident: state.incident.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&snapshot)?;
+    neo_primitives::durable_fs::write_file_durable(path, &bytes)
+        .map_err(|err| anyhow::anyhow!("persist gate state {}: {err}", path.display()))
 }
 
 #[derive(Debug)]
@@ -121,6 +145,8 @@ impl Default for GateRegistry {
                         detail: Some("initial validation has not completed".to_owned()),
                     }),
                     generation: 1,
+                    state_path: None,
+                    loaded_from_disk: false,
                 }),
             }),
         }
@@ -128,6 +154,64 @@ impl Default for GateRegistry {
 }
 
 impl GateRegistry {
+    /// Opens a durable [`GateRegistry`] backed by `path`, failing closed on corrupt JSON.
+    pub fn open(path: &Path) -> Result<Self> {
+        let (phase, verified, incident, loaded_from_disk) = match std::fs::read(path) {
+            Ok(bytes) => {
+                let persisted: PersistedGateState =
+                    serde_json::from_slice(&bytes).map_err(|err| {
+                        anyhow::anyhow!("corrupt gate state {}: {err}", path.display())
+                    })?;
+                (
+                    persisted.phase,
+                    persisted.verified,
+                    persisted.incident,
+                    true,
+                )
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                (ValidationPhase::NotReady, None, None, false)
+            }
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "failed to read gate state {}: {err}",
+                    path.display()
+                ));
+            }
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                state: RwLock::new(GateState {
+                    phase,
+                    verified,
+                    incident,
+                    upstreams: array::from_fn(|_| UpstreamStatus {
+                        available: false,
+                        detail: Some("initial validation has not completed".to_owned()),
+                    }),
+                    generation: 1,
+                    state_path: Some(path.to_path_buf()),
+                    loaded_from_disk,
+                }),
+            }),
+        })
+    }
+
+    /// Returns whether durable gate state was loaded from disk on startup.
+    pub fn has_persisted_state(&self) -> bool {
+        self.inner.state.read().loaded_from_disk
+    }
+
+    /// Returns the durably recorded verified block height, if any.
+    pub fn persisted_verified_height(&self) -> Option<u32> {
+        self.inner
+            .state
+            .read()
+            .verified
+            .as_ref()
+            .map(|point| point.height)
+    }
+
     /// Returns a consistent snapshot of the current validator status.
     pub fn status(&self) -> ValidatorStatus {
         let state = self.inner.state.read();
@@ -177,6 +261,11 @@ impl GateRegistry {
             detail: None,
         });
         state.generation = state.generation.saturating_add(1);
+        if let Err(err) = persist_gate_state(&state) {
+            tracing::error!(target: "neo_validator", error = %err, "failed to persist verified gate state");
+        } else if state.state_path.is_some() {
+            state.loaded_from_disk = true;
+        }
     }
 
     /// Records an incident, transitions to `phase`, and closes all upstream proxy gates.
@@ -205,6 +294,11 @@ impl GateRegistry {
             detail: Some(detail),
         });
         state.generation = generation;
+        if let Err(err) = persist_gate_state(&state) {
+            tracing::error!(target: "neo_validator", error = %err, "failed to persist quarantine gate state");
+        } else if state.state_path.is_some() {
+            state.loaded_from_disk = true;
+        }
         incident
     }
 
@@ -261,8 +355,18 @@ impl GateRegistry {
     ) -> Result<()> {
         let mut state = self.inner.state.write();
         validate_resume_state(&state, incident_id, height, hash, local_height)?;
+        let prev_phase = state.phase;
+        let prev_gen = state.generation;
         state.phase = ValidationPhase::Verifying;
         state.generation = state.generation.saturating_add(1);
+        if let Err(err) = persist_gate_state(&state) {
+            state.phase = prev_phase;
+            state.generation = prev_gen;
+            return Err(err);
+        }
+        if state.state_path.is_some() {
+            state.loaded_from_disk = true;
+        }
         Ok(())
     }
 }
@@ -374,5 +478,25 @@ mod tests {
             assert_eq!(gates.status().phase, phase);
             assert_eq!(gates.status().generation, gen_before);
         }
+    }
+
+    #[test]
+    fn test_quarantine_and_unverified_checkpoint_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate_state.json");
+        let gates = GateRegistry::open(&path).unwrap();
+        assert!(!gates.has_persisted_state());
+        gates.mark_verified(point());
+        let incident = gates.quarantine(ValidationPhase::Mismatch, 8, "receipt_diff", "bad");
+        drop(gates);
+
+        let reopened = GateRegistry::open(&path).unwrap();
+        assert!(reopened.has_persisted_state());
+        assert_eq!(reopened.status().phase, ValidationPhase::Mismatch);
+        assert_eq!(reopened.persisted_verified_height(), Some(7));
+        assert_eq!(
+            reopened.status().incident.as_ref().map(|i| i.id.as_str()),
+            Some(incident.id.as_str())
+        );
     }
 }

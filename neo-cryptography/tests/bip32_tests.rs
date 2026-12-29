@@ -9,7 +9,7 @@ fn test_hmac_sha512_basic() {
     let result = Bip32Crypto::hmac_sha512(key, data).unwrap();
 
     assert_eq!(result.len(), 64);
-    assert_ne!(result, [0u8; 64]);
+    assert_ne!(*result, [0u8; 64]);
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn test_hmac_sha512_empty_data() {
     let result = Bip32Crypto::hmac_sha512(key, b"").unwrap();
 
     assert_eq!(result.len(), 64);
-    assert_ne!(result, [0u8; 64]);
+    assert_ne!(*result, [0u8; 64]);
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn test_hmac_sha512_bip32_bitcoin_seed_vector() {
         "873dff81c02f525623fd1fe5167eac3a55a049de3d314bb42ee227ffed37d508"
     );
 
-    assert_eq!(hex::encode(output), expected);
+    assert_eq!(hex::encode(*output), expected);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn test_add_private_keys_secp256r1() {
     let result =
         Bip32Crypto::add_private_keys_mod_order(&left, &right, ECCurve::Secp256r1).unwrap();
     assert_eq!(result.len(), 32);
-    assert_ne!(result, [0u8; 32]);
+    assert_ne!(*result, [0u8; 32]);
 }
 
 #[cfg(feature = "extra-curves")]
@@ -115,7 +115,7 @@ fn test_add_private_keys_secp256k1() {
     let result =
         Bip32Crypto::add_private_keys_mod_order(&left, &right, ECCurve::Secp256k1).unwrap();
     assert_eq!(result.len(), 32);
-    assert_ne!(result, [0u8; 32]);
+    assert_ne!(*result, [0u8; 32]);
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn test_add_private_keys_small_values() {
     let mut expected = [0u8; 32];
     expected[31] = 3; // Value = 3
 
-    assert_eq!(result, expected);
+    assert_eq!(*result, expected);
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn test_hmac_sha512_consistency() {
 
     // Run multiple times to ensure consistency
     let results: Vec<[u8; 64]> = (0..10)
-        .map(|_| Bip32Crypto::hmac_sha512(key, data).unwrap())
+        .map(|_| *Bip32Crypto::hmac_sha512(key, data).unwrap())
         .collect();
 
     for i in 1..results.len() {
@@ -258,7 +258,7 @@ fn test_add_private_keys_sequential() {
         inc[31] = i;
 
         accumulator =
-            Bip32Crypto::add_private_keys_mod_order(&inc, &accumulator, ECCurve::Secp256r1)
+            *Bip32Crypto::add_private_keys_mod_order(&inc, &accumulator, ECCurve::Secp256r1)
                 .unwrap();
     }
 
@@ -277,5 +277,5 @@ fn test_add_private_keys_identity() {
     // Adding zero to a value returns the value (zero < order, so it's valid as left_factor)
     // The result would be zero if both were zero, which would fail
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), value);
+    assert_eq!(*result.unwrap(), value);
 }

@@ -136,3 +136,49 @@ test("null WASM allocation or call pointer throws before touching memory", () =>
   assert.equal(freed.length, 1);
   assert.equal(freed[0][0], 4);
 });
+
+test("v1 anchor without verification script resolves committeeValidators with fallback", async () => {
+  const v1Header = new Uint8Array(112);
+  v1Header[0] = 1; // version = 1
+  v1Header[109] = 1; // witness count = 1
+  v1Header[110] = 0; // empty invocation script
+  v1Header[111] = 0; // empty verification script
+
+  const seen = [];
+  const client = new LightClient({
+    request(method, payload) {
+      seen.push({ method, payload });
+      return { chain: 1, index: 5, hash: "0xabc" };
+    },
+  }, {
+    async blockCount() { return 6; },
+    async header() { return v1Header; },
+    async designatedByRole() { return []; },
+    async nextBlockValidators() { return ["02" + "11".repeat(32)]; },
+    async blockHash() { return "0xabc"; },
+  });
+  await client.start(5);
+  assert.deepEqual(seen[0].payload.committeeValidators, ["02" + "11".repeat(32)]);
+
+  const fallbackCalls = [];
+  const fallbackClient = new LightClient({
+    request(_method, payload) {
+      fallbackCalls.push(payload);
+      if (payload.committeeValidators) {
+        const err = new Error("committee mismatch");
+        err.code = "chain";
+        throw err;
+      }
+      return { chain: 2, index: 5, hash: "0xdef" };
+    },
+  }, {
+    async blockCount() { return 6; },
+    async header() { return v1Header; },
+    async designatedByRole() { return []; },
+    async nextBlockValidators() { return ["02" + "22".repeat(32)]; },
+    async blockHash() { return "0xdef"; },
+  });
+  await fallbackClient.start(5);
+  assert.equal(fallbackCalls.length, 2);
+  assert.equal(fallbackCalls[1].committeeValidators, undefined);
+});

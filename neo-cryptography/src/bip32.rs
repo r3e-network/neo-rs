@@ -41,12 +41,12 @@ impl Bip32Crypto {
     ///
     /// # Errors
     /// Returns an error if the HMAC key is rejected by the underlying implementation.
-    pub fn hmac_sha512(key: &[u8], data: &[u8]) -> CryptoResult<[u8; 64]> {
+    pub fn hmac_sha512(key: &[u8], data: &[u8]) -> CryptoResult<Zeroizing<[u8; 64]>> {
         let mut mac = HmacSha512::new_from_slice(key)
             .map_err(|_| CryptoError::invalid_argument("Invalid HMAC key length"))?;
         mac.update(data);
         let result = mac.finalize().into_bytes();
-        let mut out = [0u8; 64];
+        let mut out = Zeroizing::new([0u8; 64]);
         out.copy_from_slice(&result);
         Ok(out)
     }
@@ -61,7 +61,7 @@ impl Bip32Crypto {
         left_factor: &[u8; 32],
         parent_private_key: &[u8; 32],
         curve: ECCurve,
-    ) -> CryptoResult<[u8; 32]> {
+    ) -> CryptoResult<Zeroizing<[u8; 32]>> {
         match curve {
             ECCurve::Secp256r1 => add_mod_order_p256(left_factor, parent_private_key),
             #[cfg(feature = "extra-curves")]
@@ -77,7 +77,10 @@ impl Bip32Crypto {
     }
 }
 
-fn add_mod_order_p256(left_factor: &[u8; 32], parent: &[u8; 32]) -> CryptoResult<[u8; 32]> {
+fn add_mod_order_p256(
+    left_factor: &[u8; 32],
+    parent: &[u8; 32],
+) -> CryptoResult<Zeroizing<[u8; 32]>> {
     let a = Zeroizing::new(
         Option::<P256Scalar>::from(P256Scalar::from_repr((*left_factor).into())).ok_or_else(
             || CryptoError::invalid_argument("Derived child private key is invalid."),
@@ -93,13 +96,16 @@ fn add_mod_order_p256(left_factor: &[u8; 32], parent: &[u8; 32]) -> CryptoResult
         ));
     }
     let repr = Zeroizing::new(sum.to_repr());
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(repr.as_slice());
     Ok(out)
 }
 
 #[cfg(feature = "extra-curves")]
-fn add_mod_order_k256(left_factor: &[u8; 32], parent: &[u8; 32]) -> CryptoResult<[u8; 32]> {
+fn add_mod_order_k256(
+    left_factor: &[u8; 32],
+    parent: &[u8; 32],
+) -> CryptoResult<Zeroizing<[u8; 32]>> {
     let a = Zeroizing::new(
         Option::<K256Scalar>::from(K256Scalar::from_repr((*left_factor).into())).ok_or_else(
             || CryptoError::invalid_argument("Derived child private key is invalid."),
@@ -115,7 +121,7 @@ fn add_mod_order_k256(left_factor: &[u8; 32], parent: &[u8; 32]) -> CryptoResult
         ));
     }
     let repr = Zeroizing::new(sum.to_repr());
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(repr.as_slice());
     Ok(out)
 }
@@ -131,7 +137,7 @@ mod tests {
         let output = Bip32Crypto::hmac_sha512(b"Bitcoin seed", &seed).expect("hmac");
 
         assert_eq!(
-            hex::encode(output),
+            hex::encode(*output),
             concat!(
                 "e8f32e723decf4051aefac8e2c93c9c5b214313817cdb01a1494b917c8436b35",
                 "873dff81c02f525623fd1fe5167eac3a55a049de3d314bb42ee227ffed37d508"

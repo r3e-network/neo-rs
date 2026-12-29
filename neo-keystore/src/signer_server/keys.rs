@@ -77,7 +77,7 @@ impl SealedSigningKey {
             SealedKey::load_from_file(key_path)
                 .with_context(|| format!("failed to load sealed key {}", key_path.display()))?
         } else {
-            let private_key = Zeroizing::new(Secp256r1Crypto::generate_private_key());
+            let private_key = Secp256r1Crypto::generate_private_key();
             let public_key = Secp256r1Crypto::derive_public_key(&private_key)
                 .context("failed to derive the signing public key")?;
             let script_hash = script_hash_for(&public_key);

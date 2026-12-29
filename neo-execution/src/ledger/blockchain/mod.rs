@@ -11,7 +11,8 @@ pub use admission::{
     admit_contiguous_cached_block,
 };
 pub use cache_policy::{
-    BlockCachePolicy, MAX_BLOCK_CACHE_SIZE, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
-    MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, PersistedBodyCache, RetainedBlock,
+    BlockCachePolicy, EvictedBlock, MAX_BLOCK_CACHE_SIZE, MAX_UNVERIFIED_CACHE_BYTES,
+    MAX_UNVERIFIED_CACHE_SIZE, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, PersistedBodyCache,
+    RetainedBlock,
 };
 pub use types::*;

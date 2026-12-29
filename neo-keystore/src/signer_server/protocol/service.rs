@@ -272,7 +272,7 @@ impl SignerService {
             .await;
         }
 
-        let session_private_key = Zeroizing::new(Secp256r1Crypto::generate_private_key());
+        let session_private_key = Secp256r1Crypto::generate_private_key();
         let session_public_key =
             Secp256r1Crypto::derive_public_key(&session_private_key).map_err(|error| {
                 SignError::new(

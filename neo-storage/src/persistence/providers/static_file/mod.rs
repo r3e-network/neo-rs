@@ -209,6 +209,8 @@ struct ActiveSegmentState {
     pending_sealed_segments: Vec<u32>,
     /// Rolled-over segments closed while `durable == false` that still need `sync_data()`.
     unsynced_sealed_segments: Vec<u32>,
+    /// True when a newly created segment file still needs parent-directory sync on Unix.
+    dir_dirty: bool,
 }
 
 /// Segmented append-only cold payload store backed by immutable `mmap` segments
@@ -388,7 +390,16 @@ impl StaticFileStore {
             };
             (None, ro)
         } else {
+            let created = !active_path.exists();
             let wf = open_append_segment(&active_path, committed_head.offset)?;
+            if created {
+                neo_primitives::durable_fs::sync_parent_directory(&active_path).map_err(|err| {
+                    StorageError::io(format!(
+                        "failed syncing static file dir {}: {err}",
+                        dir.display()
+                    ))
+                })?;
+            }
             let rf = File::open(&active_path).map_err(|err| {
                 StorageError::io(format!(
                     "failed to open reader for active static segment {}: {err}",
@@ -440,6 +451,7 @@ impl StaticFileStore {
                 scratch: Vec::with_capacity(64 * 1024),
                 pending_sealed_segments: Vec::new(),
                 unsynced_sealed_segments: Vec::new(),
+                dir_dirty: false,
             }),
         })
     }
@@ -580,6 +592,9 @@ impl StaticFileStore {
                     }
                 }
             }
+            if durable {
+                self.sync_unsynced_sealed_and_dir_locked(&mut writer, false)?;
+            }
             Ok(())
         })();
         if let Err(err) = write_result {
@@ -624,6 +639,7 @@ impl StaticFileStore {
         })?;
         let next_path = segment_path(&self.dir, next_id);
         let next_write = open_append_segment(&next_path, 0)?;
+        writer.dir_dirty = true;
         let next_read = File::open(&next_path).map_err(|err| {
             StorageError::io(format!(
                 "failed opening reader for static segment {}: {err}",
@@ -915,13 +931,11 @@ impl StaticFileStore {
         Ok(payload)
     }
 
-    /// Flushes OS buffers for all unsynced sealed segments and the active segment
-    /// file to durable storage.
-    pub fn sync(&self) -> StorageResult<()> {
-        if self.read_only {
-            return Ok(());
-        }
-        let mut writer = self.writer.lock();
+    fn sync_unsynced_sealed_and_dir_locked(
+        &self,
+        writer: &mut ActiveSegmentState,
+        force_dir_sync: bool,
+    ) -> StorageResult<()> {
         while let Some(&seg_id) = writer.unsynced_sealed_segments.first() {
             let path = segment_path(&self.dir, seg_id);
             let file = OpenOptions::new()
@@ -940,6 +954,30 @@ impl StaticFileStore {
             })?;
             writer.unsynced_sealed_segments.remove(0);
         }
+        if force_dir_sync || writer.dir_dirty {
+            neo_primitives::durable_fs::sync_parent_directory(&segment_path(
+                &self.dir,
+                writer.segment_id,
+            ))
+            .map_err(|err| {
+                StorageError::io(format!(
+                    "failed syncing static file dir {}: {err}",
+                    self.dir.display()
+                ))
+            })?;
+            writer.dir_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Flushes OS buffers for all unsynced sealed segments and the active segment
+    /// file to durable storage.
+    pub fn sync(&self) -> StorageResult<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        let mut writer = self.writer.lock();
+        self.sync_unsynced_sealed_and_dir_locked(&mut writer, true)?;
         if let Some(file) = writer.write_file.as_ref() {
             file.sync_data().map_err(|err| {
                 StorageError::io(format!(
@@ -947,12 +985,6 @@ impl StaticFileStore {
                     writer.segment_id
                 ))
             })?;
-        }
-        #[cfg(unix)]
-        {
-            if let Ok(dir_file) = File::open(&self.dir) {
-                let _ = dir_file.sync_all();
-            }
         }
         Ok(())
     }
@@ -1889,5 +1921,35 @@ mod tests {
             .expect("reopen");
         assert!(reopened.segment_max_height(0).is_none());
         assert!(reopened.segment_max_height(1).is_none());
+    }
+
+    #[test]
+    fn test_durable_append_flushes_unsynced_sealed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = StaticFileConfig {
+            segment_max_bytes: 64,
+            verify_checksums_on_read: true,
+        };
+        let store = StaticFileStore::open(dir.path(), StaticFileHead::default(), config, false)
+            .expect("open");
+        let payload = vec![0xABu8; 40];
+        // Non-durable writes force rollover: segment 0 is already synced on rollover,
+        // while the new segment directory entry leaves `dir_dirty` set.
+        let _ = store
+            .append_batch(&[&payload, &payload], false)
+            .expect("rollover");
+        {
+            let mut writer = store.writer.lock();
+            assert!(writer.dir_dirty);
+            // Also seed an unsynced sealed segment id to exercise draining.
+            writer.unsynced_sealed_segments.push(0);
+        }
+        // Durable append must drain prior unsynced sealed segments and clear dir_dirty.
+        let _ = store
+            .append_batch(&[&payload], true)
+            .expect("durable append");
+        let writer = store.writer.lock();
+        assert!(writer.unsynced_sealed_segments.is_empty());
+        assert!(!writer.dir_dirty);
     }
 }

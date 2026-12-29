@@ -79,6 +79,12 @@ impl PendingOracleJournal {
         Ok(())
     }
 
+    /// Returns whether `request_id` is currently tracked as unresolved in the journal.
+    #[must_use]
+    pub(crate) fn contains(&self, request_id: u64) -> bool {
+        self.inner.lock().1.contains_key(&request_id)
+    }
+
     /// Returns all currently unresolved Oracle requests in ascending `request_id` order.
     #[must_use]
     pub(crate) fn pending_records(&self) -> Vec<PendingOracleRecord> {

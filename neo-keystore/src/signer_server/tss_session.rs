@@ -17,7 +17,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -317,15 +317,15 @@ struct SessionsState {
     /// Number of phase-1 requests currently reserving a slot across durable watermark I/O.
     reserved: usize,
     used_set: BTreeSet<Vec<u8>>,
-    used_order: VecDeque<(u64, Vec<u8>)>,
+    used_by_epoch: BTreeSet<(u64, Vec<u8>)>,
 }
 
 impl SessionsState {
     fn prune_expired(&mut self, now_ms: u64) {
         let cutoff = now_ms.saturating_sub(MAX_SIGN_ID_AGE_MS);
-        while let Some((epoch_ms, _)) = self.used_order.front() {
-            if *epoch_ms < cutoff {
-                if let Some((_, expired)) = self.used_order.pop_front() {
+        while let Some(&(epoch_ms, _)) = self.used_by_epoch.first() {
+            if epoch_ms < cutoff {
+                if let Some((_, expired)) = self.used_by_epoch.pop_first() {
                     self.used_set.remove(&expired);
                 }
             } else {
@@ -346,15 +346,13 @@ impl SessionsState {
                     .to_string(),
             );
         }
-        self.used_order.push_back((epoch_ms, sign_id.clone()));
+        self.used_by_epoch.insert((epoch_ms, sign_id.clone()));
         self.used_set.insert(sign_id);
         Ok(())
     }
-    fn unrecord_used(&mut self, sign_id: &[u8]) {
+    fn unrecord_used(&mut self, epoch_ms: u64, sign_id: &[u8]) {
         self.used_set.remove(sign_id);
-        if let Some(pos) = self.used_order.iter().position(|(_, id)| id == sign_id) {
-            self.used_order.remove(pos);
-        }
+        self.used_by_epoch.remove(&(epoch_ms, sign_id.to_vec()));
     }
 }
 
@@ -410,7 +408,7 @@ impl TssPartyService {
                 active: BTreeMap::new(),
                 reserved: 0,
                 used_set: BTreeSet::new(),
-                used_order: VecDeque::new(),
+                used_by_epoch: BTreeSet::new(),
             })),
         }
     }
@@ -484,17 +482,36 @@ impl TssPartyService {
         if req.counterparties.is_empty() {
             return Err("counterparties must not be empty".to_string());
         }
-        let (message_hash, watermark_slot) =
-            parse_tss_payload_and_slot(req.network_id, &req.purpose, &req.payload)?;
         let mut counterparties = Vec::with_capacity(req.counterparties.len());
+        let mut seen_parties = BTreeSet::new();
         for idx in req.counterparties {
             let parsed = PartyIndex::new(idx)
                 .map_err(|_| format!("invalid counterparty party index {idx}"))?;
+            if idx > self.party.parameters.share_count {
+                return Err(format!(
+                    "counterparty party index {idx} exceeds share count {}",
+                    self.party.parameters.share_count
+                ));
+            }
             if parsed == self.party.party_index {
                 return Err("counterparties must not contain self".to_string());
             }
+            if !seen_parties.insert(idx) {
+                return Err(format!("duplicate counterparty party index {idx}"));
+            }
             counterparties.push(parsed);
         }
+        if counterparties.len().saturating_add(1) != usize::from(self.party.parameters.threshold) {
+            return Err(format!(
+                "expected {} counterparties for threshold {}, got {}",
+                self.party.parameters.threshold.saturating_sub(1),
+                self.party.parameters.threshold,
+                counterparties.len()
+            ));
+        }
+
+        let (message_hash, watermark_slot) =
+            parse_tss_payload_and_slot(req.network_id, &req.purpose, &req.payload)?;
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(4);
         let (init_tx, init_rx) = oneshot::channel::<Result<Vec<TransmitPhase1to2>, String>>();
@@ -517,7 +534,7 @@ impl TssPartyService {
         {
             let mut state = self.sessions.lock();
             state.reserved = state.reserved.saturating_sub(1);
-            state.unrecord_used(&req.sign_id);
+            state.unrecord_used(epoch_ms, &req.sign_id);
             return Err(err.to_string());
         }
 
@@ -1090,6 +1107,7 @@ mod tests {
         let ca_cert = reqwest::Certificate::from_pem(&ca_pem).expect("ca cert");
         let identity = reqwest::Identity::from_pem(&cli_bundle).expect("client identity");
         let client = reqwest::Client::builder()
+            .no_proxy()
             .use_rustls_tls()
             .add_root_certificate(ca_cert)
             .identity(identity)
@@ -1295,5 +1313,58 @@ mod tests {
                 .is_err(),
             "mismatched mTLS owner CN must be rejected"
         );
+    }
+
+    #[test]
+    fn test_replay_pruning_not_blocked_by_future_skew() {
+        let now_ms = now_unix_ms().max(0) as u64;
+        let future_epoch = now_ms.saturating_add(30_000);
+        let expired_epoch = now_ms.saturating_sub(MAX_SIGN_ID_AGE_MS + 1_000);
+        let mut future_id = future_epoch.to_be_bytes().to_vec();
+        future_id.extend_from_slice(&[1, 2, 3, 4]);
+        let mut expired_id = expired_epoch.to_be_bytes().to_vec();
+        expired_id.extend_from_slice(&[5, 6, 7, 8]);
+        let mut state = SessionsState {
+            active: BTreeMap::new(),
+            reserved: 0,
+            used_set: BTreeSet::new(),
+            used_by_epoch: BTreeSet::new(),
+        };
+        state.used_set.insert(future_id.clone());
+        state
+            .used_by_epoch
+            .insert((future_epoch, future_id.clone()));
+        state.used_set.insert(expired_id.clone());
+        state
+            .used_by_epoch
+            .insert((expired_epoch, expired_id.clone()));
+        state.prune_expired(now_ms);
+        assert!(state.used_set.contains(&future_id));
+        assert!(!state.used_set.contains(&expired_id));
+    }
+
+    #[tokio::test]
+    async fn test_invalid_counterparties_do_not_burn_watermark() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dkg = crate::tss::run_local_dkg(2, 3, b"neo-rs-tss-cp-check").expect("2-of-3 DKG");
+        let p1 = dkg.parties.into_iter().next().unwrap();
+        let wm = Arc::new(DoubleSignGuard::open(&dir.path().join("wm.jsonl")).expect("wm"));
+        let svc = TssPartyService::new(p1, BTreeSet::new(), Arc::clone(&wm));
+        let mut msg = vec![0, 0, 0, 50, 0];
+        msg.extend_from_slice(b"counterparty check");
+        for bad in [vec![2, 2], vec![9], vec![2, 3]] {
+            let req = TssPhase1Request {
+                sign_id: make_tss_sign_id(b"bad-cp"),
+                counterparties: bad,
+                network_id: 860_833_102,
+                purpose: SignPurpose::Consensus,
+                payload: SignPayload::Canonical {
+                    encoding: "neo-consensus/v1/commit".to_string(),
+                    bytes: msg.clone(),
+                },
+            };
+            assert!(svc.phase1(req).await.is_err());
+        }
+        assert_eq!(wm.tracked_slots(), 0);
     }
 }

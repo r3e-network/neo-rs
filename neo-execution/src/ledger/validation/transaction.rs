@@ -10,8 +10,8 @@ use crate::{LedgerContract, PolicyContract, TransactionPresence};
 use neo_primitives::codec::Serializable;
 use neo_primitives::{UInt160, VerifyResult};
 use neo_protocol::hardfork::Hardfork;
+use neo_protocol::payloads::Transaction;
 use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
-use neo_protocol::payloads::{Transaction, TransactionAttributeType};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::signing_data::{self, SIGN_DATA_LENGTH};
 use neo_storage::persistence::PersistenceDataCache;
@@ -54,7 +54,6 @@ pub struct SnapshotValidationCache {
     fee_per_byte: i64,
     exec_fee_factor: i64,
     signature_contract_cost: i64,
-    echidna_enabled: bool,
     iara_enabled: bool,
     blocked_accounts: FxHashMap<UInt160, bool>,
     payer_balances: FxHashMap<(UInt160, Option<UInt160>), BigInt>,
@@ -124,7 +123,6 @@ impl SnapshotValidationCache {
             policy.get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)?;
         let signature_contract_cost =
             Helper::signature_contract_cost(settings, height.saturating_add(1), exec_fee_factor);
-        let echidna_enabled = settings.is_hardfork_enabled(Hardfork::HfEchidna, height);
         let iara_enabled = PolicyContract::is_hardfork_enabled(
             settings,
             snapshot,
@@ -140,7 +138,6 @@ impl SnapshotValidationCache {
             fee_per_byte,
             exec_fee_factor,
             signature_contract_cost,
-            echidna_enabled,
             iara_enabled,
             blocked_accounts: FxHashMap::default(),
             payer_balances: FxHashMap::default(),
@@ -193,11 +190,6 @@ impl SnapshotValidationCache {
         }
         let mut attributes_fee = 0i64;
         for attribute in transaction.attributes() {
-            if attribute.type_id() == TransactionAttributeType::NotaryAssisted
-                && !self.echidna_enabled
-            {
-                return VerifyResult::InvalidAttribute;
-            }
             if !verify_attribute_at_height(attribute, settings, snapshot, transaction, self.height)
             {
                 return VerifyResult::InvalidAttribute;
@@ -762,15 +754,8 @@ where
             return VerifyResult::InsufficientFunds;
         }
     }
-    let echidna_enabled = match batch_cache.as_ref() {
-        Some(cache) => cache.echidna_enabled,
-        None => settings.is_hardfork_enabled(Hardfork::HfEchidna, height),
-    };
     let mut attributes_fee = 0i64;
     for attribute in transaction.attributes() {
-        if attribute.type_id() == TransactionAttributeType::NotaryAssisted && !echidna_enabled {
-            return VerifyResult::InvalidAttribute;
-        }
         if !verify_attribute_at_height(attribute, settings, snapshot, transaction, height) {
             return VerifyResult::InvalidAttribute;
         }
@@ -1098,23 +1083,13 @@ mod tests {
         tx.set_witnesses(vec![Witness::empty()]);
 
         let snapshot = PersistenceDataCache::new(true);
-        // At height = 9 < 10 -> Echidna gate rejects NotaryAssisted first.
+        // Without a Notary signer, attribute validation rejects regardless of hardfork height.
         assert_eq!(
             verify_transaction_state_dependent_at_height(&tx, &settings, &snapshot, 9, None, &[]),
             VerifyResult::InvalidAttribute,
         );
-        // At height = 10 -> passes Echidna hardfork gate (proceeds to Notary deposit/witness check).
-        let at_10 =
-            verify_transaction_state_dependent_at_height(&tx, &settings, &snapshot, 10, None, &[]);
-        assert!(matches!(
-            at_10,
-            VerifyResult::InsufficientFunds
-                | VerifyResult::Invalid
-                | VerifyResult::InvalidSignature
-                | VerifyResult::Succeed
-                | VerifyResult::InvalidAttribute
-        ));
-        // More specifically: verify that a valid NotaryAssisted signer ordering fails only if Notary signers are missing, OR give Notary signer so attribute passes verify_attribute_at_height too!
+        // With a Notary signer at height < HF_Echidna, C# v3.11.6 does not add an extra
+        // InvalidAttribute gate; fee coverage / witness verification decides the outcome.
         use crate::NativeContract as _;
         let notary_hash = crate::Notary::new().hash();
         tx.set_signers(vec![
@@ -1122,15 +1097,17 @@ mod tests {
             Signer::new(notary_hash, WitnessScope::NONE),
         ]);
         tx.set_witnesses(vec![Witness::empty(), Witness::empty()]);
-        // At height 9 < 10 -> Echidna is not enabled at height 9, so it returns InvalidAttribute.
-        assert_eq!(
-            verify_transaction_state_dependent_at_height(&tx, &settings, &snapshot, 9, None, &[]),
-            VerifyResult::InvalidAttribute,
-        );
-        // At height 10 == 10 enables HfEchidna, so it advances past InvalidAttribute to InsufficientFunds/InvalidSignature.
+        let result_9 =
+            verify_transaction_state_dependent_at_height(&tx, &settings, &snapshot, 9, None, &[]);
+        assert_ne!(result_9, VerifyResult::InvalidAttribute);
         let result_10 =
             verify_transaction_state_dependent_at_height(&tx, &settings, &snapshot, 10, None, &[]);
         assert_ne!(result_10, VerifyResult::InvalidAttribute);
+        tx.set_network_fee(0);
+        assert_eq!(
+            verify_transaction_state_dependent_at_height(&tx, &settings, &snapshot, 9, None, &[]),
+            VerifyResult::InsufficientFunds,
+        );
     }
 
     #[test]

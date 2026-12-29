@@ -178,7 +178,7 @@ pub(crate) async fn persist_anchors_from_system(node_config: &NodeConfig, system
     let Some(path) = configured_path(node_config) else {
         return;
     };
-    match system.peers().await {
+    match system.outbound_peers().await {
         Ok(peers) if !peers.is_empty() => {
             persist_anchor_peers(&path, &peers, unix_secs());
             info!(
@@ -193,7 +193,7 @@ pub(crate) async fn persist_anchors_from_system(node_config: &NodeConfig, system
             target: "neo",
             path = %path.display(),
             error = %err,
-            "failed to query connected peers for anchor persistence"
+            "failed to query outbound peers for anchor persistence"
         ),
     }
 }

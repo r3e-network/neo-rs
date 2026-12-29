@@ -148,7 +148,11 @@ impl P2PContext for TestContext {
         unimplemented!("not exercised by scheduling tests")
     }
 
-    async fn submit_headers(&self, _headers: Vec<Header>) -> Result<(), String> {
+    async fn submit_headers(
+        &self,
+        _headers: Vec<Header>,
+        _peer: Option<PeerRef>,
+    ) -> Result<(), String> {
         unimplemented!("not exercised by scheduling tests")
     }
 

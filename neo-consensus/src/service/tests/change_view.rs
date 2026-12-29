@@ -778,7 +778,7 @@ async fn pre_prepare_request_pending_commit_survives_change_view() {
 
     service.process_message(commit_payload).unwrap();
     assert!(service.pending_commits.contains_key(&2));
-    assert!(service.context().pending_commit_validators.contains(&2));
+    assert!(service.context().pending_commit_views.contains_key(&2));
     let timeout_after_pending = service.context().get_timeout();
     assert!(
         timeout_after_pending >= service.context().effective_block_time(),

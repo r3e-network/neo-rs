@@ -638,9 +638,15 @@ impl FlatHistoryStore {
         if ptr.segment_id < self.segments.pruned_floor() {
             return Ok(None);
         }
-        let record = self
-            .segments
-            .with_payload(ptr, decode_flat_history_record)??;
+        let record = match self.segments.with_payload(ptr, decode_flat_history_record) {
+            Ok(decoded) => decoded?,
+            Err(StorageError::KeyNotFound { .. })
+                if ptr.segment_id < self.segments.pruned_floor() =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
         if record.height != height {
             return Err(StorageError::serialization(format!(
                 "flat history record height mismatch: slot {height} holds height {}",

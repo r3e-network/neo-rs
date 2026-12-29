@@ -386,3 +386,31 @@ fn dynamic_cost_multiplier_throttle_ip_and_top_flooders() {
     assert!(!limiter.is_ip_throttled(&attacker));
     assert_eq!(limiter.active_throttled_ip_count(), 0);
 }
+
+#[test]
+fn test_throttled_ip_count_stays_accurate_under_concurrency() {
+    let limiter = std::sync::Arc::new(GovernorRateLimiter::new(RateLimitConfig::default()));
+    let handles: Vec<_> = (0..8u8)
+        .map(|tid| {
+            let limiter = std::sync::Arc::clone(&limiter);
+            std::thread::spawn(move || {
+                for i in 0..200u8 {
+                    let ip = IpAddr::from([198, 51, tid, i]);
+                    let _ = limiter.throttle_ip(ip, 60_000);
+                    let _ = limiter.throttle_ip(ip, 120_000);
+                    assert!(limiter.is_ip_throttled(&ip));
+                    assert!(limiter.release_ip(&ip));
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("thread join");
+    }
+    let sentinel = IpAddr::from([203, 0, 113, 9]);
+    let _ = limiter.throttle_ip(sentinel, 60_000);
+    assert!(limiter.is_ip_throttled(&sentinel));
+    assert_eq!(limiter.active_throttled_ip_count(), 1);
+    assert!(limiter.release_ip(&sentinel));
+    assert_eq!(limiter.active_throttled_ip_count(), 0);
+}

@@ -549,4 +549,77 @@ mod tests {
         );
         assert_eq!(after_revoke["decision"], "denied");
     }
+
+    #[tokio::test]
+    async fn forged_mismatched_and_faulted_simulation_tickets_are_denied() {
+        let system = test_system();
+        let config = crate::RpcServerConfig {
+            allow_diagnostic: true,
+            ..Default::default()
+        };
+        let mut server = RpcServer::new(system, config);
+        server.register_handlers(RpcServerSmartContract::register_handlers());
+        server.register_handlers(RpcServerWallet::register_handlers());
+
+        let ok_script = [OpCode::PUSH1 as u8, OpCode::RET as u8];
+        let ok_sim = call(
+            &server,
+            "experimental_agentsimulatetransaction",
+            json!([base64::engine::general_purpose::STANDARD.encode(ok_script)]),
+        );
+        let ok_ticket = ok_sim["simulationTicket"].as_str().unwrap();
+        let ok_hash = ok_sim["summary"]["scriptHash"].as_str().unwrap();
+        let ok_fee: u64 = ok_sim["summary"]["gasConsumed"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let fault_script = [OpCode::ABORT as u8];
+        let fault_sim = call(
+            &server,
+            "experimental_agentsimulatetransaction",
+            json!([base64::engine::general_purpose::STANDARD.encode(fault_script)]),
+        );
+        assert_eq!(fault_sim["approved"], false);
+        let fault_ticket = fault_sim["simulationTicket"].as_str().unwrap();
+        let fault_hash = fault_sim["summary"]["scriptHash"].as_str().unwrap();
+
+        let _ = call(
+            &server,
+            "experimental_agentpolicyregister",
+            json!([{
+                "sessionId": "ai-ops-2",
+                "expiresAtMs": 100_000,
+                "maxFeePerTxDatoshi": ok_fee.saturating_add(100),
+                "maxSpendPerTxDatoshi": 500,
+                "maxSpendPerWindowDatoshi": 700,
+                "windowMs": 5_000,
+                "allowedContracts": [ok_hash, fault_hash],
+                "requireSimulationTicket": true,
+            }]),
+        );
+        server.set_policy_vault_now_ms_for_test(1_000);
+
+        let forged = neo_cryptography::Hex::encode([0x44u8; 32]);
+        for (label, hash, fee, ticket) in [
+            ("forged", ok_hash, ok_fee, forged.as_str()),
+            ("mismatched_hash", fault_hash, ok_fee, ok_ticket),
+            ("under_fee", ok_hash, ok_fee.saturating_sub(1), ok_ticket),
+            ("faulted_sim", fault_hash, ok_fee, fault_ticket),
+        ] {
+            let res = call(
+                &server,
+                "experimental_agentpolicyevaluate",
+                json!([{
+                    "sessionId": "ai-ops-2",
+                    "scriptHash": hash,
+                    "feeDatoshi": fee,
+                    "spendDatoshi": 1,
+                    "simulationTicket": ticket,
+                }]),
+            );
+            assert_eq!(res["decision"], "denied", "{label} must be denied");
+        }
+    }
 }

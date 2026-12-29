@@ -120,7 +120,7 @@ impl ConsensusContext {
         self.prepare_responses.clear();
         self.prepare_response_hashes.clear();
         self.prepare_request_invocation = None;
-        self.pending_commit_validators.clear();
+        self.pending_commit_views.clear();
     }
 
     /// Resets the context for a new block
@@ -137,7 +137,7 @@ impl ConsensusContext {
         self.rejected_tx_validators.clear();
         self.rejected_hash_counts.clear();
         self.commits.clear();
-        self.pending_commit_validators.clear();
+        self.pending_commit_views.clear();
         self.commit_view_numbers.clear();
         self.change_views.clear();
         self.change_view_invocations.clear();
@@ -218,7 +218,7 @@ impl ConsensusContext {
             return Err(ConsensusError::AlreadyReceived(validator_index));
         }
         self.commits.insert(validator_index, signature);
-        self.pending_commit_validators.remove(&validator_index);
+        self.pending_commit_views.remove(&validator_index);
         self.commit_view_numbers
             .insert(validator_index, view_number);
         Ok(())
@@ -554,7 +554,7 @@ impl ConsensusContext {
             prepare_responses: state.prepare_responses,
             prepare_response_hashes: state.prepare_response_hashes,
             commits: state.commits,
-            pending_commit_validators: std::collections::HashSet::new(),
+            pending_commit_views: HashMap::new(),
             commit_view_numbers: state.commit_view_numbers,
             change_views: state.change_views,
             prepare_request_invocation: state.prepare_request_invocation,

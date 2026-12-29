@@ -295,8 +295,8 @@ impl ConsensusContext {
     pub fn count_committed(&self) -> usize {
         self.commits.len()
             + self
-                .pending_commit_validators
-                .iter()
+                .pending_commit_views
+                .keys()
                 .filter(|idx| !self.commits.contains_key(idx))
                 .count()
     }
@@ -311,7 +311,7 @@ impl ConsensusContext {
     #[must_use]
     pub fn has_sent_commit(&self) -> bool {
         self.my_index.is_some_and(|index| {
-            self.commits.contains_key(&index) || self.pending_commit_validators.contains(&index)
+            self.commits.contains_key(&index) || self.pending_commit_views.contains_key(&index)
         })
     }
 
@@ -319,9 +319,9 @@ impl ConsensusContext {
     #[must_use]
     pub fn has_sent_commit_for_view(&self, view: u8) -> bool {
         self.my_index.is_some_and(|index| {
-            self.commit_view_numbers.get(&index).copied() == Some(view)
-                && (self.commits.contains_key(&index)
-                    || self.pending_commit_validators.contains(&index))
+            (self.commits.contains_key(&index)
+                && self.commit_view_numbers.get(&index).copied() == Some(view))
+                || self.pending_commit_views.get(&index).copied() == Some(view)
         })
     }
 

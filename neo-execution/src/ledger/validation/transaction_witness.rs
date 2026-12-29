@@ -518,7 +518,7 @@ mod tests {
                 let private_key = Secp256r1Crypto::generate_private_key();
                 let public_key =
                     Secp256r1Crypto::derive_public_key(&private_key).expect("derive public key");
-                (private_key, public_key)
+                (*private_key, public_key)
             })
             .collect();
         pairs.sort_by(|left, right| {

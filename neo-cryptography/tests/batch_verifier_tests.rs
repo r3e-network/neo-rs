@@ -11,7 +11,7 @@ fn generate_keypair() -> ([u8; 32], [u8; 33]) {
     let public_key_vec = Secp256r1Crypto::derive_public_key(&private_key).unwrap();
     let mut public_key = [0u8; 33];
     public_key.copy_from_slice(&public_key_vec);
-    (private_key, public_key)
+    (*private_key, public_key)
 }
 
 #[test]

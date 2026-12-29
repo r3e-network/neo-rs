@@ -32,9 +32,7 @@ pub(super) fn map_neofs_status(status: StatusCode) -> Option<OracleResponseCode>
     if status == StatusCode::FORBIDDEN {
         return Some(OracleResponseCode::Forbidden);
     }
-    if status == StatusCode::REQUEST_TIMEOUT || status == StatusCode::GATEWAY_TIMEOUT {
-        return Some(OracleResponseCode::Timeout);
-    }
+    // Match C# v3.11.6 (`OracleNeoFSProtocol.cs`): all other errors map to `Error`.
     Some(OracleResponseCode::Error)
 }
 
@@ -107,15 +105,7 @@ async fn hash_response_body(response: reqwest::Response) -> Result<UInt256, Orac
 async fn finish_get(builder: reqwest::RequestBuilder) -> (OracleResponseCode, String) {
     let response = match builder.send().await {
         Ok(response) => response,
-        Err(err) if is_ssrf_blocked_error(&err) => {
-            tracing::warn!(
-                target: "neo::oracle",
-                error = %err,
-                "NeoFS request blocked by DNS SSRF guard"
-            );
-            return (OracleResponseCode::Forbidden, String::new());
-        }
-        Err(_) => return (OracleResponseCode::Error, String::new()),
+        Err(err) => return (map_send_error(&err), String::new()),
     };
 
     if let Some(code) = map_neofs_status(response.status()) {
@@ -141,7 +131,7 @@ fn map_send_error(err: &reqwest::Error) -> OracleResponseCode {
         );
         OracleResponseCode::Forbidden
     } else {
-        OracleResponseCode::Timeout
+        OracleResponseCode::Error
     }
 }
 

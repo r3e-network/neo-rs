@@ -39,10 +39,10 @@ fn is_valid_p256_scalar(bytes: &[u8]) -> bool {
 
 impl Secp256r1Crypto {
     /// Generates a new random private key.
-    pub fn generate_private_key() -> [u8; 32] {
+    pub fn generate_private_key() -> Zeroizing<[u8; 32]> {
         let secret_key = P256SecretKey::generate();
         let bytes = Zeroizing::new(secret_key.to_bytes());
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(bytes.as_slice());
         key
     }

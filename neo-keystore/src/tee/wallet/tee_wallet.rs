@@ -191,7 +191,7 @@ impl TeeWallet {
         }
 
         // Generate a new secp256r1 keypair (Neo N3 primary curve).
-        let private_key = zeroize::Zeroizing::new(Secp256r1Crypto::generate_private_key());
+        let private_key = Secp256r1Crypto::generate_private_key();
         let public_key = self.derive_public_key(&private_key)?;
         let script_hash = self.compute_script_hash(&public_key)?;
 

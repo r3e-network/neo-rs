@@ -906,47 +906,64 @@ pub fn script_sha256(script: &[u8]) -> [u8; 32] {
     Crypto::sha256(script)
 }
 
-/// Statically scans NeoVM bytecode for 20-byte contract hashes pushed via
-/// `PUSHDATA1`, `PUSHDATA2`, or `PUSHDATA4` without executing the VM.
+/// Walks NeoVM bytecode by instruction boundaries and collects 20-byte hashes
+/// pushed by genuine `PUSHDATA1`, `PUSHDATA2`, or `PUSHDATA4` instructions.
 #[must_use]
 pub fn extract_called_contracts(script: &[u8]) -> Vec<UInt160> {
-    let pushdata1 = OpCode::PUSHDATA1 as u8;
-    let pushdata2 = OpCode::PUSHDATA2 as u8;
-    let pushdata4 = OpCode::PUSHDATA4 as u8;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < script.len() {
-        let header_len =
-            if script[i] == pushdata1 && i + 22 <= script.len() && script[i + 1] == 0x14 {
-                Some(2usize)
-            } else if script[i] == pushdata2
-                && i + 23 <= script.len()
-                && script[i + 1] == 0x14
-                && script[i + 2] == 0x00
-            {
-                Some(3usize)
-            } else if script[i] == pushdata4
-                && i + 25 <= script.len()
-                && script[i + 1] == 0x14
-                && script[i + 2] == 0x00
-                && script[i + 3] == 0x00
-                && script[i + 4] == 0x00
-            {
-                Some(5usize)
-            } else {
-                None
+        let Ok(opcode) = OpCode::try_from(script[i]) else {
+            break;
+        };
+        let prefix = opcode.operand_prefix();
+        if prefix > 0 {
+            let start = i + 1;
+            let Some(data_start) = start.checked_add(prefix) else {
+                break;
             };
-        if let Some(hlen) = header_len {
-            let mut arr = [0u8; 20];
-            arr.copy_from_slice(&script[i + hlen..i + hlen + 20]);
-            let hash = UInt160::from(arr);
-            if seen.insert(hash) {
-                out.push(hash);
+            if data_start > script.len() {
+                break;
             }
-            i += hlen + 20;
+            let len = match prefix {
+                1 => script[start] as usize,
+                2 => u16::from_le_bytes([script[start], script[start + 1]]) as usize,
+                4 => u32::from_le_bytes([
+                    script[start],
+                    script[start + 1],
+                    script[start + 2],
+                    script[start + 3],
+                ]) as usize,
+                _ => break,
+            };
+            let Some(next) = data_start.checked_add(len) else {
+                break;
+            };
+            if next > script.len() {
+                break;
+            }
+            if matches!(
+                opcode,
+                OpCode::PUSHDATA1 | OpCode::PUSHDATA2 | OpCode::PUSHDATA4
+            ) && len == 20
+            {
+                let mut arr = [0u8; 20];
+                arr.copy_from_slice(&script[data_start..next]);
+                let hash = UInt160::from(arr);
+                if seen.insert(hash) {
+                    out.push(hash);
+                }
+            }
+            i = next;
         } else {
-            i += 1;
+            let Some(next) = (i + 1).checked_add(opcode.operand_size()) else {
+                break;
+            };
+            if next > script.len() {
+                break;
+            }
+            i = next;
         }
     }
     out
@@ -1314,6 +1331,32 @@ mod tests {
         assert_eq!(
             found,
             vec![UInt160::from(c1), UInt160::from(c2), UInt160::from(c3)]
+        );
+    }
+
+    #[test]
+    fn test_extract_called_contracts_ignores_embedded_data() {
+        let decoy = [0x44u8; 20];
+        let target = [0x55u8; 20];
+        // Decoy inside a 22-byte PUSHDATA1 literal must not trigger a false positive.
+        let mut fp = vec![OpCode::PUSHDATA1 as u8, 22, OpCode::PUSHDATA1 as u8, 0x14];
+        fp.extend_from_slice(&decoy);
+        assert!(extract_called_contracts(&fp).is_empty());
+
+        // Prefixed 2-byte dummy literal containing [PUSHDATA1, 0x14] must not mask target.
+        let mut bypass = vec![
+            OpCode::PUSHDATA1 as u8,
+            0x02,
+            OpCode::PUSHDATA1 as u8,
+            0x14,
+            OpCode::DROP as u8,
+            OpCode::PUSHDATA1 as u8,
+            0x14,
+        ];
+        bypass.extend_from_slice(&target);
+        assert_eq!(
+            extract_called_contracts(&bypass),
+            vec![UInt160::from(target)]
         );
     }
 }

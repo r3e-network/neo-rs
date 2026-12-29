@@ -283,8 +283,8 @@ pub struct ConsensusContext {
     pub prepare_response_hashes: HashMap<u8, UInt256>,
     /// Commit signatures (`validator_index` -> signature)
     pub commits: HashMap<u8, Vec<u8>>,
-    /// Witness-verified commits buffered before `proposed_block_hash` is known.
-    pub(crate) pending_commit_validators: std::collections::HashSet<u8>,
+    /// Witness-verified commits buffered before `proposed_block_hash` is known (`validator_index` -> `view_number`).
+    pub(crate) pending_commit_views: HashMap<u8, u8>,
     /// Commit view numbers (`validator_index` -> `view_number`)
     pub commit_view_numbers: HashMap<u8, u8>,
     /// `ChangeView` requests (`validator_index` -> (`new_view`, reason))
@@ -372,7 +372,7 @@ impl ConsensusContext {
             prepare_responses: HashMap::new(),
             prepare_response_hashes: HashMap::new(),
             commits: HashMap::new(),
-            pending_commit_validators: std::collections::HashSet::new(),
+            pending_commit_views: HashMap::new(),
             commit_view_numbers: HashMap::new(),
             change_views: HashMap::new(),
             prepare_request_invocation: None,

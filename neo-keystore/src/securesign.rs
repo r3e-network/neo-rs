@@ -18,7 +18,7 @@ use neo_primitives::UInt256;
 use ring::digest::{SHA256, digest};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
-use tonic::metadata::{Ascii, MetadataValue};
+use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 use zeroize::Zeroizing;
@@ -323,7 +323,6 @@ pub struct WorkloadIdentity {
     workload_id: String,
     workload_role: String,
     token_bytes: Zeroizing<Vec<u8>>,
-    token_header: MetadataValue<Ascii>,
 }
 
 impl fmt::Debug for WorkloadIdentity {
@@ -352,14 +351,14 @@ impl WorkloadIdentity {
                 "token must be at least {MIN_TOKEN_BYTES} bytes"
             )));
         }
-        let token_header = MetadataValue::try_from(hex_lower(&token_bytes)).map_err(|_| {
+        let token_hex = Zeroizing::new(hex_lower(&token_bytes));
+        MetadataValue::try_from(token_hex.as_str()).map_err(|_| {
             SecureSignError::InvalidIdentity("invalid token header encoding".to_string())
         })?;
         Ok(Self {
             workload_id,
             workload_role,
             token_bytes: Zeroizing::new(token_bytes),
-            token_header,
         })
     }
 
@@ -519,7 +518,11 @@ impl WorkloadIdentity {
                 SecureSignError::InvalidIdentity("invalid workload_role".to_string())
             })?,
         );
-        meta.insert("x-workload-token", self.token_header.clone());
+        let token_hex = Zeroizing::new(hex_lower(&self.token_bytes));
+        let token_header = MetadataValue::try_from(token_hex.as_str()).map_err(|_| {
+            SecureSignError::InvalidIdentity("invalid token header encoding".to_string())
+        })?;
+        meta.insert("x-workload-token", token_header);
         meta.insert(
             "x-request-nonce",
             MetadataValue::try_from(nonce_hex)

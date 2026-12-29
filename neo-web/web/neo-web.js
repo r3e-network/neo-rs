@@ -156,6 +156,12 @@ export class NeoRpc {
     return this.call("invokescript", [script, signers]);
   }
 
+  /** The active consensus validator public keys (hex) for the next block. */
+  async nextBlockValidators() {
+    const entries = await this.call("getnextblockvalidators");
+    return entries.map(({ publickey }) => publickey);
+  }
+
   /** The public keys (hex) the chain designates for `role` at `index`,
    * `getDesignatedByRole` of the RoleManagement contract. */
   async designatedByRole(role, index) {
@@ -241,6 +247,37 @@ function fromHex(text) {
 
 const WIF = /^[KL][1-9A-HJ-NP-Za-km-z]{51}$/;
 
+function isV1WithoutVerificationScript(headerBytes) {
+  if (headerBytes.length < 112) return false;
+  const view = new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
+  if (view.getUint32(0, true) !== 1) return false;
+  // Unsigned header: version(4)+prev(32)+merkle(32)+time(8)+nonce(8)+index(4)+primary(1)+nextConsensus(20) = 109.
+  let offset = 109;
+  const readVarInt = () => {
+    if (offset >= headerBytes.length) return null;
+    const prefix = headerBytes[offset++];
+    if (prefix < 0xfd) return prefix;
+    if (prefix === 0xfd) {
+      if (offset + 2 > headerBytes.length) return null;
+      const value = view.getUint16(offset, true);
+      offset += 2;
+      return value;
+    }
+    if (prefix === 0xfe) {
+      if (offset + 4 > headerBytes.length) return null;
+      const value = view.getUint32(offset, true);
+      offset += 4;
+      return value;
+    }
+    return null;
+  };
+  if (readVarInt() !== 1) return false;
+  const invocationLen = readVarInt();
+  if (invocationLen === null || offset + invocationLen >= headerBytes.length) return false;
+  offset += invocationLen;
+  return readVarInt() === 0;
+}
+
 /** The signing key of `key` (a WIF or a `0x…` private key), as the module takes it. */
 function signingKey(key) {
   return WIF.test(key) ? { wif: key } : { privateKey: key };
@@ -268,18 +305,53 @@ export class LightClient {
    * trusted and the longer `sync` takes. The state validators of that block
    * come from the peer too and are trusted the same way.
    */
-  async start(anchorHeight) {
+  async start(anchorHeight, verificationScript) {
     const peerHeight = (await this.rpc.blockCount()) - 1;
     const index = Math.min(anchorHeight ?? peerHeight, peerHeight);
     const [anchor, stateValidators] = await Promise.all([
       this.rpc.header(index),
       this.rpc.designatedByRole(STATE_VALIDATOR_ROLE, index),
     ]);
-    const opened = this.neoWeb.request("chain_open", {
+    const params = {
       anchor: toBase64(anchor),
       stateValidators,
       network: this.network,
-    });
+    };
+    let opened;
+    if (verificationScript !== undefined && verificationScript !== null) {
+      params.verificationScript =
+        verificationScript instanceof Uint8Array
+          ? toBase64(verificationScript)
+          : verificationScript;
+      opened = this.neoWeb.request("chain_open", params);
+    } else if (
+      isV1WithoutVerificationScript(anchor) &&
+      typeof this.rpc.nextBlockValidators === "function"
+    ) {
+      let committeeValidators = null;
+      try {
+        committeeValidators = await this.rpc.nextBlockValidators();
+      } catch {
+        committeeValidators = null;
+      }
+      if (Array.isArray(committeeValidators) && committeeValidators.length > 0) {
+        try {
+          opened = this.neoWeb.request("chain_open", {
+            ...params,
+            committeeValidators,
+          });
+        } catch (error) {
+          if (error?.code !== "chain") {
+            throw error;
+          }
+          opened = this.neoWeb.request("chain_open", params);
+        }
+      } else {
+        opened = this.neoWeb.request("chain_open", params);
+      }
+    } else {
+      opened = this.neoWeb.request("chain_open", params);
+    }
     this.#chain = opened.chain;
     // The peer has to agree with itself: the header it served must hash to the
     // block hash it reports.

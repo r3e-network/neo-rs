@@ -71,7 +71,7 @@ async fn main() -> Result<()> {
         .parse()
         .map_err(anyhow::Error::msg)?;
     executor.set_execution_mode(execution_mode);
-    let gates = GateRegistry::default();
+    let gates = GateRegistry::open(&config.validator.data_path.join("gate_state.json"))?;
     let audit = AuditLog::open(&config.validator.audit_path)?;
     let cli_rpc: Arc<dyn NodeRpc> = cli_http.clone();
     let go_rpc: Arc<dyn NodeRpc> = go_http.clone();

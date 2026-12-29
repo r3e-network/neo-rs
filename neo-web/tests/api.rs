@@ -508,3 +508,47 @@ fn rejects_oversized_state_validators_and_witness_scripts() {
     assert_eq!(rejected["code"], "invalid_request");
     ok(json!({ "method": "chain_close", "chain": chain }));
 }
+
+#[test]
+fn chain_open_accepts_matching_committee_validators_for_v1_anchor() {
+    let _handle_table = lock_handle_table();
+    let key = KeyPair::from_private_key(&[0x19u8; 32]).expect("key");
+    let pub_hex = format!("0x{}", Hex::encode(key.compressed_public_key()));
+    let script = neo_protocol::contract_scripts::Contract::try_create_multi_sig_redeem_script(
+        1,
+        &[key.get_public_key_point().expect("point")],
+    )
+    .expect("multisig script");
+    let next_consensus = UInt160::from_script(&script);
+
+    let mut header = neo_protocol::payloads::Header::new();
+    header.set_version(1);
+    header.set_index(10);
+    header.set_next_consensus(next_consensus);
+    header.witness = neo_protocol::payloads::Witness::new();
+    let mut writer = neo_primitives::codec::BinaryWriter::new();
+    header.serialize(&mut writer).expect("serialize header");
+    let anchor_b64 = STANDARD.encode(writer.into_bytes());
+
+    let opened = ok(json!({
+        "method": "chain_open",
+        "anchor": anchor_b64,
+        "committeeValidators": [pub_hex],
+    }));
+    ok(json!({ "method": "chain_close", "chain": opened["chain"] }));
+
+    let empty = error(json!({
+        "method": "chain_open",
+        "anchor": anchor_b64,
+        "committeeValidators": [],
+    }));
+    assert_eq!(empty["code"], "invalid_request");
+
+    let other = KeyPair::from_private_key(&[0x29u8; 32]).expect("other");
+    let mismatch = error(json!({
+        "method": "chain_open",
+        "anchor": anchor_b64,
+        "committeeValidators": [format!("0x{}", Hex::encode(other.compressed_public_key()))],
+    }));
+    assert_eq!(mismatch["code"], "chain");
+}

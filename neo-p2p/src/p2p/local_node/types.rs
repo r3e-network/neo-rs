@@ -134,6 +134,11 @@ pub enum LocalNodeCommand {
         /// Reply channel for peer addresses.
         reply: oneshot::Sender<Vec<SocketAddr>>,
     },
+    /// Get list of connected outbound peer addresses only.
+    GetOutboundPeers {
+        /// Reply channel for outbound peer addresses.
+        reply: oneshot::Sender<Vec<SocketAddr>>,
+    },
     /// Get snapshots of all remote nodes.
     GetRemoteNodes {
         /// Reply channel for remote node snapshots.

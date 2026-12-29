@@ -83,7 +83,7 @@ impl fmt::Debug for KeyDerivationParams<'_> {
 /// This implements RFC 5869 HKDF for secure key derivation from
 /// enclave sealing keys, providing domain separation between
 /// different uses of the same base key.
-pub fn derive_key_hkdf(params: KeyDerivationParams) -> TeeResult<[u8; 32]> {
+pub fn derive_key_hkdf(params: KeyDerivationParams) -> TeeResult<Zeroizing<[u8; 32]>> {
     let salt = params.salt.unwrap_or(b"neo-tee-hkdf-salt-v1");
 
     let hkdf = Hkdf::<Sha256>::new(Some(salt), params.base_key);
@@ -92,14 +92,17 @@ pub fn derive_key_hkdf(params: KeyDerivationParams) -> TeeResult<[u8; 32]> {
     hkdf.expand(params.context.as_bytes(), derived_key.as_mut())
         .map_err(|e| TeeError::KeyDerivationFailed(format!("HKDF expansion failed: {e}")))?;
 
-    Ok(*derived_key)
+    Ok(derived_key)
 }
 
 /// Derive a key for sealing with domain separation
 ///
 /// Uses HKDF to derive a unique key for each sealing context,
 /// preventing key reuse across different data types.
-pub fn derive_sealing_key(base_sealing_key: &[u8; 32], context: &str) -> TeeResult<[u8; 32]> {
+pub fn derive_sealing_key(
+    base_sealing_key: &[u8; 32],
+    context: &str,
+) -> TeeResult<Zeroizing<[u8; 32]>> {
     let params = KeyDerivationParams {
         base_key: base_sealing_key,
         context: &format!("neo-tee-sealing:{context}"),
@@ -147,7 +150,7 @@ pub fn seal_data_with_context(
     context: &str,
 ) -> TeeResult<SealedData> {
     // Derive context-specific key using HKDF
-    let derived_key = Zeroizing::new(derive_sealing_key(sealing_key, context)?);
+    let derived_key = derive_sealing_key(sealing_key, context)?;
 
     // R16: bind the replay-protection counter into the authenticated data.
     // Without this, `SealedData::counter` can be rewritten to any value
@@ -209,7 +212,7 @@ pub fn unseal_data(
     let context = sealed.context.as_deref().unwrap_or("default");
 
     // Derive the same context-specific key used for sealing
-    let derived_key = Zeroizing::new(derive_sealing_key(sealing_key, context)?);
+    let derived_key = derive_sealing_key(sealing_key, context)?;
 
     // Create cipher with derived key
     let cipher = aead_cipher(&derived_key)?;
@@ -267,7 +270,7 @@ impl SecureKey {
             salt: None,
         };
         let derived = derive_key_hkdf(params)?;
-        Ok(Self::new(derived))
+        Ok(Self::new(*derived))
     }
 }
 
@@ -357,8 +360,8 @@ mod tests {
 
         // Derived keys should be different
         assert_ne!(key1, key2);
-        assert_ne!(key1, base_key);
-        assert_ne!(key2, base_key);
+        assert_ne!(*key1, base_key);
+        assert_ne!(*key2, base_key);
 
         // Same parameters should produce same key
         let params3 = KeyDerivationParams {

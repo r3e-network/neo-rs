@@ -33,13 +33,15 @@ pub use blockchain::admission::{
     admit_contiguous_cached_block,
 };
 pub use blockchain::cache_policy::{
-    BlockCachePolicy, MAX_BLOCK_CACHE_SIZE, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
-    MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, PersistedBodyCache, RetainedBlock,
+    BlockCachePolicy, EvictedBlock, MAX_BLOCK_CACHE_SIZE, MAX_UNVERIFIED_CACHE_BYTES,
+    MAX_UNVERIFIED_CACHE_SIZE, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, PersistedBodyCache,
+    RetainedBlock,
 };
 pub use blockchain::types::{
-    BlockchainCommand, BlockchainHandle, FillCompleted, FillMemoryPool, Import, ImportDisposition,
-    InventoryPayload, PersistCompleted, PersistFailed, PreverifyCompleted, RelayOutcome,
-    RelayReply, RelayResult, Reverify, ReverifyItem, UnverifiedBlocksList, classify_import_block,
+    BlockchainCommand, BlockchainHandle, FillCompleted, FillMemoryPool, HeadersDone, Import,
+    ImportDisposition, InventoryPayload, PersistCompleted, PersistFailed, PreverifyCompleted,
+    RelayOutcome, RelayReply, RelayResult, Reverify, ReverifyItem, UnverifiedBlocksList,
+    classify_import_block,
 };
 
 // Re-export persistence types

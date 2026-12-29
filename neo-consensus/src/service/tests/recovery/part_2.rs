@@ -1248,3 +1248,78 @@ async fn test_forged_primary_prep_resp_no_liveness() {
     assert!(service.process_message(payload).is_err());
     assert!(!service.context.last_seen_messages.contains_key(&primary));
 }
+
+#[tokio::test]
+async fn test_pending_self_commit_replays_recovery_prepare() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(4, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Primary for block 4, view 0 is index 0. Build PrepareRequest for view 0.
+    let req = PrepareRequestMessage::new(4, 0, 0, 0, UInt256::zero(), 1_500, 7, vec![]);
+    let mut req_payload = ConsensusPayload::new(
+        network,
+        4,
+        0,
+        0,
+        ConsensusMessageType::PrepareRequest,
+        req.serialize(),
+    );
+    sign_payload(&service, &mut req_payload, &keys[0]);
+
+    let next_consensus = compute_next_consensus_address(&service.context.validators);
+    let expected_hash = compute_header_hash(
+        0,
+        UInt256::zero(),
+        UInt256::zero(),
+        1_500,
+        7,
+        4,
+        0,
+        next_consensus,
+    );
+
+    // Receive own view-0 Commit before PrepareRequest (buffered in pending_commit_views).
+    let sig = sign_commit(network, &expected_hash, &keys[0]);
+    let mut self_commit = ConsensusPayload::new(
+        network,
+        4,
+        0,
+        0,
+        ConsensusMessageType::Commit,
+        CommitMessage::new(4, 0, 0, sig).serialize(),
+    );
+    sign_payload(&service, &mut self_commit, &keys[0]);
+    service.process_message(self_commit).unwrap();
+    assert!(service.context().has_sent_commit());
+    assert!(service.context().has_sent_commit_for_view(0));
+    assert!(!service.context().has_sent_commit_for_view(1));
+    assert!(service.context().proposed_block_hash.is_none());
+
+    // RecoveryMessage with view-0 PrepareRequest must replay it and promote our pending commit.
+    let mut recovery = RecoveryMessage::new(4, 0, 1);
+    recovery.prepare_request_message = Some(req);
+    recovery
+        .preparation_messages
+        .push(PreparationPayloadCompact {
+            validator_index: 0,
+            invocation_script: invocation_script(&req_payload.witness),
+        });
+    let mut recovery_payload = ConsensusPayload::new(
+        network,
+        4,
+        1,
+        0,
+        ConsensusMessageType::RecoveryMessage,
+        recovery.serialize(),
+    );
+    sign_payload(&service, &mut recovery_payload, &keys[1]);
+    service.process_message(recovery_payload).unwrap();
+
+    assert!(service.context().prepare_request_received);
+    assert_eq!(service.context().proposed_block_hash, Some(expected_hash));
+    assert!(service.context().commits.contains_key(&0));
+    assert!(!service.pending_commits.contains_key(&0));
+}

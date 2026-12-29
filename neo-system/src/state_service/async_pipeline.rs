@@ -169,6 +169,38 @@ pub fn pending_changeset_key(height: u32) -> StorageKey {
     StorageKey::create_with_uint32(STATE_ROOT_STORAGE_ID, PREFIX_PENDING_CHANGESET, height)
 }
 
+/// Builds the storage key `[i32::MIN, 0xf5, start_be]` for a single block, or
+/// `[i32::MIN, 0xf5, start_be, end_be]` for a folded span `start < end`.
+#[must_use]
+pub fn pending_changeset_span_key(start: u32, end: u32) -> StorageKey {
+    if start == end {
+        return pending_changeset_key(start);
+    }
+    let mut key = [0u8; 9];
+    key[0] = PREFIX_PENDING_CHANGESET;
+    key[1..5].copy_from_slice(&start.to_be_bytes());
+    key[5..9].copy_from_slice(&end.to_be_bytes());
+    StorageKey::new(STATE_ROOT_STORAGE_ID, key.to_vec())
+}
+
+/// Builds the raw serialized key for a single-block or folded-span `0xf5` journal record.
+#[must_use]
+pub fn pending_changeset_span_raw_key(start: u32, end: u32) -> Vec<u8> {
+    if start == end {
+        return pending_changeset_raw_key(start).to_vec();
+    }
+    let mut raw = Vec::with_capacity(13);
+    raw.extend_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+    raw.push(PREFIX_PENDING_CHANGESET);
+    raw.extend_from_slice(&start.to_be_bytes());
+    raw.extend_from_slice(&end.to_be_bytes());
+    debug_assert_eq!(
+        raw.as_slice(),
+        pending_changeset_span_key(start, end).to_array().as_slice()
+    );
+    raw
+}
+
 /// Builds the fixed 9-byte raw serialized key `[i32::MIN_LE, 0xf5, height_be]` for a
 /// pending changeset journal record without heap allocation.
 #[inline]
@@ -651,50 +683,63 @@ impl StageBWorker {
             if row_count == 0 {
                 break;
             }
-            let mut stale_heights = Vec::new();
+            let mut stale_spans = Vec::new();
             let mut chunk = Vec::with_capacity(row_count);
+            let mut next_expected = self.expected_next_height;
             for (key, item) in rows {
                 let raw = key.key();
-                if raw.len() == 5 && raw[0] == PREFIX_PENDING_CHANGESET {
-                    let height = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
-                    if initial_height.is_some_and(|cur| height <= cur) {
-                        stale_heights.push(height);
+                let parsed_span = if raw.len() == 5 && raw[0] == PREFIX_PENDING_CHANGESET {
+                    let h = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+                    Some((h, h))
+                } else if raw.len() == 9 && raw[0] == PREFIX_PENDING_CHANGESET {
+                    let start = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+                    let end = u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]);
+                    if start > end {
+                        return Err(StateServiceError::new(format!(
+                            "async MPT recovery: inverted pending journal span {start}..={end}"
+                        )));
+                    }
+                    Some((start, end))
+                } else {
+                    None
+                };
+                if let Some((start, end)) = parsed_span {
+                    if initial_height.is_some_and(|cur| end <= cur) {
+                        stale_spans.push((start, end));
+                    } else if initial_height.is_some_and(|cur| start <= cur && end > cur) {
+                        return Err(StateServiceError::new(format!(
+                            "async MPT recovery: pending journal span {start}..={end} straddles local root {initial_height:?}"
+                        )));
                     } else {
-                        let chunk_offset = u32::try_from(chunk.len()).map_err(|_| {
-                            StateServiceError::new("async MPT recovery: pending chunk exceeds u32")
-                        })?;
-                        let expected = self
-                            .expected_next_height
-                            .checked_add(chunk_offset)
-                            .ok_or_else(|| {
-                                StateServiceError::new(
-                                    "async MPT recovery: pending journal height overflows u32",
-                                )
-                            })?;
-                        if height != expected {
+                        if start != next_expected {
                             return Err(StateServiceError::new(format!(
-                                "async MPT recovery: non-contiguous pending journal height {height} (expected {expected})"
+                                "async MPT recovery: non-contiguous pending journal span {start}..={end} (expected {next_expected})"
                             )));
                         }
                         let changeset = decode_changeset_journal(item.value())?;
                         chunk.push(AsyncBlockWork {
-                            span_start_height: height,
-                            height,
+                            span_start_height: start,
+                            height: end,
                             block_hash: UInt256::zero(),
                             changeset,
                             reverse_changes: None,
                             journaled: true,
                         });
+                        next_expected = end.checked_add(1).ok_or_else(|| {
+                            StateServiceError::new(
+                                "async MPT recovery: pending journal height overflows u32",
+                            )
+                        })?;
                     }
                 }
                 cursor = Some(key);
             }
             drop(read_cache);
 
-            if !stale_heights.is_empty() {
+            if !stale_spans.is_empty() {
                 let mut cleanup = lightweight_store_cache(Arc::clone(&self.store), false);
-                for h in stale_heights {
-                    let _ = cleanup.try_delete(pending_changeset_key(h));
+                for (start, end) in stale_spans {
+                    let _ = cleanup.try_delete(pending_changeset_span_key(start, end));
                 }
                 cleanup.try_commit().map_err(|e| {
                     StateServiceError::new(format!("cleanup stale journal failed: {e}"))
@@ -923,11 +968,11 @@ impl StageBWorker {
 
         if self.config.journal_changesets {
             for work in batch.iter().filter(|w| w.journaled) {
-                let jkey = pending_changeset_key(work.height);
+                let jkey = pending_changeset_span_key(work.span_start_height, work.height);
                 snapshot.delete_unchecked(jkey).map_err(|e| {
                     StateServiceError::new(format!(
-                        "delete processed journal at height {}: {e}",
-                        work.height
+                        "delete processed journal at span {}..={}: {e}",
+                        work.span_start_height, work.height
                     ))
                 })?;
             }
@@ -2353,5 +2398,66 @@ mod tests {
                 },
             );
         });
+    }
+
+    #[test]
+    fn test_replay_mixed_span_and_single_journals() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let spans: Vec<(u32, u32, Vec<(Vec<u8>, Option<Vec<u8>>)>)> = vec![
+            (
+                0,
+                2,
+                vec![(StorageKey::new(1, vec![0x01]).to_array(), Some(vec![10]))],
+            ),
+            (
+                3,
+                3,
+                vec![(StorageKey::new(1, vec![0x02]).to_array(), Some(vec![20]))],
+            ),
+            (
+                4,
+                6,
+                vec![(StorageKey::new(1, vec![0x03]).to_array(), Some(vec![30]))],
+            ),
+        ];
+
+        // Stage mixed span/single 0xf5 journals without advancing local root index.
+        {
+            let mut stage = StoreCache::new_from_snapshot(store.snapshot());
+            for (start, end, changes) in &spans {
+                let raw_key = pending_changeset_span_raw_key(*start, *end);
+                let payload = encode_changeset_journal(changes).expect("encode");
+                stage
+                    .data_cache()
+                    .stage_bulk_raw_slice(&raw_key, &payload)
+                    .expect("stage span");
+            }
+            stage.try_commit().expect("commit journals");
+        }
+
+        // Restart pipeline: all mixed spans must replay cleanly and clear their 0xf5 keys.
+        let pipeline = AsyncStateRootPipeline::start(
+            Arc::clone(&store),
+            None,
+            AsyncStateRootConfig {
+                full_state: false,
+                ..AsyncStateRootConfig::default()
+            },
+        )
+        .expect("restart pipeline");
+        let stats = pipeline.stats();
+        assert_eq!(stats.computed_height, Some(6));
+
+        let verify = StoreCache::new(Arc::clone(&store));
+        assert!(read_state_root_record(&verify, 6).expect("read").is_some());
+        for (start, end, _) in &spans {
+            assert!(
+                verify
+                    .get(&pending_changeset_span_key(*start, *end))
+                    .is_none(),
+                "journal span {start}..={end} must be deleted after replay"
+            );
+        }
+        pipeline.shutdown(Duration::from_secs(5)).expect("shutdown");
     }
 }

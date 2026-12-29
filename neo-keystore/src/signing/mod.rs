@@ -42,8 +42,9 @@ pub use durable_store::DurableSigningStore;
 pub use error::{SIGN_ERROR_SCHEMA_VERSION, SignError, SignErrorCode, SignResult};
 pub use policy::{PolicyDecision, PolicyLimits, PolicySelector, QuotaReservation, SigningPolicy};
 pub use policy_vault::{
-    PasskeyApproval, PolicyVault, SessionPolicy, VaultAuditRecord, VaultDecision, VaultRequest,
-    build_approval_challenge, verify_audit_records,
+    DEFAULT_SIMULATION_TICKET_TTL_MS, MAX_SIMULATION_TICKETS, MAX_SPEND_WINDOW_ENTRIES,
+    PasskeyApproval, PolicyVault, SessionPolicy, SimulationTicketRecord, VaultAuditRecord,
+    VaultDecision, VaultRequest, build_approval_challenge, verify_audit_records,
 };
 pub use remote::{
     AttestationChallenge, AttestationEvidence, AttestationExpectations, CollateralStatus,

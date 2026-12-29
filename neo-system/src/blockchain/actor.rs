@@ -76,19 +76,19 @@ pub(super) async fn run_blockchain(
         let started = std::time::Instant::now();
         if matches!(
             next_cmd,
-            BlockchainCommand::Headers(_) | BlockchainCommand::InventoryBlock { .. }
+            BlockchainCommand::Headers { .. } | BlockchainCommand::InventoryBlock { .. }
         ) {
             let mut headers_cmds = Vec::new();
             let mut block_cmds = Vec::new();
             let mut others = Vec::new();
             match next_cmd {
-                BlockchainCommand::Headers(_) => headers_cmds.push(next_cmd),
+                BlockchainCommand::Headers { .. } => headers_cmds.push(next_cmd),
                 BlockchainCommand::InventoryBlock { .. } => block_cmds.push(next_cmd),
                 other => others.push(other),
             }
             for _ in 1..MAX_COALESCED_COMMANDS {
                 match rx.try_recv() {
-                    Ok(cmd @ BlockchainCommand::Headers(_)) => headers_cmds.push(cmd),
+                    Ok(cmd @ BlockchainCommand::Headers { .. }) => headers_cmds.push(cmd),
                     Ok(cmd @ BlockchainCommand::InventoryBlock { .. }) => block_cmds.push(cmd),
                     Ok(other) => others.push(other),
                     Err(_) => break,
@@ -160,8 +160,8 @@ impl Blockchain {
             BlockchainCommand::PreverifyCompleted { completed, reply } => {
                 self.handle_preverify_completed(completed, reply);
             }
-            BlockchainCommand::Headers(headers) => {
-                self.handle_headers(headers).await;
+            BlockchainCommand::Headers { headers, on_done } => {
+                self.handle_headers(headers, on_done).await;
             }
             BlockchainCommand::Idle => self.handle_idle(self_tx),
             BlockchainCommand::DrainUnverified => self.handle_drain_unverified(self_tx).await,

@@ -269,6 +269,24 @@ pub(super) fn agent_simulate_transaction(
         });
         let ticket_bytes = neo_cryptography::Crypto::sha256(summary_json.to_string().as_bytes());
         let approved = risks.is_empty();
+        if approved {
+            let min_spend_datoshi = transfers.iter().fold(0u64, |acc, item| {
+                let amount = item.amount.parse::<u64>().unwrap_or(0);
+                acc.saturating_add(amount)
+            });
+            let now_ms = server.policy_vault_now_ms();
+            server.policy_vault().register_simulation_ticket(
+                ticket_bytes,
+                neo_keystore::signing::SimulationTicketRecord {
+                    script_hash: neo_primitives::UInt160::from(script_hash),
+                    min_fee_datoshi: u64::try_from(gas_datoshi.max(0)).unwrap_or(0),
+                    min_spend_datoshi,
+                    expires_at_ms: now_ms
+                        .saturating_add(neo_keystore::signing::DEFAULT_SIMULATION_TICKET_TTL_MS),
+                },
+                now_ms,
+            );
+        }
         json!({
             "approved": approved,
             "simulationTicket": neo_cryptography::Hex::encode(ticket_bytes),

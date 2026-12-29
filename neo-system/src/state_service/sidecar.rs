@@ -368,9 +368,15 @@ pub fn decode_sidecar_response(frame: &[u8]) -> Result<SidecarResponse, SidecarC
     Ok(resp)
 }
 
+/// Hard cap on inbound sidecar request payload bytes (`GetStateRange` is small).
+pub const MAX_SIDECAR_REQUEST_FRAME_BYTES: usize = 4 * 1024;
+
 /// Reads a single checksummed sidecar frame from `reader`, checking magic,
-/// version, and [`MAX_SIDECAR_FRAME_BYTES`] before allocating payload memory.
-pub fn read_sidecar_frame<R: std::io::Read>(reader: &mut R) -> Result<Vec<u8>, SidecarCodecError> {
+/// version, and `max_payload_bytes` before allocating payload memory.
+pub fn read_sidecar_frame_bounded<R: std::io::Read>(
+    reader: &mut R,
+    max_payload_bytes: usize,
+) -> Result<Vec<u8>, SidecarCodecError> {
     let mut header = [0u8; HEADER_BYTES];
     reader
         .read_exact(&mut header)
@@ -382,7 +388,7 @@ pub fn read_sidecar_frame<R: std::io::Read>(reader: &mut R) -> Result<Vec<u8>, S
         return Err(SidecarCodecError::UnsupportedVersion(header[4]));
     }
     let payload_len = u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
-    if payload_len > MAX_SIDECAR_FRAME_BYTES {
+    if payload_len > max_payload_bytes {
         return Err(SidecarCodecError::Oversized);
     }
     let mut frame = Vec::with_capacity(HEADER_BYTES + payload_len);
@@ -393,6 +399,12 @@ pub fn read_sidecar_frame<R: std::io::Read>(reader: &mut R) -> Result<Vec<u8>, S
         .map_err(|_| SidecarCodecError::Truncated)?;
     let _ = unwrap_frame(&frame)?;
     Ok(frame)
+}
+
+/// Reads a single checksummed sidecar frame from `reader`, checking magic,
+/// version, and [`MAX_SIDECAR_FRAME_BYTES`] before allocating payload memory.
+pub fn read_sidecar_frame<R: std::io::Read>(reader: &mut R) -> Result<Vec<u8>, SidecarCodecError> {
+    read_sidecar_frame_bounded(reader, MAX_SIDECAR_FRAME_BYTES)
 }
 
 /// Writes an encoded sidecar frame to `writer` and flushes it.
@@ -413,7 +425,7 @@ where
     S: std::io::Read + std::io::Write,
     F: FnOnce(SidecarRequest) -> SidecarResponse,
 {
-    let frame = read_sidecar_frame(stream)?;
+    let frame = read_sidecar_frame_bounded(stream, MAX_SIDECAR_REQUEST_FRAME_BYTES)?;
     let req = decode_sidecar_request(&frame)?;
     let resp = handler(req);
     let resp_frame = encode_sidecar_response(&resp)?;
@@ -791,5 +803,20 @@ mod tests {
         let unsupported = SidecarResponse::UnsupportedRoot { root_hash: root };
         let u_bytes = encode_sidecar_response(&unsupported).expect("encode unsupported");
         assert_eq!(decode_sidecar_response(&u_bytes).expect("dec"), unsupported);
+    }
+
+    #[test]
+    fn test_sidecar_rejects_oversized_request_frame() {
+        let mut hdr = [0u8; HEADER_BYTES];
+        hdr[0..4].copy_from_slice(&SIDECAR_MAGIC);
+        hdr[4] = SIDECAR_PROTOCOL_VERSION;
+        let len = (MAX_SIDECAR_REQUEST_FRAME_BYTES as u32) + 1;
+        hdr[5..9].copy_from_slice(&len.to_le_bytes());
+        let mut cursor = std::io::Cursor::new(hdr.to_vec());
+        let err = serve_sidecar_connection(&mut cursor, |_| SidecarResponse::UnsupportedRoot {
+            root_hash: UInt256::zero(),
+        })
+        .unwrap_err();
+        assert_eq!(err, SidecarCodecError::Oversized);
     }
 }

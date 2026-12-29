@@ -187,7 +187,7 @@ fn current_view_commit_count_excludes_pending_and_other_views() {
     for index in 0..4 {
         ctx.add_commit(index, 0, vec![index]).unwrap();
     }
-    ctx.pending_commit_validators.insert(4);
+    ctx.pending_commit_views.insert(4, 0);
     ctx.add_commit(5, 1, vec![5]).unwrap();
     assert_eq!(ctx.count_committed(), 6);
     assert_eq!(ctx.count_commits_for_current_view(), 4);

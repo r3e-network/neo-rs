@@ -1645,6 +1645,34 @@ mod burst_security_tests {
                 );
             }
         }
+        use crate::native::{ContractManagement, CryptoLib};
+        let stdlib = StdLib::new();
+        let cryptolib = CryptoLib::new();
+        for (hash, state) in [
+            (
+                stdlib.hash(),
+                stdlib.contract_state_with(&|hf, h| settings.is_hardfork_enabled(hf, h), height),
+            ),
+            (
+                cryptolib.hash(),
+                cryptolib.contract_state_with(&|hf, h| settings.is_hardfork_enabled(hf, h), height),
+            ),
+        ] {
+            if let Some(state) = state {
+                let bytes = neo_vm::BinarySerializer::serialize_stack_value(
+                    &state.to_stack_value(),
+                    &neo_vm::ExecutionEngineLimits::default(),
+                )
+                .expect("serialize native contract state");
+                snapshot.add(
+                    StorageKey::new(
+                        ContractManagement::ID,
+                        ContractManagement::contract_storage_key(&hash),
+                    ),
+                    StorageItem::from_bytes(bytes),
+                );
+            }
+        }
         let mut header = Header::new();
         header.set_index(height);
         let block = Block::from_parts(header, Vec::new());
@@ -1925,6 +1953,17 @@ mod burst_security_tests {
         sb.emit_opcode(OpCode::RET);
 
         let script = sb.to_array();
+        assert_eq!(
+            run_parity_engine(
+                script.clone(),
+                HUYAO_HEIGHT,
+                TEST_MODE_GAS,
+                Default::default(),
+                false,
+            )
+            .state(),
+            VmState::HALT
+        );
         assert_burst_parity(
             script.clone(),
             TEST_MODE_GAS,

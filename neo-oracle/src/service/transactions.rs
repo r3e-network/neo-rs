@@ -80,13 +80,19 @@ where
             return Ok(());
         }
         let now = SystemTime::now();
+        let mut evicted_ids = Vec::new();
         let needs_lookup = {
             let mut queue = self.pending_queue.lock();
             if queue.len() >= MAX_PENDING_QUEUE_SIZE && !queue.contains_key(&request_id) {
                 let max_timeout = self.settings.max_task_timeout;
-                queue.retain(|_, task| {
-                    now.duration_since(task.timestamp)
-                        .is_ok_and(|elapsed| elapsed <= max_timeout)
+                queue.retain(|&id, task| {
+                    let keep = now
+                        .duration_since(task.timestamp)
+                        .is_ok_and(|elapsed| elapsed <= max_timeout);
+                    if !keep {
+                        evicted_ids.push(id);
+                    }
+                    keep
                 });
                 if queue.len() >= MAX_PENDING_QUEUE_SIZE
                     && let Some(oldest_stalled) = queue
@@ -99,8 +105,21 @@ where
                         .map(|(&id, _)| id)
                 {
                     queue.remove(&oldest_stalled);
+                    evicted_ids.push(oldest_stalled);
                 }
                 if queue.len() >= MAX_PENDING_QUEUE_SIZE {
+                    drop(queue);
+                    if !evicted_ids.is_empty()
+                        && let Some(journal) = self.pending_journal.read().as_ref()
+                    {
+                        for id in evicted_ids {
+                            if journal.contains(id)
+                                && let Err(err) = journal.remove(id)
+                            {
+                                tracing::warn!(target: "neo::oracle", request_id = id, error = %err, "failed to remove evicted oracle request from journal");
+                            }
+                        }
+                    }
                     return Err(OracleServiceError::Processing(
                         "Pending queue is full".to_string(),
                     ));
@@ -108,6 +127,17 @@ where
             }
             !queue.contains_key(&request_id)
         };
+        if !evicted_ids.is_empty()
+            && let Some(journal) = self.pending_journal.read().as_ref()
+        {
+            for id in evicted_ids {
+                if journal.contains(id)
+                    && let Err(err) = journal.remove(id)
+                {
+                    tracing::warn!(target: "neo::oracle", request_id = id, error = %err, "failed to remove evicted oracle request from journal");
+                }
+            }
+        }
 
         if needs_lookup {
             let request = snapshot
@@ -215,8 +245,8 @@ where
                 .lock()
                 .insert_at(request_id, SystemTime::now());
             self.pending_queue.lock().remove(&request_id);
-            if pending_journal_record.is_none()
-                && let Some(journal) = self.pending_journal.read().as_ref()
+            if let Some(journal) = self.pending_journal.read().as_ref()
+                && journal.contains(request_id)
                 && let Err(err) = journal.remove(request_id)
             {
                 tracing::warn!(target: "neo::oracle", request_id, error = %err, "failed to remove completed oracle request from journal");

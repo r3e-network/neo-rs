@@ -281,6 +281,16 @@ fn connection_stats_default() {
     assert_eq!(stats.bytes_received, 0);
 }
 
+#[test]
+fn offload_decode_covers_large_and_compressed_frames() {
+    let mut small_plain = vec![crate::MessageFlags::NONE.to_byte(); 128];
+    assert!(!should_offload_decode(&small_plain));
+    small_plain[0] = crate::MessageFlags::COMPRESSED.to_byte();
+    assert!(should_offload_decode(&small_plain));
+    let large_plain = vec![crate::MessageFlags::NONE.to_byte(); 64 * 1024 + 1];
+    assert!(should_offload_decode(&large_plain));
+}
+
 fn assert_ping(message: &NetworkMessage, height: u32, nonce: u32) {
     match &message.payload {
         ProtocolMessage::Ping(payload) => {

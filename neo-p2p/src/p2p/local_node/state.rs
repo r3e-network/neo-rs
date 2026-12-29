@@ -247,6 +247,16 @@ impl LocalNode {
         self.read_peers().keys().copied().collect()
     }
 
+    /// Returns endpoints for currently connected outbound peer sessions only.
+    pub fn outbound_peers(&self) -> Vec<SocketAddr> {
+        self.remote_nodes
+            .read()
+            .values()
+            .filter(|entry| !entry.inbound)
+            .map(|entry| entry.snapshot.remote_address)
+            .collect()
+    }
+
     /// Returns detailed snapshots of connected peers, mirroring the data exposed by C# RemoteNode.
     pub fn remote_nodes(&self) -> Vec<RemoteNodeSnapshot> {
         self.read_peers().values().cloned().collect()

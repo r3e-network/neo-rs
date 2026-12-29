@@ -81,11 +81,11 @@ fn map_neofs_status_codes() {
     );
     assert_eq!(
         map_neofs_status(StatusCode::REQUEST_TIMEOUT),
-        Some(OracleResponseCode::Timeout)
+        Some(OracleResponseCode::Error)
     );
     assert_eq!(
         map_neofs_status(StatusCode::GATEWAY_TIMEOUT),
-        Some(OracleResponseCode::Timeout)
+        Some(OracleResponseCode::Error)
     );
     assert_eq!(
         map_neofs_status(StatusCode::BAD_REQUEST),

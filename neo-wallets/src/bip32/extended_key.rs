@@ -56,9 +56,7 @@ impl ExtendedKey {
         if matches!(curve, ECCurve::Ed25519) {
             return Err("Ed25519 is not supported for BIP32".to_string());
         }
-        let i = Zeroizing::new(
-            Bip32Crypto::hmac_sha512(b"Bitcoin seed", seed).map_err(bip32_error_message)?,
-        );
+        let i = Bip32Crypto::hmac_sha512(b"Bitcoin seed", seed).map_err(bip32_error_message)?;
         let mut private_key = Zeroizing::new([0u8; 32]);
         let mut chain_code = Zeroizing::new([0u8; 32]);
         private_key.copy_from_slice(&i[..32]);
@@ -106,20 +104,17 @@ impl ExtendedKey {
         }
         data[33..].copy_from_slice(&index.to_be_bytes());
 
-        let i = Zeroizing::new(
-            Bip32Crypto::hmac_sha512(&self.chain_code, data.as_ref())
-                .map_err(bip32_error_message)?,
-        );
+        let i = Bip32Crypto::hmac_sha512(&self.chain_code, data.as_ref())
+            .map_err(bip32_error_message)?;
         let il: &[u8; 32] = i[..32]
             .try_into()
             .expect("HMAC-SHA512 left half is 32 bytes");
         let mut chain_code = Zeroizing::new([0u8; 32]);
         chain_code.copy_from_slice(&i[32..]);
 
-        let private_key = Zeroizing::new(
+        let private_key =
             Bip32Crypto::add_private_keys_mod_order(il, &self.private_key, self.public_key.curve())
-                .map_err(bip32_error_message)?,
-        );
+                .map_err(bip32_error_message)?;
         let public_key = ECC::generate_public_key(&private_key, self.public_key.curve())
             .map_err(|e| e.to_string())?;
 

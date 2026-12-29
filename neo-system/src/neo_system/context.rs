@@ -476,14 +476,31 @@ impl P2PContext for NeoSystemContext {
             .await
     }
 
-    async fn submit_headers(&self, headers: Vec<Header>) -> Result<(), String> {
+    async fn submit_headers(
+        &self,
+        headers: Vec<Header>,
+        peer: Option<neo_p2p::p2p::PeerRef>,
+    ) -> Result<(), String> {
+        let on_done = peer.map(|peer| {
+            let task_manager = self.task_manager.clone();
+            neo_execution::ledger::HeadersDone::new(move || {
+                if let Err(err) = task_manager.headers(peer) {
+                    tracing::warn!(
+                        target: "neo",
+                        error = %err,
+                        "failed to notify task manager about headers"
+                    );
+                }
+            })
+        });
         self.blockchain
-            .send(neo_execution::ledger::BlockchainCommand::Headers(
-                headers
+            .send(neo_execution::ledger::BlockchainCommand::Headers {
+                headers: headers
                     .into_iter()
                     .map(|h| Arc::new(neo_protocol::payloads::Block::from_parts(h, Vec::new())))
                     .collect(),
-            ))
+                on_done,
+            })
             .await
     }
 

@@ -8,14 +8,14 @@
 //!   with `not_valid_before <= tip` for mempool injection & P2P relay.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use neo_cryptography::Base64;
 use neo_primitives::UInt256;
 use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
-use neo_primitives::durable_fs::{JsonlJournal, OpenError};
+use neo_primitives::durable_fs::{JournalLease, JsonlJournal, OpenError, write_file_durable};
 use neo_protocol::payloads::Block as ExecutionBlock;
 use neo_protocol::payloads::{Transaction, TransactionAttribute};
 use neo_rpc_server::{RpcHandler, RpcMethodDescriptor, RpcServer, ServerRpcError};
@@ -61,6 +61,40 @@ pub(crate) enum DeferredRelayError {
     Journal(String),
 }
 
+mod hex_or_bytes {
+    use neo_cryptography::Hex;
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&Hex::encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        struct HexOrBytes;
+        impl<'de> Visitor<'de> for HexOrBytes {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a hex string or byte array")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Vec<u8>, E> {
+                Hex::try_decode(v).map_err(de::Error::custom)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut out = Vec::new();
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(HexOrBytes)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum DeferredJournalEntry {
@@ -69,6 +103,7 @@ enum DeferredJournalEntry {
         not_valid_before: u32,
         #[serde(default)]
         sender: Option<[u8; 20]>,
+        #[serde(with = "hex_or_bytes")]
         tx_bytes: Vec<u8>,
     },
     Remove {
@@ -140,21 +175,32 @@ impl EscrowState {
     }
 }
 
+const COMPACT_MIN_LINES: usize = 256;
+
+struct PoolInner {
+    journal: JsonlJournal,
+    state: EscrowState,
+    journal_lines: usize,
+}
+
 /// Durable future-transaction escrow queue.
 pub(crate) struct DeferredRelayPool {
+    path: PathBuf,
+    _lease: JournalLease,
     max_items: usize,
     max_per_sender: usize,
     max_relay_per_cycle: usize,
-    inner: Mutex<(JsonlJournal, EscrowState)>,
+    inner: Mutex<PoolInner>,
 }
 
 impl std::fmt::Debug for DeferredRelayPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeferredRelayPool")
+            .field("path", &self.path)
             .field("max_items", &self.max_items)
             .field("max_per_sender", &self.max_per_sender)
             .field("max_relay_per_cycle", &self.max_relay_per_cycle)
-            .field("len", &self.inner.lock().1.items.len())
+            .field("len", &self.inner.lock().state.items.len())
             .finish()
     }
 }
@@ -182,13 +228,20 @@ impl DeferredRelayPool {
         max_per_sender: usize,
         max_relay_per_cycle: usize,
     ) -> Result<Self, DeferredRelayError> {
+        let mut lease = JournalLease::acquire(path)
+            .map_err(|e| DeferredRelayError::Journal(format!("lease {}: {e}", path.display())))?;
         let mut state = EscrowState::default();
+        let mut journal_lines = 0usize;
         let journal = JsonlJournal::open(path, |entry: DeferredJournalEntry| {
+            journal_lines = journal_lines.saturating_add(1);
             state.apply(entry);
             Ok::<(), std::convert::Infallible>(())
         })
         .map_err(|e: OpenError<std::convert::Infallible>| {
             DeferredRelayError::Journal(format!("open {}: {e}", path.display()))
+        })?;
+        lease.mark_initialized().map_err(|e| {
+            DeferredRelayError::Journal(format!("init lease {}: {e}", path.display()))
         })?;
         // Match C# `DeferredRelaySettings.Validate`: when non-zero, per-sender cap
         // stays strictly below `max_items` so one sender cannot monopolize the pool.
@@ -198,12 +251,57 @@ impl DeferredRelayPool {
             max_per_sender.min(max_items.saturating_sub(1))
         };
         let effective_relay_cap = max_relay_per_cycle.max(1).min(max_items.max(1));
-        Ok(Self {
+        let pool = Self {
+            path: path.to_path_buf(),
+            _lease: lease,
             max_items,
             max_per_sender: effective_per_sender,
             max_relay_per_cycle: effective_relay_cap,
-            inner: Mutex::new((journal, state)),
-        })
+            inner: Mutex::new(PoolInner {
+                journal,
+                state,
+                journal_lines,
+            }),
+        };
+        {
+            let mut guard = pool.inner.lock();
+            if guard.journal_lines > guard.state.items.len() {
+                pool.compact_locked(&mut guard)?;
+            }
+        }
+        Ok(pool)
+    }
+
+    fn compact_locked(&self, guard: &mut PoolInner) -> Result<(), DeferredRelayError> {
+        let mut buf = Vec::new();
+        for (&tx_hash, item) in &guard.state.items {
+            let entry = DeferredJournalEntry::Add {
+                tx_hash,
+                not_valid_before: item.not_valid_before,
+                sender: item.sender,
+                tx_bytes: item.tx_bytes.clone(),
+            };
+            let line = serde_json::to_vec(&entry)
+                .map_err(|e| DeferredRelayError::Journal(e.to_string()))?;
+            buf.extend_from_slice(&line);
+            buf.push(b'\n');
+        }
+        guard.journal.close();
+        let write_res = write_file_durable(&self.path, &buf);
+        let reopen_res = guard.journal.reopen();
+        write_res.map_err(|e| DeferredRelayError::Journal(format!("compact write: {e}")))?;
+        reopen_res.map_err(|e| DeferredRelayError::Journal(format!("compact reopen: {e}")))?;
+        guard.journal_lines = guard.state.items.len();
+        Ok(())
+    }
+
+    fn maybe_compact_locked(&self, guard: &mut PoolInner) -> Result<(), DeferredRelayError> {
+        if guard.journal_lines >= COMPACT_MIN_LINES
+            && guard.journal_lines >= guard.state.items.len().saturating_mul(2)
+        {
+            self.compact_locked(guard)?;
+        }
+        Ok(())
     }
 
     /// Escrows `tx` if it carries a valid future window (`current_tip < NotValidBefore < ValidUntilBlock`).
@@ -245,17 +343,17 @@ impl DeferredRelayPool {
         let sender_bytes = sender.as_bytes();
         let tx_bytes = tx.to_bytes();
         let mut guard = self.inner.lock();
-        if guard.1.items.contains_key(&tx_hash) {
+        if guard.state.items.contains_key(&tx_hash) {
             return Ok(false);
         }
-        if guard.1.items.len() >= self.max_items {
+        if guard.state.items.len() >= self.max_items {
             return Err(DeferredRelayError::Full {
                 cap: self.max_items,
             });
         }
         if self.max_per_sender > 0
             && guard
-                .1
+                .state
                 .sender_counts
                 .get(&sender_bytes)
                 .copied()
@@ -274,29 +372,31 @@ impl DeferredRelayPool {
             tx_bytes,
         };
         guard
-            .0
+            .journal
             .append(&entry)
             .map_err(|e| DeferredRelayError::Journal(e.to_string()))?;
-        guard.1.apply(entry);
+        guard.journal_lines = guard.journal_lines.saturating_add(1);
+        guard.state.apply(entry);
         Ok(true)
     }
 
-    /// Drains mature, unexpired transactions (`not_valid_before <= current_tip < valid_until_block`)
-    /// up to `max_relay_per_cycle`, while removing expired or corrupt entries from the journal.
-    pub(crate) fn drain_mature(
+    /// Returns up to `max_relay_per_cycle` mature, unexpired transactions without
+    /// removing them from the durable journal. Expired or corrupt records are
+    /// removed immediately. Call [`Self::ack_relayed`] once handoff succeeds.
+    pub(crate) fn peek_mature(
         &self,
         current_tip: u32,
     ) -> Result<Vec<(UInt256, Transaction)>, DeferredRelayError> {
         let mut guard = self.inner.lock();
         let due_hashes: Vec<[u8; 32]> = guard
-            .1
+            .state
             .items
             .iter()
             .filter_map(|(hash, item)| (item.not_valid_before <= current_tip).then_some(*hash))
             .collect();
         let mut out = Vec::with_capacity(due_hashes.len().min(self.max_relay_per_cycle));
         for tx_hash in due_hashes {
-            let Some(item) = guard.1.items.get(&tx_hash) else {
+            let Some(item) = guard.state.items.get(&tx_hash) else {
                 continue;
             };
             let mut reader = MemoryReader::new(&item.tx_bytes);
@@ -318,25 +418,18 @@ impl DeferredRelayPool {
                     });
             match decoded {
                 Ok(tx) if tx.valid_until_block() <= current_tip => {
-                    // Expired before relay (e.g., node was offline past deadline): purge without relaying.
                     let remove_entry = DeferredJournalEntry::Remove { tx_hash };
                     guard
-                        .0
+                        .journal
                         .append(&remove_entry)
                         .map_err(|e| DeferredRelayError::Journal(e.to_string()))?;
-                    guard.1.apply(remove_entry);
+                    guard.journal_lines = guard.journal_lines.saturating_add(1);
+                    guard.state.apply(remove_entry);
                 }
                 Ok(tx) => {
                     if out.len() >= self.max_relay_per_cycle {
-                        // Leave remaining mature entries queued for the next committed block.
                         continue;
                     }
-                    let remove_entry = DeferredJournalEntry::Remove { tx_hash };
-                    guard
-                        .0
-                        .append(&remove_entry)
-                        .map_err(|e| DeferredRelayError::Journal(e.to_string()))?;
-                    guard.1.apply(remove_entry);
                     out.push((UInt256::from(tx_hash), tx));
                 }
                 Err(err) => {
@@ -348,20 +441,54 @@ impl DeferredRelayPool {
                     );
                     let remove_entry = DeferredJournalEntry::Remove { tx_hash };
                     guard
-                        .0
+                        .journal
                         .append(&remove_entry)
                         .map_err(|e| DeferredRelayError::Journal(e.to_string()))?;
-                    guard.1.apply(remove_entry);
+                    guard.journal_lines = guard.journal_lines.saturating_add(1);
+                    guard.state.apply(remove_entry);
                 }
             }
         }
+        self.maybe_compact_locked(&mut guard)?;
         Ok(out)
+    }
+
+    /// Removes a transaction from escrow after successful handoff to preverification.
+    pub(crate) fn ack_relayed(&self, tx_hash: &UInt256) -> Result<(), DeferredRelayError> {
+        let key = tx_hash.to_array();
+        let mut guard = self.inner.lock();
+        if !guard.state.items.contains_key(&key) {
+            return Ok(());
+        }
+        let remove_entry = DeferredJournalEntry::Remove { tx_hash: key };
+        guard
+            .journal
+            .append(&remove_entry)
+            .map_err(|e| DeferredRelayError::Journal(e.to_string()))?;
+        guard.journal_lines = guard.journal_lines.saturating_add(1);
+        guard.state.apply(remove_entry);
+        self.maybe_compact_locked(&mut guard)?;
+        Ok(())
+    }
+
+    /// Drains mature, unexpired transactions (`not_valid_before <= current_tip < valid_until_block`)
+    /// up to `max_relay_per_cycle`, while removing expired or corrupt entries from the journal.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn drain_mature(
+        &self,
+        current_tip: u32,
+    ) -> Result<Vec<(UInt256, Transaction)>, DeferredRelayError> {
+        let mature = self.peek_mature(current_tip)?;
+        for (hash, _) in &mature {
+            self.ack_relayed(hash)?;
+        }
+        Ok(mature)
     }
 
     /// Returns the number of escrowed transactions currently waiting.
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        self.inner.lock().1.items.len()
+        self.inner.lock().state.items.len()
     }
 }
 
@@ -407,21 +534,34 @@ impl CommittedHandler for DeferredRelayService {
 
     fn blockchain_committed_handler(&self, _system: Option<&NeoSystem>, block: &ExecutionBlock) {
         let height = block.index();
-        match self.pool.drain_mature(height) {
+        match self.pool.peek_mature(height) {
             Ok(mature) => {
                 for (hash, tx) in mature {
-                    if let Err(err) = self
+                    match self
                         .system
                         .tx_router_actor()
                         .try_enqueue_preverify_from(tx, true, None)
                     {
-                        warn!(
-                            target: "neo::deferred_relay",
-                            tx = %hash,
-                            height,
-                            error = %err,
-                            "failed to enqueue mature deferred transaction for relay"
-                        );
+                        Ok(()) => {
+                            if let Err(err) = self.pool.ack_relayed(&hash) {
+                                warn!(
+                                    target: "neo::deferred_relay",
+                                    tx = %hash,
+                                    height,
+                                    error = %err,
+                                    "failed to acknowledge relayed deferred transaction"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                target: "neo::deferred_relay",
+                                tx = %hash,
+                                height,
+                                error = %err,
+                                "failed to enqueue mature deferred transaction for relay; keeping in escrow"
+                            );
+                        }
                     }
                 }
             }
@@ -618,5 +758,44 @@ mod tests {
         assert_eq!(handlers[0].descriptor().name, "getdeferredtransactioncount");
         assert!(handlers[1].descriptor().requires_auth());
         assert_eq!(handlers[1].descriptor().name, "senddeferredtransaction");
+    }
+
+    #[test]
+    fn test_peek_and_ack_preserves_unrelayed_tx() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peek-ack.jsonl");
+        let tx = make_nvb_tx(7, 50);
+        let hash = tx.hash();
+        let pool = DeferredRelayPool::open(&path, 16).expect("open");
+        assert!(pool.escrow(&tx, 10).expect("escrow"));
+
+        let mature = pool.peek_mature(50).expect("peek");
+        assert_eq!(mature.len(), 1);
+        assert_eq!(mature[0].0, hash);
+        // Unacknowledged tx must stay in escrow and survive reopen.
+        assert_eq!(pool.len(), 1);
+        drop(pool);
+
+        let reopened = DeferredRelayPool::open(&path, 16).expect("reopen");
+        assert_eq!(reopened.len(), 1);
+        let again = reopened.peek_mature(51).expect("peek again");
+        assert_eq!(again.len(), 1);
+        reopened.ack_relayed(&hash).expect("ack");
+        assert_eq!(reopened.len(), 0);
+        assert!(reopened.peek_mature(52).expect("empty").is_empty());
+    }
+
+    #[test]
+    fn test_deferred_journal_compacts_dead_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("compact.jsonl");
+        let pool = DeferredRelayPool::open_with_limits(&path, 512, 512, 16).expect("open");
+        for i in 0..128u32 {
+            let tx = make_nvb_tx(i, 50);
+            assert!(pool.escrow(&tx, 10).expect("escrow"));
+            pool.ack_relayed(&tx.hash()).expect("ack");
+        }
+        assert_eq!(pool.len(), 0);
+        assert_eq!(std::fs::metadata(&path).expect("meta").len(), 0);
     }
 }

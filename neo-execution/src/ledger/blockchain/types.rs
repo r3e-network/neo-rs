@@ -60,6 +60,39 @@ pub fn classify_import_block(current_height: u32, block_index: u32) -> ImportDis
 /// List of unverified blocks pending import.
 pub type UnverifiedBlocksList = Vec<Arc<Block>>;
 
+/// One-shot callback invoked when `Blockchain::handle_headers` finishes updating `header_cache`.
+pub struct HeadersDone(Option<Box<dyn FnOnce() + Send>>);
+
+impl HeadersDone {
+    /// Wraps `callback` so it fires once on [`Self::finish`] or drop.
+    pub fn new(callback: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(callback)))
+    }
+
+    /// Runs the callback immediately if it has not fired yet.
+    pub fn finish(mut self) {
+        if let Some(cb) = self.0.take() {
+            cb();
+        }
+    }
+}
+
+impl Drop for HeadersDone {
+    fn drop(&mut self) {
+        if let Some(cb) = self.0.take() {
+            cb();
+        }
+    }
+}
+
+impl std::fmt::Debug for HeadersDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HeadersDone")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 /// Blockchain command sent to the blockchain loop.
 #[derive(Debug)]
 pub enum BlockchainCommand {
@@ -99,7 +132,12 @@ pub enum BlockchainCommand {
         reply: Option<RelayReply>,
     },
     /// Headers command.
-    Headers(Vec<Arc<Block>>),
+    Headers {
+        /// Header-only block wrappers received from a peer.
+        headers: Vec<Arc<Block>>,
+        /// Optional completion callback fired strictly after `header_cache` updates.
+        on_done: Option<HeadersDone>,
+    },
     /// Drain unverified blocks.
     DrainUnverified,
     /// Idle reverify command.

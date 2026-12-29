@@ -18,8 +18,12 @@ impl Blockchain {
 
         let persist_failures_before = self.local_persist_failures();
         let sender_key = sender_id.map(|id| id.to_string());
+        let reply_channel = match &reply {
+            Some(RelayReply::Channel(tx)) => Some(tx.clone()),
+            _ => None,
+        };
         let mut result = self
-            .on_new_block_from_sender(Arc::clone(&block), true, relay, sender_key)
+            .on_new_block_from_sender(Arc::clone(&block), true, relay, sender_key, reply_channel)
             .await;
 
         if result == VerifyResult::Invalid

@@ -5,7 +5,7 @@
 
 use super::events::WsEvent;
 use neo_primitives::{UInt160, UInt256};
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -17,7 +17,7 @@ pub const DEFAULT_WS_REPLAY_BUFFER_LEN: usize = 4_096;
 #[derive(Debug, Default)]
 struct ReplayRing {
     current_height: Option<u32>,
-    entries: VecDeque<(Option<u32>, WsEvent)>,
+    entries: VecDeque<(Option<u32>, Arc<WsEvent>)>,
 }
 
 /// Event bridge that forwards chain events to WebSocket clients with bounded
@@ -27,7 +27,7 @@ pub struct WsEventBridge {
     /// Sender for WebSocket events
     ws_sender: broadcast::Sender<WsEvent>,
     /// Bounded ring buffer of recent events tagged with block height.
-    replay: Mutex<ReplayRing>,
+    replay: RwLock<ReplayRing>,
     replay_cap: usize,
 }
 
@@ -47,7 +47,7 @@ impl WsEventBridge {
         let (ws_sender, _) = broadcast::channel(capacity);
         Self {
             ws_sender,
-            replay: Mutex::new(ReplayRing::default()),
+            replay: RwLock::new(ReplayRing::default()),
             replay_cap,
         }
     }
@@ -56,7 +56,8 @@ impl WsEventBridge {
         if self.replay_cap == 0 {
             return;
         }
-        let mut ring = self.replay.lock();
+        let shared = Arc::new(event.clone());
+        let mut ring = self.replay.write();
         if let Some(h) = block_height {
             ring.current_height = Some(ring.current_height.map_or(h, |cur| cur.max(h)));
         }
@@ -64,7 +65,7 @@ impl WsEventBridge {
         if ring.entries.len() >= self.replay_cap {
             let _ = ring.entries.pop_front();
         }
-        ring.entries.push_back((tagged_height, event.clone()));
+        ring.entries.push_back((tagged_height, shared));
     }
 
     /// Returns buffered events recorded at or after `from_block` in emission order.
@@ -90,19 +91,36 @@ impl WsEventBridge {
         &self,
         from_block: u32,
         max_events: usize,
-        mut predicate: F,
+        predicate: F,
     ) -> Vec<WsEvent>
+    where
+        F: FnMut(&WsEvent) -> bool,
+    {
+        self.events_since_block_filtered_arc(from_block, max_events, predicate)
+            .into_iter()
+            .map(|ev| (*ev).clone())
+            .collect()
+    }
+
+    /// Returns shared `Arc<WsEvent>` handles matching `predicate` at or after `from_block`.
+    #[must_use]
+    pub fn events_since_block_filtered_arc<F>(
+        &self,
+        from_block: u32,
+        max_events: usize,
+        mut predicate: F,
+    ) -> Vec<Arc<WsEvent>>
     where
         F: FnMut(&WsEvent) -> bool,
     {
         if max_events == 0 {
             return Vec::new();
         }
-        let ring = self.replay.lock();
-        let mut matched: Vec<WsEvent> = Vec::with_capacity(max_events.min(ring.entries.len()));
+        let ring = self.replay.read();
+        let mut matched: Vec<Arc<WsEvent>> = Vec::with_capacity(max_events.min(ring.entries.len()));
         for (h, ev) in ring.entries.iter().rev() {
-            if *h >= Some(from_block) && predicate(ev) {
-                matched.push(ev.clone());
+            if *h >= Some(from_block) && predicate(ev.as_ref()) {
+                matched.push(Arc::clone(ev));
                 if matched.len() >= max_events {
                     break;
                 }
@@ -115,7 +133,7 @@ impl WsEventBridge {
     /// Returns the number of events currently retained in the replay ring buffer.
     #[must_use]
     pub fn replay_buffer_len(&self) -> usize {
-        self.replay.lock().entries.len()
+        self.replay.read().entries.len()
     }
 
     /// Returns `true` when at least one subscriber is connected or replay buffering is active.
@@ -303,6 +321,10 @@ mod tests {
         assert_eq!(bridge.replay_buffer_len(), 4);
         let since_12 = bridge.events_since_block(12);
         assert_eq!(since_12.len(), 3);
+        let shared = bridge.events_since_block_filtered_arc(12, 10, |_| true);
+        let shared_again = bridge.events_since_block_filtered_arc(12, 10, |_| true);
+        assert_eq!(shared.len(), 3);
+        assert!(Arc::ptr_eq(&shared[0], &shared_again[0]));
         assert!(bridge.events_since_block(99).is_empty());
     }
 }

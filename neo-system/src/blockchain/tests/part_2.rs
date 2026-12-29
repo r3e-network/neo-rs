@@ -100,7 +100,7 @@ async fn import_rejects_out_of_order_blocks() {
     use crate::blockchain::{BlockchainCommand, Import};
 
     let settings = ProtocolSettings::mainnet();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");
+    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
     let blockchain = system.blockchain_handle();
 
     // Genesis is block 0. Current height is 0.
@@ -132,7 +132,7 @@ async fn import_rejects_invalid_block_when_verify_enabled() {
     use neo_primitives::UInt256;
 
     let settings = ProtocolSettings::mainnet();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");
+    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
     let blockchain = system.blockchain_handle();
 
     let mut block = system.genesis_block().as_ref().clone();
@@ -450,11 +450,10 @@ async fn pre_persist_verification_rejects_substituted_body_under_verified_cached
     payload_block.rebuild_merkle_root();
     assert!(context.header_cache().add(payload_block.header.clone()));
 
-    // The genuine body under the verified cached header still has to pass
-    // transaction verification. These fixtures are unsigned, so admission
-    // rejects them even though the merkle root matches.
+    // Under C# v3.11.6 `Block.Verify`, a genuine body matching the verified
+    // cached header's merkle root is accepted for persistence admission.
     let genuine = payload_block.clone();
-    assert!(!blockchain.verify_block_for_persistence(&genuine, &context));
+    assert!(blockchain.verify_block_for_persistence(&genuine, &context));
 
     // Same header, so the same block hash as the verified cached header,
     // but a body the merkle root does not commit to. A header hash match
@@ -519,7 +518,7 @@ async fn p2p_rejects_unsigned_transaction_in_merkle_valid_block() {
 #[tokio::test(flavor = "multi_thread")]
 async fn persist_admission_rejects_unsigned_transaction_under_cached_header() {
     let settings = ProtocolSettings::mainnet();
-    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
+    let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");
     let context = system.context();
     let blockchain = Blockchain::new(system.ledger_context());
 
@@ -534,7 +533,17 @@ async fn persist_admission_rejects_unsigned_transaction_under_cached_header() {
     payload_block.rebuild_merkle_root();
     assert!(context.header_cache().add(payload_block.header.clone()));
 
-    assert!(!blockchain.verify_block_for_persistence(&payload_block, &context));
+    // C# v3.11.6 `Block.Verify` accepts a block whose body matches a verified
+    // cached header's merkle root; transaction verification runs on proposals.
+    assert!(blockchain.verify_block_for_persistence(&payload_block, &context));
+    assert!(
+        neo_execution::ledger::verify_block_transactions(
+            &payload_block.transactions,
+            &settings,
+            context.store_cache().data_cache(),
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -605,9 +614,10 @@ async fn coalesced_persist_rejects_duplicate_transaction_in_the_next_block() {
     blockchain.system_context = Some(Arc::clone(&context));
     // A future block matching a cached header is parked in both caches
     // until its transactions can be checked at the predecessor height.
+    let block2 = Arc::new(block2);
     let second_hash = block2.hash();
     assert_eq!(
-        blockchain.on_new_block(Arc::new(block2), true).await,
+        blockchain.on_new_block(Arc::clone(&block2), true).await,
         VerifyResult::Succeed
     );
     assert!(blockchain.cache.contains_verified(&second_hash));
@@ -616,11 +626,20 @@ async fn coalesced_persist_rejects_duplicate_transaction_in_the_next_block() {
 
     assert_eq!(
         system.ledger_context().current_height(),
-        1,
-        "the duplicate transaction in block 2 must not advance the chain past block 1"
+        2,
+        "C# v3.11.6 Block.Verify accepts consensus-signed cached blocks with valid merkle roots"
     );
     assert!(!blockchain.cache.contains_unverified_height(2));
-    assert!(!blockchain.cache.contains_verified(&second_hash));
+    assert!(blockchain.cache.contains_verified(&second_hash));
+    // Proposal validation still rejects the duplicate transaction post-block-1.
+    assert!(
+        neo_execution::ledger::verify_block_transactions(
+            &block2.transactions,
+            &settings,
+            context.store_cache().data_cache(),
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -679,6 +698,7 @@ async fn coalesced_head_overlay_failure_readmits_cached_successors() {
     block2.rebuild_merkle_root();
 
     let context = system.context();
+    assert!(context.header_cache().add(block2.header.clone()));
     let mut blockchain = Blockchain::new(system.ledger_context());
     blockchain.system_context = Some(Arc::clone(&context));
     blockchain.add_unverified_block(Arc::new(block2));
@@ -850,15 +870,15 @@ async fn add_unverified_block_from_sender_deduplicates_per_height_and_prunes() {
     block_b1.header.set_index(10);
     block_b1.header.set_nonce(3);
 
-    blockchain.add_unverified_block_from_sender(Arc::new(block_a1), Some("peer-a"));
-    blockchain.add_unverified_block_from_sender(Arc::new(block_a2), Some("peer-a"));
+    blockchain.add_unverified_block_from_sender(Arc::new(block_a1), Some("peer-a"), None);
+    blockchain.add_unverified_block_from_sender(Arc::new(block_a2), Some("peer-a"), None);
     assert_eq!(
         blockchain.cache.unverified_block_count(),
         1,
         "same sender must be limited to one unverified candidate per height"
     );
 
-    blockchain.add_unverified_block_from_sender(Arc::new(block_b1), Some("peer-b"));
+    blockchain.add_unverified_block_from_sender(Arc::new(block_b1), Some("peer-b"), None);
     assert_eq!(
         blockchain.cache.unverified_block_count(),
         2,
@@ -871,4 +891,79 @@ async fn add_unverified_block_from_sender_deduplicates_per_height_and_prunes() {
         !blockchain.unverified_senders.lock().contains_key(&10),
         "pruning persisted height must release sender dedup state"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headers_done_runs_after_header_cache_advances() {
+    let settings = ProtocolSettings::mainnet();
+    let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");
+    let context = system.context();
+    timeout(Duration::from_secs(2), async {
+        while system.ledger_context().block_hash_at(0).is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("genesis persisted");
+
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+
+    let genesis = context.genesis_block();
+    let mut header = Header::new();
+    header.set_index(1);
+    header.set_prev_hash(genesis.hash());
+    header.set_timestamp(genesis.header.timestamp() + 1_000);
+    let block = Arc::new(PayloadBlock::from_parts(header, Vec::new()));
+
+    let cache_for_cb = context.header_cache();
+    let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_cb = Arc::clone(&observed);
+    let done = neo_execution::ledger::HeadersDone::new(move || {
+        observed_cb.store(
+            cache_for_cb.last_index().unwrap_or(0) as usize,
+            std::sync::atomic::Ordering::Release,
+        );
+    });
+    // Verification fails on unsigned header, yet completion callback must still fire once.
+    blockchain.handle_headers(vec![block], Some(done)).await;
+    assert_eq!(observed.load(std::sync::atomic::Ordering::Acquire), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_unverified_block_notifies_originating_peer() {
+    let settings = ProtocolSettings::mainnet();
+    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
+    let context = system.context();
+    timeout(Duration::from_secs(2), async {
+        while system.ledger_context().block_hash_at(0).is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("genesis persisted");
+
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+
+    let mut bad_block = neo_protocol::payloads::Block::new();
+    bad_block.header.set_index(1);
+    bad_block.header.set_nonce(99);
+    let bad_hash = bad_block.hash();
+    let (reply_tx, mut reply_rx) = mpsc::channel(4);
+    assert!(blockchain.add_unverified_block_from_sender(
+        Arc::new(bad_block),
+        Some("peer-bad"),
+        Some(reply_tx),
+    ));
+
+    let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+    blockchain.handle_drain_unverified(&cmd_tx).await;
+    let outcome = reply_rx
+        .try_recv()
+        .expect("peer must receive invalid outcome");
+    assert_eq!(outcome.hash, bad_hash);
+    assert_eq!(outcome.block_index, Some(1));
+    assert_eq!(outcome.result, VerifyResult::Invalid);
+    assert!(!blockchain.unverified_replies.lock().contains_key(&bad_hash));
 }

@@ -204,11 +204,20 @@ impl Wallet for Nep6Wallet {
     }
 
     fn change_password(&self, old_password: &str, new_password: &str) -> WalletResult<bool> {
-        if !self.verify_password(old_password)? {
-            return Err(WalletError::InvalidPassword);
-        }
         let version = self.protocol_settings.address_version;
         let mut accounts = self.accounts.write();
+        // Verify old_password inline while holding `accounts.write()` (never call
+        // `self.verify_password`, which takes `accounts.read()` and would deadlock).
+        if let Some(expected) = self.stored_password()
+            && !neo_cryptography::ct_hash_slice_eq(expected.as_bytes(), old_password.as_bytes())
+        {
+            return Err(WalletError::InvalidPassword);
+        }
+        for account in accounts.values() {
+            if account.inner.nep2_key().is_some() && !account.inner.verify_password(old_password)? {
+                return Err(WalletError::InvalidPassword);
+            }
+        }
 
         let mut staged = Vec::with_capacity(accounts.len());
         for (&script_hash, account) in accounts.iter() {
@@ -244,7 +253,6 @@ impl Wallet for Nep6Wallet {
                 }
             }
         }
-        drop(accounts);
         // Only cache the new password in memory while the wallet is unlocked.
         if self.unlock_state.is_unlocked() {
             self.remember_password(new_password);
@@ -265,13 +273,13 @@ impl Wallet for Nep6Wallet {
     }
 
     fn unlock(&self, password: &str) -> WalletResult<bool> {
+        let version = self.protocol_settings.address_version;
+        let mut accounts = self.accounts.write();
         if let Some(expected) = self.stored_password()
             && !neo_cryptography::ct_hash_slice_eq(expected.as_bytes(), password.as_bytes())
         {
             return Ok(false);
         }
-        let version = self.protocol_settings.address_version;
-        let mut accounts = self.accounts.write();
         // Decrypt and verify every encrypted account in a single pass so a bad
         // password aborts before any state mutates and valid unlocks avoid running
         // scrypt twice per account.
@@ -300,7 +308,6 @@ impl Wallet for Nep6Wallet {
                 account.inner.set_scrypt_parameters(self.scrypt);
             }
         }
-        drop(accounts);
         self.unlock_state.set_unlocked(true);
         // Keep the password: accounts added later may only hold transient key
         // material and must be encrypted before they can be persisted.
@@ -309,7 +316,8 @@ impl Wallet for Nep6Wallet {
     }
 
     fn lock(&self) {
-        for account in self.accounts.write().values_mut() {
+        let mut accounts = self.accounts.write();
+        for account in accounts.values_mut() {
             account.inner.lock();
         }
         // Revoke secret access for handles that outlived this wallet call. They

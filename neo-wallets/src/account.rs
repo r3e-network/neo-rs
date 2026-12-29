@@ -348,15 +348,24 @@ impl StandardWalletAccount {
         }
     }
 
-    /// Returns whether `key_pair` owns this account (or appears in its multisig script).
+    /// Returns whether `key_pair` owns this account (or appears in its canonical multisig script).
     fn key_matches_account(&self, key_pair: &KeyPair) -> bool {
         if key_pair.get_script_hash() == self.script_hash {
             return true;
         }
-        let compressed = key_pair.compressed_public_key();
-        self.contract.as_ref().is_some_and(|c| {
-            compressed.len() == 33 && c.script.windows(33).any(|w| w == compressed.as_slice())
-        })
+        let Some(contract) = self.contract.as_ref() else {
+            return false;
+        };
+        if ContractHelper::is_signature_contract(&contract.script) {
+            return contract.script == key_pair.get_verification_script();
+        }
+        if let Some((_, pubkeys)) = ContractHelper::parse_multi_sig_contract(&contract.script) {
+            let compressed = key_pair.compressed_public_key();
+            return pubkeys
+                .iter()
+                .any(|pk| pk.as_slice() == compressed.as_slice());
+        }
+        false
     }
 
     /// Installs an already-decrypted key pair onto this account.
@@ -472,18 +481,7 @@ impl WalletAccount for StandardWalletAccount {
     }
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
-        let nep2 = self.secrets.read().nep2_key.clone();
-        match nep2 {
-            Some(nep2) => {
-                let version = self.protocol_settings.address_version;
-                let params = self.scrypt_parameters();
-                Ok(
-                    KeyPair::from_nep2_string_with_params(&nep2, password, version, &params)
-                        .is_ok(),
-                )
-            }
-            None => Ok(false),
-        }
+        Ok(self.decrypt_nep2(password)?.is_some())
     }
 
     fn export_wif(&self) -> WalletResult<String> {
@@ -681,7 +679,43 @@ mod tests {
         );
         account.set_scrypt_parameters(params);
         assert!(account.decrypt_nep2("pw").unwrap().is_none());
+        assert!(!account.verify_password("pw").unwrap());
         assert!(!account.unlock("pw").unwrap());
         assert!(account.is_locked());
+    }
+
+    #[test]
+    fn test_key_matches_account_structural() {
+        let key = KeyPair::generate().unwrap();
+        let other = KeyPair::generate().unwrap();
+        let cfg = settings();
+        // Custom non-multisig script embedding key bytes must be rejected.
+        let mut fake_script = vec![0x01];
+        fake_script.extend_from_slice(&key.compressed_public_key());
+        fake_script.push(0x40);
+        let fake_contract = Contract::create(vec![], fake_script);
+        let fake_acc = StandardWalletAccount::new_watch_only(
+            fake_contract.script_hash(),
+            Some(fake_contract),
+            Arc::clone(&cfg),
+        );
+        assert!(!fake_acc.key_matches_account(&key));
+
+        // Canonical multisig containing the key must be accepted; unrelated key rejected.
+        let ms_contract = Contract::create_multi_sig_contract(
+            1,
+            &[
+                key.get_public_key_point().unwrap(),
+                other.get_public_key_point().unwrap(),
+            ],
+        );
+        let third = KeyPair::generate().unwrap();
+        let ms_acc = StandardWalletAccount::new_watch_only(
+            ms_contract.script_hash(),
+            Some(ms_contract),
+            cfg,
+        );
+        assert!(ms_acc.key_matches_account(&key));
+        assert!(!ms_acc.key_matches_account(&third));
     }
 }

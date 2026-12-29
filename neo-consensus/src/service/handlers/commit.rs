@@ -84,8 +84,8 @@ impl ConsensusService {
                 ),
             );
             self.context
-                .pending_commit_validators
-                .insert(payload.validator_index);
+                .pending_commit_views
+                .insert(payload.validator_index, payload.view_number);
             self.context.extend_timer_by_factor(self.now_ms(), 4);
             debug!(
                 validator = payload.validator_index,
@@ -181,7 +181,7 @@ impl ConsensusService {
             return Ok(());
         };
         let pending = std::mem::take(&mut self.pending_commits);
-        self.context.pending_commit_validators.clear();
+        self.context.pending_commit_views.clear();
         if pending.is_empty() {
             return Ok(());
         }

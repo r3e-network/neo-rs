@@ -8,11 +8,11 @@
 //! actors consume; vocabulary types are canonical protocol payloads,
 //! primitives, ledger handles, or the actor runtime — never a system type.
 
-use crate::p2p::TaskManagerHandle;
 use crate::p2p::payloads::{
     extensible_payload::ExtensiblePayload, header::Header, transaction::Transaction,
 };
 use crate::p2p::ports::{PersistCompleted, PersistFailed, RelayReply};
+use crate::p2p::{PeerRef, TaskManagerHandle};
 use async_trait::async_trait;
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
 use neo_primitives::{UInt160, UInt256};
@@ -51,7 +51,14 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
     ) -> Result<(), String>;
 
     /// Forwards peer-delivered block headers to the blockchain loop.
-    async fn submit_headers(&self, headers: Vec<Header>) -> Result<(), String>;
+    ///
+    /// When `peer` is supplied, the implementation notifies `task_manager().headers(peer)`
+    /// strictly after the header cache finishes processing the batch (or on drop/failure).
+    async fn submit_headers(
+        &self,
+        headers: Vec<Header>,
+        peer: Option<PeerRef>,
+    ) -> Result<(), String>;
 
     /// Returns the task manager actor handle (sync-task commands).
     fn task_manager(&self) -> TaskManagerHandle;

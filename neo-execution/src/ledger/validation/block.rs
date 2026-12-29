@@ -128,25 +128,12 @@ pub fn verify_block_proposal_policy(block: &Block) -> Result<(), BlockValidation
     validate_block_size(block)
 }
 
-/// Returns true when every transaction in `block` passes
-/// [`verify_block_transactions`] against `store_cache`.
-fn verify_block_transactions_ok(
-    block: &Block,
-    settings: &ProtocolSettings,
-    store_cache: &StoreCache,
-) -> bool {
-    verify_block_transactions(&block.transactions, settings, store_cache.data_cache()).is_ok()
-}
-
-/// Block acceptance: body integrity, full header verification against ledger
-/// state, then transaction admission. Neo C# v3.11.6 checks the body
-/// during decoding and the header in `Block.Verify`. Rust also runs the
-/// per-transaction checks here. See [`verify_block_proposal_policy`] for
-/// the separate proposal limits.
+/// Block acceptance: body integrity and full header verification against ledger
+/// state, matching Neo C# v3.11.6 `Block.Verify`. Transaction admission runs
+/// separately via [`verify_block_transactions`] for consensus proposals. See
+/// [`verify_block_proposal_policy`] for the separate proposal limits.
 pub fn verify_block(block: &Block, settings: &ProtocolSettings, store_cache: &StoreCache) -> bool {
-    verify_block_integrity(block).is_ok()
-        && verify_header(&block.header, settings, store_cache)
-        && verify_block_transactions_ok(block, settings, store_cache)
+    verify_block_integrity(block).is_ok() && verify_header(&block.header, settings, store_cache)
 }
 
 /// [`verify_block`] with the parent resolved through the header cache.
@@ -158,7 +145,6 @@ pub fn verify_block_with_cache(
 ) -> bool {
     verify_block_integrity(block).is_ok()
         && verify_header_with_cache(&block.header, settings, store_cache, header_cache)
-        && verify_block_transactions_ok(block, settings, store_cache)
 }
 
 /// Verifies all transactions in a block against `snapshot`, running pure
@@ -496,10 +482,19 @@ mod tests {
         let (header_cache, block) = verifiable_block(distinct_transactions(count, 1));
 
         assert_eq!(verify_block_integrity(&block), Ok(()));
-        // Full acceptance also verifies every transaction; these fixtures are
-        // unsigned, so they fail witness checks rather than the proposal-count
-        // policy. Integrity still ignores MaxTransactionsPerBlock.
-        assert!(!verify_with(&header_cache, &block));
+        // C# v3.11.6 `Block.Verify` checks header + body integrity only and
+        // ignores proposal count policy and mempool-style tx checks.
+        assert!(verify_with(&header_cache, &block));
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let store_cache = StoreCache::new_from_store(store, false);
+        assert!(
+            verify_block_transactions(
+                &block.transactions,
+                &default_settings(),
+                store_cache.data_cache(),
+            )
+            .is_err()
+        );
         assert_eq!(
             verify_block_proposal_policy(&block),
             Err(BlockValidationError::TooManyTransactions {
@@ -518,10 +513,19 @@ mod tests {
         assert!(size > MAX_BLOCK_SIZE, "block size {size} must exceed 2 MiB");
 
         assert_eq!(verify_block_integrity(&block), Ok(()));
-        // Full acceptance also verifies every transaction; these fixtures are
-        // unsigned, so they fail witness checks rather than the proposal-size
-        // policy. Integrity still ignores MaxBlockSize.
-        assert!(!verify_with(&header_cache, &block));
+        // C# v3.11.6 `Block.Verify` checks header + body integrity only and
+        // ignores proposal size policy and mempool-style tx checks.
+        assert!(verify_with(&header_cache, &block));
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let store_cache = StoreCache::new_from_store(store, false);
+        assert!(
+            verify_block_transactions(
+                &block.transactions,
+                &default_settings(),
+                store_cache.data_cache(),
+            )
+            .is_err()
+        );
         assert_eq!(
             verify_block_proposal_policy(&block),
             Err(BlockValidationError::BlockTooLarge {
@@ -598,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_block_with_cache_rejects_unsigned_transactions_matching_merkle_root() {
+    fn verify_block_with_cache_accepts_valid_header_and_merkle_root() {
         let transactions = vec![Transaction::new()];
         let root = merkle_root_of(&transactions);
         let (header_cache, header) = header_with_cached_parent(root);
@@ -608,7 +612,7 @@ mod tests {
         };
 
         assert_eq!(verify_block_integrity(&block), Ok(()));
-        assert!(!verify_with(&header_cache, &block));
+        assert!(verify_with(&header_cache, &block));
     }
 
     #[test]

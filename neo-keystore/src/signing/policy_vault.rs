@@ -173,11 +173,31 @@ pub fn build_approval_challenge(
 pub const MAX_APPROVAL_TTL_MS: i64 = 300_000;
 /// Maximum audit records retained in memory inside [`PolicyVault`].
 pub const MAX_AUDIT_RECORDS: usize = 10_000;
+/// Maximum registered simulation tickets retained inside [`PolicyVault`].
+pub const MAX_SIMULATION_TICKETS: usize = 4_096;
+/// Default lifetime of a registered simulation ticket (5 minutes).
+pub const DEFAULT_SIMULATION_TICKET_TTL_MS: i64 = 300_000;
+/// Maximum rolling-window spend entries retained per session.
+pub const MAX_SPEND_WINDOW_ENTRIES: usize = 4_096;
+
+/// Parameter-bound simulation ticket registered by `experimental_agentsimulatetransaction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulationTicketRecord {
+    /// Target script/contract hash simulated.
+    pub script_hash: UInt160,
+    /// Minimum required fee (simulated gas consumed in datoshi).
+    pub min_fee_datoshi: u64,
+    /// Minimum required outflow (simulated transfer sum in datoshi).
+    pub min_spend_datoshi: u64,
+    /// Expiration timestamp (Unix ms) for this simulation ticket.
+    pub expires_at_ms: i64,
+}
 
 #[derive(Default)]
 struct VaultState {
     policies: BTreeMap<String, SessionPolicy>,
     spend_windows: BTreeMap<String, VecDeque<(i64, u64)>>,
+    simulation_tickets: BTreeMap<[u8; 32], SimulationTicketRecord>,
     consumed_approvals: BTreeMap<[u8; 32], i64>,
     audit_log: VecDeque<VaultAuditRecord>,
     next_audit_seq: u64,
@@ -220,6 +240,34 @@ impl PolicyVault {
         let mut guard = self.state.lock();
         guard.spend_windows.remove(session_id);
         guard.policies.remove(session_id).is_some()
+    }
+
+    /// Registers a parameter-bound simulation ticket issued by the simulator.
+    pub fn register_simulation_ticket(
+        &self,
+        ticket: [u8; 32],
+        record: SimulationTicketRecord,
+        now_ms: i64,
+    ) {
+        let mut guard = self.state.lock();
+        guard
+            .simulation_tickets
+            .retain(|_, rec| rec.expires_at_ms >= now_ms);
+        while guard.simulation_tickets.len() >= MAX_SIMULATION_TICKETS
+            && !guard.simulation_tickets.contains_key(&ticket)
+        {
+            if let Some(oldest) = guard
+                .simulation_tickets
+                .iter()
+                .min_by_key(|(_, rec)| rec.expires_at_ms)
+                .map(|(&k, _)| k)
+            {
+                guard.simulation_tickets.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.simulation_tickets.insert(ticket, record);
     }
 
     /// Evaluates `req`, enforces hard caps and rolling windows, consumes valid
@@ -274,6 +322,31 @@ impl PolicyVault {
             return VaultDecision::Denied {
                 reason: "missing mandatory simulation ticket".to_string(),
             };
+        }
+        if let Some(ref ticket) = req.simulation_ticket {
+            state
+                .simulation_tickets
+                .retain(|_, rec| rec.expires_at_ms >= req.now_ms);
+            let Some(rec) = state.simulation_tickets.get(ticket) else {
+                return VaultDecision::Denied {
+                    reason: "unknown or expired simulation ticket".to_string(),
+                };
+            };
+            if rec.script_hash != req.script_hash {
+                return VaultDecision::Denied {
+                    reason: "simulation ticket script_hash mismatch".to_string(),
+                };
+            }
+            if req.fee_datoshi < rec.min_fee_datoshi {
+                return VaultDecision::Denied {
+                    reason: "declared fee is below simulated gas consumption".to_string(),
+                };
+            }
+            if req.spend_datoshi < rec.min_spend_datoshi {
+                return VaultDecision::Denied {
+                    reason: "declared spend is below simulated transfer outflow".to_string(),
+                };
+            }
         }
 
         // Prune expired entries from this session's rolling spend window.
@@ -375,11 +448,18 @@ impl PolicyVault {
                 .insert(approval_id, approval.expires_at_ms);
         }
 
-        state
-            .spend_windows
-            .entry(req.session_id.clone())
-            .or_default()
-            .push_back((req.now_ms, req.spend_datoshi));
+        if req.spend_datoshi > 0 {
+            let window = state
+                .spend_windows
+                .entry(req.session_id.clone())
+                .or_default();
+            if window.len() >= MAX_SPEND_WINDOW_ENTRIES
+                && let (Some((_, a1)), Some((t2, a2))) = (window.pop_front(), window.pop_front())
+            {
+                window.push_front((t2, a1.saturating_add(a2)));
+            }
+            window.push_back((req.now_ms, req.spend_datoshi));
+        }
         VaultDecision::Approved
     }
 
@@ -453,6 +533,27 @@ mod tests {
         });
 
         let ticket = [0xAB; 32];
+        let ticket_other = [0xCD; 32];
+        vault.register_simulation_ticket(
+            ticket,
+            SimulationTicketRecord {
+                script_hash: target,
+                min_fee_datoshi: 50,
+                min_spend_datoshi: 100,
+                expires_at_ms: 10_000,
+            },
+            1_000,
+        );
+        vault.register_simulation_ticket(
+            ticket_other,
+            SimulationTicketRecord {
+                script_hash: other,
+                min_fee_datoshi: 50,
+                min_spend_datoshi: 100,
+                expires_at_ms: 10_000,
+            },
+            1_000,
+        );
         // Missing simulation ticket -> denied.
         assert!(matches!(
             vault.evaluate(&VaultRequest {
@@ -461,6 +562,45 @@ mod tests {
                 fee_datoshi: 10,
                 spend_datoshi: 100,
                 simulation_ticket: None,
+                now_ms: 1_000,
+                human_approval: None,
+            }),
+            VaultDecision::Denied { .. }
+        ));
+        // Forged/unregistered ticket -> denied.
+        assert!(matches!(
+            vault.evaluate(&VaultRequest {
+                session_id: "agent-1".to_string(),
+                script_hash: target,
+                fee_datoshi: 50,
+                spend_datoshi: 100,
+                simulation_ticket: Some([0xEE; 32]),
+                now_ms: 1_000,
+                human_approval: None,
+            }),
+            VaultDecision::Denied { .. }
+        ));
+        // Mismatched script_hash -> denied.
+        assert!(matches!(
+            vault.evaluate(&VaultRequest {
+                session_id: "agent-1".to_string(),
+                script_hash: other,
+                fee_datoshi: 50,
+                spend_datoshi: 100,
+                simulation_ticket: Some(ticket),
+                now_ms: 1_000,
+                human_approval: None,
+            }),
+            VaultDecision::Denied { .. }
+        ));
+        // Under-reported fee -> denied.
+        assert!(matches!(
+            vault.evaluate(&VaultRequest {
+                session_id: "agent-1".to_string(),
+                script_hash: target,
+                fee_datoshi: 49,
+                spend_datoshi: 100,
+                simulation_ticket: Some(ticket),
                 now_ms: 1_000,
                 human_approval: None,
             }),
@@ -497,7 +637,8 @@ mod tests {
 
         // Valid P-256 Passkey approval overrides escalation ONCE.
         let exp = 5_000;
-        let challenge = build_approval_challenge("agent-1", &other, 50, 900, Some(&ticket), exp);
+        let challenge =
+            build_approval_challenge("agent-1", &other, 50, 900, Some(&ticket_other), exp);
         let sig_vec = approver.sign(&challenge).expect("sign challenge");
         let sig: [u8; 64] = sig_vec.try_into().expect("64-byte raw sig");
         let approval = PasskeyApproval {
@@ -510,7 +651,7 @@ mod tests {
                 script_hash: other,
                 fee_datoshi: 50,
                 spend_datoshi: 900,
-                simulation_ticket: Some(ticket),
+                simulation_ticket: Some(ticket_other),
                 now_ms: 1_300,
                 human_approval: Some(approval.clone()),
             }),
@@ -524,7 +665,7 @@ mod tests {
                 script_hash: other,
                 fee_datoshi: 50,
                 spend_datoshi: 900,
-                simulation_ticket: Some(ticket),
+                simulation_ticket: Some(ticket_other),
                 now_ms: 1_301,
                 human_approval: Some(approval),
             }),
@@ -534,7 +675,7 @@ mod tests {
         // Audit chain integrity verifies cleanly and detects any single-bit tamper.
         assert!(vault.verify_audit_chain());
         let mut tampered = vault.audit_log();
-        assert_eq!(tampered.len(), 5);
+        assert_eq!(tampered.len(), 8);
         tampered[2].spend_datoshi = 1;
         assert!(!verify_audit_records(&tampered));
     }

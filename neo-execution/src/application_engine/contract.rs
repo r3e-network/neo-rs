@@ -1142,4 +1142,31 @@ mod tests {
         assert_eq!(traced, untraced);
         assert_eq!(traced.2.len(), 2);
     }
+
+    #[test]
+    fn test_fetch_contract_no_undeployed_native() {
+        let mut settings = ProtocolSettings::default();
+        settings.hardforks.insert(Hardfork::HfHuyao, 10);
+        settings.hardforks.insert(Hardfork::HfEchidna, 10);
+        let store = Arc::new(neo_storage::persistence::providers::memory_store::MemoryStore::new());
+        let cache = Arc::new(neo_storage::persistence::PersistenceDataCache::new(false));
+        let mut genesis = neo_protocol::payloads::Header::new();
+        genesis.set_index(9);
+        let persisting = neo_protocol::payloads::Block::from_parts(genesis, Vec::new());
+        let mut engine = ApplicationEngine::new(
+            TriggerType::Verification,
+            None,
+            cache,
+            Some(persisting),
+            settings,
+            100_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .expect("engine");
+        let notary_hash = crate::Notary::new().hash();
+        let err = engine.fetch_contract(&notary_hash).unwrap_err();
+        assert!(err.to_string().contains("Contract not found"));
+        let _ = store;
+    }
 }

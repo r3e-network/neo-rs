@@ -1097,3 +1097,47 @@ fn test_firewall_checked_once() {
         VerifyResult::Succeed
     );
 }
+
+#[test]
+fn test_conflicts_cap_evicts_lower_priority_non_signer() {
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 512,
+        ..Default::default()
+    };
+    let snapshot = PersistenceDataCache::new(false);
+    let mut pool = test_balance_pool(&settings);
+    let target = UInt256::from([0x88; 32]);
+
+    for i in 0..256u16 {
+        let mut key = [0x10u8; 32];
+        key[..2].copy_from_slice(&i.to_le_bytes());
+        let tx = build_signed_transaction_with_valid_until(
+            &settings,
+            key,
+            500_000,
+            i64::from(i),
+            vec![TransactionAttribute::Conflicts(
+                neo_protocol::payloads::conflicts::Conflicts::new(target),
+            )],
+            50,
+        );
+        add_succeed(&mut pool, tx, &snapshot, &settings);
+    }
+    assert_eq!(pool.conflicts.get(&target).map(HashSet::len), Some(256));
+
+    // A higher-fee tx from an unrelated signer must evict one low-fee conflict.
+    let high_tx = build_signed_transaction_with_valid_until(
+        &settings,
+        [0xFEu8; 32],
+        1_000_000,
+        999,
+        vec![TransactionAttribute::Conflicts(
+            neo_protocol::payloads::conflicts::Conflicts::new(target),
+        )],
+        50,
+    );
+    let high_hash = high_tx.hash();
+    add_succeed(&mut pool, high_tx, &snapshot, &settings);
+    assert!(pool.verified.contains_key(&high_hash));
+    assert_eq!(pool.conflicts.get(&target).map(HashSet::len), Some(256));
+}

@@ -114,8 +114,39 @@ fn make_engine_with_settings(
     .expect("application engine")
 }
 
+fn seed_native_contract_states(snapshot: &PersistenceDataCache, settings: &ProtocolSettings) {
+    let gas = GasToken::new();
+    let neo = NeoToken::new();
+    for (hash, state) in [
+        (
+            gas.hash(),
+            gas.contract_state_with(&|hf, h| settings.is_hardfork_enabled(hf, h), 0),
+        ),
+        (
+            neo.hash(),
+            neo.contract_state_with(&|hf, h| settings.is_hardfork_enabled(hf, h), 0),
+        ),
+    ] {
+        if let Some(state) = state {
+            let bytes = neo_vm::BinarySerializer::serialize_stack_value(
+                &state.to_stack_value(),
+                &neo_vm::ExecutionEngineLimits::default(),
+            )
+            .expect("serialize native contract state");
+            snapshot.add(
+                neo_storage::StorageKey::new(
+                    neo_execution::ContractManagement::ID,
+                    neo_execution::ContractManagement::contract_storage_key(&hash),
+                ),
+                neo_storage::StorageItem::from_bytes(bytes),
+            );
+        }
+    }
+}
+
 fn funded_snapshot(gas: &GasToken, account: UInt160, amount: i64) -> Arc<PersistenceDataCache> {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
+    seed_native_contract_states(snapshot.as_ref(), &ProtocolSettings::default());
     let mut engine = make_engine(None, Arc::clone(&snapshot));
     gas.mint(&mut engine, &account, &BigInt::from(amount), false)
         .expect("fund test account");
@@ -371,11 +402,10 @@ fn engine_with_scripted_lookup(
         outcome,
         inner,
     });
-    let mut engine = make_engine_with_services(
-        Some(transaction(script, witness)),
-        Arc::new(PersistenceDataCache::new(false)),
-        services,
-    );
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    seed_native_contract_states(snapshot.as_ref(), &ProtocolSettings::default());
+    let mut engine =
+        make_engine_with_services(Some(transaction(script, witness)), snapshot, services);
     engine
         .load_script(script.to_vec(), CallFlags::ALL, None)
         .unwrap();
@@ -491,6 +521,7 @@ fn bft_account() -> UInt160 {
 
 fn neo_funded_snapshot() -> Arc<PersistenceDataCache> {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
+    seed_native_contract_states(snapshot.as_ref(), &genesis_settings());
     let mut engine = make_engine_with_settings(None, Arc::clone(&snapshot), genesis_settings());
     NeoToken::new()
         .initialize(&mut engine)

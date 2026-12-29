@@ -1,8 +1,15 @@
 use super::*;
 
 impl Blockchain {
-    pub(in crate::blockchain) async fn handle_headers(&self, headers: Vec<Arc<Block>>) {
+    pub(in crate::blockchain) async fn handle_headers(
+        &self,
+        headers: Vec<Arc<Block>>,
+        on_done: Option<neo_execution::ledger::HeadersDone>,
+    ) {
         if headers.is_empty() {
+            if let Some(done) = on_done {
+                done.finish();
+            }
             return;
         }
 
@@ -104,6 +111,9 @@ impl Blockchain {
             if !ok || !header_cache.add(header) {
                 break;
             }
+        }
+        if let Some(done) = on_done {
+            done.finish();
         }
     }
 

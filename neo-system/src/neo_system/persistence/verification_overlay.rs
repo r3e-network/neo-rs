@@ -123,7 +123,7 @@ impl NeoSystem {
             tx_overlay_pool: None,
             recorder,
             execution_mode: ExecutionMode::Canonical,
-            stats: Arc::clone(&self.execution_stats),
+            stats: Arc::new(ExecutionStats::default()),
             hybrid_fast_ctx: std::sync::OnceLock::new(),
             state_reads_collector: None,
         };

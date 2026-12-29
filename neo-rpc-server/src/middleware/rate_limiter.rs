@@ -436,22 +436,34 @@ impl GovernorRateLimiter {
         let clamped_ttl = ttl_ms.clamp(MIN_THROTTLE_TTL_MS, MAX_THROTTLE_TTL_MS);
         let expires_at = now.saturating_add(clamped_ttl);
         if !self.throttled_ips.contains_key(&ip) && self.throttled_ips.len() >= MAX_THROTTLED_IPS {
-            self.throttled_ips.retain(|_, exp| *exp > now);
+            let mut removed = 0usize;
+            self.throttled_ips.retain(|_, exp| {
+                let keep = *exp > now;
+                if !keep {
+                    removed = removed.saturating_add(1);
+                }
+                keep
+            });
+            if removed > 0 {
+                self.throttled_ip_count
+                    .fetch_sub(removed, Ordering::Release);
+            }
             if self.throttled_ips.len() >= MAX_THROTTLED_IPS
                 && let Some(oldest) = self
                     .throttled_ips
                     .iter()
                     .min_by_key(|e| *e.value())
                     .map(|e| *e.key())
+                && self.throttled_ips.remove(&oldest).is_some()
             {
-                self.throttled_ips.remove(&oldest);
+                self.throttled_ip_count.fetch_sub(1, Ordering::Release);
             }
         }
-        if self.throttled_ips.insert(ip, expires_at).is_none() {
-            self.throttled_ip_count.fetch_add(1, Ordering::Release);
-        } else {
-            self.throttled_ip_count
-                .store(self.throttled_ips.len(), Ordering::Release);
+        // Increment before inserting so a concurrent remove/retain can never observe
+        // the inserted entry before its count increment (preventing usize underflow).
+        self.throttled_ip_count.fetch_add(1, Ordering::Release);
+        if self.throttled_ips.insert(ip, expires_at).is_some() {
+            self.throttled_ip_count.fetch_sub(1, Ordering::Release);
         }
         expires_at
     }
@@ -459,8 +471,7 @@ impl GovernorRateLimiter {
     /// Releases an explicit throttle on `ip`, returning `true` if one was active.
     pub fn release_ip(&self, ip: &IpAddr) -> bool {
         if self.throttled_ips.remove(ip).is_some() {
-            self.throttled_ip_count
-                .store(self.throttled_ips.len(), Ordering::Release);
+            self.throttled_ip_count.fetch_sub(1, Ordering::Release);
             true
         } else {
             false
@@ -478,12 +489,16 @@ impl GovernorRateLimiter {
         };
         let expires_at = *entry.value();
         drop(entry);
-        if expires_at > now_unix_ms() {
+        let now = now_unix_ms();
+        if expires_at > now {
             true
         } else {
-            if self.throttled_ips.remove(ip).is_some() {
-                self.throttled_ip_count
-                    .store(self.throttled_ips.len(), Ordering::Release);
+            if self
+                .throttled_ips
+                .remove_if(ip, |_, exp| *exp <= now)
+                .is_some()
+            {
+                self.throttled_ip_count.fetch_sub(1, Ordering::Release);
             }
             false
         }
@@ -496,10 +511,19 @@ impl GovernorRateLimiter {
             return 0;
         }
         let now = now_unix_ms();
-        self.throttled_ips.retain(|_, exp| *exp > now);
-        let len = self.throttled_ips.len();
-        self.throttled_ip_count.store(len, Ordering::Release);
-        len
+        let mut removed = 0usize;
+        self.throttled_ips.retain(|_, exp| {
+            let keep = *exp > now;
+            if !keep {
+                removed = removed.saturating_add(1);
+            }
+            keep
+        });
+        if removed > 0 {
+            self.throttled_ip_count
+                .fetch_sub(removed, Ordering::Release);
+        }
+        self.throttled_ip_count.load(Ordering::Acquire)
     }
 
     /// Records a blocked request hit for `ip` in the rolling 30-second strike window.

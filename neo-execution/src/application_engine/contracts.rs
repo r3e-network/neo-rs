@@ -87,19 +87,6 @@ impl ApplicationEngine {
                 return Err(Error::invalid_operation(e.to_string()));
             }
         }
-        if let Some(native) = self.native_registry.get(hash) {
-            let block_height = self.persisting_index();
-            if let Some(contract) = native
-                .contract_state_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
-            {
-                if diag {
-                    tracing::warn!(target: "neo", block_index = block_idx, %hash, id = contract.id, "TRACE: fetch_contract found as native");
-                }
-                let contract = Arc::new(contract);
-                self.cache_committed_contract(*hash, Arc::clone(&contract));
-                return Ok(contract);
-            }
-        }
         if diag {
             tracing::warn!(target: "neo", block_index = block_idx, %hash, "TRACE: fetch_contract FAILED - not found anywhere");
         }

@@ -184,6 +184,7 @@ impl ApplicationEngine {
         };
         if !matches!(native.name(), "NeoToken" | "GasToken")
             || !native.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
+            || self.fetch_contract(&contract_hash).is_err()
         {
             return Err(DirectTransferDeclineReason::NativeUnavailable);
         }
@@ -344,6 +345,7 @@ impl ApplicationEngine {
         };
         if !matches!(native.name(), "NeoToken" | "GasToken")
             || !native.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
+            || self.fetch_contract(&contract_hash).is_err()
         {
             return Err(DirectTransferDeclineReason::NativeUnavailable);
         }
@@ -1649,6 +1651,42 @@ mod relaxed_nep17_tests {
         builder.to_array()
     }
 
+    fn seed_native_contract_states(
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        block_index: u32,
+    ) {
+        use crate::native::ContractManagement;
+        use crate::native::NeoToken;
+        let gas = GasToken::new();
+        let neo = NeoToken::new();
+        for (hash, state) in [
+            (
+                gas.hash(),
+                gas.contract_state_with(&|hf, h| settings.is_hardfork_enabled(hf, h), block_index),
+            ),
+            (
+                neo.hash(),
+                neo.contract_state_with(&|hf, h| settings.is_hardfork_enabled(hf, h), block_index),
+            ),
+        ] {
+            if let Some(state) = state {
+                let bytes = neo_vm::BinarySerializer::serialize_stack_value(
+                    &state.to_stack_value(),
+                    &neo_vm::ExecutionEngineLimits::default(),
+                )
+                .expect("serialize native contract state");
+                snapshot.add(
+                    neo_storage::StorageKey::new(
+                        ContractManagement::ID,
+                        ContractManagement::contract_storage_key(&hash),
+                    ),
+                    neo_storage::StorageItem::from_bytes(bytes),
+                );
+            }
+        }
+    }
+
     #[test]
     fn relaxed_nep17_fee_and_instructions_match_canonical_across_hardforks() {
         let gas = GasToken::new();
@@ -1684,6 +1722,7 @@ mod relaxed_nep17_tests {
             ] {
                 for data_kind in [0u8, 1u8, 2u8] {
                     let snapshot = Arc::new(PersistenceDataCache::new(false));
+                    seed_native_contract_states(snapshot.as_ref(), &settings, block_index);
                     if huyao_active {
                         for hf in [Hardfork::HfFaun, Hardfork::HfHuyao] {
                             snapshot.add(
@@ -1846,6 +1885,7 @@ mod relaxed_nep17_tests {
             ] {
                 for (data_kind, amount) in [(0u8, 100i64), (1u8, 0i64), (2u8, 50i64)] {
                     let snapshot = Arc::new(PersistenceDataCache::new(false));
+                    seed_native_contract_states(snapshot.as_ref(), &settings, 10);
                     if is_neo {
                         let s_key = neo_storage::StorageKey::create_with_uint160(
                             NeoToken::ID,
@@ -2015,6 +2055,7 @@ mod relaxed_nep17_tests {
                 ("insufficient_fallback", recipient, 5_000i64, false),
             ] {
                 let snapshot = Arc::new(PersistenceDataCache::new(false));
+                seed_native_contract_states(snapshot.as_ref(), &settings, 10);
                 let s_key = neo_storage::StorageKey::create_with_uint160(
                     NeoToken::ID,
                     crate::native::fungible_token::PREFIX_ACCOUNT,

@@ -24,6 +24,21 @@ use std::time::{Duration, Instant};
 /// is what the XML parser runs on.
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 
+fn decode_xml_ref(reference: &str) -> Option<char> {
+    match reference {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        num if num.starts_with("#x") || num.starts_with("#X") => u32::from_str_radix(&num[2..], 16)
+            .ok()
+            .and_then(char::from_u32),
+        num if num.starts_with('#') => num[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
 /// Escapes XML text characters before interpolating values into SOAP envelopes.
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -206,6 +221,7 @@ impl UPnP {
 
         // Never follow redirects: a LAN LOCATION could 302 to IMDS / other link-local.
         let client = Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
@@ -245,30 +261,26 @@ impl UPnP {
         let mut service_type: Option<String> = None;
         let mut active_service_type: Option<String> = None;
         let mut in_service = false;
+        let mut in_device_type = false;
         let mut in_service_type = false;
         let mut in_control_url = false;
+        let mut elem_text = String::new();
+        let mut elem_bad_ref = false;
 
         while let Ok(ev) = reader.read_event_into(&mut buf) {
             match ev {
                 Event::Eof => break,
                 Event::Text(t) => {
-                    // The reader hands out text with entity references resolved.
-                    let text = t.to_string();
-                    if in_service_type {
-                        if text.contains("WANIPConnection") || text.contains("WANPPPConnection") {
-                            in_service = true;
-                            active_service_type = Some(text);
-                        } else {
-                            in_service = false;
-                            active_service_type = None;
+                    if in_device_type || in_service_type || in_control_url {
+                        elem_text.push_str(&t);
+                    }
+                }
+                Event::GeneralRef(r) => {
+                    if in_device_type || in_service_type || in_control_url {
+                        match decode_xml_ref(r.as_ref()) {
+                            Some(ch) => elem_text.push(ch),
+                            None => elem_bad_ref = true,
                         }
-                        in_service_type = false;
-                    } else if in_control_url && in_service {
-                        control_url = Some(text);
-                        service_type = active_service_type.clone();
-                        in_control_url = false;
-                    } else if text.contains("InternetGatewayDevice") {
-                        device_type_ok = true;
                     }
                 }
                 Event::Start(e) => {
@@ -276,19 +288,63 @@ impl UPnP {
                     let name: &str = name.as_ref();
                     let name = name.to_lowercase();
                     if name.ends_with("devicetype") {
-                        // next Text may contain device type
+                        in_device_type = true;
+                        elem_text.clear();
+                        elem_bad_ref = false;
                     } else if name.ends_with("service") {
                         in_service = false;
                         active_service_type = None;
                     } else if name.ends_with("servicetype") {
                         in_service_type = true;
+                        elem_text.clear();
+                        elem_bad_ref = false;
                     } else if name.ends_with("controlurl") {
                         in_control_url = true;
+                        elem_text.clear();
+                        elem_bad_ref = false;
                     }
                 }
                 Event::End(e) => {
-                    let name = e.name();
-                    if name.as_ref().to_ascii_lowercase().ends_with("service") {
+                    let name = e.name().as_ref().to_ascii_lowercase();
+                    if name.ends_with("devicetype") {
+                        if in_device_type
+                            && !elem_bad_ref
+                            && elem_text.trim().contains("InternetGatewayDevice")
+                        {
+                            device_type_ok = true;
+                        }
+                        in_device_type = false;
+                        elem_text.clear();
+                        elem_bad_ref = false;
+                    } else if name.ends_with("servicetype") {
+                        if in_service_type {
+                            let text = elem_text.trim();
+                            if !elem_bad_ref
+                                && (text.contains("WANIPConnection")
+                                    || text.contains("WANPPPConnection"))
+                            {
+                                in_service = true;
+                                active_service_type = Some(text.to_string());
+                            } else {
+                                in_service = false;
+                                active_service_type = None;
+                            }
+                        }
+                        in_service_type = false;
+                        elem_text.clear();
+                        elem_bad_ref = false;
+                    } else if name.ends_with("controlurl") {
+                        if in_control_url && in_service && !elem_bad_ref {
+                            let text = elem_text.trim();
+                            if !text.is_empty() {
+                                control_url = Some(text.to_string());
+                                service_type = active_service_type.clone();
+                            }
+                        }
+                        in_control_url = false;
+                        elem_text.clear();
+                        elem_bad_ref = false;
+                    } else if name.ends_with("service") {
                         in_service = false;
                         active_service_type = None;
                     }
@@ -356,6 +412,7 @@ impl UPnP {
         );
 
         let client = Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Self::get_timeout())
             .default_headers(headers)
@@ -461,23 +518,38 @@ impl UPnP {
                 reader.config_mut().trim_text(true);
                 let mut buf = Vec::new();
                 let mut in_node = false;
+                let mut elem_text = String::new();
+                let mut elem_bad_ref = false;
                 while let Ok(ev) = reader.read_event_into(&mut buf) {
                     match ev {
                         Event::Eof => break,
                         Event::Start(e) => {
-                            // The reader hands out text with entity references resolved.
                             let name = e.name();
                             if name.as_ref().eq_ignore_ascii_case("NewExternalIPAddress") {
                                 in_node = true;
+                                elem_text.clear();
+                                elem_bad_ref = false;
                             }
                         }
                         Event::Text(t) if in_node => {
-                            return Some(t.to_string());
+                            elem_text.push_str(&t);
                         }
+                        Event::GeneralRef(r) if in_node => match decode_xml_ref(r.as_ref()) {
+                            Some(ch) => elem_text.push(ch),
+                            None => elem_bad_ref = true,
+                        },
                         Event::End(e) => {
                             let name = e.name();
                             if name.as_ref().eq_ignore_ascii_case("NewExternalIPAddress") {
+                                if !elem_bad_ref {
+                                    let ip = elem_text.trim();
+                                    if !ip.is_empty() {
+                                        return Some(ip.to_string());
+                                    }
+                                }
                                 in_node = false;
+                                elem_text.clear();
+                                elem_bad_ref = false;
                             }
                         }
                         _ => {}
@@ -712,5 +784,20 @@ mod tests {
             <controlURL>/ctl/Outside</controlURL>\
             </root>";
         assert_eq!(UPnP::control_url_from_description(mixed_case), None);
+    }
+
+    #[test]
+    fn control_url_decodes_xml_general_refs() {
+        let description = "<root>\
+            <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>\
+            <service>\
+              <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+              <controlURL>/ctl/IPConn?a=1&amp;b=2</controlURL>\
+            </service>\
+            </root>";
+        assert_eq!(
+            UPnP::control_url_from_description(description).as_deref(),
+            Some("/ctl/IPConn?a=1&b=2")
+        );
     }
 }

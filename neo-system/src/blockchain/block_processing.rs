@@ -11,6 +11,71 @@ use tracing::instrument;
 const DRAIN_BATCH_SIZE: usize = 512;
 
 impl Blockchain {
+    pub(in crate::blockchain) fn handle_evicted_blocks(
+        &self,
+        evicted: Vec<neo_execution::ledger::EvictedBlock>,
+    ) {
+        if evicted.is_empty() {
+            return;
+        }
+        let mut seen_hashes = HashSet::with_capacity(evicted.len());
+        let mut unique_hashes = Vec::with_capacity(evicted.len());
+        let mut released_heights = Vec::new();
+        {
+            let mut replies = self.unverified_replies.lock();
+            for ev in &evicted {
+                if seen_hashes.insert(ev.hash) {
+                    replies.remove(&ev.hash);
+                    unique_hashes.push(ev.hash);
+                }
+            }
+        }
+        {
+            let mut senders = self.unverified_senders.lock();
+            let mut checked_heights = HashSet::new();
+            for ev in &evicted {
+                if checked_heights.insert(ev.height)
+                    && !self.cache.contains_unverified_height(ev.height)
+                {
+                    senders.remove(&ev.height);
+                    released_heights.push(ev.height);
+                }
+            }
+        }
+        if let Some(context) = self.system_context.as_ref() {
+            for hash in unique_hashes {
+                let _ = context.task_manager.forget_hash(hash);
+            }
+            if !released_heights.is_empty() {
+                let _ = context.task_manager.release_block_heights(released_heights);
+            }
+        }
+    }
+
+    pub(in crate::blockchain) fn penalize_rejected_unverified(&self, height: u32, hash: UInt256) {
+        if let Some(tx) = self.unverified_replies.lock().remove(&hash) {
+            let _ = tx.try_send(neo_execution::ledger::RelayOutcome {
+                inventory_type: InventoryType::Block,
+                hash,
+                block_index: Some(height),
+                result: VerifyResult::Invalid,
+            });
+        }
+    }
+
+    pub(in crate::blockchain) fn clear_unverified_replies_for(
+        &self,
+        removed: Option<Vec<neo_execution::ledger::RetainedBlock>>,
+    ) {
+        let Some(removed) = removed else {
+            return;
+        };
+        let mut replies = self.unverified_replies.lock();
+        for entry in removed {
+            replies.remove(&entry.hash);
+        }
+    }
+
     #[cfg(test)]
     #[instrument(name = "blockchain_process_block", skip(self, block), fields(height = block.index(), hash = tracing::field::Empty))]
     pub(super) async fn on_new_block(&self, block: Arc<Block>, verify: bool) -> VerifyResult {
@@ -25,17 +90,18 @@ impl Blockchain {
         verify: bool,
         explicit_relay: bool,
     ) -> VerifyResult {
-        self.on_new_block_from_sender(block, verify, explicit_relay, None)
+        self.on_new_block_from_sender(block, verify, explicit_relay, None, None)
             .await
     }
 
-    #[instrument(name = "blockchain_process_block", skip(self, block, sender_id), fields(height = block.index(), hash = tracing::field::Empty))]
+    #[instrument(name = "blockchain_process_block", skip(self, block, sender_id, reply_channel), fields(height = block.index(), hash = tracing::field::Empty))]
     pub(super) async fn on_new_block_from_sender(
         &self,
         block: Arc<Block>,
         verify: bool,
         explicit_relay: bool,
         sender_id: Option<String>,
+        reply_channel: Option<mpsc::Sender<neo_execution::ledger::RelayOutcome>>,
     ) -> VerifyResult {
         let span = tracing::Span::current();
         let Some(context) = &self.system_context else {
@@ -116,7 +182,11 @@ impl Blockchain {
             Some(next_header_height) => block_index > next_header_height,
             None => false,
         } {
-            let _ = self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref());
+            let _ = self.add_unverified_block_from_sender(
+                Arc::clone(&block),
+                sender_id.as_deref(),
+                reply_channel,
+            );
             return VerifyResult::UnableToVerify;
         }
 
@@ -257,14 +327,19 @@ impl Blockchain {
             // Park it in the unverified cache so persist_block_sequence
             // can pick it up later, and return OutOfMemory (not Invalid)
             // so the task manager does not disconnect the peer.
-            self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref());
+            self.add_unverified_block_from_sender(
+                Arc::clone(&block),
+                sender_id.as_deref(),
+                reply_channel,
+            );
             return VerifyResult::OutOfMemory;
         }
 
-        let Some(retained) = self
-            .cache
-            .retain(Arc::clone(&block), hash, self.ledger.as_ref())
-        else {
+        let (retained, evicted) =
+            self.cache
+                .retain_with_evictions(Arc::clone(&block), hash, self.ledger.as_ref());
+        self.handle_evicted_blocks(evicted);
+        let Some(retained) = retained else {
             // The budget is held by blocks the chain needs sooner than this
             // one, or the block is larger than the whole budget. It is not
             // kept and has to be fetched again; OutOfMemory (not Invalid)
@@ -284,8 +359,13 @@ impl Blockchain {
         }
         // Parked under the reservation the verified cache entry already
         // holds, so the block is charged once.
-        self.cache
-            .admit_unverified(block.clone(), hash, Some(retained), self.ledger.as_ref());
+        let (_, evicted) = self.cache.admit_unverified_with_evictions(
+            block.clone(),
+            hash,
+            Some(retained),
+            self.ledger.as_ref(),
+        );
+        self.handle_evicted_blocks(evicted);
         if !explicit_relay
             && (current_height.checked_add(1) == Some(block_index) || block.transactions.is_empty())
             && block_index.saturating_add(99) >= header_height
@@ -300,13 +380,14 @@ impl Blockchain {
 
     #[cfg(test)]
     pub(super) fn add_unverified_block(&self, block: Arc<Block>) {
-        self.add_unverified_block_from_sender(block, None);
+        self.add_unverified_block_from_sender(block, None, None);
     }
 
     pub(super) fn add_unverified_block_from_sender(
         &self,
         block: Arc<Block>,
         sender_id: Option<&str>,
+        reply_channel: Option<mpsc::Sender<neo_execution::ledger::RelayOutcome>>,
     ) -> bool {
         let block_hash = match Self::try_block_hash(block.as_ref()) {
             Ok(hash) => hash,
@@ -341,9 +422,13 @@ impl Blockchain {
                 return false;
             }
         }
-        let admitted =
-            self.cache
-                .admit_unverified(block.clone(), block_hash, None, self.ledger.as_ref());
+        let (admitted, evicted) = self.cache.admit_unverified_with_evictions(
+            block.clone(),
+            block_hash,
+            None,
+            self.ledger.as_ref(),
+        );
+        self.handle_evicted_blocks(evicted);
         if !admitted {
             let height = block.index();
             if !self.cache.contains_unverified_height(height)
@@ -351,6 +436,14 @@ impl Blockchain {
             {
                 let _ = context.task_manager.forget_hash(block_hash);
                 let _ = context.task_manager.release_block_heights(vec![height]);
+            }
+        }
+        if admitted && let Some(tx) = reply_channel {
+            let mut replies = self.unverified_replies.lock();
+            if replies.len() < neo_execution::ledger::MAX_UNVERIFIED_CACHE_SIZE
+                || replies.contains_key(&block_hash)
+            {
+                replies.entry(block_hash).or_insert(tx);
             }
         }
         if admitted && let Some(sender) = sender_id {
@@ -502,6 +595,7 @@ impl Blockchain {
                     "dropping unverified block that failed pre-persist verification"
                 );
                 self.cache.discard_verified_twin(&next);
+                self.penalize_rejected_unverified(next_block.index(), next.hash);
                 let _ = context.task_manager.forget_hash(next.hash);
                 if !self.cache.contains_unverified_height(next_block.index()) {
                     self.unverified_senders.lock().remove(&next_block.index());
@@ -604,6 +698,7 @@ impl Blockchain {
                     "drain_unverified: block failed pre-persist verification"
                 );
                 self.cache.discard_verified_twin(&next);
+                self.penalize_rejected_unverified(next_index, next.hash);
                 let _ = context.task_manager.forget_hash(next.hash);
                 if !self.cache.contains_unverified_height(next_index) {
                     self.unverified_senders.lock().remove(&next_index);

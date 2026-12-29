@@ -488,4 +488,32 @@ mod tests {
         assert_eq!(node.remote_entries()[0].last_block_index(), 42);
         assert_eq!(node.max_peer_block_height(), 42);
     }
+
+    #[test]
+    fn outbound_peers_excludes_inbound_sessions() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let network = settings.network;
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let inbound_addr: SocketAddr = "198.51.100.10:20333".parse().unwrap();
+        let outbound_addr: SocketAddr = "203.0.113.20:20333".parse().unwrap();
+
+        for (addr, inbound) in [(inbound_addr, true), (outbound_addr, false)] {
+            let snapshot = RemoteNodeSnapshot {
+                remote_address: addr,
+                remote_port: 20333,
+                listen_tcp_port: 20333,
+                last_block_index: 5,
+                version: 0,
+                services: 1,
+                timestamp: 100,
+            };
+            let (tx, _rx) = mpsc::channel(8);
+            let (relay_tx, _relay_rx) = mpsc::channel(8);
+            let peer = PeerRef::new(crate::p2p::allocate_peer_id(), tx, relay_tx);
+            let version = VersionPayload::create(network, 0, "/neo:3.11.6".to_string(), vec![]);
+            node.register_remote_node_with_direction(peer, snapshot, version, inbound);
+        }
+
+        assert_eq!(node.outbound_peers(), vec![outbound_addr]);
+    }
 }

@@ -686,3 +686,48 @@ fn async_batch_submission_matches_sync_roots_and_drains_pending_journals() {
         .count();
     assert_eq!(leftover_journals, 0, "all 0xf5 journals must be drained");
 }
+
+#[test]
+fn test_pruned_missing_baseline_rebuilds_trie() {
+    let ref_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let ref_handlers =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(ref_store)), true).unwrap();
+    let snap0 = snapshot_with_changes(&[(1, b"acct".to_vec(), b"seed".to_vec())]);
+    ref_handlers.commit_block(0, &snap0).unwrap();
+    finish_commit(&ref_handlers, 0, &snap0);
+    let snap1 = snapshot_with_changes(&[(1, b"other".to_vec(), b"v1".to_vec())]);
+    ref_handlers.commit_block(1, &snap1).unwrap();
+    let expected_root = pending_root(&ref_handlers);
+
+    // Backing store holds block-0 plain state but no local MPT root cursor.
+    let pruned_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut seed = StoreCache::new_from_snapshot(pruned_store.snapshot());
+    seed.try_add(
+        StorageKey::new(1, b"acct".to_vec()),
+        StorageItem::from_bytes(b"seed".to_vec()),
+    )
+    .unwrap();
+    seed.try_commit().unwrap();
+
+    let pruned = StateServiceCommitHandlers::new_with_full_state(
+        Arc::new(StoreCache::new(Arc::clone(&pruned_store))),
+        true,
+        false,
+    )
+    .unwrap();
+    let mut snap1_sc = StoreCache::new_from_snapshot(pruned_store.snapshot());
+    snap1_sc
+        .try_add(
+            StorageKey::new(1, b"other".to_vec()),
+            StorageItem::from_bytes(b"v1".to_vec()),
+        )
+        .unwrap();
+    assert!(
+        pruned
+            .try_begin_batch_session(snap1_sc.data_cache(), None, 1)
+            .is_none(),
+        "pruned batch session must reject height > 0 without a baseline root"
+    );
+    pruned.commit_block(1, snap1_sc.data_cache()).unwrap();
+    assert_eq!(pending_root(&pruned), expected_root);
+}

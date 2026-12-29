@@ -346,6 +346,13 @@ mod tests {
             }
         };
 
+        // Block 0 establishes the pruned baseline before incremental block 1.
+        let mut sc0 = StoreCache::new_from_snapshot(store.snapshot());
+        handlers.commit_block(0, sc0.data_cache()).expect("commit0");
+        sc0.try_commit().expect("persist0");
+        handlers.blockchain_committed_handler(None, &make_block(0));
+        assert_eq!(handlers.undo_ring().len(), 1);
+
         // Block 1 adds key = b"v1".
         let mut sc1 = StoreCache::new_from_snapshot(store.snapshot());
         sc1.try_add(key.clone(), StorageItem::from_bytes(b"v1".to_vec()))
@@ -354,7 +361,7 @@ mod tests {
         sc1.try_commit().expect("persist1");
         handlers.blockchain_committed_handler(None, &make_block(1));
         let root1 = handlers.current_root_hash().expect("root1");
-        assert_eq!(handlers.undo_ring().len(), 1);
+        assert_eq!(handlers.undo_ring().len(), 2);
 
         // Speculative block 2 rolls back and must NOT enter the undo ring.
         let mut sc_rb = StoreCache::new_from_snapshot(store.snapshot());
@@ -365,7 +372,7 @@ mod tests {
             .commit_block(2, sc_rb.data_cache())
             .expect("commit rb");
         handlers.rollback().expect("rollback");
-        assert_eq!(handlers.undo_ring().len(), 1);
+        assert_eq!(handlers.undo_ring().len(), 2);
 
         // Committed block 2 updates key = b"v2".
         let mut sc2 = StoreCache::new_from_snapshot(store.snapshot());
@@ -375,7 +382,7 @@ mod tests {
         sc2.try_commit().expect("persist2");
         handlers.blockchain_committed_handler(None, &make_block(2));
         let root2 = handlers.current_root_hash().expect("root2");
-        assert_eq!(handlers.undo_ring().len(), 2);
+        assert_eq!(handlers.undo_ring().len(), 3);
 
         let ops = handlers
             .undo_ring()

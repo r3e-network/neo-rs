@@ -12,9 +12,10 @@
 //! 3. if a header for that height was already verified, the block hash must
 //!    equal that header's hash — that is the fast path;
 //! 4. otherwise the header is verified, against the header cache when the block
-//!    extends it, or against the store when it does not;
-//! 5. every transaction is verified against ledger state (C# `Block.Verify`),
-//!    including on the cached-header fast path.
+//!    extends it, or against the store when it does not.
+//!
+//! This matches C# `Block.Verify` (which validates header finality and body
+//! integrity, leaving transaction verification to consensus proposals).
 //!
 //! These are ledger-domain rules selected from ledger state, so they live here;
 //! the actor only logs the verdict and decides what to do with a rejected block.
@@ -79,14 +80,6 @@ pub trait BlockAdmissionPort {
     fn verify_header_witness(&self, block: &PayloadBlock) -> bool {
         self.verify_against_cached_headers(block)
     }
-
-    /// Verifies every transaction in `block` against current ledger state.
-    ///
-    /// Required on the cached-header fast path, which otherwise only proves
-    /// that the header hash matches. Slow-path header verification already
-    /// runs [`crate::ledger::verify_block`] / [`crate::ledger::verify_block_with_cache`],
-    /// which include the same transaction checks.
-    fn verify_transactions(&self, block: &PayloadBlock) -> bool;
 }
 
 /// Decides whether `block` may be persisted, reading the chain state it needs
@@ -133,22 +126,14 @@ pub fn admit_block_for_persistence(
         return PersistenceAdmission::VerificationFailed;
     }
 
-    // `verify_against_*` already ran transaction verification as part of
-    // `verify_block` / `verify_block_with_cache`. Repeat it here so a port
-    // implementation that only checks the header cannot persist a bad body.
-    if port.verify_transactions(block) {
-        PersistenceAdmission::Accept
-    } else {
-        PersistenceAdmission::VerificationFailed
-    }
+    PersistenceAdmission::Accept
 }
 
 /// Parallel-safe admission check for a block whose verified header is already
 /// present in `port`'s header cache (`expected_height`).
 ///
 /// Validates height alignment, body integrity (wire limits, no duplicates,
-/// merkle root), exact header-hash match against the cached verified header,
-/// and every transaction against ledger state.
+/// merkle root), and exact header-hash match against the cached verified header.
 #[must_use]
 pub fn admit_contiguous_cached_block(
     block: &Block,
@@ -183,9 +168,7 @@ fn verify_cached_header_match(
 ) -> PersistenceAdmission {
     match header.try_hash() {
         Ok(header_hash) if header_hash == *block_hash => {
-            if (header.witness != block.header.witness && !port.verify_header_witness(block))
-                || !port.verify_transactions(block)
-            {
+            if header.witness != block.header.witness && !port.verify_header_witness(block) {
                 PersistenceAdmission::VerificationFailed
             } else {
                 PersistenceAdmission::Accept

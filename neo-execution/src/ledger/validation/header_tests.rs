@@ -328,7 +328,7 @@ fn bench_header_witness_verification() {
             let private_key = Secp256r1Crypto::generate_private_key();
             let public_key =
                 Secp256r1Crypto::derive_public_key(&private_key).expect("derive public key");
-            (private_key, public_key)
+            (*private_key, public_key)
         })
         .collect();
     pairs.sort_by(|left, right| left.1.cmp(&right.1));
@@ -423,7 +423,7 @@ fn header_multisig_witness_fast_path_checks_signature_hash_and_gas_budget() {
             let public_key =
                 Secp256r1Crypto::derive_public_key(&private_key).expect("derive public key");
             let point = ECPoint::decode(&public_key, ECCurve::Secp256r1).expect("ecpoint");
-            (private_key, point, public_key)
+            (*private_key, point, public_key)
         })
         .collect();
     pairs.sort_by(|left, right| left.1.cmp(&right.1));

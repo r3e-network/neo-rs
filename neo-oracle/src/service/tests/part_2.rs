@@ -582,3 +582,68 @@ async fn auto_start_retries_only_committed_designations_and_respects_explicit_st
     svc.handle_committed(TEST_NETWORK);
     assert_eq!(svc.status(), OracleStatus::Stopped);
 }
+
+#[test]
+fn completed_journaled_request_with_response_tx_is_removed_from_log() {
+    let oracle_key = sample_point(1);
+    let mut snapshot = TestSnapshot {
+        height: 10,
+        tx_block_index: Some(10),
+        oracles: vec![oracle_key.clone()],
+        ..Default::default()
+    };
+    snapshot
+        .requests
+        .insert(1, sample_request(1, "https://example.com/1"));
+
+    let dir = std::env::temp_dir().join(format!("neo-oracle-jfix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("oracle-pending.log");
+
+    let relay = Arc::new(TestRelay::default());
+    let svc = service(test_settings(true), snapshot.clone(), Arc::clone(&relay));
+    svc.enable_pending_journal(&path).expect("enable journal");
+
+    let tx = build_oracle_tx(&snapshot.oracles, 20, 41);
+    let backup_tx = build_oracle_tx(&snapshot.oracles, 20, 42);
+    let journal = svc.pending_journal.read().clone().expect("journal");
+    journal
+        .record(crate::service::pending_journal::PendingOracleRecord {
+            request_id: 1,
+            url: "https://example.com/1".to_string(),
+            tx_bytes: tx.to_bytes(),
+        })
+        .expect("seed journal");
+    assert!(journal.contains(1));
+
+    let tx_data = neo_protocol::get_sign_data_vec(&tx, TEST_NETWORK).expect("tx data");
+    let backup_data =
+        neo_protocol::get_sign_data_vec(&backup_tx, TEST_NETWORK).expect("backup data");
+    let priv_key = oracle_priv_key(1);
+    let tx_sign = Secp256r1Crypto::sign(&tx_data, &priv_key)
+        .expect("sign tx")
+        .to_vec();
+    let backup_sign = Secp256r1Crypto::sign(&backup_data, &priv_key)
+        .expect("sign backup")
+        .to_vec();
+
+    svc.add_response_tx_sign(
+        &snapshot,
+        1,
+        oracle_key,
+        tx_sign,
+        Some(tx),
+        Some(backup_tx),
+        Some(backup_sign),
+    )
+    .expect("complete quorum");
+
+    assert!(!journal.contains(1));
+    drop(journal);
+    drop(svc);
+    let reopened =
+        crate::service::pending_journal::PendingOracleJournal::open(&path).expect("reopen journal");
+    assert!(reopened.pending_records().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

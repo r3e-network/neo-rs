@@ -367,9 +367,8 @@ fn copy_store_side_files(storage_path: Option<&str>, primary_copy: &Path) -> Res
         {
             continue;
         }
-        fs::copy(&from, primary_copy.join(name))
-            .map(|_| copied += 1)
-            .map_err(|err| format!("failed to copy {}: {err}", from.display()))?;
+        copy_file_durable(&from, &primary_copy.join(name))?;
+        copied += 1;
     }
     let entries = fs::read_dir(source)
         .map_err(|err| format!("failed to read directory {}: {err}", source.display()))?;

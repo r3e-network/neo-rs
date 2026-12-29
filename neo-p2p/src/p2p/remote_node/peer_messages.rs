@@ -117,12 +117,12 @@ impl RemoteNode {
             contiguous_tip = header.index();
         }
         self.update_last_block_index(contiguous_tip, self_ref);
-        if let Err(err) = self.system.submit_headers(payload.headers).await {
+        if let Err(err) = self
+            .system
+            .submit_headers(payload.headers, Some(self_ref.clone()))
+            .await
+        {
             warn!(target: "neo", error = %err, "failed to forward headers to blockchain");
-        }
-
-        if let Err(err) = self.system.task_manager().headers(self_ref.clone()) {
-            warn!(target: "neo", error = %err, "failed to notify task manager about headers");
         }
     }
 

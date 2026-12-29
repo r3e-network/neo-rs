@@ -124,6 +124,7 @@ mod remote_node_backpressure_and_dedup {
         async fn submit_headers(
             &self,
             _headers: Vec<crate::p2p::payloads::header::Header>,
+            _peer: Option<PeerRef>,
         ) -> Result<(), String> {
             unimplemented!()
         }

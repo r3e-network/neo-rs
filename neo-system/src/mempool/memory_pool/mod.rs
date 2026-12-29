@@ -481,12 +481,18 @@ impl MemoryPool {
         }
 
         let mut seen_hashes: Option<FxHashSet<UInt256>> = None;
-        let mut push_unique = |item: &PoolItem, has_common: bool| {
+        fn push_unique_item(
+            to_remove: &mut Vec<PoolItem>,
+            seen_hashes: &mut Option<FxHashSet<UInt256>>,
+            common_signer_removals: &mut usize,
+            item: &PoolItem,
+            has_common: bool,
+        ) {
             let item_hash = item.priority.hash;
             if let Some(seen) = seen_hashes.as_mut() {
                 if seen.insert(item_hash) {
                     if has_common {
-                        common_signer_removals += 1;
+                        *common_signer_removals += 1;
                     }
                     to_remove.push(item.clone());
                 }
@@ -497,11 +503,11 @@ impl MemoryPool {
                 .any(|existing: &PoolItem| existing.priority.hash == item_hash)
             {
                 if has_common {
-                    common_signer_removals += 1;
+                    *common_signer_removals += 1;
                 }
                 to_remove.push(item.clone());
                 if to_remove.len() >= 4 {
-                    seen_hashes = Some(
+                    *seen_hashes = Some(
                         to_remove
                             .iter()
                             .map(|existing| existing.priority.hash)
@@ -509,7 +515,7 @@ impl MemoryPool {
                     );
                 }
             }
-        };
+        }
 
         if let Ok(tx_hash) = tx.try_hash()
             && let Some(conflicting_hashes) = self.conflicts.get(&tx_hash)
@@ -525,19 +531,60 @@ impl MemoryPool {
                         total_conflict_fee = total_conflict_fee
                             .saturating_add(conflict_item.transaction.network_fee());
                     }
-                    push_unique(conflict_item, has_common);
+                    push_unique_item(
+                        &mut to_remove,
+                        &mut seen_hashes,
+                        &mut common_signer_removals,
+                        conflict_item,
+                        has_common,
+                    );
                 }
             }
         }
 
         for attr in tx.attributes() {
             if let TransactionAttribute::Conflicts(Conflicts { hash }) = attr {
-                if self
-                    .conflicts
-                    .get(hash)
-                    .is_some_and(|set| set.len() >= MAX_CONFLICTS_PER_TARGET)
-                {
-                    return Err(VerifyResult::HasConflicts);
+                if let Some(set) = self.conflicts.get(hash) {
+                    let remaining = set
+                        .iter()
+                        .filter(|h| !to_remove.iter().any(|item| &item.priority.hash == *h))
+                        .count();
+                    if remaining >= MAX_CONFLICTS_PER_TARGET {
+                        let incoming_priority = crate::mempool::pool_item::PriorityKey::from_tx(tx);
+                        let victim = set
+                            .iter()
+                            .filter_map(|h| {
+                                if to_remove.iter().any(|item| &item.priority.hash == h) {
+                                    return None;
+                                }
+                                let item = self.verified.get(h)?;
+                                if item.priority >= incoming_priority {
+                                    return None;
+                                }
+                                let has_common =
+                                    has_common_signer(tx.signers(), item.transaction.signers());
+                                Some((has_common, item))
+                            })
+                            .min_by(|(a_common, a_item), (b_common, b_item)| {
+                                a_common
+                                    .cmp(b_common)
+                                    .then_with(|| a_item.priority.cmp(&b_item.priority))
+                            });
+                        let Some((has_common, victim_item)) = victim else {
+                            return Err(VerifyResult::HasConflicts);
+                        };
+                        if has_common {
+                            total_conflict_fee = total_conflict_fee
+                                .saturating_add(victim_item.transaction.network_fee());
+                        }
+                        push_unique_item(
+                            &mut to_remove,
+                            &mut seen_hashes,
+                            &mut common_signer_removals,
+                            victim_item,
+                            has_common,
+                        );
+                    }
                 }
                 if let Some(conflict_item) = self.verified.get(hash) {
                     if !has_common_signer(tx.signers(), conflict_item.transaction.signers()) {
@@ -545,7 +592,13 @@ impl MemoryPool {
                     }
                     total_conflict_fee =
                         total_conflict_fee.saturating_add(conflict_item.transaction.network_fee());
-                    push_unique(conflict_item, true);
+                    push_unique_item(
+                        &mut to_remove,
+                        &mut seen_hashes,
+                        &mut common_signer_removals,
+                        conflict_item,
+                        true,
+                    );
                 }
             }
         }

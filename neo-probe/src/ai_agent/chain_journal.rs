@@ -284,32 +284,39 @@ impl ChainJournal {
         self.file.sync().map_err(|_| E::unavailable())?;
         // Close the active handle so the rename is portable across platforms.
         self.file.close();
-        // Drop generations beyond the retention count (e.g. after the policy shrank).
-        let mut stale = self.policy.generations + 1;
-        loop {
-            let candidate = generation_path(&self.path, stale);
-            if !candidate.exists() {
-                break;
+        let shift_result = (|| {
+            // Drop generations beyond the retention count (e.g. after the policy shrank).
+            let mut stale = self.policy.generations + 1;
+            loop {
+                let candidate = generation_path(&self.path, stale);
+                if !candidate.exists() {
+                    break;
+                }
+                std::fs::remove_file(candidate).map_err(|_| E::unavailable())?;
+                stale += 1;
             }
-            std::fs::remove_file(candidate).map_err(|_| E::unavailable())?;
-            stale += 1;
-        }
-        // Drop the oldest retained generation and shift the remaining ones down.
-        let generations = self.policy.generations;
-        let oldest = generation_path(&self.path, generations);
-        if oldest.exists() {
-            std::fs::remove_file(oldest).map_err(|_| E::unavailable())?;
-        }
-        for generation in (2..=generations).rev() {
-            let from = generation_path(&self.path, generation - 1);
-            if from.exists() {
-                std::fs::rename(&from, generation_path(&self.path, generation))
-                    .map_err(|_| E::unavailable())?;
+            // Drop the oldest retained generation and shift the remaining ones down.
+            let generations = self.policy.generations;
+            let oldest = generation_path(&self.path, generations);
+            if oldest.exists() {
+                std::fs::remove_file(oldest).map_err(|_| E::unavailable())?;
             }
+            for generation in (2..=generations).rev() {
+                let from = generation_path(&self.path, generation - 1);
+                if from.exists() {
+                    std::fs::rename(&from, generation_path(&self.path, generation))
+                        .map_err(|_| E::unavailable())?;
+                }
+            }
+            std::fs::rename(&self.path, generation_path(&self.path, 1))
+                .map_err(|_| E::unavailable())?;
+            self.file.reopen().map_err(|_| E::unavailable())?;
+            Ok::<(), E>(())
+        })();
+        if let Err(err) = shift_result {
+            let _ = self.file.reopen();
+            return Err(err);
         }
-        std::fs::rename(&self.path, generation_path(&self.path, 1))
-            .map_err(|_| E::unavailable())?;
-        self.file.reopen().map_err(|_| E::unavailable())?;
         self.file_bytes = 0;
         self.file_entries = 0;
         Ok(())

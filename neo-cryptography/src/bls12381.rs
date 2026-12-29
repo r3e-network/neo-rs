@@ -24,6 +24,9 @@ pub struct Bls12381Crypto;
 /// This must match the C# implementation exactly for cross-compatibility.
 const NEO_BLS_DST: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_";
 
+/// Domain Separation Tag for IETF BLS12-381 Proof-of-Possession signatures.
+const NEO_BLS_POP_DST: &[u8] = b"BLS_POP_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
+
 impl Bls12381Crypto {
     fn secret_key_from_neo_bytes(private_key: &[u8; 32]) -> CryptoResult<SecretKey> {
         if private_key.iter().all(|b| *b == 0) {
@@ -169,41 +172,79 @@ impl Bls12381Crypto {
         Ok(aggregate.to_signature().to_bytes())
     }
 
-    /// Verifies an aggregated signature against multiple public keys.
+    /// Creates an IETF Proof-of-Possession signature over the signer's public key.
+    pub fn create_proof_of_possession(private_key: &[u8; 32]) -> CryptoResult<[u8; 48]> {
+        let sk = Self::secret_key_from_neo_bytes(private_key)?;
+        let pk_bytes = sk.sk_to_pk().to_bytes();
+        Ok(sk.sign(&pk_bytes, NEO_BLS_POP_DST, &[]).to_bytes())
+    }
+
+    /// Verifies an IETF Proof-of-Possession signature bound to `public_key`.
+    pub fn verify_proof_of_possession(public_key: &[u8; 96], pop: &[u8; 48]) -> CryptoResult<bool> {
+        let pk = Self::parse_public_key(
+            public_key,
+            "Invalid public key encoding",
+            "Public key not in G2 subgroup",
+        )?;
+        let sig = Self::parse_signature(
+            pop,
+            "Invalid proof-of-possession encoding",
+            "Proof-of-possession not in G1 subgroup",
+        )?;
+        Ok(
+            sig.verify(false, public_key, NEO_BLS_POP_DST, &[], &pk, false)
+                == BLST_ERROR::BLST_SUCCESS,
+        )
+    }
+
+    /// Verifies an aggregated same-message signature against distinct public keys
+    /// accompanied by valid Proofs-of-Possession (prevents rogue-key attacks).
     pub fn verify_aggregated(
         message: &[u8],
         aggregated_signature: &[u8; 48],
-        public_keys: &[[u8; 96]],
+        public_keys_with_pops: &[([u8; 96], [u8; 48])],
     ) -> CryptoResult<bool> {
-        if public_keys.is_empty() {
+        if public_keys_with_pops.is_empty() {
             return Err(CryptoError::invalid_argument("No public keys provided"));
         }
 
-        let public_keys = public_keys
-            .iter()
-            .enumerate()
-            .map(|(index, public_key)| {
-                if index == 0 {
-                    Self::parse_public_key(
-                        public_key,
-                        "Invalid first public key",
-                        "First public key not in G2 subgroup",
-                    )
-                } else {
-                    Self::parse_public_key(
-                        public_key,
-                        "Invalid public key in aggregation",
-                        "Public key not in G2 subgroup",
-                    )
-                }
-            })
-            .collect::<CryptoResult<Vec<_>>>()?;
+        let mut seen = std::collections::HashSet::with_capacity(public_keys_with_pops.len());
+        let mut parsed_keys = Vec::with_capacity(public_keys_with_pops.len());
+        for (index, (public_key, pop)) in public_keys_with_pops.iter().enumerate() {
+            if !seen.insert(*public_key) {
+                return Ok(false);
+            }
+            let pk = if index == 0 {
+                Self::parse_public_key(
+                    public_key,
+                    "Invalid first public key",
+                    "First public key not in G2 subgroup",
+                )?
+            } else {
+                Self::parse_public_key(
+                    public_key,
+                    "Invalid public key in aggregation",
+                    "Public key not in G2 subgroup",
+                )?
+            };
+            let pop_sig = Self::parse_signature(
+                pop,
+                "Invalid proof-of-possession encoding",
+                "Proof-of-possession not in G1 subgroup",
+            )?;
+            if pop_sig.verify(false, public_key, NEO_BLS_POP_DST, &[], &pk, false)
+                != BLST_ERROR::BLST_SUCCESS
+            {
+                return Ok(false);
+            }
+            parsed_keys.push(pk);
+        }
         let signature = Self::parse_signature(
             aggregated_signature,
             "Invalid signature encoding",
             "Signature not in G1 subgroup",
         )?;
-        let public_key_refs: Vec<&PublicKey> = public_keys.iter().collect();
+        let public_key_refs: Vec<&PublicKey> = parsed_keys.iter().collect();
         let aggregate = AggregatePublicKey::aggregate(&public_key_refs, false)
             .map_err(|_| CryptoError::invalid_key("Invalid public key in aggregation"))?;
         let agg_pk = aggregate.to_public_key();
@@ -213,6 +254,48 @@ impl Bls12381Crypto {
 
         Ok(
             signature.verify(false, message, NEO_BLS_DST, &[], &agg_pk, false)
+                == BLST_ERROR::BLST_SUCCESS,
+        )
+    }
+
+    /// Verifies an aggregated signature over pairwise-distinct messages (rogue-key safe
+    /// without Proofs-of-Possession under the BLS basic scheme).
+    pub fn verify_aggregated_distinct(
+        messages: &[&[u8]],
+        aggregated_signature: &[u8; 48],
+        public_keys: &[[u8; 96]],
+    ) -> CryptoResult<bool> {
+        if public_keys.is_empty() || messages.len() != public_keys.len() {
+            return Err(CryptoError::invalid_argument(
+                "Messages and public keys must be non-empty and equal length",
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(messages.len());
+        for &msg in messages {
+            if !seen.insert(msg) {
+                return Err(CryptoError::invalid_argument(
+                    "Aggregated distinct verification requires unique messages",
+                ));
+            }
+        }
+        let parsed_keys = public_keys
+            .iter()
+            .map(|pk| {
+                Self::parse_public_key(
+                    pk,
+                    "Invalid public key in aggregation",
+                    "Public key not in G2 subgroup",
+                )
+            })
+            .collect::<CryptoResult<Vec<_>>>()?;
+        let signature = Self::parse_signature(
+            aggregated_signature,
+            "Invalid signature encoding",
+            "Signature not in G1 subgroup",
+        )?;
+        let pk_refs: Vec<&PublicKey> = parsed_keys.iter().collect();
+        Ok(
+            signature.aggregate_verify(false, messages, NEO_BLS_DST, &pk_refs, false)
                 == BLST_ERROR::BLST_SUCCESS,
         )
     }
@@ -268,11 +351,22 @@ mod tests {
             signature
         );
         assert!(Bls12381Crypto::verify(MESSAGE, &signature, &public_key).unwrap());
+        let pop1 = Bls12381Crypto::create_proof_of_possession(&PRIVATE_KEY).unwrap();
+        let pop2 = Bls12381Crypto::create_proof_of_possession(&SECOND_PRIVATE_KEY).unwrap();
         assert!(
             Bls12381Crypto::verify_aggregated(
                 MESSAGE,
                 &aggregated,
-                &[public_key, second_public_key],
+                &[(public_key, pop1), (second_public_key, pop2)],
+            )
+            .unwrap()
+        );
+        // Duplicate public keys must be rejected.
+        assert!(
+            !Bls12381Crypto::verify_aggregated(
+                MESSAGE,
+                &aggregated,
+                &[(public_key, pop1), (public_key, pop1)],
             )
             .unwrap()
         );
@@ -305,5 +399,71 @@ mod tests {
     fn aggregate_single_invalid_signature_is_rejected() {
         assert!(Bls12381Crypto::aggregate_signatures(&[[0u8; 48]]).is_err());
         assert!(Bls12381Crypto::aggregate_signatures(&[[0xffu8; 48]]).is_err());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_rogue_key_rejected() {
+        let victim_pk_bytes = Bls12381Crypto::derive_public_key(&PRIVATE_KEY).unwrap();
+        let victim_pop = Bls12381Crypto::create_proof_of_possession(&PRIVATE_KEY).unwrap();
+        let attacker_pk_bytes = Bls12381Crypto::derive_public_key(&SECOND_PRIVATE_KEY).unwrap();
+        let attacker_pop = Bls12381Crypto::create_proof_of_possession(&SECOND_PRIVATE_KEY).unwrap();
+        let forged_sig = Bls12381Crypto::sign(MESSAGE, &SECOND_PRIVATE_KEY).unwrap();
+
+        // Compute rogue_pk = attacker_pk - victim_pk in G2 so rogue_pk + victim_pk == attacker_pk.
+        let mut victim_aff = blst::blst_p2_affine::default();
+        let mut attacker_aff = blst::blst_p2_affine::default();
+        let mut victim_p2 = blst::blst_p2::default();
+        let mut attacker_p2 = blst::blst_p2::default();
+        let mut rogue_p2 = blst::blst_p2::default();
+        let mut rogue_pk_bytes = [0u8; 96];
+        // SAFETY: all structs are initialized stacks passed to blst with exact 96-byte compressed encodings.
+        unsafe {
+            assert_eq!(
+                blst::blst_p2_uncompress(&mut victim_aff, victim_pk_bytes.as_ptr()),
+                blst::BLST_ERROR::BLST_SUCCESS
+            );
+            assert_eq!(
+                blst::blst_p2_uncompress(&mut attacker_aff, attacker_pk_bytes.as_ptr()),
+                blst::BLST_ERROR::BLST_SUCCESS
+            );
+            blst::blst_p2_from_affine(&mut victim_p2, &victim_aff);
+            blst::blst_p2_from_affine(&mut attacker_p2, &attacker_aff);
+            blst::blst_p2_cneg(&mut victim_p2, true);
+            blst::blst_p2_add_or_double(&mut rogue_p2, &attacker_p2, &victim_p2);
+            blst::blst_p2_compress(rogue_pk_bytes.as_mut_ptr(), &rogue_p2);
+        }
+
+        // Neither the attacker's PoP nor the victim's PoP binds the rogue public key.
+        assert!(
+            !Bls12381Crypto::verify_aggregated(
+                MESSAGE,
+                &forged_sig,
+                &[
+                    (victim_pk_bytes, victim_pop),
+                    (rogue_pk_bytes, attacker_pop)
+                ],
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_verify_aggregated_distinct() {
+        let msg_a = b"neo-rs distinct A";
+        let msg_b = b"neo-rs distinct B";
+        let pk_a = Bls12381Crypto::derive_public_key(&PRIVATE_KEY).unwrap();
+        let pk_b = Bls12381Crypto::derive_public_key(&SECOND_PRIVATE_KEY).unwrap();
+        let sig_a = Bls12381Crypto::sign(msg_a, &PRIVATE_KEY).unwrap();
+        let sig_b = Bls12381Crypto::sign(msg_b, &SECOND_PRIVATE_KEY).unwrap();
+        let agg = Bls12381Crypto::aggregate_signatures(&[sig_a, sig_b]).unwrap();
+        assert!(
+            Bls12381Crypto::verify_aggregated_distinct(&[msg_a, msg_b], &agg, &[pk_a, pk_b])
+                .unwrap()
+        );
+        assert!(
+            Bls12381Crypto::verify_aggregated_distinct(&[msg_a, msg_a], &agg, &[pk_a, pk_b])
+                .is_err()
+        );
     }
 }

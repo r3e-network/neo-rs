@@ -78,6 +78,8 @@ const WS_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 *
 const WS_RATE_LIMIT_RPS: f64 = 60.0;
 const WS_RATE_LIMIT_BURST: f64 = 120.0;
 const MAX_WS_REPLAY_EVENTS: usize = 1_024;
+const WS_REPLAY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+const WS_REPLAY_TOKEN_COST: f64 = 20.0;
 
 async fn send_ws_with_timeout(
     tx: &mut futures::stream::SplitSink<WebSocket, Message>,
@@ -145,6 +147,7 @@ pub async fn ws_handler_with_replay_timeout(
     let mut last_activity = tokio::time::Instant::now();
     let mut tokens: f64 = WS_RATE_LIMIT_BURST;
     let mut last_refill = tokio::time::Instant::now();
+    let mut last_replay: Option<tokio::time::Instant> = None;
 
     info!("WebSocket client connected");
 
@@ -194,6 +197,31 @@ pub async fn ws_handler_with_replay_timeout(
                             Ok(req) => {
                                 let (response, replay_from_block) =
                                     handle_request(&req, &subscription_mgr, &mut subscription);
+                                if replay_from_block.is_some() && replay_bridge.is_some() {
+                                    let on_cooldown = last_replay.is_some_and(|prev| {
+                                        now.saturating_duration_since(prev) < WS_REPLAY_COOLDOWN
+                                    });
+                                    if on_cooldown || tokens < WS_REPLAY_TOKEN_COST {
+                                        let limited = WsResponse::error(
+                                            req.id.clone(),
+                                            -32029,
+                                            "WebSocket replay rate limit exceeded",
+                                        );
+                                        if !send_ws_with_timeout(
+                                            &mut tx,
+                                            Message::Text(limited.to_json().into()),
+                                            write_timeout,
+                                            "WebSocket replay rate-limit error",
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    tokens -= WS_REPLAY_TOKEN_COST;
+                                    last_replay = Some(now);
+                                }
                                 if !send_ws_with_timeout(
                                     &mut tx,
                                     Message::Text(response.to_json().into()),
@@ -209,7 +237,7 @@ pub async fn ws_handler_with_replay_timeout(
                                     replay_bridge.as_ref(),
                                     subscription.as_ref(),
                                 ) {
-                                    for ws_event in bridge.events_since_block_filtered(
+                                    for ws_event in bridge.events_since_block_filtered_arc(
                                         from_block,
                                         MAX_WS_REPLAY_EVENTS,
                                         |ev| sub.is_subscribed(ev.event_type()),
@@ -218,7 +246,8 @@ pub async fn ws_handler_with_replay_timeout(
                                             break 'session;
                                         }
                                         last_activity = tokio::time::Instant::now();
-                                        let notification = WsNotification::from_event(&ws_event);
+                                        let notification =
+                                            WsNotification::from_event(ws_event.as_ref());
                                         if !send_ws_with_timeout(
                                             &mut tx,
                                             Message::Text(notification.to_json().into()),

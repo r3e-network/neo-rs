@@ -120,7 +120,24 @@ fn chain_open(request: &Value) -> Result<Value, ApiError> {
                     settings,
                     base64_field(script_b64, "verificationScript")?,
                 )?,
-                None => HeaderChain::new(header, settings)?,
+                None => match request.get("committeeValidators") {
+                    Some(keys) if !keys.is_null() => {
+                        let validators = public_keys(keys)?;
+                        if validators.is_empty() {
+                            return Err(ApiError::new(
+                                "invalid_request",
+                                "committeeValidators must not be empty",
+                            ));
+                        }
+                        let script = neo_protocol::contract_scripts::Contract::try_create_multi_sig_redeem_script(
+                            neo_primitives::consensus::required_signatures(validators.len()),
+                            &validators,
+                        )
+                        .map_err(|msg| ApiError::new("invalid_request", msg))?;
+                        HeaderChain::with_committee_script(header, settings, script)?
+                    }
+                    _ => HeaderChain::new(header, settings)?,
+                },
             }
         }
         None => HeaderChain::genesis(&settings)?,

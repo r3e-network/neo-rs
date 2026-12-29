@@ -28,6 +28,56 @@ pub(crate) const MAX_SIDECAR_CONCURRENT_CONNS: usize = 16;
 /// Read/write socket timeout for one sidecar exchange.
 pub(crate) const SIDECAR_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Hard total wall-clock deadline for one sidecar exchange (prevents slow-trickle pinning).
+pub(crate) const SIDECAR_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct DeadlineStream {
+    inner: std::net::TcpStream,
+    deadline: std::time::Instant,
+}
+
+impl DeadlineStream {
+    fn new(inner: std::net::TcpStream, total: Duration) -> Self {
+        Self {
+            inner,
+            deadline: std::time::Instant::now() + total,
+        }
+    }
+
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let now = std::time::Instant::now();
+        if now >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "sidecar exchange deadline exceeded",
+            ));
+        }
+        Ok((self.deadline - now).min(SIDECAR_IO_TIMEOUT))
+    }
+}
+
+impl std::io::Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = self.remaining()?;
+        let _ = self.inner.set_read_timeout(Some(rem));
+        std::io::Read::read(&mut self.inner, buf)
+    }
+}
+
+impl std::io::Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let rem = self.remaining()?;
+        let _ = self.inner.set_write_timeout(Some(rem));
+        std::io::Write::write(&mut self.inner, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let rem = self.remaining()?;
+        let _ = self.inner.set_write_timeout(Some(rem));
+        std::io::Write::flush(&mut self.inner)
+    }
+}
+
 /// Default maximum range-proof chunks fetched during one `snap-sync` run.
 #[cfg(any(feature = "full", feature = "mdbx"))]
 pub(crate) const DEFAULT_MAX_SNAP_CHUNKS: usize = 100_000;
@@ -76,16 +126,15 @@ pub(crate) async fn spawn_sidecar_server(
             let store = Arc::clone(&store);
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let Ok(mut std_stream) = stream.into_std() else {
+                let Ok(std_stream) = stream.into_std() else {
                     return;
                 };
                 if std_stream.set_nonblocking(false).is_err() {
                     return;
                 }
-                let _ = std_stream.set_read_timeout(Some(SIDECAR_IO_TIMEOUT));
-                let _ = std_stream.set_write_timeout(Some(SIDECAR_IO_TIMEOUT));
-                let cache = StoreCache::new_from_snapshot(store.snapshot());
-                if let Err(err) = serve_sidecar_connection(&mut std_stream, |req| {
+                let mut stream = DeadlineStream::new(std_stream, SIDECAR_TOTAL_TIMEOUT);
+                if let Err(err) = serve_sidecar_connection(&mut stream, |req| {
+                    let cache = StoreCache::new_from_snapshot(store.snapshot());
                     handle_sidecar_request(&cache, req)
                 }) {
                     warn!(

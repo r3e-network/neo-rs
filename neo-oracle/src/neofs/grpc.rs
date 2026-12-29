@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn verifies_neofs_signature_from_core_signing_path() {
         let private_key = Secp256r1Crypto::generate_private_key();
-        let key = KeyPair::from_private_key(&private_key).expect("test key");
+        let key = KeyPair::from_private_key(&*private_key).expect("test key");
         let data = b"neofs response body";
         let signature = neofs_v2::refs::Signature {
             key: key.compressed_public_key(),
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn verifies_rfc6979_sha256_and_rejects_mismatched_or_unsupported_schemes() {
         let private_key = Secp256r1Crypto::generate_private_key();
-        let key = KeyPair::from_private_key(&private_key).expect("test key");
+        let key = KeyPair::from_private_key(&*private_key).expect("test key");
         let data = b"neofs rfc6979 body";
         let digest = neo_cryptography::Crypto::sha256(data);
         let rfc6979_sig =

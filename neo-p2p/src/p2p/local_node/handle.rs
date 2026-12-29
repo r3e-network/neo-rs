@@ -209,6 +209,12 @@ impl LocalNodeHandle {
         self.ask(|reply| LocalNodeCommand::GetPeers { reply }).await
     }
 
+    /// Returns connected outbound peer endpoints only.
+    pub async fn outbound_peers(&self) -> ChannelResult<Vec<SocketAddr>> {
+        self.ask(|reply| LocalNodeCommand::GetOutboundPeers { reply })
+            .await
+    }
+
     /// Returns detailed connected peer snapshots.
     pub async fn remote_node_snapshots(&self) -> ChannelResult<Vec<RemoteNodeSnapshot>> {
         self.ask(|reply| LocalNodeCommand::GetRemoteNodes { reply })

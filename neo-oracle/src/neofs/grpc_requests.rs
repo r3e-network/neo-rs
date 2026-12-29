@@ -92,12 +92,23 @@ fn verify_neofs_object_header(
     .map_err(|err| err.to_string())
 }
 
+/// Maximum consecutive or total empty `Chunk` frames accepted in a NeoFS stream.
+const MAX_EMPTY_CHUNKS: usize = 8;
+
+fn validate_neofs_range(range: NeoFsRange) -> Result<(), OracleResponseCode> {
+    if range.length == 0 || range.offset.checked_add(range.length - 1).is_none() {
+        return Err(OracleResponseCode::Error);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct PayloadAssemblyState {
     payload_len: Option<usize>,
     expected_hash: Option<[u8; 32]>,
     payload: Vec<u8>,
     offset: usize,
+    empty_chunks: usize,
 }
 
 fn finalize_payload_state(state: PayloadAssemblyState) -> (OracleResponseCode, String) {
@@ -163,6 +174,13 @@ fn handle_payload_part(
             let Some(total) = state.payload_len else {
                 return Err(OracleResponseCode::Error);
             };
+            if chunk.is_empty() {
+                state.empty_chunks = state.empty_chunks.saturating_add(1);
+                if state.empty_chunks > MAX_EMPTY_CHUNKS {
+                    return Err(OracleResponseCode::Error);
+                }
+                return Ok(());
+            }
             if state.offset > total {
                 return Err(OracleResponseCode::ResponseTooLarge);
             }
@@ -198,9 +216,17 @@ fn handle_range_part(
     total: usize,
     payload: &mut [u8],
     offset: &mut usize,
+    empty_chunks: &mut usize,
 ) -> Result<(), OracleResponseCode> {
     match body.range_part {
         Some(neofs_v2::object::get_range_response::body::RangePart::Chunk(chunk)) => {
+            if chunk.is_empty() {
+                *empty_chunks = empty_chunks.saturating_add(1);
+                if *empty_chunks > MAX_EMPTY_CHUNKS {
+                    return Err(OracleResponseCode::Error);
+                }
+                return Ok(());
+            }
             if *offset > total || (*offset).saturating_add(chunk.len()) > total {
                 return Err(OracleResponseCode::Error);
             }
@@ -241,10 +267,18 @@ impl OracleNeoFsProtocol {
                 if range.length > MAX_RESULT_SIZE as u64 {
                     return (OracleResponseCode::ResponseTooLarge, String::new());
                 }
+                if let Err(code) = validate_neofs_range(range) {
+                    return (code, String::new());
+                }
                 self.fetch_range_grpc(&mut client, &address, range, auth, oracle_key)
                     .await
             }
             NeoFsCommand::Hash(range) => {
+                if let Some(range) = range
+                    && let Err(code) = validate_neofs_range(range)
+                {
+                    return (code, String::new());
+                }
                 self.fetch_hash_grpc(&mut client, &address, range, auth, oracle_key)
                     .await
             }
@@ -406,12 +440,14 @@ impl OracleNeoFsProtocol {
         let total = range.length as usize;
         let mut payload = vec![0u8; total];
         let mut offset = 0usize;
+        let mut empty_chunks = 0usize;
 
         if let Err(code) = collect_neofs_stream!(stream, |body| handle_range_part(
             body,
             total,
             &mut payload,
             &mut offset,
+            &mut empty_chunks,
         )) {
             return (code, String::new());
         }
@@ -503,7 +539,7 @@ mod tests {
         neofs_v2::object::get_response::body::Init,
     ) {
         let priv_key = Secp256r1Crypto::generate_private_key();
-        let key = KeyPair::from_private_key(&priv_key).expect("test key");
+        let key = KeyPair::from_private_key(&*priv_key).expect("test key");
         let owner_id = neo_neofs::signer::UserId::from_public_key(&key.compressed_public_key());
         let cid = neofs_v2::refs::ContainerId {
             value: vec![0xAA; 32],
@@ -671,7 +707,7 @@ mod tests {
     fn test_neofs_forged_signer() {
         let (address, mut init) = signed_object_fixture(b"owner-bound");
         let other_priv = Secp256r1Crypto::generate_private_key();
-        let other_key = KeyPair::from_private_key(&other_priv).expect("other key");
+        let other_key = KeyPair::from_private_key(&*other_priv).expect("other key");
         let oid = init.object_id.clone().unwrap();
         let digest = Crypto::sha256(&oid.encode_to_vec());
         let forged_sig = Secp256r1Crypto::sign_prehash_raw(&digest, &other_priv).expect("sign");
@@ -687,6 +723,98 @@ mod tests {
                 },
                 &address,
                 &mut PayloadAssemblyState::default(),
+            ),
+            Err(OracleResponseCode::Error)
+        );
+    }
+
+    #[test]
+    fn validate_range_and_empty_chunk_cap() {
+        assert_eq!(
+            validate_neofs_range(NeoFsRange {
+                offset: 0,
+                length: 0,
+            }),
+            Err(OracleResponseCode::Error)
+        );
+        assert_eq!(
+            validate_neofs_range(NeoFsRange {
+                offset: u64::MAX,
+                length: 2,
+            }),
+            Err(OracleResponseCode::Error)
+        );
+        assert_eq!(
+            validate_neofs_range(NeoFsRange {
+                offset: u64::MAX - 1,
+                length: 2,
+            }),
+            Ok(())
+        );
+
+        let (address, init) = signed_object_fixture(b"ok");
+        let mut state = PayloadAssemblyState::default();
+        handle_payload_part(
+            neofs_v2::object::get_response::Body {
+                object_part: Some(neofs_v2::object::get_response::body::ObjectPart::Init(init)),
+            },
+            &address,
+            &mut state,
+        )
+        .expect("init");
+        for _ in 0..MAX_EMPTY_CHUNKS {
+            handle_payload_part(
+                neofs_v2::object::get_response::Body {
+                    object_part: Some(neofs_v2::object::get_response::body::ObjectPart::Chunk(
+                        Vec::new(),
+                    )),
+                },
+                &address,
+                &mut state,
+            )
+            .expect("allowed empty chunk");
+        }
+        assert_eq!(
+            handle_payload_part(
+                neofs_v2::object::get_response::Body {
+                    object_part: Some(neofs_v2::object::get_response::body::ObjectPart::Chunk(
+                        Vec::new(),
+                    )),
+                },
+                &address,
+                &mut state,
+            ),
+            Err(OracleResponseCode::Error)
+        );
+
+        let mut payload = vec![0u8; 4];
+        let mut offset = 0usize;
+        let mut empty_chunks = 0usize;
+        for _ in 0..MAX_EMPTY_CHUNKS {
+            handle_range_part(
+                neofs_v2::object::get_range_response::Body {
+                    range_part: Some(
+                        neofs_v2::object::get_range_response::body::RangePart::Chunk(Vec::new()),
+                    ),
+                },
+                4,
+                &mut payload,
+                &mut offset,
+                &mut empty_chunks,
+            )
+            .expect("allowed empty range chunk");
+        }
+        assert_eq!(
+            handle_range_part(
+                neofs_v2::object::get_range_response::Body {
+                    range_part: Some(
+                        neofs_v2::object::get_range_response::body::RangePart::Chunk(Vec::new()),
+                    ),
+                },
+                4,
+                &mut payload,
+                &mut offset,
+                &mut empty_chunks,
             ),
             Err(OracleResponseCode::Error)
         );

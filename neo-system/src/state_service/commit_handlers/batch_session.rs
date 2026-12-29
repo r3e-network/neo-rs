@@ -185,7 +185,7 @@ impl StateServiceCommitHandlers {
             } else {
                 self.recoverable_local_root_index().ok().flatten()
             };
-            if effective.is_some_and(|idx| idx.saturating_add(1) != first_height) {
+            if effective != Some(first_height - 1) {
                 return None;
             }
         }
