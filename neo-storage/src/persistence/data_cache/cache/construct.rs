@@ -161,6 +161,15 @@ impl PersistenceDataCache {
         }
     }
 
+    /// Ensures the backing snapshot holds a reusable read transaction before a
+    /// sequence of reads.
+    pub fn try_prepare_read(&self) -> crate::StorageResult<()> {
+        if let Some(StoreBacking::Snapshot(snapshot)) = &self.backing {
+            snapshot.try_prepare_read()?;
+        }
+        Ok(())
+    }
+
     /// Creates an independent read-only root for work that can outlive this cache.
     /// Only a clean pinned snapshot without overlays, hooks or read observers
     /// can be detached. The returned cache shares the snapshot's original pin.

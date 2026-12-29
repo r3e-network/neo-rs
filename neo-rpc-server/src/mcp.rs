@@ -350,30 +350,35 @@ pub fn mcp_tool_catalog() -> Value {
     ])
 }
 
-pub(crate) fn parse_account_hash(
+fn parse_account_hash_with_format(
     raw: &str,
     address_version: u8,
-) -> Result<neo_primitives::UInt160, String> {
+) -> Result<(neo_primitives::UInt160, &'static str), String> {
     use std::str::FromStr;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("value must not be empty".to_string());
     }
-    if let Ok(bytes) = neo_cryptography::Base58::decode_check(trimmed)
+    if (25..=35).contains(&trimmed.len())
+        && trimmed.is_ascii()
+        && let Ok(bytes) = neo_cryptography::Base58::decode_check(trimmed)
         && bytes.len() == 21
         && bytes[0] == address_version
     {
         neo_primitives::UInt160::from_bytes(&bytes[1..])
+            .map(|h| (h, "base58_address"))
             .map_err(|e| format!("invalid script hash bytes: {e}"))
     } else if (trimmed.starts_with("0x") || trimmed.starts_with("0X"))
         || (trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         neo_primitives::UInt160::from_str(trimmed)
+            .map(|h| (h, "hex_script_hash"))
             .map_err(|e| format!("invalid hex script hash: {e}"))
     } else if let Ok(bytes) = neo_cryptography::Base64::decode(trimmed)
         && bytes.len() == 20
     {
         neo_primitives::UInt160::from_bytes(&bytes)
+            .map(|h| (h, "base64_le"))
             .map_err(|e| format!("invalid base64 script hash: {e}"))
     } else {
         Err(
@@ -383,20 +388,16 @@ pub(crate) fn parse_account_hash(
     }
 }
 
+pub(crate) fn parse_account_hash(
+    raw: &str,
+    address_version: u8,
+) -> Result<neo_primitives::UInt160, String> {
+    parse_account_hash_with_format(raw, address_version).map(|(hash, _)| hash)
+}
+
 fn decode_address_or_hash(raw: &str, address_version: u8) -> Result<Value, String> {
     let trimmed = raw.trim();
-    let hash = parse_account_hash(trimmed, address_version)?;
-    let detected_format = if neo_cryptography::Base58::decode_check(trimmed)
-        .is_ok_and(|b| b.len() == 21 && b[0] == address_version)
-    {
-        "base58_address"
-    } else if (trimmed.starts_with("0x") || trimmed.starts_with("0X"))
-        || (trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        "hex_script_hash"
-    } else {
-        "base64_le"
-    };
+    let (hash, detected_format) = parse_account_hash_with_format(trimmed, address_version)?;
     let mut addr_payload = [0u8; 21];
     addr_payload[0] = address_version;
     addr_payload[1..].copy_from_slice(hash.as_byte_slice());
@@ -2318,5 +2319,11 @@ mod tests {
                 .contains("</untrusted_onchain_data")
         );
         assert_eq!(out["extra"]["taint"], "untrusted_onchain_data");
+    }
+
+    #[test]
+    fn decode_address_rejects_oversized_input() {
+        let huge = "N".repeat(20_000);
+        assert!(decode_address_or_hash(&huge, 53).is_err());
     }
 }

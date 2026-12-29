@@ -16,8 +16,9 @@ pub const DEFAULT_WS_REPLAY_BUFFER_LEN: usize = 4_096;
 
 #[derive(Debug, Default)]
 struct ReplayRing {
+    next_seq: u64,
     current_height: Option<u32>,
-    entries: VecDeque<(Option<u32>, Arc<WsEvent>)>,
+    entries: VecDeque<(u64, Option<u32>, Arc<WsEvent>)>,
 }
 
 /// Event bridge that forwards chain events to WebSocket clients with bounded
@@ -26,7 +27,9 @@ struct ReplayRing {
 pub struct WsEventBridge {
     /// Sender for WebSocket events
     ws_sender: broadcast::Sender<WsEvent>,
-    /// Bounded ring buffer of recent events tagged with block height.
+    /// Sequenced sender aligned with `replay` so reconnect replay and live events share one order.
+    sequenced_sender: broadcast::Sender<(u64, Arc<WsEvent>)>,
+    /// Bounded ring buffer of recent events tagged with sequence number and block height.
     replay: RwLock<ReplayRing>,
     replay_cap: usize,
 }
@@ -45,27 +48,35 @@ impl WsEventBridge {
     #[must_use]
     pub fn with_replay_capacity(capacity: usize, replay_cap: usize) -> Self {
         let (ws_sender, _) = broadcast::channel(capacity);
+        let (sequenced_sender, _) = broadcast::channel(capacity);
         Self {
             ws_sender,
+            sequenced_sender,
             replay: RwLock::new(ReplayRing::default()),
             replay_cap,
         }
     }
 
-    fn record_event(&self, block_height: Option<u32>, event: &WsEvent) {
-        if self.replay_cap == 0 {
-            return;
-        }
+    fn publish_event(&self, block_height: Option<u32>, event: WsEvent, label: &str) {
         let shared = Arc::new(event.clone());
         let mut ring = self.replay.write();
+        ring.next_seq = ring.next_seq.wrapping_add(1);
+        let seq = ring.next_seq;
         if let Some(h) = block_height {
             ring.current_height = Some(ring.current_height.map_or(h, |cur| cur.max(h)));
         }
-        let tagged_height = block_height.or(ring.current_height);
-        if ring.entries.len() >= self.replay_cap {
-            let _ = ring.entries.pop_front();
+        if self.replay_cap > 0 {
+            let tagged_height = block_height.or(ring.current_height);
+            if ring.entries.len() >= self.replay_cap {
+                let _ = ring.entries.pop_front();
+            }
+            ring.entries
+                .push_back((seq, tagged_height, Arc::clone(&shared)));
         }
-        ring.entries.push_back((tagged_height, shared));
+        let _ = self.sequenced_sender.send((seq, shared));
+        if let Err(e) = self.ws_sender.send(event) {
+            debug!("No WebSocket subscribers for {label}: {e}");
+        }
     }
 
     /// Returns buffered events recorded at or after `from_block` in emission order.
@@ -108,17 +119,34 @@ impl WsEventBridge {
         &self,
         from_block: u32,
         max_events: usize,
-        mut predicate: F,
+        predicate: F,
     ) -> Vec<Arc<WsEvent>>
     where
         F: FnMut(&WsEvent) -> bool,
     {
-        if max_events == 0 {
-            return Vec::new();
-        }
+        self.events_since_block_filtered_arc_with_watermark(from_block, max_events, predicate)
+            .0
+    }
+
+    /// Returns `(events, watermark_seq)` captured atomically under the replay lock
+    /// so live sequenced receivers can suppress duplicates up to `watermark_seq`.
+    #[must_use]
+    pub fn events_since_block_filtered_arc_with_watermark<F>(
+        &self,
+        from_block: u32,
+        max_events: usize,
+        mut predicate: F,
+    ) -> (Vec<Arc<WsEvent>>, u64)
+    where
+        F: FnMut(&WsEvent) -> bool,
+    {
         let ring = self.replay.read();
+        let watermark = ring.next_seq;
+        if max_events == 0 {
+            return (Vec::new(), watermark);
+        }
         let mut matched: Vec<Arc<WsEvent>> = Vec::with_capacity(max_events.min(ring.entries.len()));
-        for (h, ev) in ring.entries.iter().rev() {
+        for (_, h, ev) in ring.entries.iter().rev() {
             if *h >= Some(from_block) && predicate(ev.as_ref()) {
                 matched.push(Arc::clone(ev));
                 if matched.len() >= max_events {
@@ -127,7 +155,7 @@ impl WsEventBridge {
             }
         }
         matched.reverse();
-        matched
+        (matched, watermark)
     }
 
     /// Returns the number of events currently retained in the replay ring buffer.
@@ -139,13 +167,21 @@ impl WsEventBridge {
     /// Returns `true` when at least one subscriber is connected or replay buffering is active.
     #[must_use]
     pub fn has_listeners(&self) -> bool {
-        self.ws_sender.receiver_count() > 0 || self.replay_cap > 0
+        self.ws_sender.receiver_count() > 0
+            || self.sequenced_sender.receiver_count() > 0
+            || self.replay_cap > 0
     }
 
     /// Get a receiver for WebSocket events
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<WsEvent> {
         self.ws_sender.subscribe()
+    }
+
+    /// Get a sequenced receiver aligned with the replay ring watermark.
+    #[must_use]
+    pub fn subscribe_sequenced(&self) -> broadcast::Receiver<(u64, Arc<WsEvent>)> {
+        self.sequenced_sender.subscribe()
     }
 
     /// Get the sender for direct event publishing
@@ -156,29 +192,25 @@ impl WsEventBridge {
 
     /// Publish a block added event
     pub fn notify_block_added(&self, hash: &UInt256, height: u32) {
-        let event = WsEvent::block_added(hash, height);
-        self.record_event(Some(height), &event);
-        if let Err(e) = self.ws_sender.send(event) {
-            debug!("No WebSocket subscribers for block event: {e}");
-        }
+        self.publish_event(
+            Some(height),
+            WsEvent::block_added(hash, height),
+            "block event",
+        );
     }
 
     /// Publish a transaction added event
     pub fn notify_transaction_added(&self, hash: &UInt256) {
-        let event = WsEvent::transaction_added(hash);
-        self.record_event(None, &event);
-        if let Err(e) = self.ws_sender.send(event) {
-            debug!("No WebSocket subscribers for tx event: {e}");
-        }
+        self.publish_event(None, WsEvent::transaction_added(hash), "tx event");
     }
 
     /// Publish a transaction removed event
     pub fn notify_transaction_removed(&self, hashes: &[UInt256], reason: &str) {
-        let event = WsEvent::transaction_removed(hashes, reason);
-        self.record_event(None, &event);
-        if let Err(e) = self.ws_sender.send(event) {
-            debug!("No WebSocket subscribers for tx removal event: {e}");
-        }
+        self.publish_event(
+            None,
+            WsEvent::transaction_removed(hashes, reason),
+            "tx removal event",
+        );
     }
 
     /// Publish a contract notification event tagged with the current replay height.
@@ -188,11 +220,11 @@ impl WsEventBridge {
         event_name: &str,
         state: serde_json::Value,
     ) {
-        let event = WsEvent::notification(contract, event_name, state);
-        self.record_event(None, &event);
-        if let Err(e) = self.ws_sender.send(event) {
-            debug!("No WebSocket subscribers for notification event: {e}");
-        }
+        self.publish_event(
+            None,
+            WsEvent::notification(contract, event_name, state),
+            "notification event",
+        );
     }
 
     /// Publish a contract notification event explicitly tagged with `block_height`
@@ -204,11 +236,11 @@ impl WsEventBridge {
         event_name: &str,
         state: serde_json::Value,
     ) {
-        let event = WsEvent::notification(contract, event_name, state);
-        self.record_event(Some(block_height), &event);
-        if let Err(e) = self.ws_sender.send(event) {
-            debug!("No WebSocket subscribers for notification event: {e}");
-        }
+        self.publish_event(
+            Some(block_height),
+            WsEvent::notification(contract, event_name, state),
+            "notification event",
+        );
     }
 
     /// Publish a commit-correlated contract notification event carrying `tx_hash`,
@@ -225,25 +257,25 @@ impl WsEventBridge {
         event_name: &str,
         state: serde_json::Value,
     ) {
-        let event = WsEvent::notification_detailed(
-            contract,
-            event_name,
-            state,
-            tx_hash,
-            block_hash,
+        self.publish_event(
             Some(block_height),
-            notification_index,
+            WsEvent::notification_detailed(
+                contract,
+                event_name,
+                state,
+                tx_hash,
+                block_hash,
+                Some(block_height),
+                notification_index,
+            ),
+            "notification event",
         );
-        self.record_event(Some(block_height), &event);
-        if let Err(e) = self.ws_sender.send(event) {
-            debug!("No WebSocket subscribers for notification event: {e}");
-        }
     }
 
     /// Get the number of active WebSocket receivers
     #[must_use]
     pub fn receiver_count(&self) -> usize {
-        self.ws_sender.receiver_count()
+        self.ws_sender.receiver_count() + self.sequenced_sender.receiver_count()
     }
 }
 
@@ -326,5 +358,32 @@ mod tests {
         assert_eq!(shared.len(), 3);
         assert!(Arc::ptr_eq(&shared[0], &shared_again[0]));
         assert!(bridge.events_since_block(99).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_bridge_sequenced_watermark_deduplicates() {
+        let bridge = WsEventBridge::with_replay_capacity(16, 8);
+        let mut rx = bridge.subscribe_sequenced();
+        bridge.notify_block_added(&UInt256::from([1u8; 32]), 10);
+        bridge.notify_block_added(&UInt256::from([2u8; 32]), 11);
+
+        let (replayed, watermark) =
+            bridge.events_since_block_filtered_arc_with_watermark(10, 10, |_| true);
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(watermark, 2);
+
+        bridge.notify_block_added(&UInt256::from([3u8; 32]), 12);
+
+        let mut live = Vec::new();
+        while let Ok((seq, ev)) = rx.try_recv() {
+            if seq > watermark {
+                live.push(ev);
+            }
+        }
+        assert_eq!(live.len(), 1);
+        assert!(matches!(
+            live[0].as_ref(),
+            WsEvent::BlockAdded { height: 12, .. }
+        ));
     }
 }

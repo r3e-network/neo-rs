@@ -1136,7 +1136,7 @@ pub(super) async fn handle_get_request(
                 }
             }
             Some(_) | None => {
-                rejected_request_raw(&filters, Some(client_ip), RpcError::invalid_request())
+                rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
             }
         };
         (response, unauthorized)
@@ -1602,10 +1602,15 @@ pub(super) fn query_to_request_value(raw_query: &str) -> Option<Value> {
     let method = query.method?;
     let id = query.id?;
     let params_raw = query.params?;
+    if id.is_empty() || method.is_empty() || params_raw.is_empty() {
+        return None;
+    }
     let params_value = parse_query_params(&params_raw)?;
 
     let mut obj = Map::new();
-    if let Some(jsonrpc) = query.jsonrpc {
+    if let Some(jsonrpc) = query.jsonrpc
+        && !jsonrpc.is_empty()
+    {
         obj.insert("jsonrpc".to_string(), Value::String(jsonrpc));
     }
     obj.insert("id".to_string(), Value::String(id));
@@ -1615,12 +1620,10 @@ pub(super) fn query_to_request_value(raw_query: &str) -> Option<Value> {
 }
 
 fn parse_query_params(input: &str) -> Option<Value> {
-    let decoded = Base64::try_decode(input)
+    Base64::try_decode(input)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .or_else(|| serde_json::from_str::<Value>(input).ok())?;
-
-    matches!(decoded, Value::Array(_)).then_some(decoded)
+        .or_else(|| serde_json::from_str::<Value>(input).ok())
 }
 
 fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
@@ -1653,5 +1656,29 @@ mod heavy_method_tests {
                 "{method} must trigger body_contains_heavy_method_hint"
             );
         }
+    }
+
+    #[test]
+    fn get_query_empty_and_non_array_params() {
+        assert!(
+            query_to_request_value("jsonrpc=2.0&id=&method=getblockcount&params=%5B%5D").is_none()
+        );
+        assert!(query_to_request_value("jsonrpc=2.0&id=1&method=&params=%5B%5D").is_none());
+        assert!(query_to_request_value("jsonrpc=2.0&id=1&method=getblockcount&params=").is_none());
+        assert!(query_to_request_value("jsonrpc=2.0&id=1&method=getblockcount").is_none());
+        assert!(
+            query_to_request_value("jsonrpc=2.0&id=1&method=getblockcount&params=notjson")
+                .is_none()
+        );
+
+        let non_array =
+            query_to_request_value("jsonrpc=2.0&id=7&method=getblockcount&params=123").unwrap();
+        assert_eq!(non_array["id"], "7");
+        assert_eq!(non_array["params"], serde_json::json!(123));
+
+        let valid =
+            query_to_request_value("jsonrpc=&id=7&method=getblockcount&params=W10=").unwrap();
+        assert!(valid.get("jsonrpc").is_none());
+        assert_eq!(valid["params"], serde_json::json!([]));
     }
 }

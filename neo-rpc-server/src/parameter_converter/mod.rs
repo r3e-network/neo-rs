@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::model::{Address, BlockHashOrIndex, ContractNameOrHashOrId, SignersAndWitnesses};
 use super::rpc_error::RpcError;
-use super::rpc_helpers::{decode_trimmed_base64_text, invalid_params};
+use super::rpc_helpers::{decode_trimmed_base64_text, invalid_params, invalid_read_text};
 
 mod signers;
 #[cfg(test)]
@@ -234,11 +234,11 @@ fn number_or_text<T>(
 pub(super) fn parse_address(text: &str, address_version: u8) -> Result<Address, RpcError> {
     UInt160::parse_hash_or_address(text, address_version)
         .map(|hash| Address::new(hash, address_version))
-        .ok_or_else(|| invalid_params(format!("Invalid address: {text}")))
+        .ok_or_else(|| invalid_read_text("Invalid address", text))
 }
 
 pub(super) fn parse_uint160(text: &str) -> Result<UInt160, RpcError> {
-    UInt160::parse(text).map_err(|_| invalid_params(format!("Invalid UInt160 value: {text}")))
+    UInt160::parse(text).map_err(|_| invalid_read_text("Invalid UInt160 value", text))
 }
 
 #[inline]

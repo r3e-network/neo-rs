@@ -139,7 +139,7 @@ async fn malformed_get_is_parsed_only_for_authenticated_requests() {
     assert_eq!(answer.status, StatusCode::OK);
     assert_eq!(
         answer.error_code(),
-        Some(RpcError::invalid_request().code() as i64)
+        Some(RpcError::bad_request().code() as i64)
     );
     assert_eq!(harness.handler_calls(), 0);
 

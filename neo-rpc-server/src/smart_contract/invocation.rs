@@ -610,11 +610,9 @@ fn render_session_result(
 
     if session_enabled && session.has_iterators() {
         session.clear_diagnostic();
-        // The synchronous simulation is complete. Do not hold an MDBX reader
-        // slot for an idle cursor. Replay sessions use a live cache with no pin.
-        if server.system().store().is_memory_mapped() {
-            session.release_stale_read_pin(std::time::Duration::ZERO);
-        }
+        // Retain the execution snapshot pin across immediate `traverseiterator`
+        // calls for consistent pagination; `purge_expired_sessions` releases
+        // pins older than `MAX_SNAPSHOT_READ_PIN_AGE`.
         let session_id = server.store_session(session)?;
         result.insert("session".to_string(), Value::String(session_id.to_string()));
     }

@@ -210,11 +210,11 @@ impl RpcServerWallet {
         let asset = UInt160::from_str(asset_str)
             .map_err(|err| invalid_params(format!("invalid asset {asset_str}: {err}")))?;
         let descriptor = descriptor_cache(&asset).map_err(invalid_params)?;
-        let value_str = obj
+        let raw_value = obj
             .get("value")
-            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_null())
             .ok_or_else(|| invalid_params(format!("no 'value' parameter at 'to[{index}]'.")))?;
-        let amount_int = parse_strict_bigint(value_str)
+        let amount_int = parse_send_many_amount(raw_value)
             .ok_or_else(|| invalid_params(format!("Invalid 'to' parameter at {index}.")))?;
         let value = BigDecimal::new(amount_int, descriptor.decimals);
         if value.sign() <= 0 {
@@ -323,6 +323,24 @@ impl RpcServerWallet {
     }
 }
 
+fn parse_send_many_amount(value: &Value) -> Option<BigInt> {
+    match value {
+        Value::String(s) => parse_strict_bigint(s),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(BigInt::from(i))
+            } else if let Some(u) = n.as_u64() {
+                Some(BigInt::from(u))
+            } else {
+                let f = n.as_f64()?;
+                (f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0)
+                    .then(|| parse_strict_bigint(&format!("{f:.0}")))?
+            }
+        }
+        _ => None,
+    }
+}
+
 fn parse_strict_bigint(text: &str) -> Option<BigInt> {
     let trimmed = text.trim();
     let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
@@ -330,4 +348,23 @@ fn parse_strict_bigint(text: &str) -> Option<BigInt> {
         return None;
     }
     BigInt::from_str(trimmed).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_many_amount_accepts_strings_and_integers() {
+        assert_eq!(
+            parse_send_many_amount(&json!("100")),
+            Some(BigInt::from(100))
+        );
+        assert_eq!(parse_send_many_amount(&json!(100)), Some(BigInt::from(100)));
+        assert_eq!(parse_send_many_amount(&json!(-5)), Some(BigInt::from(-5)));
+        assert_eq!(parse_send_many_amount(&json!(1.0)), Some(BigInt::from(1)));
+        assert_eq!(parse_send_many_amount(&json!(1.5)), None);
+        assert_eq!(parse_send_many_amount(&json!(true)), None);
+        assert_eq!(parse_send_many_amount(&json!(null)), None);
+    }
 }

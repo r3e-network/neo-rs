@@ -127,17 +127,67 @@ pub async fn ws_handler_with_replay(
     .await;
 }
 
+enum WsEventStream {
+    Plain(broadcast::Receiver<WsEvent>),
+    Sequenced(broadcast::Receiver<(u64, Arc<WsEvent>)>),
+}
+
+impl WsEventStream {
+    async fn recv(&mut self) -> Result<(Option<u64>, Arc<WsEvent>), broadcast::error::RecvError> {
+        match self {
+            Self::Plain(rx) => rx.recv().await.map(|ev| (None, Arc::new(ev))),
+            Self::Sequenced(rx) => rx.recv().await.map(|(seq, ev)| (Some(seq), ev)),
+        }
+    }
+}
+
+/// Handle a WebSocket connection with optional `from_block` reconnect replay
+/// backed by a sequenced receiver aligned with [`super::bridge::WsEventBridge`].
+pub async fn ws_handler_sequenced(
+    ws: WebSocket,
+    event_rx: broadcast::Receiver<(u64, Arc<WsEvent>)>,
+    subscription_mgr: Arc<SubscriptionManager>,
+    replay_bridge: Arc<super::bridge::WsEventBridge>,
+) {
+    ws_handler_inner(
+        ws,
+        WsEventStream::Sequenced(event_rx),
+        subscription_mgr,
+        Some(replay_bridge),
+        WS_WRITE_TIMEOUT,
+    )
+    .await;
+}
+
 /// Handle a WebSocket connection with optional `from_block` reconnect replay
 /// and an explicit per-frame write timeout to evict slow consumers.
 pub async fn ws_handler_with_replay_timeout(
     ws: WebSocket,
-    mut event_rx: broadcast::Receiver<WsEvent>,
+    event_rx: broadcast::Receiver<WsEvent>,
+    subscription_mgr: Arc<SubscriptionManager>,
+    replay_bridge: Option<Arc<super::bridge::WsEventBridge>>,
+    write_timeout: std::time::Duration,
+) {
+    ws_handler_inner(
+        ws,
+        WsEventStream::Plain(event_rx),
+        subscription_mgr,
+        replay_bridge,
+        write_timeout,
+    )
+    .await;
+}
+
+async fn ws_handler_inner(
+    ws: WebSocket,
+    mut event_rx: WsEventStream,
     subscription_mgr: Arc<SubscriptionManager>,
     replay_bridge: Option<Arc<super::bridge::WsEventBridge>>,
     write_timeout: std::time::Duration,
 ) {
     let (mut tx, mut rx) = ws.split();
     let mut subscription: Option<ConnectionSubscription> = None;
+    let mut min_live_seq: u64 = 0;
     let mut ping_interval = tokio::time::interval_at(
         tokio::time::Instant::now() + WS_PING_INTERVAL,
         WS_PING_INTERVAL,
@@ -237,11 +287,14 @@ pub async fn ws_handler_with_replay_timeout(
                                     replay_bridge.as_ref(),
                                     subscription.as_ref(),
                                 ) {
-                                    for ws_event in bridge.events_since_block_filtered_arc(
-                                        from_block,
-                                        MAX_WS_REPLAY_EVENTS,
-                                        |ev| sub.is_subscribed(ev.event_type()),
-                                    ) {
+                                    let (events, watermark) = bridge
+                                        .events_since_block_filtered_arc_with_watermark(
+                                            from_block,
+                                            MAX_WS_REPLAY_EVENTS,
+                                            |ev| sub.is_subscribed(ev.event_type()),
+                                        );
+                                    min_live_seq = min_live_seq.max(watermark);
+                                    for ws_event in events {
                                         if tokio::time::Instant::now() >= session_deadline {
                                             break 'session;
                                         }
@@ -316,10 +369,15 @@ pub async fn ws_handler_with_replay_timeout(
             // Forward matching blockchain events
             event = event_rx.recv() => {
                 match event {
-                    Ok(ws_event) => {
+                    Ok((seq, ws_event)) => {
+                        if let Some(seq) = seq
+                            && seq <= min_live_seq
+                        {
+                            continue;
+                        }
                         if let Some(subscription) = &subscription
                             && subscription.is_subscribed(ws_event.event_type()) {
-                                let notification = WsNotification::from_event(&ws_event);
+                                let notification = WsNotification::from_event(ws_event.as_ref());
                                 if !send_ws_with_timeout(
                                     &mut tx,
                                     Message::Text(notification.to_json().into()),

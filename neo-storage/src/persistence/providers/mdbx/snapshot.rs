@@ -800,6 +800,21 @@ impl StoreSnapshot for MdbxSnapshot {
         MdbxSnapshot::release_read_pin_if_older_than(self, max_age)
     }
 
+    fn try_prepare_read(&self) -> StorageResult<()> {
+        let mut guard = self.tx.lock();
+        if guard.is_some() {
+            return Ok(());
+        }
+        let fresh = MdbxStore::begin_ro_txn_resilient(&self.db)
+            .map_err(|err| StorageError::backend(format!("MDBX begin_ro_txn failed: {err}")))?;
+        // SAFETY: `self.db` outlives `self.tx` because `Drop` explicitly takes and drops
+        // the `Transaction` inside `self.tx` before `self.db` is dropped.
+        let tx_static: Transaction<'static, RO, MdbxMapMode> =
+            unsafe { std::mem::transmute(fresh) };
+        *guard = Some((tx_static, Instant::now()));
+        Ok(())
+    }
+
     fn seek_limited_bytes(
         &self,
         key_prefix: Option<&[u8]>,

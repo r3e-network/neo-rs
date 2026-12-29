@@ -441,6 +441,7 @@ impl Session {
         let Some(entry) = iterators.get_mut(iterator_id) else {
             return Err(crate::rpc_error::RpcError::unknown_iterator());
         };
+        self.snapshot.try_prepare_read().map_err(internal_error)?;
 
         let mut remaining = count;
         let mut values = Vec::new();

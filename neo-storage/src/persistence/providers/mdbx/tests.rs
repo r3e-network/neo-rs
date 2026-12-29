@@ -893,6 +893,9 @@ fn audit_regressions_short_keys_provider_dedup_snapshot_pin_and_rollover_rollbac
     assert!(snap.ro_txn_age().is_none());
     // Reads continue to succeed transparently via fresh RO txn after pin release.
     assert!(snap.with_raw_value(&[0x01, 0x02], <[u8]>::len).is_none());
+    // try_prepare_read re-establishes a reusable RO txn after pin release.
+    snap.try_prepare_read().expect("prepare read after release");
+    assert!(snap.ro_txn_age().is_some());
 }
 
 #[test]

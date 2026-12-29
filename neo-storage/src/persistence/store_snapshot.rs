@@ -238,6 +238,13 @@ pub trait StoreSnapshot:
         false
     }
 
+    /// Ensures the backing snapshot holds a reusable read transaction for the
+    /// upcoming read sequence, returning an error instead of panicking when
+    /// reader slots are exhausted after an earlier pin release.
+    fn try_prepare_read(&self) -> StorageResult<()> {
+        Ok(())
+    }
+
     /// Commits with synchronous durability and WAL enabled.
     ///
     /// Backends must override this method explicitly; falling back to a normal

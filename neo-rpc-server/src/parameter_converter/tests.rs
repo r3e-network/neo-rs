@@ -243,6 +243,14 @@ fn address_conversion_rejects_whitespace_wrapped_address() {
 }
 
 #[test]
+fn address_conversion_truncates_oversized_input() {
+    let huge = json!("N".repeat(20_000));
+    let err = ParameterConverter::convert::<Address>(&huge, &ctx()).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert!(err.data().unwrap_or("").len() < 128);
+}
+
+#[test]
 fn address_array_rejects_null_entry() {
     let token = json!([null]);
     let err = ParameterConverter::convert::<Vec<Address>>(&token, &ctx()).unwrap_err();

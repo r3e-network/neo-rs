@@ -116,6 +116,12 @@ impl StoreCache {
             .is_some_and(|snapshot| snapshot.release_read_pin_if_older_than(max_age))
     }
 
+    /// Ensures the backing snapshot has a reusable read transaction before a
+    /// sequence of reads (returning an error rather than panicking on saturation).
+    pub fn try_prepare_read(&self) -> crate::error::StorageResult<()> {
+        self.data_cache.try_prepare_read()
+    }
+
     /// Initializes a new instance of the StoreCache class with a snapshot.
     pub fn new_from_snapshot(snapshot: Arc<dyn StoreSnapshot>) -> Self {
         Self::new_from_snapshot_with_config(snapshot, DataCacheConfig::default())
