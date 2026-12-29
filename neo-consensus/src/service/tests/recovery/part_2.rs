@@ -1882,3 +1882,285 @@ async fn test_backpressure_prepare_response_recovers() {
         Ok(ConsensusEvent::BroadcastMessage(p)) if p.message_type == ConsensusMessageType::PrepareResponse
     ));
 }
+
+#[tokio::test]
+async fn test_pending_commit_sig_blocks_vc() {
+    use crate::{ConsensusError, ConsensusResult, ConsensusSignContext, ConsensusSigner};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    struct FlakyCommitSigner {
+        key: [u8; 32],
+        block_calls: AtomicUsize,
+        fail_env: AtomicBool,
+    }
+    impl ConsensusSigner for FlakyCommitSigner {
+        fn can_sign(&self, _hash: &neo_primitives::UInt160) -> bool {
+            true
+        }
+        fn sign(
+            &self,
+            data: &[u8],
+            _hash: &neo_primitives::UInt160,
+            ctx: &ConsensusSignContext,
+        ) -> ConsensusResult<Vec<u8>> {
+            if ctx.commit_block_hash {
+                self.block_calls.fetch_add(1, Ordering::SeqCst);
+            } else if ctx.message_type == ConsensusMessageType::Commit
+                && self.fail_env.load(Ordering::SeqCst)
+            {
+                return Err(ConsensusError::state_error("transient step2 error"));
+            }
+            let sig = neo_cryptography::Secp256r1Crypto::sign_prehash(
+                &neo_cryptography::Crypto::sha256(data),
+                &self.key,
+            )
+            .unwrap();
+            Ok(sig.to_vec())
+        }
+    }
+
+    let network = 0x4E454F;
+    let (validators, keys) = create_validators_with_keys(4);
+    let (tx, mut rx) = mpsc::channel(16);
+    let signer = Arc::new(FlakyCommitSigner {
+        key: keys[0],
+        block_calls: AtomicUsize::new(0),
+        fail_env: AtomicBool::new(true),
+    });
+    let mut service = ConsensusService::new(network, validators, Some(0), Vec::new(), tx);
+    service.set_signer(Some(signer.clone()));
+    service.start(4, 1_000, UInt256::zero(), 0).unwrap();
+
+    // PrepareRequest with empty txs from primary 0, then 2 PrepareResponses from 1 and 2.
+    let req = PrepareRequestMessage::new(
+        4,
+        0,
+        0,
+        service.context().version,
+        UInt256::zero(),
+        1_500,
+        7,
+        Vec::new(),
+    );
+    let mut req_payload = ConsensusPayload::new(
+        network,
+        4,
+        0,
+        0,
+        ConsensusMessageType::PrepareRequest,
+        req.serialize(),
+    );
+    sign_payload(&service, &mut req_payload, &keys[0]);
+    let prep_hash = service.dbft_payload_hash(&req_payload).unwrap();
+    service.context.prepare_request_received = true;
+    service.context.preparation_hash = Some(prep_hash);
+    service.context.proposed_block_hash = Some(compute_header_hash(
+        service.context.version,
+        UInt256::zero(),
+        compute_merkle_root(&[]),
+        1_500,
+        7,
+        4,
+        0,
+        service.context.next_consensus_address(),
+    ));
+    service.context.mark_transactions_available();
+    for idx in 1..=2u8 {
+        let resp = PrepareResponseMessage::new(4, 0, idx, prep_hash);
+        let mut resp_payload = ConsensusPayload::new(
+            network,
+            4,
+            idx,
+            0,
+            ConsensusMessageType::PrepareResponse,
+            resp.serialize(),
+        );
+        sign_payload(&service, &mut resp_payload, &keys[idx as usize]);
+        let res = service.process_message(resp_payload);
+        if idx == 2 {
+            assert!(res.is_err());
+        } else {
+            res.unwrap();
+        }
+    }
+    assert!(service.commit_pending);
+    assert!(service.context().pending_commit_block_sig.is_some());
+    assert_eq!(signer.block_calls.load(Ordering::SeqCst), 1);
+
+    // request_change_view and incoming ChangeView quorum must NOT advance view.
+    service
+        .request_change_view(ChangeViewReason::Timeout, 20_000)
+        .unwrap();
+    for idx in 1..=3u8 {
+        let cv = ChangeViewMessage::new(4, 0, idx, 20_000, ChangeViewReason::Timeout);
+        let mut cv_payload = ConsensusPayload::new(
+            network,
+            4,
+            idx,
+            0,
+            ConsensusMessageType::ChangeView,
+            cv.serialize(),
+        );
+        sign_payload(&service, &mut cv_payload, &keys[idx as usize]);
+        service.process_message(cv_payload).unwrap();
+    }
+    assert_eq!(service.context().view_number, 0);
+    // Timeout tick while signer still fails must stay in view 0 and keep sig.
+    assert!(service.on_timer_tick(25_000).is_err());
+    assert_eq!(service.context().view_number, 0);
+    assert!(service.context().pending_commit_block_sig.is_some());
+
+    // Once signer recovers, timer tick retries Commit reusing the cached sig.
+    signer.fail_env.store(false, Ordering::SeqCst);
+    service.on_timer_tick(26_000).unwrap();
+    assert_eq!(signer.block_calls.load(Ordering::SeqCst), 1);
+    assert!(!service.commit_pending);
+    assert!(service.context().pending_commit_block_sig.is_none());
+    assert!(service.context().has_sent_commit());
+    let mut saw_commit = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            ConsensusEvent::BroadcastMessage(p) if p.message_type == ConsensusMessageType::Commit
+        ) {
+            saw_commit = true;
+        }
+    }
+    assert!(saw_commit);
+}
+
+#[tokio::test]
+async fn test_recovery_skip_post_commit() {
+    use crate::messages::{
+        CommitPayloadCompact, PreparationPayloadCompact, PrepareRequestMessage,
+        PrepareResponseMessage, RecoveryMessage,
+    };
+    use crate::service::helpers::invocation_script_from_signature;
+
+    let network = 0x4E454F;
+    let (validators, keys) = create_validators_with_keys(4);
+    let (tx, mut rx) = mpsc::channel(16);
+    // Backup validator 3 at block 4, view 0 (primary is 0).
+    let mut service = ConsensusService::new(network, validators, Some(3), keys[3].to_vec(), tx);
+    service.start(4, 1_000, UInt256::zero(), 0).unwrap();
+    assert_eq!(service.context().primary_index(), 0);
+    // Pretend validator 3 already sent ChangeView(0 -> 1).
+    service
+        .context
+        .add_change_view(3, 1, ChangeViewReason::Timeout, 2_000)
+        .unwrap();
+
+    let req = PrepareRequestMessage::new(
+        4,
+        0,
+        0,
+        service.context().version,
+        UInt256::zero(),
+        1_500,
+        12,
+        Vec::new(),
+    );
+    let mut req_payload = ConsensusPayload::new(
+        network,
+        4,
+        0,
+        0,
+        ConsensusMessageType::PrepareRequest,
+        req.serialize(),
+    );
+    sign_payload(&service, &mut req_payload, &keys[0]);
+    let prep_hash = service.dbft_payload_hash(&req_payload).unwrap();
+    let block_hash = compute_header_hash(
+        service.context().version,
+        UInt256::zero(),
+        compute_merkle_root(&[]),
+        1_500,
+        12,
+        4,
+        0,
+        service.context().next_consensus_address(),
+    );
+
+    let mut prep_msgs = vec![PreparationPayloadCompact {
+        validator_index: 0,
+        invocation_script: invocation_script_from_signature(&req_payload.witness),
+    }];
+    for idx in 1..=2u8 {
+        let resp = PrepareResponseMessage::new(4, 0, idx, prep_hash);
+        let mut resp_payload = ConsensusPayload::new(
+            network,
+            4,
+            idx,
+            0,
+            ConsensusMessageType::PrepareResponse,
+            resp.serialize(),
+        );
+        sign_payload(&service, &mut resp_payload, &keys[idx as usize]);
+        prep_msgs.push(PreparationPayloadCompact {
+            validator_index: idx,
+            invocation_script: invocation_script_from_signature(&resp_payload.witness),
+        });
+    }
+
+    let mut commit_msgs = Vec::new();
+    for idx in 0..=2u8 {
+        let sig = sign_commit(network, &block_hash, &keys[idx as usize]);
+        let cm = CommitMessage::new(4, 0, idx, sig.clone());
+        let mut cm_payload = ConsensusPayload::new(
+            network,
+            4,
+            idx,
+            0,
+            ConsensusMessageType::Commit,
+            cm.serialize(),
+        );
+        sign_payload(&service, &mut cm_payload, &keys[idx as usize]);
+        commit_msgs.push(CommitPayloadCompact {
+            view_number: 0,
+            validator_index: idx,
+            signature: sig,
+            invocation_script: invocation_script_from_signature(&cm_payload.witness),
+        });
+    }
+
+    let mut rec = RecoveryMessage::new(4, 0, 0);
+    rec.prepare_request_message = Some(req);
+    rec.preparation_messages = prep_msgs;
+    rec.commit_messages = commit_msgs;
+    let mut rec_payload = ConsensusPayload::new(
+        network,
+        4,
+        0,
+        0,
+        ConsensusMessageType::RecoveryMessage,
+        rec.serialize(),
+    );
+    sign_payload(&service, &mut rec_payload, &keys[0]);
+    service.process_message(rec_payload).unwrap();
+
+    assert_eq!(
+        service.context().state,
+        crate::context::ConsensusState::Committed
+    );
+    assert!(!service.is_running());
+    assert!(!service.finalization_pending);
+    assert!(!service.context().commits.contains_key(&3));
+    let mut saw_committed = false;
+    let mut saw_own_commit = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            ConsensusEvent::BlockCommitted { block_index: 4, .. } => saw_committed = true,
+            ConsensusEvent::BroadcastMessage(p)
+                if p.message_type == ConsensusMessageType::Commit && p.validator_index == 3 =>
+            {
+                saw_own_commit = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_committed);
+    assert!(!saw_own_commit);
+}

@@ -124,15 +124,23 @@ impl ConsensusService {
     /// signing a zero/default hash. Sticky across all views for a height so
     /// this validator never signs a second block at the same height.
     pub(in crate::service) fn try_broadcast_own_commit(&mut self) -> ConsensusResult<()> {
+        if !self.running || self.context.state == crate::context::ConsensusState::Committed {
+            self.commit_pending = false;
+            return Ok(());
+        }
+
         let Some(my_index) = self.context.my_index else {
+            self.commit_pending = false;
             return Ok(());
         };
 
         if self.context.has_sent_commit() {
+            self.commit_pending = false;
             return Ok(());
         }
 
         if !self.context.can_sign_commit() {
+            self.commit_pending = false;
             warn!(
                 block_index = self.context.block_index,
                 responses = self.context.prepare_responses.len(),
@@ -152,6 +160,7 @@ impl ConsensusService {
             "Sending Commit for verified proposal"
         );
 
+        self.commit_pending = true;
         let signature =
             if let Some((signed_hash, ref cached_sig)) = self.context.pending_commit_block_sig {
                 if signed_hash != block_hash {
@@ -187,6 +196,7 @@ impl ConsensusService {
                 .insert(my_index, commit_invocation);
         }
         self.context.seal_commit_persistence_permit()?;
+        self.commit_pending = false;
         let broadcast_result = self.broadcast(payload);
         self.context
             .change_timer(self.now_ms(), self.context.effective_block_time());

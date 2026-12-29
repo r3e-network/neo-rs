@@ -101,7 +101,8 @@ impl ConsensusService {
         );
 
         let message_view = payload.view_number;
-        let commit_sent = self.context.has_sent_commit();
+        let commit_sent =
+            self.context.has_sent_commit() || self.context.pending_commit_block_sig.is_some();
 
         if message_view > self.context.view_number {
             if commit_sent {
@@ -262,7 +263,8 @@ impl ConsensusService {
             }
         };
 
-        let commit_sent = self.context.has_sent_commit();
+        let commit_sent =
+            self.context.has_sent_commit() || self.context.pending_commit_block_sig.is_some();
         let can_replay_prepare = message_view == self.context.view_number
             && (!commit_sent
                 || (!self.context.prepare_request_received
@@ -318,7 +320,10 @@ impl ConsensusService {
         }
 
         // Check if we can now commit after applying recovery state
-        if self.context.has_enough_commits() && self.context.state != ConsensusState::Committed {
+        if !self.running || self.context.state == ConsensusState::Committed {
+            return Ok(());
+        }
+        if self.context.has_enough_commits() {
             info!(
                 block_index = self.context.block_index,
                 commits = self.context.commits.len(),
@@ -361,6 +366,9 @@ impl ConsensusService {
     }
 
     pub(in crate::service) fn reprocess_recovery_payload(&mut self, payload: ConsensusPayload) {
+        if !self.running || self.context.state == ConsensusState::Committed {
+            return;
+        }
         let now_ms = self.now_ms();
         let mut fp_buf = Vec::with_capacity(8 + payload.data.len() + payload.witness.len());
         fp_buf.extend_from_slice(&payload.block_index.to_le_bytes());

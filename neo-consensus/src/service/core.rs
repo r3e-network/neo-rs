@@ -58,6 +58,9 @@ pub struct ConsensusService {
     /// delivery (e.g. signing or bounded channel backpressure), so timer ticks
     /// retry it before advancing the view.
     pub(super) prepare_response_pending: bool,
+    /// Set once this validator started signing/broadcasting its own `Commit`
+    /// and failed before sealing it, so timer ticks retry it before timeout.
+    pub(super) commit_pending: bool,
 }
 
 impl std::fmt::Debug for ConsensusService {
@@ -71,6 +74,7 @@ impl std::fmt::Debug for ConsensusService {
             .field("has_signer", &self.signer.is_some())
             .field("finalization_pending", &self.finalization_pending)
             .field("prepare_response_pending", &self.prepare_response_pending)
+            .field("commit_pending", &self.commit_pending)
             .finish_non_exhaustive()
     }
 }
@@ -114,6 +118,7 @@ impl ConsensusService {
             pending_commits: HashMap::new(),
             finalization_pending: false,
             prepare_response_pending: false,
+            commit_pending: false,
             clock: None,
             nonce_source: None,
         }

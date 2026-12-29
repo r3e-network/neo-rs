@@ -63,7 +63,7 @@ impl ConsensusService {
         // `rejected_tx_validators` without bound by sending ChangeViews that
         // never pass these checks (stale view, duplicate view, commit sent),
         // each carrying fresh hashes.
-        if self.context.has_sent_commit() {
+        if self.context.has_sent_commit() || self.context.pending_commit_block_sig.is_some() {
             return Ok(());
         }
 
@@ -134,7 +134,7 @@ impl ConsensusService {
         // (unlike `on_change_view` and the timer handler) would broadcast a
         // ChangeView and could adopt a later view, letting this node sign a
         // second block at the same height.
-        if self.context.has_sent_commit() {
+        if self.context.has_sent_commit() || self.context.pending_commit_block_sig.is_some() {
             warn!(
                 block_index = self.context.block_index,
                 view = self.context.view_number,
@@ -300,6 +300,7 @@ impl ConsensusService {
     pub(in crate::service) fn try_advance_ready_change_view(&mut self) -> ConsensusResult<bool> {
         if self.finalization_pending
             || self.context.has_sent_commit()
+            || self.context.pending_commit_block_sig.is_some()
             || self.context.view_number == u8::MAX
         {
             return Ok(false);
@@ -327,12 +328,12 @@ impl ConsensusService {
         // its publication is outstanding. Advancing the view would discard the
         // proposal the pending `BlockCommitted` refers to, so the finalization
         // is retried instead (see `check_commits` and the timer handler).
-        if self.finalization_pending {
+        if self.finalization_pending || self.context.pending_commit_block_sig.is_some() {
             warn!(
                 block_index = self.context.block_index,
                 old_view,
                 new_view,
-                "Ignoring view change: block finalization is pending publication"
+                "Ignoring view change: block finalization or commit signing is pending"
             );
             return Ok(());
         }
@@ -396,6 +397,7 @@ impl ConsensusService {
         }
         self.context.reset_for_new_view(new_view, timestamp);
         self.prepare_response_pending = false;
+        self.commit_pending = false;
         // Recovery replay uses the C# recovery-primary branch: the new primary
         // gets the full backoff interval instead of the initial proposal delay.
         if self.is_recovering && self.context.is_primary() {

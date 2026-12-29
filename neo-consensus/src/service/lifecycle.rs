@@ -97,6 +97,7 @@ impl ConsensusService {
         self.pending_commits.clear();
         self.finalization_pending = false;
         self.prepare_response_pending = false;
+        self.commit_pending = false;
         self.context.prev_hash = prev_hash;
         self.context.prev_timestamp = persisted_timestamp.unwrap_or_default();
         self.context.version = version;
@@ -347,6 +348,23 @@ impl ConsensusService {
             }
         }
 
+        if self.commit_pending || self.context.pending_commit_block_sig.is_some() {
+            if self.context.state == crate::context::ConsensusState::Committed
+                || self.context.has_sent_commit()
+                || (self.context.pending_commit_block_sig.is_none()
+                    && (self.context.not_accepting_payloads_due_to_view_changing()
+                        || !self.context.has_enough_prepare_responses()
+                        || !self.context.can_sign_commit()))
+            {
+                self.commit_pending = false;
+            } else {
+                self.try_broadcast_own_commit()?;
+                if !self.running {
+                    return Ok(());
+                }
+            }
+        }
+
         if self.context.is_timed_out(timestamp) {
             if self.primary_proposal_pending() {
                 self.initiate_proposal(timestamp)?;
@@ -356,7 +374,8 @@ impl ConsensusService {
                 return Ok(());
             }
 
-            let commit_sent = self.context.has_sent_commit();
+            let commit_sent =
+                self.context.has_sent_commit() || self.context.pending_commit_block_sig.is_some();
             if commit_sent {
                 // C# resends a RecoveryMessage after CommitSent instead of
                 // initiating another view change, then gives the network 2T.
