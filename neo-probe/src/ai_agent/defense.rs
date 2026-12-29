@@ -6,6 +6,46 @@ use crate::ai_agent::perception::{AnomalyKind, NodeSliScore};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
+use std::str::FromStr;
+
+/// Canonicalizes a blacklist target specifier identically to `TxAnomalyFirewall::parse_spec`.
+pub(crate) fn canonicalize_blacklist_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("tx:") {
+        let hash = neo_primitives::UInt256::parse(rest.trim())
+            .map_err(|e| format!("invalid tx hash '{trimmed}': {e}"))?;
+        return Ok(format!("tx:{hash}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("sender:") {
+        let sender = neo_primitives::UInt160::from_str(rest.trim())
+            .map_err(|e| format!("invalid sender hash '{trimmed}': {e}"))?;
+        return Ok(format!("sender:{sender}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("contract:") {
+        let contract = neo_primitives::UInt160::from_str(rest.trim())
+            .map_err(|e| format!("invalid contract hash '{trimmed}': {e}"))?;
+        return Ok(format!("contract:{contract}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("script:") {
+        let stripped = rest.trim();
+        let hex = stripped
+            .strip_prefix("0x")
+            .or_else(|| stripped.strip_prefix("0X"))
+            .unwrap_or(stripped);
+        let bytes = neo_cryptography::Hex::decode(hex)
+            .map_err(|e| format!("invalid script sha256 hex '{trimmed}': {e}"))?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| format!("script sha256 must be 32 bytes (64 hex chars): '{trimmed}'"))?;
+        return Ok(format!("script:{}", neo_cryptography::Hex::encode(arr)));
+    }
+    if let Ok(hash) = neo_primitives::UInt256::parse(trimmed) {
+        return Ok(format!("tx:{hash}"));
+    }
+    Err(format!(
+        "unrecognized blacklist target '{trimmed}'; expected tx:<u256>, sender:<u160>, script:<sha256>, or contract:<u160>"
+    ))
+}
 
 /// Provenance of an approved defensive action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +191,13 @@ impl DefenseLeaseManager {
         if inverse_action(action).is_none() {
             return Err(DefenseRejection::UnsupportedAction);
         }
+        let target_required = crate::ai_agent::durable_actions::OPERATIONAL_ACTION_CATALOG
+            .iter()
+            .find(|entry| entry.action == action)
+            .is_some_and(|entry| entry.target_required);
+        if !target_required && target.is_some() {
+            return Err(DefenseRejection::InvalidTarget);
+        }
 
         // Enforce rolling 60s global action rate budget.
         let window_start = now_unix_ms.saturating_sub(60_000);
@@ -189,6 +236,11 @@ impl DefenseLeaseManager {
                 }
             }
             Some(AiConstitution::normalize_ip(ip).to_string())
+        } else if action == OperationalAction::BlacklistTransaction {
+            let Some(raw) = target.as_deref() else {
+                return Err(DefenseRejection::InvalidTarget);
+            };
+            Some(canonicalize_blacklist_target(raw).map_err(|_| DefenseRejection::InvalidTarget)?)
         } else {
             target
         };
@@ -231,10 +283,17 @@ impl DefenseLeaseManager {
     }
 
     fn cooldown_key(action: OperationalAction, target: Option<&str>) -> String {
-        if let Some(raw) = target
-            && let Ok(ip) = raw.parse::<IpAddr>()
-        {
-            return format!("{action:?}:{}", AiConstitution::normalize_ip(ip));
+        if let Some(raw) = target {
+            if let Ok(ip) = raw.parse::<IpAddr>() {
+                return format!("{action:?}:{}", AiConstitution::normalize_ip(ip));
+            }
+            if matches!(
+                action,
+                OperationalAction::BlacklistTransaction | OperationalAction::UnblacklistTransaction
+            ) && let Ok(canon) = canonicalize_blacklist_target(raw)
+            {
+                return format!("{action:?}:{canon}");
+            }
         }
         format!("{action:?}:{}", target.unwrap_or("*"))
     }
@@ -407,5 +466,84 @@ mod tests {
         assert_eq!(rolled.len(), 1);
         assert_eq!(rolled[0].reason, RollbackReason::SliRegression);
         assert_eq!(rolled[0].rollback_action, OperationalAction::ReleasePeerIp);
+    }
+
+    #[test]
+    fn global_rejects_target_and_blacklist_canonicalizes_cooldown() {
+        let mut mgr = DefenseLeaseManager::new();
+        let sli = NodeSliScore::default();
+        assert_eq!(
+            mgr.try_grant(
+                OperationalAction::TightenRpcShield,
+                Some("unexpected".to_string()),
+                DecisionOrigin::DeterministicDetector,
+                AnomalyKind::RpcHeavySaturation,
+                vec![],
+                30_000,
+                1_000,
+                sli,
+                8,
+                &[],
+            ),
+            Err(DefenseRejection::InvalidTarget)
+        );
+
+        let u256 = "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let bare = "0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20";
+        assert_eq!(
+            canonicalize_blacklist_target(bare).unwrap(),
+            format!("tx:{u256}")
+        );
+        assert_eq!(
+            canonicalize_blacklist_target(&format!(" tx: {bare} ")).unwrap(),
+            format!("tx:{u256}")
+        );
+        let u160 = "0x0102030405060708090a0b0c0d0e0f1011121314";
+        assert_eq!(
+            canonicalize_blacklist_target("sender: 0X0102030405060708090A0B0C0D0E0F1011121314")
+                .unwrap(),
+            format!("sender:{u160}")
+        );
+        assert_eq!(
+            canonicalize_blacklist_target("contract: 0X0102030405060708090A0B0C0D0E0F1011121314")
+                .unwrap(),
+            format!("contract:{u160}")
+        );
+        let sha = "ab".repeat(32);
+        assert_eq!(
+            canonicalize_blacklist_target(&format!("script: 0X{}", sha.to_uppercase())).unwrap(),
+            format!("script:{sha}")
+        );
+
+        let lease = mgr
+            .try_grant(
+                OperationalAction::BlacklistTransaction,
+                Some(bare.to_string()),
+                DecisionOrigin::ExternalHermesMcp,
+                AnomalyKind::ToxicScriptBurst,
+                vec![],
+                30_000,
+                1_000,
+                sli,
+                8,
+                &[],
+            )
+            .expect("first blacklist lease");
+        assert_eq!(lease.target.as_deref(), Some(format!("tx:{u256}").as_str()));
+        assert_eq!(
+            mgr.try_grant(
+                OperationalAction::BlacklistTransaction,
+                Some(format!("tx:{u256}")),
+                DecisionOrigin::ExternalHermesMcp,
+                AnomalyKind::ToxicScriptBurst,
+                vec![],
+                30_000,
+                2_000,
+                sli,
+                8,
+                &[],
+            ),
+            Err(DefenseRejection::TargetOnCooldown)
+        );
     }
 }

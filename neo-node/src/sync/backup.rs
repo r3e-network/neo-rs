@@ -583,15 +583,22 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "backup manifest lists no stores".to_string())?;
     let mut stores = std::collections::HashSet::new();
+    let mut discovered = std::collections::BTreeSet::new();
     for name in stores_raw.split(',') {
         validate_store_name(name)?;
         if !stores.insert(name) {
             return Err(format!("duplicate store in backup manifest: '{name}'"));
         }
         let store_dir = backup_dir.join(name);
-        if !store_dir.is_dir() {
+        let meta = fs::symlink_metadata(&store_dir).map_err(|err| {
+            format!(
+                "backup store directory missing or unreadable {}: {err}",
+                store_dir.display()
+            )
+        })?;
+        if !meta.file_type().is_dir() {
             return Err(format!(
-                "backup store directory missing: {}",
+                "backup store entry is not a real directory: {}",
                 store_dir.display()
             ));
         }
@@ -608,6 +615,7 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
                 "backup manifest is missing required checksum entry '{required}'"
             ));
         }
+        collect_store_rel_paths(name, &store_dir, &store_dir, &mut discovered)?;
     }
 
     let mut verified = 0usize;
@@ -626,10 +634,17 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
         if !is_safe_rel {
             return Err(format!("unsafe path in backup checksum key '{key}'"));
         }
-        let file_path = backup_dir.join(rel);
-        if !file_path.is_file() {
+        if !discovered.remove(rel) {
             return Err(format!(
-                "backup file missing for checksum entry '{key}': {}",
+                "backup checksum entry '{key}' does not match any regular file in a declared store"
+            ));
+        }
+        let file_path = backup_dir.join(rel);
+        let file_meta = fs::symlink_metadata(&file_path)
+            .map_err(|err| format!("backup file unreadable for '{key}': {err}"))?;
+        if !file_meta.file_type().is_file() {
+            return Err(format!(
+                "backup file is not a regular file for checksum entry '{key}': {}",
                 file_path.display()
             ));
         }
@@ -642,7 +657,46 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
         }
         verified += 1;
     }
+    if let Some(extra) = discovered.into_iter().next() {
+        return Err(format!(
+            "backup contains unhashed file missing from manifest: '{extra}'"
+        ));
+    }
     Ok(verified)
+}
+
+fn collect_store_rel_paths(
+    store_name: &str,
+    root: &Path,
+    current: &Path,
+    out: &mut std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(current)
+        .map_err(|err| format!("failed to read directory {}: {err}", current.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("failed to enumerate {}: {err}", current.display()))?;
+        let path = entry.path();
+        let kind = fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?
+            .file_type();
+        if kind.is_dir() {
+            collect_store_rel_paths(store_name, root, &path, out)?;
+        } else if kind.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|err| format!("failed to relativize {}: {err}", path.display()))?;
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.insert(format!("{store_name}/{rel_posix}"));
+        } else {
+            return Err(format!("unsupported backup file type: {}", path.display()));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1436,5 +1490,28 @@ mod drill {
         let resolved_storage = restore::destination(&storage).expect("storage dst");
         let resolved_target = restore::destination(&nested).expect("nested dst");
         assert!(restore::overlaps(&resolved_target, &resolved_storage));
+    }
+
+    #[test]
+    fn verify_backup_rejects_extra_unhashed_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&store_dir).expect("store dir");
+        fs::write(store_dir.join("mdbx.dat"), b"data").expect("mdbx.dat");
+        let digest = sha256_file_hex(&store_dir.join("mdbx.dat")).expect("hash");
+        write_manifest(
+            &tmp.path().join(BACKUP_MANIFEST),
+            &[
+                ("format".to_string(), MANIFEST_FORMAT.to_string()),
+                ("stores".to_string(), "store".to_string()),
+                ("sha256.store/mdbx.dat".to_string(), digest),
+            ],
+        )
+        .expect("manifest");
+        assert_eq!(verify_backup(tmp.path()).expect("valid backup"), 1);
+
+        fs::write(store_dir.join("extra.bin"), b"rogue").expect("extra");
+        let err = verify_backup(tmp.path()).expect_err("extra file rejected");
+        assert!(err.contains("unhashed"), "{err}");
     }
 }

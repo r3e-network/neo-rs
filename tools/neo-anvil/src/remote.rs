@@ -193,6 +193,16 @@ impl RemoteForkSource {
         redact_url(&self.rpc_url)
     }
 
+    pub(super) fn remote_hydrated_native_ids(&self) -> Vec<i32> {
+        self.state
+            .lock()
+            .contract_ids
+            .keys()
+            .copied()
+            .filter(|&id| id < 0)
+            .collect()
+    }
+
     pub(super) fn contract_id_for_hash(&self, contract_hash: &str) -> Option<i32> {
         self.state
             .lock()
@@ -323,10 +333,10 @@ impl RemoteForkSource {
         &self,
         contract_hash_hex: &str,
     ) -> Result<Option<(i32, Vec<u8>)>> {
+        use std::str::FromStr;
+        let requested_hash = UInt160::from_str(contract_hash_hex)
+            .map_err(|e| anyhow::anyhow!("invalid contract hash '{contract_hash_hex}': {e}"))?;
         if let Some(root_hash) = self.ensure_pinned_state_root()? {
-            use std::str::FromStr;
-            let requested_hash = UInt160::from_str(contract_hash_hex)
-                .map_err(|e| anyhow::anyhow!("invalid contract hash '{contract_hash_hex}': {e}"))?;
             let cm_hash =
                 neo_execution::native::contract_management::ContractManagement::contract_hash()
                     .to_string();
@@ -359,6 +369,12 @@ impl RemoteForkSource {
                     contract.hash
                 );
             }
+            if contract.id <= 0 {
+                bail!(
+                    "pinned getstate contract {requested_hash} returned non-positive id {}",
+                    contract.id
+                );
+            }
             let encoded = contract
                 .serialize_binary_stack_value(&neo_vm::ExecutionEngineLimits::default())
                 .map_err(|e| anyhow::anyhow!("failed serializing hydrated contract state: {e}"))?;
@@ -376,6 +392,18 @@ impl RemoteForkSource {
             return Ok(None);
         };
         let contract = parse_upstream_contract_state(result)?;
+        if contract.hash != requested_hash {
+            bail!(
+                "getcontractstate contract hash mismatch: expected {requested_hash}, got {}",
+                contract.hash
+            );
+        }
+        if contract.id <= 0 {
+            bail!(
+                "getcontractstate contract {requested_hash} returned non-positive id {}",
+                contract.id
+            );
+        }
         let encoded = contract
             .serialize_binary_stack_value(&neo_vm::ExecutionEngineLimits::default())
             .map_err(|e| anyhow::anyhow!("failed serializing hydrated contract state: {e}"))?;

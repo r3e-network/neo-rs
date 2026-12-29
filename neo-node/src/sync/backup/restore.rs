@@ -13,6 +13,71 @@ struct Target {
     /// Relative path in the restored tree -> independent snapshot directory.
     nested: BTreeMap<PathBuf, PathBuf>,
     leases: Vec<(OsString, JournalLease)>,
+    writer_locks: Vec<neo_primitives::durable_fs::ExclusiveFileLock>,
+}
+
+fn acquire_writer_lock(
+    dir: &Path,
+    label: &str,
+) -> Result<neo_primitives::durable_fs::ExclusiveFileLock, String> {
+    let lock = dir.join(crate::startup::STORE_WRITER_LOCK);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .map_err(|err| format!("cannot open {label} writer lock {}: {err}", lock.display()))?;
+    if !file
+        .metadata()
+        .map_err(|err| {
+            format!(
+                "cannot inspect {label} writer lock {}: {err}",
+                lock.display()
+            )
+        })?
+        .is_file()
+    {
+        return Err(format!("expected a regular {label} writer lock file"));
+    }
+    match neo_primitives::durable_fs::ExclusiveFileLock::try_acquire(file) {
+        Ok(guard) => Ok(guard),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "database '{label}' is already in use at {}. Stop its writer before restoring",
+            dir.display()
+        )),
+        Err(std::fs::TryLockError::Error(err)) => Err(format!(
+            "cannot lock {label} database at {}: {err}",
+            dir.display()
+        )),
+    }
+}
+
+fn acquire_target_writer_locks(
+    name: &str,
+    nested: &BTreeMap<PathBuf, PathBuf>,
+    writer_locks: &mut Vec<neo_primitives::durable_fs::ExclusiveFileLock>,
+    root: &Path,
+) -> Result<(), String> {
+    if occupied(root)? {
+        if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+            return Err(format!("not a real directory: {}", root.display()));
+        }
+        writer_locks.push(acquire_writer_lock(root, name)?);
+    }
+    for slot in nested.keys() {
+        let nested_dir = root.join(slot);
+        if occupied(&nested_dir)? {
+            if !fs::symlink_metadata(&nested_dir).is_ok_and(|m| m.is_dir()) {
+                return Err(format!(
+                    "nested target is not a real directory: {}",
+                    nested_dir.display()
+                ));
+            }
+            writer_locks.push(acquire_writer_lock(&nested_dir, name)?);
+        }
+    }
+    Ok(())
 }
 
 fn occupied(path: &Path) -> Result<bool, String> {
@@ -140,6 +205,7 @@ fn targets(source: &Path, to: Option<&Path>) -> Result<Vec<Target>, String> {
             dst,
             nested: BTreeMap::new(),
             leases: Vec::new(),
+            writer_locks: Vec::new(),
         });
     }
 
@@ -252,7 +318,12 @@ impl Staged {
 
     fn publish(&mut self) -> Result<(), String> {
         let Target {
-            dst, leases, name, ..
+            dst,
+            leases,
+            writer_locks,
+            nested,
+            name,
+            ..
         } = &mut self.target;
         let staged = self.scratch.path().join("store");
         if occupied(dst)? {
@@ -262,10 +333,13 @@ impl Staged {
                     self.old.display()
                 ));
             }
-            // Windows will not rename a directory containing an open lease.
-            // Reacquire the original journal immediately after its move.
+            // Windows will not rename a directory containing an open lease or writer lock.
+            // Reacquire both on the moved directory immediately after rename.
             #[cfg(windows)]
-            leases.clear();
+            {
+                leases.clear();
+                writer_locks.clear();
+            }
             fs::rename(&*dst, &self.old).map_err(|err| {
                 format!(
                     "failed to move {} to {}: {err}",
@@ -275,7 +349,10 @@ impl Staged {
             })?;
             self.moved = true;
             #[cfg(windows)]
-            check_signing_records(&self.old, StoreKind::Local, leases)?;
+            {
+                check_signing_records(&self.old, StoreKind::Local, leases)?;
+                acquire_target_writer_locks(name, nested, writer_locks, &self.old)?;
+            }
             merge_signing_records(&self.old, &staged, leases)?;
         }
         if occupied(dst)? {
@@ -312,6 +389,7 @@ impl Staged {
             })?;
         }
         self.target.leases.clear();
+        self.target.writer_locks.clear();
         if self.moved {
             if occupied(dst)? {
                 return Err(format!(
@@ -342,13 +420,21 @@ pub(crate) fn restore_backup(
     let source = fs::canonicalize(absolute_target(backup_dir)?)
         .map_err(|err| format!("cannot open backup {}: {err}", backup_dir.display()))?;
     let verified = verify_backup(&source)?;
-    let plan = targets(&source, to)?;
+    let mut plan = targets(&source, to)?;
     if dry_run {
         for target in &plan {
             info!(target: "neo", store=%target.name, from=%target.src.display(),to=%target.dst.display(),
                 nested=?target.nested,"restore dry-run plan");
         }
         return Ok(verified);
+    }
+    for target in &mut plan {
+        acquire_target_writer_locks(
+            &target.name,
+            &target.nested,
+            &mut target.writer_locks,
+            &target.dst,
+        )?;
     }
 
     let stamp = unix_secs();
@@ -403,6 +489,7 @@ mod tests {
             dst: dst.clone(),
             nested: BTreeMap::new(),
             leases: Vec::new(),
+            writer_locks: Vec::new(),
         };
         let mut stage = Staged::new(target, 7).unwrap();
         stage.publish().unwrap();
@@ -423,5 +510,35 @@ mod tests {
         assert!(err.contains("changed"), "{err}");
         assert_eq!(fs::read(dst.join("value")).unwrap(), b"unrelated");
         assert_eq!(fs::read(stage.old.join("value")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn restore_rejects_active_writer_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = tmp.path().join("backup");
+        let store_src = backup.join("store");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&store_src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(store_src.join("mdbx.dat"), b"db").unwrap();
+        let digest = sha256_file_hex(&store_src.join("mdbx.dat")).unwrap();
+        write_manifest(
+            &backup.join(BACKUP_MANIFEST),
+            &[
+                ("format".to_string(), MANIFEST_FORMAT.to_string()),
+                ("stores".to_string(), "store".to_string()),
+                (
+                    "store.store".to_string(),
+                    dst.to_string_lossy().into_owned(),
+                ),
+                ("sha256.store/mdbx.dat".to_string(), digest),
+            ],
+        )
+        .unwrap();
+        let held = acquire_writer_lock(&dst, "ledger").unwrap();
+        let err = restore_backup(&backup, None, false).unwrap_err();
+        assert!(err.contains("already in use"), "{err}");
+        drop(held);
+        assert_eq!(restore_backup(&backup, None, false).unwrap(), 1);
     }
 }

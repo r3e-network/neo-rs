@@ -293,6 +293,18 @@ impl Args {
                 );
             }
         }
+        let dup_conflicting = record
+            .get("duplicate_conflicting")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if dup_conflicting > 0 {
+            bail!(
+                "resume side-car {} recorded duplicate_conflicting={dup_conflicting}; \
+                 the interrupted sweep found conflicting reference heights and must be rerun \
+                 without --resume",
+                path.display()
+            );
+        }
         let compared = field_u64("compared")?;
         let matches = field_u64("matches")?;
         // An anomaly-free record has compared every height from `--start-height`

@@ -70,15 +70,20 @@ pub(super) fn handle_early_cli_checks(
 
     if cli.doctor {
         let backend = backend_name.unwrap_or("memory");
-        if cli.doctor_repair
-            && let Some(dir) = storage_path.map(std::path::Path::new)
-        {
-            let heal = crate::ops::doctor::run_startup_self_heal(dir, backend);
-            if !heal.repaired_files.is_empty() {
-                println!(
-                    "repaired torn JSONL tails: {}",
-                    heal.repaired_files.join(", ")
-                );
+        if cli.doctor_repair {
+            if read_only_storage {
+                anyhow::bail!("--doctor-repair cannot run with read-only storage");
+            }
+            if let Some(dir) = storage_path.map(std::path::Path::new) {
+                let writers = crate::startup::writers::StorageWriters::default();
+                writers.acquire(dir, "ledger")?;
+                let heal = crate::ops::doctor::run_startup_self_heal(dir, backend);
+                if !heal.repaired_files.is_empty() {
+                    println!(
+                        "repaired torn JSONL tails: {}",
+                        heal.repaired_files.join(", ")
+                    );
+                }
             }
         }
         let checks = crate::ops::doctor::run_local_diagnostics(

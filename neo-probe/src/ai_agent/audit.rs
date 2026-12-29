@@ -425,6 +425,13 @@ impl ChainedRecord for AuditEvent {
 
     fn carries_payload(&self) -> bool {
         self.kind != AuditEventKind::RotationCheckpoint
+            || self.observed_height != 0
+            || !self.evidence_refs.is_empty()
+            || !self.evidence_hashes.is_empty()
+            || self.action.is_some()
+            || self.target_hash.is_some()
+            || self.rule_version.is_some()
+            || self.outcome_code != "rotation_checkpoint"
     }
 }
 
@@ -500,7 +507,8 @@ pub fn verify_audit_tail_chain(events: &[AuditEvent]) -> Result<(), AuditError> 
 }
 
 fn validate_input(input: &AuditInput) -> Result<(), AuditError> {
-    if input.outcome_code.is_empty()
+    if input.kind == AuditEventKind::RotationCheckpoint
+        || input.outcome_code.is_empty()
         || input.outcome_code.len() > 128
         || !input
             .outcome_code

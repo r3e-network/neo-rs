@@ -139,6 +139,29 @@ impl ForkSandbox {
         pinned_block: Option<u32>,
     ) -> Result<()> {
         let source = Arc::new(RemoteForkSource::new(rpc_url, pinned_block)?);
+        let native_ids: BTreeSet<i32> = source.remote_hydrated_native_ids().into_iter().collect();
+        if !native_ids.is_empty() {
+            let mut snap = self.local.snapshot();
+            let keys_to_delete: Vec<Vec<u8>> = snap
+                .find(None, SeekDirection::Forward)
+                .filter_map(|(k, _)| {
+                    if k.len() >= 4
+                        && let Ok(id_bytes) = <[u8; 4]>::try_from(&k[..4])
+                        && native_ids.contains(&i32::from_le_bytes(id_bytes))
+                    {
+                        Some(k)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if let Some(snap_mut) = Arc::get_mut(&mut snap) {
+                for key in keys_to_delete {
+                    let _ = snap_mut.delete(key);
+                }
+                let _ = snap_mut.try_commit();
+            }
+        }
         *self.remote.write() = Some(source);
         Ok(())
     }

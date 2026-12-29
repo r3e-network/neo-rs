@@ -37,6 +37,29 @@ impl Fixture {
         }
     }
 
+    fn record_checksum(&self, rel: &str) {
+        let digest = sha256_file_hex(&self.backup.join(rel)).unwrap();
+        let manifest_path = self.backup.join(BACKUP_MANIFEST);
+        let mut manifest = fs::read_to_string(&manifest_path).unwrap();
+        manifest.push_str(&format!("sha256.{rel}={digest}\n"));
+        fs::write(manifest_path, manifest).unwrap();
+    }
+
+    fn record_store_files(&self, store: &str) {
+        let manifest_path = self.backup.join(BACKUP_MANIFEST);
+        let mut manifest = fs::read_to_string(&manifest_path).unwrap();
+        for entry in fs::read_dir(self.backup.join(store)).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let key = format!("sha256.{store}/{name}");
+            if !manifest.contains(&format!("{key}=")) {
+                let digest = sha256_file_hex(&entry.path()).unwrap();
+                manifest.push_str(&format!("{key}={digest}\n"));
+            }
+        }
+        fs::write(manifest_path, manifest).unwrap();
+    }
+
     fn assert_refused_before_first_move(&self) {
         for dry_run in [true, false] {
             let err = restore_backup(&self.backup, Some(&self.target), dry_run).unwrap_err();
@@ -161,6 +184,7 @@ fn restore_never_imports_a_signer_lease_from_a_snapshot() {
     let f = Fixture::new();
     let path = f.backup.join("extra").join(WATERMARK);
     drop(DoubleSignGuard::open(&path).unwrap());
+    f.record_store_files("extra");
     f.assert_refused_before_first_move();
 }
 
@@ -172,6 +196,7 @@ fn restore_accepts_legacy_root_watermarks_and_unrelated_runtime_markers() {
     fs::write(&path, b"old\nnew\n").unwrap();
     fs::write(destination.join("RUNNING.lock"), b"diagnostic").unwrap();
     fs::write(f.backup.join("extra").join(WATERMARK), b"old\n").unwrap();
+    f.record_checksum(&format!("extra/{WATERMARK}"));
     restore_backup(&f.backup, Some(&f.target), true).unwrap();
     assert!(!path.with_added_extension("lease").exists());
     restore_backup(&f.backup, Some(&f.target), false).unwrap();
@@ -251,6 +276,7 @@ fn restore_preserves_default_consensus_store_in_either_manifest_order() {
             );
         fs::write(&path, original).unwrap();
         fs::write(f.backup.join("extra").join("recovery.sidecar"), b"recovery").unwrap();
+        f.record_checksum("extra/recovery.sidecar");
         fs::create_dir(&recovery).unwrap();
         fs::write(recovery.join("mdbx.dat"), b"old dbft").unwrap();
         let split = f._root.path().join("independent");

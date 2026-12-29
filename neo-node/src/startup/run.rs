@@ -1521,5 +1521,21 @@ mod sentinel_decode_tests {
             handle_early_cli_checks(&snap_cli, &cfg, Some("mdbx"), Some(path), false, &settings)
                 .unwrap_err();
         assert!(err4.to_string().contains("already in use"), "{err4:#}");
+
+        let doctor_cli = NodeCli::parse_from(["neo-node", "--doctor", "--doctor-repair"]);
+        let err5 = handle_early_cli_checks(
+            &doctor_cli,
+            &cfg,
+            Some("mdbx"),
+            Some(path),
+            false,
+            &settings,
+        )
+        .unwrap_err();
+        assert!(err5.to_string().contains("already in use"), "{err5:#}");
+        let err6 =
+            handle_early_cli_checks(&doctor_cli, &cfg, Some("mdbx"), Some(path), true, &settings)
+                .unwrap_err();
+        assert!(err6.to_string().contains("read-only"), "{err6:#}");
     }
 }

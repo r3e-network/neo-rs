@@ -1136,7 +1136,7 @@ impl AiAgentRuntime {
                 ),
             });
         }
-        if action_requires_bound_target(proposal.action) {
+        let effective_target = if action_requires_bound_target(proposal.action) {
             let Some(ref target) = proposal.target else {
                 return Err(DefenseProposalRejection {
                     code: "missing_target",
@@ -1146,7 +1146,19 @@ impl AiAgentRuntime {
                     ),
                 });
             };
-            if !evidence_matches_target(&record, target) {
+            let canonical = if proposal.action == OperationalAction::BlacklistTransaction {
+                crate::ai_agent::defense::canonicalize_blacklist_target(target).map_err(|err| {
+                    DefenseProposalRejection {
+                        code: "invalid_target",
+                        reason: err,
+                    }
+                })?
+            } else {
+                target.clone()
+            };
+            if !evidence_matches_target(&record, target)
+                && !evidence_matches_target(&record, &canonical)
+            {
                 return Err(DefenseProposalRejection {
                     code: "target_binding_mismatch",
                     reason: format!(
@@ -1155,10 +1167,18 @@ impl AiAgentRuntime {
                     ),
                 });
             }
-        }
+            Some(canonical)
+        } else if proposal.target.is_some() {
+            return Err(DefenseProposalRejection {
+                code: "unexpected_target",
+                reason: format!("action {:?} does not accept a target", proposal.action),
+            });
+        } else {
+            None
+        };
         let request = OperationalActionRequest {
             action: proposal.action,
-            target: proposal.target.clone(),
+            target: effective_target.clone(),
             evidence: vec![ActionEvidence {
                 id: record.id.clone(),
                 content_hash: record.content_hash.clone(),
@@ -1206,7 +1226,7 @@ impl AiAgentRuntime {
                     .lock()
                     .try_grant(
                         proposal.action,
-                        proposal.target.clone(),
+                        effective_target.clone(),
                         DecisionOrigin::ExternalHermesMcp,
                         proposal.anomaly,
                         vec![record.id.clone()],
@@ -1223,7 +1243,7 @@ impl AiAgentRuntime {
                 if let Err(err) = execute_defense_action(
                     self,
                     proposal.action,
-                    proposal.target.as_deref(),
+                    effective_target.as_deref(),
                     ttl_ms,
                     fee_bps,
                     proposal.heavy_rpc_cap,
@@ -1362,8 +1382,10 @@ impl AiAgentRuntime {
         if trimmed.is_empty() {
             return Err("revoke target must be non-empty".to_owned());
         }
-        if self.inner.host.mempool.unblacklist_target(trimmed) {
-            // Also revoke any active `BlacklistTransaction` lease matching `trimmed`
+        let lookup = crate::ai_agent::defense::canonicalize_blacklist_target(trimmed)
+            .unwrap_or_else(|_| trimmed.to_owned());
+        if self.inner.host.mempool.unblacklist_target(&lookup) {
+            // Also revoke any active `BlacklistTransaction` lease matching `lookup`
             // so the lease verifier never triggers a stale rollback or negative reward later.
             let mut mgr = self.inner.defense_leases.lock();
             let matching_ids: Vec<String> = mgr
@@ -1371,7 +1393,9 @@ impl AiAgentRuntime {
                 .into_iter()
                 .filter(|l| {
                     l.action == OperationalAction::BlacklistTransaction
-                        && l.target.as_deref() == Some(trimmed)
+                        && l.target
+                            .as_deref()
+                            .is_some_and(|t| t == lookup || t == trimmed)
                 })
                 .map(|l| l.lease_id)
                 .collect();
@@ -1381,7 +1405,7 @@ impl AiAgentRuntime {
             return Ok(serde_json::json!({
                 "revoked": true,
                 "kind": "blacklist",
-                "target": trimmed,
+                "target": lookup,
             }));
         }
         let mut mgr = self.inner.defense_leases.lock();
@@ -1426,10 +1450,7 @@ impl AiAgentRuntime {
         ttl_ms: u64,
         reason: &str,
     ) -> Result<serde_json::Value, String> {
-        let trimmed = target.trim();
-        if trimmed.is_empty() {
-            return Err("block target must be non-empty".to_owned());
-        }
+        let canonical = crate::ai_agent::defense::canonicalize_blacklist_target(target)?;
         if !self.inner.config.enabled {
             return Err("AI diagnostics runtime is disabled".to_owned());
         }
@@ -1443,7 +1464,7 @@ impl AiAgentRuntime {
             return Ok(serde_json::json!({
                 "blocked": false,
                 "decision": "observe_only",
-                "target": trimmed,
+                "target": canonical,
             }));
         }
         let now = unix_time_ms();
@@ -1459,7 +1480,7 @@ impl AiAgentRuntime {
             .lock()
             .try_grant(
                 OperationalAction::BlacklistTransaction,
-                Some(trimmed.to_owned()),
+                Some(canonical.clone()),
                 DecisionOrigin::ExternalHermesMcp,
                 AnomalyKind::ToxicScriptBurst,
                 Vec::new(),
@@ -1472,27 +1493,26 @@ impl AiAgentRuntime {
             .map_err(|rej| format!("defense lease rejected: {rej:?}"))?;
 
         let clean_reason = crate::ai_agent::taint::redact_secrets_in_text(reason);
-        let evicted =
-            match self
-                .inner
-                .host
-                .mempool
-                .blacklist_target(trimmed, clamped_ttl, &clean_reason, now)
-            {
-                Ok(evicted) => evicted,
-                Err(err) => {
-                    let _ = self
-                        .inner
-                        .defense_leases
-                        .lock()
-                        .abort_grant(&lease.lease_id);
-                    return Err(err);
-                }
-            };
+        let evicted = match self.inner.host.mempool.blacklist_target(
+            &canonical,
+            clamped_ttl,
+            &clean_reason,
+            now,
+        ) {
+            Ok(evicted) => evicted,
+            Err(err) => {
+                let _ = self
+                    .inner
+                    .defense_leases
+                    .lock()
+                    .abort_grant(&lease.lease_id);
+                return Err(err);
+            }
+        };
         Ok(serde_json::json!({
             "blocked": true,
             "lease_id": lease.lease_id,
-            "target": trimmed,
+            "target": canonical,
             "evicted_count": evicted,
             "ttl_ms": clamped_ttl,
             "expires_at_unix_ms": now.saturating_add(clamped_ttl),
@@ -2206,5 +2226,55 @@ mod tests {
             .find(|p| p.action == OperationalAction::RaiseMempoolFeeFloor)
             .expect("global escalation tracked");
         assert_eq!(esc_pending.target, None);
+    }
+
+    #[tokio::test]
+    async fn proposal_rejects_target_on_global_action() {
+        let mut section = enabled_section();
+        section.observe_only = false;
+        let rt = runtime(&section, host(50, None));
+        let mut fields = BTreeMap::new();
+        fields.insert("rule_version".to_string(), json!("neo-ai-perception-v1"));
+        fields.insert(
+            "anomaly".to_owned(),
+            json!(AnomalyKind::RpcHeavySaturation.as_str()),
+        );
+        fields.insert("pending".to_owned(), json!(10));
+        let item = crate::ai_agent::evidence::EvidenceItem::new(
+            "ev-global",
+            EvidenceKind::DetectorFinding,
+            EvidenceSource::DeterministicDetector,
+            50,
+            fields,
+        )
+        .expect("evidence item");
+        let rec = EvidenceRecord::new_with_context(
+            item,
+            EvidenceAuthority::DeterministicRule,
+            unix_time_ms(),
+            None,
+            50,
+            None,
+            "neo-ai-perception-v1",
+        )
+        .expect("record");
+        let rec_hash = rec.content_hash.clone();
+        rt.inner.registry.lock().insert(rec);
+        let err = rt
+            .submit_defense_proposal(DefenseProposal {
+                anomaly: AnomalyKind::RpcHeavySaturation,
+                action: OperationalAction::TightenRpcShield,
+                target: Some("198.51.100.5".to_owned()),
+                evidence_id: "ev-global".to_owned(),
+                evidence_hash: rec_hash,
+                lease_ttl_ms: 30_000,
+                confidence_bps: 9_000,
+                fee_floor_bps: None,
+                heavy_rpc_cap: None,
+                rationale: "test".to_owned(),
+            })
+            .await
+            .expect_err("global action with target must fail");
+        assert_eq!(err.code, "unexpected_target");
     }
 }

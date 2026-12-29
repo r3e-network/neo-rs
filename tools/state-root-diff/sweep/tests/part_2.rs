@@ -472,3 +472,34 @@ fn resume_without_an_end_height_ends_at_the_recorded_height() {
     assert_eq!(json["comparison"]["compared_heights"], 9);
     assert_eq!(json["requested"]["total_heights"], 9);
 }
+
+#[test]
+fn resume_skips_progress_log_on_conflicting_duplicates() {
+    let tmp = fixture();
+    let db = tmp.path().join("db");
+    let reference = tmp.path().join("reference.jsonl");
+    let output = tmp.path().join("result.json");
+    write_database(&db, &seeds(0, 4, 1), Some(4));
+    let mut rows = seeds(0, 4, 1);
+    rows.push((2, hash_for(2, 99)));
+    write_reference(&reference, &rows);
+
+    let mut run_args = args(&db, &reference, &output);
+    run_args.resume = true;
+    run_args.progress_every = 1;
+    let res = run(&run_args).expect("sweep runs");
+    assert_eq!(res.exit_code, EXIT_VERIFICATION_FAILED);
+    assert!(
+        !progress_path(&output).exists(),
+        "conflicting reference must not produce a resumable progress sidecar"
+    );
+
+    let mut dup_val: serde_json::Value =
+        serde_json::from_str(&progress_line(&db, &reference, 0, 2, 3, 3)).expect("json line");
+    dup_val["duplicate_conflicting"] = serde_json::json!(1);
+    write_reference_lines(&progress_path(&output), &[dup_val.to_string()]);
+    let err = run_args
+        .load_resume_point()
+        .expect_err("sidecar with duplicate_conflicting must be rejected");
+    assert!(format!("{err:#}").contains("duplicate_conflicting"));
+}

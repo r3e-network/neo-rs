@@ -1114,3 +1114,155 @@ async fn call_blocking_uses_block_in_place_on_multithread_tokio() {
     assert_eq!(res["result"], "ok");
     server.await.expect("join server");
 }
+
+#[tokio::test]
+async fn attach_clears_genesis_native_and_rejects_bad_contract_state() {
+    use neo_primitives::codec::Serializable;
+    use tokio::io::AsyncWriteExt;
+
+    let mut sandbox = ForkSandbox::new_in_memory(ProtocolSettings::testnet()).expect("sandbox");
+    let gas_id = GasToken::ID;
+    let has_genesis_gas = sandbox
+        .local
+        .snapshot()
+        .find(None, SeekDirection::Forward)
+        .any(|(k, _)| k.len() >= 4 && i32::from_le_bytes(k[..4].try_into().unwrap()) == gas_id);
+    assert!(has_genesis_gas, "expected genesis GasToken state");
+
+    let requested = UInt160::from_bytes(&[0x11; 20]).expect("requested");
+    let wrong = UInt160::from_bytes(&[0x22; 20]).expect("wrong");
+    let nef = neo_execution::contract_state::NefFile::new("bad".to_string(), vec![0x40]);
+    let manifest = neo_execution::manifest::ContractManifest::new("Bad".to_string());
+    let wrong_hash_state =
+        neo_execution::contract_state::ContractState::new(7, wrong, nef.clone(), manifest.clone());
+    let neg_id_state =
+        neo_execution::contract_state::ContractState::new(-7, requested, nef, manifest);
+
+    let to_json = |cs: &neo_execution::contract_state::ContractState| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "id": cs.id,
+                "updatecounter": cs.update_counter,
+                "hash": cs.hash.to_string(),
+                "nef": {
+                    "magic": 0x3346_454Eu32,
+                    "compiler": cs.nef.compiler,
+                    "source": cs.nef.source,
+                    "tokens": [],
+                    "script": neo_cryptography::Base64::encode(&cs.nef.script),
+                    "checksum": cs.nef.checksum,
+                },
+                "manifest": serde_json::to_value(&cs.manifest).expect("manifest json"),
+            }
+        })
+        .to_string()
+    };
+    let to_b64 = |cs: &neo_execution::contract_state::ContractState| {
+        let mut w = neo_primitives::codec::BinaryWriter::new();
+        cs.serialize(&mut w).expect("serialize");
+        neo_cryptography::Base64::encode(w.into_bytes())
+    };
+    let unpinned_responses = vec![to_json(&wrong_hash_state), to_json(&neg_id_state)];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        for body in unpinned_responses {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let _ = read_http_req(&mut sock).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        }
+    });
+
+    sandbox
+        .attach_remote_fork(format!("http://{addr}/"), None)
+        .expect("attach");
+    let still_has_gas = sandbox
+        .local
+        .snapshot()
+        .find(None, SeekDirection::Forward)
+        .any(|(k, _)| k.len() >= 4 && i32::from_le_bytes(k[..4].try_into().unwrap()) == gas_id);
+    assert!(
+        !still_has_gas,
+        "genesis GasToken keys must be cleared on fork attach"
+    );
+    assert!(
+        sandbox
+            .tombstones
+            .read()
+            .iter()
+            .all(|k| k.len() < 4 || i32::from_le_bytes(k[..4].try_into().unwrap()) != gas_id),
+        "cleared native keys must not be tombstoned"
+    );
+
+    let remote = sandbox.remote.read().clone().expect("remote");
+    let req_hex = requested.to_string();
+    let r1 = Arc::clone(&remote);
+    let h1 = req_hex.clone();
+    assert!(
+        tokio::task::spawn_blocking(move || r1.fetch_contract_state_sync(&h1))
+            .await
+            .expect("join1")
+            .is_err()
+    );
+    let r2 = Arc::clone(&remote);
+    let h2 = req_hex.clone();
+    assert!(
+        tokio::task::spawn_blocking(move || r2.fetch_contract_state_sync(&h2))
+            .await
+            .expect("join2")
+            .is_err()
+    );
+    srv.await.expect("join unpinned");
+
+    let pinned_root =
+        "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string();
+    let pinned_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": to_b64(&neg_id_state),
+    })
+    .to_string();
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind pinned");
+    let addr2 = listener2.local_addr().expect("addr2");
+    let srv2 = tokio::spawn(async move {
+        for i in 0..2 {
+            let (mut sock, _) = listener2.accept().await.expect("accept2");
+            let _ = read_http_req(&mut sock).await;
+            let body = if i == 0 {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "roothash": pinned_root }
+                })
+                .to_string()
+            } else {
+                pinned_body.clone()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write2");
+        }
+    });
+    let remote2 = RemoteForkSource::new(format!("http://{addr2}/"), Some(10)).expect("remote2");
+    let h3 = req_hex;
+    assert!(
+        tokio::task::spawn_blocking(move || remote2.fetch_contract_state_sync(&h3))
+            .await
+            .expect("join3")
+            .is_err()
+    );
+    srv2.await.expect("join pinned");
+    sandbox.system().clone().shutdown().await.expect("shutdown");
+}

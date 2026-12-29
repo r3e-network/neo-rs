@@ -23,6 +23,8 @@ pub(super) struct ProgressLog {
     prior_compared: u64,
     /// Matches recorded before this run segment.
     prior_matches: u64,
+    /// Conflicting duplicate reference heights seen during index build.
+    duplicate_conflicting: u64,
 }
 
 impl ProgressLog {
@@ -36,6 +38,7 @@ impl ProgressLog {
         start_height: u32,
         prior_compared: u64,
         prior_matches: u64,
+        duplicate_conflicting: u64,
     ) -> Result<Self> {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
@@ -70,6 +73,7 @@ impl ProgressLog {
             start_height,
             prior_compared,
             prior_matches,
+            duplicate_conflicting,
         })
     }
 
@@ -92,6 +96,7 @@ impl ProgressLog {
             "missing_local": observation.missing_local,
             "missing_reference": observation.missing_reference,
             "decode_errors": observation.decode_errors,
+            "duplicate_conflicting": self.duplicate_conflicting,
         });
         // One write per record, so the newline cannot be lost on its own.
         let mut record = line.to_string();

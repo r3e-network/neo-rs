@@ -331,3 +331,22 @@ async fn snapshot_after_rotation_recovery_and_verify_files() {
     ));
     cleanup(&path, 2);
 }
+
+#[tokio::test]
+async fn rejects_rotation_checkpoint_input_and_detects_payload() {
+    let log = MemoryAuditLog::default();
+    let mut bad = input(0);
+    bad.kind = AuditEventKind::RotationCheckpoint;
+    assert_eq!(log.append(bad).await.unwrap_err(), AuditError::InvalidInput);
+
+    let mut cp = AuditEvent::rotation_checkpoint(5, &"cd".repeat(32)).unwrap();
+    assert!(!cp.carries_payload());
+    cp.observed_height = 1;
+    assert!(cp.carries_payload());
+    cp.observed_height = 0;
+    cp.action = Some("tighten_rpc_shield".to_owned());
+    assert!(cp.carries_payload());
+    cp.action = None;
+    cp.outcome_code = "spoofed".to_owned();
+    assert!(cp.carries_payload());
+}

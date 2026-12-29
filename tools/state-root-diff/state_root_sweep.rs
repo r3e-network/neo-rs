@@ -238,7 +238,8 @@ fn run(args: &Args) -> Result<Report> {
         0
     };
     let mut sweep_progress = Reporter::new("sweep", args.progress_every);
-    let mut progress_log = if args.resume {
+    let duplicate_conflicting = index.stats().duplicate_conflicting;
+    let mut progress_log = if args.resume && duplicate_conflicting == 0 {
         let next_height = resume_point.as_ref().map_or_else(
             || u64::from(effective_start) + args.progress_every,
             |point| u64::from(point.height) + args.progress_every,
@@ -257,6 +258,7 @@ fn run(args: &Args) -> Result<Report> {
                 args.start_height,
                 prior.map_or(0, |point| point.compared),
                 prior.map_or(0, |point| point.matches),
+                duplicate_conflicting,
             )
             .context("failed to prepare the resume progress side-car")?,
         )
