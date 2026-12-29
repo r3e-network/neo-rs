@@ -134,7 +134,15 @@ impl ContractParameter {
             "Map" => ContractParameterType::Map,
             "InteropInterface" => ContractParameterType::InteropInterface,
             "Void" => ContractParameterType::Void,
-            _ => return Err(format!("Unknown contract parameter type: {type_str}")),
+            _ => {
+                let end = type_str.floor_char_boundary(128);
+                let shown = if end < type_str.len() {
+                    format!("{}...", &type_str[..end])
+                } else {
+                    type_str.to_string()
+                };
+                return Err(format!("Unknown contract parameter type: {shown}"));
+            }
         };
 
         let value_json = &json["value"];

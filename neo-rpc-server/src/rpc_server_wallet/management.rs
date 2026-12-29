@@ -43,10 +43,13 @@ impl RpcServerWallet {
     }
 
     pub(super) fn import_priv_key(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        let privkey = required_read_param(params, 0, "privkey")?
+        let privkey_ref = required_read_param(params, 0, "privkey")?
             .as_str()
-            .ok_or_else(|| invalid_params("importprivkey expects string parameter 1"))?
-            .to_string();
+            .ok_or_else(|| invalid_params("importprivkey expects string parameter 1"))?;
+        if privkey_ref.len() > 64 {
+            return Err(invalid_params("invalid WIF: invalid WIF format"));
+        }
+        let privkey = privkey_ref.to_string();
         let wallet = Self::require_wallet(server)?;
         KeyPair::from_wif(&privkey).map_err(|err| invalid_params(format!("invalid WIF: {err}")))?;
         let wallet_clone = Arc::clone(&wallet);

@@ -78,7 +78,8 @@ fn parse_context_item(value: &Value) -> Result<ParsedContextItem, RpcError> {
             .ok_or_else(|| context_err("parameter missing 'type' field"))?;
         if !is_valid_parameter_type(type_str) {
             return Err(context_err(format!(
-                "unknown contract parameter type: {type_str}"
+                "unknown contract parameter type: {}",
+                crate::rpc_helpers::preview_text(type_str)
             )));
         }
         if entry_obj.get("value").is_none_or(Value::is_null) {
@@ -97,16 +98,17 @@ fn parse_context_item(value: &Value) -> Result<ParsedContextItem, RpcError> {
             .ok_or_else(|| context_err("'signatures' must be a JSON object"))?;
         let mut seen_keys = std::collections::HashSet::with_capacity(signatures_obj.len());
         for (pubkey_hex, sig_val) in signatures_obj {
+            let shown_key = crate::rpc_helpers::preview_text(pubkey_hex);
             let pubkey_bytes = Hex::try_decode(pubkey_hex)
-                .map_err(|_| context_err(format!("invalid public key '{pubkey_hex}'")))?;
+                .map_err(|_| context_err(format!("invalid public key '{shown_key}'")))?;
             let point = ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &pubkey_bytes)
-                .map_err(|err| context_err(format!("invalid public key '{pubkey_hex}': {err}")))?;
+                .map_err(|err| context_err(format!("invalid public key '{shown_key}': {err}")))?;
             let canonical = point
                 .encode_point(true)
-                .map_err(|err| context_err(format!("invalid public key '{pubkey_hex}': {err}")))?;
+                .map_err(|err| context_err(format!("invalid public key '{shown_key}': {err}")))?;
             if !seen_keys.insert(canonical) {
                 return Err(context_err(format!(
-                    "duplicate signature public key '{pubkey_hex}'"
+                    "duplicate signature public key '{shown_key}'"
                 )));
             }
             let sig_str = sig_val
@@ -137,7 +139,10 @@ fn parse_context_object(
         return Err(invalid_params("Only support to relay transaction."));
     }
     if type_name != TX_VERIFIABLE_TYPE {
-        return Err(context_err(format!("unknown type '{type_name}'")));
+        return Err(context_err(format!(
+            "unknown type '{}'",
+            crate::rpc_helpers::preview_text(type_name)
+        )));
     }
 
     let data_b64 = obj
@@ -154,8 +159,12 @@ fn parse_context_object(
         let hash_str = hash_val
             .as_str()
             .ok_or_else(|| context_err("'hash' must be a string"))?;
-        let parsed_hash = UInt256::parse(hash_str)
-            .map_err(|err| context_err(format!("invalid hash '{hash_str}': {err}")))?;
+        let parsed_hash = UInt256::parse(hash_str).map_err(|err| {
+            context_err(format!(
+                "invalid hash '{}': {err}",
+                crate::rpc_helpers::preview_text(hash_str)
+            ))
+        })?;
         if parsed_hash != tx.hash() {
             return Err(context_err(format!(
                 "json['hash']({parsed_hash}) != {}",
@@ -190,12 +199,14 @@ fn parse_context_object(
         .ok_or_else(|| context_err("missing or invalid 'items' object"))?;
     let mut items = HashMap::with_capacity(items_obj.len());
     for (hash_str, item_val) in items_obj {
-        let script_hash = UInt160::parse(hash_str)
-            .map_err(|err| context_err(format!("invalid item script hash '{hash_str}': {err}")))?;
+        let shown_hash = crate::rpc_helpers::preview_text(hash_str);
+        let script_hash = UInt160::parse(hash_str).map_err(|err| {
+            context_err(format!("invalid item script hash '{shown_hash}': {err}"))
+        })?;
         let parsed_item = parse_context_item(item_val)?;
         if items.insert(script_hash, parsed_item).is_some() {
             return Err(context_err(format!(
-                "duplicate item script hash '{hash_str}'"
+                "duplicate item script hash '{shown_hash}'"
             )));
         }
     }

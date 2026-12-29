@@ -34,14 +34,14 @@ impl RpcServerWallet {
             Self::parse_script_hash(server, &expect_string_param(params, 1, "sendfrom")?)?;
         let to_hash =
             Self::parse_script_hash(server, &expect_string_param(params, 2, "sendfrom")?)?;
-        let amount_text = expect_string_param(params, 3, "sendfrom")?;
+        let amount = parse_transfer_amount(params, 3, "sendfrom")?;
         let signers = Self::parse_optional_signers(server, params, 4)?;
         Self::process_transfer(
             server,
             asset,
             Some(from_hash),
             to_hash,
-            amount_text,
+            amount,
             signers.as_deref(),
         )
         .map_err(Self::send_from_transfer_error)
@@ -52,17 +52,10 @@ impl RpcServerWallet {
         let asset = parse_uint160(params, 0, "sendtoaddress")?;
         let to_hash =
             Self::parse_script_hash(server, &expect_string_param(params, 1, "sendtoaddress")?)?;
-        let amount_text = expect_string_param(params, 2, "sendtoaddress")?;
+        let amount = parse_transfer_amount(params, 2, "sendtoaddress")?;
         let signers = Self::parse_optional_signers(server, params, 3)?;
-        Self::process_transfer(
-            server,
-            asset,
-            None,
-            to_hash,
-            amount_text,
-            signers.as_deref(),
-        )
-        .map_err(Self::invalid_operation_transfer_error)
+        Self::process_transfer(server, asset, None, to_hash, amount, signers.as_deref())
+            .map_err(Self::invalid_operation_transfer_error)
     }
 
     pub(super) fn send_many(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
@@ -81,9 +74,12 @@ impl RpcServerWallet {
         }
 
         let outputs_value = params.get(index).cloned().unwrap_or(Value::Null);
-        let outputs_array = outputs_value
-            .as_array()
-            .ok_or_else(|| invalid_params(format!("Invalid 'to' parameter: {outputs_value}")))?;
+        let outputs_array = outputs_value.as_array().ok_or_else(|| {
+            invalid_params(format!(
+                "Invalid 'to' parameter: {}",
+                crate::rpc_helpers::preview_value(&outputs_value)
+            ))
+        })?;
         if outputs_array.is_empty() {
             return Err(invalid_params("Argument 'to' can't be empty."));
         }
@@ -175,9 +171,15 @@ impl RpcServerWallet {
                 .saturating_add(1);
             tx.set_network_fee(bumped);
         } else if let Some(extra_val) = params.get(2).filter(|v| !v.is_null()) {
-            let extra_fee = extra_val
-                .as_str()
-                .ok_or_else(|| invalid_params("Incorrect amount format."))?;
+            let extra_fee_owned: String;
+            let extra_fee = match extra_val {
+                Value::String(s) => s.as_str(),
+                Value::Number(n) => {
+                    extra_fee_owned = n.to_string();
+                    extra_fee_owned.as_str()
+                }
+                _ => return Err(invalid_params("Incorrect amount format.")),
+            };
             let decimals = GasToken::new().decimals();
             let (ok, fee) = BigDecimal::try_parse(extra_fee, decimals);
             let fee_amount = fee
@@ -207,8 +209,12 @@ impl RpcServerWallet {
             .get("asset")
             .and_then(|value| value.as_str())
             .ok_or_else(|| invalid_params(format!("no 'asset' parameter at 'to[{index}]'.")))?;
-        let asset = UInt160::from_str(asset_str)
-            .map_err(|err| invalid_params(format!("invalid asset {asset_str}: {err}")))?;
+        let asset = UInt160::from_str(asset_str).map_err(|err| {
+            invalid_params(format!(
+                "invalid asset {}: {err}",
+                crate::rpc_helpers::preview_text(asset_str)
+            ))
+        })?;
         let descriptor = descriptor_cache(&asset).map_err(invalid_params)?;
         let raw_value = obj
             .get("value")
@@ -264,7 +270,7 @@ impl RpcServerWallet {
         asset: UInt160,
         from: Option<UInt160>,
         to: UInt160,
-        amount: String,
+        amount_int: BigInt,
         signers: Option<&[Signer]>,
     ) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
@@ -276,8 +282,6 @@ impl RpcServerWallet {
         let descriptor =
             AssetDescriptor::new(store.data_cache(), &settings, asset).map_err(invalid_params)?;
         drop(store);
-        let amount_int =
-            parse_strict_bigint(&amount).ok_or_else(|| invalid_params("Invalid amount."))?;
         let value = BigDecimal::new(amount_int, descriptor.decimals);
         if value.sign() <= 0 {
             return Err(invalid_params("Amount can't be negative."));
@@ -323,6 +327,21 @@ impl RpcServerWallet {
     }
 }
 
+const MAX_DECIMAL_TEXT_LEN: usize = 1024;
+
+fn parse_transfer_amount(params: &[Value], index: usize, method: &str) -> Result<BigInt, RpcError> {
+    let val = params
+        .get(index)
+        .filter(|v| matches!(v, Value::String(_) | Value::Number(_)))
+        .ok_or_else(|| {
+            invalid_params(format!(
+                "{method} expects string or number parameter {}",
+                index + 1
+            ))
+        })?;
+    parse_send_many_amount(val).ok_or_else(|| invalid_params("Invalid amount."))
+}
+
 fn parse_send_many_amount(value: &Value) -> Option<BigInt> {
     match value {
         Value::String(s) => parse_strict_bigint(s),
@@ -343,6 +362,9 @@ fn parse_send_many_amount(value: &Value) -> Option<BigInt> {
 
 fn parse_strict_bigint(text: &str) -> Option<BigInt> {
     let trimmed = text.trim();
+    if trimmed.len() > MAX_DECIMAL_TEXT_LEN {
+        return None;
+    }
     let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -366,5 +388,12 @@ mod tests {
         assert_eq!(parse_send_many_amount(&json!(1.5)), None);
         assert_eq!(parse_send_many_amount(&json!(true)), None);
         assert_eq!(parse_send_many_amount(&json!(null)), None);
+        let huge = "9".repeat(MAX_DECIMAL_TEXT_LEN + 1);
+        assert_eq!(parse_strict_bigint(&huge), None);
+        assert_eq!(
+            parse_transfer_amount(&[json!(42)], 0, "sendtoaddress").unwrap(),
+            BigInt::from(42)
+        );
+        assert!(parse_transfer_amount(&[json!(1.5)], 0, "sendfrom").is_err());
     }
 }

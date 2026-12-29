@@ -378,6 +378,30 @@ async fn dispatch_rest_exchange(
     .await
 }
 
+fn rest_rejected_response(
+    filters: &RpcFilters,
+    remote: Option<SocketAddr>,
+    origin: Option<&HeaderValue>,
+    error: RpcError,
+) -> HttpResponse {
+    let client_ip = remote.map_or(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        |addr| addr.ip(),
+    );
+    let mut resp =
+        if let Some(outcome) = handlers::charge_standard_rate_limit(filters, Some(client_ip)) {
+            build_http_response_body(outcome.response, outcome.unauthorized, false)
+        } else {
+            build_http_response(
+                Some(error_response(Some(Value::from(1)), error)),
+                false,
+                false,
+            )
+        };
+    apply_cors(&mut resp, filters.cors.as_ref(), origin);
+    resp
+}
+
 async fn dispatch_rest_reconcile_balances(filters: RpcFilters, req: Request) -> HttpResponse {
     // Match `POST /` framing checks so chunked or oversized bodies cannot
     // bypass HttpGate body deadlines or allocate memory before rejection.
@@ -419,16 +443,12 @@ async fn dispatch_rest_reconcile_balances(filters: RpcFilters, req: Request) -> 
     let parsed: Result<Value, _> = serde_json::from_slice(&body_bytes);
     let addresses = match parsed {
         Ok(val) if exceeds_max_depth(&val, MAX_PARAMS_DEPTH) => {
-            let mut resp = build_http_response(
-                Some(error_response(
-                    Some(Value::from(1)),
-                    RpcError::invalid_params().with_data("request JSON exceeds maximum depth"),
-                )),
-                false,
-                false,
+            return rest_rejected_response(
+                &filters,
+                remote,
+                origin.as_ref(),
+                RpcError::invalid_params().with_data("request JSON exceeds maximum depth"),
             );
-            apply_cors(&mut resp, filters.cors.as_ref(), origin.as_ref());
-            return resp;
         }
         Ok(Value::Object(mut obj)) => obj.remove("addresses").unwrap_or(Value::Null),
         Ok(Value::Array(arr)) => Value::Array(arr),
@@ -485,16 +505,12 @@ async fn dispatch_rest_validate_transaction(filters: RpcFilters, req: Request) -
     let parsed: Result<Value, _> = serde_json::from_slice(&body_bytes);
     let params = match parsed {
         Ok(val) if exceeds_max_depth(&val, MAX_PARAMS_DEPTH) => {
-            let mut resp = build_http_response(
-                Some(error_response(
-                    Some(Value::from(1)),
-                    RpcError::invalid_params().with_data("request JSON exceeds maximum depth"),
-                )),
-                false,
-                false,
+            return rest_rejected_response(
+                &filters,
+                remote,
+                origin.as_ref(),
+                RpcError::invalid_params().with_data("request JSON exceeds maximum depth"),
             );
-            apply_cors(&mut resp, filters.cors.as_ref(), origin.as_ref());
-            return resp;
         }
         Ok(Value::Object(mut obj)) => {
             let tx = obj.remove("tx").unwrap_or(Value::Null);
@@ -650,18 +666,15 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
                         Some(raw) => match serde_urlencoded::from_str(raw) {
                             Ok(parsed) => parsed,
                             Err(_) => {
+                                let remote = req.extensions().get::<SocketAddr>().copied();
                                 let origin = req.headers().get(ORIGIN).cloned();
-                                let mut resp = build_http_response(
-                                    Some(error_response(
-                                        Some(Value::from(1)),
-                                        RpcError::invalid_params()
-                                            .with_data("malformed URL query parameters"),
-                                    )),
-                                    false,
-                                    false,
+                                return rest_rejected_response(
+                                    &f,
+                                    remote,
+                                    origin.as_ref(),
+                                    RpcError::invalid_params()
+                                        .with_data("malformed URL query parameters"),
                                 );
-                                apply_cors(&mut resp, f.cors.as_ref(), origin.as_ref());
-                                return resp;
                             }
                         },
                     };
@@ -731,18 +744,15 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
                             Some(raw) => match serde_urlencoded::from_str(raw) {
                                 Ok(parsed) => parsed,
                                 Err(_) => {
+                                    let remote = req.extensions().get::<SocketAddr>().copied();
                                     let origin = req.headers().get(ORIGIN).cloned();
-                                    let mut resp = build_http_response(
-                                        Some(error_response(
-                                            Some(Value::from(1)),
-                                            RpcError::invalid_params()
-                                                .with_data("malformed URL query parameters"),
-                                        )),
-                                        false,
-                                        false,
+                                    return rest_rejected_response(
+                                        &f,
+                                        remote,
+                                        origin.as_ref(),
+                                        RpcError::invalid_params()
+                                            .with_data("malformed URL query parameters"),
                                     );
-                                    apply_cors(&mut resp, f.cors.as_ref(), origin.as_ref());
-                                    return resp;
                                 }
                             },
                         };

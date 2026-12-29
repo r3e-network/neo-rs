@@ -516,3 +516,113 @@ async fn every_wallet_method_is_denied_without_auth_config() {
         Some(ACCESS_DENIED)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_auth_reject_and_bad_rest_query_charge_rate_limiter() {
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    let (_server, mut filters) = build_filters_with_auth(Arc::new(None), true);
+    filters.rate_limiter = Some(Arc::new(GovernorRateLimiter::new(RateLimitConfig {
+        max_rps: 1,
+        burst: 1,
+    })));
+    let peer: SocketAddr = "198.51.100.7:1234".parse().unwrap();
+
+    // First GET on an auth-required method consumes the single token.
+    let resp1 = handlers::handle_get_request(
+        filters.clone(),
+        Some(peer),
+        None,
+        None,
+        "jsonrpc=2.0&method=openwallet&id=1&params=%5B%5D".to_string(),
+        4096,
+    )
+    .await;
+    let body1: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp1.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        error_code(&body1),
+        Some(RpcError::invalid_request().code() as i64)
+    );
+
+    // Second GET hits the rate limiter.
+    let resp2 = handlers::handle_get_request(
+        filters.clone(),
+        Some(peer),
+        None,
+        None,
+        "jsonrpc=2.0&method=openwallet&id=2&params=%5B%5D".to_string(),
+        4096,
+    )
+    .await;
+    let body2: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp2.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        error_code(&body2),
+        Some(RpcError::too_many_requests().code() as i64)
+    );
+
+    // Malformed REST query charges the limiter for a fresh peer.
+    let app = attach_rest_v1_routes(Router::new(), filters);
+    let peer2: SocketAddr = "198.51.100.8:1234".parse().unwrap();
+    let req = |uri: &str| {
+        let mut r = HttpRequest::builder().uri(uri).body(Body::empty()).unwrap();
+        r.extensions_mut().insert(peer2);
+        r
+    };
+    let r1 = app
+        .clone()
+        .oneshot(req("/api/v1/blocks/transfers?from=1&from=2"))
+        .await
+        .unwrap();
+    let j1: Value =
+        serde_json::from_slice(&axum::body::to_bytes(r1.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        error_code(&j1),
+        Some(RpcError::invalid_params().code() as i64)
+    );
+
+    let r2 = app
+        .clone()
+        .oneshot(req("/api/v1/blocks/transfers?from=1&from=2"))
+        .await
+        .unwrap();
+    let j2: Value =
+        serde_json::from_slice(&axum::body::to_bytes(r2.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        error_code(&j2),
+        Some(RpcError::too_many_requests().code() as i64)
+    );
+
+    // Over-depth POST /api/v1/reconcile/balances charges the limiter for a fresh peer.
+    let peer3: SocketAddr = "198.51.100.9:1234".parse().unwrap();
+    let deep = format!("{}{}", "[".repeat(35), "]".repeat(35));
+    let post_deep = || {
+        let mut r = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/v1/reconcile/balances")
+            .header(axum::http::header::CONTENT_LENGTH, deep.len().to_string())
+            .body(Body::from(deep.clone()))
+            .unwrap();
+        r.extensions_mut().insert(peer3);
+        r
+    };
+    let d1 = app.clone().oneshot(post_deep()).await.unwrap();
+    let dj1: Value =
+        serde_json::from_slice(&axum::body::to_bytes(d1.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        error_code(&dj1),
+        Some(RpcError::invalid_params().code() as i64)
+    );
+    let d2 = app.oneshot(post_deep()).await.unwrap();
+    let dj2: Value =
+        serde_json::from_slice(&axum::body::to_bytes(d2.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        error_code(&dj2),
+        Some(RpcError::too_many_requests().code() as i64)
+    );
+}

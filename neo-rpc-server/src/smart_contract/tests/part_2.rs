@@ -800,8 +800,10 @@ async fn execute_script_serializes_nested_and_sessionless_iterators() {
     let entry_val = &rendered2["value"][0]["value"];
     assert_eq!(entry_val["type"], "InteropInterface");
     assert_eq!(entry_val["interface"], "IIterator");
-    assert!(entry_val.get("id").and_then(Value::as_str).is_some());
+    let iter_uuid = uuid::Uuid::parse_str(entry_val["id"].as_str().unwrap()).unwrap();
     assert!(sess.has_iterators());
+    assert_eq!(sess.traverse_iterator(&iter_uuid, 0).unwrap(), vec![]);
+    assert_eq!(sess.traverse_iterator(&iter_uuid, 1).unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

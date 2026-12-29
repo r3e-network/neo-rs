@@ -65,7 +65,7 @@ macro_rules! impl_numeric_convertible {
                     if value.is_nan() || value.is_infinite() {
                         return Err(invalid_params(format!(
                             "Invalid numeric value: {}",
-                            value_to_string_display(token)
+                            crate::rpc_helpers::preview_value(token)
                         )));
                     }
 
@@ -163,7 +163,7 @@ impl RpcConvertible for ContractNameOrHashOrId {
 impl RpcConvertible for Uuid {
     fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
         let text = expect_string(token, "Expected UUID string")?;
-        Self::from_str(text.trim()).map_err(|_| invalid_params(format!("Invalid UUID: {text}")))
+        Self::from_str(text.trim()).map_err(|_| invalid_read_text("Invalid UUID", &text))
     }
 }
 
@@ -207,7 +207,7 @@ fn number_or_text<T>(
     let invalid = || {
         invalid_params(format!(
             "Invalid {what}: {}",
-            value_to_string_display(token)
+            crate::rpc_helpers::preview_value(token)
         ))
     };
     match token {
@@ -224,9 +224,12 @@ fn number_or_text<T>(
             }
             Ok(from_number(rounded))
         }
-        Value::String(text) => {
-            from_text(text).ok_or_else(|| invalid_params(format!("Invalid {what}: {text}")))
-        }
+        Value::String(text) => from_text(text).ok_or_else(|| {
+            invalid_params(format!(
+                "Invalid {what}: {}",
+                crate::rpc_helpers::preview_text(text)
+            ))
+        }),
         _ => Err(invalid_params(format!("Expected {what}"))),
     }
 }
@@ -250,14 +253,6 @@ fn value_as_boolean(value: &Value) -> bool {
         Value::String(s) => !s.is_empty(),
         // Matches C# `JToken.AsBoolean()` semantics: arrays/objects are always truthy.
         Value::Array(_) | Value::Object(_) => true,
-    }
-}
-
-#[inline]
-fn value_to_string_display(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
     }
 }
 

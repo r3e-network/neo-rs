@@ -1088,15 +1088,19 @@ pub(super) async fn handle_get_request(
                     _ => false,
                 };
                 if requires_auth {
-                    (
-                        Some(RpcResponseBody::Value(error_response(
-                            obj.get("id").cloned(),
-                            RpcError::invalid_request().with_data(
-                                "Authenticated and wallet RPC methods require HTTP POST",
-                            ),
-                        ))),
-                        false,
-                    )
+                    if let Some(outcome) = charge_standard_rate_limit(&filters, Some(client_ip)) {
+                        (outcome.response, outcome.unauthorized)
+                    } else {
+                        (
+                            Some(RpcResponseBody::Value(error_response(
+                                obj.get("id").cloned(),
+                                RpcError::invalid_request().with_data(
+                                    "Authenticated and wallet RPC methods require HTTP POST",
+                                ),
+                            ))),
+                            false,
+                        )
+                    }
                 } else if !query_is_heavy
                     && raw_query.len() <= INLINE_POST_MAX_BYTES
                     && can_execute_object_inline(&obj, &filters)
@@ -1148,7 +1152,7 @@ pub(super) async fn handle_get_request(
     http_response
 }
 
-fn charge_standard_rate_limit(
+pub(super) fn charge_standard_rate_limit(
     filters: &RpcFilters,
     client_ip: Option<IpAddr>,
 ) -> Option<RequestOutcome> {
@@ -1508,7 +1512,8 @@ pub(crate) fn resolve_rpc_handler(
     };
 
     let Some(handler) = lookup_rpc_handler(&server_arc, &method_key)? else {
-        return Err(RpcError::method_not_found().with_data(method.to_string()));
+        return Err(RpcError::method_not_found()
+            .with_data(crate::rpc_helpers::preview_text(method).into_owned()));
     };
 
     Ok((server_arc, handler))

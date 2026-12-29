@@ -1059,8 +1059,12 @@ pub(crate) fn get_batch_nep17_balances(
         let text = entry
             .as_str()
             .ok_or_else(|| invalid_params("every address entry must be a string"))?;
-        let hash = address_hash(text.trim(), address_version)
-            .map_err(|_| invalid_params(format!("invalid Neo N3 address '{text}'")))?;
+        let hash = address_hash(text.trim(), address_version).map_err(|_| {
+            invalid_params(format!(
+                "invalid Neo N3 address '{}'",
+                crate::rpc_helpers::preview_text(text)
+            ))
+        })?;
         parsed_hashes.push(hash);
     }
 

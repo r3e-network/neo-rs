@@ -256,6 +256,25 @@ pub(crate) fn required_read_address(
 // This limits error details only, never the length of a valid parameter.
 const MAX_ERROR_INPUT: usize = 128;
 
+pub(crate) fn preview_text(text: &str) -> Cow<'_, str> {
+    if text.len() <= MAX_ERROR_INPUT {
+        Cow::Borrowed(text)
+    } else {
+        let end = text.floor_char_boundary(MAX_ERROR_INPUT);
+        Cow::Owned(format!("{}...", &text[..end]))
+    }
+}
+
+pub(crate) fn preview_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => preview_text(s).into_owned(),
+        other => {
+            let rendered = other.to_string();
+            preview_text(&rendered).into_owned()
+        }
+    }
+}
+
 pub(crate) fn invalid_read_text(label: &str, text: &str) -> RpcError {
     if text.len() > MAX_ERROR_INPUT {
         return invalid_params(label);
@@ -416,7 +435,7 @@ pub fn expect_u64_param(params: &[Value], index: usize, method: &str) -> Result<
 pub fn parse_uint160(params: &[Value], index: usize, method: &str) -> Result<UInt160, RpcError> {
     let text = expect_string_param(params, index, method)?;
     UInt160::from_str(&text)
-        .map_err(|err| invalid_params(format!("invalid UInt160 '{text}': {err}")))
+        .map_err(|err| invalid_params(format!("invalid UInt160 '{}': {err}", preview_text(&text))))
 }
 
 /// Parses a UInt256 from JSON-RPC params.
@@ -424,7 +443,7 @@ pub fn parse_uint160(params: &[Value], index: usize, method: &str) -> Result<UIn
 pub fn parse_uint256(params: &[Value], index: usize, method: &str) -> Result<UInt256, RpcError> {
     let text = expect_string_param(params, index, method)?;
     UInt256::from_str(&text)
-        .map_err(|err| invalid_params(format!("invalid UInt256 '{text}': {err}")))
+        .map_err(|err| invalid_params(format!("invalid UInt256 '{}': {err}", preview_text(&text))))
 }
 
 /// Parses a hex-only UInt256 parameter; a value that is not a hash reports
@@ -436,7 +455,8 @@ pub fn expect_hex_hash_param(
     method: &str,
 ) -> Result<UInt256, RpcError> {
     let text = expect_string_param(params, index, method)?;
-    UInt256::from_str(&text).map_err(|err| invalid_params(format!("invalid hash '{text}': {err}")))
+    UInt256::from_str(&text)
+        .map_err(|err| invalid_params(format!("invalid hash '{}': {err}", preview_text(&text))))
 }
 
 /// Parses a hash (UInt256) parameter, accepting both hex and base64.
@@ -528,5 +548,16 @@ mod tests {
             invalid_read_value("bad", &json!([1])).data(),
             Some("bad: [1]")
         );
+    }
+
+    #[test]
+    fn preview_truncates_utf8_safely() {
+        assert_eq!(preview_text("short"), "short");
+        let long = "é".repeat(100);
+        let p = preview_text(&long);
+        assert!(p.ends_with("..."));
+        assert!(p.len() <= MAX_ERROR_INPUT + 3);
+        let v = preview_value(&json!(long));
+        assert!(v.ends_with("..."));
     }
 }

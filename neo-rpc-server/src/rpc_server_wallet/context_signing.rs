@@ -101,8 +101,12 @@ fn required_csharp_string_arg(
     name: &str,
 ) -> Result<String, RpcError> {
     let val = crate::rpc_helpers::required_read_param(params, index, name)?;
-    neo_primitives::codec::json::as_csharp_string(val)
-        .ok_or_else(|| invalid_params(format!("Invalid System.String value: {val}")))
+    neo_primitives::codec::json::as_csharp_string(val).ok_or_else(|| {
+        invalid_params(format!(
+            "Invalid System.String value: {}",
+            crate::rpc_helpers::preview_value(val)
+        ))
+    })
 }
 
 fn parse_avoid_replay_arg(params: &[Value], index: usize) -> Result<bool, RpcError> {

@@ -260,18 +260,28 @@ pub(super) fn parse_witness_scope(text: &str) -> Result<WitnessScope, RpcError> 
         return Err(invalid_params("Witness scope cannot be empty"));
     }
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        let byte = trimmed
-            .parse::<u8>()
-            .map_err(|_| invalid_params(format!("Invalid witness scope: {text}")))?;
-        return WitnessScope::from_byte(byte)
-            .ok_or_else(|| invalid_params(format!("Invalid witness scope combination: {text}")));
+        let byte = trimmed.parse::<u8>().map_err(|_| {
+            invalid_params(format!(
+                "Invalid witness scope: {}",
+                crate::rpc_helpers::preview_text(text)
+            ))
+        })?;
+        return WitnessScope::from_byte(byte).ok_or_else(|| {
+            invalid_params(format!(
+                "Invalid witness scope combination: {}",
+                crate::rpc_helpers::preview_text(text)
+            ))
+        });
     }
 
     let mut value: u8 = 0;
     for part in trimmed.split(['|', ',']) {
         let part = part.trim();
         if part.is_empty() {
-            return Err(invalid_params(format!("Invalid witness scope: {text}")));
+            return Err(invalid_params(format!(
+                "Invalid witness scope: {}",
+                crate::rpc_helpers::preview_text(text)
+            )));
         }
         let flag = match part {
             "None" => 0x00,
@@ -280,7 +290,12 @@ pub(super) fn parse_witness_scope(text: &str) -> Result<WitnessScope, RpcError> 
             "CustomGroups" => WitnessScope::CUSTOM_GROUPS.bits(),
             "WitnessRules" => WitnessScope::WITNESS_RULES.bits(),
             "Global" => WitnessScope::GLOBAL.bits(),
-            other => return Err(invalid_params(format!("Unknown witness scope: {other}"))),
+            other => {
+                return Err(invalid_params(format!(
+                    "Unknown witness scope: {}",
+                    crate::rpc_helpers::preview_text(other)
+                )));
+            }
         };
 
         if flag == WitnessScope::GLOBAL.bits() && value != 0 {
@@ -291,8 +306,12 @@ pub(super) fn parse_witness_scope(text: &str) -> Result<WitnessScope, RpcError> 
         value |= flag;
     }
 
-    WitnessScope::from_byte(value)
-        .ok_or_else(|| invalid_params(format!("Invalid witness scope combination: {text}")))
+    WitnessScope::from_byte(value).ok_or_else(|| {
+        invalid_params(format!(
+            "Invalid witness scope combination: {}",
+            crate::rpc_helpers::preview_text(text)
+        ))
+    })
 }
 
 #[cfg(test)]

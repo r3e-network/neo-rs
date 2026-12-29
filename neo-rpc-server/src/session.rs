@@ -397,6 +397,16 @@ impl Session {
         max_items: usize,
     ) -> Option<(Vec<StackItem>, bool)> {
         let iterator_interop = interface.as_any().downcast_ref::<IteratorInterop>()?;
+        if max_items > 0
+            && let Err(err) = self.snapshot.try_prepare_read()
+        {
+            tracing::warn!(
+                target: "neo::rpc",
+                error = %err,
+                "failed to prepare snapshot read for iterator drain"
+            );
+            return None;
+        }
         let iterator_id = iterator_interop.id();
 
         let existing_uuid = self.iterator_lookup.lock().remove(&iterator_id);
@@ -441,7 +451,9 @@ impl Session {
         let Some(entry) = iterators.get_mut(iterator_id) else {
             return Err(crate::rpc_error::RpcError::unknown_iterator());
         };
-        self.snapshot.try_prepare_read().map_err(internal_error)?;
+        if count > 0 {
+            self.snapshot.try_prepare_read().map_err(internal_error)?;
+        }
 
         let mut remaining = count;
         let mut values = Vec::new();
