@@ -677,6 +677,71 @@ mod tests {
     }
 
     #[test]
+    fn inbound_promotion_is_atomic() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let network = settings.network;
+        let node = Arc::new(LocalNode::new(settings, 10333, "/agent".to_string()));
+        node.apply_channels_config(&ChannelsConfig {
+            max_connections: 1,
+            max_connections_per_address: 1,
+            ..Default::default()
+        });
+        let addr: SocketAddr = "198.51.100.88:20333".parse().unwrap();
+
+        let (tx, _rx) = mpsc::channel(8);
+        let (rtx, _rrx) = mpsc::channel(8);
+        let id = crate::p2p::allocate_peer_id();
+        let peer = PeerRef::new(id, tx, rtx);
+        let slot_key = peer.label();
+        let snap = RemoteNodeSnapshot {
+            remote_address: addr,
+            remote_port: 20333,
+            listen_tcp_port: 20333,
+            last_block_index: 1,
+            version: 0,
+            services: 1,
+            timestamp: 100,
+        };
+        let v = VersionPayload::create(network, 1, "/neo:3.11.6".to_string(), vec![]);
+
+        assert_eq!(node.try_reserve_inbound_slot(&slot_key, addr), Ok(()));
+        assert!(node.try_reserve_inbound_slot("other", addr).is_err());
+        assert!(node.allow_new_connection_for_peer(&snap, &v, false, Some(&slot_key)));
+        node.register_remote_node_with_direction(peer, snap.clone(), v.clone(), true);
+        assert_eq!(node.pending_inbound_count(), 0);
+        assert_eq!(node.connected_peers_count(), 1);
+        assert_eq!(node.occupied_connection_slots(), 1);
+        assert!(node.try_reserve_inbound_slot("other", addr).is_err());
+        let _ = node.unregister_remote_node(id);
+
+        for round in 0..200u32 {
+            let (tx, _rx) = mpsc::channel(8);
+            let (rtx, _rrx) = mpsc::channel(8);
+            let id = crate::p2p::allocate_peer_id();
+            let peer = PeerRef::new(id, tx, rtx);
+            let slot_key = peer.label();
+            assert_eq!(node.try_reserve_inbound_slot(&slot_key, addr), Ok(()));
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let n = Arc::clone(&node);
+            let b = Arc::clone(&barrier);
+            let t = std::thread::spawn(move || {
+                b.wait();
+                n.try_reserve_inbound_slot("intruder", addr)
+            });
+            let v_round =
+                VersionPayload::create(network, round + 10, "/neo:3.11.6".to_string(), vec![]);
+            barrier.wait();
+            node.register_remote_node_with_direction(peer, snap.clone(), v_round, true);
+
+            assert!(t.join().unwrap().is_err());
+            assert_eq!(node.occupied_connection_slots(), 1);
+            assert_eq!(node.pending_inbound_count(), 0);
+            let _ = node.unregister_remote_node(id);
+        }
+    }
+
+    #[test]
     fn remote_node_snapshot_touch_is_monotonic() {
         let mut snap = RemoteNodeSnapshot {
             remote_address: "127.0.0.1:20333".parse().unwrap(),

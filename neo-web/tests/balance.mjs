@@ -792,11 +792,16 @@ test("LightClient.sync isolates duplicate and throwing listeners per run", async
 test("page disables sign during send and resets stale sync state on superseded start", async () => {
   let rejectRelay;
   let startCalls = 0;
+  let blockCountCalls = 0;
   let releaseFirstStart;
   class Client {
     started = true;
     rpc = {
-      async blockCount() { return 16; },
+      blockCount() {
+        blockCountCalls++;
+        if (blockCountCalls === 3) return Promise.reject(new Error("second blockCount failed"));
+        return Promise.resolve(16);
+      },
       relay() { return new Promise((_res, rej) => { rejectRelay = rej; }); },
     };
     close() {}
@@ -930,4 +935,95 @@ test("balance stops stateRoot lookback when closed mid-request", async () => {
   resolveRoot({ index: 5, witnesses: [], roothash: "root" });
   await assert.rejects(pending, /superseded/);
   assert.deepEqual(queriedRoots, [5]);
+});
+
+function startRacePage(failSecondStart) {
+  const closed = [];
+  let nextChain = 0;
+  let blockCountCalls = 0;
+  let blockHashCalls = 0;
+  let lastHeaderIndex = 0;
+  let releaseFirstHash;
+  let releaseSecondOuterCount;
+  let releaseSecondInnerCount;
+  const rpc = {
+    blockCount() {
+      blockCountCalls++;
+      if (blockCountCalls === 4) {
+        return new Promise((resolve) => { releaseSecondOuterCount = resolve; });
+      }
+      if (blockCountCalls === 5) {
+        return new Promise((resolve, reject) => {
+          releaseSecondInnerCount = () =>
+            failSecondStart ? reject(new Error("inner rpc boom")) : resolve(82);
+        });
+      }
+      return Promise.resolve(blockCountCalls >= 6 ? 82 : 81);
+    },
+    async header(h) { lastHeaderIndex = h; return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    blockHash(h) {
+      blockHashCalls++;
+      if (blockHashCalls === 1) {
+        return new Promise((resolve) => { releaseFirstHash = () => resolve(`0xhash_${h}`); });
+      }
+      return Promise.resolve(`0xhash_${h}`);
+    },
+  };
+  const web = {
+    request(method, payload) {
+      if (method === "chain_open") return { chain: nextChain++, index: lastHeaderIndex, hash: `0xhash_${lastHeaderIndex}` };
+      if (method === "chain_close") { closed.push(payload.chain); return {}; }
+      if (method === "chain_tip") return { index: 81, hash: "0xtip" };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const page = loadPage(LightClient, {
+    loadNeoWeb: async () => web,
+    NeoRpc: class { constructor() { return rpc; } },
+  });
+  return {
+    ...page,
+    closed,
+    releaseFirstHash: () => releaseFirstHash(),
+    releaseSecondOuterCount: (v) => releaseSecondOuterCount(v),
+    releaseSecondInnerCount: () => releaseSecondInnerCount(),
+  };
+}
+
+test("superseded start does not abort newer in-flight LightClient.start", async () => {
+  const { elements, fire, closed, releaseFirstHash, releaseSecondOuterCount, releaseSecondInnerCount } =
+    startRacePage(false);
+  await fire("connect", "submit");
+  const s1 = fire("start");
+  await new Promise((r) => setImmediate(r));
+  const s2 = fire("start");
+  await new Promise((r) => setImmediate(r));
+  releaseFirstHash();
+  releaseSecondOuterCount(82);
+  await new Promise((r) => setImmediate(r));
+  releaseSecondInnerCount();
+  await Promise.all([s1, s2]);
+  assert.match(elements["anchor-info"].textContent, /block 81/);
+  assert.equal(elements.sync.disabled, false);
+  assert.ok(closed.includes(0));
+});
+
+test("failed newer start cleans up stale chain opened by superseded start", async () => {
+  const { elements, fire, closed, releaseFirstHash, releaseSecondOuterCount, releaseSecondInnerCount } =
+    startRacePage(true);
+  await fire("connect", "submit");
+  const s1 = fire("start");
+  await new Promise((r) => setImmediate(r));
+  const s2 = fire("start");
+  await new Promise((r) => setImmediate(r));
+  releaseFirstHash();
+  releaseSecondOuterCount(82);
+  await new Promise((r) => setImmediate(r));
+  releaseSecondInnerCount();
+  await Promise.all([s1, s2]);
+  assert.equal(elements.status.textContent, "inner rpc boom");
+  assert.equal(elements["anchor-info"].textContent, "none");
+  assert.equal(elements.sync.disabled, true);
+  assert.ok(closed.includes(0));
 });

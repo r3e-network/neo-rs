@@ -169,13 +169,7 @@ impl Nep6Wallet {
     /// material and no password is available, [`WalletError::WalletLocked`] when
     /// the key cannot be recovered, and a scrypt error when encryption fails.
     pub fn to_json(&self, password: &str) -> WalletResult<String> {
-        to_pretty_json(
-            &self.to_file(
-                self.resolved_password(password)
-                    .as_deref()
-                    .map(String::as_str),
-            )?,
-        )
+        to_pretty_json(&self.to_file_resolved(password)?)
     }
 
     /// Opens an existing NEP-6 wallet from a file (primary implementation).
@@ -246,8 +240,17 @@ impl Nep6Wallet {
     /// exclusively as the `key` (NEP-2) field, so writing such an account
     /// without one silently turns it into a watch-only account on the next
     /// load.
-    pub(super) fn to_file(&self, password: Option<&str>) -> WalletResult<Nep6WalletFile> {
+    pub(super) fn to_file_resolved(&self, password: &str) -> WalletResult<Nep6WalletFile> {
         let accounts = self.accounts.read();
+        let resolved = self.resolved_password(password);
+        self.to_file_locked(&accounts, resolved.as_deref().map(String::as_str))
+    }
+
+    pub(super) fn to_file_locked(
+        &self,
+        accounts: &HashMap<UInt160, Nep6Account>,
+        password: Option<&str>,
+    ) -> WalletResult<Nep6WalletFile> {
         if let Some(pw) = password {
             let has_encrypted = accounts
                 .values()
@@ -289,10 +292,9 @@ impl Nep6Wallet {
         })
     }
 
-    pub(super) fn write_file(&self, path: &str, password: Option<&str>) -> WalletResult<()> {
+    pub(super) fn write_json_file(path: &str, json: &str) -> WalletResult<()> {
         static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-        let json = to_pretty_json(&self.to_file(password)?)?;
         let target_path = Path::new(path);
         let parent = target_path
             .parent()
@@ -480,6 +482,9 @@ impl Nep6Wallet {
                 }
                 account.deployed = account.deployed || existing.deployed;
             }
+        }
+        if account.lock {
+            account.inner.lock();
         }
         if let Some(old) = accounts.insert(hash, account.clone()) {
             old.inner.revoke();

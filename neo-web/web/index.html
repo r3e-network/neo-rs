@@ -166,9 +166,25 @@
 
     let connectSeq = 0;
     let startSeq = 0;
+    let clientStartSeq = 0;
+    let clientStartDone = 0;
+    let staleOpen = false;
     let syncSeq = 0;
     let transferSeq = 0;
     let syncing = false;
+
+    const resetStaleStart = (targetClient) => {
+      staleOpen = false;
+      targetClient.close();
+      syncSeq++;
+      syncing = false;
+      clearInterval(follow);
+      $("follow").checked = false;
+      clearBalance();
+      clearTransfer();
+      clearChainInfo();
+      updateActionButtons();
+    };
 
     const clearTransfer = () => {
       transferSeq++;
@@ -216,6 +232,9 @@
     $("connect").addEventListener("submit", act(async () => {
       const seq = ++connectSeq;
       startSeq++;
+      clientStartSeq = 0;
+      clientStartDone = 0;
+      staleOpen = false;
       syncSeq++;
       syncing = false;
       clearInterval(follow);
@@ -281,26 +300,26 @@
       const isCurrent = () =>
         cSeq === connectSeq && sSeq === startSeq && client === targetClient;
       const back = Number($("anchor").value) || 0;
+      let issued;
       try {
         const height = (await targetClient.rpc.blockCount()) - 1 - back;
         if (!isCurrent()) return;
+        issued = ++clientStartSeq;
         const { anchor } = await targetClient.start(height);
         if (cSeq !== connectSeq || client !== targetClient) {
           targetClient.close();
           return;
         }
         if (sSeq !== startSeq) {
-          targetClient.close();
-          syncSeq++;
-          syncing = false;
-          clearInterval(follow);
-          $("follow").checked = false;
-          clearBalance();
-          clearTransfer();
-          clearChainInfo();
-          updateActionButtons();
+          if (issued === clientStartSeq) {
+            resetStaleStart(targetClient);
+          } else if (clientStartDone < clientStartSeq) {
+            staleOpen = true;
+          }
           return;
         }
+        clientStartDone = Math.max(clientStartDone, issued);
+        staleOpen = false;
         syncSeq++;
         syncing = false;
         clearInterval(follow);
@@ -312,7 +331,10 @@
         updateActionButtons();
         await sync();
       } catch (error) {
-        if (isCurrent()) throw error;
+        if (isCurrent()) {
+          if (staleOpen) resetStaleStart(targetClient);
+          throw error;
+        }
       }
     }));
 

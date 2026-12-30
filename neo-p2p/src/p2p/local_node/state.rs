@@ -588,6 +588,16 @@ impl LocalNode {
         version: &VersionPayload,
         is_trusted: bool,
     ) -> bool {
+        self.allow_new_connection_for_peer(snapshot, version, is_trusted, None)
+    }
+
+    pub(super) fn allow_new_connection_for_peer(
+        &self,
+        snapshot: &RemoteNodeSnapshot,
+        version: &VersionPayload,
+        is_trusted: bool,
+        reserved_slot_key: Option<&str>,
+    ) -> bool {
         if version.network != self.settings.network {
             return false;
         }
@@ -614,8 +624,12 @@ impl LocalNode {
 
         if let Some(config) = config {
             // SECURITY: Accepted-but-unregistered (pre-Version) inbound connections
-            // occupy slots too, so they must be counted against both caps.
-            let pending_total = self.pending_inbound.read().len();
+            // occupy slots too, so they must be counted against both caps. Exclude
+            // this peer's own reservation while it is still being promoted.
+            let pending = self.pending_inbound.read();
+            let self_reserved =
+                usize::from(reserved_slot_key.is_some_and(|k| pending.contains_key(k)));
+            let pending_total = pending.len().saturating_sub(self_reserved);
 
             if config.max_connections > 0
                 && registry.peers.len() + pending_total >= config.max_connections
@@ -627,11 +641,18 @@ impl LocalNode {
             // The previous implementation used filter().count() which was O(n) and could
             // be exploited by attackers to slow down connection acceptance.
             if config.max_connections_per_address > 0 {
+                let pending_for_ip = pending
+                    .iter()
+                    .filter(|(key, addr)| {
+                        reserved_slot_key != Some(key.as_str())
+                            && Self::normalize_ip(**addr) == remote_ip
+                    })
+                    .count();
                 let per_address = registry
                     .peers_by_ip
                     .get(&remote_ip)
                     .map_or(0, std::collections::HashSet::len)
-                    + self.pending_inbound_for_ip(remote_ip);
+                    + pending_for_ip;
 
                 if per_address >= config.max_connections_per_address {
                     return false;
@@ -679,12 +700,16 @@ impl LocalNode {
         inbound: bool,
     ) {
         let peer_id = peer.id();
+        let slot_key = inbound.then(|| peer.label());
         let remote_addr = snapshot.remote_address;
         let last_block_index = AtomicU32::new(snapshot.last_block_index);
         let last_activity_secs = AtomicU64::new(snapshot.timestamp);
 
         let cleared_old_addr = {
             let mut registry = self.registry.write();
+            if let Some(ref key) = slot_key {
+                self.pending_inbound.write().remove(key);
+            }
             registry.insert_peer(snapshot.clone());
             let prev = registry.remote_nodes.insert(
                 peer_id,

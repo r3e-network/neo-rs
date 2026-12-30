@@ -200,12 +200,8 @@ impl Wallet for Nep6Wallet {
         // unlocked with. Accounts that already carry an encrypted key keep it;
         // transient key material is encrypted here rather than written in the
         // clear. Without any password the write is refused.
-        self.write_file(
-            path,
-            self.resolved_password(password)
-                .as_deref()
-                .map(String::as_str),
-        )
+        let json = self.to_json(password)?;
+        Self::write_json_file(path, &json)
     }
 
     fn change_password(&self, old_password: &str, new_password: &str) -> WalletResult<bool> {
@@ -253,7 +249,7 @@ impl Wallet for Nep6Wallet {
             if let Some(account) = accounts.get_mut(&script_hash) {
                 account.inner.set_nep2_key(Some(new_nep2));
                 account.inner.set_scrypt_parameters(self.scrypt);
-                if account.lock {
+                if account.lock || !self.unlock_state.is_unlocked() {
                     account.inner.lock();
                 }
             }
@@ -311,6 +307,9 @@ impl Wallet for Nep6Wallet {
                 let nep2 = key.to_nep2_with_params(password, version, &self.scrypt)?;
                 account.inner.set_nep2_key(Some(nep2));
                 account.inner.set_scrypt_parameters(self.scrypt);
+                if account.lock {
+                    account.inner.lock();
+                }
             }
         }
         self.unlock_state.set_unlocked(true);
@@ -321,12 +320,9 @@ impl Wallet for Nep6Wallet {
     }
 
     fn lock(&self) {
-        // Revoke secret access first so concurrent account unlocks observe the
-        // locked state before acquiring `self.accounts.write()`, then re-clear
-        // under the write lock in case an in-flight `unlock()` or
-        // `change_password()` finished between the two points.
-        self.unlock_state.set_unlocked(false);
-        self.password.write().0 = None;
+        // Hold `self.accounts.write()` before clearing `unlock_state` and
+        // `password` so concurrent `insert_unlocked_account`, `change_password`,
+        // and `unlock` observe a single atomic transition.
         let mut accounts = self.accounts.write();
         self.unlock_state.set_unlocked(false);
         self.password.write().0 = None;
@@ -336,12 +332,12 @@ impl Wallet for Nep6Wallet {
     }
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
+        let accounts = self.accounts.read();
         if let Some(expected) = self.stored_password()
             && !neo_cryptography::ct_hash_slice_eq(expected.as_bytes(), password.as_bytes())
         {
             return Ok(false);
         }
-        let accounts = self.accounts.read();
         for account in accounts.values() {
             if account.inner.nep2_key().is_some() && !account.inner.verify_password(password)? {
                 return Ok(false);
@@ -354,7 +350,7 @@ impl Wallet for Nep6Wallet {
         let Some(path) = self.path.clone() else {
             return Err(WalletError::Other("wallet has no path".to_string()));
         };
-        let password = {
+        let file = {
             let mut accounts = self.accounts.write();
             let password = self.stored_password();
             if let Some(ref pw) = password {
@@ -366,11 +362,15 @@ impl Wallet for Nep6Wallet {
                         let nep2 = key.to_nep2_with_params(pw, version, &self.scrypt)?;
                         account.inner.set_nep2_key(Some(nep2));
                         account.inner.set_scrypt_parameters(self.scrypt);
+                        if account.lock || !self.unlock_state.is_unlocked() {
+                            account.inner.lock();
+                        }
                     }
                 }
             }
-            password
+            self.to_file_locked(&accounts, password.as_deref().map(String::as_str))?
         };
-        self.write_file(&path, password.as_deref().map(String::as_str))
+        let json = crate::nep6::file_format::to_pretty_json(&file)?;
+        Self::write_json_file(&path, &json)
     }
 }

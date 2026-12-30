@@ -109,6 +109,8 @@ impl LocalNodeActor {
                     "processing connection establishment request"
                 );
 
+                let slot_key = peer.label();
+
                 // SECURITY: Validate peer endpoint before allowing connection
                 if let Err(reason) = validate_peer_endpoint(&snapshot.remote_address) {
                     debug!(
@@ -117,22 +119,23 @@ impl LocalNodeActor {
                         reason = %reason,
                         "connection rejected: invalid endpoint"
                     );
+                    if inbound {
+                        self.state.release_inbound_slot(&slot_key);
+                    }
                     let _ = reply.send(false);
                     return Ok(());
                 }
 
-                // SECURITY: Convert the reservation taken when the inbound TCP
-                // connection was accepted into an established slot. It is
-                // released before the policy check so the caps do not
-                // double-count this connection, and the slot is re-taken by the
-                // peer registry if registration succeeds.
-                if inbound {
-                    self.state.release_inbound_slot(&peer.label());
-                }
-
-                let allowed = self
-                    .state
-                    .allow_new_connection_with_trust(&snapshot, &version, is_trusted);
+                // Keep the inbound reservation held across policy check and
+                // registration; `allow_new_connection_for_peer` excludes this
+                // peer's own reservation and `register_remote_node_with_direction`
+                // consumes it atomically under `registry.write()`.
+                let allowed = self.state.allow_new_connection_for_peer(
+                    &snapshot,
+                    &version,
+                    is_trusted,
+                    inbound.then_some(slot_key.as_str()),
+                );
                 if allowed {
                     let registered =
                         self.peer
@@ -143,7 +146,9 @@ impl LocalNodeActor {
                             remote = %snapshot.remote_address,
                             "connection rejected because peer limits are reached"
                         );
-                        if !inbound {
+                        if inbound {
+                            self.state.release_inbound_slot(&slot_key);
+                        } else {
                             self.state.clear_pending(&snapshot.remote_address);
                         }
                         let _ = reply.send(false);
@@ -170,7 +175,9 @@ impl LocalNodeActor {
                         remote = %snapshot.remote_address,
                         "connection rejected based on local node policy"
                     );
-                    if !inbound {
+                    if inbound {
+                        self.state.release_inbound_slot(&slot_key);
+                    } else {
                         self.state.clear_pending(&snapshot.remote_address);
                     }
                     let _ = reply.send(false);

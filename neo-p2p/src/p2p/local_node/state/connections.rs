@@ -29,16 +29,8 @@ impl LocalNode {
     /// Returns the total number of connection slots in use, counting both
     /// registered peers and pre-Version inbound reservations.
     pub fn occupied_connection_slots(&self) -> usize {
-        self.connected_peers_count() + self.pending_inbound_count()
-    }
-
-    /// Counts pre-Version inbound reservations originating from `ip`.
-    pub(super) fn pending_inbound_for_ip(&self, ip: IpAddr) -> usize {
-        self.pending_inbound
-            .read()
-            .values()
-            .filter(|addr| Self::normalize_ip(**addr) == ip)
-            .count()
+        let registry = self.registry.read();
+        registry.peers.len() + self.pending_inbound.read().len()
     }
 
     /// Reserves a connection slot for an accepted inbound connection before any
@@ -56,30 +48,26 @@ impl LocalNode {
         let config = self.config();
         let remote_ip = Self::normalize_ip(remote);
 
-        // Read the registered counts first so the pending lock is never held
-        // while acquiring the registry lock (keeps a single lock order).
+        // Hold `registry` read lock across `pending_inbound` write lock so a
+        // concurrent slot promotion cannot drop out of both maps between checks.
         let subnet_bucket_key = (!remote_ip.is_loopback() && config.max_connections_per_subnet > 0)
             .then(|| Self::subnet_bucket(remote_ip));
-        let (established_total, established_inbound, established_for_ip, established_for_subnet) = {
-            let registry = self.registry.read();
-            let total = registry.peers.len();
-            let inbound = registry
-                .remote_nodes
-                .values()
-                .filter(|entry| entry.inbound)
-                .count();
-            let for_ip = registry.peers_by_ip.get(&remote_ip).map_or(0, HashSet::len);
-            let for_subnet = subnet_bucket_key.map_or(0, |bucket| {
-                registry
-                    .peers_by_ip
-                    .iter()
-                    .filter(|(ip, _)| Self::subnet_bucket(**ip) == bucket)
-                    .map(|(_, peers)| peers.len())
-                    .sum()
-            });
-            (total, inbound, for_ip, for_subnet)
-        };
-
+        let registry = self.registry.read();
+        let established_total = registry.peers.len();
+        let established_inbound = registry
+            .remote_nodes
+            .values()
+            .filter(|entry| entry.inbound)
+            .count();
+        let established_for_ip = registry.peers_by_ip.get(&remote_ip).map_or(0, HashSet::len);
+        let established_for_subnet = subnet_bucket_key.map_or(0, |bucket| {
+            registry
+                .peers_by_ip
+                .iter()
+                .filter(|(ip, _)| Self::subnet_bucket(**ip) == bucket)
+                .map(|(_, peers)| peers.len())
+                .sum()
+        });
         let mut pending = self.pending_inbound.write();
 
         if config.max_connections > 0 {
@@ -289,9 +277,9 @@ impl LocalNode {
         let remote_ip = Self::normalize_ip(*remote);
         {
             let registry = self.registry.read();
+            let pending = self.pending_inbound.read();
             if config.max_connections > 0 {
-                let current = registry.peers.len() + self.pending_inbound_count();
-                if current >= config.max_connections {
+                if registry.peers.len() + pending.len() >= config.max_connections {
                     return Err("connection limit reached");
                 }
                 let established_inbound = registry
@@ -299,9 +287,7 @@ impl LocalNode {
                     .values()
                     .filter(|entry| entry.inbound)
                     .count();
-                if established_inbound + self.pending_inbound_count()
-                    >= config.max_inbound_connections()
-                {
+                if established_inbound + pending.len() >= config.max_inbound_connections() {
                     return Err("inbound connection limit reached");
                 }
             }
@@ -311,9 +297,11 @@ impl LocalNode {
             // exhaust inbound slots from a single IPv6 /48 or IPv4 /16 subnet.
             if config.max_connections_per_address > 0 {
                 let established = registry.peers_by_ip.get(&remote_ip).map_or(0, HashSet::len);
-                if established + self.pending_inbound_for_ip(remote_ip)
-                    >= config.max_connections_per_address
-                {
+                let reserved = pending
+                    .values()
+                    .filter(|addr| Self::normalize_ip(**addr) == remote_ip)
+                    .count();
+                if established + reserved >= config.max_connections_per_address {
                     return Err("connection limit per address reached");
                 }
             }
@@ -325,9 +313,7 @@ impl LocalNode {
                     .filter(|(ip, _)| Self::subnet_bucket(**ip) == bucket)
                     .map(|(_, peers)| peers.len())
                     .sum();
-                let reserved = self
-                    .pending_inbound
-                    .read()
+                let reserved = pending
                     .values()
                     .filter(|addr| Self::subnet_bucket(Self::normalize_ip(**addr)) == bucket)
                     .count();
@@ -355,8 +341,9 @@ impl LocalNode {
         let config = self.config();
         let remote_ip = Self::normalize_ip(*remote);
         let registry = self.registry.read();
+        let pending = self.pending_inbound.read();
         if config.max_connections > 0 {
-            if registry.peers.len() + self.pending_inbound_count() >= config.max_connections {
+            if registry.peers.len() + pending.len() >= config.max_connections {
                 return false;
             }
             let established_inbound = registry
@@ -364,17 +351,17 @@ impl LocalNode {
                 .values()
                 .filter(|entry| entry.inbound)
                 .count();
-            if established_inbound + self.pending_inbound_count()
-                >= config.max_inbound_connections()
-            {
+            if established_inbound + pending.len() >= config.max_inbound_connections() {
                 return false;
             }
         }
         if config.max_connections_per_address > 0 {
             let established = registry.peers_by_ip.get(&remote_ip).map_or(0, HashSet::len);
-            if established + self.pending_inbound_for_ip(remote_ip)
-                >= config.max_connections_per_address
-            {
+            let reserved = pending
+                .values()
+                .filter(|addr| Self::normalize_ip(**addr) == remote_ip)
+                .count();
+            if established + reserved >= config.max_connections_per_address {
                 return false;
             }
         }
@@ -386,9 +373,7 @@ impl LocalNode {
                 .filter(|(ip, _)| Self::subnet_bucket(**ip) == bucket)
                 .map(|(_, peers)| peers.len())
                 .sum();
-            let reserved = self
-                .pending_inbound
-                .read()
+            let reserved = pending
                 .values()
                 .filter(|addr| Self::subnet_bucket(Self::normalize_ip(**addr)) == bucket)
                 .count();
