@@ -6,10 +6,10 @@ links to the manuals included with the binaries. The one-line installers
 install the programs and an example configuration. Keep the extracted
 archive if you also need the operator scripts.
 
-Start with the [v1.3.1 release notes](releases/v1.3.1.md) for downloads and
-the first manual upgrade from v1.2.0. The v1.3.0 tag has no release assets.
+Start with the [v1.3.2 release notes](releases/v1.3.2.md) for downloads and
+upgrade instructions. The v1.3.0 tag has no release assets.
 
-中文入口 · [v1.3.1 发布与升级](releases/v1.3.1.md) · [一键私网](DEVNET.md) · [节点角色](NODE_ROLES.md) ·
+中文入口 · [v1.3.2 发布与升级](releases/v1.3.2.md) · [一键私网](DEVNET.md) · [节点角色](NODE_ROLES.md) ·
 [管理台](admin-console.md) · [系统服务](SYSTEM_INTEGRATION.md) ·
 [外部 Agent](AGENT_GUIDE.md) · [委员会交易](COUNCIL.md) ·
 [交易所对账](EXCHANGE_INTEGRATION.md)
@@ -70,6 +70,7 @@ results. For launch commands and current defaults use the guides above.
 
 | Evidence | Scope |
 | --- | --- |
+| [v1.3.2 核对记录](releases/v1.3.2-validation.md) | Gates, performance summary, and limits for v1.3.2 |
 | [v1.3.1 核对记录](releases/v1.3.1-validation.md) | Checks and limits for the corrected release |
 | [v1.3.0 发布前核对记录](releases/v1.3.0-validation.md) | Historical installation, distribution, network and replay evidence for the [source tag](releases/v1.3.0.md) |
 | [Bug ledger](BUGFIX_LEDGER.md) and [optimization review](OPTIMIZATION_REVIEW.md) | Initial audit, reproduction records and comparisons |

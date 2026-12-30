@@ -8,12 +8,12 @@ A Rust implementation of Neo N3. Run a full node, operate a validator or
 exchange, or start a local network that produces blocks on your machine.
 
 [![Build Status](https://github.com/r3e-network/neo-rs/workflows/CI/badge.svg)](https://github.com/r3e-network/neo-rs/actions)
-[![Release](https://img.shields.io/badge/release-v1.3.1-brightgreen.svg)](https://github.com/r3e-network/neo-rs/releases/tag/v1.3.1)
+[![Release](https://img.shields.io/badge/release-v1.3.2-brightgreen.svg)](https://github.com/r3e-network/neo-rs/releases/tag/v1.3.2)
 [![Neo N3 target](https://img.shields.io/badge/Neo%20N3-v3.11.6%20Iara-blue.svg)](https://github.com/neo-project/neo/releases/tag/v3.11.6)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust Version](https://img.shields.io/badge/rust-1.100.0-blue.svg)](https://www.rust-lang.org)
 
-[Release notes](docs/releases/v1.3.1.md) · [Documentation](docs/README.md) · [Upgrade guide](docs/UPGRADE_GUIDE.md) · [Architecture](ARCHITECTURE.md)
+[Release notes](docs/releases/v1.3.2.md) · [Documentation](docs/README.md) · [Upgrade guide](docs/UPGRADE_GUIDE.md) · [Architecture](ARCHITECTURE.md)
 
 中文入口 · [快速同步与进度](README.native.md#同步进度) · [一键私网](docs/DEVNET.md) · [节点角色](docs/NODE_ROLES.md) · [管理台](docs/admin-console.md) · [交易所接入](docs/EXCHANGE_INTEGRATION.md) · [委员会签名](docs/COUNCIL.md)
 
@@ -33,7 +33,7 @@ or open the [dark](assets/three_way_benchmark_dark.svg) and
 
 ## Quick Install
 
-Choose a [v1.3.1 download](https://github.com/r3e-network/neo-rs/releases/tag/v1.3.1).
+Choose a [v1.3.2 download](https://github.com/r3e-network/neo-rs/releases/tag/v1.3.2).
 The native archives include `neo-node`, the `neo-anvil` sandbox,
 [`neo-validator`](docs/neo-validator.md), an example profile, scripts and
 [operator guides](README.native.md). Check the archive against the matching
@@ -47,15 +47,15 @@ programs and an example configuration. Review the [Bash](install.sh) or
 **Linux and macOS**
 
 ```sh
-curl -fLO https://github.com/r3e-network/neo-rs/releases/download/v1.3.1/install.sh
-bash install.sh --version v1.3.1
+curl -fLO https://github.com/r3e-network/neo-rs/releases/download/v1.3.2/install.sh
+bash install.sh --version v1.3.2
 ```
 
 **Windows x86-64**
 
 ```powershell
-Invoke-WebRequest https://github.com/r3e-network/neo-rs/releases/download/v1.3.1/install.ps1 -OutFile install.ps1
-$env:NEO_RS_VERSION = 'v1.3.1'
+Invoke-WebRequest https://github.com/r3e-network/neo-rs/releases/download/v1.3.2/install.ps1 -OutFile install.ps1
+$env:NEO_RS_VERSION = 'v1.3.2'
 .\install.ps1
 ```
 

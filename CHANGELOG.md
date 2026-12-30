@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-30
+
+Hardening, concurrency, security, and performance release across 67 commits
+since `v1.3.1`, keeping protocol compatibility aligned with Neo N3 `v3.11.6`
+(`HF_Iara`) and `NeoVM v3.11.5`. See the
+[operator notes](docs/releases/v1.3.2.md) and
+[verification record](docs/releases/v1.3.2-validation.md).
+
+### Performance
+
+- **VM, execution & storage hot paths**: Optimized JIT loop caching, fast-burst syscall dispatch, Block-STM validation, inline storage writes, P-256/SHA-NI hot paths, `HotKeyCache` fast paths, MDBX scans, and `PathTrie` parallel flush thresholds (`vm_add_loop_1000` `-30.8%`, `engine_add_loop_1000` `-29.3%`, `vm_nop_5000` `-22.5%`, `mpt_path_build_1000` `-22.2%`, `mpt_build_1000` `-14.3%`, `mpt_path_build_10000` `-13.8%`, `mpt_get_10000` `-13.7%`, `mpt_get_1000` `-13.1%` vs `pre_cycle17`).
+- **P2P, persistence & RPC hot paths**: Optimized `TaskManager`, wire frames, mempool/persist pipelines, and RPC/WebSocket serialization (`p2p_message_deserialize_500tx_compressed` `-18.7%`, `p2p_block_encode_500tx_compressed` `-16.9%`, `persist_block_ten_ret_txs` `-15.7%`, `persist_block_32_transfers/serial` `-13.8%`, `persist_ten_gas_transfers/verify` `-12.9%`, `p2p_protocol_decode_500tx` `-8.7%`, `p2p_block_decode_500tx_compressed` `-6.8%`, `mempool_preverify_64_signed_transactions/serial` `-6.2%` vs `pre_cycle17`).
+
+### Correctness, Concurrency & Security
+
+- **Protocol, VM, execution & consensus**: Enforced pre-`HF_Iara` limits on reuse, caught `finally`-`ret` transfer rollbacks and unwinds, aligned .NET 10 JSON/number and Base58 parsing, normalized legacy manifest hash collisions and uncompressed group points, aligned `ProtocolSettings::standby_validators` with C# `v3.11.6` `Take(ValidatorsCount)` (including negative counts), deferred proposal state on send error, prevented primary equivocation after self-commit, guarded pending commit signatures, and skipped post-finalization recovery commits.
+- **Storage, MPT & recovery**: Preserved raw-write chronology across dictionary/bulk/owned transitions, synchronized folded-span undo and flat-history tracking, guarded `GlobalNodeCache::clear` shard counts under write locks, fixed pruned MPT batch writes and MDBX iterator pins, tightened checkpoint/journal/audit-tail replay checks, and fixed offline writer locks.
+- **P2P, RPC & Oracle**: Unified `PeerRegistry` behind a single `RwLock` with atomic inbound-slot promotion and teardown reconciliation, preserved ban escalation across cleanup, normalized mapped IPv6 and mixed-separator/RFC 3986 Oracle URL views, bounded Base58 DoS and RPC error echoes, rate-limited REST rejections, ordered WebSocket replay, and hardened MCP simulation signer handling.
+- **Wallets & TEE keystore**: Unified `SqliteWallet` credentials behind one `RwLock`, enforced exclusive file creation and dangling-symlink overwrite safety for `.db3` and NEP-6 wallets (with parent-directory `fsync` and failure cleanup), added orphan `Account` cleanup on contract rebind, locked fast-fail on `import_nep2`, strict contract script/hash binding, displaced default clearing in `AccountIndex`, local witness buffering in `sign_transaction`, atomic `write_owner_only_staged` in `neo-keystore/src/tee`, serialized `TeeWallet` state with metadata-before-state persistence, fail-closed `TeeWallet::open` on missing/corrupt listed keys, atomic default assignment on `import_key`, and post-commit resync in `TeeWalletAdapter::{create_account, delete_account, set_default_account}`.
+- **Browser light client (`neo-web`)**: Fixed start/sync/connect/check/transfer cancellation races, introduced `staleOpen` UI gating, strict `parseValidUntil()` and `parseAnchor()` (`inputmode="numeric"` + `validity.badInput`), shared `loadNeoWeb()` promise with `response.ok` validation, early `rpcUrl`/`network` snapshotting, `committeeValidators` error labeling, and stripped `wif`/`privateKey` from `estimateFees` probes.
+- **Dependencies & tooling**: Upgraded transitive dev-dependency `tiny_http` `0.12.0` → `0.12.2` (`RUSTSEC-2026-0729`, `RUSTSEC-2026-0730`), hardened `neo-anvil` RPC/fork parsing and `neo-validator` checks, updated stale TEE proposal test tuple access and negative `validators_count` integration test, and bounded Python gzip reads.
+
+### Verification
+
+- Verified `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets --profile test`, `neo-node --features full,ai-first,tee,enterprise`, `neo-wallets --all-features`, `neo-keystore --features tee`, and `cargo deny check licenses bans sources advisories`.
+- Verified `run_parity_suite.py --suite all --release` against C# Neo `v3.11.6` / NeoVM `v3.11.5`: **10,454 passed / 0 failed** (`opcodes=196/196`, `syscalls=43/43`, `natives=130/130`).
+- Verified `node --test` (**37/37**), offline browser WASM bundle check (`scripts/test_web_bundle.mjs`), and release workflow fixture tests (`scripts/test_release_workflow.py`).
+
 ## [1.3.1] - 2026-12-28
 
 This release includes the changes under 1.3.0 below. See the

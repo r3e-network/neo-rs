@@ -46,11 +46,11 @@ Use `v1.3.1` for the corrected release.
 
 Use a `v`-prefixed SemVer tag, at most 64 ASCII characters, matching the
 `neo-node` package in the tagged commit. For an approved release such as
-`v1.3.1`, tag the reviewed commit and push only that tag to the intended remote.
+`v1.3.2`, tag the reviewed commit and push only that tag to the intended remote.
 
 ```bash
-git tag -a v1.3.1 -m "neo-rs v1.3.1"
-git push origin refs/tags/v1.3.1
+git tag -a v1.3.2 -m "neo-rs v1.3.2"
+git push origin refs/tags/v1.3.2
 ```
 
 The tag workflow checks the version before building. It packages Linux and

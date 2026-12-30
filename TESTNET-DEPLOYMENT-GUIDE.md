@@ -1,6 +1,6 @@
 # TestNet Deployment Guide
 
-Use this guide for a **public Neo N3 TestNet** full node on neo-rs v1.3.1.
+Use this guide for a **public Neo N3 TestNet** full node on neo-rs v1.3.2.
 For a local chain that produces its own blocks, use [devnet](docs/DEVNET.md).
 
 ## Start a full node

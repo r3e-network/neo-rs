@@ -1,6 +1,6 @@
 # neo-rs 缺陷与修复清单
 
-[v1.3.1 备份恢复与发布核对](releases/v1.3.1-validation.md)列出备份、恢复和发版问题。[v1.3.0 发布前核对记录](releases/v1.3.0-validation.md)另列安装、脚本、浏览器、验证工具和发布流程的问题。以下数字与分支状态以各轮清点时间为准。
+[v1.3.2 Verification Record](releases/v1.3.2-validation.md)汇总 1.3.2 发布前门禁、性能优化与已修复问题。[v1.3.1 备份恢复与发布核对](releases/v1.3.1-validation.md)列出备份、恢复和发版问题。[v1.3.0 发布前核对记录](releases/v1.3.0-validation.md)另列安装、脚本、浏览器、验证工具和发布流程的问题。以下数字与分支状态以各轮清点时间为准。
 
 > 本页保留首轮 266 项的编号、证据和统计口径。[共识恢复与交易隔离](CONSENSUS_RECOVERY_REVIEW.md)另列 62 项，[快照恢复](NCSP_RESTORE_REVIEW.md)新增 27 项，[快速同步与进度复核](NCSP_SYNC_ACCEPTANCE.md)新增 14 项。累计确认并在本地修复 **369 项**，其中运行、客户端和部署 300 项，工具与测试 69 项。快照恢复一轮的 5 项开发中问题单列。
 

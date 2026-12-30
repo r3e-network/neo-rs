@@ -11,14 +11,14 @@ set -euo pipefail
 # Use --project-name NAME if the existing deployment has a custom project name.
 #   bash scripts/rolling-upgrade.sh docker \
 #     --compose-file deployment/exchange/docker-compose.yml \
-#     --image ghcr.io/r3e-network/neo-rs:v1.3.1 --expect-version 1.3.1
+#     --image ghcr.io/r3e-network/neo-rs:v1.3.2 --expect-version 1.3.2
 # After success, persist the same NEO_IMAGE in your deployment configuration.
 #
 # Two local systemd units sharing the installed neo-node executable:
 #   NEO_UPGRADE_DIR=/var/lib/neo-node/upgrades bash scripts/rolling-upgrade.sh systemd \
 #     --service-a neo-exchange-a.service --health-a http://127.0.0.1:9090/healthz \
 #     --service-b neo-exchange-b.service --health-b http://127.0.0.1:9091/healthz \
-#     --version v1.3.1 --expect-version 1.3.1
+#     --version v1.3.2 --expect-version 1.3.2
 # A fresh rolling.* directory is retained for each installation. Omit
 # --version to restart units with the existing installation.
 

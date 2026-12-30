@@ -1,7 +1,7 @@
 # Neo-rs Deployment Guide
 
-> **Version**: 1.3.1
-> **Last Updated**: 2026-12-28
+> **Version**: 1.3.2
+> **Last Updated**: 2026-12-30
 > **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
 
 The native archive includes the backup and restore scripts, the operations

@@ -362,7 +362,7 @@ The limit is inclusive. To resume after H100, repeat the command with a
 higher limit. A malformed limit is an error. Removing the limit requests
 the rest of the package with the same checks. A strict MainNet import from
 genesis has stopped at H5,209. For a comparison across that block, use the
-[offline campaign with trusted C# roots](https://github.com/r3e-network/neo-rs/blob/v1.3.1/docs/PROTOCOL_CONSISTENCY.md#mainnet-acc-imports)
+[offline campaign with trusted C# roots](https://github.com/r3e-network/neo-rs/blob/v1.3.2/docs/PROTOCOL_CONSISTENCY.md#mainnet-acc-imports)
 from the source tree. For production, [choose a verified NCSP package](fast-sync.md#choose-a-source)
 that retains the history your role needs.
 
