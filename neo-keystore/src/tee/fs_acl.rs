@@ -31,6 +31,12 @@ pub(crate) fn restrict_owner_only(path: &Path) -> io::Result<()> {
 
 /// Write `data` to `path` atomically with owner-only access.
 pub(crate) fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_owner_only_staged(path, data).map_err(|(_, err)| err)
+}
+
+/// Same as [`write_owner_only`], also reporting whether `path` was already
+/// replaced before a post-rename failure (such as Unix parent-directory fsync).
+pub(crate) fn write_owner_only_staged(path: &Path, data: &[u8]) -> Result<(), (bool, io::Error)> {
     // Write to an exclusively created sibling temp file, fsync it, lock down its
     // permissions/ACL before swapping into place, and remove the temp file on any
     // error so plaintext never lingers or truncates an existing file on failure.
@@ -56,21 +62,35 @@ pub(crate) fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
         match opts.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
+            Err(err) => return Err((false, err)),
         }
     };
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut replaced = false;
     let result = (|| -> io::Result<()> {
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
         restrict_owner_only(&tmp_path)?;
-        neo_primitives::durable_fs::replace_file_durable(&tmp_path, path)?;
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp_path, path)?;
+            replaced = true;
+            neo_primitives::durable_fs::sync_parent_directory(path)?;
+        }
+        #[cfg(windows)]
+        {
+            neo_primitives::durable_fs::replace_file_durable(&tmp_path, path)?;
+        }
         Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = result {
+        if !replaced {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        return Err((replaced, err));
     }
-    result
+    Ok(())
 }
 
 #[cfg(windows)]

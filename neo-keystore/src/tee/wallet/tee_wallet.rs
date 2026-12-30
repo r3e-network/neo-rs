@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::info;
 
 struct WalletState {
     keys: HashMap<[u8; 20], SealedKey>,
@@ -80,7 +80,9 @@ impl TeeWallet {
             created_at: unix_secs(),
         };
 
-        wallet.write_metadata(Vec::new(), None)?;
+        wallet
+            .write_metadata(Vec::new(), None)
+            .map_err(|(_, e)| e)?;
         info!("Created new TEE wallet: {name}");
 
         Ok(wallet)
@@ -130,16 +132,14 @@ impl TeeWallet {
                 )));
             }
             let key_path = path.join(key_filename);
-            if key_path.exists() {
-                match SealedKey::load_from_file(&key_path) {
-                    Ok(sealed_key) => {
-                        keys.insert(sealed_key.script_hash, sealed_key);
-                    }
-                    Err(e) => {
-                        warn!("Failed to load key {key_filename}: {e}");
-                    }
-                }
+            if !key_path.exists() {
+                return Err(TeeError::Other(format!(
+                    "Missing sealed key file: {key_filename}"
+                )));
             }
+            let sealed_key = SealedKey::load_from_file(&key_path)
+                .map_err(|e| TeeError::Other(format!("Failed to load key {key_filename}: {e}")))?;
+            keys.insert(sealed_key.script_hash, sealed_key);
         }
 
         let default_account = metadata.default_account.and_then(|addr| {
@@ -238,10 +238,14 @@ impl TeeWallet {
                 .or_else(|| Some(sealed_key.address()));
             (key_files, default_addr)
         };
-        if let Err(err) = self.write_metadata(key_files, default_addr) {
-            let _ = std::fs::remove_file(&key_path);
-            return Err(err);
-        }
+        let sync_err = match self.write_metadata(key_files, default_addr) {
+            Ok(()) => None,
+            Err((true, err)) => Some(err),
+            Err((false, err)) => {
+                let _ = std::fs::remove_file(&key_path);
+                return Err(err);
+            }
+        };
 
         {
             let mut state = self.state.write();
@@ -249,6 +253,9 @@ impl TeeWallet {
             if state.default_account.is_none() {
                 state.default_account = Some(script_hash);
             }
+        }
+        if let Some(err) = sync_err {
+            return Err(err);
         }
 
         info!("Created new key in TEE wallet: {}", sealed_key.address());
@@ -292,18 +299,29 @@ impl TeeWallet {
             let default_addr = state
                 .default_account
                 .and_then(|hash| state.keys.get(&hash))
-                .map(SealedKey::address);
+                .map(SealedKey::address)
+                .or_else(|| Some(sealed_key.address()));
             (key_files, default_addr)
         };
-        if let Err(err) = self.write_metadata(key_files, default_addr) {
-            let _ = std::fs::remove_file(&key_path);
+        let sync_err = match self.write_metadata(key_files, default_addr) {
+            Ok(()) => None,
+            Err((true, err)) => Some(err),
+            Err((false, err)) => {
+                let _ = std::fs::remove_file(&key_path);
+                return Err(err);
+            }
+        };
+
+        {
+            let mut state = self.state.write();
+            state.keys.insert(script_hash, sealed_key.clone());
+            if state.default_account.is_none() {
+                state.default_account = Some(script_hash);
+            }
+        }
+        if let Some(err) = sync_err {
             return Err(err);
         }
-
-        self.state
-            .write()
-            .keys
-            .insert(script_hash, sealed_key.clone());
 
         info!("Imported key to TEE wallet: {}", sealed_key.address());
         Ok(sealed_key)
@@ -342,8 +360,15 @@ impl TeeWallet {
                 .collect();
             (key_files, Some(target.address()))
         };
-        self.write_metadata(key_files, default_addr)?;
+        let sync_err = match self.write_metadata(key_files, default_addr) {
+            Ok(()) => None,
+            Err((true, err)) => Some(err),
+            Err((false, err)) => return Err(err),
+        };
         self.state.write().default_account = Some(*script_hash);
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -398,7 +423,11 @@ impl TeeWallet {
             (next_default, key_files, default_addr)
         };
 
-        self.write_metadata(key_files, default_addr)?;
+        let sync_err = match self.write_metadata(key_files, default_addr) {
+            Ok(()) => None,
+            Err((true, err)) => Some(err),
+            Err((false, err)) => return Err(err),
+        };
         {
             let mut state = self.state.write();
             state.keys.remove(script_hash);
@@ -413,12 +442,19 @@ impl TeeWallet {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
 
         info!("Deleted key from TEE wallet: {}", Hex::encode(script_hash));
         Ok(())
     }
 
-    fn write_metadata(&self, keys: Vec<String>, default_account: Option<String>) -> TeeResult<()> {
+    fn write_metadata(
+        &self,
+        keys: Vec<String>,
+        default_account: Option<String>,
+    ) -> Result<(), (bool, TeeError)> {
         let metadata = WalletMetadata {
             name: self.name.clone(),
             version: "1.0.0".to_string(),
@@ -428,8 +464,10 @@ impl TeeWallet {
         };
 
         let metadata_path = self.path.join("wallet.json");
-        let json = serde_json::to_string_pretty(&metadata)?;
-        crate::tee::fs_acl::write_owner_only(&metadata_path, json.as_bytes())?;
+        let json =
+            serde_json::to_string_pretty(&metadata).map_err(|err| (false, TeeError::from(err)))?;
+        crate::tee::fs_acl::write_owner_only_staged(&metadata_path, json.as_bytes())
+            .map_err(|(replaced, err)| (replaced, TeeError::from(err)))?;
         Ok(())
     }
 
@@ -633,6 +671,48 @@ mod tests {
         assert_eq!(
             reopened.default_account().map(|k| k.script_hash),
             live_default
+        );
+    }
+
+    #[test]
+    fn tee_wallet_open_fails_on_missing_or_corrupt_key() {
+        let (temp, enclave) = setup_enclave();
+        let wallet_path = temp.path().join("wallet");
+        let wallet = TeeWallet::create(Arc::clone(&enclave), "strict", &wallet_path).unwrap();
+        let key = wallet.create_key(Some("k1".to_string())).unwrap();
+        let key_file = wallet_path.join(format!("key_{}.json", Hex::encode(&key.script_hash[..8])));
+        drop(wallet);
+
+        std::fs::write(&key_file, b"{corrupt").unwrap();
+        assert!(TeeWallet::open(Arc::clone(&enclave), &wallet_path).is_err());
+
+        std::fs::remove_file(&key_file).unwrap();
+        assert!(TeeWallet::open(enclave, &wallet_path).is_err());
+    }
+
+    #[test]
+    fn tee_wallet_import_key_sets_default_on_empty_wallet() {
+        let (temp, enclave) = setup_enclave();
+        let wallet_path = temp.path().join("wallet");
+        let wallet = TeeWallet::create(Arc::clone(&enclave), "imp", &wallet_path).unwrap();
+        assert!(wallet.default_account().is_none());
+
+        let first = wallet.import_key(&[0x33u8; 32], None).unwrap();
+        assert_eq!(
+            wallet.default_account().map(|k| k.script_hash),
+            Some(first.script_hash)
+        );
+        let second = wallet.import_key(&[0x44u8; 32], None).unwrap();
+        assert_ne!(second.script_hash, first.script_hash);
+        assert_eq!(
+            wallet.default_account().map(|k| k.script_hash),
+            Some(first.script_hash)
+        );
+
+        let reopened = TeeWallet::open(enclave, &wallet_path).unwrap();
+        assert_eq!(
+            reopened.default_account().map(|k| k.script_hash),
+            Some(first.script_hash)
         );
     }
 }
