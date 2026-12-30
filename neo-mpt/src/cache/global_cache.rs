@@ -404,7 +404,8 @@ impl GlobalNodeCache {
     #[allow(dead_code)] // WIP: cache integration not yet wired
     pub fn clear(&self) {
         for shard in &self.shards {
-            shard.lru.write().clear();
+            let mut guard = shard.lru.write();
+            guard.clear();
             shard.len.store(0, Ordering::Release);
         }
     }
@@ -457,7 +458,8 @@ mod tests {
 
     #[test]
     fn put_batch_preserves_last_write_for_duplicates() {
-        let cache = GlobalNodeCache::with_capacity(std::num::NonZeroUsize::new(64).unwrap());
+        let cache = GlobalNodeCache::with_capacity(std::num::NonZeroUsize::new(4096).unwrap());
+        assert_eq!(cache.shards.len(), 64);
         let dup_hash = UInt256::from([0xAA; 32]);
         let old_node = Arc::new(Node::new_leaf(b"old".to_vec()));
         let new_node = Arc::new(Node::new_leaf(b"new".to_vec()));
@@ -470,5 +472,21 @@ mod tests {
         cache.put_batch(items);
         let got = cache.get(&dup_hash).expect("dup hash present");
         assert!(Arc::ptr_eq(&got, &new_node));
+    }
+
+    #[test]
+    fn clear_resets_len_and_allows_remove() {
+        let cache = GlobalNodeCache::with_capacity(std::num::NonZeroUsize::new(4096).unwrap());
+        let key = UInt256::from([0x42; 32]);
+        let node = Arc::new(Node::new_leaf(b"val".to_vec()));
+        cache.put(key, Arc::clone(&node));
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert!(cache.is_empty());
+        cache.put(key, node);
+        assert_eq!(cache.len(), 1);
+        cache.remove(&key);
+        assert!(cache.get(&key).is_none());
+        assert!(cache.is_empty());
     }
 }

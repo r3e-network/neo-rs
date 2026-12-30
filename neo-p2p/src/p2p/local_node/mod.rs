@@ -74,7 +74,7 @@ use crate::p2p::services::PeerManagerService;
 use crate::p2p::{NetworkMessage, ProtocolMessage};
 use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_protocol::protocol_settings::ProtocolSettings;
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::RwLock;
 use rand::{seq::IteratorRandom, thread_rng};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;

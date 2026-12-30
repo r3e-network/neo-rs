@@ -1035,16 +1035,191 @@ fn lock_during_unlock_leaves_wallet_locked() {
     })
     .to_string();
     let wallet = Arc::new(Nep6Wallet::from_json(&json, cfg).unwrap());
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let done = Arc::new(std::sync::Barrier::new(2));
     let w1 = Arc::clone(&wallet);
+    let s1 = Arc::clone(&start);
+    let d1 = Arc::clone(&done);
     let t1 = std::thread::spawn(move || {
         for _ in 0..8 {
+            s1.wait();
             let _ = w1.unlock("pw");
+            d1.wait();
         }
     });
     for _ in 0..8 {
+        start.wait();
         wallet.lock();
-        assert!(!wallet.unlock_state.is_unlocked());
-        assert!(wallet.stored_password().is_none());
+        done.wait();
+        let acct = wallet.get_default_account().unwrap();
+        let unlocked = wallet.unlock_state.is_unlocked();
+        let has_pw = wallet.stored_password().is_some();
+        let has_key = acct.get_key().is_some();
+        assert_eq!(unlocked, has_pw);
+        assert_eq!(unlocked, has_key);
     }
     t1.join().unwrap();
+    wallet.lock();
+    assert!(!wallet.unlock_state.is_unlocked());
+    assert!(wallet.stored_password().is_none());
+    assert!(wallet.get_default_account().unwrap().get_key().is_none());
+}
+
+fn race_wallet_json(key: &KeyPair, pw: &str, scrypt: ScryptParameters) -> String {
+    let cfg = settings();
+    let nep2 = key
+        .to_nep2_with_params(pw, cfg.address_version, &scrypt)
+        .unwrap();
+    let script = Helper::signature_redeem_script(&key.compressed_public_key());
+    serde_json::json!({
+        "name": "race",
+        "version": "1.0",
+        "scrypt": { "n": scrypt.n, "r": scrypt.r, "p": scrypt.p },
+        "accounts": [{
+            "address": Helper::to_address(&key.get_script_hash(), cfg.address_version),
+            "label": null,
+            "isDefault": true,
+            "lock": false,
+            "key": nep2,
+            "contract": {
+                "script": Base64::encode(&script),
+                "parameters": [{ "name": "sig", "type": "Signature" }],
+                "deployed": false
+            }
+        }]
+    })
+    .to_string()
+}
+
+#[test]
+fn import_races_lock() {
+    let scrypt = ScryptParameters {
+        n: 4096,
+        r: 8,
+        p: 1,
+    };
+    let cfg = settings();
+    for _ in 0..4 {
+        let base = KeyPair::generate().unwrap();
+        let k1 = KeyPair::generate().unwrap();
+        let k2 = KeyPair::generate().unwrap();
+        let k3 = KeyPair::generate().unwrap();
+        let nep2_3 = k3
+            .to_nep2_with_params("other", cfg.address_version, &scrypt)
+            .unwrap();
+        let wallet = Arc::new(
+            Nep6Wallet::from_json(&race_wallet_json(&base, "pw", scrypt), cfg.clone()).unwrap(),
+        );
+        assert!(wallet.unlock("pw").unwrap());
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let w1 = Arc::clone(&wallet);
+        let b1 = Arc::clone(&barrier);
+        let pk1 = k1.private_key().to_vec();
+        let h1 = k1.get_script_hash();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            w1.create_account(&pk1).map(|_| ())
+        });
+
+        let w2 = Arc::clone(&wallet);
+        let b2 = Arc::clone(&barrier);
+        let wif2 = k2.to_wif();
+        let h2 = k2.get_script_hash();
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            w2.import_wif(&wif2).map(|_| ())
+        });
+
+        let w3 = Arc::clone(&wallet);
+        let b3 = Arc::clone(&barrier);
+        let h3 = k3.get_script_hash();
+        let t3 = std::thread::spawn(move || {
+            b3.wait();
+            w3.import_nep2(&nep2_3, "other").map(|_| ())
+        });
+
+        barrier.wait();
+        wallet.lock();
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let r3 = t3.join().unwrap();
+
+        assert!(!wallet.unlock_state.is_unlocked());
+        assert!(wallet.stored_password().is_none());
+        for acct in wallet.get_accounts() {
+            assert!(acct.get_key().is_none());
+        }
+        for (res, hash) in [(r1, h1), (r2, h2), (r3, h3)] {
+            if matches!(res, Err(WalletError::WalletLocked)) {
+                assert!(!wallet.contains(&hash));
+            } else {
+                res.unwrap();
+                assert!(wallet.contains(&hash));
+            }
+        }
+    }
+}
+
+#[test]
+fn import_races_change_password() {
+    let scrypt = ScryptParameters {
+        n: 4096,
+        r: 8,
+        p: 1,
+    };
+    let cfg = settings();
+    for _ in 0..4 {
+        let base = KeyPair::generate().unwrap();
+        let k1 = KeyPair::generate().unwrap();
+        let k2 = KeyPair::generate().unwrap();
+        let k3 = KeyPair::generate().unwrap();
+        let nep2_3 = k3
+            .to_nep2_with_params("pw1", cfg.address_version, &scrypt)
+            .unwrap();
+        let wallet = Arc::new(
+            Nep6Wallet::from_json(&race_wallet_json(&base, "pw1", scrypt), cfg.clone()).unwrap(),
+        );
+        assert!(wallet.unlock("pw1").unwrap());
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let w1 = Arc::clone(&wallet);
+        let b1 = Arc::clone(&barrier);
+        let pk1 = k1.private_key().to_vec();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            w1.create_account(&pk1).unwrap();
+        });
+
+        let w2 = Arc::clone(&wallet);
+        let b2 = Arc::clone(&barrier);
+        let wif2 = k2.to_wif();
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            w2.import_wif(&wif2).unwrap();
+        });
+
+        let w3 = Arc::clone(&wallet);
+        let b3 = Arc::clone(&barrier);
+        let t3 = std::thread::spawn(move || {
+            b3.wait();
+            w3.import_nep2(&nep2_3, "pw1").unwrap();
+        });
+
+        barrier.wait();
+        assert!(wallet.change_password("pw1", "pw2").unwrap());
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+
+        assert!(wallet.verify_password("pw2").unwrap());
+        wallet.lock();
+        assert!(wallet.unlock("pw2").unwrap());
+        assert_eq!(wallet.account_count(), 4);
+        for acct in wallet.get_accounts() {
+            assert!(acct.get_key().is_some());
+        }
+    }
 }

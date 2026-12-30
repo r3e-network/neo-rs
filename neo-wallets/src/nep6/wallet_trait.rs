@@ -28,12 +28,9 @@ impl Wallet for Nep6Wallet {
             return Err(WalletError::WalletLocked);
         }
         let key_pair = KeyPair::from_private_key(private_key)?;
-        let nep2 = self
-            .stored_password()
-            .map(|pw| self.encrypt_for_storage(&key_pair, &pw))
-            .transpose()?;
-        let account = self.account_from_key(key_pair, nep2)?;
-        self.insert_account(account)
+        self.insert_unlocked_account(key_pair, false, None, |kp, nep2| {
+            self.account_from_key(kp, nep2)
+        })
     }
 
     fn create_account_with_contract(
@@ -41,30 +38,32 @@ impl Wallet for Nep6Wallet {
         contract: Contract,
         key_pair: Option<KeyPair>,
     ) -> WalletResult<Arc<dyn WalletAccount>> {
-        let inner = match key_pair {
+        match key_pair {
             Some(key) => {
                 if !self.unlock_state.is_unlocked() {
                     return Err(WalletError::WalletLocked);
                 }
-                let nep2 = self
-                    .stored_password()
-                    .map(|pw| self.encrypt_for_storage(&key, &pw))
-                    .transpose()?;
-                StandardWalletAccount::new_with_key(
-                    key,
+                self.insert_unlocked_account(key, false, None, |kp, nep2| {
+                    let inner = StandardWalletAccount::new_with_key(
+                        kp,
+                        Some(contract),
+                        self.protocol_settings.clone(),
+                        nep2,
+                    );
+                    inner.set_scrypt_parameters(self.scrypt);
+                    Ok(Nep6Account::new(inner, None))
+                })
+            }
+            None => {
+                let inner = StandardWalletAccount::new_watch_only(
+                    contract.script_hash(),
                     Some(contract),
                     self.protocol_settings.clone(),
-                    nep2,
-                )
+                );
+                inner.set_scrypt_parameters(self.scrypt);
+                self.insert_account(Nep6Account::new(inner, None))
             }
-            None => StandardWalletAccount::new_watch_only(
-                contract.script_hash(),
-                Some(contract),
-                self.protocol_settings.clone(),
-            ),
-        };
-        inner.set_scrypt_parameters(self.scrypt);
-        self.insert_account(Nep6Account::new(inner, None))
+        }
     }
 
     fn create_account_watch_only(
@@ -150,12 +149,9 @@ impl Wallet for Nep6Wallet {
             return Err(WalletError::WalletLocked);
         }
         let key_pair = KeyPair::from_wif(wif)?;
-        let nep2 = self
-            .stored_password()
-            .map(|pw| self.encrypt_for_storage(&key_pair, &pw))
-            .transpose()?;
-        let account = self.account_from_key(key_pair, nep2)?;
-        self.insert_account(account)
+        self.insert_unlocked_account(key_pair, false, None, |kp, nep2| {
+            self.account_from_key(kp, nep2)
+        })
     }
 
     fn import_nep2(&self, nep2_key: &str, password: &str) -> WalletResult<Arc<dyn WalletAccount>> {
@@ -164,7 +160,7 @@ impl Wallet for Nep6Wallet {
         if !self.unlock_state.is_unlocked() {
             return Err(WalletError::WalletLocked);
         }
-        let wallet_password = self.stored_password().ok_or(WalletError::WalletLocked)?;
+        let _ = self.stored_password().ok_or(WalletError::WalletLocked)?;
         let version = self.protocol_settings.address_version;
         let default_scrypt = crate::ScryptParameters::default();
         let (key_pair, decrypted_with_wallet_scrypt) = if self.scrypt == default_scrypt {
@@ -191,17 +187,12 @@ impl Wallet for Nep6Wallet {
                 ),
             }
         };
-        let stored_nep2 = if decrypted_with_wallet_scrypt
-            && neo_cryptography::ct_hash_slice_eq(wallet_password.as_bytes(), password.as_bytes())
-        {
-            nep2_key.to_string()
-        } else {
-            key_pair
-                .to_nep2_with_params(&wallet_password, version, &self.scrypt)
-                .map_err(|e| WalletError::SigningFailed(e.to_string()))?
-        };
-        let account = self.account_from_key(key_pair, Some(stored_nep2))?;
-        self.insert_account(account)
+        self.insert_unlocked_account(
+            key_pair,
+            true,
+            Some((nep2_key, password, decrypted_with_wallet_scrypt)),
+            |kp, nep2| self.account_from_key(kp, nep2),
+        )
     }
 
     fn export(&self, path: &str, password: &str) -> WalletResult<()> {
@@ -363,20 +354,23 @@ impl Wallet for Nep6Wallet {
         let Some(path) = self.path.clone() else {
             return Err(WalletError::Other("wallet has no path".to_string()));
         };
-        let password = self.stored_password();
-        if let Some(ref pw) = password {
-            let version = self.protocol_settings.address_version;
+        let password = {
             let mut accounts = self.accounts.write();
-            for account in accounts.values_mut() {
-                if account.inner.nep2_key().is_none()
-                    && let Some(key) = account.inner.key_for_persistence()
-                {
-                    let nep2 = key.to_nep2_with_params(pw, version, &self.scrypt)?;
-                    account.inner.set_nep2_key(Some(nep2));
-                    account.inner.set_scrypt_parameters(self.scrypt);
+            let password = self.stored_password();
+            if let Some(ref pw) = password {
+                let version = self.protocol_settings.address_version;
+                for account in accounts.values_mut() {
+                    if account.inner.nep2_key().is_none()
+                        && let Some(key) = account.inner.key_for_persistence()
+                    {
+                        let nep2 = key.to_nep2_with_params(pw, version, &self.scrypt)?;
+                        account.inner.set_nep2_key(Some(nep2));
+                        account.inner.set_scrypt_parameters(self.scrypt);
+                    }
                 }
             }
-        }
+            password
+        };
         self.write_file(&path, password.as_deref().map(String::as_str))
     }
 }

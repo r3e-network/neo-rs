@@ -902,3 +902,32 @@ test("balance rejects when close or start interleaves with pending proof", async
   await assert.rejects(stale, /superseded/);
   assert.deepEqual(usedChains, []);
 });
+
+test("balance stops stateRoot lookback when closed mid-request", async () => {
+  let resolveRoot;
+  const queriedRoots = [];
+  const client = new LightClient({
+    request(method) {
+      if (method === "chain_open") return { chain: 1, index: 5, hash: "0xabc" };
+      if (method === "chain_close") return {};
+      if (method === "chain_tip") return { index: 5 };
+      throw new Error(`unexpected ${method}`);
+    },
+  }, {
+    async blockCount() { return 6; },
+    async header() { return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash() { return "0xabc"; },
+    stateRoot(h) {
+      queriedRoots.push(h);
+      return new Promise((resolve) => { resolveRoot = resolve; });
+    },
+  });
+  await client.start(5);
+  const pending = client.balance(account, NATIVE_TOKENS.NEO);
+  await new Promise((r) => setImmediate(r));
+  client.close();
+  resolveRoot({ index: 5, witnesses: [], roothash: "root" });
+  await assert.rejects(pending, /superseded/);
+  assert.deepEqual(queriedRoots, [5]);
+});

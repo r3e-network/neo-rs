@@ -576,16 +576,22 @@ impl LocalNodeActor {
             );
         }
 
-        if let Some((_, remote_endpoint)) = self.peer.unregister_connection(peer_id) {
-            let was_pending = self.state.is_pending(&remote_endpoint);
-            self.state.remove_peer(&remote_endpoint);
-            self.state.clear_pending(&remote_endpoint);
+        let peer_conn = self.peer.unregister_connection(peer_id);
+        let was_pending = peer_conn
+            .as_ref()
+            .is_some_and(|(_, ep)| self.state.is_pending(ep));
+        let unregistered_remote = self.state.unregister_remote_node(peer_id);
+        if let Some((_, remote_endpoint)) = peer_conn {
+            if unregistered_remote.is_none() {
+                self.state.remove_peer_if_unowned(&remote_endpoint);
+            }
+            if !self.state.has_remote_peer(&remote_endpoint) {
+                self.state.clear_pending(&remote_endpoint);
+            }
             if was_pending {
                 self.requeue_endpoint(remote_endpoint);
             }
         }
-
-        self.state.unregister_remote_node(peer_id);
         Ok(())
     }
 

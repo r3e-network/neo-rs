@@ -364,17 +364,100 @@ impl Nep6Wallet {
         self.password.write().0 = Some(Zeroizing::new(password.to_string()));
     }
 
+    pub(super) fn passwords_equal(
+        a: Option<&Zeroizing<String>>,
+        b: Option<&Zeroizing<String>>,
+    ) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                neo_cryptography::ct_hash_slice_eq(left.as_bytes(), right.as_bytes())
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn compute_nep2(
+        &self,
+        key_pair: &KeyPair,
+        wallet_password: Option<&str>,
+        precomputed: Option<(&str, &str, bool)>,
+    ) -> WalletResult<Option<String>> {
+        let Some(pw) = wallet_password else {
+            return Ok(None);
+        };
+        if let Some((nep2_key, input_pw, true)) = precomputed
+            && neo_cryptography::ct_hash_slice_eq(pw.as_bytes(), input_pw.as_bytes())
+        {
+            return Ok(Some(nep2_key.to_string()));
+        }
+        self.encrypt_for_storage(key_pair, pw).map(Some)
+    }
+
+    pub(super) fn insert_unlocked_account<F>(
+        &self,
+        key_pair: KeyPair,
+        require_password: bool,
+        precomputed: Option<(&str, &str, bool)>,
+        build: F,
+    ) -> WalletResult<Arc<dyn WalletAccount>>
+    where
+        F: FnOnce(KeyPair, Option<String>) -> WalletResult<Nep6Account>,
+    {
+        let snapshot_pw = {
+            let _accounts = self.accounts.read();
+            if !self.unlock_state.is_unlocked() {
+                return Err(WalletError::WalletLocked);
+            }
+            let pw = self.stored_password();
+            if require_password && pw.is_none() {
+                return Err(WalletError::WalletLocked);
+            }
+            pw
+        };
+        let mut nep2 = self.compute_nep2(
+            &key_pair,
+            snapshot_pw.as_deref().map(String::as_str),
+            precomputed,
+        )?;
+        let mut accounts = self.accounts.write();
+        if !self.unlock_state.is_unlocked() {
+            return Err(WalletError::WalletLocked);
+        }
+        let current_pw = self.stored_password();
+        if require_password && current_pw.is_none() {
+            return Err(WalletError::WalletLocked);
+        }
+        if !Self::passwords_equal(snapshot_pw.as_ref(), current_pw.as_ref()) {
+            nep2 = self.compute_nep2(
+                &key_pair,
+                current_pw.as_deref().map(String::as_str),
+                precomputed,
+            )?;
+        }
+        let account = build(key_pair, nep2)?;
+        Ok(self.insert_account_locked(&mut accounts, account))
+    }
+
     pub(super) fn insert_account(
         &self,
-        mut account: Nep6Account,
+        account: Nep6Account,
     ) -> WalletResult<Arc<dyn WalletAccount>> {
+        let mut accounts = self.accounts.write();
+        Ok(self.insert_account_locked(&mut accounts, account))
+    }
+
+    pub(super) fn insert_account_locked(
+        &self,
+        accounts: &mut HashMap<UInt160, Nep6Account>,
+        mut account: Nep6Account,
+    ) -> Arc<dyn WalletAccount> {
         let hash = account.inner.script_hash();
         // The stored entry and the handle returned below share key material and
         // the wallet-wide unlock flag; locking the wallet revokes both.
         account
             .inner
             .set_unlock_state(Arc::clone(&self.unlock_state));
-        let mut accounts = self.accounts.write();
         if let Some(existing) = accounts.get(&hash) {
             account
                 .inner
@@ -401,7 +484,7 @@ impl Nep6Wallet {
         if let Some(old) = accounts.insert(hash, account.clone()) {
             old.inner.revoke();
         }
-        Ok(Arc::new(account))
+        Arc::new(account)
     }
 
     pub(super) fn encrypt_for_storage(

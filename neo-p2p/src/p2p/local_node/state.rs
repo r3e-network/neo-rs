@@ -37,6 +37,72 @@ impl RemoteActorEntry {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct PeerRegistry {
+    peers: HashMap<SocketAddr, RemoteNodeSnapshot>,
+    peers_by_ip: HashMap<IpAddr, HashSet<SocketAddr>>,
+    remote_nodes: HashMap<PeerId, Arc<RemoteActorEntry>>,
+    remote_peer_ids: HashMap<SocketAddr, PeerId>,
+}
+
+impl PeerRegistry {
+    fn add_peer(&mut self, snapshot: RemoteNodeSnapshot, timestamp: u64) {
+        let addr = snapshot.remote_address;
+        let last_block_index = snapshot.last_block_index;
+        let ip = LocalNode::normalize_ip(addr);
+        let is_new = !self.peers.contains_key(&addr);
+        self.peers
+            .entry(addr)
+            .and_modify(|existing| existing.touch(last_block_index, timestamp))
+            .or_insert(snapshot);
+        if is_new {
+            self.peers_by_ip.entry(ip).or_default().insert(addr);
+        }
+    }
+
+    fn insert_peer(&mut self, snapshot: RemoteNodeSnapshot) {
+        let addr = snapshot.remote_address;
+        let ip = LocalNode::normalize_ip(addr);
+        self.peers.insert(addr, snapshot);
+        self.peers_by_ip.entry(ip).or_default().insert(addr);
+    }
+
+    fn remove_peer(&mut self, addr: &SocketAddr) -> bool {
+        let removed = self.peers.remove(addr).is_some();
+        if removed {
+            let ip = LocalNode::normalize_ip(*addr);
+            if let Some(addrs) = self.peers_by_ip.get_mut(&ip) {
+                addrs.remove(addr);
+                if addrs.is_empty() {
+                    self.peers_by_ip.remove(&ip);
+                }
+            }
+        }
+        removed
+    }
+
+    fn reconcile_removed_addr(&mut self, removed_peer_id: PeerId, addr: SocketAddr) -> bool {
+        let survivor = self
+            .remote_nodes
+            .iter()
+            .filter(|(_, entry)| entry.snapshot.remote_address == addr)
+            .max_by_key(|&(&id, _)| id)
+            .map(|(&id, entry)| (id, entry.live_snapshot()));
+        if self.remote_peer_ids.get(&addr) != Some(&removed_peer_id) {
+            return false;
+        }
+        if let Some((surviving_id, surviving_snap)) = survivor {
+            self.remote_peer_ids.insert(addr, surviving_id);
+            self.insert_peer(surviving_snap);
+            false
+        } else {
+            self.remote_peer_ids.remove(&addr);
+            self.remove_peer(&addr);
+            true
+        }
+    }
+}
+
 /// Represents the local node in the P2P network (mirrors C# Neo.Network.P2P.LocalNode).
 #[derive(Debug)]
 pub struct LocalNode {
@@ -52,15 +118,8 @@ pub struct LocalNode {
     port: RwLock<u16>,
     /// Supported node capabilities.
     capabilities: Arc<RwLock<Vec<NodeCapability>>>,
-    /// Connected peers keyed by their remote socket address.
-    peers: Arc<RwLock<HashMap<SocketAddr, RemoteNodeSnapshot>>>,
-    /// SECURITY: Index of peer addresses by IP for O(1) connection-per-IP lookups.
-    /// This prevents DoS attacks where checking max_connections_per_address was O(n).
-    peers_by_ip: Arc<RwLock<HashMap<IpAddr, HashSet<SocketAddr>>>>,
-    /// Remote node sessions keyed by their unique [`PeerId`].
-    remote_nodes: Arc<RwLock<HashMap<PeerId, Arc<RemoteActorEntry>>>>,
-    /// Secondary endpoint-to-[`PeerId`] index for O(1) height updates.
-    remote_peer_ids: Arc<RwLock<HashMap<SocketAddr, PeerId>>>,
+    /// Synchronized peer snapshots, IP index, and live remote node sessions.
+    pub(super) registry: RwLock<PeerRegistry>,
     /// History of broadcast operations for diagnostics/testing.
     broadcasts: Arc<RwLock<std::collections::VecDeque<BroadcastEvent>>>,
     /// Seed addresses configured via protocol settings.
@@ -91,7 +150,7 @@ pub struct LocalNode {
 
 impl PeerManagerService for LocalNode {
     fn peer_count(&self) -> usize {
-        self.peers.read().len()
+        self.registry.read().peers.len()
     }
 }
 
@@ -111,10 +170,7 @@ impl LocalNode {
                 NodeCapability::tcp_server(port),
                 NodeCapability::full_node(0),
             ])),
-            peers: Arc::new(RwLock::new(HashMap::new())),
-            peers_by_ip: Arc::new(RwLock::new(HashMap::new())),
-            remote_nodes: Arc::new(RwLock::new(HashMap::new())),
-            remote_peer_ids: Arc::new(RwLock::new(HashMap::new())),
+            registry: RwLock::new(PeerRegistry::default()),
             broadcasts: Arc::new(RwLock::new(std::collections::VecDeque::new())),
             seed_list: Arc::new(RwLock::new(Vec::new())),
             pending_connections: Arc::new(RwLock::new(HashSet::new())),
@@ -164,7 +220,7 @@ impl LocalNode {
 
     /// Returns the number of connected peers.
     pub fn connected_peers_count(&self) -> usize {
-        self.read_peers().len()
+        self.registry.read().peers.len()
     }
 
     /// Adds or updates a connected peer snapshot.
@@ -179,38 +235,38 @@ impl LocalNode {
     ) {
         let timestamp = unix_secs();
         let listen_tcp_port = listener_tcp_port.unwrap_or(0);
-        let remote_ip = Self::normalize_ip(remote_address);
-
-        let mut peers = self.write_peers();
-        let is_new = !peers.contains_key(&remote_address);
-
-        peers
-            .entry(remote_address)
-            .and_modify(|snapshot| snapshot.touch(last_block_index, timestamp))
-            .or_insert_with(|| RemoteNodeSnapshot {
-                remote_address,
-                remote_port: remote_address.port(),
-                listen_tcp_port,
-                last_block_index,
-                version,
-                services,
-                timestamp,
-            });
-
-        // SECURITY: Maintain IP index for O(1) lookups
-        if is_new {
-            drop(peers); // Release peers lock before acquiring peers_by_ip lock
-            let mut by_ip = self.peers_by_ip.write();
-            by_ip.entry(remote_ip).or_default().insert(remote_address);
-        }
+        let snapshot = RemoteNodeSnapshot {
+            remote_address,
+            remote_port: remote_address.port(),
+            listen_tcp_port,
+            last_block_index,
+            version,
+            services,
+            timestamp,
+        };
+        self.registry.write().add_peer(snapshot, timestamp);
     }
 
     /// Updates the last known block height for the specified peer.
     pub fn update_peer_height(&self, remote_address: &SocketAddr, last_block_index: u32) {
         let timestamp = unix_secs();
-        let peer_id = self.remote_peer_ids.read().get(remote_address).copied();
-        if let Some(peer_id) = peer_id
-            && let Some(entry) = self.read_remote_nodes().get(&peer_id)
+        {
+            let registry = self.registry.read();
+            if let Some(&peer_id) = registry.remote_peer_ids.get(remote_address)
+                && let Some(entry) = registry.remote_nodes.get(&peer_id)
+            {
+                entry
+                    .last_block_index
+                    .fetch_max(last_block_index, Ordering::Relaxed);
+                entry
+                    .last_activity_secs
+                    .fetch_max(timestamp, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut registry = self.registry.write();
+        if let Some(&peer_id) = registry.remote_peer_ids.get(remote_address)
+            && let Some(entry) = registry.remote_nodes.get(&peer_id)
         {
             entry
                 .last_block_index
@@ -220,7 +276,7 @@ impl LocalNode {
                 .fetch_max(timestamp, Ordering::Relaxed);
             return;
         }
-        if let Some(snapshot) = self.write_peers().get_mut(remote_address) {
+        if let Some(snapshot) = registry.peers.get_mut(remote_address) {
             snapshot.touch(last_block_index, timestamp);
         }
     }
@@ -228,32 +284,31 @@ impl LocalNode {
     /// Removes a peer from the local registry.
     /// SECURITY: Also maintains the peers_by_ip index for O(1) connection-per-IP lookups.
     pub fn remove_peer(&self, address: &SocketAddr) -> bool {
-        let removed = self.write_peers().remove(address).is_some();
+        self.registry.write().remove_peer(address)
+    }
 
-        // SECURITY: Maintain IP index for O(1) lookups
-        if removed {
-            let remote_ip = Self::normalize_ip(*address);
-            let mut by_ip = self.peers_by_ip.write();
-            if let Some(addrs) = by_ip.get_mut(&remote_ip) {
-                addrs.remove(address);
-                if addrs.is_empty() {
-                    by_ip.remove(&remote_ip);
-                }
-            }
+    pub(super) fn remove_peer_if_unowned(&self, address: &SocketAddr) -> bool {
+        let mut registry = self.registry.write();
+        if registry.remote_peer_ids.contains_key(address) {
+            return false;
         }
+        registry.remove_peer(address)
+    }
 
-        removed
+    pub(super) fn has_remote_peer(&self, address: &SocketAddr) -> bool {
+        self.registry.read().remote_peer_ids.contains_key(address)
     }
 
     /// Returns the list of connected peer endpoints.
     pub fn get_peers(&self) -> Vec<SocketAddr> {
-        self.read_peers().keys().copied().collect()
+        self.registry.read().peers.keys().copied().collect()
     }
 
     /// Returns endpoints for currently connected outbound peer sessions only.
     pub fn outbound_peers(&self) -> Vec<SocketAddr> {
-        self.remote_nodes
+        self.registry
             .read()
+            .remote_nodes
             .values()
             .filter(|entry| !entry.inbound)
             .map(|entry| entry.snapshot.remote_address)
@@ -262,17 +317,15 @@ impl LocalNode {
 
     /// Returns detailed snapshots of connected peers, mirroring the data exposed by C# RemoteNode.
     pub fn remote_nodes(&self) -> Vec<RemoteNodeSnapshot> {
-        let mut live_addrs = HashSet::new();
-        let mut snapshots: Vec<RemoteNodeSnapshot> = {
-            let nodes = self.remote_nodes.read();
-            let mut out = Vec::with_capacity(nodes.len());
-            for entry in nodes.values() {
-                live_addrs.insert(entry.snapshot.remote_address);
-                out.push(entry.live_snapshot());
-            }
-            out
-        };
-        for snapshot in self.read_peers().values() {
+        let registry = self.registry.read();
+        let mut live_addrs = HashSet::with_capacity(registry.remote_nodes.len());
+        let mut snapshots =
+            Vec::with_capacity(registry.remote_nodes.len().max(registry.peers.len()));
+        for entry in registry.remote_nodes.values() {
+            live_addrs.insert(entry.snapshot.remote_address);
+            snapshots.push(entry.live_snapshot());
+        }
+        for snapshot in registry.peers.values() {
             if !live_addrs.contains(&snapshot.remote_address) {
                 snapshots.push(snapshot.clone());
             }
@@ -281,13 +334,19 @@ impl LocalNode {
     }
 
     pub(super) fn remote_entries(&self) -> Vec<Arc<RemoteActorEntry>> {
-        self.remote_nodes.read().values().cloned().collect()
+        self.registry
+            .read()
+            .remote_nodes
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Returns snapshots for remote peers tracked by the local node.
     pub fn remote_snapshots(&self) -> Vec<RemoteNodeSnapshot> {
-        self.remote_nodes
+        self.registry
             .read()
+            .remote_nodes
             .values()
             .map(|entry| entry.live_snapshot())
             .collect()
@@ -295,8 +354,9 @@ impl LocalNode {
 
     /// Returns the maximum reported block height across connected peers.
     pub fn max_peer_block_height(&self) -> u32 {
-        self.remote_nodes
+        self.registry
             .read()
+            .remote_nodes
             .values()
             .map(|entry| entry.last_block_index())
             .max()
@@ -425,11 +485,11 @@ impl LocalNode {
     /// Groups entries by IP address (not socket address) and returns one entry per
     /// unique IP, using the version timestamp rather than the snapshot timestamp.
     pub fn address_book(&self) -> Vec<NetworkAddressWithTime> {
-        let guard = self.remote_nodes.read();
+        let guard = self.registry.read();
 
         // Group by IP address, keeping the first entry seen per unique IP.
         let mut seen_ips: HashMap<IpAddr, &RemoteActorEntry> = HashMap::new();
-        for entry in guard.values() {
+        for entry in guard.remote_nodes.values() {
             if entry.snapshot.listen_tcp_port == 0 {
                 continue;
             }
@@ -545,14 +605,21 @@ impl LocalNode {
             return false;
         }
 
-        if !is_trusted {
-            let config = self.config();
-            let peers = self.read_peers();
+        let config = if is_trusted {
+            None
+        } else {
+            Some(self.config())
+        };
+        let registry = self.registry.read();
+
+        if let Some(config) = config {
             // SECURITY: Accepted-but-unregistered (pre-Version) inbound connections
             // occupy slots too, so they must be counted against both caps.
             let pending_total = self.pending_inbound.read().len();
 
-            if config.max_connections > 0 && peers.len() + pending_total >= config.max_connections {
+            if config.max_connections > 0
+                && registry.peers.len() + pending_total >= config.max_connections
+            {
                 return false;
             }
 
@@ -560,10 +627,8 @@ impl LocalNode {
             // The previous implementation used filter().count() which was O(n) and could
             // be exploited by attackers to slow down connection acceptance.
             if config.max_connections_per_address > 0 {
-                drop(peers); // Release peers lock before acquiring peers_by_ip lock
-                let per_address = self
+                let per_address = registry
                     .peers_by_ip
-                    .read()
                     .get(&remote_ip)
                     .map_or(0, std::collections::HashSet::len)
                     + self.pending_inbound_for_ip(remote_ip);
@@ -571,16 +636,12 @@ impl LocalNode {
                 if per_address >= config.max_connections_per_address {
                     return false;
                 }
-            } else {
-                drop(peers);
             }
         }
-        let nodes = self.read_remote_nodes();
-        let duplicate = nodes.values().any(|entry| {
+        let duplicate = registry.remote_nodes.values().any(|entry| {
             let existing_ip = Self::normalize_ip(entry.snapshot.remote_address);
             existing_ip == remote_ip && entry.version.nonce == version.nonce
         });
-        drop(nodes);
 
         !duplicate
     }
@@ -618,99 +679,66 @@ impl LocalNode {
         inbound: bool,
     ) {
         let peer_id = peer.id();
-
-        {
-            let mut peers = self.write_peers();
-            peers.insert(snapshot.remote_address, snapshot.clone());
-        }
-
-        let remote_ip = Self::normalize_ip(snapshot.remote_address);
-        self.peers_by_ip
-            .write()
-            .entry(remote_ip)
-            .or_default()
-            .insert(snapshot.remote_address);
-
-        self.clear_pending(&snapshot.remote_address);
-
         let remote_addr = snapshot.remote_address;
         let last_block_index = AtomicU32::new(snapshot.last_block_index);
         let last_activity_secs = AtomicU64::new(snapshot.timestamp);
 
-        let mut nodes = self.write_remote_nodes();
-        let prev = nodes.insert(
-            peer_id,
-            Arc::new(RemoteActorEntry {
-                peer,
-                snapshot,
-                last_block_index,
-                last_activity_secs,
-                version,
-                inbound,
-            }),
-        );
-        drop(nodes);
+        let cleared_old_addr = {
+            let mut registry = self.registry.write();
+            registry.insert_peer(snapshot.clone());
+            let prev = registry.remote_nodes.insert(
+                peer_id,
+                Arc::new(RemoteActorEntry {
+                    peer,
+                    snapshot,
+                    last_block_index,
+                    last_activity_secs,
+                    version,
+                    inbound,
+                }),
+            );
+            registry.remote_peer_ids.insert(remote_addr, peer_id);
+            if let Some(old) = prev
+                && old.snapshot.remote_address != remote_addr
+            {
+                let old_addr = old.snapshot.remote_address;
+                registry
+                    .reconcile_removed_addr(peer_id, old_addr)
+                    .then_some(old_addr)
+            } else {
+                None
+            }
+        };
 
-        let mut peer_ids = self.remote_peer_ids.write();
-        if let Some(old) = prev
-            && old.snapshot.remote_address != remote_addr
-            && peer_ids.get(&old.snapshot.remote_address) == Some(&peer_id)
-        {
-            peer_ids.remove(&old.snapshot.remote_address);
+        self.clear_pending(&remote_addr);
+        if let Some(old_addr) = cleared_old_addr {
+            self.clear_pending(&old_addr);
         }
-        peer_ids.insert(remote_addr, peer_id);
     }
 
     /// Removes the remote node entry and associated peer snapshot.
     pub fn unregister_remote_node(&self, peer_id: PeerId) -> Option<RemoteNodeSnapshot> {
-        let entry = {
-            let mut nodes = self.write_remote_nodes();
-            nodes.remove(&peer_id)
-        };
-
-        if let Some(entry) = entry {
+        let (entry, removed_addr) = {
+            let mut registry = self.registry.write();
+            let entry = registry.remote_nodes.remove(&peer_id)?;
             let addr = entry.snapshot.remote_address;
-            let owned_addr = {
-                let mut peer_ids = self.remote_peer_ids.write();
-                if peer_ids.get(&addr) == Some(&peer_id) {
-                    peer_ids.remove(&addr);
-                    true
-                } else {
-                    false
-                }
-            };
-            if owned_addr {
-                self.remove_peer(&addr);
-                self.clear_pending(&addr);
-            }
-            Some(entry.live_snapshot())
-        } else {
-            None
+            let removed = registry.reconcile_removed_addr(peer_id, addr);
+            (entry, removed.then_some(addr))
+        };
+        if let Some(addr) = removed_addr {
+            self.clear_pending(&addr);
         }
+        Some(entry.live_snapshot())
     }
 
     /// Returns handles for all registered remote node sessions.
     pub fn remote_peer_refs(&self) -> Vec<PeerRef> {
-        self.read_remote_nodes()
+        self.registry
+            .read()
+            .remote_nodes
             .values()
             .map(|entry| entry.peer.clone())
             .collect()
-    }
-
-    fn read_peers(&self) -> RwLockReadGuard<'_, HashMap<SocketAddr, RemoteNodeSnapshot>> {
-        self.peers.read()
-    }
-
-    fn write_peers(&self) -> RwLockWriteGuard<'_, HashMap<SocketAddr, RemoteNodeSnapshot>> {
-        self.peers.write()
-    }
-
-    fn read_remote_nodes(&self) -> RwLockReadGuard<'_, HashMap<PeerId, Arc<RemoteActorEntry>>> {
-        self.remote_nodes.read()
-    }
-
-    fn write_remote_nodes(&self) -> RwLockWriteGuard<'_, HashMap<PeerId, Arc<RemoteActorEntry>>> {
-        self.remote_nodes.write()
     }
 }
 

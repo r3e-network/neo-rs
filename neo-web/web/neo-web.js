@@ -579,7 +579,7 @@ export class LightClient {
     };
     const { index } = await this.tip();
     ensureCurrent();
-    const stateRoot = await this.#validatedStateRoot(index);
+    const stateRoot = await this.#validatedStateRoot(index, ensureCurrent);
     ensureCurrent();
     const key = await this.#balanceKey(account);
     ensureCurrent();
@@ -610,13 +610,14 @@ export class LightClient {
   }
 
   /** The newest state root at or below `index` that the state validators have signed. */
-  async #validatedStateRoot(index) {
+  async #validatedStateRoot(index, ensureCurrent) {
     for (
       let candidate = index;
       candidate >= 0 && index - candidate < STATE_ROOT_LOOKBACK;
       candidate--
     ) {
       const root = await this.rpc.stateRoot(candidate);
+      ensureCurrent();
       if (root.index !== candidate) {
         throw new NeoWebError("state", "The peer returned a state root for a different height.");
       }

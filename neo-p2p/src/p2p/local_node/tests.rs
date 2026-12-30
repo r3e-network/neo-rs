@@ -566,6 +566,117 @@ mod tests {
     }
 
     #[test]
+    fn unregister_new_session_restores_surviving_peer() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let network = settings.network;
+        let node = LocalNode::new(settings.clone(), 10333, "/agent".to_string());
+        node.apply_channels_config(&ChannelsConfig {
+            max_connections_per_address: 1,
+            ..Default::default()
+        });
+        let addr: SocketAddr = "203.0.113.77:20333".parse().unwrap();
+
+        let (tx1, _rx1) = mpsc::channel(8);
+        let (rtx1, _rrx1) = mpsc::channel(8);
+        let id1 = crate::p2p::allocate_peer_id();
+        let peer1 = PeerRef::new(id1, tx1, rtx1);
+        let snap1 = RemoteNodeSnapshot {
+            remote_address: addr,
+            remote_port: 20333,
+            listen_tcp_port: 20333,
+            last_block_index: 5000,
+            version: 0,
+            services: 1,
+            timestamp: 100,
+        };
+        let v1 = VersionPayload::create(network, 111, "/neo:3.11.6".to_string(), vec![]);
+        node.register_remote_node(peer1, snap1, v1);
+
+        let (tx2, _rx2) = mpsc::channel(8);
+        let (rtx2, _rrx2) = mpsc::channel(8);
+        let id2 = crate::p2p::allocate_peer_id();
+        let peer2 = PeerRef::new(id2, tx2, rtx2);
+        let snap2 = RemoteNodeSnapshot {
+            remote_address: addr,
+            remote_port: 20333,
+            listen_tcp_port: 20333,
+            last_block_index: 10,
+            version: 0,
+            services: 1,
+            timestamp: 200,
+        };
+        let v2 = VersionPayload::create(network, 222, "/neo:3.11.6".to_string(), vec![]);
+        node.register_remote_node(peer2, snap2, v2);
+
+        let _ = node.unregister_remote_node(id2);
+        assert_eq!(node.connected_peers_count(), 1);
+        let nodes = node.remote_nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].last_block_index, 5000);
+
+        node.update_peer_height(&addr, 5050);
+        assert_eq!(node.remote_nodes()[0].last_block_index, 5050);
+
+        let _ = node.unregister_remote_node(id1);
+        assert_eq!(node.connected_peers_count(), 0);
+        assert!(node.remote_nodes().is_empty());
+
+        let v3 = VersionPayload::create(network, 333, "/neo:3.11.6".to_string(), vec![]);
+        let snap3 = RemoteNodeSnapshot {
+            remote_address: addr,
+            remote_port: 20333,
+            listen_tcp_port: 20333,
+            last_block_index: 1,
+            version: 0,
+            services: 1,
+            timestamp: 300,
+        };
+        assert!(node.allow_new_connection(&snap3, &v3));
+    }
+
+    #[test]
+    fn concurrent_add_remove_keeps_ip_index_synced() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let network = settings.network;
+        let node = Arc::new(LocalNode::new(settings, 10333, "/agent".to_string()));
+        node.apply_channels_config(&ChannelsConfig {
+            max_connections_per_address: 1,
+            ..Default::default()
+        });
+        let addr: SocketAddr = "198.51.100.44:20333".parse().unwrap();
+
+        let mut handles = Vec::new();
+        for tid in 0..4u32 {
+            let n = Arc::clone(&node);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..500u32 {
+                    if (tid + i) % 2 == 0 {
+                        n.add_peer(addr, Some(20333), 0, 1, i);
+                    } else {
+                        let _ = n.remove_peer(&addr);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let _ = node.remove_peer(&addr);
+        assert_eq!(node.connected_peers_count(), 0);
+        let snap = RemoteNodeSnapshot {
+            remote_address: addr,
+            remote_port: 20333,
+            listen_tcp_port: 20333,
+            last_block_index: 1,
+            version: 0,
+            services: 1,
+            timestamp: 100,
+        };
+        let v = VersionPayload::create(network, 999, "/neo:3.11.6".to_string(), vec![]);
+        assert!(node.allow_new_connection(&snap, &v));
+    }
+
+    #[test]
     fn remote_node_snapshot_touch_is_monotonic() {
         let mut snap = RemoteNodeSnapshot {
             remote_address: "127.0.0.1:20333".parse().unwrap(),
