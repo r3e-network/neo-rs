@@ -84,6 +84,8 @@ pub(super) enum QueuePushError {
 #[derive(Debug)]
 pub(super) struct QueuedOutboundMessage {
     pub(super) message: NetworkMessage,
+    /// Cached upper-bound wire size computed once at enqueue time.
+    pub(super) wire_size: usize,
     /// Bytes reserved in the peer ledger for this message while it is queued.
     pub(super) estimated_bytes: usize,
     /// Write class chosen at the enqueue site.
@@ -105,10 +107,21 @@ impl OutboundMessageQueue {
         self.messages.front()
     }
 
-    fn push_back(&mut self, message: NetworkMessage, estimated_bytes: usize, class: OutboundClass) {
+    fn back(&self) -> Option<&QueuedOutboundMessage> {
+        self.messages.back()
+    }
+
+    fn push_back(
+        &mut self,
+        message: NetworkMessage,
+        wire_size: usize,
+        estimated_bytes: usize,
+        class: OutboundClass,
+    ) {
         self.record_queued_single_command(message.command());
         self.messages.push_back(QueuedOutboundMessage {
             message,
+            wire_size,
             estimated_bytes,
             class,
         });
@@ -333,13 +346,16 @@ impl OutboundQueues {
         if queue.len() >= max_messages_per_lane {
             return Err(QueuePushError::Full);
         }
-        let estimated_bytes = estimate_message_size(&message);
+        let payload_size = message.payload.wire_payload_size();
+        let wire_size =
+            2 + neo_primitives::codec::var_int::encoded_len(payload_size as u64) + payload_size;
+        let estimated_bytes = estimate_message_bytes(payload_size);
         let max_single = crate::p2p::message::PAYLOAD_MAX_SIZE.saturating_add(64);
         let lane_bytes = self
             .queued_bytes
             .saturating_sub(self.pending_batch.reservation_bytes);
         let flushes_pending_batch = !self.pending_batch.is_empty()
-            && (class.is_immediate() || !self.pending_batch.can_accept(message.wire_size()));
+            && (class.is_immediate() || !self.pending_batch.can_accept(wire_size));
         let effective_queued_bytes = if lane_bytes == 0 && flushes_pending_batch {
             0
         } else {
@@ -352,7 +368,7 @@ impl OutboundQueues {
             return Err(QueuePushError::MemoryLimit);
         }
         self.lane_mut(command)
-            .push_back(message, estimated_bytes, class);
+            .push_back(message, wire_size, estimated_bytes, class);
         self.queued_bytes = self.queued_bytes.saturating_add(estimated_bytes);
         Ok(())
     }
@@ -402,7 +418,7 @@ impl OutboundQueues {
             };
 
             let class = front.class;
-            let wire_bytes = front.message.wire_size();
+            let wire_bytes = front.wire_size;
 
             match class {
                 OutboundClass::Immediate => {
@@ -557,7 +573,6 @@ impl RemoteNode {
             ProtocolMessage::GetData(inv) => inv.inventory_type == InventoryType::Block,
             _ => false,
         };
-        let tracked = is_block_req.then(|| message.payload.clone());
 
         match self.message_queues.push_back_as(
             message,
@@ -566,8 +581,14 @@ impl RemoteNode {
             Self::MAX_MEMORY_PER_PEER,
         ) {
             Ok(()) => {
-                if let Some(req) = tracked {
-                    self.record_outbound_block_request(&req);
+                if is_block_req && let Some(queued) = self.message_queues.lane(command).back() {
+                    let current_height = self.system.current_block_index();
+                    super::inventory::record_block_request(
+                        &mut self.requested_block_ranges,
+                        &mut self.requested_block_hashes,
+                        current_height,
+                        &queued.message.payload,
+                    );
                 }
             }
             Err(QueuePushError::Full) => {
@@ -759,9 +780,15 @@ impl RemoteNode {
     }
 }
 
-fn estimate_message_size(message: &NetworkMessage) -> usize {
+#[inline]
+fn estimate_message_bytes(payload_size: usize) -> usize {
     const BASE_OVERHEAD: usize = 64;
-    BASE_OVERHEAD.saturating_add(message.payload.wire_payload_size())
+    BASE_OVERHEAD.saturating_add(payload_size)
+}
+
+#[cfg(test)]
+fn estimate_message_size(message: &NetworkMessage) -> usize {
+    estimate_message_bytes(message.payload.wire_payload_size())
 }
 
 #[cfg(test)]

@@ -122,7 +122,7 @@ impl MempoolCandidateSource {
         self.by_hash.get(hash).cloned()
     }
 
-    fn ordered_transactions(&mut self, limit: usize) -> Vec<Arc<Transaction>> {
+    fn ordered_transactions(&mut self, limit: usize) -> Vec<(Arc<Transaction>, bool)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -159,16 +159,21 @@ impl MempoolCandidateSource {
         #[cfg(any(feature = "ai-diagnostics", feature = "tee"))]
         {
             let mut pool_guard = pool.lock();
-            if pool_guard.is_automatic_quarantine_enabled() {
-                return pool_guard
-                    .local_proposal_transactions(limit, ConsensusActor::current_time_ms());
-            }
-            pool_guard.get_sorted_verified_transactions(limit)
+            let txs = if pool_guard.is_automatic_quarantine_enabled() {
+                pool_guard.local_proposal_transactions(limit, ConsensusActor::current_time_ms())
+            } else {
+                pool_guard.get_sorted_verified_transactions(limit)
+            };
+            txs.into_iter().map(|tx| (tx, true)).collect()
         }
         #[cfg(not(any(feature = "ai-diagnostics", feature = "tee")))]
         {
             let pool_guard = pool.lock();
-            pool_guard.get_sorted_verified_transactions(limit)
+            pool_guard
+                .get_sorted_verified_transactions(limit)
+                .into_iter()
+                .map(|tx| (tx, true))
+                .collect()
         }
     }
 
@@ -182,7 +187,7 @@ impl MempoolCandidateSource {
         firewall: &neo_system::mempool::TxAnomalyFirewall,
         current_height: u32,
         limit: usize,
-    ) -> Vec<Arc<Transaction>> {
+    ) -> Vec<(Arc<Transaction>, bool)> {
         let scan = limit.saturating_mul(4).max(limit);
         let resolved_entries = runtime.mempool.get_ordered_transactions(scan);
         let mut pool_guard = pool.lock();
@@ -207,7 +212,7 @@ impl MempoolCandidateSource {
             };
             if let Some(tx) = verified_by_hash.get(&hash) {
                 if seen.insert(tx.hash()) {
-                    candidates.push(Arc::clone(tx));
+                    candidates.push((Arc::clone(tx), true));
                 }
                 continue;
             }
@@ -233,7 +238,7 @@ impl MempoolCandidateSource {
                 continue;
             }
             if seen.insert(hash) {
-                candidates.push(Arc::new(tx));
+                candidates.push((Arc::new(tx), false));
             }
         }
 
@@ -241,7 +246,7 @@ impl MempoolCandidateSource {
             for tx in locally_allowed {
                 let tx_hash = tx.hash();
                 if seen.insert(tx_hash) {
-                    candidates.push(tx);
+                    candidates.push((tx, true));
                 }
                 if candidates.len() >= limit {
                     break;
@@ -348,7 +353,16 @@ impl MempoolCandidateSource {
         let mut accepted_hashes: HashSet<UInt256> = HashSet::new();
         let mut accepted_conflicts: HashSet<UInt256> = HashSet::new();
         let total = transactions.len();
-        for (idx, tx) in transactions.into_iter().enumerate() {
+        let ledger_current_index = if total == 0 {
+            0
+        } else {
+            let Some(current) = proposal_read(ledger.current_index(snapshot)) else {
+                self.ledger_read_failed = true;
+                return Vec::new();
+            };
+            current
+        };
+        for (idx, (tx, in_public_pool_verified)) in transactions.into_iter().enumerate() {
             let now = clock();
             if now >= deadline {
                 dropped_slow += total - idx;
@@ -368,39 +382,27 @@ impl MempoolCandidateSource {
                 continue;
             }
 
-            let in_public_pool_verified = self
-                .system
-                .mempool()
-                .lock()
-                .try_get_with_verified(&tx_hash)
-                .is_some_and(|(entry, verified)| {
-                    verified && (Arc::ptr_eq(&entry, &tx) || entry.witnesses() == tx.witnesses())
-                });
-
             // Reject already-persisted, ledger-conflicting, or intra-proposal
             // conflicting transactions before proposing them (essential for
             // sealed TEE privacy candidates that bypassed public mempool admission).
-            let Some(already_on_chain) =
-                proposal_read(ledger.contains_transaction(snapshot, &tx_hash))
-            else {
-                self.ledger_read_failed = true;
-                break;
-            };
-            let Some(conflicts_with_ledger) = proposal_read(ledger.contains_conflict_hash(
+            let Some(presence) = proposal_read(ledger.check_transaction_presence_for_signers(
                 snapshot,
                 &tx_hash,
-                &signer_accounts(tx.as_ref()),
+                tx.signers().iter().map(|signer| &signer.account),
+                ledger_current_index,
                 self.max_traceable_blocks,
             )) else {
                 self.ledger_read_failed = true;
                 break;
             };
+            let unavailable_on_ledger =
+                !matches!(presence, neo_execution::TransactionPresence::Absent);
             let conflicts_with_accepted = super::policy::conflicts_with_context_indexed(
                 tx.as_ref(),
                 &accepted_hashes,
                 &accepted_conflicts,
             );
-            if already_on_chain || conflicts_with_ledger || conflicts_with_accepted {
+            if unavailable_on_ledger || conflicts_with_accepted {
                 if in_public_pool_verified {
                     unscored_evictions.push((tx, TransactionRemovalReason::NoLongerValid));
                 } else {

@@ -540,9 +540,67 @@ impl RpcServerBlockchain {
     }
 
     fn get_raw_transaction_raw(server: &RpcServer, params: &[Value]) -> Result<Vec<u8>, RpcError> {
-        Self::transaction_response(server, params, json_base64_string, |value| {
-            serde_json::to_vec(&value).map_err(internal_error)
-        })
+        let _span = tracing::info_span!("rpc_get_raw_transaction").entered();
+        let hash = required_read_hash(params, 0, "hash")?;
+        let verbose = params.get(1).is_some_and(as_csharp_boolean);
+        let system = server.system();
+
+        if !verbose {
+            let pool_arc = system.context().memory_pool_handle();
+            if let Some(tx) = pool_arc.lock().try_get(&hash) {
+                return json_base64_string(tx.try_to_bytes().map_err(internal_error)?);
+            }
+            let store = Self::point_read_store(&system)?;
+            let ledger = LedgerContract::new();
+            let state = ledger
+                .get_transaction_state(&store, &hash)
+                .map_err(internal_error)?
+                .ok_or_else(RpcError::unknown_transaction)?;
+            let tx = state.into_transaction();
+            drop(store);
+            return json_base64_string(tx.try_to_bytes().map_err(internal_error)?);
+        }
+
+        let store = system.try_read_snapshot().map_err(internal_error)?;
+        let ledger = LedgerContract::new();
+        let state = ledger
+            .get_transaction_state(&store, &hash)
+            .map_err(internal_error)?;
+        let tx_from_pool = if state.is_none() {
+            let pool_arc = system.context().memory_pool_handle();
+            pool_arc.lock().try_get(&hash)
+        } else {
+            None
+        };
+        let tx = tx_from_pool
+            .as_deref()
+            .or_else(|| state.as_ref().map(PersistedTransactionState::transaction))
+            .ok_or_else(RpcError::unknown_transaction)?;
+        let metadata = if let Some(state) = state.as_ref() {
+            let block_index = state.block_index();
+            let current_index = ledger.current_index(&store).map_err(internal_error)?;
+            let lookup_hash = ledger
+                .get_block_hash_by_index(&store, block_index)
+                .map_err(internal_error)?
+                .ok_or_else(|| internal_error("missing block index for persisted transaction"))?;
+            let header = Self::stored_header(&store, &lookup_hash)?
+                .ok_or_else(|| internal_error("missing block header for persisted transaction"))?;
+            Some((
+                confirmations(current_index, header.index()),
+                header.try_hash().map_err(internal_error)?,
+                header.timestamp(),
+            ))
+        } else {
+            None
+        };
+        drop(store);
+        let payload = RpcTxVerbose {
+            tx: RpcTx::new(tx, system.settings()),
+            confirmations: metadata.as_ref().map(|(c, _, _)| *c),
+            blockhash: metadata.as_ref().map(|(_, h, _)| DisplayJson(h)),
+            blocktime: metadata.as_ref().map(|(_, _, t)| *t),
+        };
+        serde_json::to_vec(&payload).map_err(internal_error)
     }
 
     fn get_raw_transaction(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
@@ -1870,6 +1928,239 @@ impl Serialize for HexNonce {
     }
 }
 
+struct Base64Json<'a>(&'a [u8]);
+
+impl Serialize for Base64Json<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.len() <= 192 {
+            let mut buf = [0u8; 256];
+            let written = STANDARD
+                .encode_slice(self.0, &mut buf)
+                .expect("256 bytes fits up to 192 raw bytes in Base64");
+            let text = std::str::from_utf8(&buf[..written]).expect("base64 is ASCII");
+            return serializer.serialize_str(text);
+        }
+        serializer.serialize_str(&Base64::encode(self.0))
+    }
+}
+
+struct HexJson<'a>(&'a [u8]);
+
+impl Serialize for HexJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.len() <= 64 {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut buf = [0u8; 128];
+            for (idx, &byte) in self.0.iter().enumerate() {
+                buf[idx * 2] = HEX[(byte >> 4) as usize];
+                buf[idx * 2 + 1] = HEX[(byte & 0x0F) as usize];
+            }
+            let text = std::str::from_utf8(&buf[..self.0.len() * 2]).expect("hex is ASCII");
+            return serializer.serialize_str(text);
+        }
+        serializer.serialize_str(&Hex::encode(self.0))
+    }
+}
+
+#[derive(Serialize)]
+struct RpcWitness<'a> {
+    invocation: Base64Json<'a>,
+    verification: Base64Json<'a>,
+}
+
+impl<'a> RpcWitness<'a> {
+    fn new(witness: &'a neo_protocol::payloads::Witness) -> Self {
+        Self {
+            invocation: Base64Json(witness.invocation_script()),
+            verification: Base64Json(witness.verification_script()),
+        }
+    }
+}
+
+struct RpcAllowedGroups<'a>(&'a [ECPoint]);
+
+impl Serialize for RpcAllowedGroups<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|group| HexJson(group.as_bytes())))
+    }
+}
+
+struct RpcAllowedContracts<'a>(&'a [UInt160]);
+
+impl Serialize for RpcAllowedContracts<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(DisplayJson))
+    }
+}
+
+struct RpcWitnessRules<'a>(&'a [neo_primitives::codec::WitnessRule]);
+
+impl Serialize for RpcWitnessRules<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(neo_primitives::codec::WitnessRule::to_json),
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct RpcSigner<'a> {
+    account: DisplayJson<'a, UInt160>,
+    scopes: DisplayJson<'a, neo_primitives::WitnessScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowedcontracts: Option<RpcAllowedContracts<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowedgroups: Option<RpcAllowedGroups<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<RpcWitnessRules<'a>>,
+}
+
+impl<'a> RpcSigner<'a> {
+    fn new(signer: &'a neo_protocol::payloads::Signer) -> Self {
+        use neo_primitives::WitnessScope;
+        let scopes = signer.scopes;
+        Self {
+            account: DisplayJson(&signer.account),
+            scopes: DisplayJson(&signer.scopes),
+            allowedcontracts: scopes
+                .contains(WitnessScope::CUSTOM_CONTRACTS)
+                .then_some(RpcAllowedContracts(&signer.allowed_contracts)),
+            allowedgroups: scopes
+                .contains(WitnessScope::CUSTOM_GROUPS)
+                .then_some(RpcAllowedGroups(&signer.allowed_groups)),
+            rules: scopes
+                .contains(WitnessScope::WITNESS_RULES)
+                .then_some(RpcWitnessRules(&signer.rules)),
+        }
+    }
+}
+
+struct RpcTxAttr<'a>(&'a neo_protocol::payloads::TransactionAttribute);
+
+impl Serialize for RpcTxAttr<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use neo_protocol::payloads::TransactionAttribute;
+        use serde::ser::SerializeMap;
+
+        match self.0 {
+            TransactionAttribute::HighPriority => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("type", &DisplayValJson(self.0.type_id()))?;
+                map.end()
+            }
+            TransactionAttribute::OracleResponse(attr) => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("type", &DisplayValJson(self.0.type_id()))?;
+                map.serialize_entry("id", &attr.id)?;
+                map.serialize_entry("code", &DisplayJson(&attr.code))?;
+                map.serialize_entry("result", &Base64Json(&attr.result))?;
+                map.end()
+            }
+            TransactionAttribute::NotValidBefore(attr) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", &DisplayValJson(self.0.type_id()))?;
+                map.serialize_entry("height", &attr.height)?;
+                map.end()
+            }
+            TransactionAttribute::Conflicts(attr) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", &DisplayValJson(self.0.type_id()))?;
+                map.serialize_entry("hash", &DisplayJson(&attr.hash))?;
+                map.end()
+            }
+            TransactionAttribute::NotaryAssisted(attr) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", &DisplayValJson(self.0.type_id()))?;
+                map.serialize_entry("nkeys", &attr.nkeys)?;
+                map.end()
+            }
+        }
+    }
+}
+
+struct DisplayValJson<T: std::fmt::Display>(T);
+
+impl<T: std::fmt::Display> Serialize for DisplayValJson<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
+struct RpcSigners<'a>(&'a [neo_protocol::payloads::Signer]);
+
+impl Serialize for RpcSigners<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(RpcSigner::new))
+    }
+}
+
+struct RpcTxAttrs<'a>(&'a [neo_protocol::payloads::TransactionAttribute]);
+
+impl Serialize for RpcTxAttrs<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(RpcTxAttr))
+    }
+}
+
+struct RpcWitnesses<'a>(&'a [neo_protocol::payloads::Witness]);
+
+impl Serialize for RpcWitnesses<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(RpcWitness::new))
+    }
+}
+
+#[derive(Serialize)]
+struct RpcTx<'a> {
+    hash: DisplayValJson<UInt256>,
+    size: usize,
+    version: u8,
+    nonce: u32,
+    sender: Option<String>,
+    sysfee: DisplayValJson<i64>,
+    netfee: DisplayValJson<i64>,
+    validuntilblock: u32,
+    signers: RpcSigners<'a>,
+    attributes: RpcTxAttrs<'a>,
+    script: Base64Json<'a>,
+    witnesses: RpcWitnesses<'a>,
+}
+
+impl<'a> RpcTx<'a> {
+    fn new(tx: &'a Transaction, settings: &ProtocolSettings) -> Self {
+        Self {
+            hash: DisplayValJson(tx.hash()),
+            size: tx.size(),
+            version: tx.version(),
+            nonce: tx.nonce(),
+            sender: tx
+                .sender()
+                .map(|account| account.to_address_with_version(settings.address_version)),
+            sysfee: DisplayValJson(tx.system_fee()),
+            netfee: DisplayValJson(tx.network_fee()),
+            validuntilblock: tx.valid_until_block(),
+            signers: RpcSigners(tx.signers()),
+            attributes: RpcTxAttrs(tx.attributes()),
+            script: Base64Json(tx.script()),
+            witnesses: RpcWitnesses(tx.witnesses()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RpcTxVerbose<'a> {
+    #[serde(flatten)]
+    tx: RpcTx<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmations: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blockhash: Option<DisplayJson<'a, UInt256>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocktime: Option<u64>,
+}
+
 #[derive(Serialize)]
 struct RpcHeaderFields<'a> {
     hash: DisplayJson<'a, UInt256>,
@@ -1882,7 +2173,7 @@ struct RpcHeaderFields<'a> {
     index: u32,
     primary: u8,
     nextconsensus: String,
-    witnesses: [Value; 1],
+    witnesses: [RpcWitness<'a>; 1],
     confirmations: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     nextblockhash: Option<DisplayJson<'a, UInt256>>,
@@ -1908,7 +2199,7 @@ impl<'a> RpcHeaderFields<'a> {
             index: header.index(),
             primary: header.primary_index(),
             nextconsensus: next_consensus,
-            witnesses: [header.witness.to_json()],
+            witnesses: [RpcWitness::new(&header.witness)],
             confirmations: confirmations(current_index, header.index()),
             nextblockhash: next_hash.map(DisplayJson),
         }
@@ -1929,8 +2220,11 @@ struct RpcTransactions<'a> {
 
 impl Serialize for RpcTransactions<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Keep only the current transaction's JSON alive while encoding the block.
-        serializer.collect_seq(self.transactions.iter().map(|tx| tx.to_json(self.settings)))
+        serializer.collect_seq(
+            self.transactions
+                .iter()
+                .map(|tx| RpcTx::new(tx, self.settings)),
+        )
     }
 }
 
@@ -2096,5 +2390,87 @@ mod call_flags_tests {
             let json = contract_state_to_json(&contract);
             assert_eq!(json["nef"]["tokens"][0]["callflags"], expected);
         }
+    }
+
+    #[test]
+    fn rpc_tx_matches_to_json_parity() {
+        use neo_primitives::WitnessScope;
+        use neo_primitives::codec::{WitnessCondition, WitnessRule, WitnessRuleAction};
+        use neo_protocol::payloads::{
+            Conflicts, NotValidBefore, NotaryAssisted, OracleResponse, OracleResponseCode, Signer,
+            TransactionAttribute, Witness,
+        };
+
+        let settings = ProtocolSettings::default();
+        let empty = Transaction::new();
+        let empty_raw: Value =
+            serde_json::from_slice(&serde_json::to_vec(&RpcTx::new(&empty, &settings)).unwrap())
+                .unwrap();
+        assert_eq!(empty_raw, empty.to_json(&settings));
+
+        let mut tx = Transaction::new();
+        tx.set_version(0);
+        tx.set_nonce(42);
+        tx.set_system_fee(1_234_567);
+        tx.set_network_fee(89_012);
+        tx.set_valid_until_block(100);
+        tx.set_script(vec![0x01; 210]);
+        let group_bytes =
+            Hex::decode("036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+                .unwrap();
+        let group =
+            ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, &group_bytes).unwrap();
+        let mut signer = Signer::new(
+            UInt160::from([0x11; 20]),
+            WitnessScope::CALLED_BY_ENTRY
+                | WitnessScope::CUSTOM_CONTRACTS
+                | WitnessScope::CUSTOM_GROUPS
+                | WitnessScope::WITNESS_RULES,
+        );
+        signer.allowed_contracts = vec![UInt160::from([0x22; 20])];
+        signer.allowed_groups = vec![group];
+        signer.rules = vec![WitnessRule::new(
+            WitnessRuleAction::Allow,
+            WitnessCondition::CalledByEntry,
+        )];
+        tx.set_signers(vec![signer]);
+        tx.set_attributes(vec![
+            TransactionAttribute::HighPriority,
+            TransactionAttribute::OracleResponse(OracleResponse::new(
+                9,
+                OracleResponseCode::NotFound,
+                vec![1, 2, 3],
+            )),
+            TransactionAttribute::NotValidBefore(NotValidBefore::new(7)),
+            TransactionAttribute::Conflicts(Conflicts::new(UInt256::from([0xAA; 32]))),
+            TransactionAttribute::NotaryAssisted(NotaryAssisted::new(2)),
+        ]);
+        tx.set_witnesses(vec![Witness::new_with_scripts(
+            vec![0x0C, 0x01, 0x02],
+            vec![0x41, 0x9E],
+        )]);
+
+        let raw: Value =
+            serde_json::from_slice(&serde_json::to_vec(&RpcTx::new(&tx, &settings)).unwrap())
+                .unwrap();
+        assert_eq!(raw, tx.to_json(&settings));
+
+        let block_hash = UInt256::from([0x55; 32]);
+        let mut expected_verbose = tx.to_json(&settings);
+        let obj = expected_verbose.as_object_mut().unwrap();
+        obj.insert("confirmations".to_string(), json!(5));
+        obj.insert("blockhash".to_string(), json!(block_hash.to_string()));
+        obj.insert("blocktime".to_string(), json!(999_999u64));
+        let verbose_raw: Value = serde_json::from_slice(
+            &serde_json::to_vec(&RpcTxVerbose {
+                tx: RpcTx::new(&tx, &settings),
+                confirmations: Some(5),
+                blockhash: Some(DisplayJson(&block_hash)),
+                blocktime: Some(999_999),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(verbose_raw, expected_verbose);
     }
 }

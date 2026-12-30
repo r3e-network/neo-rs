@@ -91,6 +91,13 @@ impl SnapshotValidationCache {
         self.max_traceable_blocks
     }
 
+    /// Returns the cached network fee per byte at this height.
+    #[inline]
+    #[must_use]
+    pub const fn fee_per_byte(&self) -> i64 {
+        self.fee_per_byte
+    }
+
     /// Returns the `(ledger_current_index, max_traceable_blocks)` pair used by
     /// transaction-presence checks so callers can prefetch those checks.
     pub(crate) fn presence_params(&self) -> (u32, u32) {

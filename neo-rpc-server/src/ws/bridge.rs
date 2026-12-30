@@ -3,13 +3,42 @@
 //! This module provides utilities to bridge external event sources
 //! (like blockchain events) to the WebSocket subscription system.
 
-use super::events::WsEvent;
+use super::events::{WsEvent, WsNotification};
+use axum::extract::ws::Utf8Bytes;
 use neo_primitives::{UInt160, UInt256};
 use parking_lot::RwLock;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 use tracing::debug;
+
+/// Shared event carrying a lazily serialized JSON notification reused across
+/// all live WebSocket subscribers and reconnect replays.
+#[derive(Debug)]
+pub(crate) struct CachedWsEvent {
+    event: Arc<WsEvent>,
+    json: OnceLock<Utf8Bytes>,
+}
+
+impl CachedWsEvent {
+    fn new(event: WsEvent) -> Self {
+        Self {
+            event: Arc::new(event),
+            json: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn event(&self) -> &WsEvent {
+        self.event.as_ref()
+    }
+
+    pub(crate) fn notification_utf8(&self) -> Utf8Bytes {
+        self.json
+            .get_or_init(|| Utf8Bytes::from(WsNotification::from_event(&self.event).to_json()))
+            .clone()
+    }
+}
 
 /// Default bounded ring-buffer length for `from_block` WebSocket reconnect replay.
 pub const DEFAULT_WS_REPLAY_BUFFER_LEN: usize = 4_096;
@@ -18,7 +47,7 @@ pub const DEFAULT_WS_REPLAY_BUFFER_LEN: usize = 4_096;
 struct ReplayRing {
     next_seq: u64,
     current_height: Option<u32>,
-    entries: VecDeque<(u64, Option<u32>, Arc<WsEvent>)>,
+    entries: VecDeque<(u64, Option<u32>, Arc<CachedWsEvent>)>,
 }
 
 /// Event bridge that forwards chain events to WebSocket clients with bounded
@@ -29,6 +58,8 @@ pub struct WsEventBridge {
     ws_sender: broadcast::Sender<WsEvent>,
     /// Sequenced sender aligned with `replay` so reconnect replay and live events share one order.
     sequenced_sender: broadcast::Sender<(u64, Arc<WsEvent>)>,
+    /// Sequenced sender carrying shared cached JSON notification bytes.
+    cached_sequenced_sender: broadcast::Sender<(u64, Arc<CachedWsEvent>)>,
     /// Bounded ring buffer of recent events tagged with sequence number and block height.
     replay: RwLock<ReplayRing>,
     replay_cap: usize,
@@ -49,16 +80,21 @@ impl WsEventBridge {
     pub fn with_replay_capacity(capacity: usize, replay_cap: usize) -> Self {
         let (ws_sender, _) = broadcast::channel(capacity);
         let (sequenced_sender, _) = broadcast::channel(capacity);
+        let (cached_sequenced_sender, _) = broadcast::channel(capacity);
         Self {
             ws_sender,
             sequenced_sender,
+            cached_sequenced_sender,
             replay: RwLock::new(ReplayRing::default()),
             replay_cap,
         }
     }
 
     fn publish_event(&self, block_height: Option<u32>, event: WsEvent, label: &str) {
-        let shared = Arc::new(event.clone());
+        let legacy_event = (self.ws_sender.receiver_count() > 0).then(|| event.clone());
+        let cached = Arc::new(CachedWsEvent::new(event));
+        // Hold `replay.write()` across sequenced sends so replay-ring watermarks
+        // and live sequenced streams cannot invert order.
         let mut ring = self.replay.write();
         ring.next_seq = ring.next_seq.wrapping_add(1);
         let seq = ring.next_seq;
@@ -71,10 +107,20 @@ impl WsEventBridge {
                 let _ = ring.entries.pop_front();
             }
             ring.entries
-                .push_back((seq, tagged_height, Arc::clone(&shared)));
+                .push_back((seq, tagged_height, Arc::clone(&cached)));
         }
-        let _ = self.sequenced_sender.send((seq, shared));
-        if let Err(e) = self.ws_sender.send(event) {
+        if self.sequenced_sender.receiver_count() > 0 {
+            let _ = self.sequenced_sender.send((seq, Arc::clone(&cached.event)));
+        }
+        if self.cached_sequenced_sender.receiver_count() > 0 {
+            let _ = self
+                .cached_sequenced_sender
+                .send((seq, Arc::clone(&cached)));
+        }
+        drop(ring);
+        if let Some(ev) = legacy_event
+            && let Err(e) = self.ws_sender.send(ev)
+        {
             debug!("No WebSocket subscribers for {label}: {e}");
         }
     }
@@ -147,7 +193,35 @@ impl WsEventBridge {
         }
         let mut matched: Vec<Arc<WsEvent>> = Vec::with_capacity(max_events.min(ring.entries.len()));
         for (_, h, ev) in ring.entries.iter().rev() {
-            if *h >= Some(from_block) && predicate(ev.as_ref()) {
+            if *h >= Some(from_block) && predicate(ev.event()) {
+                matched.push(Arc::clone(&ev.event));
+                if matched.len() >= max_events {
+                    break;
+                }
+            }
+        }
+        matched.reverse();
+        (matched, watermark)
+    }
+
+    pub(crate) fn events_since_block_cached_with_watermark<F>(
+        &self,
+        from_block: u32,
+        max_events: usize,
+        mut predicate: F,
+    ) -> (Vec<Arc<CachedWsEvent>>, u64)
+    where
+        F: FnMut(&WsEvent) -> bool,
+    {
+        let ring = self.replay.read();
+        let watermark = ring.next_seq;
+        if max_events == 0 {
+            return (Vec::new(), watermark);
+        }
+        let mut matched: Vec<Arc<CachedWsEvent>> =
+            Vec::with_capacity(max_events.min(ring.entries.len()));
+        for (_, h, ev) in ring.entries.iter().rev() {
+            if *h >= Some(from_block) && predicate(ev.event()) {
                 matched.push(Arc::clone(ev));
                 if matched.len() >= max_events {
                     break;
@@ -169,6 +243,7 @@ impl WsEventBridge {
     pub fn has_listeners(&self) -> bool {
         self.ws_sender.receiver_count() > 0
             || self.sequenced_sender.receiver_count() > 0
+            || self.cached_sequenced_sender.receiver_count() > 0
             || self.replay_cap > 0
     }
 
@@ -182,6 +257,12 @@ impl WsEventBridge {
     #[must_use]
     pub fn subscribe_sequenced(&self) -> broadcast::Receiver<(u64, Arc<WsEvent>)> {
         self.sequenced_sender.subscribe()
+    }
+
+    pub(crate) fn subscribe_cached_sequenced(
+        &self,
+    ) -> broadcast::Receiver<(u64, Arc<CachedWsEvent>)> {
+        self.cached_sequenced_sender.subscribe()
     }
 
     /// Get the sender for direct event publishing
@@ -275,7 +356,9 @@ impl WsEventBridge {
     /// Get the number of active WebSocket receivers
     #[must_use]
     pub fn receiver_count(&self) -> usize {
-        self.ws_sender.receiver_count() + self.sequenced_sender.receiver_count()
+        self.ws_sender.receiver_count()
+            + self.sequenced_sender.receiver_count()
+            + self.cached_sequenced_sender.receiver_count()
     }
 }
 

@@ -120,6 +120,24 @@ impl<'de> Deserialize<'de> for Message {
 
 type Result<T> = std::result::Result<T, P2PError>;
 
+fn write_var_int_at(value: u64, dst: &mut [u8]) {
+    use neo_primitives::codec::var_int::{
+        VAR_INT_U16_MARKER, VAR_INT_U32_MARKER, VAR_INT_U64_MARKER,
+    };
+    if value < u64::from(VAR_INT_U16_MARKER) {
+        dst[0] = value as u8;
+    } else if value <= 0xFFFF {
+        dst[0] = VAR_INT_U16_MARKER;
+        dst[1..3].copy_from_slice(&(value as u16).to_le_bytes());
+    } else if value <= 0xFFFF_FFFF {
+        dst[0] = VAR_INT_U32_MARKER;
+        dst[1..5].copy_from_slice(&(value as u32).to_le_bytes());
+    } else {
+        dst[0] = VAR_INT_U64_MARKER;
+        dst[1..9].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
 impl Message {
     /// Creates a new message with optional compression.
     ///
@@ -207,23 +225,48 @@ impl Message {
             )));
         }
 
-        let mut flags = MessageFlags::NONE;
-        let mut compressed_buf: Option<Vec<u8>> = None;
         if enable_compression
             && command.allows_compression()
             && payload_bytes.len() > COMPRESSION_MIN_SIZE
-            && let Ok(compressed) = neo_primitives::codec::compress_lz4(payload_bytes)
-            && compressed.len() + COMPRESSION_THRESHOLD < payload_bytes.len()
         {
-            flags = MessageFlags::COMPRESSED;
-            compressed_buf = Some(compressed);
+            let pred_vlen = neo_primitives::codec::var_int::encoded_len(
+                payload_bytes
+                    .len()
+                    .saturating_sub(COMPRESSION_THRESHOLD + 1) as u64,
+            );
+            let prefix = 2 + pred_vlen;
+            let max_comp = neo_primitives::codec::lz4_max_output_size(payload_bytes.len());
+            let mut out = vec![0u8; prefix + max_comp];
+            if let Ok(comp_len) =
+                neo_primitives::codec::compress_lz4_into(payload_bytes, &mut out[prefix..])
+                && comp_len + COMPRESSION_THRESHOLD < payload_bytes.len()
+            {
+                let actual_vlen = neo_primitives::codec::var_int::encoded_len(comp_len as u64);
+                let actual_prefix = 2 + actual_vlen;
+                if actual_prefix != prefix {
+                    out.copy_within(prefix..prefix + comp_len, actual_prefix);
+                }
+                out[0] = MessageFlags::COMPRESSED.to_byte();
+                out[1] = command.to_byte();
+                write_var_int_at(comp_len as u64, &mut out[2..actual_prefix]);
+                out.truncate(actual_prefix + comp_len);
+                return Ok(out);
+            }
+            out.clear();
+            let needed = Self::wire_len(payload_bytes.len());
+            if out.capacity() < needed {
+                out.reserve(needed);
+            }
+            out.push(MessageFlags::NONE.to_byte());
+            out.push(command.to_byte());
+            neo_primitives::codec::var_int::write_var_bytes(payload_bytes, &mut out);
+            return Ok(out);
         }
 
-        let wire_payload = compressed_buf.as_deref().unwrap_or(payload_bytes);
-        let mut out = Vec::with_capacity(Self::wire_len(wire_payload.len()));
-        out.push(flags.to_byte());
+        let mut out = Vec::with_capacity(Self::wire_len(payload_bytes.len()));
+        out.push(MessageFlags::NONE.to_byte());
         out.push(command.to_byte());
-        neo_primitives::codec::var_int::write_var_bytes(wire_payload, &mut out);
+        neo_primitives::codec::var_int::write_var_bytes(payload_bytes, &mut out);
         Ok(out)
     }
 
@@ -733,6 +776,39 @@ mod tests {
                 .expect("block payload within the payload maximum");
 
         assert_eq!(message.payload().len(), oversized.len());
+    }
+
+    #[test]
+    fn encode_wire_bytes_matches_from_payload_across_varint_boundaries() {
+        let sizes = [0usize, 128, 129, 250, 300, 1000, 70_000, 200_000];
+        for size in sizes {
+            let zeros = vec![0u8; size];
+            let expected =
+                Message::create_from_payload_bytes(MessageCommand::Block, zeros.clone(), true)
+                    .unwrap()
+                    .to_bytes(true)
+                    .unwrap();
+            let actual = Message::encode_wire_bytes(MessageCommand::Block, &zeros, true).unwrap();
+            assert_eq!(actual, expected, "compressible size={size}");
+
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let noise: Vec<u8> = (0..size)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect();
+            let expected_noise =
+                Message::create_from_payload_bytes(MessageCommand::Block, noise.clone(), true)
+                    .unwrap()
+                    .to_bytes(true)
+                    .unwrap();
+            let actual_noise =
+                Message::encode_wire_bytes(MessageCommand::Block, &noise, true).unwrap();
+            assert_eq!(actual_noise, expected_noise, "incompressible size={size}");
+        }
     }
 
     #[test]

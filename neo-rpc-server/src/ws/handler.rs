@@ -130,13 +130,47 @@ pub async fn ws_handler_with_replay(
 enum WsEventStream {
     Plain(broadcast::Receiver<WsEvent>),
     Sequenced(broadcast::Receiver<(u64, Arc<WsEvent>)>),
+    CachedSequenced(broadcast::Receiver<(u64, Arc<super::bridge::CachedWsEvent>)>),
+}
+
+enum ReceivedWsEvent {
+    Plain(Arc<WsEvent>),
+    Cached(Arc<super::bridge::CachedWsEvent>),
+}
+
+impl ReceivedWsEvent {
+    fn event(&self) -> &WsEvent {
+        match self {
+            Self::Plain(ev) => ev.as_ref(),
+            Self::Cached(ev) => ev.event(),
+        }
+    }
+
+    fn notification_utf8(&self) -> axum::extract::ws::Utf8Bytes {
+        match self {
+            Self::Plain(ev) => WsNotification::from_event(ev.as_ref()).to_json().into(),
+            Self::Cached(ev) => ev.notification_utf8(),
+        }
+    }
 }
 
 impl WsEventStream {
-    async fn recv(&mut self) -> Result<(Option<u64>, Arc<WsEvent>), broadcast::error::RecvError> {
+    async fn recv(
+        &mut self,
+    ) -> Result<(Option<u64>, ReceivedWsEvent), broadcast::error::RecvError> {
         match self {
-            Self::Plain(rx) => rx.recv().await.map(|ev| (None, Arc::new(ev))),
-            Self::Sequenced(rx) => rx.recv().await.map(|(seq, ev)| (Some(seq), ev)),
+            Self::Plain(rx) => rx
+                .recv()
+                .await
+                .map(|ev| (None, ReceivedWsEvent::Plain(Arc::new(ev)))),
+            Self::Sequenced(rx) => rx
+                .recv()
+                .await
+                .map(|(seq, ev)| (Some(seq), ReceivedWsEvent::Plain(ev))),
+            Self::CachedSequenced(rx) => rx
+                .recv()
+                .await
+                .map(|(seq, ev)| (Some(seq), ReceivedWsEvent::Cached(ev))),
         }
     }
 }
@@ -152,6 +186,22 @@ pub async fn ws_handler_sequenced(
     ws_handler_inner(
         ws,
         WsEventStream::Sequenced(event_rx),
+        subscription_mgr,
+        Some(replay_bridge),
+        WS_WRITE_TIMEOUT,
+    )
+    .await;
+}
+
+pub(crate) async fn ws_handler_cached_sequenced(
+    ws: WebSocket,
+    event_rx: broadcast::Receiver<(u64, Arc<super::bridge::CachedWsEvent>)>,
+    subscription_mgr: Arc<SubscriptionManager>,
+    replay_bridge: Arc<super::bridge::WsEventBridge>,
+) {
+    ws_handler_inner(
+        ws,
+        WsEventStream::CachedSequenced(event_rx),
         subscription_mgr,
         Some(replay_bridge),
         WS_WRITE_TIMEOUT,
@@ -288,22 +338,20 @@ async fn ws_handler_inner(
                                     subscription.as_ref(),
                                 ) {
                                     let (events, watermark) = bridge
-                                        .events_since_block_filtered_arc_with_watermark(
+                                        .events_since_block_cached_with_watermark(
                                             from_block,
                                             MAX_WS_REPLAY_EVENTS,
                                             |ev| sub.is_subscribed(ev.event_type()),
                                         );
                                     min_live_seq = min_live_seq.max(watermark);
-                                    for ws_event in events {
+                                    for cached in events {
                                         if tokio::time::Instant::now() >= session_deadline {
                                             break 'session;
                                         }
                                         last_activity = tokio::time::Instant::now();
-                                        let notification =
-                                            WsNotification::from_event(ws_event.as_ref());
                                         if !send_ws_with_timeout(
                                             &mut tx,
-                                            Message::Text(notification.to_json().into()),
+                                            Message::Text(cached.notification_utf8()),
                                             write_timeout,
                                             "replayed WebSocket notification",
                                         )
@@ -376,19 +424,17 @@ async fn ws_handler_inner(
                             continue;
                         }
                         if let Some(subscription) = &subscription
-                            && subscription.is_subscribed(ws_event.event_type()) {
-                                let notification = WsNotification::from_event(ws_event.as_ref());
-                                if !send_ws_with_timeout(
-                                    &mut tx,
-                                    Message::Text(notification.to_json().into()),
-                                    write_timeout,
-                                    "event notification",
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                            }
+                            && subscription.is_subscribed(ws_event.event().event_type())
+                            && !send_ws_with_timeout(
+                                &mut tx,
+                                Message::Text(ws_event.notification_utf8()),
+                                write_timeout,
+                                "event notification",
+                            )
+                            .await
+                        {
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!("WebSocket client lagged by {n} events");

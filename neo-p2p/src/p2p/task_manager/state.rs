@@ -72,16 +72,6 @@ impl TaskManager {
         }
     }
 
-    /// Re-counts an index task from the sessions that still track it.
-    pub(super) fn retrack_index_task(&mut self, index: u32) {
-        self.global_index_tasks.remove(&index);
-        for entry in self.sessions.values() {
-            if entry.session.index_tasks.contains_key(&index) {
-                self.global_index_tasks.try_increment(index);
-            }
-        }
-    }
-
     pub(super) fn forget_hash(&mut self, hash: &UInt256) {
         self.known_hashes.remove(hash);
     }

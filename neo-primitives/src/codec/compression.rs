@@ -46,6 +46,28 @@ pub fn compress_lz4(data: &[u8]) -> CompressionResult<Vec<u8>> {
     Ok(lz4_flex::block::compress_prepend_size(data))
 }
 
+/// Maximum bytes written by [`compress_lz4_into`] for an input of `input_len` bytes.
+#[inline]
+#[must_use]
+pub fn lz4_max_output_size(input_len: usize) -> usize {
+    4usize.saturating_add(lz4_flex::block::get_maximum_output_size(input_len))
+}
+
+/// Compresses `data` into `dst` with a 4-byte LE uncompressed length prefix.
+///
+/// Returns the total bytes written (`4 + compressed_len`).
+pub fn compress_lz4_into(data: &[u8], dst: &mut [u8]) -> CompressionResult<usize> {
+    if dst.len() < 4 {
+        return Err(IoError::invalid_data("LZ4 destination buffer too small"));
+    }
+    let prefix = u32::try_from(data.len())
+        .map_err(|_| IoError::invalid_data("LZ4 input exceeds u32 length prefix"))?;
+    dst[..4].copy_from_slice(&prefix.to_le_bytes());
+    let written = lz4_flex::block::compress_into(data, &mut dst[4..])
+        .map_err(|e| IoError::invalid_data(e.to_string()))?;
+    Ok(4 + written)
+}
+
 /// Decompresses LZ4 data (with prepended length) enforcing a maximum size.
 pub fn decompress_lz4(data: &[u8], max_size: usize) -> CompressionResult<Vec<u8>> {
     if data.len() < 4 {
@@ -142,7 +164,9 @@ pub fn compress_zstd_level(data: &[u8], level: i32) -> CodecResult<Vec<u8>> {
             }
         };
 
-        let initial_cap = data.len().saturating_add(64).clamp(128, 128 * 1024);
+        let initial_cap = (data.len() / 2)
+            .saturating_add(128)
+            .clamp(128, 4 * 1024 * 1024);
         let mut output = Vec::with_capacity(initial_cap);
         let mut in_buf = InBuffer::around(data);
 
@@ -211,8 +235,44 @@ pub fn decompress(
 /// ends, which lets a small malicious frame drive an unbounded allocation. Here
 /// the decoder is streamed through `Read::take`, so at most `max_output_bytes + 1`
 /// bytes are ever materialised and an over-budget frame becomes a plain error.
+/// Zstandard decode with a bounded output buffer and an optional expected size hint.
+///
+/// When `expected_len` is supplied by a verified frame header, the output buffer
+/// is pre-sized up to `compressed_data.len().saturating_mul(64).max(65_536)` to
+/// avoid doubling copies on legitimate frames without letting a forged header
+/// trigger an unbounded allocation.
+#[cfg(feature = "zstd")]
+pub fn decompress_zstd_expected(
+    compressed_data: &[u8],
+    max_output_bytes: usize,
+    expected_len: usize,
+) -> CodecResult<Vec<u8>> {
+    decompress_zstd_inner(compressed_data, max_output_bytes, Some(expected_len))
+}
+
+/// Zstandard decode stub when the `zstd` feature is disabled.
+#[cfg(not(feature = "zstd"))]
+pub fn decompress_zstd_expected(
+    _compressed_data: &[u8],
+    _max_output_bytes: usize,
+    _expected_len: usize,
+) -> CodecResult<Vec<u8>> {
+    Err(CodecError::io(
+        "ZSTD decompression support is disabled in this build (enable feature 'zstd')",
+    ))
+}
+
 #[cfg(feature = "zstd")]
 fn decompress_zstd(compressed_data: &[u8], max_output_bytes: usize) -> CodecResult<Vec<u8>> {
+    decompress_zstd_inner(compressed_data, max_output_bytes, None)
+}
+
+#[cfg(feature = "zstd")]
+fn decompress_zstd_inner(
+    compressed_data: &[u8],
+    max_output_bytes: usize,
+    expected_len: Option<usize>,
+) -> CodecResult<Vec<u8>> {
     // Bound Zstd's internal backreference window allocation to match `max_output_bytes`
     // while permitting standard streaming presets (`windowLog <= 23`, 8 MiB) and capping
     // high-window frames (`windowLog = 27`, 128 MiB) unless the caller's budget allows it.
@@ -249,11 +309,21 @@ fn decompress_zstd(compressed_data: &[u8], max_output_bytes: usize) -> CodecResu
         };
 
         let hard_cap = max_output_bytes.saturating_add(1);
-        let initial_cap = compressed_data
-            .len()
-            .saturating_mul(4)
-            .clamp(256, 65536)
-            .min(hard_cap);
+        let initial_cap = match expected_len {
+            Some(expected) => {
+                let safe_ceiling = compressed_data.len().saturating_mul(64).max(65_536);
+                expected
+                    .min(max_output_bytes)
+                    .min(safe_ceiling)
+                    .max(256)
+                    .min(hard_cap)
+            }
+            None => compressed_data
+                .len()
+                .saturating_mul(4)
+                .clamp(256, 65536)
+                .min(hard_cap),
+        };
         let mut output = Vec::with_capacity(initial_cap);
         let mut in_buf = InBuffer::around(compressed_data);
         let mut remaining_in_frame = 0usize;
@@ -573,6 +643,21 @@ mod persistence_tests {
         let invalid = [1, 2, 3];
         let error = decompress(&invalid, CompressionAlgorithm::Zstd, LIMIT).unwrap_err();
         assert!(error.to_string().starts_with("ZSTD decompression failed: "));
+    }
+
+    #[test]
+    fn decompress_zstd_expected_round_trips_and_caps_initial_alloc() {
+        let large = vec![0x5Au8; 512 * 1024];
+        let compressed = compress_zstd_level(&large, 1).unwrap();
+        let out = decompress_zstd_expected(&compressed, large.len(), large.len()).unwrap();
+        assert_eq!(out, large);
+
+        let tiny = compress_zstd_level(b"hello", 1).unwrap();
+        let ok = decompress_zstd_expected(&tiny, 16 * 1024 * 1024, 16 * 1024 * 1024).unwrap();
+        assert_eq!(ok, b"hello");
+
+        let err = decompress_zstd_expected(&compressed, 1024, 1024).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
     }
 
     #[test]

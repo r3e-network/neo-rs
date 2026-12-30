@@ -89,15 +89,16 @@ impl Package {
         settings: &ProtocolSettings,
         required: Option<crate::config::RequiredHistory>,
     ) -> Result<BTreeMap<SnapshotIndex, SnapshotIndexDigest>> {
-        use crate::sync::ncsp::state_snapshot::bootstrap::read_compressed_frame;
+        use crate::sync::ncsp::state_snapshot::bootstrap::read_compressed_frame_into;
         use std::io::BufRead;
 
         let mut saw_chain = false;
+        let mut scratch = Vec::new();
         while self.reader.fill_buf()?.first() == Some(&(Section::Chain as u8)) {
             self.reader.consume(1);
-            let (kind, size, data) = read_compressed_frame(&mut self.reader)?;
+            let (kind, size) = read_compressed_frame_into(&mut self.reader, &mut scratch)?;
             ensure!(
-                kind == 0 && size > 0 && !data.is_empty(),
+                kind == 0 && size > 0 && !scratch.is_empty(),
                 "invalid indexed NCSP chain frame"
             );
             saw_chain = true;

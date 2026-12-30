@@ -48,7 +48,7 @@ impl Blockchain {
 
         if let Some(context) = &self.system_context {
             let inventory = if relay && result == VerifyResult::Succeed {
-                Some(RelayInventory::Block(block.as_ref().clone()))
+                Some(RelayInventory::Block(Arc::clone(&block)))
             } else {
                 None
             };

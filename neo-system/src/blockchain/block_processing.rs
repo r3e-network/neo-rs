@@ -355,10 +355,9 @@ impl Blockchain {
             && (current_height.checked_add(1) == Some(block_index) || block.transactions.is_empty())
             && block_index.saturating_add(99) >= header_height
         {
-            let _ = context.local_node.relay_directly(
-                RelayInventory::Block(block.as_ref().clone()),
-                Some(block_index),
-            );
+            let _ = context
+                .local_node
+                .relay_directly(RelayInventory::Block(Arc::clone(&block)), Some(block_index));
         }
         VerifyResult::Succeed
     }
@@ -472,7 +471,7 @@ impl Blockchain {
         for block in &persisted_blocks[skip..] {
             if block.index().saturating_add(99) >= header_height
                 && let Err(error) = context.local_node.relay_directly(
-                    RelayInventory::Block(block.as_ref().clone()),
+                    RelayInventory::Block(Arc::clone(block)),
                     Some(block.index()),
                 )
             {

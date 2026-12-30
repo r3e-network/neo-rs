@@ -212,8 +212,9 @@ impl FrameState {
             self.section = section;
         }
         let remaining = &mut self.remaining[section.index()];
-        let mut rows = Vec::new();
-        decode_kv_records(raw, &mut rows, (*remaining).min(STATE_FRAME_RECORDS as u64))?;
+        let limit = (*remaining).min(STATE_FRAME_RECORDS as u64);
+        let mut rows = Vec::with_capacity((raw.len() / 64).clamp(64, (limit as usize).max(64)));
+        decode_kv_records(raw, &mut rows, limit)?;
         ensure!(
             rows[0].0 > self.previous,
             "out-of-order keys across indexed NCSP frames"

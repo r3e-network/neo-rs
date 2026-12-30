@@ -768,6 +768,29 @@ impl TrackerBase {
         crate::rpc_error::RpcError::internal_server_error().with_data(message)
     }
 
+    /// Stores a key-value pair with the given prefix and optionally returns the serialized key bytes.
+    fn put_with_key<K: Serializable, V: Serializable>(
+        &mut self,
+        prefix: u8,
+        key: &K,
+        value: &V,
+        keep_key: bool,
+    ) -> Result<Option<Vec<u8>>, crate::rpc_error::RpcError> {
+        let Some(snapshot_arc) = self.snapshot.as_mut() else {
+            return Ok(None);
+        };
+        with_exclusive_snapshot(snapshot_arc, "storage put", |snapshot| {
+            let key_bytes = Self::key(prefix, key)?;
+            let retained = keep_key.then(|| key_bytes.clone());
+            let value_bytes = value.to_array().map_err(|e| e.to_string())?;
+            snapshot
+                .put(key_bytes, value_bytes)
+                .map_err(|e| format!("storage put failed: {e}"))?;
+            Ok(retained)
+        })
+        .map_err(|e| self.row_error(e))
+    }
+
     /// Stores a key-value pair with the given prefix.
     pub fn put<K: Serializable, V: Serializable>(
         &mut self,
@@ -775,17 +798,7 @@ impl TrackerBase {
         key: &K,
         value: &V,
     ) -> Result<(), crate::rpc_error::RpcError> {
-        let Some(snapshot_arc) = self.snapshot.as_mut() else {
-            return Ok(());
-        };
-        with_exclusive_snapshot(snapshot_arc, "storage put", |snapshot| {
-            let key_bytes = Self::key(prefix, key)?;
-            let value_bytes = value.to_array().map_err(|e| e.to_string())?;
-            snapshot
-                .put(key_bytes, value_bytes)
-                .map_err(|e| format!("storage put failed: {e}"))
-        })
-        .map_err(|e| self.row_error(e))
+        self.put_with_key(prefix, key, value, false).map(|_| ())
     }
 
     /// Deletes a key with the given prefix.
@@ -1275,8 +1288,8 @@ impl TrackerBase {
                 block_index,
                 tx_hash,
             };
-            if self.put(sent_prefix, &key, &value).is_ok() {
-                if track_retention && let Ok(raw_key) = Self::key(sent_prefix, &key) {
+            if let Ok(raw_key) = self.put_with_key(sent_prefix, &key, &value, track_retention) {
+                if let Some(raw_key) = raw_key {
                     self.recorded_history_keys.push(raw_key);
                 }
                 if track_account_cap {
@@ -1294,8 +1307,8 @@ impl TrackerBase {
                 block_index,
                 tx_hash,
             };
-            if self.put(received_prefix, &key, &value).is_ok() {
-                if track_retention && let Ok(raw_key) = Self::key(received_prefix, &key) {
+            if let Ok(raw_key) = self.put_with_key(received_prefix, &key, &value, track_retention) {
+                if let Some(raw_key) = raw_key {
                     self.recorded_history_keys.push(raw_key);
                 }
                 if track_account_cap {

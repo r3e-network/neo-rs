@@ -24,7 +24,9 @@ impl RemoteNode {
                 }
                 self.enqueue_message(message).await
             }
-            RemoteNodeCommand::Inbound(message) => self.on_inbound(message, self_ref, parent).await,
+            RemoteNodeCommand::Inbound(message, weight) => {
+                self.on_inbound(message, weight, self_ref, parent).await
+            }
             RemoteNodeCommand::ConnectionError { error } => self.fail(parent, error).await,
             RemoteNodeCommand::ExpectRepeat { hash } => {
                 self.expected_repeats.try_add(hash);
@@ -91,6 +93,17 @@ impl RemoteNode {
                 }
                 self.relay_inv_hash(inventory_type, hash).await
             }
+            RemoteNodeCommand::SendFilteredTx(mut message) => {
+                if !self.is_full_node {
+                    return Ok(());
+                }
+                if let ProtocolMessage::Transaction(ref mut tx) = message.payload
+                    && !self.matches_tx_inventory_bloom(tx)
+                {
+                    return Ok(());
+                }
+                self.enqueue_message(message).await
+            }
             RemoteNodeCommand::SendInventory { mut inventory } => {
                 if !self.is_full_node {
                     return Ok(());
@@ -103,7 +116,7 @@ impl RemoteNode {
                 // Send the full inventory payload directly (no INV/GETDATA dance).
                 let message = match inventory {
                     super::super::RelayInventory::Block(block) => {
-                        NetworkMessage::new(ProtocolMessage::Block(block))
+                        NetworkMessage::new(ProtocolMessage::Block(block.as_ref().clone()))
                     }
                     super::super::RelayInventory::Transaction(tx) => {
                         NetworkMessage::new(ProtocolMessage::Transaction(tx))
@@ -151,8 +164,10 @@ pub enum RemoteNodeCommand {
     Send(NetworkMessage),
     /// Serializes and sends a pre-built fanout message only to full-node peers.
     SendFullNode(NetworkMessage),
-    /// Delivers a message received from the peer.
-    Inbound(NetworkMessage),
+    /// Evaluates the peer's bloom filter and sends a shared transaction wire message.
+    SendFilteredTx(NetworkMessage),
+    /// Delivers a message received from the peer along with its reserved inbound weight.
+    Inbound(NetworkMessage, usize),
     /// Allows one repeated delivery of an evicted/released block hash.
     ExpectRepeat {
         /// Block hash expected to be delivered again.

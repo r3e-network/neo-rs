@@ -33,12 +33,6 @@ fn note_received_block_drop(
 }
 
 impl TaskManager {
-    fn remove_available_task_from_all(&mut self, hash: &UInt256) {
-        for entry in self.sessions.values_mut() {
-            entry.session.available_tasks.remove(hash);
-        }
-    }
-
     fn record_known_hash(&mut self, hash: UInt256) {
         self.known_hashes.try_add(hash);
     }
@@ -224,31 +218,10 @@ impl TaskManager {
             if hash != HEADER_TASK_HASH {
                 self.record_known_hash(hash);
             }
-            if allow_empty_block_supply {
-                self.remove_available_task_from_all(&hash);
-            } else {
+            if !allow_empty_block_supply {
                 entry.session.available_tasks.remove(&hash);
             }
-            // C# v3.11.2 `OnTaskCompleted` fully releases the global slots
-            // (`globalInvTasks.Remove` / `globalIndexTasks.Remove`) and clears the
-            // entry from every session, not only the sender's: with
-            // MaxConcurrentTasks allowing the same hash/index to be assigned to
-            // more than one session, leaving it behind would let a later timeout
-            // steal the slot from whichever session was reassigned to it in the
-            // meantime.
             self.release_inv_task(&hash);
-            for other in self.sessions.values_mut() {
-                other.session.inv_tasks.remove(&hash);
-                // A session still holding the received block keeps the height
-                // tracked until the block is persisted; its redundant request
-                // is dropped, the block is not.
-                if let Some(index) = index
-                    && !other.session.received_block.contains_key(&index)
-                {
-                    other.session.index_tasks.remove(&index);
-                    other.session.note_height_supplied(index);
-                }
-            }
         } else {
             entry.session.available_tasks.remove(&hash);
             if completed_inv {
@@ -271,12 +244,46 @@ impl TaskManager {
             entry.session.register_index_task(index);
         }
 
-        self.sessions.insert(peer_id, entry);
-        if let Some(index) = index {
-            self.retrack_index_task(index);
+        // Single pass over all other sessions: clear supplied inventory/index
+        // tasks and count remaining holders for `global_index_tasks`.
+        let mut index_holders = 0usize;
+        let need_session_scan = supplied || index.is_some();
+        if need_session_scan {
+            for other in self.sessions.values_mut() {
+                if supplied {
+                    if allow_empty_block_supply {
+                        other.session.available_tasks.remove(&hash);
+                    }
+                    other.session.inv_tasks.remove(&hash);
+                    // A session still holding the received block keeps the height
+                    // tracked until the block is persisted; its redundant request
+                    // is dropped, the block is not.
+                    if let Some(idx) = index
+                        && !other.session.received_block.contains_key(&idx)
+                    {
+                        other.session.index_tasks.remove(&idx);
+                        other.session.note_height_supplied(idx);
+                    }
+                }
+                if let Some(idx) = index
+                    && other.session.index_tasks.contains_key(&idx)
+                {
+                    index_holders += 1;
+                }
+            }
+        }
+        if let Some(idx) = index {
+            if entry.session.index_tasks.contains_key(&idx) {
+                index_holders += 1;
+            }
+            self.global_index_tasks.remove(&idx);
+            for _ in 0..index_holders {
+                self.global_index_tasks.try_increment(idx);
+            }
         }
 
         if let Some((reason, fault)) = disconnect {
+            self.sessions.insert(peer_id, entry);
             if let Err(error) = disconnect_peer(&peer_ref, reason, fault) {
                 warn!(
                     target: "neo",
@@ -289,8 +296,9 @@ impl TaskManager {
         }
 
         if should_request {
-            self.request_tasks_for_peer(peer_id);
+            self.request_tasks_entry(&mut entry);
         }
+        self.sessions.insert(peer_id, entry);
     }
 
     pub(super) fn on_persist_completed(&mut self, block: &Block) {

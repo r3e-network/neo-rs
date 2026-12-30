@@ -1,6 +1,7 @@
 use super::*;
 use neo_execution::ledger::blockchain::RetainedBlock;
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 
 /// Maximum contiguous blocks coalesced into one write-back transaction during sync.
 const MAX_SYNC_WRITE_BACK_BLOCKS: usize = 512;
@@ -232,6 +233,7 @@ impl Blockchain {
         }
 
         let last_index = last.index();
+        let mut persisted: Vec<(u32, UInt256)> = Vec::with_capacity(blocks.len());
         for block in blocks {
             let Some((index, hash)) = Self::block_hash_with_warn(
                 block.as_ref(),
@@ -248,10 +250,27 @@ impl Blockchain {
                     self.ledger.remove_transaction(&tx_hash);
                 }
             }
-            self.unverified_replies
-                .lock()
-                .retain(|_, (h, bh, _)| *h != index && *bh != hash);
+            persisted.push((index, hash));
             self.clear_unverified_replies_for(self.cache.remove_unverified_index(index));
+        }
+        if !persisted.is_empty() {
+            let mut replies = self.unverified_replies.lock();
+            if !replies.is_empty() {
+                if persisted.len() == 1 {
+                    let (index, hash) = persisted[0];
+                    replies.retain(|_, (h, bh, _)| *h != index && *bh != hash);
+                } else {
+                    let mut heights =
+                        FxHashSet::with_capacity_and_hasher(persisted.len(), Default::default());
+                    let mut hashes =
+                        FxHashSet::with_capacity_and_hasher(persisted.len(), Default::default());
+                    for (index, hash) in persisted {
+                        heights.insert(index);
+                        hashes.insert(hash);
+                    }
+                    replies.retain(|_, (h, bh, _)| !heights.contains(h) && !hashes.contains(bh));
+                }
+            }
         }
         self.prune_unverified_senders_up_to(last_index);
 

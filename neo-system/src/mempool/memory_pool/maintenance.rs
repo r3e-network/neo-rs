@@ -315,16 +315,38 @@ impl MemoryPool {
             Vec::new()
         };
 
-        let Ok(mut validation_cache) = SnapshotValidationCache::try_new(snapshot, settings) else {
-            // Corrupt ledger tip / policy integers: cannot reverify safely.
-            // Leave candidates in unverified until the store is healthy.
-            return false;
+        let cache_key = snapshot
+            .immutable_backing_view()
+            .map(|view| (view, super::snapshot_validation_settings_key(settings)));
+        let mut validation_cache = match cache_key {
+            Some((view, settings_key)) => {
+                if self
+                    .cached_snapshot_validation
+                    .as_ref()
+                    .is_some_and(|(v, sk, _)| *v == view && *sk == settings_key)
+                {
+                    self.cached_snapshot_validation
+                        .take()
+                        .expect("verified Some")
+                        .2
+                } else {
+                    let Ok(cache) = SnapshotValidationCache::try_new(snapshot, settings) else {
+                        return false;
+                    };
+                    cache
+                }
+            }
+            None => {
+                let Ok(cache) = SnapshotValidationCache::try_new(snapshot, settings) else {
+                    // Corrupt ledger tip / policy integers: cannot reverify safely.
+                    // Leave candidates in unverified until the store is healthy.
+                    return false;
+                };
+                cache
+            }
         };
         let required_fee_per_byte = if self.ai_fee_floor_bps > 10_000 {
-            let Ok(base_fee) = PolicyContract::new().get_fee_per_byte_snapshot(snapshot) else {
-                return false;
-            };
-            let base_fee = base_fee.max(0) as u128;
+            let base_fee = validation_cache.fee_per_byte().max(0) as u128;
             Some((base_fee * u128::from(self.ai_fee_floor_bps)).div_ceil(10_000))
         } else {
             None
@@ -460,6 +482,10 @@ impl MemoryPool {
                     invalidated.push(Arc::unwrap_or_clone(item.transaction));
                 }
             }
+        }
+
+        if let Some((view, settings_key)) = cache_key {
+            self.cached_snapshot_validation = Some((view, settings_key, validation_cache));
         }
 
         if !reverified_hashes.is_empty() {

@@ -621,6 +621,11 @@ fn render_session_result(
 }
 
 fn stack_item_contains_interop(item: &neo_vm::StackItem) -> bool {
+    match item {
+        neo_vm::StackItem::InteropInterface(_) => return true,
+        neo_vm::StackItem::Array(_) | neo_vm::StackItem::Struct(_) | neo_vm::StackItem::Map(_) => {}
+        _ => return false,
+    }
     const MAX_SCAN_STEPS: usize = 4_096;
     let mut visited = std::collections::HashSet::<(u8, usize)>::new();
     let mut work = vec![item.clone()];

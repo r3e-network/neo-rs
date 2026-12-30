@@ -44,7 +44,7 @@ pub enum BroadcastEvent {
 #[derive(Debug, Clone)]
 pub enum RelayInventory {
     /// A complete block to relay.
-    Block(Block),
+    Block(Arc<Block>),
     /// A transaction to relay.
     Transaction(Transaction),
     /// An extensible payload (consensus, oracle, etc.).
@@ -65,7 +65,7 @@ impl RelayInventory {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut writer = BinaryWriter::new();
         let result = match self {
-            RelayInventory::Block(block) => Serializable::serialize(block, &mut writer),
+            RelayInventory::Block(block) => Serializable::serialize(block.as_ref(), &mut writer),
             RelayInventory::Transaction(tx) => Serializable::serialize(tx, &mut writer),
             RelayInventory::Extensible(payload) => Serializable::serialize(payload, &mut writer),
         };

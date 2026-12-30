@@ -473,10 +473,10 @@ impl RemoteNode {
     async fn on_inbound(
         &mut self,
         message: NetworkMessage,
+        weight: usize,
         self_ref: &PeerRef,
         parent: &LocalNodeHandle,
     ) -> ChannelResult<()> {
-        let weight = inbound_message_weight(&message);
         self.inbound_queue.release(weight);
 
         let command = message.command();

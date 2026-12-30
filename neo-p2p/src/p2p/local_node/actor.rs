@@ -764,24 +764,38 @@ impl LocalNodeActor {
             None
         };
 
-        let shared_direct_msg = if relay_target.is_none() {
+        let (shared_direct_msg, shared_direct_tx) = if relay_target.is_none() {
             match inventory {
-                RelayInventory::Block(block) => Some(
-                    crate::p2p::messages::NetworkMessage::new(crate::p2p::ProtocolMessage::Block(
-                        block.clone(),
-                    ))
-                    .with_shared_wire_cache(),
+                RelayInventory::Block(block) => (
+                    Some(
+                        crate::p2p::messages::NetworkMessage::new(
+                            crate::p2p::ProtocolMessage::Block(block.as_ref().clone()),
+                        )
+                        .with_shared_wire_cache(),
+                    ),
+                    None,
                 ),
-                RelayInventory::Extensible(payload) => Some(
-                    crate::p2p::messages::NetworkMessage::new(
-                        crate::p2p::ProtocolMessage::Extensible(payload.clone()),
-                    )
-                    .with_shared_wire_cache(),
+                RelayInventory::Extensible(payload) => (
+                    Some(
+                        crate::p2p::messages::NetworkMessage::new(
+                            crate::p2p::ProtocolMessage::Extensible(payload.clone()),
+                        )
+                        .with_shared_wire_cache(),
+                    ),
+                    None,
                 ),
-                RelayInventory::Transaction(_) => None,
+                RelayInventory::Transaction(tx) => (
+                    None,
+                    Some(
+                        crate::p2p::messages::NetworkMessage::new(
+                            crate::p2p::ProtocolMessage::Transaction(tx.clone()),
+                        )
+                        .with_shared_wire_cache(),
+                    ),
+                ),
             }
         } else {
-            None
+            (None, None)
         };
 
         for entry in self.state.remote_entries() {
@@ -803,8 +817,11 @@ impl LocalNodeActor {
             } else if let Some(ref message) = shared_direct_msg {
                 // Direct send for Block/Extensible: share one lazy wire-frame cache across peers.
                 RemoteNodeCommand::SendFullNode(message.clone())
+            } else if let Some(ref message) = shared_direct_tx {
+                // Direct send for Transaction: each peer applies its own bloom filter while
+                // sharing one lazy wire-frame cache across matching peers.
+                RemoteNodeCommand::SendFilteredTx(message.clone())
             } else {
-                // Direct send for Transaction: each peer applies its own bloom filter.
                 RemoteNodeCommand::SendInventory {
                     inventory: inventory.clone(),
                 }

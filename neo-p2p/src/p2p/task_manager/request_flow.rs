@@ -1,8 +1,7 @@
 use super::peer_commands::{send_get_blocks_by_index, send_get_data_groups, send_get_headers};
 use super::scheduling::{
-    AvailableInventoryPlan, BlockIndexRequestPlan, block_index_window_limit,
-    effective_header_height, plan_available_inventory_tasks, plan_block_index_runs,
-    plan_header_request,
+    AvailableInventoryPlan, block_index_window_limit, effective_header_height,
+    plan_available_inventory_tasks, plan_block_index_runs, plan_header_request,
 };
 use super::{
     BLOCK_INDEX_MAX_QUEUED_REQUESTS, BLOCK_INDEX_MIN_PIPELINE, BLOCK_INDEX_MIN_REQUEST_RUN,
@@ -255,9 +254,9 @@ impl TaskManager {
             } else {
                 BLOCK_INDEX_MIN_REQUEST_RUN
             };
-            let mut remaining = pipeline_remaining;
-            let mut requests = Vec::new();
+            let remaining = pipeline_remaining;
             let mut first_run_start: Option<u32> = None;
+            let mut chosen: Option<(u32, u32)> = None;
             // Peers answer in the order asked, so the next height to persist is
             // always the lowest one requested. Every round hands a peer the
             // lowest free heights it can take, and the heights are marked as
@@ -287,13 +286,8 @@ impl TaskManager {
                 if count < run.count && count < min_run && run.start_height != next_height {
                     continue;
                 }
-                requests.push(BlockIndexRequestPlan {
-                    start_height: run.start_height,
-                    count,
-                });
-                if !outside_pipeline {
-                    remaining -= count;
-                }
+                chosen = Some((run.start_height, count));
+                break;
             }
 
             if nothing_in_flight {
@@ -309,59 +303,53 @@ impl TaskManager {
             }
 
             let mut sent_requests = 0u32;
-            let mut granted_heights = Vec::new();
-            for request in requests {
+            let mut granted_count = 0u32;
+            if let Some((start_height, count)) = chosen {
                 let mut granted = 0u32;
-                for offset in 0..request.count {
-                    let index = request.start_height + offset;
+                for offset in 0..count {
+                    let index = start_height + offset;
                     if self.increment_index_task(index) {
                         session.register_index_task(index);
                         granted += 1;
                     }
                 }
-                if granted == 0 {
-                    continue;
-                }
-
-                match send_get_blocks_by_index(&peer, request.start_height, granted as i16) {
-                    Ok(()) => {
-                        sent_requests += 1;
-                        granted_heights
-                            .extend(request.start_height..request.start_height + granted);
-                        // The next request is sent by the round that follows
-                        // the first block of this one, within the queue limit.
-                        session.note_index_request(request.start_height, granted);
-                        tracing::debug!(
-                            target: "neo::task_manager",
-                            peer = %peer.id(),
-                            start_height = request.start_height,
-                            count = granted,
-                            peer_height = session.last_block_index,
-                            current_height = current_height,
-                            "requesting blocks by index"
-                        );
-                        break;
-                    }
-                    Err(error) => {
-                        warn!(
-                            target: "neo",
-                            peer = %peer.id(),
-                            %error,
-                            "failed to request blocks by index from peer"
-                        );
-                        for offset in 0..granted {
-                            let index = request.start_height + offset;
-                            self.decrement_index_task(index);
-                            session.complete_index_task(index);
+                if granted > 0 {
+                    match send_get_blocks_by_index(&peer, start_height, granted as i16) {
+                        Ok(()) => {
+                            sent_requests += 1;
+                            granted_count += granted;
+                            // The next request is sent by the round that follows
+                            // the first block of this one, within the queue limit.
+                            session.note_index_request(start_height, granted);
+                            tracing::debug!(
+                                target: "neo::task_manager",
+                                peer = %peer.id(),
+                                start_height = start_height,
+                                count = granted,
+                                peer_height = session.last_block_index,
+                                current_height = current_height,
+                                "requesting blocks by index"
+                            );
                         }
-                        // A closed peer mailbox fails every send alike.
-                        break;
+                        Err(error) => {
+                            warn!(
+                                target: "neo",
+                                peer = %peer.id(),
+                                %error,
+                                "failed to request blocks by index from peer"
+                            );
+                            for offset in 0..granted {
+                                let index = start_height + offset;
+                                self.decrement_index_task(index);
+                                session.complete_index_task(index);
+                            }
+                        }
                     }
                 }
             }
 
             self.tick.requests += sent_requests;
-            self.tick.requested_heights += granted_heights.len() as u32;
+            self.tick.requested_heights += granted_count;
             if sent_requests > 0 {
                 return;
             }
@@ -466,17 +454,14 @@ impl TaskManager {
                 return;
             }
 
-            if !this.schedule_inv_requests(
+            let _ = this.schedule_inv_requests(
                 entry,
                 &peer_ref,
                 &pending,
                 inventory_type,
                 "failed to request inventory data from peer",
-            ) {
-                this.request_tasks_entry(entry);
-            }
+            );
+            this.request_tasks_entry(entry);
         });
-
-        self.request_tasks_for_peer(peer_id);
     }
 }

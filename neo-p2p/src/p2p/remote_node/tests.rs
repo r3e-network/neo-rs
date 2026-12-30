@@ -100,7 +100,7 @@ fn relay_inventory_hash_matches_valid_transaction_try_hash() {
 fn relay_inventory_hash_matches_valid_block_try_hash() {
     let block = Block::new();
     let expected = block.try_hash().expect("hash");
-    let mut inventory = RelayInventory::Block(block);
+    let mut inventory = RelayInventory::Block(Arc::new(block));
 
     assert_eq!(
         RemoteNode::try_relay_inventory_hash(&mut inventory).unwrap(),

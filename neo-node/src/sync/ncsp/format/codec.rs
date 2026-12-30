@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use neo_cryptography::Crypto;
 use neo_primitives::UInt256;
 use neo_primitives::codec::MemoryReader;
-use neo_primitives::codec::compression::{CompressionAlgorithm, compress_zstd_level, decompress};
+use neo_primitives::codec::compression::{compress_zstd_level, decompress_zstd_expected};
 
 #[inline]
 pub(crate) fn sha256_prefix4(data: &[u8]) -> [u8; 4] {
@@ -28,7 +28,7 @@ pub(crate) fn decompress_payload(compressed: &[u8], expected_uncomp_len: usize) 
             "NCSP v3 frame uncompressed size {expected_uncomp_len} exceeds limit {MAX_FRAME_UNCOMPRESSED_BYTES}"
         );
     }
-    let out = decompress(compressed, CompressionAlgorithm::Zstd, expected_uncomp_len)
+    let out = decompress_zstd_expected(compressed, expected_uncomp_len, expected_uncomp_len)
         .map_err(|e| anyhow::anyhow!("zstd decompress failed: {e}"))?;
     if out.len() != expected_uncomp_len {
         bail!(

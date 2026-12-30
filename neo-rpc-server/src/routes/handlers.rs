@@ -345,18 +345,20 @@ fn busy_response(
     origin: Option<&HeaderValue>,
     error: RpcError,
 ) -> HttpResponse {
+    let auth_verdict = evaluate_auth(filters, auth);
     let (response, unauthorized) = match request {
         Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
             rejected_request_raw(filters, Some(client_ip), RpcError::bad_request())
         }
         Some(Value::Object(obj)) => {
             let has_id = obj.contains_key("id");
-            let outcome = process_request(obj, filters, auth, Some(client_ip), Some(error));
+            let outcome =
+                process_request_with_auth(obj, filters, auth_verdict, Some(client_ip), Some(error));
             (outcome.response.filter(|_| has_id), outcome.unauthorized)
         }
         _ => rejected_request_raw(filters, Some(client_ip), error),
     };
-    let challenge = unauthorized && should_challenge(filters, auth);
+    let challenge = unauthorized && auth_verdict.should_challenge();
     let mut response = build_http_response_body(response, unauthorized, challenge);
     apply_cors(&mut response, filters.cors.as_ref(), origin);
     response
@@ -679,8 +681,9 @@ pub(super) async fn dispatch_direct_rpc_call(
     obj.insert("method".to_string(), Value::String(method.to_string()));
     obj.insert("params".to_string(), Value::Array(params));
 
+    let auth_verdict = evaluate_auth(&filters, auth_header.as_deref());
     let (response, unauthorized) = if can_execute_object_inline(&obj, &filters) {
-        let outcome = process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
+        let outcome = process_object_with_auth(obj, &filters, auth_verdict, Some(client_ip));
         (outcome.response, outcome.unauthorized)
     } else {
         let heavy_permit = match acquire_heavy_permit(&filters, is_heavy_rpc_method(method)).await {
@@ -697,19 +700,14 @@ pub(super) async fn dispatch_direct_rpc_call(
             }
         };
         let blocking_filters = filters.clone();
-        let blocking_auth = auth_header.clone();
         let client_key = crate::client_identity::current_client_key();
         run_blocking_job(is_cancellable_read(method), move || {
             let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
             let _heavy_scope = heavy_permit
                 .as_ref()
                 .map(|_| crate::rpc_transport::enter_heavy_permit_held());
-            let outcome = process_object(
-                obj,
-                &blocking_filters,
-                blocking_auth.as_deref(),
-                Some(client_ip),
-            );
+            let outcome =
+                process_object_with_auth(obj, &blocking_filters, auth_verdict, Some(client_ip));
             (outcome.response, outcome.unauthorized)
         })
         .await
@@ -725,7 +723,7 @@ pub(super) async fn dispatch_direct_rpc_call(
         })
     };
 
-    let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
+    let challenge = unauthorized && auth_verdict.should_challenge();
     let mut http_response = build_http_response_body(response, unauthorized, challenge);
     apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
     http_response
@@ -923,6 +921,7 @@ pub(super) async fn handle_post_request(
     // Fast path for small non-batch light RPCs: parse once and run inline on the
     // async worker thread when the handler is verified `inline_safe`. Non-inline
     // parsed objects move straight into `spawn_blocking` without re-parsing.
+    let auth_verdict = evaluate_auth(&filters, auth_header.as_deref());
     let (response, unauthorized) = if heavy_permit.is_none()
         && body.len() <= INLINE_POST_MAX_BYTES
         && trimmed_first != Some(b'[')
@@ -934,19 +933,18 @@ pub(super) async fn handle_post_request(
             Ok(Value::Object(obj)) => {
                 if can_execute_object_inline(&obj, &filters) {
                     let outcome =
-                        process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
+                        process_object_with_auth(obj, &filters, auth_verdict, Some(client_ip));
                     (outcome.response, outcome.unauthorized)
                 } else {
                     let blocking_filters = filters.clone();
-                    let blocking_auth = auth_header.clone();
                     let client_key = crate::client_identity::current_client_key();
                     run_blocking_job(is_read_request(&obj), move || {
                         let _client_key_guard =
                             crate::client_identity::enter_blocking_client_key(client_key);
-                        let outcome = process_object(
+                        let outcome = process_object_with_auth(
                             obj,
                             &blocking_filters,
-                            blocking_auth.as_deref(),
+                            auth_verdict,
                             Some(client_ip),
                         );
                         (outcome.response, outcome.unauthorized)
@@ -972,7 +970,6 @@ pub(super) async fn handle_post_request(
         // Offload synchronous RPC execution (VM, MDBX, MPT proofs, scrypt, batches)
         // so Tokio worker threads stay responsive for P2P, health, and timers.
         let blocking_filters = filters.clone();
-        let blocking_auth = auth_header.clone();
         let client_key = crate::client_identity::current_client_key();
         // The heavy pre-check skips ordinary light batches and large bodies.
         // For those jobs, sample liveness at dequeue and use the worker's normal
@@ -985,9 +982,9 @@ pub(super) async fn handle_post_request(
             let _heavy_scope = heavy_permit
                 .as_ref()
                 .map(|_| crate::rpc_transport::enter_heavy_permit_held());
-            process_body_raw(
+            process_body_raw_with_auth(
                 &blocking_filters,
-                blocking_auth.as_deref(),
+                auth_verdict,
                 body.as_ref(),
                 Some(client_ip),
                 abandoned,
@@ -1006,10 +1003,40 @@ pub(super) async fn handle_post_request(
         })
     };
 
-    let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
+    let challenge = unauthorized && auth_verdict.should_challenge();
     let mut http_response = build_http_response_body(response, unauthorized, challenge);
     apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
     http_response
+}
+
+#[derive(Clone, Copy)]
+enum AuthVerdict {
+    NotConfigured,
+    MissingOrEmpty,
+    Valid,
+    Invalid,
+}
+
+impl AuthVerdict {
+    #[inline]
+    fn should_challenge(self) -> bool {
+        matches!(self, Self::MissingOrEmpty | Self::Invalid)
+    }
+}
+
+fn evaluate_auth(filters: &RpcFilters, auth_header: Option<&str>) -> AuthVerdict {
+    let Some(auth) = filters.auth.as_ref().as_ref() else {
+        return AuthVerdict::NotConfigured;
+    };
+    let header = auth_header.unwrap_or("").trim();
+    if header.is_empty() {
+        return AuthVerdict::MissingOrEmpty;
+    }
+    if verify_basic_auth(Some(header), auth) {
+        AuthVerdict::Valid
+    } else {
+        AuthVerdict::Invalid
+    }
 }
 
 /// A `WWW-Authenticate` challenge is only useful when credentials are
@@ -1017,11 +1044,7 @@ pub(super) async fn handle_post_request(
 /// other reason (a protected method on a server with no usable credentials)
 /// has nothing it could supply, so it is refused without a challenge.
 fn should_challenge(filters: &RpcFilters, auth_header: Option<&str>) -> bool {
-    filters
-        .auth
-        .as_ref()
-        .as_ref()
-        .is_some_and(|auth| !verify_basic_auth(auth_header, auth))
+    evaluate_auth(filters, auth_header).should_challenge()
 }
 
 pub(super) async fn handle_get_request(
@@ -1036,6 +1059,7 @@ pub(super) async fn handle_get_request(
 
     // A11: charge only inside process_object (method tier). Pre-charging doubled GET cost.
     // Oversized / unparsable queries still pay Standard so they cannot bypass the limiter.
+    let auth_verdict = evaluate_auth(&filters, auth_header.as_deref());
     let (response, unauthorized) = if raw_query.len() as u64 > max_query_len {
         rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
     } else {
@@ -1106,11 +1130,10 @@ pub(super) async fn handle_get_request(
                     && can_execute_object_inline(&obj, &filters)
                 {
                     let outcome =
-                        process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
+                        process_object_with_auth(obj, &filters, auth_verdict, Some(client_ip));
                     (outcome.response, outcome.unauthorized)
                 } else {
                     let blocking_filters = filters.clone();
-                    let blocking_auth = auth_header.clone();
                     let client_key = crate::client_identity::current_client_key();
                     run_blocking_job(cancel_queued, move || {
                         let _client_key_guard =
@@ -1118,10 +1141,10 @@ pub(super) async fn handle_get_request(
                         let _heavy_scope = heavy_permit
                             .as_ref()
                             .map(|_| crate::rpc_transport::enter_heavy_permit_held());
-                        let outcome = process_object(
+                        let outcome = process_object_with_auth(
                             obj,
                             &blocking_filters,
-                            blocking_auth.as_deref(),
+                            auth_verdict,
                             Some(client_ip),
                         );
                         (outcome.response, outcome.unauthorized)
@@ -1146,7 +1169,7 @@ pub(super) async fn handle_get_request(
         (response, unauthorized)
     };
 
-    let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
+    let challenge = unauthorized && auth_verdict.should_challenge();
     let mut http_response = build_http_response_body(response, unauthorized, challenge);
     apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
     http_response
@@ -1200,9 +1223,21 @@ pub(super) fn process_body(
     (resp.map(RpcResponseBody::into_value), unauth)
 }
 
+#[cfg(test)]
 fn process_body_raw(
     filters: &RpcFilters,
     auth_header: Option<&str>,
+    body: &[u8],
+    client_ip: Option<IpAddr>,
+    abandoned: bool,
+) -> (Option<RpcResponseBody>, bool) {
+    let auth_verdict = evaluate_auth(filters, auth_header);
+    process_body_raw_with_auth(filters, auth_verdict, body, client_ip, abandoned)
+}
+
+fn process_body_raw_with_auth(
+    filters: &RpcFilters,
+    auth_verdict: AuthVerdict,
     body: &[u8],
     client_ip: Option<IpAddr>,
     abandoned: bool,
@@ -1231,36 +1266,49 @@ fn process_body_raw(
         }
     }
     match parsed {
-        Value::Array(entries) => process_array(entries, filters, auth_header, client_ip),
+        Value::Array(entries) => process_array_with_budget_and_auth(
+            entries,
+            filters,
+            auth_verdict,
+            client_ip,
+            BATCH_MAX_WALL_CLOCK,
+            BATCH_MAX_OTHER_HEAVY_CALLS,
+            BATCH_MAX_CUMULATIVE_GAS,
+        ),
         Value::Object(obj) => {
-            let outcome = process_object(obj, filters, auth_header, client_ip);
+            let outcome = process_object_with_auth(obj, filters, auth_verdict, client_ip);
             (outcome.response, outcome.unauthorized)
         }
         _ => rejected_request_raw(filters, client_ip, RpcError::invalid_request()),
     }
 }
 
-fn process_array(
-    entries: Vec<Value>,
-    filters: &RpcFilters,
-    auth_header: Option<&str>,
-    client_ip: Option<IpAddr>,
-) -> (Option<RpcResponseBody>, bool) {
-    process_array_with_budget(
-        entries,
-        filters,
-        auth_header,
-        client_ip,
-        BATCH_MAX_WALL_CLOCK,
-        BATCH_MAX_OTHER_HEAVY_CALLS,
-        BATCH_MAX_CUMULATIVE_GAS,
-    )
-}
-
+#[cfg(test)]
 pub(super) fn process_array_with_budget(
     entries: Vec<Value>,
     filters: &RpcFilters,
     auth_header: Option<&str>,
+    client_ip: Option<IpAddr>,
+    max_wall_clock: Duration,
+    max_other_heavy_calls: usize,
+    max_cumulative_gas: i64,
+) -> (Option<RpcResponseBody>, bool) {
+    let auth_verdict = evaluate_auth(filters, auth_header);
+    process_array_with_budget_and_auth(
+        entries,
+        filters,
+        auth_verdict,
+        client_ip,
+        max_wall_clock,
+        max_other_heavy_calls,
+        max_cumulative_gas,
+    )
+}
+
+fn process_array_with_budget_and_auth(
+    entries: Vec<Value>,
+    filters: &RpcFilters,
+    auth_verdict: AuthVerdict,
     client_ip: Option<IpAddr>,
     max_wall_clock: Duration,
     max_other_heavy_calls: usize,
@@ -1303,7 +1351,7 @@ pub(super) fn process_array_with_budget(
                     .get("method")
                     .and_then(Value::as_str)
                     .and_then(|m| heavy_rpc_kind(&rpc_method_key(m)));
-                let outcome = process_object(obj, filters, auth_header, client_ip);
+                let outcome = process_object_with_auth(obj, filters, auth_verdict, client_ip);
                 unauthorized |= outcome.unauthorized;
                 if let Some(response) = outcome.response {
                     if let Some(kind) = heavy {
@@ -1365,14 +1413,14 @@ pub(super) fn process_array_with_budget(
     }
 }
 
-fn process_object(
+fn process_object_with_auth(
     obj: Map<String, Value>,
     filters: &RpcFilters,
-    auth_header: Option<&str>,
+    auth_verdict: AuthVerdict,
     client_ip: Option<IpAddr>,
 ) -> RequestOutcome {
     let has_id = obj.contains_key("id");
-    let outcome = process_request(obj, filters, auth_header, client_ip, None);
+    let outcome = process_request_with_auth(obj, filters, auth_verdict, client_ip, None);
     if has_id {
         outcome
     } else {
@@ -1380,10 +1428,10 @@ fn process_object(
     }
 }
 
-fn process_request(
+fn process_request_with_auth(
     mut obj: Map<String, Value>,
     filters: &RpcFilters,
-    auth_header: Option<&str>,
+    auth_verdict: AuthVerdict,
     client_ip: Option<IpAddr>,
     preflight_error: Option<RpcError>,
 ) -> RequestOutcome {
@@ -1414,23 +1462,15 @@ fn process_request(
         return RequestOutcome::error(error_response(id, RpcError::invalid_request()), false);
     };
 
-    let authenticated: Option<&BasicAuth> = match filters.auth.as_ref() {
-        Some(auth) => {
-            let header = auth_header.unwrap_or("").trim();
-            if header.is_empty() {
-                RPC_ERR_TOTAL.inc();
-                RPC_AUTH_FAILED_TOTAL.inc();
-                return RequestOutcome::error(error_response(id, RpcError::access_denied()), true);
-            }
-            if !verify_basic_auth(Some(header), auth) {
-                RPC_ERR_TOTAL.inc();
-                RPC_AUTH_FAILED_TOTAL.inc();
-                // A19: wrong credentials must also challenge with HTTP 401, not 200 + JSON.
-                return RequestOutcome::error(error_response(id, RpcError::access_denied()), true);
-            }
-            Some(auth)
+    let authenticated: Option<&BasicAuth> = match auth_verdict {
+        AuthVerdict::NotConfigured => None,
+        AuthVerdict::Valid => filters.auth.as_ref().as_ref(),
+        AuthVerdict::MissingOrEmpty | AuthVerdict::Invalid => {
+            RPC_ERR_TOTAL.inc();
+            RPC_AUTH_FAILED_TOTAL.inc();
+            // A19: wrong credentials must also challenge with HTTP 401, not 200 + JSON.
+            return RequestOutcome::error(error_response(id, RpcError::access_denied()), true);
         }
-        None => None,
     };
 
     if let Some(err) = preflight_error {

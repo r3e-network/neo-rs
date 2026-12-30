@@ -118,7 +118,7 @@ impl RemoteNode {
                                 inbound_queue.release(weight);
                                 break;
                             }
-                            delivered = peer.send(RemoteNodeCommand::Inbound(message)) => delivered,
+                            delivered = peer.send(RemoteNodeCommand::Inbound(message, weight)) => delivered,
                         };
                         if let Err(err) = delivered {
                             inbound_queue.release(weight);

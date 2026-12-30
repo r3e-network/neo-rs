@@ -118,7 +118,8 @@ impl BodyLimits {
         let started = Instant::now();
         let total = self.total.map(|limit| started + limit);
         let mut idle = self.idle.map(|limit| started + limit);
-        let mut received = BytesMut::new();
+        let mut first: Option<Bytes> = None;
+        let mut received: Option<BytesMut> = None;
 
         loop {
             let next = until(total, until(idle, body.frame()))
@@ -126,7 +127,9 @@ impl BodyLimits {
                 .ok_or(BodyReadError::Deadline)?
                 .ok_or(BodyReadError::Idle)?;
             let frame = match next {
-                None => return Ok(received.freeze()),
+                None => {
+                    return Ok(received.map(BytesMut::freeze).or(first).unwrap_or_default());
+                }
                 Some(Err(error)) => return Err(BodyReadError::Transport(error.into())),
                 Some(Ok(frame)) => frame,
             };
@@ -139,10 +142,26 @@ impl BodyLimits {
             }
             // The declared length was within the limit, but it does not bound
             // a body sent with chunked transfer encoding as well.
-            if received.len() as u64 + chunk.len() as u64 > self.max_len {
-                return Err(BodyReadError::TooLarge);
+            if let Some(buf) = received.as_mut() {
+                if buf.len() as u64 + chunk.len() as u64 > self.max_len {
+                    return Err(BodyReadError::TooLarge);
+                }
+                buf.extend_from_slice(&chunk);
+            } else if let Some(prev) = first.take() {
+                let total_len = prev.len() as u64 + chunk.len() as u64;
+                if total_len > self.max_len {
+                    return Err(BodyReadError::TooLarge);
+                }
+                let mut buf = BytesMut::with_capacity(prev.len() + chunk.len());
+                buf.extend_from_slice(&prev);
+                buf.extend_from_slice(&chunk);
+                received = Some(buf);
+            } else {
+                if chunk.len() as u64 > self.max_len {
+                    return Err(BodyReadError::TooLarge);
+                }
+                first = Some(chunk);
             }
-            received.extend_from_slice(&chunk);
             idle = self.idle.map(|limit| Instant::now() + limit);
         }
     }
@@ -383,5 +402,70 @@ impl HttpGate {
         *response.status_mut() = status;
         apply_cors(&mut response, self.cors.as_ref(), origin);
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body::Frame;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct ChunkBody(std::collections::VecDeque<Bytes>);
+
+    impl http_body::Body for ChunkBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.0.pop_front().map(|chunk| Ok(Frame::data(chunk))))
+        }
+    }
+
+    #[tokio::test]
+    async fn body_read_zero_copy_single_and_multi_chunk() {
+        let limits = BodyLimits {
+            max_len: 10,
+            idle: None,
+            total: None,
+        };
+        let single = Bytes::from_static(b"hello");
+        let ptr = single.as_ptr();
+        let mut body = ChunkBody([single].into_iter().collect());
+        let out = limits.read(&mut body).await.unwrap();
+        assert_eq!(out.as_ref(), b"hello");
+        assert_eq!(out.as_ptr(), ptr);
+
+        let mut empty = ChunkBody(std::collections::VecDeque::new());
+        assert!(limits.read(&mut empty).await.unwrap().is_empty());
+
+        let mut multi = ChunkBody(
+            [Bytes::from_static(b"abc"), Bytes::from_static(b"def")]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(limits.read(&mut multi).await.unwrap().as_ref(), b"abcdef");
+
+        let mut too_big_first =
+            ChunkBody([Bytes::from_static(b"01234567890")].into_iter().collect());
+        assert!(matches!(
+            limits.read(&mut too_big_first).await,
+            Err(BodyReadError::TooLarge)
+        ));
+
+        let mut too_big_second = ChunkBody(
+            [Bytes::from_static(b"012345"), Bytes::from_static(b"67890")]
+                .into_iter()
+                .collect(),
+        );
+        assert!(matches!(
+            limits.read(&mut too_big_second).await,
+            Err(BodyReadError::TooLarge)
+        ));
     }
 }

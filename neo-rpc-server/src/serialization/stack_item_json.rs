@@ -96,11 +96,54 @@ fn render_stack_item_with_size_check(
         remaining: limit,
         size_check,
     };
-    let value = render_stack_item(item, &mut HashSet::new(), &mut budget)?;
+    let value = match item {
+        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_) => {
+            render_stack_item(item, &mut HashSet::new(), &mut budget)?
+        }
+        _ => render_scalar_stack_item(item, &mut budget)?,
+    };
     Ok(RenderedStackItem {
         value,
         bytes: (limit - budget.remaining) as usize,
     })
+}
+
+fn render_scalar_stack_item(item: &StackItem, budget: &mut RenderBudget) -> Result<Value, VmError> {
+    let type_name = stack_item_type_name(item);
+    let mut obj = Map::new();
+    obj.insert("type".to_string(), Value::String(type_name.to_string()));
+    budget.subtract(11 + type_name.len() as isize)?;
+
+    let value = match item {
+        StackItem::Null | StackItem::InteropInterface(_) => None,
+        StackItem::Boolean(flag) => {
+            budget.subtract(if *flag { 4 } else { 5 })?;
+            Some(Value::Bool(*flag))
+        }
+        StackItem::Integer(integer) => {
+            let text = integer.to_string();
+            budget.subtract(2 + text.len() as isize)?;
+            Some(Value::String(text))
+        }
+        StackItem::ByteString(bytes) => Some(budget.binary(bytes.as_slice())?),
+        StackItem::Buffer(buffer) => Some(buffer.with_data(|data| budget.binary(data))?),
+        StackItem::Pointer(pointer) => {
+            let pos = pointer.position();
+            budget.subtract(pos.to_string().len() as isize)?;
+            Some(Value::Number(JsonNumber::from(pos as u64)))
+        }
+        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_) => {
+            unreachable!("compound stack items use render_stack_item")
+        }
+    };
+
+    if let Some(value) = value {
+        budget.subtract(9)?;
+        obj.insert("value".to_string(), value);
+    }
+
+    budget.check()?;
+    Ok(Value::Object(obj))
 }
 
 /// Renders one stack item iteratively so that a chain nested as deep as the

@@ -1477,14 +1477,20 @@ pub(crate) fn build_ws_route(
                 {
                     permit.release();
                 }
-                let event_rx = bridge.subscribe_sequenced();
+                let event_rx = bridge.subscribe_cached_sequenced();
                 let replay_bridge = Arc::clone(&bridge);
                 let mgr = subscription_mgr.clone();
                 ws.max_frame_size(64 * 1024)
                     .max_message_size(64 * 1024)
                     .on_upgrade(move |socket| async move {
                         let _ws_guard = ws_guard;
-                        super::ws::ws_handler_sequenced(socket, event_rx, mgr, replay_bridge).await;
+                        super::ws::ws_handler_cached_sequenced(
+                            socket,
+                            event_rx,
+                            mgr,
+                            replay_bridge,
+                        )
+                        .await;
                     })
                     .into_response()
             }

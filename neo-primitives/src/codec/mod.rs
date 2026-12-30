@@ -50,7 +50,7 @@ pub use extensions::{
 #[cfg(feature = "std")]
 pub use compression::{
     COMPRESSION_MIN_SIZE, COMPRESSION_THRESHOLD, DEFAULT_MAX_DECOMPRESSED_SIZE, compress_lz4,
-    decompress_lz4,
+    compress_lz4_into, decompress_lz4, lz4_max_output_size,
 };
 
 // Re-export witness rule types

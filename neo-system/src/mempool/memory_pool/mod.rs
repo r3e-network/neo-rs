@@ -167,12 +167,14 @@ pub struct MemoryPool {
     /// `(immutable_backing_view, settings_fingerprint)`. Automatically
     /// invalidated whenever the pinned snapshot advances, a mutated overlay is
     /// supplied, or validation-relevant `ProtocolSettings` change.
-    cached_snapshot_validation: Option<(
-        (usize, u64),
-        (u32, u32, u32, u64),
-        neo_execution::ledger::SnapshotValidationCache,
-    )>,
+    cached_snapshot_validation: Option<CachedSnapshotValidation>,
 }
+
+type CachedSnapshotValidation = (
+    (usize, u64),
+    (u32, u32, u32, u64),
+    neo_execution::ledger::SnapshotValidationCache,
+);
 
 /// Computes an exact fingerprint of every `ProtocolSettings` field consumed by
 /// [`neo_execution::ledger::SnapshotValidationCache`].
@@ -1113,10 +1115,13 @@ impl AdmissionPlan {
             None
         };
         if current_height.is_some_and(|height| tx.valid_until_block() > height) {
-            let base_fee = PolicyContract::new()
-                .get_fee_per_byte_snapshot(snapshot)
-                .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64)
-                .max(0) as u128;
+            let base_fee = match cache.as_ref() {
+                Some(c) => c.fee_per_byte(),
+                None => PolicyContract::new()
+                    .get_fee_per_byte_snapshot(snapshot)
+                    .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64),
+            }
+            .max(0) as u128;
             let required_fee = (base_fee * u128::from(self.ai_fee_floor_bps)).div_ceil(10_000);
             if (tx.fee_per_byte().max(0) as u128) < required_fee {
                 return (VerifyResult::PolicyFail, None);

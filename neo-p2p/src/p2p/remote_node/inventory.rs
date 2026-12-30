@@ -41,6 +41,34 @@ where
     replies
 }
 
+pub(super) fn record_block_request(
+    ranges: &mut std::collections::VecDeque<(u32, u32)>,
+    hashes: &mut HashSetCache<UInt256>,
+    current_height: u32,
+    payload: &ProtocolMessage,
+) {
+    const MAX_TRACKED_RANGES: usize = 64;
+    match payload {
+        ProtocolMessage::GetBlockByIndex(req) => {
+            let count = RemoteNode::normalize_request(req.count, MAX_HASHES_COUNT) as u32;
+            if count == 0 {
+                return;
+            }
+            ranges.retain(|&(start, len)| start.saturating_add(len) > current_height);
+            if ranges.len() >= MAX_TRACKED_RANGES {
+                ranges.pop_front();
+            }
+            ranges.push_back((req.index_start, count));
+        }
+        ProtocolMessage::GetData(inv) if inv.inventory_type == InventoryType::Block => {
+            for &hash in &inv.hashes {
+                hashes.try_add(hash);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn should_reprocess_known_block(block_index: u32, current_height: u32) -> bool {
     // A previous attempt at exactly this height may have failed local commit
     // after the payload was accepted. Other known blocks remain deduplicated.
@@ -651,30 +679,15 @@ impl RemoteNode {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn record_outbound_block_request(&mut self, payload: &ProtocolMessage) {
-        const MAX_TRACKED_RANGES: usize = 64;
-        match payload {
-            ProtocolMessage::GetBlockByIndex(req) => {
-                let count = Self::normalize_request(req.count, MAX_HASHES_COUNT) as u32;
-                if count == 0 {
-                    return;
-                }
-                let current_height = self.system.current_block_index();
-                self.requested_block_ranges
-                    .retain(|&(start, len)| start.saturating_add(len) > current_height);
-                if self.requested_block_ranges.len() >= MAX_TRACKED_RANGES {
-                    self.requested_block_ranges.pop_front();
-                }
-                self.requested_block_ranges
-                    .push_back((req.index_start, count));
-            }
-            ProtocolMessage::GetData(inv) if inv.inventory_type == InventoryType::Block => {
-                for &hash in &inv.hashes {
-                    self.requested_block_hashes.try_add(hash);
-                }
-            }
-            _ => {}
-        }
+        let current_height = self.system.current_block_index();
+        record_block_request(
+            &mut self.requested_block_ranges,
+            &mut self.requested_block_hashes,
+            current_height,
+            payload,
+        );
     }
 
     fn was_block_solicited(&self, block_idx: u32, hash: &UInt256) -> bool {
