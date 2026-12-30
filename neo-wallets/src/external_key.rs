@@ -240,6 +240,7 @@ impl<B: SigningBackend> AccountIndex<B> {
     }
 
     fn mark_default_locked(inner: &mut AccountIndexInner<B>, default: Option<UInt160>) {
+        let default = default.filter(|hash| inner.accounts.contains_key(hash));
         inner.default = default;
         for (script_hash, account) in &inner.accounts {
             account.set_default(Some(*script_hash) == default);
@@ -377,13 +378,11 @@ impl<B: SigningBackend> AccountIndex<B> {
             .map(|signer| signer.account)
             .collect();
 
-        if transaction.witnesses().len() < signer_hashes.len() {
-            let mut witnesses = transaction.witnesses().to_vec();
-            witnesses.resize_with(signer_hashes.len(), neo_protocol::witness::Witness::new);
-            transaction.set_witnesses(witnesses);
+        let mut updated = transaction.witnesses().to_vec();
+        if updated.len() < signer_hashes.len() {
+            updated.resize_with(signer_hashes.len(), neo_protocol::witness::Witness::new);
         }
 
-        let mut updated = transaction.witnesses().to_vec();
         let mut any_signed = false;
         for (idx, script_hash) in signer_hashes.iter().enumerate() {
             if let Some(account) = self.account(script_hash) {
@@ -545,5 +544,29 @@ mod tests {
         // Re-inserting the same Arc leaves it marked default.
         index.insert(h1, Arc::clone(&a3), false);
         assert!(a3.is_default());
+    }
+
+    #[test]
+    fn account_index_ignores_absent_default_hash() {
+        let cfg = Arc::new(ProtocolSettings::default());
+        let k1 = KeyPair::generate().unwrap();
+        let k2 = KeyPair::generate().unwrap();
+        let h1 = k1.get_script_hash();
+        let h2 = k2.get_script_hash();
+        let pk1 = k1.compressed_public_key();
+        let pkh1: [u8; 20] = h1.to_bytes().try_into().unwrap();
+        let a1 = Arc::new(ExternalKeyAccount::new(DummyBackend, cfg, None, &pk1, pkh1).unwrap());
+
+        let mut map = HashMap::new();
+        map.insert(h1, Arc::clone(&a1));
+        let index = AccountIndex::new(map, h2);
+        assert_eq!(index.default_hash(), None);
+        assert!(!a1.is_default());
+
+        index.set_default(&h1).unwrap();
+        assert_eq!(index.default_hash(), Some(h1));
+        index.mark_default(Some(h2));
+        assert_eq!(index.default_hash(), None);
+        assert!(!a1.is_default());
     }
 }

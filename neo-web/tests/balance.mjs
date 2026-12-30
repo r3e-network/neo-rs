@@ -1405,3 +1405,115 @@ test("programmatic balance-account fill on import invalidates in-flight check", 
   await pendingCheck;
   assert.equal(elements.status.textContent, "Account imported.");
 });
+
+test("anchor badInput, leading zeros, blank, and connect snapshot/close resilience", async () => {
+  const seenUrls = [];
+  const seenNetworks = [];
+  let loadCalls = 0;
+  let releaseLoad;
+  let closeThrows = false;
+  let lastHeaderIndex = 0;
+  const rpc = {
+    async blockCount() { return 11; },
+    async header(h) { lastHeaderIndex = h; return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash(h) { return `0xhash_${h}`; },
+  };
+  const web = {
+    request(method) {
+      if (method === "chain_open") return { chain: 0, index: lastHeaderIndex, hash: `0xhash_${lastHeaderIndex}` };
+      if (method === "chain_close") {
+        if (closeThrows) throw new Error("prev close failed");
+        return {};
+      }
+      if (method === "chain_tip") return { index: lastHeaderIndex, hash: `0xhash_${lastHeaderIndex}` };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const OrigLightClient = LightClient;
+  const { elements: el2, fire: fire2 } = loadPage(
+    class extends OrigLightClient {
+      constructor(w, r, net) {
+        seenNetworks.push(net);
+        super(w, r, net);
+      }
+    },
+    {
+      loadNeoWeb: () => {
+        if (loadCalls === 1) {
+          loadCalls = 2;
+          return new Promise((_res, rej) => { releaseLoad = () => rej(new Error("shared load fail")); });
+        }
+        loadCalls++;
+        return new Promise((resolve) => { releaseLoad = () => resolve(web); });
+      },
+      NeoRpc: class {
+        constructor(url) {
+          seenUrls.push(url);
+          return rpc;
+        }
+      },
+    },
+  );
+  // Concurrent c1 + c2 sharing a rejected loadNeoWeb; c2 reports error, c3 retries.
+  loadCalls = 1;
+  el2.rpc.value = "http://peer-a";
+  el2.network.value = "mainnet";
+  const c1 = fire2("connect", "submit");
+  const c2 = fire2("connect", "submit");
+  await new Promise((r) => setImmediate(r));
+  releaseLoad();
+  await Promise.all([c1, c2]);
+  assert.equal(el2.status.textContent, "shared load fail");
+
+  // Capture rpc/network before awaiting loadNeoWeb.
+  const c3 = fire2("connect", "submit");
+  el2.rpc.value = "http://peer-b";
+  el2.network.value = "testnet";
+  await new Promise((r) => setImmediate(r));
+  releaseLoad();
+  await c3;
+  assert.equal(seenUrls[0], "http://peer-a");
+  assert.equal(seenNetworks[0], "mainnet");
+  assert.match(el2.status.textContent, /Connected:/);
+
+  // badInput anchor fails without starting.
+  el2.anchor.value = "";
+  el2.anchor.validity = { badInput: true };
+  await fire2("start");
+  assert.match(el2.status.textContent, /not a block offset/);
+  el2.anchor.validity = { badInput: false };
+
+  // Blank, whitespace, leading zeros, and oversized offset clamp cleanly.
+  el2.anchor.value = "   ";
+  await fire2("start");
+  assert.match(el2["anchor-info"].textContent, /block 10/);
+  el2.anchor.value = "007";
+  await fire2("start");
+  assert.match(el2["anchor-info"].textContent, /block 3/);
+  el2.anchor.value = "99";
+  await fire2("start");
+  assert.match(el2["anchor-info"].textContent, /block 0/);
+
+  // Reconnect ignores prevClient.close() error.
+  closeThrows = true;
+  await fire2("connect", "submit");
+  assert.match(el2.status.textContent, /Connected:/);
+});
+
+test("loadNeoWeb rejects non-ok HTTP response before wasm instantiation", async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 404,
+    async arrayBuffer() {
+      throw new Error("should not read body");
+    },
+  });
+  try {
+    const { loadNeoWeb } = await import("../web/neo-web.js");
+    await assert.rejects(() => loadNeoWeb("missing.wasm"), /HTTP 404/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

@@ -122,7 +122,7 @@ fn chain_open(request: &Value) -> Result<Value, ApiError> {
                 )?,
                 None => match request.get("committeeValidators") {
                     Some(keys) if !keys.is_null() => {
-                        let validators = public_keys(keys)?;
+                        let validators = public_keys(keys, "committeeValidators")?;
                         if validators.is_empty() {
                             return Err(ApiError::new(
                                 "invalid_request",
@@ -143,7 +143,7 @@ fn chain_open(request: &Value) -> Result<Value, ApiError> {
         None => HeaderChain::genesis(&settings)?,
     };
     if let Some(keys) = request.get("stateValidators").filter(|v| !v.is_null()) {
-        chain.set_state_validators(&public_keys(keys)?)?;
+        chain.set_state_validators(&public_keys(keys, "stateValidators")?)?;
     }
     let tip = chain.tip().clone();
     let mut chains = lock_chains();
@@ -432,17 +432,17 @@ fn contract(request: &Value) -> Result<Vec<u8>, ApiError> {
 }
 
 /// The public keys of an array of hex strings (`0x…` or bare).
-fn public_keys(value: &Value) -> Result<Vec<ECPoint>, ApiError> {
+fn public_keys(value: &Value, name: &str) -> Result<Vec<ECPoint>, ApiError> {
     let keys = value.as_array().ok_or_else(|| {
         ApiError::new(
             "invalid_request",
-            "stateValidators must be an array of public keys",
+            format!("{name} must be an array of public keys"),
         )
     })?;
     if keys.len() > MAX_STATE_VALIDATORS {
         return Err(ApiError::new(
             "invalid_request",
-            format!("stateValidators exceeds maximum of {MAX_STATE_VALIDATORS} keys"),
+            format!("{name} exceeds maximum of {MAX_STATE_VALIDATORS} keys"),
         ));
     }
     keys.iter()

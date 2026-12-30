@@ -484,7 +484,8 @@ impl WalletAccount for SqliteWalletAccount {
     }
 
     fn has_key(&self) -> bool {
-        self.nep2_key.is_some() || self.cached_key.read().is_some()
+        !self.revoked.load(Ordering::Acquire)
+            && (self.nep2_key.is_some() || self.cached_key.read().is_some())
     }
 
     fn get_key(&self) -> Option<KeyPair> {
@@ -544,8 +545,9 @@ impl WalletAccount for SqliteWalletAccount {
     }
 
     fn lock(&mut self) {
-        self.clear_cached_key();
+        let mut cached = self.cached_key.write();
         self.account_locked.store(true, Ordering::Release);
+        *cached = None;
     }
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
@@ -646,8 +648,10 @@ impl SqliteWallet {
         let target = Path::new(path);
         let created_here = match mode {
             CreateMode::Overwrite => {
-                if target.exists() {
-                    std::fs::remove_file(target)?;
+                match std::fs::remove_file(target) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
                 }
                 create_exclusive_file(target)?;
                 true
@@ -2268,5 +2272,88 @@ mod tests {
             assert!(err.contains("already exists"), "got {err}");
         }
         assert!(SqliteWallet::open(&path_str, "Pass1!", settings).is_ok());
+    }
+
+    #[test]
+    fn sqlite_revoked_handle_reports_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("revoked.db3");
+        let settings = Arc::new(ProtocolSettings::testnet());
+        let wallet =
+            SqliteWallet::create(db_path.to_str().unwrap(), "Pass1!", settings, fast_scrypt())
+                .unwrap();
+        let key = KeyPair::generate().unwrap();
+        let sh = key.get_script_hash();
+        let acc = wallet.create_account(key.private_key()).unwrap();
+        assert!(acc.has_key());
+        assert!(wallet.delete_account(&sh).unwrap());
+        assert!(!acc.has_key());
+        assert!(acc.is_locked());
+    }
+
+    #[test]
+    fn sqlite_account_lock_clears_cached_key_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("lock_race.db3");
+        let settings = Arc::new(ProtocolSettings::testnet());
+        let wallet =
+            SqliteWallet::create(db_path.to_str().unwrap(), "Pass1!", settings, fast_scrypt())
+                .unwrap();
+        let key = KeyPair::generate().unwrap();
+        let sh = key.get_script_hash();
+        let _ = wallet.create_account(key.private_key()).unwrap();
+        wallet.lock();
+        let base = wallet.accounts.read().get(&sh).unwrap().clone_handle();
+        let mut locker = base.clone_handle();
+        let mut unlocker = base.clone_handle();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            let _ = unlocker.unlock("Pass1!");
+        });
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..50 {
+                locker.lock();
+                if locker.account_locked.load(Ordering::Acquire) {
+                    assert!(locker.cached_key.read().is_none());
+                }
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn sqlite_create_overwrite_handles_missing_and_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("overwrite.db3");
+        std::fs::write(&db_path, b"stale").unwrap();
+        let settings = Arc::new(ProtocolSettings::testnet());
+        let _ = SqliteWallet::create(
+            db_path.to_str().unwrap(),
+            "Pass1!",
+            Arc::clone(&settings),
+            fast_scrypt(),
+        )
+        .unwrap();
+        assert!(SqliteWallet::open(db_path.to_str().unwrap(), "Pass1!", settings).is_ok());
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("dangling.db3");
+            std::os::unix::fs::symlink(dir.path().join("missing-target.db3"), &link_path).unwrap();
+            let settings2 = Arc::new(ProtocolSettings::testnet());
+            let _ = SqliteWallet::create(
+                link_path.to_str().unwrap(),
+                "Pass2!",
+                Arc::clone(&settings2),
+                fast_scrypt(),
+            )
+            .unwrap();
+            assert!(SqliteWallet::open(link_path.to_str().unwrap(), "Pass2!", settings2).is_ok());
+        }
     }
 }

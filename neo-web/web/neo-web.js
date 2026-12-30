@@ -37,8 +37,12 @@ export class NeoWebError extends Error {
 
 /** Loads `neo_web.wasm` and returns the client for its JSON API. */
 export async function loadNeoWeb(url = "neo_web.wasm") {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`failed to load ${url}: HTTP ${response.status}`);
+  }
   let memory;
-  const { instance } = await WebAssembly.instantiate(await (await fetch(url)).arrayBuffer(), {
+  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {
     env: {
       // Entropy for key generation and transaction nonces; 0 marks success.
       neo_web_random(pointer, length) {

@@ -321,6 +321,7 @@ impl Nep6Wallet {
             let _ = fs::remove_file(target_path);
             return Err(err.into());
         }
+        durable_fs::sync_parent_directory(target_path)?;
         Ok(())
     }
 

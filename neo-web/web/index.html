@@ -62,7 +62,7 @@
     <section>
       <h2>Block headers</h2>
       <div class="row">
-        <label>Anchor <input id="anchor" class="short" type="number" min="0" value="20"> blocks back</label>
+        <label>Anchor <input id="anchor" class="short" inputmode="numeric" value="20"> blocks back</label>
         <button id="start" disabled>Start</button>
         <button id="sync" disabled>Sync</button>
         <label><input id="follow" type="checkbox" disabled> Follow new blocks</label>
@@ -261,6 +261,8 @@
       } catch {
         // Ignore close errors so reconnect can proceed.
       }
+      const rpcUrl = $("rpc").value.trim();
+      const network = $("network").value;
       let nextClient;
       try {
         if (!neoWeb) {
@@ -277,7 +279,7 @@
           await neoWebLoad;
         }
         if (seq !== connectSeq) return;
-        nextClient = new LightClient(neoWeb, new NeoRpc($("rpc").value.trim()), $("network").value);
+        nextClient = new LightClient(neoWeb, new NeoRpc(rpcUrl), network);
         const height = (await nextClient.rpc.blockCount()) - 1;
         if (seq !== connectSeq) {
           nextClient.close();
@@ -321,6 +323,9 @@
     }));
 
     const parseAnchor = () => {
+      if ($("anchor").validity?.badInput) {
+        throw new Error("anchor is not a block offset");
+      }
       const raw = $("anchor").value.trim();
       if (raw === "") return 0;
       if (!/^\d+$/.test(raw)) {
