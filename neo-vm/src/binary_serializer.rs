@@ -1021,6 +1021,173 @@ impl BinarySerializer {
         }
     }
 
+    /// Computes whether serializing `StackItem::Array(items)` stays within
+    /// `max_size` bytes and `max_items` items without allocating output bytes
+    /// or wrapping `items` in an `Array` container.
+    pub fn check_array_serialized_size(
+        items: &[StackItem],
+        max_size: usize,
+        max_items: usize,
+    ) -> Result<(), String> {
+        if max_items == 0 {
+            return Err("Too many items".to_string());
+        }
+        let mut total = 1usize + var_int::encoded_len(items.len() as u64);
+        if total > max_size {
+            return Err("Serialized data exceeds limit".to_string());
+        }
+        let mut remaining = (max_items as isize) - 1;
+        let is_plain = |e: &StackItem| {
+            matches!(
+                e,
+                StackItem::Null
+                    | StackItem::Boolean(_)
+                    | StackItem::Integer(_)
+                    | StackItem::ByteString(_)
+                    | StackItem::Buffer(_)
+            )
+        };
+        let add_plain = |item: &StackItem, total: &mut usize| -> Result<(), String> {
+            let delta = match item {
+                StackItem::Null => 1,
+                StackItem::Boolean(_) => 2,
+                StackItem::Integer(integer) => {
+                    let n = if let Some(v) = integer.to_i128() {
+                        encode_signed_i128_le(v).1
+                    } else {
+                        integer.to_signed_bytes_le().len()
+                    };
+                    1 + var_int::encoded_len(n as u64) + n
+                }
+                StackItem::ByteString(bytes) => {
+                    let n = bytes.len();
+                    1 + var_int::encoded_len(n as u64) + n
+                }
+                StackItem::Buffer(buffer) => {
+                    let n = buffer.len();
+                    1 + var_int::encoded_len(n as u64) + n
+                }
+                _ => return Err("Unsupported stack item type".to_string()),
+            };
+            *total = total.saturating_add(delta);
+            if *total > max_size {
+                return Err("Serialized data exceeds limit".to_string());
+            }
+            Ok(())
+        };
+        if items.iter().all(is_plain) {
+            if items.len() > remaining.max(0) as usize {
+                return Err("Too many items".to_string());
+            }
+            for elem in items {
+                add_plain(elem, &mut total)?;
+            }
+            return Ok(());
+        }
+
+        let mut seen_inline: [(usize, StackItemType); 8] = [(0, StackItemType::Any); 8];
+        let mut seen_inline_len = 0usize;
+        let mut seen_overflow: Option<FxHashSet<(usize, StackItemType)>> = None;
+        let mut mark_seen = |identity: (usize, StackItemType)| -> bool {
+            if let Some(ref mut set) = seen_overflow {
+                return set.insert(identity);
+            }
+            for entry in &seen_inline[..seen_inline_len] {
+                if *entry == identity {
+                    return false;
+                }
+            }
+            if seen_inline_len < seen_inline.len() {
+                seen_inline[seen_inline_len] = identity;
+                seen_inline_len += 1;
+                true
+            } else {
+                let mut set = FxHashSet::with_capacity_and_hasher(16, Default::default());
+                for &entry in &seen_inline[..seen_inline_len] {
+                    set.insert(entry);
+                }
+                let inserted = set.insert(identity);
+                seen_overflow = Some(set);
+                inserted
+            }
+        };
+
+        let mut stack: Vec<StackItem> = Vec::with_capacity(items.len());
+        for elem in items.iter().rev() {
+            stack.push(elem.clone());
+        }
+        while let Some(current) = stack.pop() {
+            remaining -= 1;
+            if remaining < 0 {
+                return Err("Too many items".to_string());
+            }
+            match &current {
+                StackItem::Null
+                | StackItem::Boolean(_)
+                | StackItem::Integer(_)
+                | StackItem::ByteString(_)
+                | StackItem::Buffer(_) => {
+                    add_plain(&current, &mut total)?;
+                }
+                StackItem::Array(array) => {
+                    if !mark_seen((array.id(), StackItemType::Array)) {
+                        return Err(
+                            "Circular reference detected while serializing array".to_string()
+                        );
+                    }
+                    array.with_items(|children| {
+                        total =
+                            total.saturating_add(1 + var_int::encoded_len(children.len() as u64));
+                        stack.reserve(children.len());
+                        for element in children.iter().rev() {
+                            stack.push(element.clone());
+                        }
+                    });
+                    if total > max_size {
+                        return Err("Serialized data exceeds limit".to_string());
+                    }
+                }
+                StackItem::Struct(struct_item) => {
+                    if !mark_seen((struct_item.id(), StackItemType::Struct)) {
+                        return Err(
+                            "Circular reference detected while serializing struct".to_string()
+                        );
+                    }
+                    struct_item.with_items(|children| {
+                        total =
+                            total.saturating_add(1 + var_int::encoded_len(children.len() as u64));
+                        stack.reserve(children.len());
+                        for element in children.iter().rev() {
+                            stack.push(element.clone());
+                        }
+                    });
+                    if total > max_size {
+                        return Err("Serialized data exceeds limit".to_string());
+                    }
+                }
+                StackItem::Map(map) => {
+                    if !mark_seen((map.id(), StackItemType::Map)) {
+                        return Err("Circular reference detected while serializing map".to_string());
+                    }
+                    map.with_items(|children| {
+                        total =
+                            total.saturating_add(1 + var_int::encoded_len(children.len() as u64));
+                        stack.reserve(children.len().saturating_mul(2));
+                        for (key, value) in children.iter().rev() {
+                            stack.push(value.clone());
+                            stack.push(key.clone());
+                        }
+                    });
+                    if total > max_size {
+                        return Err("Serialized data exceeds limit".to_string());
+                    }
+                }
+                _ => return Err("Unsupported stack item type".to_string()),
+            }
+        }
+        Ok(())
+    }
+
     /// Serialize into the provided writer buffer.
     pub fn serialize_into(
         item: &StackItem,
@@ -1525,5 +1692,43 @@ mod tests {
                 BinarySerializer::deserialize(&serialized, &limits, None).expect("deserialize");
             assert_eq!(decoded, item, "roundtrip mismatch for {v}");
         }
+    }
+
+    #[test]
+    fn check_array_serialized_size_matches_serialize() {
+        let mut map = crate::VmOrderedDictionary::new();
+        map.insert(
+            StackItem::from_byte_string(b"k".to_vec()),
+            StackItem::from_int(42),
+        );
+        let nested = StackItem::from_array(vec![
+            StackItem::Null,
+            StackItem::Boolean(true),
+            StackItem::from_int(-123456),
+            StackItem::from_byte_string(b"hello".to_vec()),
+            StackItem::from_map(map),
+        ]);
+        let items = vec![StackItem::from_int(7), nested];
+        let encoded = BinarySerializer::serialize_with_limits(
+            &StackItem::from_array(items.clone()),
+            1024,
+            64,
+        )
+        .unwrap();
+        assert!(BinarySerializer::check_array_serialized_size(&items, encoded.len(), 64).is_ok());
+        assert!(
+            BinarySerializer::check_array_serialized_size(&items, encoded.len() - 1, 64).is_err()
+        );
+        assert!(BinarySerializer::check_array_serialized_size(&items, 1024, 2).is_err());
+
+        let cyclic = StackItem::from_array(vec![]);
+        if let StackItem::Array(ref arr) = cyclic {
+            arr.push(cyclic.clone()).unwrap();
+        }
+        assert!(
+            BinarySerializer::check_array_serialized_size(&[cyclic], 1024, 64)
+                .unwrap_err()
+                .starts_with("Circular reference detected while serializing")
+        );
     }
 }

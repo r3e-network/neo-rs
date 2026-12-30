@@ -106,10 +106,14 @@ pub(super) fn remove(engine: &mut ExecutionEngine, _instruction: &Instruction) -
     let mut length = 0i64;
     let item_type = match collection {
         StackItem::Array(array) => {
-            let index = key
-                .as_int()?
-                .to_usize()
-                .ok_or_else(|| VmError::invalid_operation_msg("Invalid array index"))?;
+            let index = match key.try_to_i64() {
+                Some(v) => usize::try_from(v)
+                    .map_err(|_| VmError::invalid_operation_msg("Invalid array index"))?,
+                None => key
+                    .as_int()?
+                    .to_usize()
+                    .ok_or_else(|| VmError::invalid_operation_msg("Invalid array index"))?,
+            };
             if index >= array.len() {
                 return Err(VmError::invalid_operation_msg(format!(
                     "Index out of range: {index}"
@@ -125,10 +129,14 @@ pub(super) fn remove(engine: &mut ExecutionEngine, _instruction: &Instruction) -
             StackItemType::Array
         }
         StackItem::Struct(structure) => {
-            let index = key
-                .as_int()?
-                .to_usize()
-                .ok_or_else(|| VmError::invalid_operation_msg("Invalid struct index"))?;
+            let index = match key.try_to_i64() {
+                Some(v) => usize::try_from(v)
+                    .map_err(|_| VmError::invalid_operation_msg("Invalid struct index"))?,
+                None => key
+                    .as_int()?
+                    .to_usize()
+                    .ok_or_else(|| VmError::invalid_operation_msg("Invalid struct index"))?,
+            };
             if index >= structure.len() {
                 return Err(VmError::invalid_operation_msg(format!(
                     "Index out of range: {index}"

@@ -341,17 +341,27 @@ impl ApplicationEngine {
         let contract_hash = self
             .current_script_hash
             .ok_or_else(|| Error::invalid_operation("No current contract"))?;
-        // 2. Reuse the engine contract cache; deserializing the full ContractState
-        //    from the snapshot on every Storage.GetContext is expensive.
-        let contract_id = if let Some(contract) = self.contracts.get(&contract_hash) {
-            contract.id
-        } else if let Some(contract) = self.cached_contract_metadata(&contract_hash) {
-            contract.id
-        } else {
-            self.native_state_reader
-                .contract(self.snapshot_cache.as_ref(), &contract_hash)?
-                .ok_or_else(|| Error::not_found(format!("Contract not found: {contract_hash}")))?
-                .id
+        // 2. Reuse the per-frame contract-id cache and engine contract map;
+        //    deserializing ContractState on every Storage.GetContext is expensive.
+        let contract_id = match self.current_contract_id_cache.get() {
+            Some((cached_hash, id)) if cached_hash == contract_hash => id,
+            _ => {
+                let id = if let Some(contract) = self.contracts.get(&contract_hash) {
+                    contract.id
+                } else if let Some(contract) = self.cached_contract_metadata(&contract_hash) {
+                    contract.id
+                } else {
+                    self.native_state_reader
+                        .contract(self.snapshot_cache.as_ref(), &contract_hash)?
+                        .ok_or_else(|| {
+                            Error::not_found(format!("Contract not found: {contract_hash}"))
+                        })?
+                        .id
+                };
+                self.current_contract_id_cache
+                    .set(Some((contract_hash, id)));
+                id
+            }
         };
         // 3. Create storage context (matches C# StorageContext creation)
         Ok(StorageContext {

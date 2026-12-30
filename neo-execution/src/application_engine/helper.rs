@@ -186,8 +186,8 @@ pub(super) fn vm_pop_array_with_kind(
 ) -> Result<(Vec<StackItem>, bool), String> {
     let item = vm_pop(engine)?;
     match item {
-        StackItem::Array(array) => Ok((array.items(), false)),
-        StackItem::Struct(struct_item) => Ok((struct_item.items(), true)),
+        StackItem::Array(array) => Ok((array.into_items(), false)),
+        StackItem::Struct(struct_item) => Ok((struct_item.into_items(), true)),
         _ => Err("Expected array".to_string()),
     }
 }
@@ -228,12 +228,11 @@ impl ApplicationEngine {
     /// Ensures the notification payload size and structure stay within protocol limits.
     pub fn ensure_notification_size(&self, state: &[StackItem]) -> Result<(), String> {
         let limits = self.execution_limits();
-        BinarySerializer::serialize_with_limits(
-            &StackItem::from_array(state.to_vec()),
+        BinarySerializer::check_array_serialized_size(
+            state,
             MAX_NOTIFICATION_SIZE,
             limits.max_stack_size as usize,
         )
-        .map(|_| ())
         .map_err(|err| {
             // C# `BinarySerializer.Serialize` throws `NotSupportedException` for cyclic
             // graphs and unsupported stack item types.

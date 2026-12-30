@@ -230,7 +230,6 @@ pub(super) struct SimpleTxFastState {
     max_activation_height: u32,
     gas_hash: UInt160,
     ledger: LedgerContract,
-    gas: GasToken,
     neo: NeoToken,
     committee_count: usize,
     committee_script_hashes: Vec<UInt160>,
@@ -436,18 +435,24 @@ impl SimpleTxFastState {
             .map(|pk| Contract::create_signature_contract(pk).script_hash())
             .collect();
 
-        let Some(total_supply) = gas.total_supply_i128_snapshot(snapshot) else {
-            return Ok(None);
-        };
-        if total_supply < 0 {
-            return Ok(None);
-        }
         let supply_key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());
-        let total_supply_prev_raw = Some(
-            snapshot
-                .try_get(&supply_key)
-                .map(|item| item.value_bytes().into_owned()),
-        );
+        let (total_supply, total_supply_prev_raw) = match snapshot.try_get(&supply_key) {
+            Some(item) => {
+                let bytes = item.value_bytes();
+                let decoded = if bytes.is_empty() {
+                    Some(0)
+                } else {
+                    GasToken::decode_i128_signed_le(bytes.as_ref()).or_else(|| {
+                        i128::try_from(neo_execution::StorageItemExt::to_bigint(&item)).ok()
+                    })
+                };
+                let Some(supply) = decoded.filter(|&v| v >= 0) else {
+                    return Ok(None);
+                };
+                (supply, Some(Some(bytes.into_owned())))
+            }
+            None => (0, Some(None)),
+        };
 
         let ret_only_femto = compute_trivial_ret_femto(
             TrivialRetParams {
@@ -467,7 +472,6 @@ impl SimpleTxFastState {
             max_activation_height,
             gas_hash,
             ledger,
-            gas,
             neo,
             committee_count,
             committee_script_hashes,
@@ -565,19 +569,26 @@ impl SimpleTxFastState {
         self.total_supply_prev_raw = None;
         self.dirty_total_supply = false;
         self.seen_tx_hashes.clear();
-        let Some(supply) = self.gas.total_supply_i128_snapshot(snapshot) else {
-            return false;
-        };
-        if supply < 0 {
-            return false;
-        }
-        self.total_supply = supply;
         let supply_key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());
-        self.total_supply_prev_raw = Some(
-            snapshot
-                .try_get(&supply_key)
-                .map(|item| item.value_bytes().into_owned()),
-        );
+        let (supply, prev_raw) = match snapshot.try_get(&supply_key) {
+            Some(item) => {
+                let bytes = item.value_bytes();
+                let decoded = if bytes.is_empty() {
+                    Some(0)
+                } else {
+                    GasToken::decode_i128_signed_le(bytes.as_ref()).or_else(|| {
+                        i128::try_from(neo_execution::StorageItemExt::to_bigint(&item)).ok()
+                    })
+                };
+                let Some(value) = decoded.filter(|&v| v >= 0) else {
+                    return false;
+                };
+                (value, Some(bytes.into_owned()))
+            }
+            None => (0, None),
+        };
+        self.total_supply = supply;
+        self.total_supply_prev_raw = Some(prev_raw);
         true
     }
 
@@ -612,19 +623,18 @@ impl SimpleTxFastState {
         let entry = if let Some(&entry) = self.accounts.get(account) {
             entry
         } else {
-            let (balance, existed_in_store) = self
-                .gas
-                .balance_with_presence_i128_snapshot(snapshot, account)?;
-            if balance < 0 {
-                return None;
-            }
-            let prev_raw = if existed_in_store {
-                snapshot
-                    .try_get(&GasToken::account_key(account))
-                    .map(|item| item.value_bytes().into_owned())
-            } else {
-                None
-            };
+            let (balance, existed_in_store, prev_raw) =
+                match snapshot.try_get(&GasToken::account_key(account)) {
+                    Some(item) => {
+                        let bytes = item.value_bytes();
+                        let balance = GasToken::decode_account_balance_i128_fast(bytes.as_ref())?;
+                        if balance < 0 {
+                            return None;
+                        }
+                        (balance, true, Some(bytes.into_owned()))
+                    }
+                    None => (0, false, None),
+                };
             self.account_prev_raw.insert(*account, prev_raw);
             let entry = AccountEntry {
                 balance,
@@ -1969,7 +1979,7 @@ impl SimpleTxFastState {
             for (raw_key, raw_val) in raw_ledger.iter() {
                 tracked_writes.push((
                     StorageKey::from_bytes(raw_key),
-                    StorageItem::from_bytes(raw_val.to_vec()),
+                    StorageItem::from_slice(raw_val),
                 ));
             }
             if !tracked_writes.is_empty() {

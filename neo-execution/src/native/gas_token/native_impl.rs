@@ -23,8 +23,8 @@ use crate::storage_context::StorageContext;
 use neo_cryptography::Hex;
 use neo_primitives::UInt160;
 use neo_protocol::Hardfork;
-use neo_storage::StorageKey;
 use neo_storage::persistence::read_only_store::ReadOnlyStoreGeneric;
+use neo_storage::{StorageItem, StorageKey};
 use neo_vm::StackItem;
 use num_bigint::BigInt;
 
@@ -87,7 +87,7 @@ impl GasToken {
                 engine.put_native_storage_item_with_hint(
                     context,
                     sender_key,
-                    buf[..len].to_vec(),
+                    StorageItem::from_slice(&buf[..len]),
                     true,
                 )?;
             }
@@ -127,7 +127,7 @@ impl GasToken {
             engine.put_native_storage_item_with_hint(
                 context,
                 supply_key,
-                buf[..len].to_vec(),
+                StorageItem::from_slice(&buf[..len]),
                 supply_existed,
             )?;
             return Ok(());
@@ -195,12 +195,12 @@ impl GasToken {
             [
                 (
                     account_key,
-                    account_buf[..account_len].to_vec(),
+                    StorageItem::from_slice(&account_buf[..account_len]),
                     account_existed,
                 ),
                 (
                     supply_key,
-                    supply_buf[..supply_len].to_vec(),
+                    StorageItem::from_slice(&supply_buf[..supply_len]),
                     supply_existed,
                 ),
             ],
@@ -291,7 +291,7 @@ impl GasToken {
             engine.put_native_storage_item_with_hint(
                 &context,
                 to_key,
-                to_buf[..to_len].to_vec(),
+                StorageItem::from_slice(&to_buf[..to_len]),
                 to_existed,
             )?;
         } else {
@@ -299,8 +299,16 @@ impl GasToken {
             engine.put_native_storage_items_batch_with_hints_array(
                 &context,
                 [
-                    (from_key, from_buf[..from_len].to_vec(), true),
-                    (to_key, to_buf[..to_len].to_vec(), to_existed),
+                    (
+                        from_key,
+                        StorageItem::from_slice(&from_buf[..from_len]),
+                        true,
+                    ),
+                    (
+                        to_key,
+                        StorageItem::from_slice(&to_buf[..to_len]),
+                        to_existed,
+                    ),
                 ],
             )?;
         }
@@ -469,7 +477,7 @@ impl GasToken {
                     engine.put_native_storage_item_with_hint(
                         &context,
                         to_key,
-                        to_buf[..to_len].to_vec(),
+                        StorageItem::from_slice(&to_buf[..to_len]),
                         to_existed,
                     )
                 })
@@ -478,8 +486,16 @@ impl GasToken {
             engine.put_native_storage_items_batch_with_hints_array(
                 &context,
                 [
-                    (from_key, from_buf[..from_len].to_vec(), true),
-                    (to_key, to_buf[..to_len].to_vec(), to_existed),
+                    (
+                        from_key,
+                        StorageItem::from_slice(&from_buf[..from_len]),
+                        true,
+                    ),
+                    (
+                        to_key,
+                        StorageItem::from_slice(&to_buf[..to_len]),
+                        to_existed,
+                    ),
                 ],
             )
         };
@@ -879,7 +895,7 @@ impl NativeContract for GasToken {
                         engine.put_native_storage_item_with_hint(
                             &context,
                             acct_key,
-                            buf[..len].to_vec(),
+                            StorageItem::from_slice(&buf[..len]),
                             acct_existed,
                         )?;
                         if net_supply_delta == 0 && engine.snapshot_cache().is_observing_reads() {

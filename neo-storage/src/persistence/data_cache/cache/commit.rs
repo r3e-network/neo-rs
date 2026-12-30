@@ -588,13 +588,133 @@ impl PersistenceDataCache {
         Ok(())
     }
 
+    /// Probes the existing payload length for `key`, invokes `check_fee`, and
+    /// applies the write in one lock when `key` is already in the dictionary.
+    ///
+    /// `check_fee` must not acquire locks on this cache.
+    pub fn put_with_fee_check<E>(
+        &self,
+        key: StorageKey,
+        value: StorageItem,
+        check_fee: impl FnOnce(&StorageKey, Option<usize>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.refresh_if_store_changed();
+        if self.read_only
+            || self.has_on_update.load(Ordering::Acquire)
+            || self.hot_key_cache.is_some()
+            || key.id == i32::MIN
+        {
+            let existing_len = self.get_value_len_unobserved(&key);
+            check_fee(&key, existing_len)?;
+            if existing_len.is_some() {
+                self.update(key, value);
+            } else {
+                self.add(key, value);
+            }
+            return Ok(());
+        }
+
+        let observer = self.current_access_observer();
+        let contract_id = key.id;
+        let notify_key = observer.as_ref().map(|_| key.clone());
+        if !self.shared.dictionary_non_empty.load(Ordering::Acquire) {
+            let len = self.get_value_len_unobserved(&key);
+            check_fee(&key, len)?;
+            if len.is_some() {
+                let _ = self.apply_update(key, value);
+            } else {
+                let _ = self.apply_add(key, value);
+            }
+            if let (Some(obs), Some(k)) = (observer, notify_key) {
+                obs.on_write(&k);
+            }
+            return Ok(());
+        }
+        {
+            use hashbrown::hash_map::Entry;
+            let mut state = self.shared.inner.write();
+            let InnerState {
+                dictionary,
+                live_cells,
+                ..
+            } = &mut *state;
+            match dictionary.entry(key) {
+                Entry::Occupied(mut occupied) => {
+                    let prev_state = occupied.get().state;
+                    let is_deleted =
+                        matches!(prev_state, TrackState::Deleted | TrackState::NotFound);
+                    let len = if is_deleted {
+                        None
+                    } else {
+                        Some(occupied.get().item.value().len())
+                    };
+                    check_fee(occupied.key(), len)?;
+                    let new_state = match prev_state {
+                        TrackState::Added => TrackState::Added,
+                        TrackState::Deleted => TrackState::Changed,
+                        TrackState::NotFound => TrackState::Added,
+                        TrackState::Changed | TrackState::None => TrackState::Changed,
+                    };
+                    let operation = if is_deleted { "add" } else { "update" };
+                    let origin = if is_deleted {
+                        "apply_add"
+                    } else {
+                        "apply_update"
+                    };
+                    if !live_cells.is_empty() {
+                        if is_deleted {
+                            live_cells.remove(occupied.key());
+                        } else if let Some(cell) = live_cells.get(occupied.key()) {
+                            *cell.write() = value.clone();
+                        }
+                    }
+                    log_watched_storage_event(
+                        operation,
+                        origin,
+                        occupied.key(),
+                        Some(prev_state),
+                        Some(new_state),
+                        Some(&value),
+                    );
+                    let entry = occupied.get_mut();
+                    entry.item = value;
+                    entry.state = new_state;
+                    self.shared
+                        .dictionary_non_empty
+                        .store(true, Ordering::Release);
+                    self.mark_pending_contract_write(contract_id);
+                    drop(state);
+                    if let (Some(obs), Some(k)) = (observer, notify_key) {
+                        obs.on_write(&k);
+                    }
+                    return Ok(());
+                }
+                Entry::Vacant(vacant) => {
+                    let k = vacant.into_key();
+                    drop(state);
+                    let len = self.get_value_len_unobserved(&k);
+                    check_fee(&k, len)?;
+                    if len.is_some() {
+                        let _ = self.apply_update(k, value);
+                    } else {
+                        let _ = self.apply_add(k, value);
+                    }
+                }
+            }
+        }
+        if let (Some(obs), Some(k)) = (observer, notify_key) {
+            obs.on_write(&k);
+        }
+        Ok(())
+    }
+
     /// Fixed-size stack-array variant of [`try_stage_batch_with_hints`](Self::try_stage_batch_with_hints)
     /// for native writes. Avoids the per-call `Vec` that carries the entries into
     /// the cache while preserving identical ordering, `Added`/`Changed` track
     /// state, and fallback behavior.
     pub fn try_stage_array_with_hints<const N: usize>(
         &self,
-        entries: [(StorageKey, Vec<u8>, bool); N],
+        entries: [(StorageKey, StorageItem, bool); N],
     ) -> DataCacheResult {
         self.ensure_writable()?;
         if N == 0 {
@@ -602,8 +722,7 @@ impl PersistenceDataCache {
         }
         self.refresh_if_store_changed();
         if self.has_on_update.load(Ordering::Acquire) || self.hot_key_cache.is_some() {
-            for (key, value, existed) in entries {
-                let item = StorageItem::from_bytes(value);
+            for (key, item, existed) in entries {
                 if existed {
                     self.try_update(key, item)?;
                 } else {
@@ -621,10 +740,9 @@ impl PersistenceDataCache {
         {
             let mut state = self.shared.inner.write();
             state.dictionary.reserve(N);
-            for (key, value, existed) in entries {
+            for (key, item, existed) in entries {
                 let contract_id = key.id;
                 let notify_key = observer.as_ref().map(|_| key.clone());
-                let item = StorageItem::from_bytes(value);
                 let result = if existed {
                     Self::apply_update_in_state(&mut state, key, item)
                 } else {

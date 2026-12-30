@@ -3,6 +3,23 @@ use super::*;
 impl StackItem {
     /// Checks if two stack items are equal.
     pub fn equals(&self, other: &Self) -> VmResult<bool> {
+        // Fast path: avoid HashSet/RandomState allocation and clones for all
+        // non-compound pairs and cross-type mismatches.
+        match (self, other) {
+            (Self::Null, Self::Null) => return Ok(true),
+            (Self::Boolean(a), Self::Boolean(b)) => return Ok(a == b),
+            (Self::Integer(a), Self::Integer(b)) => return Ok(a == b),
+            (Self::ByteString(a), Self::ByteString(b)) => return Ok(a == b),
+            (Self::Buffer(a), Self::Buffer(b)) => return Ok(a.id() == b.id()),
+            (Self::Pointer(a), Self::Pointer(b)) => return Ok(a == b),
+            (Self::InteropInterface(a), Self::InteropInterface(b)) => {
+                return Ok(Arc::ptr_eq(a, b) || a.value_equals(b.as_ref()).unwrap_or(false));
+            }
+            (Self::Array(_), Self::Array(_))
+            | (Self::Struct(_), Self::Struct(_))
+            | (Self::Map(_), Self::Map(_)) => {}
+            _ => return Ok(false),
+        }
         self.equals_with_refs(other, &mut std::collections::HashSet::new())
     }
 

@@ -14,6 +14,27 @@ use crate::stack_item::StackItem;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
+/// Outcome of a single-lock `replace_at_with_ref_status` mutation.
+#[derive(Debug)]
+pub enum ReplaceOutcome {
+    /// Replaced the item at the requested index.
+    Replaced {
+        /// Whether the compound is currently stack-referenced.
+        stack_referenced: bool,
+        /// The displaced item (caller drops/releases after releasing lock).
+        replaced: StackItem,
+        /// Copy of the inserted item when `!stack_referenced`, else `Null`.
+        item_ref: StackItem,
+    },
+    /// Index was out of range; returns `item` and current length without mutating.
+    OutOfRange {
+        /// The uninserted item.
+        item: StackItem,
+        /// Current length of the compound.
+        len: usize,
+    },
+}
+
 /// The state behind one compound stack item.
 #[derive(Debug)]
 pub(crate) struct CompoundInner {
@@ -792,6 +813,37 @@ impl Compound {
         self.inner_arc().lock().get(index)
     }
 
+    /// Replaces `index` under one lock, returning whether the compound is
+    /// stack-referenced and the displaced item (or `OutOfRange`).
+    #[inline]
+    pub(crate) fn replace_at_with_ref_status(
+        &self,
+        index: usize,
+        item: StackItem,
+        clone_unreferenced_compound: bool,
+    ) -> VmResult<ReplaceOutcome> {
+        let mut inner = self.inner_arc().lock();
+        if index >= inner.items.len() {
+            return Ok(ReplaceOutcome::OutOfRange {
+                item,
+                len: inner.items.len(),
+            });
+        }
+        inner.ensure_mutable()?;
+        let stack_referenced = inner.stack_references != 0;
+        let item_ref = if !stack_referenced && clone_unreferenced_compound {
+            item.clone()
+        } else {
+            StackItem::Null
+        };
+        let replaced = std::mem::replace(&mut inner.items[index], item);
+        Ok(ReplaceOutcome::Replaced {
+            stack_referenced,
+            replaced,
+            item_ref,
+        })
+    }
+
     /// Sets the item at the specified index.
     pub(crate) fn set(&self, index: usize, item: StackItem) -> VmResult<()> {
         let replaced = self.inner_arc().lock().set(index, item)?;
@@ -1106,6 +1158,18 @@ macro_rules! compound_wrapper {
             #[must_use]
             pub fn as_ptr(&self) -> *const StackItem {
                 self.state.as_ptr()
+            }
+
+            /// Replaces `index` under one lock, returning reference status and displaced item.
+            #[inline]
+            pub fn replace_at_with_ref_status(
+                &self,
+                index: usize,
+                item: StackItem,
+                clone_unreferenced_compound: bool,
+            ) -> VmResult<$crate::stack_item::compound::ReplaceOutcome> {
+                self.state
+                    .replace_at_with_ref_status(index, item, clone_unreferenced_compound)
             }
 
             /// Sets the item at the specified index.

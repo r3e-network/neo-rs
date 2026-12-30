@@ -49,6 +49,15 @@ struct ScriptInner {
     shared_handle: OnceLock<Arc<Arc<[u8]>>>,
     instructions: OnceLock<RwLock<HashMap<usize, Arc<Instruction>>>>,
     packed: OnceLock<Option<Arc<[PackedInsn]>>>,
+    #[cfg(target_arch = "x86_64")]
+    jit_loops: OnceLock<
+        RwLock<
+            Vec<(
+                (u32, u32),
+                Option<Arc<crate::execution_engine::jit_loop::CompiledLoop>>,
+            )>,
+        >,
+    >,
     strict_mode: bool,
     hash_code: OnceLock<u64>,
     script_hash: OnceLock<[u8; 20]>,
@@ -182,6 +191,8 @@ impl Script {
                 shared_handle: OnceLock::new(),
                 instructions: OnceLock::new(),
                 packed,
+                #[cfg(target_arch = "x86_64")]
+                jit_loops: OnceLock::new(),
                 strict_mode,
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
@@ -206,6 +217,8 @@ impl Script {
                 shared_handle: OnceLock::new(),
                 instructions: OnceLock::new(),
                 packed: OnceLock::new(),
+                #[cfg(target_arch = "x86_64")]
+                jit_loops: OnceLock::new(),
                 strict_mode: false,
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
@@ -224,6 +237,8 @@ impl Script {
                 shared_handle: OnceLock::new(),
                 instructions: OnceLock::new(),
                 packed: OnceLock::new(),
+                #[cfg(target_arch = "x86_64")]
+                jit_loops: OnceLock::new(),
                 strict_mode: false,
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
@@ -241,6 +256,8 @@ impl Script {
                 shared_handle: OnceLock::new(),
                 instructions: OnceLock::new(),
                 packed: OnceLock::new(),
+                #[cfg(target_arch = "x86_64")]
+                jit_loops: OnceLock::new(),
                 strict_mode: false,
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
@@ -493,6 +510,45 @@ impl Script {
             return Err(VmError::invalid_script_msg("Jump offset out of bounds"));
         }
         Ok((catch_position, finally_position))
+    }
+
+    /// Looks up a cached JIT loop entry for `(loop_start, back_edge)`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn jit_loop_lookup(
+        &self,
+        loop_start: u32,
+        back_edge: u32,
+    ) -> Option<Option<Arc<crate::execution_engine::jit_loop::CompiledLoop>>> {
+        let lock = self.inner.jit_loops.get()?;
+        let guard = lock.read();
+        guard
+            .iter()
+            .find(|(k, _)| *k == (loop_start, back_edge))
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Inserts or updates a cached JIT loop entry for `(loop_start, back_edge)`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn jit_loop_insert(
+        &self,
+        loop_start: u32,
+        back_edge: u32,
+        entry: Option<Arc<crate::execution_engine::jit_loop::CompiledLoop>>,
+    ) {
+        let lock = self.inner.jit_loops.get_or_init(|| RwLock::new(Vec::new()));
+        let mut guard = lock.write();
+        if let Some((_, existing)) = guard
+            .iter_mut()
+            .find(|(k, _)| *k == (loop_start, back_edge))
+        {
+            *existing = entry;
+            return;
+        }
+        if guard.len() < 64 {
+            guard.push(((loop_start, back_edge), entry));
+        }
     }
 
     /// Gets the next instruction position after the given position.

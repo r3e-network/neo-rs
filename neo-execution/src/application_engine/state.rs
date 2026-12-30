@@ -121,6 +121,7 @@ impl ApplicationEngine {
             self.contracts_dirty = true;
             self.contract_query_results.clear();
             self.parsed_contract_scripts.clear();
+            self.current_contract_id_cache.set(None);
         }
         if self.snapshot_cache.has_pending_contract_writes(-7) {
             self.policy_hardfork_heights = OnceLock::new();
@@ -870,6 +871,7 @@ impl ApplicationEngine {
         } else if contract_id == Self::CONTRACT_MANAGEMENT_ID {
             self.native_fee_cache_dirty = true;
             self.contract_query_results.clear();
+            self.current_contract_id_cache.set(None);
             self.native_contract_cache
                 .lock()
                 .invalidate_contract_states();

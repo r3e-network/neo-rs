@@ -778,6 +778,10 @@ impl ExecutionEngine {
             let items = eval_stack.items_mut();
             let packed_len = packed.len();
             let mut ip = *ip_ref;
+            #[cfg(target_arch = "x86_64")]
+            let mut rejected_back_edges: [(usize, usize); 4] = [(0, 0); 4];
+            #[cfg(target_arch = "x86_64")]
+            let mut rejected_len: usize = 0;
 
             'fast: while ip < packed_len && executed < max_instructions {
                 // SAFETY: `ip < packed_len == packed.len()` is guaranteed by the loop condition.
@@ -1072,22 +1076,33 @@ impl ExecutionEngine {
                             spent_femto += cost;
                             ip = target;
                             #[cfg(target_arch = "x86_64")]
-                            if let Some(next_ip) = super::jit_loop::try_execute_jit_loop(
-                                script,
-                                packed,
-                                script_bytes,
-                                target,
-                                back_edge,
-                                locals,
-                                plan,
-                                max_instructions,
-                                &mut executed,
-                                &mut spent_femto,
-                                ref_count,
-                                max_stack,
-                                max_shift,
-                            ) {
-                                ip = next_ip;
+                            if !rejected_back_edges[..rejected_len].contains(&(target, back_edge)) {
+                                match super::jit_loop::try_execute_jit_loop(
+                                    script,
+                                    packed,
+                                    script_bytes,
+                                    target,
+                                    back_edge,
+                                    locals,
+                                    plan,
+                                    max_instructions,
+                                    &mut executed,
+                                    &mut spent_femto,
+                                    ref_count,
+                                    max_stack,
+                                    max_shift,
+                                ) {
+                                    super::jit_loop::JitAttempt::Executed(next_ip) => {
+                                        ip = next_ip;
+                                    }
+                                    super::jit_loop::JitAttempt::Unjittable => {
+                                        if rejected_len < rejected_back_edges.len() {
+                                            rejected_back_edges[rejected_len] = (target, back_edge);
+                                            rejected_len += 1;
+                                        }
+                                    }
+                                    super::jit_loop::JitAttempt::SkipOnce => {}
+                                }
                             }
                             continue 'fast;
                         }
@@ -1663,24 +1678,40 @@ impl ExecutionEngine {
                                                 ip = target;
                                                 #[cfg(target_arch = "x86_64")]
                                                 if target < back_edge
-                                                    && let Some(next_ip) =
-                                                        super::jit_loop::try_execute_jit_loop(
-                                                            script,
-                                                            packed,
-                                                            script_bytes,
-                                                            target,
-                                                            back_edge,
-                                                            locals,
-                                                            plan,
-                                                            max_instructions,
-                                                            &mut executed,
-                                                            &mut spent_femto,
-                                                            ref_count,
-                                                            max_stack,
-                                                            max_shift,
-                                                        )
+                                                    && !rejected_back_edges[..rejected_len]
+                                                        .contains(&(target, back_edge))
                                                 {
-                                                    ip = next_ip;
+                                                    match super::jit_loop::try_execute_jit_loop(
+                                                        script,
+                                                        packed,
+                                                        script_bytes,
+                                                        target,
+                                                        back_edge,
+                                                        locals,
+                                                        plan,
+                                                        max_instructions,
+                                                        &mut executed,
+                                                        &mut spent_femto,
+                                                        ref_count,
+                                                        max_stack,
+                                                        max_shift,
+                                                    ) {
+                                                        super::jit_loop::JitAttempt::Executed(
+                                                            next_ip,
+                                                        ) => {
+                                                            ip = next_ip;
+                                                        }
+                                                        super::jit_loop::JitAttempt::Unjittable => {
+                                                            if rejected_len
+                                                                < rejected_back_edges.len()
+                                                            {
+                                                                rejected_back_edges[rejected_len] =
+                                                                    (target, back_edge);
+                                                                rejected_len += 1;
+                                                            }
+                                                        }
+                                                        super::jit_loop::JitAttempt::SkipOnce => {}
+                                                    }
                                                 }
                                                 continue;
                                             }

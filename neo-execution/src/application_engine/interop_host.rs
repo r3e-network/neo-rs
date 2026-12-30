@@ -5,10 +5,23 @@ use neo_vm::{BinarySerializer, InBurstSyscallOutcome};
 
 struct BurstSyscallHashes {
     contract_call: u32,
+    storage_get_context: u32,
+    storage_get_read_only_context: u32,
+    storage_as_read_only: u32,
+    storage_get: u32,
+    storage_put: u32,
+    storage_delete: u32,
+    storage_find: u32,
     storage_local_get: u32,
     storage_local_put: u32,
     storage_local_delete: u32,
     storage_local_find: u32,
+    runtime_get_time: u32,
+    runtime_get_trigger: u32,
+    runtime_get_executing_script_hash: u32,
+    runtime_get_calling_script_hash: u32,
+    runtime_get_entry_script_hash: u32,
+    runtime_gas_left: u32,
     iterator_next: u32,
     iterator_value: u32,
     stdlib_hash: UInt160,
@@ -20,10 +33,27 @@ fn burst_syscall_hashes() -> &'static BurstSyscallHashes {
     static HASHES: OnceLock<BurstSyscallHashes> = OnceLock::new();
     HASHES.get_or_init(|| BurstSyscallHashes {
         contract_call: neo_vm::interop_hash("System.Contract.Call"),
+        storage_get_context: neo_vm::interop_hash("System.Storage.GetContext"),
+        storage_get_read_only_context: neo_vm::interop_hash("System.Storage.GetReadOnlyContext"),
+        storage_as_read_only: neo_vm::interop_hash("System.Storage.AsReadOnly"),
+        storage_get: neo_vm::interop_hash("System.Storage.Get"),
+        storage_put: neo_vm::interop_hash("System.Storage.Put"),
+        storage_delete: neo_vm::interop_hash("System.Storage.Delete"),
+        storage_find: neo_vm::interop_hash("System.Storage.Find"),
         storage_local_get: neo_vm::interop_hash("System.Storage.Local.Get"),
         storage_local_put: neo_vm::interop_hash("System.Storage.Local.Put"),
         storage_local_delete: neo_vm::interop_hash("System.Storage.Local.Delete"),
         storage_local_find: neo_vm::interop_hash("System.Storage.Local.Find"),
+        runtime_get_time: neo_vm::interop_hash("System.Runtime.GetTime"),
+        runtime_get_trigger: neo_vm::interop_hash("System.Runtime.GetTrigger"),
+        runtime_get_executing_script_hash: neo_vm::interop_hash(
+            "System.Runtime.GetExecutingScriptHash",
+        ),
+        runtime_get_calling_script_hash: neo_vm::interop_hash(
+            "System.Runtime.GetCallingScriptHash",
+        ),
+        runtime_get_entry_script_hash: neo_vm::interop_hash("System.Runtime.GetEntryScriptHash"),
+        runtime_gas_left: neo_vm::interop_hash("System.Runtime.GasLeft"),
         iterator_next: neo_vm::interop_hash("System.Iterator.Next"),
         iterator_value: neo_vm::interop_hash("System.Iterator.Value"),
         stdlib_hash: crate::native::StdLib::new().hash(),
@@ -889,6 +919,288 @@ impl InteropHost for ApplicationEngine {
             *items.last_mut().expect("checked non-empty") = value;
             *ref_count = post_rc;
             *spent_femto += total_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_get_context {
+            if !self.has_call_flags(CallFlags::READ_STATES)
+                || *ref_count >= limits.max_stack_size as isize
+            {
+                return None;
+            }
+            let sys_femto = self
+                .fixed_syscall_femto(1 << 4, Some(op_code_prices_v1::GET_STORAGE_CONTEXT_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let context = self.storage_get_context().ok()?;
+            items.push(context.to_stack_item());
+            *ref_count += 1;
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_get_read_only_context {
+            if !self.has_call_flags(CallFlags::READ_STATES)
+                || *ref_count >= limits.max_stack_size as isize
+            {
+                return None;
+            }
+            let sys_femto = self.fixed_syscall_femto(
+                1 << 4,
+                Some(op_code_prices_v1::GET_READ_ONLY_CONTEXT_PRICE),
+            )?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let context = self.storage_get_read_only_context().ok()?;
+            items.push(context.to_stack_item());
+            *ref_count += 1;
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_as_read_only {
+            if !self.has_call_flags(CallFlags::READ_STATES) || items.is_empty() {
+                return None;
+            }
+            let sys_femto =
+                self.fixed_syscall_femto(1 << 4, Some(op_code_prices_v1::AS_READ_ONLY_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let context = StorageContext::from_stack_item(items.last()?).ok()?;
+            *items.last_mut().expect("checked non-empty") = context.as_read_only().to_stack_item();
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_get {
+            if !self.has_call_flags(CallFlags::READ_STATES)
+                || items.len() < 2
+                || crate::env_flags::trace_storage_get_enabled()
+            {
+                return None;
+            }
+            let sys_femto =
+                self.fixed_syscall_femto(1 << 15, Some(op_code_prices_v1::READ_FROM_DISK_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let len = items.len();
+            let context = StorageContext::from_stack_item(&items[len - 1]).ok()?;
+            let StackItem::ByteString(key_bs) = &items[len - 2] else {
+                return None;
+            };
+            let value = self
+                .storage_get_stack_item(&context, key_bs.as_slice())
+                .ok()?;
+            items.truncate(len - 2);
+            items.push(value.unwrap_or(StackItem::Null));
+            *ref_count -= 1;
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_put {
+            if !self.has_call_flags(CallFlags::WRITE_STATES)
+                || items.len() < 3
+                || crate::env_flags::trace_storage_put_enabled()
+            {
+                return None;
+            }
+            let len = items.len();
+            let context = StorageContext::from_stack_item(&items[len - 1]).ok()?;
+            if context.is_read_only {
+                return None;
+            }
+            let (StackItem::ByteString(key_bs), StackItem::ByteString(val_bs)) =
+                (&items[len - 2], &items[len - 3])
+            else {
+                return None;
+            };
+            if key_bs.len() > MAX_STORAGE_KEY_SIZE || val_bs.len() > MAX_STORAGE_VALUE_SIZE {
+                return None;
+            }
+            let flushed = *spent_femto;
+            if flushed != 0 {
+                let delta = i128::from(flushed);
+                self.fee_consumed += delta;
+                self.gas_consumed += delta;
+                *spent_femto = 0;
+                *budget_femto = budget_femto.saturating_sub(flushed);
+            }
+            let saved_fee = self.fee_consumed;
+            let saved_gas = self.gas_consumed;
+            if self.add_cpu_fee(1 << 15).is_err()
+                || self
+                    .storage_put_slice(&context, key_bs.as_slice(), val_bs.as_slice())
+                    .is_err()
+            {
+                self.fee_consumed = saved_fee;
+                self.gas_consumed = saved_gas;
+                return None;
+            }
+            let charged = u64::try_from((self.fee_consumed - saved_fee).max(0)).unwrap_or(u64::MAX);
+            *budget_femto = budget_femto.saturating_sub(charged);
+            items.truncate(len - 3);
+            *ref_count -= 3;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_delete {
+            if !self.has_call_flags(CallFlags::WRITE_STATES) || items.len() < 2 {
+                return None;
+            }
+            let len = items.len();
+            let context = StorageContext::from_stack_item(&items[len - 1]).ok()?;
+            if context.is_read_only {
+                return None;
+            }
+            let StackItem::ByteString(key_bs) = &items[len - 2] else {
+                return None;
+            };
+            let flushed = *spent_femto;
+            if flushed != 0 {
+                let delta = i128::from(flushed);
+                self.fee_consumed += delta;
+                self.gas_consumed += delta;
+                *spent_femto = 0;
+                *budget_femto = budget_femto.saturating_sub(flushed);
+            }
+            let saved_fee = self.fee_consumed;
+            let saved_gas = self.gas_consumed;
+            if self.add_cpu_fee(1 << 15).is_err()
+                || self
+                    .storage_delete_slice(&context, key_bs.as_slice())
+                    .is_err()
+            {
+                self.fee_consumed = saved_fee;
+                self.gas_consumed = saved_gas;
+                return None;
+            }
+            let charged = u64::try_from((self.fee_consumed - saved_fee).max(0)).unwrap_or(u64::MAX);
+            *budget_femto = budget_femto.saturating_sub(charged);
+            items.truncate(len - 2);
+            *ref_count -= 2;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.storage_find {
+            if !self.has_call_flags(CallFlags::READ_STATES) || items.len() < 3 {
+                return None;
+            }
+            let sys_femto =
+                self.fixed_syscall_femto(1 << 15, Some(op_code_prices_v1::STORAGE_FIND_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let len = items.len();
+            let context = StorageContext::from_stack_item(&items[len - 1]).ok()?;
+            let StackItem::ByteString(prefix_bs) = &items[len - 2] else {
+                return None;
+            };
+            let StackItem::Integer(opts_int) = &items[len - 3] else {
+                return None;
+            };
+            let opts_u8 = u8::try_from(opts_int.to_i64()?).ok()?;
+            let options = FindOptions::from_bits(opts_u8)?;
+            options.validate().ok()?;
+            let iterator = self
+                .storage_find(context, prefix_bs.as_slice().to_vec(), options)
+                .ok()?;
+            let iterator_id = self.store_storage_iterator(iterator).ok()?;
+            let interop = IteratorInterop::new(iterator_id);
+            self.track_iterator_token(iterator_id, interop.weak_token());
+            items.truncate(len - 3);
+            items.push(StackItem::from_interface(interop));
+            *ref_count -= 2;
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.runtime_get_time {
+            if *ref_count >= limits.max_stack_size as isize {
+                return None;
+            }
+            let sys_femto =
+                self.fixed_syscall_femto(1 << 3, Some(op_code_prices_v1::GET_TIME_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let time = self.get_current_block_time().ok()?;
+            let item = match i64::try_from(time) {
+                Ok(v) => StackItem::from_int(v),
+                Err(_) => StackItem::from_int(num_bigint::BigInt::from(time)),
+            };
+            items.push(item);
+            *ref_count += 1;
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.runtime_get_trigger {
+            if *ref_count >= limits.max_stack_size as isize {
+                return None;
+            }
+            let sys_femto =
+                self.fixed_syscall_femto(1 << 3, Some(op_code_prices_v1::GET_TRIGGER_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            items.push(StackItem::from_int(i64::from(self.trigger_type().bits())));
+            *ref_count += 1;
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.runtime_get_executing_script_hash
+            || hash == hashes.runtime_get_calling_script_hash
+            || hash == hashes.runtime_get_entry_script_hash
+        {
+            if *ref_count >= limits.max_stack_size as isize {
+                return None;
+            }
+            let (huyao_price, script_hash) = if hash == hashes.runtime_get_executing_script_hash {
+                (
+                    op_code_prices_v1::CURRENT_SCRIPT_HASH_PRICE,
+                    self.current_script_hash(),
+                )
+            } else if hash == hashes.runtime_get_calling_script_hash {
+                (
+                    op_code_prices_v1::CALLING_SCRIPT_HASH_PRICE,
+                    self.get_calling_script_hash(),
+                )
+            } else {
+                (
+                    op_code_prices_v1::ENTRY_SCRIPT_HASH_PRICE,
+                    self.entry_script_hash(),
+                )
+            };
+            let sys_femto = self.fixed_syscall_femto(1 << 4, Some(huyao_price))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let item = match script_hash {
+                Some(h) => StackItem::ByteString(neo_vm::stack_item::VmBytes::from_slice(
+                    h.as_byte_slice().as_slice(),
+                )),
+                None => StackItem::Null,
+            };
+            items.push(item);
+            *ref_count += 1;
+            *spent_femto += sys_femto;
+            return Some(InBurstSyscallOutcome { instructions: 1 });
+        }
+        if hash == hashes.runtime_gas_left {
+            if *ref_count >= limits.max_stack_size as isize
+                || Self::should_trace_block(self.current_block_index())
+            {
+                return None;
+            }
+            let sys_femto =
+                self.fixed_syscall_femto(1 << 4, Some(op_code_prices_v1::GAS_LEFT_PRICE))?;
+            if sys_femto > budget_femto.saturating_sub(*spent_femto) {
+                return None;
+            }
+            let flushed = (*spent_femto).saturating_add(sys_femto);
+            let delta = i128::from(flushed);
+            self.fee_consumed += delta;
+            self.gas_consumed += delta;
+            *spent_femto = 0;
+            *budget_femto = budget_femto.saturating_sub(flushed);
+            items.push(StackItem::from_int(self.gas_left()));
+            *ref_count += 1;
             return Some(InBurstSyscallOutcome { instructions: 1 });
         }
         if !self.is_hardfork_enabled(Hardfork::HfFaun)

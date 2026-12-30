@@ -343,30 +343,31 @@ impl ApplicationEngine {
         let event_name = StdString::from_utf8(event_name_bytes)
             .map_err(|_| "Failed to convert event name to UTF-8 string".to_string())?;
         let script_hash = self.current_script_hash().unwrap_or_else(UInt160::zero);
-        let parameters = {
+        let (contract, event_idx) = {
             let state_arc = self.current_execution_state().map_err(|e| e.to_string())?;
             let guard = state_arc.lock();
             let contract = guard
                 .contract
                 .clone()
                 .ok_or_else(|| "Notifications are not allowed in dynamic scripts.".to_string())?;
-            let event = contract
+            drop(guard);
+            let event_idx = contract
                 .manifest
                 .abi
                 .events
                 .iter()
-                .find(|descriptor| descriptor.name == event_name)
-                .cloned()
+                .position(|descriptor| descriptor.name == event_name)
                 .ok_or_else(|| format!("Event `{event_name}` does not exist."))?;
-            event.parameters
+            (contract, event_idx)
         };
+        let parameters = &contract.manifest.abi.events[event_idx].parameters;
         if parameters.len() != state.len() {
             return Err(
                 "The number of the arguments does not match the formal parameters of the event."
                     .to_string(),
             );
         }
-        validate_event_parameters(&state, &parameters)?;
+        validate_event_parameters(&state, parameters)?;
         self.ensure_notification_size(&state)?;
         let count =
             self.send_notification_counted_with_kind(script_hash, event_name, state, is_struct)?;

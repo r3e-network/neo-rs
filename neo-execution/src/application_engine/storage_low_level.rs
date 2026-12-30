@@ -70,29 +70,27 @@ impl ApplicationEngine {
             extracted
         };
         for key in keys {
-            let _ = self.snapshot_cache.get_tracked(&key);
+            self.snapshot_cache.promote_read_tracked_unobserved(&key);
         }
     }
 
     #[inline]
     fn get_tracked_lazy(&self, storage_key: &StorageKey) -> Option<StorageItem> {
-        if !self.snapshot_cache.has_access_observer() {
-            let cur_ptr = Arc::as_ptr(&self.snapshot_cache) as usize;
-            if !self.overlays_with_iterator.borrow().contains(&cur_ptr) {
-                let item = self.snapshot_cache.get(storage_key);
-                if item.is_some() {
-                    let mut guard = self.read_keys_before_find.borrow_mut();
-                    if !guard
-                        .iter()
-                        .rev()
-                        .take(4)
-                        .any(|(p, k)| *p == cur_ptr && k == storage_key)
-                    {
-                        guard.push((cur_ptr, storage_key.clone()));
-                    }
+        let cur_ptr = Arc::as_ptr(&self.snapshot_cache) as usize;
+        if !self.overlays_with_iterator.borrow().contains(&cur_ptr) {
+            let item = self.snapshot_cache.get(storage_key);
+            if item.is_some() {
+                let mut guard = self.read_keys_before_find.borrow_mut();
+                if !guard
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .any(|(p, k)| *p == cur_ptr && k == storage_key)
+                {
+                    guard.push((cur_ptr, storage_key.clone()));
                 }
-                return item;
             }
+            return item;
         }
         self.snapshot_cache.get_tracked(storage_key)
     }
@@ -187,7 +185,7 @@ impl ApplicationEngine {
         &mut self,
         context: &StorageContext,
         storage_key: StorageKey,
-        value: Vec<u8>,
+        item: StorageItem,
         existed: bool,
     ) -> Result<()> {
         debug_assert!(
@@ -195,12 +193,11 @@ impl ApplicationEngine {
             "put_native_storage_item_with_hint is only valid for native contracts"
         );
         if context.id >= 0 {
-            return self.put_storage_item_with_key(context, storage_key, value);
+            return self.put_storage_item_with_item(context, storage_key, item);
         }
         if !self.snapshot_cache.has_access_observer() {
             self.record_rw_storage_write(context.id, storage_key.key());
         }
-        let item = StorageItem::from_bytes(value);
         if existed {
             self.snapshot_cache.update(storage_key, item);
         } else {
@@ -249,15 +246,15 @@ impl ApplicationEngine {
     pub fn put_native_storage_items_batch_with_hints_array<const N: usize>(
         &mut self,
         context: &StorageContext,
-        entries: [(StorageKey, Vec<u8>, bool); N],
+        entries: [(StorageKey, StorageItem, bool); N],
     ) -> Result<()> {
         debug_assert!(
             context.id < 0,
             "put_native_storage_items_batch_with_hints_array is only valid for native contracts"
         );
         if context.id >= 0 {
-            for (storage_key, value, _) in entries {
-                self.put_storage_item_with_key(context, storage_key, value)?;
+            for (storage_key, item, _) in entries {
+                self.put_storage_item_with_item(context, storage_key, item)?;
             }
             return Ok(());
         }
@@ -289,46 +286,49 @@ impl ApplicationEngine {
         item: StorageItem,
     ) -> Result<()> {
         let key_len = storage_key.key().len();
-        let existing_len = self.snapshot_cache.get_value_len_unobserved(&storage_key);
         let value_len = item.value().len();
-        let new_data_size = if let Some(old_len) = existing_len {
-            // Use raw value byte length to match C# item.Value.Length.
-            // StorageItem.size() includes a var-length prefix which is wrong here.
-            if value_len == 0 {
-                0
-            } else if value_len <= old_len && value_len > 0 {
-                ((value_len.saturating_sub(1)) / 4) + 1
-            } else if old_len == 0 {
-                // Matches C# ApplicationEngine.Storage.cs:193 — `newDataSize = value.Length`
-                value_len
-            } else {
-                ((old_len.saturating_sub(1)) / 4) + 1 + value_len.saturating_sub(old_len)
-            }
+        let storage_price = if context.id >= 0 {
+            self.get_storage_price() as u64
         } else {
-            // New storage item: C# ApplicationEngine.Storage.cs:183 — `newDataSize = key.Length + value.Length`
-            key_len + value_len
+            0
         };
-        // Native contracts (negative contract IDs) are charged through native
-        // method metadata / explicit runtime fees, not via Storage.Put dynamic
-        // byte-cost accounting.
-        if new_data_size > 0 && context.id >= 0 {
-            let fee_units = new_data_size as u64;
-            let storage_price = self.get_storage_price() as u64;
-            if let Err(err) = self.add_runtime_fee(fee_units.saturating_mul(storage_price)) {
-                // Dynamic storage fee sizing observed whether `storage_key` already
-                // existed, so record the read even when the charge itself fails with OOG.
-                self.record_rw_storage_read(context.id, storage_key.key(), existing_len.is_some());
-                return Err(err);
+        let snapshot_cache = Arc::clone(&self.snapshot_cache);
+        let has_observer = snapshot_cache.has_access_observer();
+        snapshot_cache.put_with_fee_check(storage_key, item, |key, existing_len| {
+            let new_data_size = if let Some(old_len) = existing_len {
+                // Use raw value byte length to match C# item.Value.Length.
+                // StorageItem.size() includes a var-length prefix which is wrong here.
+                if value_len == 0 {
+                    0
+                } else if value_len <= old_len {
+                    ((value_len.saturating_sub(1)) / 4) + 1
+                } else if old_len == 0 {
+                    // Matches C# ApplicationEngine.Storage.cs:193 — `newDataSize = value.Length`
+                    value_len
+                } else {
+                    ((old_len.saturating_sub(1)) / 4) + 1 + value_len.saturating_sub(old_len)
+                }
+            } else {
+                // New storage item: C# ApplicationEngine.Storage.cs:183 — `newDataSize = key.Length + value.Length`
+                key_len + value_len
+            };
+            // Native contracts (negative contract IDs) are charged through native
+            // method metadata / explicit runtime fees, not via Storage.Put dynamic
+            // byte-cost accounting.
+            if new_data_size > 0 && context.id >= 0 {
+                let fee_units = new_data_size as u64;
+                if let Err(err) = self.add_runtime_fee(fee_units.saturating_mul(storage_price)) {
+                    // Dynamic storage fee sizing observed whether `storage_key` already
+                    // existed, so record the read even when the charge itself fails with OOG.
+                    self.record_rw_storage_read(context.id, key.key(), existing_len.is_some());
+                    return Err(err);
+                }
             }
-        }
-        if !self.snapshot_cache.has_access_observer() {
-            self.record_rw_storage_write(context.id, storage_key.key());
-        }
-        if existing_len.is_some() {
-            self.snapshot_cache.update(storage_key, item);
-        } else {
-            self.snapshot_cache.add(storage_key, item);
-        }
+            if !has_observer {
+                self.record_rw_storage_write(context.id, key.key());
+            }
+            Ok(())
+        })?;
         self.invalidate_shared_cache_for_native_write(context.id);
         Ok(())
     }

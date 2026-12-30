@@ -37,37 +37,12 @@ use rayon::prelude::*;
 use super::dag_partition::DagPartition;
 use super::mv_memory::REPLAY_COMPONENT_ID;
 use neo_vm::RwKeyHashBuilder;
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
 /// Sentinel stored in [`WindowValidationIndex`] when at least two distinct
 /// components (or serial replays) have committed writes to the same key.
 const MULTIPLE_COMPONENTS: usize = usize::MAX - 1;
-
-#[inline]
-fn classify_window_key(bytes: &[u8], native_mask: &mut u32, non_native: &mut bool) {
-    if bytes.len() >= 4 {
-        let cid = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        if (-32..=-1).contains(&cid) {
-            *native_mask |= 1u32 << ((-cid - 1) as u32);
-            return;
-        }
-    }
-    *non_native = true;
-}
-
-#[inline]
-fn window_prefix_may_match(pbytes: &[u8], native_mask: u32, non_native: bool) -> bool {
-    if pbytes.len() >= 4 {
-        let cid = i32::from_le_bytes([pbytes[0], pbytes[1], pbytes[2], pbytes[3]]);
-        if (-32..=-1).contains(&cid) {
-            (native_mask & (1u32 << ((-cid - 1) as u32))) != 0
-        } else {
-            non_native
-        }
-    } else {
-        non_native || native_mask != 0
-    }
-}
 
 /// Lock-free single-threaded validation index used inside `BlockStmTransactionLoop::run_window`.
 ///
@@ -78,19 +53,19 @@ fn window_prefix_may_match(pbytes: &[u8], native_mask: u32, non_native: bool) ->
 /// sharded `RwLock`s, atomics, or per-key version vectors.
 struct WindowValidationIndex {
     writers: HashMap<RwKey, usize, RwKeyHashBuilder>,
-    committed_native_mask: u32,
-    committed_non_native: bool,
-    committed_writes: Vec<(usize, RwKey)>,
+    track_prefixes: bool,
+    committed_writes_by_contract: FxHashMap<i32, Vec<(usize, RwKey)>>,
+    short_committed_writes: Vec<(usize, RwKey)>,
 }
 
 impl WindowValidationIndex {
     #[inline]
-    fn with_capacity(estimated_keys: usize) -> Self {
+    fn with_capacity(estimated_keys: usize, track_prefixes: bool) -> Self {
         Self {
             writers: HashMap::with_capacity_and_hasher(estimated_keys, RwKeyHashBuilder),
-            committed_native_mask: 0,
-            committed_non_native: false,
-            committed_writes: Vec::with_capacity(estimated_keys),
+            track_prefixes,
+            committed_writes_by_contract: FxHashMap::default(),
+            short_committed_writes: Vec::new(),
         }
     }
 
@@ -107,32 +82,44 @@ impl WindowValidationIndex {
     }
 
     #[inline]
-    fn commit_rw_set(&mut self, component_id: usize, rw_set: &RwSetTracker) {
-        let writes = rw_set.write_set();
+    fn push_prefix_write(&mut self, component_id: usize, key: RwKey) {
+        let bytes = key.as_bytes();
+        if bytes.len() >= 4 {
+            let cid = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.committed_writes_by_contract
+                .entry(cid)
+                .or_default()
+                .push((component_id, key));
+        } else {
+            self.short_committed_writes.push((component_id, key));
+        }
+    }
+
+    #[inline]
+    fn commit_rw_set_owned(&mut self, component_id: usize, rw_set: RwSetTracker) {
+        let writes = rw_set.into_write_set();
         if writes.is_empty() {
             return;
         }
-        self.committed_writes.reserve(writes.len());
-        for key in writes {
-            classify_window_key(
-                key.as_bytes(),
-                &mut self.committed_native_mask,
-                &mut self.committed_non_native,
-            );
-            self.insert_writer(key.clone(), component_id);
-            self.committed_writes.push((component_id, key.clone()));
+        self.writers.reserve(writes.len());
+        if self.track_prefixes {
+            for key in writes {
+                self.push_prefix_write(component_id, key.clone());
+                self.insert_writer(key, component_id);
+            }
+        } else {
+            for key in writes {
+                self.insert_writer(key, component_id);
+            }
         }
     }
 
     #[inline]
     fn commit_single_key(&mut self, component_id: usize, key: RwKey) {
-        classify_window_key(
-            key.as_bytes(),
-            &mut self.committed_native_mask,
-            &mut self.committed_non_native,
-        );
-        self.insert_writer(key.clone(), component_id);
-        self.committed_writes.push((component_id, key));
+        if self.track_prefixes {
+            self.push_prefix_write(component_id, key.clone());
+        }
+        self.insert_writer(key, component_id);
     }
 
     #[inline]
@@ -144,7 +131,7 @@ impl WindowValidationIndex {
 
     #[inline]
     fn has_foreign_conflict(&self, component_id: usize, rw_set: &RwSetTracker) -> bool {
-        if self.committed_native_mask == 0 && !self.committed_non_native {
+        if self.writers.is_empty() {
             return false;
         }
         for key in rw_set.read_set() {
@@ -159,22 +146,33 @@ impl WindowValidationIndex {
         }
         let prefixes = rw_set.read_prefix_set();
         if !prefixes.is_empty() {
-            let native_mask = self.committed_native_mask;
-            let non_native = self.committed_non_native;
-            let any_active = prefixes
-                .iter()
-                .any(|p| window_prefix_may_match(p.as_bytes(), native_mask, non_native));
-            if any_active {
-                for (writer_comp, written_key) in &self.committed_writes {
-                    if *writer_comp != component_id {
-                        let wbytes = written_key.as_bytes();
-                        if prefixes.iter().any(|p| {
-                            let pb = p.as_bytes();
-                            window_prefix_may_match(pb, native_mask, non_native)
-                                && wbytes.starts_with(pb)
-                        }) {
-                            return true;
-                        }
+            for p in prefixes {
+                let pb = p.as_bytes();
+                if pb.len() >= 4 {
+                    let cid = i32::from_le_bytes([pb[0], pb[1], pb[2], pb[3]]);
+                    if let Some(bucket) = self.committed_writes_by_contract.get(&cid)
+                        && bucket.iter().any(|(writer_comp, written_key)| {
+                            *writer_comp != component_id && written_key.as_bytes().starts_with(pb)
+                        })
+                    {
+                        return true;
+                    }
+                } else {
+                    if self
+                        .short_committed_writes
+                        .iter()
+                        .any(|(writer_comp, written_key)| {
+                            *writer_comp != component_id && written_key.as_bytes().starts_with(pb)
+                        })
+                    {
+                        return true;
+                    }
+                    if self.committed_writes_by_contract.values().any(|bucket| {
+                        bucket.iter().any(|(writer_comp, written_key)| {
+                            *writer_comp != component_id && written_key.as_bytes().starts_with(pb)
+                        })
+                    }) {
+                        return true;
                     }
                 }
             }
@@ -347,7 +345,6 @@ impl BlockStmTransactionLoop {
             }
         }
 
-        let mut validation = WindowValidationIndex::with_capacity(window_len.saturating_mul(4));
         let worker_results: Vec<(
             Vec<(usize, usize, Option<SpeculatedTransaction>)>,
             Vec<NativeCacheHandle>,
@@ -430,6 +427,13 @@ impl BlockStmTransactionLoop {
             return Ok(false);
         }
 
+        let track_prefixes = slots.iter().any(|s| {
+            s.as_ref()
+                .is_some_and(|(_, spec)| !spec.execution.rw_set.read_prefix_set().is_empty())
+        });
+        let mut validation =
+            WindowValidationIndex::with_capacity(window_len.saturating_mul(4), track_prefixes);
+
         if !*recorded_block {
             self.stats.record_speculative_block();
             *recorded_block = true;
@@ -460,6 +464,7 @@ impl BlockStmTransactionLoop {
             if conflicted {
                 comp_dirty[comp_id] = true;
                 flush_pending_window_writes(
+                    engines,
                     context.base_snapshot,
                     &mut pending_merges,
                     &mut pending_huyao_states,
@@ -486,7 +491,7 @@ impl BlockStmTransactionLoop {
                     block_hash,
                     block_height,
                 )?;
-                validation.commit_rw_set(REPLAY_COMPONENT_ID, &replay_rw);
+                validation.commit_rw_set_owned(REPLAY_COMPONENT_ID, replay_rw);
                 continue;
             }
 
@@ -518,7 +523,8 @@ impl BlockStmTransactionLoop {
                     if context.detailed {
                         outcome.receipts.push(receipt);
                     }
-                    validation.commit_rw_set(comp_id, &execution.rw_set);
+                    invalidate_native_caches_if_needed(&execution.rw_set, context.native_cache);
+                    validation.commit_rw_set_owned(comp_id, execution.rw_set);
                     if huyao_enabled {
                         pending_huyao_states.push((tx_hash, receipt_vm_state));
                         let mut suffix = [0u8; 1 + neo_primitives::UINT256_SIZE];
@@ -533,7 +539,6 @@ impl BlockStmTransactionLoop {
                         );
                     }
                     pending_merges.push(overlay);
-                    invalidate_native_caches_if_needed(&execution.rw_set, context.native_cache);
                 }
                 VmState::FAULT => {
                     if let Some(hardfork_name) = unknown_hardfork_fault {
@@ -565,7 +570,7 @@ impl BlockStmTransactionLoop {
                             RwKey::from_contract_and_suffix(LedgerContract::ID, &suffix),
                         );
                     }
-                    drop(overlay);
+                    engines.recycle_child_overlay(overlay);
                     stage_fault(
                         &mut outcome.faults,
                         dropped_faults,
@@ -590,6 +595,7 @@ impl BlockStmTransactionLoop {
         }
 
         flush_pending_window_writes(
+            engines,
             context.base_snapshot,
             &mut pending_merges,
             &mut pending_huyao_states,
@@ -717,7 +723,7 @@ fn execute_in_component(
     native_cache: &NativeCacheHandle,
     worker_port: &mut Option<Box<dyn ApplicationEnginePort>>,
 ) -> Option<SpeculatedTransaction> {
-    let overlay = Arc::new(parent_snapshot.clone_cache_from_arc());
+    let overlay = engines.acquire_child_overlay(parent_snapshot);
     let container: Arc<dyn Verifiable> = Arc::new(BlockTransactionView::new(
         Arc::clone(context.block),
         tx_index,
@@ -738,10 +744,7 @@ fn execute_in_component(
         if let Some(state) = comp_state
             && fast.vm_state == VmState::HALT
         {
-            let delta = overlay.tracked_items();
-            if !delta.is_empty() {
-                state.merge_tracked_items(&delta);
-            }
+            overlay.copy_dirty_entries_to(state);
         }
         return Some(SpeculatedTransaction {
             overlay,
@@ -770,7 +773,9 @@ fn execute_in_component(
     let mut port = match reused {
         Some(existing) => existing,
         None => {
-            native_cache.lock().clear_wave_ephemeral_entries();
+            if parent_snapshot.has_pending_contract_writes(-1) {
+                native_cache.lock().clear_wave_ephemeral_entries();
+            }
             engines
                 .open_application(
                     container,
@@ -800,10 +805,7 @@ fn execute_in_component(
         const CONTRACT_MANAGEMENT_ID: i32 = -1;
         const POLICY_CONTRACT_ID: i32 = -7;
         if let Some(state) = comp_state {
-            let delta = overlay.tracked_items();
-            if !delta.is_empty() {
-                state.merge_tracked_items(&delta);
-            }
+            overlay.copy_dirty_entries_to(state);
         }
         // Keep the reused worker/component native cache coherent if this HALT
         // mutated ContractManagement or PolicyContract metadata. Global cache

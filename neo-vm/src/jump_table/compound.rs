@@ -219,11 +219,15 @@ fn set_item_byte(value: &StackItem, opcode: OpCode, allow_signed: bool) -> VmRes
             "Only primitive type values can be set in Buffer in {opcode:?}."
         ))
     };
-    let byte = value
-        .as_integer()
-        .map_err(|_| not_primitive())?
-        .to_i32()
-        .ok_or_else(not_primitive)?;
+    let byte = if let Some(v) = value.try_to_i64() {
+        i32::try_from(v).map_err(|_| not_primitive())?
+    } else {
+        value
+            .as_integer()
+            .map_err(|_| not_primitive())?
+            .to_i32()
+            .ok_or_else(not_primitive)?
+    };
     let min = if allow_signed { i32::from(i8::MIN) } else { 0 };
     if !(min..=i32::from(u8::MAX)).contains(&byte) {
         return Err(VmError::invalid_operation_msg(format!(
@@ -260,49 +264,54 @@ pub(crate) fn set_item_with_host(
         engine.reference_counter().add_stack_reference(&clone, 1);
         clone
     } else {
-        value.clone()
+        value
     };
     let r3 = engine.reference_count();
     let key = engine.pop()?;
     let collection = engine.pop()?;
 
     match collection {
-        // C# v3.11.2: when the array is stack referenced the popped value's
-        // reference transfers into it, so only the replaced item is released;
-        // an unreferenced array releases the value's own reference.
         StackItem::Array(array) => {
-            let index = key.as_integer()?;
-            match index.to_usize() {
-                Some(idx) if idx < array.len() => {
-                    if array.is_stack_referenced() {
-                        let replaced = array
-                            .get(idx)
-                            .ok_or_else(|| VmError::invalid_operation_msg("Index out of range"))?;
+            let idx_opt = match key.try_to_i64() {
+                Some(v) => usize::try_from(v).ok(),
+                None => key.as_integer()?.to_usize(),
+            };
+            let inserts_compound = matches!(
+                item,
+                StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+            );
+            let outcome = match idx_opt {
+                Some(idx) => array.replace_at_with_ref_status(idx, item, inserts_compound)?,
+                None => crate::stack_item::compound::ReplaceOutcome::OutOfRange {
+                    item,
+                    len: array.len(),
+                },
+            };
+            match outcome {
+                crate::stack_item::compound::ReplaceOutcome::Replaced {
+                    stack_referenced,
+                    replaced,
+                    item_ref,
+                } => {
+                    if stack_referenced {
                         engine.reference_counter().remove_stack_reference(&replaced);
                     } else {
-                        engine.reference_counter().remove_stack_reference(&item);
+                        engine.reference_counter().remove_stack_reference(&item_ref);
                     }
-                    let inserts_compound = matches!(
-                        item,
-                        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
-                    );
                     if inserts_compound {
                         engine
                             .reference_counter()
                             .track_compound(&StackItem::Array(array.clone()));
                     }
-                    array.set(idx, item)?;
                 }
-                _ => {
+                crate::stack_item::compound::ReplaceOutcome::OutOfRange { item, len } => {
                     engine.reference_counter().remove_stack_reference(&item);
                     let r4 = engine.reference_count();
                     let message = if engine.limits().exception_message_format
                         == crate::ExceptionMessageFormat::Debug
                     {
-                        format!(
-                            "The index of VMArray is out of range, {index}/[0, {count}).",
-                            count = array.len()
-                        )
+                        let index = key.as_integer()?;
+                        format!("The index of VMArray is out of range, {index}/[0, {len}).")
                     } else {
                         "The index of array is out of range.".to_string()
                     };
@@ -313,36 +322,46 @@ pub(crate) fn set_item_with_host(
             }
         }
         StackItem::Struct(structure) => {
-            let index = key.as_integer()?;
-            match index.to_usize() {
-                Some(idx) if idx < structure.len() => {
-                    if structure.is_stack_referenced() {
-                        let replaced = structure.get(idx)?;
+            let idx_opt = match key.try_to_i64() {
+                Some(v) => usize::try_from(v).ok(),
+                None => key.as_integer()?.to_usize(),
+            };
+            let inserts_compound = matches!(
+                item,
+                StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+            );
+            let outcome = match idx_opt {
+                Some(idx) => structure.replace_at_with_ref_status(idx, item, inserts_compound)?,
+                None => crate::stack_item::compound::ReplaceOutcome::OutOfRange {
+                    item,
+                    len: structure.len(),
+                },
+            };
+            match outcome {
+                crate::stack_item::compound::ReplaceOutcome::Replaced {
+                    stack_referenced,
+                    replaced,
+                    item_ref,
+                } => {
+                    if stack_referenced {
                         engine.reference_counter().remove_stack_reference(&replaced);
                     } else {
-                        engine.reference_counter().remove_stack_reference(&item);
+                        engine.reference_counter().remove_stack_reference(&item_ref);
                     }
-                    let inserts_compound = matches!(
-                        item,
-                        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
-                    );
                     if inserts_compound {
                         engine
                             .reference_counter()
                             .track_compound(&StackItem::Struct(structure.clone()));
                     }
-                    structure.set(idx, item)?;
                 }
-                _ => {
+                crate::stack_item::compound::ReplaceOutcome::OutOfRange { item, len } => {
                     engine.reference_counter().remove_stack_reference(&item);
                     let r4 = engine.reference_count();
                     let message = if engine.limits().exception_message_format
                         == crate::ExceptionMessageFormat::Debug
                     {
-                        format!(
-                            "The index of VMArray is out of range, {index}/[0, {count}).",
-                            count = structure.len()
-                        )
+                        let index = key.as_integer()?;
+                        format!("The index of VMArray is out of range, {index}/[0, {len}).")
                     } else {
                         "The index of array is out of range.".to_string()
                     };
@@ -352,34 +371,37 @@ pub(crate) fn set_item_with_host(
                 }
             }
         }
-        // C# v3.11.2: a referenced map releases the value it replaces or
-        // claims the new key; an unreferenced map releases the value's own
-        // reference. Either way the value's reference transfers into the map.
         StackItem::Map(map) => {
-            if map.is_stack_referenced() {
-                let reference_counter = engine.reference_counter();
-                match map.try_get(&key)? {
-                    Some(replaced) => reference_counter.remove_stack_reference(&replaced),
-                    None => reference_counter.add_stack_reference(&key, 1),
-                }
-            } else {
-                engine.reference_counter().remove_stack_reference(&item);
-            }
-            if matches!(
+            let inserts_compound = matches!(
                 item,
                 StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
-            ) {
+            );
+            let (stack_referenced, replaced, item_ref) =
+                map.set_with_ref_status(key, item, inserts_compound)?;
+            if stack_referenced {
+                let reference_counter = engine.reference_counter();
+                match replaced {
+                    Some(prev) => reference_counter.remove_stack_reference(&prev),
+                    // Map keys are always primitives, so adding one stack reference is a pure count increment.
+                    None => reference_counter.add_stack_reference(&StackItem::Null, 1),
+                }
+            } else {
+                engine.reference_counter().remove_stack_reference(&item_ref);
+            }
+            if inserts_compound {
                 engine
                     .reference_counter()
                     .track_compound(&StackItem::Map(map.clone()));
             }
-            map.set(key, item)?;
         }
         StackItem::Buffer(buffer) => {
             // The value's reference is released before the range check.
             engine.reference_counter().remove_stack_reference(&item);
-            let index = key.as_integer()?;
-            match index.to_usize() {
+            let idx_opt = match key.try_to_i64() {
+                Some(v) => usize::try_from(v).ok(),
+                None => key.as_integer()?.to_usize(),
+            };
+            match idx_opt {
                 Some(idx) if idx < buffer.len() => {
                     buffer.set(idx, set_item_byte(&item, instruction.opcode(), true)?)?;
                 }
@@ -388,6 +410,7 @@ pub(crate) fn set_item_with_host(
                     let message = if engine.limits().exception_message_format
                         == crate::ExceptionMessageFormat::Debug
                     {
+                        let index = key.as_integer()?;
                         format!(
                             "The index of Buffer is out of range, {index}/[0, {count}).",
                             count = buffer.len()

@@ -419,6 +419,12 @@ impl RwSetTracker {
         Self::default()
     }
 
+    /// Consumes this tracker and returns its owned written-key set without cloning.
+    #[inline]
+    pub fn into_write_set(self) -> RwKeySet {
+        self.write_keys
+    }
+
     /// Creates an empty tracker positioned at the given state generation.
     #[must_use]
     pub fn with_generation(generation: u64) -> Self {

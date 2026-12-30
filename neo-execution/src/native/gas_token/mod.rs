@@ -283,7 +283,7 @@ impl GasToken {
                         engine.put_native_storage_item_with_hint(
                             &context,
                             to_key,
-                            to_buf[..to_len].to_vec(),
+                            StorageItem::from_slice(&to_buf[..to_len]),
                             to_existed,
                         )?;
                     } else {
@@ -292,8 +292,16 @@ impl GasToken {
                         engine.put_native_storage_items_batch_with_hints_array(
                             &context,
                             [
-                                (from_key, from_buf[..from_len].to_vec(), true),
-                                (to_key, to_buf[..to_len].to_vec(), to_existed),
+                                (
+                                    from_key,
+                                    StorageItem::from_slice(&from_buf[..from_len]),
+                                    true,
+                                ),
+                                (
+                                    to_key,
+                                    StorageItem::from_slice(&to_buf[..to_len]),
+                                    to_existed,
+                                ),
                             ],
                         )?;
                     }
@@ -447,7 +455,7 @@ impl GasToken {
 
     /// Decodes a canonical `BigInteger` signed little-endian byte slice into `i128`.
     #[inline]
-    pub(crate) fn decode_i128_signed_le(bytes: &[u8]) -> Option<i128> {
+    pub fn decode_i128_signed_le(bytes: &[u8]) -> Option<i128> {
         if bytes.is_empty() {
             return Some(0);
         }

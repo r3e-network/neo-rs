@@ -381,13 +381,16 @@ fn record_huyao_tx_rw_write(committed: &mut RwSetTracker, tx_hash: &UInt256) {
 }
 
 fn flush_pending_window_writes(
+    engines: &dyn EngineFactory,
     base_snapshot: &PersistenceDataCache,
     pending_merges: &mut Vec<Arc<PersistenceDataCache>>,
     pending_huyao_states: &mut Vec<(UInt256, VmState)>,
 ) -> LedgerResult<()> {
     if !pending_merges.is_empty() {
         base_snapshot.merge_from_children(pending_merges);
-        pending_merges.clear();
+        for overlay in pending_merges.drain(..) {
+            engines.recycle_child_overlay(overlay);
+        }
     }
     if !pending_huyao_states.is_empty() {
         for (tx_hash, vm_state) in pending_huyao_states.drain(..) {

@@ -297,14 +297,34 @@ impl Map {
 
     /// Sets the value for the specified key.
     pub fn set(&self, key: StackItem, value: StackItem) -> VmResult<()> {
+        let _ = self.set_with_ref_status(key, value, false)?;
+        Ok(())
+    }
+
+    /// Sets `key -> value` under one lock and one lookup, returning
+    /// `(stack_referenced, replaced_value, unreferenced_value_ref)`.
+    #[inline]
+    pub fn set_with_ref_status(
+        &self,
+        key: StackItem,
+        value: StackItem,
+        clone_unreferenced_compound: bool,
+    ) -> VmResult<(bool, Option<StackItem>, StackItem)> {
         // A replaced value is dropped after the lock is released.
-        let _replaced = {
+        let (stack_referenced, replaced, item_ref) = {
             let mut inner = self.inner.lock();
             Self::ensure_mutable(&inner)?;
             self.validate_key(&key)?;
-            inner.insert_entry(key, value)
+            let stack_referenced = inner.stack_references != 0;
+            let item_ref = if !stack_referenced && clone_unreferenced_compound {
+                value.clone()
+            } else {
+                StackItem::Null
+            };
+            let replaced = inner.insert_entry(key, value);
+            (stack_referenced, replaced, item_ref)
         };
-        Ok(())
+        Ok((stack_referenced, replaced, item_ref))
     }
 
     /// Removes the value for the specified key, returning `None` if the key is absent.

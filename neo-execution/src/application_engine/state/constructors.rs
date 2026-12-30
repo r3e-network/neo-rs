@@ -185,6 +185,7 @@ impl ApplicationEngine {
             iterator_tokens: rustc_hash::FxHashMap::default(),
             next_iterator_id: 1,
             current_script_hash: None,
+            current_contract_id_cache: std::cell::Cell::new(None),
             calling_script_hash: None,
             current_called_by_entry: true,
             native_calling_override: None,
@@ -390,6 +391,7 @@ impl ApplicationEngine {
         self.iterator_tokens.clear();
         self.next_iterator_id = 1;
         self.current_script_hash = None;
+        self.current_contract_id_cache.set(None);
         self.calling_script_hash = None;
         self.current_called_by_entry = true;
         self.native_calling_override = None;
@@ -622,14 +624,18 @@ impl ApplicationEngine {
         {
             return false;
         }
+        let clear_ephemeral =
+            snapshot_cache.has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
         self.snapshot_cache = Arc::clone(&snapshot_cache);
         self.original_snapshot_cache = snapshot_cache;
         if let Some(cache) = next_cache {
             self.native_contract_cache = cache;
         }
-        self.native_contract_cache
-            .lock()
-            .clear_wave_ephemeral_entries();
+        if clear_ephemeral {
+            self.native_contract_cache
+                .lock()
+                .clear_wave_ephemeral_entries();
+        }
         self.reset_reusable_execution_fields(
             TriggerType::Application,
             script_container,

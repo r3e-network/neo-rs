@@ -750,6 +750,7 @@ pub struct ApplicationEngine {
     iterator_tokens: rustc_hash::FxHashMap<u32, std::sync::Weak<()>>,
     next_iterator_id: u32,
     current_script_hash: Option<UInt160>,
+    current_contract_id_cache: std::cell::Cell<Option<(UInt160, i32)>>,
     calling_script_hash: Option<UInt160>,
     /// Cached `WitnessCondition::CalledByEntry` truth for the active execution context.
     current_called_by_entry: bool,

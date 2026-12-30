@@ -413,20 +413,28 @@ pub(super) fn try_execute_direct_fast_op(
             };
 
             let (to_buf, to_len) = GasToken::encode_account_state_i128_fast(new_to);
-            let to_item = StorageItem::from_bytes(to_buf[..to_len].to_vec());
+            let to_item = StorageItem::from_slice(&to_buf[..to_len]);
             if new_from == 0 {
                 snapshot.delete(&from_key);
+                if to_existed {
+                    snapshot.update(to_key, to_item);
+                } else {
+                    snapshot.add(to_key, to_item);
+                }
             } else {
                 let (from_buf, from_len) = GasToken::encode_account_state_i128_fast(new_from);
-                snapshot.update(
-                    from_key,
-                    StorageItem::from_bytes(from_buf[..from_len].to_vec()),
-                );
-            }
-            if to_existed {
-                snapshot.update(to_key, to_item);
-            } else {
-                snapshot.add(to_key, to_item);
+                snapshot
+                    .try_stage_array_with_hints([
+                        (
+                            from_key,
+                            StorageItem::from_slice(&from_buf[..from_len]),
+                            true,
+                        ),
+                        (to_key, to_item, to_existed),
+                    ])
+                    .map_err(|error| LedgerError::Engine {
+                        message: error.to_string(),
+                    })?;
             }
 
             if let Some(tracker) = rw_set.as_deref_mut() {

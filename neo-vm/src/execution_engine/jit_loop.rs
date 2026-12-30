@@ -204,7 +204,7 @@ impl Drop for ExecutableCode {
     }
 }
 
-struct CompiledLoop {
+pub(crate) struct CompiledLoop {
     code: ExecutableCode,
     exit_target: usize,
     guard_ops: Vec<u8>,
@@ -214,6 +214,20 @@ struct CompiledLoop {
     write_mask: u8,
     max_local_needed: usize,
     min_required_max_shift: u64,
+}
+
+impl std::fmt::Debug for CompiledLoop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledLoop")
+            .field("exit_target", &self.exit_target)
+            .finish()
+    }
+}
+
+pub(crate) enum JitAttempt {
+    Executed(usize),
+    Unjittable,
+    SkipOnce,
 }
 
 impl CompiledLoop {
@@ -1525,33 +1539,50 @@ pub(crate) fn try_execute_jit_loop(
     ref_count: isize,
     max_stack: isize,
     max_shift: i64,
-) -> Option<usize> {
-    let slot = locals.as_mut()?;
+) -> JitAttempt {
+    let Some(slot) = locals.as_mut() else {
+        return JitAttempt::SkipOnce;
+    };
     let slice = slot.items_mut();
     if slice.is_empty() || max_shift < 0 {
-        return None;
+        return JitAttempt::SkipOnce;
     }
     let remaining_insns = max_instructions.saturating_sub(*executed);
     if remaining_insns < MIN_ITERS_TO_JIT * 4 {
-        return None;
+        return JitAttempt::SkipOnce;
     }
 
-    let key = CacheKey {
-        script_sha256: script.sha256(),
-        loop_start: u32::try_from(loop_start).ok()?,
-        back_edge: u32::try_from(back_edge).ok()?,
+    let (Ok(start_u32), Ok(back_u32)) = (u32::try_from(loop_start), u32::try_from(back_edge))
+    else {
+        return JitAttempt::Unjittable;
     };
 
-    let compiled: Arc<CompiledLoop> = {
-        let cached = global_cache().lock().get(&key);
-        match cached {
-            Some(Some(c)) => c,
-            Some(None) => return None,
-            None => {
-                let built = compile_loop(packed, script_bytes, loop_start, back_edge).map(Arc::new);
-                global_cache().lock().insert(key, built.clone());
-                built?
-            }
+    // Fast path: check per-script cache before computing SHA-256 or taking the global mutex.
+    let compiled: Arc<CompiledLoop> = match script.jit_loop_lookup(start_u32, back_u32) {
+        Some(Some(c)) => c,
+        Some(None) => return JitAttempt::Unjittable,
+        None => {
+            let built = compile_loop(packed, script_bytes, loop_start, back_edge).map(Arc::new);
+            let Some(compiled_new) = built else {
+                script.jit_loop_insert(start_u32, back_u32, None);
+                return JitAttempt::Unjittable;
+            };
+            let key = CacheKey {
+                script_sha256: script.sha256(),
+                loop_start: start_u32,
+                back_edge: back_u32,
+            };
+            let deduped = {
+                let mut cache = global_cache().lock();
+                if let Some(Some(existing)) = cache.get(&key) {
+                    existing
+                } else {
+                    cache.insert(key, Some(Arc::clone(&compiled_new)));
+                    compiled_new
+                }
+            };
+            script.jit_loop_insert(start_u32, back_u32, Some(Arc::clone(&deduped)));
+            deduped
         }
     };
 
@@ -1559,10 +1590,12 @@ pub(crate) fn try_execute_jit_loop(
         || ref_count + (compiled.peak_depth as isize) > max_stack
         || (max_shift as u64) < compiled.min_required_max_shift
     {
-        return None;
+        return JitAttempt::SkipOnce;
     }
 
-    let (exit_femto, iter_femto) = compiled.compute_costs(plan)?;
+    let Some((exit_femto, iter_femto)) = compiled.compute_costs(plan) else {
+        return JitAttempt::SkipOnce;
+    };
     let exit_insns = compiled.guard_ops.len() as u64;
     let iter_insns = exit_insns + (compiled.body_ops.len() as u64);
     let max_by_insns = remaining_insns / iter_insns;
@@ -1573,7 +1606,7 @@ pub(crate) fn try_execute_jit_loop(
     let max_by_gas = remaining_budget.checked_div(iter_femto).unwrap_or(u64::MAX);
     let max_iters = max_by_insns.min(max_by_gas);
     if max_iters == 0 {
-        return None;
+        return JitAttempt::SkipOnce;
     }
 
     // Snapshot locals into stack-allocated `[i64; 8]` after validating types and drop triviality.
@@ -1584,13 +1617,16 @@ pub(crate) fn try_execute_jit_loop(
         if (used_mask & bit) != 0 {
             let item = &slice[idx];
             if (compiled.write_mask & bit) != 0 && !is_trivial_drop(item) {
-                return None;
+                return JitAttempt::SkipOnce;
             }
             if (compiled.read_mask & bit) != 0 {
                 let StackItem::Integer(int) = item else {
-                    return None;
+                    return JitAttempt::SkipOnce;
                 };
-                local_vals[idx] = int.to_i64()?;
+                let Some(val) = int.to_i64() else {
+                    return JitAttempt::SkipOnce;
+                };
+                local_vals[idx] = val;
             }
         }
     }
@@ -1631,10 +1667,10 @@ pub(crate) fn try_execute_jit_loop(
         EXIT_GUARD => {
             *executed += exit_insns;
             *spent_femto += exit_femto;
-            Some(compiled.exit_target)
+            JitAttempt::Executed(compiled.exit_target)
         }
-        EXIT_BUDGET | EXIT_BAILOUT if completed_iters > 0 => Some(loop_start),
-        _ => None,
+        EXIT_BUDGET | EXIT_BAILOUT if completed_iters > 0 => JitAttempt::Executed(loop_start),
+        _ => JitAttempt::SkipOnce,
     }
 }
 

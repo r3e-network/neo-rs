@@ -936,6 +936,67 @@ impl PersistenceDataCache {
         );
     }
 
+    /// Copies dirty (`Added`, `Changed`, `Deleted`) dictionary entries directly
+    /// into `target` without allocating an intermediate `Vec` or copying `None` entries.
+    pub fn copy_dirty_entries_to(&self, target: &PersistenceDataCache) {
+        if Arc::ptr_eq(&self.shared, &target.shared) {
+            return;
+        }
+        if !self.shared.dictionary_non_empty.load(Ordering::Acquire) {
+            return;
+        }
+        target.refresh_if_store_changed();
+        if target.read_only || target.has_on_update.load(Ordering::Acquire) {
+            let dirty: Vec<(StorageKey, Trackable)> = self
+                .shared
+                .inner
+                .read()
+                .dictionary
+                .iter()
+                .filter(|(_, trackable)| {
+                    matches!(
+                        trackable.state,
+                        TrackState::Added | TrackState::Changed | TrackState::Deleted
+                    )
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !dirty.is_empty() {
+                let len = dirty.len();
+                target.merge_entries_batch(dirty, len);
+            }
+            return;
+        }
+        let mut deferred_deletes: Vec<StorageKey> = Vec::new();
+        {
+            // Lock order matches `merge_from_child`: target (parent) before self (child).
+            let mut target_state = target.shared.inner.write();
+            let src_state = self.shared.inner.read();
+            let hint = src_state.dictionary.len();
+            if hint > 0 {
+                let entries = src_state
+                    .dictionary
+                    .iter()
+                    .filter(|(_, trackable)| {
+                        matches!(
+                            trackable.state,
+                            TrackState::Added | TrackState::Changed | TrackState::Deleted
+                        )
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()));
+                target.merge_entries_into_locked_state(
+                    &mut target_state,
+                    entries,
+                    hint,
+                    &mut deferred_deletes,
+                );
+            }
+        }
+        for key in deferred_deletes {
+            target.apply_delete(&key);
+        }
+    }
+
     fn key_exists_in_backing(&self, key: &StorageKey) -> bool {
         if self.has_backing_get() {
             self.backing_get(key).is_some()

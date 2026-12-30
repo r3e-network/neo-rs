@@ -678,6 +678,17 @@ impl PersistenceDataCache {
         result
     }
 
+    /// Ensures a non-deleted hit for `key` is tracked in this cache's write
+    /// dictionary without re-notifying observers or state-read collectors.
+    #[inline]
+    pub fn promote_read_tracked_unobserved(&self, key: &StorageKey) {
+        let generation = self.refresh_if_store_changed();
+        let (result, in_dictionary) = self.get_inner_status(key, generation);
+        if !in_dictionary && let Some(ref item) = result {
+            self.insert_read_track_if_missing(key, item, generation);
+        }
+    }
+
     /// Returns the stored payload byte length without cloning the `StorageItem`
     /// or allocating on zero-copy backing stores.
     #[inline]

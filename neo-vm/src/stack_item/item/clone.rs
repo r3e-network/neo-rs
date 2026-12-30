@@ -54,7 +54,7 @@ impl StackItem {
                         Some(known.clone())
                     } else {
                         let copy = if set_read_only {
-                            StackItem::ByteString(buffer.data().into())
+                            StackItem::ByteString(buffer.with_data(VmBytes::from_slice))
                         } else {
                             StackItem::Buffer(BufferItem::new(buffer.data()))
                         };
@@ -79,7 +79,8 @@ impl StackItem {
             match item {
                 StackItem::Array(array) => {
                     let preserve_read_only = array.is_read_only();
-                    let copy = ArrayItem::new(Vec::new());
+                    let items = array.items();
+                    let copy = ArrayItem::new(Vec::with_capacity(items.len()));
                     let target = StackItem::Array(copy.clone());
                     refs.insert(
                         compound_identity(item).expect("compound item"),
@@ -89,12 +90,13 @@ impl StackItem {
                         sink: Sink::Array(copy),
                         target,
                         preserve_read_only,
-                        source: array.items().into_iter(),
+                        source: items.into_iter(),
                     }
                 }
                 StackItem::Struct(structure) => {
                     let preserve_read_only = structure.is_read_only();
-                    let copy = StructItem::new(Vec::new());
+                    let items = structure.items();
+                    let copy = StructItem::new(Vec::with_capacity(items.len()));
                     let target = StackItem::Struct(copy.clone());
                     refs.insert(
                         compound_identity(item).expect("compound item"),
@@ -104,7 +106,7 @@ impl StackItem {
                         sink: Sink::Struct(copy),
                         target,
                         preserve_read_only,
-                        source: structure.items().into_iter(),
+                        source: items.into_iter(),
                     }
                 }
                 StackItem::Map(map) => {
@@ -167,6 +169,82 @@ impl StackItem {
                 }
             }
             target
+        }
+
+        // Fast path: avoid FxHashMap/Vec allocations for leaves and flat primitive arrays/structs.
+        match self {
+            StackItem::Null
+            | StackItem::Boolean(_)
+            | StackItem::Integer(_)
+            | StackItem::ByteString(_)
+            | StackItem::Pointer(_)
+            | StackItem::InteropInterface(_) => return self.clone(),
+            StackItem::Buffer(buffer) => {
+                return if set_read_only {
+                    StackItem::ByteString(buffer.with_data(VmBytes::from_slice))
+                } else {
+                    StackItem::Buffer(BufferItem::new(buffer.data()))
+                };
+            }
+            StackItem::Array(array) => {
+                if let Some(cloned) = array.with_items(|items| {
+                    let all_plain = items.iter().all(|e| {
+                        matches!(
+                            e,
+                            StackItem::Null
+                                | StackItem::Boolean(_)
+                                | StackItem::Integer(_)
+                                | StackItem::ByteString(_)
+                                | StackItem::Pointer(_)
+                                | StackItem::InteropInterface(_)
+                        )
+                    });
+                    if !all_plain {
+                        return None;
+                    }
+                    let mut out = Vec::with_capacity(items.len());
+                    for e in items {
+                        out.push(e.clone());
+                    }
+                    Some(out)
+                }) {
+                    let copy = ArrayItem::new(cloned);
+                    if set_read_only || array.is_read_only() {
+                        copy.set_read_only(true);
+                    }
+                    return StackItem::Array(copy);
+                }
+            }
+            StackItem::Struct(structure) => {
+                if let Some(cloned) = structure.with_items(|items| {
+                    let all_plain = items.iter().all(|e| {
+                        matches!(
+                            e,
+                            StackItem::Null
+                                | StackItem::Boolean(_)
+                                | StackItem::Integer(_)
+                                | StackItem::ByteString(_)
+                                | StackItem::Pointer(_)
+                                | StackItem::InteropInterface(_)
+                        )
+                    });
+                    if !all_plain {
+                        return None;
+                    }
+                    let mut out = Vec::with_capacity(items.len());
+                    for e in items {
+                        out.push(e.clone());
+                    }
+                    Some(out)
+                }) {
+                    let copy = StructItem::new(cloned);
+                    if set_read_only || structure.is_read_only() {
+                        copy.set_read_only(true);
+                    }
+                    return StackItem::Struct(copy);
+                }
+            }
+            StackItem::Map(_) => {}
         }
 
         let mut refs: rustc_hash::FxHashMap<CompoundIdentity, StackItem> =
@@ -285,6 +363,9 @@ impl StackItem {
             }
         }
 
+        if let Some(hash) = leaf_hash(self) {
+            return hash;
+        }
         let mut tasks = vec![Task::Item(self.clone())];
         let mut hashes: Vec<i32> = Vec::new();
         let mut visited = std::collections::HashSet::new();
