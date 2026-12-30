@@ -271,10 +271,19 @@ impl Wallet for TeeWalletAdapter {
         }
 
         let hash_bytes = uint160_to_script_hash_bytes(script_hash);
-        self.wallet
-            .set_default_account(&hash_bytes)
-            .map_err(map_tee_error)?;
-        self.accounts.set_default(script_hash)
+        let set_err = self.wallet.set_default_account(&hash_bytes).err();
+        if set_err.is_none()
+            || self
+                .wallet
+                .default_account()
+                .is_some_and(|d| d.script_hash == hash_bytes)
+        {
+            self.accounts.set_default(script_hash)?;
+        }
+        if let Some(err) = set_err {
+            return Err(map_tee_error(err));
+        }
+        Ok(())
     }
 }
 
