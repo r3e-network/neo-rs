@@ -1366,7 +1366,7 @@ where
             NodeType::BranchNode => {
                 #[cfg(feature = "parallel")]
                 let run_parallel = allow_parallel
-                    && Trie::<crate::MemorySnapshot>::count_dirty_nodes_up_to(node, 128) >= 128;
+                    && Trie::<crate::MemorySnapshot>::count_dirty_nodes_up_to(node, 1024) >= 1024;
                 #[cfg(not(feature = "parallel"))]
                 let run_parallel = false;
 

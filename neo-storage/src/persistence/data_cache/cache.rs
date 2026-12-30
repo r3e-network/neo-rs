@@ -454,7 +454,9 @@ impl PersistenceDataCache {
             }
         }
         let mut f = Some(f);
-        if let Some(ref hot) = self.hot_key_cache
+        if self.benefits_from_prewarm
+            && matches!(self.backing, Some(StoreBacking::Store(_)))
+            && let Some(ref hot) = self.hot_key_cache
             && let Some(out) =
                 hot.with_value_bytes(key, |bytes| f.take().expect("visitor invoked once")(bytes))
         {

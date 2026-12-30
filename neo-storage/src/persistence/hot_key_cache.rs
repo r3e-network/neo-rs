@@ -108,6 +108,7 @@ impl HotKeyShard {
 pub struct HotKeyCache {
     shards: Box<[HotKeyShard]>,
     generation: AtomicU64,
+    populated_generation: AtomicU64,
     capacity: usize,
     shard_capacity: usize,
 }
@@ -147,6 +148,7 @@ impl HotKeyCache {
         Self {
             shards: shards.into_boxed_slice(),
             generation: AtomicU64::new(0),
+            populated_generation: AtomicU64::new(u64::MAX),
             capacity: shard_capacity * shard_count,
             shard_capacity,
         }
@@ -220,11 +222,13 @@ impl HotKeyCache {
     /// `f` must not re-enter this cache.
     pub fn with_value_bytes<R>(&self, key: &StorageKey, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let target_gen = self.generation.load(Ordering::Acquire);
+        if self.populated_generation.load(Ordering::Acquire) != target_gen {
+            return None;
+        }
         let shard = &self.shards[self.shard_index(key)];
         if shard.generation.load(Ordering::Acquire) != target_gen
             || shard.len.load(Ordering::Acquire) == 0
         {
-            shard.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let out = {
@@ -238,10 +242,7 @@ impl HotKeyCache {
                     .map(|item| f(item.value_bytes().as_ref()))
             }
         };
-        let Some(value) = out else {
-            shard.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
+        let value = out?;
         let prev_hits = shard.hits.fetch_add(1, Ordering::Relaxed);
         if prev_hits.trailing_zeros() >= 4
             && let Some(mut guard) = shard.state.try_write()
@@ -285,6 +286,10 @@ impl HotKeyCache {
         let new_len = guard.lru.len();
         shard.len.store(new_len, Ordering::Release);
         shard.generation.store(expected_gen, Ordering::Release);
+        if self.populated_generation.load(Ordering::Relaxed) != expected_gen {
+            self.populated_generation
+                .store(expected_gen, Ordering::Release);
+        }
         drop(guard);
         if displaced.is_some() && new_len == prev_len {
             shard.evictions.fetch_add(1, Ordering::Relaxed);
@@ -295,6 +300,9 @@ impl HotKeyCache {
     /// Drops a key because the current execution wrote it.
     pub fn invalidate(&self, key: &StorageKey) {
         let target_gen = self.generation.load(Ordering::Acquire);
+        if self.populated_generation.load(Ordering::Acquire) != target_gen {
+            return;
+        }
         let shard = &self.shards[self.shard_index(key)];
         if shard.generation.load(Ordering::Acquire) != target_gen
             || shard.len.load(Ordering::Acquire) == 0
@@ -314,6 +322,7 @@ impl HotKeyCache {
 
     /// Drops every retained entry.
     pub fn clear(&self) {
+        self.populated_generation.store(u64::MAX, Ordering::Release);
         for shard in &self.shards {
             let mut guard = shard.state.write();
             guard.lru.clear();
