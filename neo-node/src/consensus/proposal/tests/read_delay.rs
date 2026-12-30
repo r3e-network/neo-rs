@@ -395,7 +395,7 @@ async fn tee_preserves_quarantine_after_a_shorter_public_hold_expires() {
     };
     let selected = select();
     assert_eq!(selected.len(), 1, "live quarantine covers both witnesses");
-    assert_eq!(selected[0].hash(), payment.hash());
+    assert_eq!(selected[0].0.hash(), payment.hash());
     assert_eq!(
         runtime.mempool.get_resolved_transaction(&hash.to_array()),
         Some(private.to_bytes())
@@ -403,8 +403,8 @@ async fn tee_preserves_quarantine_after_a_shorter_public_hold_expires() {
     assert!(pool.lock().release_quarantine(&hash));
     let released = select();
     assert_eq!(released.len(), 2);
-    assert_eq!(released[0].to_bytes(), private.to_bytes());
-    assert_eq!(released[1].hash(), payment.hash());
+    assert_eq!(released[0].0.to_bytes(), private.to_bytes());
+    assert_eq!(released[1].0.hash(), payment.hash());
     runtime.shutdown().unwrap();
     system.shutdown().await.unwrap();
 }

@@ -355,9 +355,9 @@ fn standby_validators_preserve_owned_points_order_and_legacy_truncation() {
     assert!(settings.standby_validators().is_empty());
     settings.validators_count = i32::MAX;
     assert_eq!(settings.standby_validators(), settings.standby_committee);
-    // Preserve the existing signed-to-usize behavior; migration is not validation hardening.
+    // Matches C# v3.11.6 LINQ `StandbyCommittee.Take(-1)`, which yields empty.
     settings.validators_count = -1;
-    assert_eq!(settings.standby_validators(), settings.standby_committee);
+    assert!(settings.standby_validators().is_empty());
 }
 
 #[test]
