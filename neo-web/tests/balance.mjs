@@ -1517,3 +1517,40 @@ test("loadNeoWeb rejects non-ok HTTP response before wasm instantiation", async 
     globalThis.fetch = origFetch;
   }
 });
+
+test("estimateFees strips transfer wif and privateKey before probing and stamping", async () => {
+  const calls = [];
+  const web = {
+    request(method, params) {
+      if (method === "script_hash") return { scriptHash: account };
+      if (method === "transfer_build") {
+        calls.push(params);
+        return { script: "AQ==", skeleton: "Ag==" };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const rpc = {
+    async invokeScript() { return { state: "HALT", gasconsumed: "1000000" }; },
+    async networkFee() { return "1000000"; },
+  };
+  const client = new LightClient(web, rpc, "mainnet");
+  const realKey = "0x" + "22".repeat(32);
+  await client.estimateFees(
+    {
+      asset: "0x" + "01".repeat(20),
+      sender: "NSender",
+      recipient: "NRecipient",
+      amount: "1",
+      validUntilBlock: 100,
+      wif: "KwOldWif",
+      privateKey: "0x" + "11".repeat(32),
+    },
+    realKey,
+  );
+  assert.equal(calls.length, 2);
+  assert.equal("wif" in calls[0], false);
+  assert.equal("privateKey" in calls[0], false);
+  assert.equal("wif" in calls[1], false);
+  assert.equal(calls[1].privateKey, realKey);
+});

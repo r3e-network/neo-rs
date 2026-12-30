@@ -664,8 +664,9 @@ export class LightClient {
       account: transfer.sender,
       network: this.network,
     });
+    const { wif: _wif, privateKey: _privateKey, ...base } = transfer;
     const build = (systemFee, networkFee, extra = {}) =>
-      this.buildTransfer({ ...transfer, sender: scriptHash, systemFee, networkFee, ...extra });
+      this.buildTransfer({ ...base, sender: scriptHash, systemFee, networkFee, ...extra });
     const probe = await build("0", "0");
     const invocation = await this.rpc.invokeScript(probe.script, [
       { account: scriptHash, scopes: "CalledByEntry" },

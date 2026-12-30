@@ -5,12 +5,17 @@ use crate::tee::error::{TeeError, TeeResult};
 use crate::tee::wallet::SealedKey;
 use neo_cryptography::{Crypto, Hex, Secp256r1Crypto};
 use neo_primitives::time_provider::unix_secs;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
+
+struct WalletState {
+    keys: HashMap<[u8; 20], SealedKey>,
+    default_account: Option<[u8; 20]>,
+}
 
 /// TEE-protected wallet that stores keys in sealed format
 pub struct TeeWallet {
@@ -20,10 +25,10 @@ pub struct TeeWallet {
     name: String,
     /// Path to wallet file
     path: PathBuf,
-    /// Sealed keys indexed by script hash
-    keys: RwLock<HashMap<[u8; 20], SealedKey>>,
-    /// Default account script hash
-    default_account: RwLock<Option<[u8; 20]>>,
+    /// Serializes mutations and `wallet.json` persistence (order: `meta_lock -> locked -> state`).
+    meta_lock: Mutex<()>,
+    /// Sealed keys and default account kept together under one lock.
+    state: RwLock<WalletState>,
     /// Whether wallet is locked
     locked: RwLock<bool>,
     /// Creation time recorded by `create`; later saves keep it
@@ -35,7 +40,7 @@ impl std::fmt::Debug for TeeWallet {
         f.debug_struct("TeeWallet")
             .field("name", &self.name)
             .field("path", &self.path)
-            .field("keys", &self.keys.read().len())
+            .field("keys", &self.state.read().keys.len())
             .field("locked", &*self.locked.read())
             .finish_non_exhaustive()
     }
@@ -66,13 +71,16 @@ impl TeeWallet {
             enclave,
             name: name.to_string(),
             path: path.to_path_buf(),
-            keys: RwLock::new(HashMap::new()),
-            default_account: RwLock::new(None),
+            meta_lock: Mutex::new(()),
+            state: RwLock::new(WalletState {
+                keys: HashMap::new(),
+                default_account: None,
+            }),
             locked: RwLock::new(false),
             created_at: unix_secs(),
         };
 
-        wallet.save_metadata()?;
+        wallet.write_metadata(Vec::new(), None)?;
         info!("Created new TEE wallet: {name}");
 
         Ok(wallet)
@@ -146,8 +154,11 @@ impl TeeWallet {
             enclave,
             name: metadata.name,
             path: path.to_path_buf(),
-            keys: RwLock::new(keys),
-            default_account: RwLock::new(default_account),
+            meta_lock: Mutex::new(()),
+            state: RwLock::new(WalletState {
+                keys,
+                default_account,
+            }),
             locked: RwLock::new(false),
             created_at: metadata.created_at,
         })
@@ -170,12 +181,14 @@ impl TeeWallet {
 
     /// Lock the wallet
     pub fn lock(&self) {
+        let _meta = self.meta_lock.lock();
         *self.locked.write() = true;
         info!("Wallet locked: {}", self.name);
     }
 
     /// Unlock the wallet (in TEE, this is implicit as keys are sealed)
     pub fn unlock(&self) -> TeeResult<()> {
+        let _meta = self.meta_lock.lock();
         if !self.enclave.is_ready() {
             return Err(TeeError::EnclaveNotInitialized);
         }
@@ -186,6 +199,7 @@ impl TeeWallet {
 
     /// Create a new key pair and add to wallet
     pub fn create_key(&self, label: Option<String>) -> TeeResult<SealedKey> {
+        let _meta = self.meta_lock.lock();
         if self.is_locked() {
             return Err(TeeError::Other("Wallet is locked".to_string()));
         }
@@ -208,15 +222,34 @@ impl TeeWallet {
         let key_path = self.path.join(&key_filename);
         sealed_key.save_to_file(&key_path)?;
 
-        // Add to memory
-        self.keys.write().insert(script_hash, sealed_key.clone());
-
-        // Set as default if first key
-        if self.default_account.read().is_none() {
-            *self.default_account.write() = Some(script_hash);
+        let (key_files, default_addr) = {
+            let state = self.state.read();
+            let mut key_files: Vec<String> = state
+                .keys
+                .keys()
+                .filter(|hash| *hash != &script_hash)
+                .map(|hash| format!("key_{}.json", Hex::encode(&hash[..8])))
+                .collect();
+            key_files.push(key_filename);
+            let default_addr = state
+                .default_account
+                .and_then(|hash| state.keys.get(&hash))
+                .map(SealedKey::address)
+                .or_else(|| Some(sealed_key.address()));
+            (key_files, default_addr)
+        };
+        if let Err(err) = self.write_metadata(key_files, default_addr) {
+            let _ = std::fs::remove_file(&key_path);
+            return Err(err);
         }
 
-        self.save_metadata()?;
+        {
+            let mut state = self.state.write();
+            state.keys.insert(script_hash, sealed_key.clone());
+            if state.default_account.is_none() {
+                state.default_account = Some(script_hash);
+            }
+        }
 
         info!("Created new key in TEE wallet: {}", sealed_key.address());
         Ok(sealed_key)
@@ -224,6 +257,7 @@ impl TeeWallet {
 
     /// Import an existing private key
     pub fn import_key(&self, private_key: &[u8], label: Option<String>) -> TeeResult<SealedKey> {
+        let _meta = self.meta_lock.lock();
         if self.is_locked() {
             return Err(TeeError::Other("Wallet is locked".to_string()));
         }
@@ -235,7 +269,7 @@ impl TeeWallet {
         let script_hash = self.compute_script_hash(&public_key)?;
 
         // Check if key already exists
-        if self.keys.read().contains_key(&script_hash) {
+        if self.state.read().keys.contains_key(&script_hash) {
             return Err(TeeError::Other("Key already exists in wallet".to_string()));
         }
 
@@ -247,10 +281,29 @@ impl TeeWallet {
         let key_path = self.path.join(&key_filename);
         sealed_key.save_to_file(&key_path)?;
 
-        // Add to memory
-        self.keys.write().insert(script_hash, sealed_key.clone());
+        let (key_files, default_addr) = {
+            let state = self.state.read();
+            let mut key_files: Vec<String> = state
+                .keys
+                .keys()
+                .map(|hash| format!("key_{}.json", Hex::encode(&hash[..8])))
+                .collect();
+            key_files.push(key_filename);
+            let default_addr = state
+                .default_account
+                .and_then(|hash| state.keys.get(&hash))
+                .map(SealedKey::address);
+            (key_files, default_addr)
+        };
+        if let Err(err) = self.write_metadata(key_files, default_addr) {
+            let _ = std::fs::remove_file(&key_path);
+            return Err(err);
+        }
 
-        self.save_metadata()?;
+        self.state
+            .write()
+            .keys
+            .insert(script_hash, sealed_key.clone());
 
         info!("Imported key to TEE wallet: {}", sealed_key.address());
         Ok(sealed_key)
@@ -258,28 +311,39 @@ impl TeeWallet {
 
     /// Get all keys in wallet
     pub fn list_keys(&self) -> Vec<SealedKey> {
-        self.keys.read().values().cloned().collect()
+        self.state.read().keys.values().cloned().collect()
     }
 
     /// Get key by script hash
     pub fn get_key(&self, script_hash: &[u8; 20]) -> Option<SealedKey> {
-        self.keys.read().get(script_hash).cloned()
+        self.state.read().keys.get(script_hash).cloned()
     }
 
     /// Get the default account
     pub fn default_account(&self) -> Option<SealedKey> {
-        self.default_account
-            .read()
-            .and_then(|hash| self.keys.read().get(&hash).cloned())
+        let state = self.state.read();
+        state
+            .default_account
+            .and_then(|hash| state.keys.get(&hash).cloned())
     }
 
     /// Set the default account
     pub fn set_default_account(&self, script_hash: &[u8; 20]) -> TeeResult<()> {
-        if !self.keys.read().contains_key(script_hash) {
-            return Err(TeeError::KeyNotFound(Hex::encode(script_hash)));
-        }
-        *self.default_account.write() = Some(*script_hash);
-        self.save_metadata()?;
+        let _meta = self.meta_lock.lock();
+        let (key_files, default_addr) = {
+            let state = self.state.read();
+            let Some(target) = state.keys.get(script_hash) else {
+                return Err(TeeError::KeyNotFound(Hex::encode(script_hash)));
+            };
+            let key_files = state
+                .keys
+                .keys()
+                .map(|hash| format!("key_{}.json", Hex::encode(&hash[..8])))
+                .collect();
+            (key_files, Some(target.address()))
+        };
+        self.write_metadata(key_files, default_addr)?;
+        self.state.write().default_account = Some(*script_hash);
         Ok(())
     }
 
@@ -290,8 +354,9 @@ impl TeeWallet {
         }
 
         let sealed_key = self
-            .keys
+            .state
             .read()
+            .keys
             .get(script_hash)
             .cloned()
             .ok_or_else(|| TeeError::KeyNotFound(Hex::encode(script_hash)))?;
@@ -306,44 +371,58 @@ impl TeeWallet {
 
     /// Delete a key from wallet
     pub fn delete_key(&self, script_hash: &[u8; 20]) -> TeeResult<()> {
+        let _meta = self.meta_lock.lock();
         if self.is_locked() {
             return Err(TeeError::Other("Wallet is locked".to_string()));
         }
 
-        let removed = self.keys.write().remove(script_hash);
-        if removed.is_none() {
-            return Err(TeeError::KeyNotFound(Hex::encode(script_hash)));
+        let (next_default, key_files, default_addr) = {
+            let state = self.state.read();
+            if !state.keys.contains_key(script_hash) {
+                return Err(TeeError::KeyNotFound(Hex::encode(script_hash)));
+            }
+            let next_default = if state.default_account == Some(*script_hash) {
+                state.keys.keys().find(|hash| *hash != script_hash).copied()
+            } else {
+                state.default_account
+            };
+            let key_files = state
+                .keys
+                .keys()
+                .filter(|hash| *hash != script_hash)
+                .map(|hash| format!("key_{}.json", Hex::encode(&hash[..8])))
+                .collect();
+            let default_addr = next_default
+                .and_then(|hash| state.keys.get(&hash))
+                .map(SealedKey::address);
+            (next_default, key_files, default_addr)
+        };
+
+        self.write_metadata(key_files, default_addr)?;
+        {
+            let mut state = self.state.write();
+            state.keys.remove(script_hash);
+            state.default_account = next_default;
         }
 
-        // Delete key file
+        // Delete key file after metadata and in-memory state drop the reference.
         let key_filename = format!("key_{}.json", Hex::encode(&script_hash[..8]));
         let key_path = self.path.join(&key_filename);
-        if key_path.exists() {
-            std::fs::remove_file(&key_path)?;
+        match std::fs::remove_file(&key_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
 
-        // Update default account if needed
-        if self.default_account.read().as_ref() == Some(script_hash) {
-            *self.default_account.write() = self.keys.read().keys().next().copied();
-        }
-
-        self.save_metadata()?;
         info!("Deleted key from TEE wallet: {}", Hex::encode(script_hash));
         Ok(())
     }
 
-    fn save_metadata(&self) -> TeeResult<()> {
-        let keys: Vec<String> = self
-            .keys
-            .read()
-            .keys()
-            .map(|hash| format!("key_{}.json", Hex::encode(&hash[..8])))
-            .collect();
-
+    fn write_metadata(&self, keys: Vec<String>, default_account: Option<String>) -> TeeResult<()> {
         let metadata = WalletMetadata {
             name: self.name.clone(),
             version: "1.0.0".to_string(),
-            default_account: self.default_account().map(|k| k.address()),
+            default_account,
             created_at: self.created_at,
             keys,
         };
@@ -479,5 +558,81 @@ mod tests {
                 "must reject {bad}"
             );
         }
+    }
+
+    #[test]
+    fn tee_wallet_concurrent_mutations_stay_consistent() {
+        let (temp, enclave) = setup_enclave();
+        let wallet_path = temp.path().join("wallet");
+        let wallet =
+            Arc::new(TeeWallet::create(Arc::clone(&enclave), "conc", &wallet_path).unwrap());
+        let seed_a = wallet.create_key(Some("a".to_string())).unwrap();
+        let seed_b = wallet.create_key(Some("b".to_string())).unwrap();
+        let fixed_pk = [0x55u8; 32];
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+
+        {
+            let w = Arc::clone(&wallet);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _ = w.create_key(Some("c".to_string())).unwrap();
+            }));
+        }
+        {
+            let w = Arc::clone(&wallet);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _ = w.import_key(&fixed_pk, Some("imp".to_string())).unwrap();
+            }));
+        }
+        {
+            let w = Arc::clone(&wallet);
+            let b = Arc::clone(&barrier);
+            let sh = seed_b.script_hash;
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _ = w.set_default_account(&sh);
+            }));
+        }
+        {
+            let w = Arc::clone(&wallet);
+            let b = Arc::clone(&barrier);
+            let sh = seed_a.script_hash;
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                w.delete_key(&sh).unwrap();
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let live_keys: std::collections::HashSet<_> = wallet
+            .list_keys()
+            .into_iter()
+            .map(|k| k.script_hash)
+            .collect();
+        let live_default = wallet.default_account().map(|k| k.script_hash);
+        assert!(live_default.is_some());
+        assert!(live_keys.contains(&live_default.unwrap()));
+        assert!(!live_keys.contains(&seed_a.script_hash));
+        assert_eq!(live_keys.len(), 3);
+
+        let reopened = TeeWallet::open(enclave, &wallet_path).unwrap();
+        let disk_keys: std::collections::HashSet<_> = reopened
+            .list_keys()
+            .into_iter()
+            .map(|k| k.script_hash)
+            .collect();
+        assert_eq!(disk_keys, live_keys);
+        assert_eq!(
+            reopened.default_account().map(|k| k.script_hash),
+            live_default
+        );
     }
 }

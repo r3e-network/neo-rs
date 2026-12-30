@@ -2317,8 +2317,9 @@ mod tests {
             b2.wait();
             for _ in 0..50 {
                 locker.lock();
+                let cached = locker.cached_key.read();
                 if locker.account_locked.load(Ordering::Acquire) {
-                    assert!(locker.cached_key.read().is_none());
+                    assert!(cached.is_none());
                 }
             }
         });

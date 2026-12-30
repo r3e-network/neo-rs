@@ -29,52 +29,48 @@ pub(crate) fn restrict_owner_only(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Write `data` to `path` (create/truncate), then restrict to owner-only access.
+/// Write `data` to `path` atomically with owner-only access.
 pub(crate) fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(data)?;
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    {
-        // Write to a sibling temp file, lock down its ACL before moving it into
-        // place, and remove the temp file on any error so plaintext never lingers
-        // under inherited parent permissions.
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let file_name = path.file_name().map_or_else(
-            || "secret".to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        static NEXT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Write to an exclusively created sibling temp file, fsync it, lock down its
+    // permissions/ACL before swapping into place, and remove the temp file on any
+    // error so plaintext never lingers or truncates an existing file on failure.
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().map_or_else(
+        || "secret".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    static NEXT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (tmp_path, mut file) = loop {
         let seq = NEXT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-        let result = (|| -> io::Result<()> {
-            {
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp_path)?;
-                file.write_all(data)?;
-                let _ = file.sync_all();
-            }
-            restrict_owner_only(&tmp_path)?;
-            neo_primitives::durable_fs::replace_file_durable(&tmp_path, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
+        let candidate = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        result
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    };
+    let result = (|| -> io::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        restrict_owner_only(&tmp_path)?;
+        neo_primitives::durable_fs::replace_file_durable(&tmp_path, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
+    result
 }
 
 #[cfg(windows)]

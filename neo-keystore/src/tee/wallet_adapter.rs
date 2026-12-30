@@ -7,6 +7,7 @@ use neo_protocol::contract_scripts::Contract;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 use neo_wallets::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +21,9 @@ pub struct TeeWalletAdapter {
     protocol_settings: Arc<ProtocolSettings>,
     version: Version,
     accounts: AccountIndex<TeeBackend>,
+    /// Serializes compound `self.wallet` + `self.accounts` mutations
+    /// (order: `op_lock -> EnclaveWallet::meta_lock -> AccountIndex::inner`).
+    op_lock: Mutex<()>,
 }
 
 impl TeeWalletAdapter {
@@ -72,6 +76,7 @@ impl TeeWalletAdapter {
             protocol_settings: settings,
             version: Version::new(1, 0, 0),
             accounts: AccountIndex::new(accounts, default_hash),
+            op_lock: Mutex::new(()),
         })
     }
 
@@ -83,23 +88,6 @@ impl TeeWalletAdapter {
     /// previously used the async wallet interface.
     pub fn sign_transaction(&self, transaction: &mut Transaction) -> WalletResult<()> {
         self.accounts.sign_transaction(transaction)
-    }
-
-    /// Indexes an enclave key as a wallet account, making it the default when
-    /// `make_default` is set.
-    fn index_key(
-        &self,
-        sealed_key: SealedKey,
-        make_default: bool,
-    ) -> WalletResult<Arc<dyn WalletAccount>> {
-        let account = Arc::new(key_account(
-            &self.wallet,
-            &self.protocol_settings,
-            sealed_key,
-        )?);
-        self.accounts
-            .insert(account.script_hash(), Arc::clone(&account), make_default);
-        Ok(account)
     }
 }
 
@@ -127,18 +115,32 @@ impl Wallet for TeeWalletAdapter {
     }
 
     fn create_account(&self, private_key: &[u8]) -> WalletResult<Arc<dyn WalletAccount>> {
+        let _op = self.op_lock.lock();
         let sealed = self
             .wallet
             .import_key(private_key, None)
             .map_err(map_tee_error)?;
+        let script_hash_bytes = sealed.script_hash;
         let is_default = self.accounts.default_hash().is_none();
-        if is_default {
-            self.wallet
-                .set_default_account(&sealed.script_hash)
-                .map_err(map_tee_error)?;
-        }
-
-        self.index_key(sealed, is_default)
+        let result = (|| -> WalletResult<Arc<ExternalKeyAccount<TeeBackend>>> {
+            let account = Arc::new(key_account(&self.wallet, &self.protocol_settings, sealed)?);
+            if is_default {
+                self.wallet
+                    .set_default_account(&script_hash_bytes)
+                    .map_err(map_tee_error)?;
+            }
+            Ok(account)
+        })();
+        let account = match result {
+            Ok(account) => account,
+            Err(err) => {
+                let _ = self.wallet.delete_key(&script_hash_bytes);
+                return Err(err);
+            }
+        };
+        self.accounts
+            .insert(account.script_hash(), Arc::clone(&account), is_default);
+        Ok(account)
     }
 
     fn create_account_with_contract(
@@ -152,7 +154,9 @@ impl Wallet for TeeWalletAdapter {
             ));
         };
 
-        if key_pair.get_script_hash() != contract.script_hash() {
+        if key_pair.get_script_hash() != contract.script_hash()
+            || contract.script != key_pair.get_verification_script()
+        {
             return Err(WalletError::Other(
                 "Provided contract does not match imported private key".to_string(),
             ));
@@ -171,6 +175,7 @@ impl Wallet for TeeWalletAdapter {
     }
 
     fn delete_account(&self, script_hash: &UInt160) -> WalletResult<bool> {
+        let _op = self.op_lock.lock();
         if !self.accounts.contains(script_hash) {
             return Err(WalletError::AccountNotFound(*script_hash));
         }
@@ -179,15 +184,13 @@ impl Wallet for TeeWalletAdapter {
         self.wallet
             .delete_key(&script_hash_bytes)
             .map_err(map_tee_error)?;
-        if self.accounts.remove(script_hash) {
-            let next_default = self.accounts.first_account_hash();
-            if let Some(hash) = next_default {
-                self.wallet
-                    .set_default_account(&uint160_to_script_hash_bytes(&hash))
-                    .map_err(map_tee_error)?;
-            }
-            self.accounts.mark_default(next_default);
-        }
+        self.accounts.remove(script_hash);
+        let next_default = self
+            .wallet
+            .default_account()
+            .map(|key| script_hash_to_uint160(&key.script_hash))
+            .transpose()?;
+        self.accounts.mark_default(next_default);
 
         Ok(true)
     }
@@ -244,6 +247,7 @@ impl Wallet for TeeWalletAdapter {
     }
 
     fn set_default_account(&self, script_hash: &UInt160) -> WalletResult<()> {
+        let _op = self.op_lock.lock();
         if !self.accounts.contains(script_hash) {
             return Err(WalletError::AccountNotFound(*script_hash));
         }
@@ -488,9 +492,130 @@ mod tests {
 
         assert!(
             wallet
-                .create_account_with_contract(mismatch, Some(key_pair))
+                .create_account_with_contract(mismatch, Some(key_pair.clone()))
+                .is_err()
+        );
+        let stub = Contract::create_with_hash(key_pair.get_script_hash(), Vec::new());
+        assert!(
+            wallet
+                .create_account_with_contract(stub, Some(key_pair))
                 .is_err()
         );
         assert_eq!(wallet.get_accounts().len(), before);
+    }
+
+    #[test]
+    fn tee_wallet_adapter_concurrent_ops_stay_consistent() {
+        let temp = tempdir().expect("temp dir");
+        let enclave = Arc::new(crate::tee::TeeEnclave::new(crate::tee::EnclaveConfig {
+            backend: crate::tee::TeeBackend::Software,
+            simulation: false,
+            debug_mode: false,
+            sealed_data_path: temp.path().join("tee-runtime"),
+            ..Default::default()
+        }));
+        enclave.initialize().expect("init enclave");
+        let wallet_provider = TeeWalletProvider::new(enclave).expect("wallet provider");
+        let settings = Arc::new(ProtocolSettings::default());
+        let wallet_path = temp.path().join("wallet");
+        let adapter = Arc::new(
+            TeeWalletAdapter::from_wallet_provider(
+                &wallet_provider,
+                Arc::clone(&settings),
+                &wallet_path,
+            )
+            .expect("tee wallet adapter"),
+        );
+
+        let seed_a = adapter.get_default_account().unwrap().script_hash();
+        let k_b = KeyPair::generate().unwrap();
+        let seed_b = adapter
+            .create_account(k_b.private_key())
+            .unwrap()
+            .script_hash();
+        let k_c = KeyPair::generate().unwrap();
+        let k_d = KeyPair::generate().unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        {
+            let a = Arc::clone(&adapter);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                a.delete_account(&seed_a).unwrap();
+            }));
+        }
+        {
+            let a = Arc::clone(&adapter);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _ = a.set_default_account(&seed_b);
+            }));
+        }
+        {
+            let a = Arc::clone(&adapter);
+            let b = Arc::clone(&barrier);
+            let pk = k_c.private_key().to_vec();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _ = a.create_account(&pk).unwrap();
+            }));
+        }
+        {
+            let a = Arc::clone(&adapter);
+            let b = Arc::clone(&barrier);
+            let pk = k_d.private_key().to_vec();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _ = a.create_account(&pk).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let mem_hashes: std::collections::HashSet<_> = adapter
+            .get_accounts()
+            .into_iter()
+            .map(|a| a.script_hash())
+            .collect();
+        let wallet_hashes: std::collections::HashSet<_> = adapter
+            .wallet
+            .list_keys()
+            .into_iter()
+            .map(|k| script_hash_to_uint160(&k.script_hash).unwrap())
+            .collect();
+        assert_eq!(mem_hashes, wallet_hashes);
+        assert_eq!(mem_hashes.len(), 3);
+
+        let mem_default = adapter.get_default_account().map(|a| a.script_hash());
+        let wallet_default = adapter
+            .wallet
+            .default_account()
+            .map(|k| script_hash_to_uint160(&k.script_hash).unwrap());
+        assert_eq!(mem_default, wallet_default);
+        let flagged: Vec<_> = adapter
+            .get_accounts()
+            .into_iter()
+            .filter(|a| a.is_default())
+            .map(|a| a.script_hash())
+            .collect();
+        assert_eq!(flagged, mem_default.into_iter().collect::<Vec<_>>());
+
+        let reloaded =
+            TeeWalletAdapter::from_wallet_provider(&wallet_provider, settings, &wallet_path)
+                .unwrap();
+        let disk_hashes: std::collections::HashSet<_> = reloaded
+            .get_accounts()
+            .into_iter()
+            .map(|a| a.script_hash())
+            .collect();
+        assert_eq!(disk_hashes, mem_hashes);
+        assert_eq!(
+            reloaded.get_default_account().map(|a| a.script_hash()),
+            mem_default
+        );
     }
 }
