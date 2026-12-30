@@ -1118,3 +1118,144 @@ test("superseded check does not overwrite failed start error or flash superseded
   assert.equal(pageB.elements.status.textContent, "rpc down");
   assert.equal(pageB.elements.balance.textContent, "–");
 });
+
+test("valid-until rejects malformed, hex, and zero values instead of falling back", async () => {
+  const seen = [];
+  class Client {
+    started = true;
+    rpc = { async blockCount() { return 16; } };
+    close() {}
+    async tip() { return { index: 500 }; }
+    async buildTransfer(req) {
+      seen.push(req.validUntilBlock);
+      return { transaction: "u", hash: "0xh" };
+    }
+  }
+  const { elements, fire } = loadPage(Client);
+  elements.token.value = "GAS";
+  elements.amount.value = "1";
+  elements.key.value = "0x" + "11".repeat(32);
+  await fire("connect", "submit");
+  await fire("import");
+
+  for (const bad of ["1,234,567", "5000o", "0", "0x10", "-5", "4294967296"]) {
+    elements["valid-until"].value = bad;
+    await fire("build");
+    assert.match(elements.status.textContent, /block height/i);
+  }
+  assert.deepEqual(seen, []);
+
+  elements["valid-until"].value = "";
+  await fire("build");
+  elements["valid-until"].value = " 1234 ";
+  await fire("build");
+  assert.deepEqual(seen, [1500, 1234]);
+});
+
+test("staleOpen clears prior chain UI and blocks sync while newer start is in flight", async () => {
+  let nextChain = 0;
+  let blockCountCalls = 0;
+  let blockHashCalls = 0;
+  let lastHeaderIndex = 0;
+  let syncCalls = 0;
+  let releaseS1Hash;
+  let releaseS2Outer;
+  let releaseS2Inner;
+  const rpc = {
+    blockCount() {
+      blockCountCalls++;
+      if (blockCountCalls === 7) {
+        return new Promise((resolve) => { releaseS2Outer = resolve; });
+      }
+      if (blockCountCalls === 8) {
+        return new Promise((resolve) => { releaseS2Inner = resolve; });
+      }
+      return Promise.resolve(91);
+    },
+    async header(h) { lastHeaderIndex = h; return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    blockHash(h) {
+      blockHashCalls++;
+      if (blockHashCalls === 2) {
+        return new Promise((resolve) => { releaseS1Hash = () => resolve(`0xhash_${h}`); });
+      }
+      return Promise.resolve(`0xhash_${h}`);
+    },
+  };
+  const web = {
+    request(method) {
+      if (method === "chain_open") return { chain: nextChain++, index: lastHeaderIndex, hash: `0xhash_${lastHeaderIndex}` };
+      if (method === "chain_close") return {};
+      if (method === "chain_tip") { syncCalls++; return { index: lastHeaderIndex, hash: `0xhash_${lastHeaderIndex}` }; }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const { elements, fire } = loadPage(LightClient, {
+    loadNeoWeb: async () => web,
+    NeoRpc: class { constructor() { return rpc; } },
+  });
+  await fire("connect", "submit");
+  elements.anchor.value = "10";
+  await fire("start"); // S0 at 80 (calls 1..4)
+  assert.match(elements["anchor-info"].textContent, /block 80/);
+  const callsBeforeRace = syncCalls;
+
+  elements.anchor.value = "40";
+  const s1 = fire("start"); // S1 at 50 (calls 5..6)
+  await new Promise((r) => setImmediate(r));
+  elements.anchor.value = "0";
+  const s2 = fire("start"); // S2 at 90 (outer call 7, inner call 8)
+  await new Promise((r) => setImmediate(r));
+  releaseS1Hash();
+  releaseS2Outer(91);
+  await new Promise((r) => setImmediate(r));
+  await s1;
+
+  assert.equal(elements["anchor-info"].textContent, "none");
+  assert.equal(elements.sync.disabled, true);
+  assert.equal(elements.check.disabled, true);
+  assert.equal(elements.build.disabled, true);
+  await fire("sync");
+  assert.equal(syncCalls, callsBeforeRace);
+
+  releaseS2Inner(91);
+  await s2;
+  assert.match(elements["anchor-info"].textContent, /block 90/);
+  assert.equal(elements.sync.disabled, false);
+});
+
+test("programmatic balance-account fill on import invalidates in-flight check", async () => {
+  let rejectRoot;
+  const rpc = {
+    async blockCount() { return 81; },
+    async header() { return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash() { return "0xhash_80"; },
+    stateRoot() { return new Promise((_res, rej) => { rejectRoot = rej; }); },
+  };
+  const web = {
+    request(method) {
+      if (method === "chain_open") return { chain: 0, index: 80, hash: "0xhash_80" };
+      if (method === "chain_close") return {};
+      if (method === "chain_tip") return { index: 80, hash: "0xhash_80" };
+      if (method === "account_import") return { address: "NImported", scriptHash: account };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const { elements, fire } = loadPage(LightClient, {
+    loadNeoWeb: async () => web,
+    NeoRpc: class { constructor() { return rpc; } },
+  });
+  await fire("connect", "submit");
+  await fire("start");
+  elements["balance-account"].value = "";
+  const pendingCheck = fire("check");
+  await new Promise((r) => setImmediate(r));
+  elements.key.value = "0x" + "11".repeat(32);
+  await fire("import");
+  assert.equal(elements["balance-account"].value, "NImported");
+  assert.equal(elements.status.textContent, "Account imported.");
+  rejectRoot(new Error("old state root failed"));
+  await pendingCheck;
+  assert.equal(elements.status.textContent, "Account imported.");
+});

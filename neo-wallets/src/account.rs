@@ -363,6 +363,12 @@ impl StandardWalletAccount {
         }
     }
 
+    /// Returns whether `contract`'s cached script hash matches its verification script.
+    pub(crate) fn contract_has_valid_script_hash(contract: &Contract) -> bool {
+        Contract::create(Vec::new(), contract.script.clone()).script_hash()
+            == contract.script_hash()
+    }
+
     /// Returns whether `contract` accepts `key_pair` (matching signature,
     /// containing multisig, or any custom non-sig/non-multisig script).
     pub(crate) fn contract_accepts_key(contract: &Contract, key_pair: &KeyPair) -> bool {
@@ -488,13 +494,13 @@ impl WalletAccount for StandardWalletAccount {
     }
 
     fn unlock(&mut self, password: &str) -> WalletResult<bool> {
-        let nep2 = {
+        let (nep2, params) = {
             let secret = self.secrets.read();
             self.check_unlocked_secret(&secret)?;
             if !secret.is_locked {
                 return Ok(true);
             }
-            secret.nep2_key.clone()
+            (secret.nep2_key.clone(), secret.scrypt)
         };
 
         let Some(nep2) = nep2 else {
@@ -502,16 +508,10 @@ impl WalletAccount for StandardWalletAccount {
         };
 
         let version = self.protocol_settings.address_version;
-        let params = self.scrypt_parameters();
         match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
             Ok(key_pair) if self.key_valid_for_account(&key_pair) => {
                 let mut secret = self.secrets.write();
-                if !self.unlock_state.is_unlocked() {
-                    return Err(WalletError::WalletLocked);
-                }
-                if secret.revoked {
-                    return Ok(false);
-                }
+                self.check_unlocked_secret(&secret)?;
                 secret.key_pair = Some(key_pair);
                 secret.is_locked = false;
                 Ok(true)
@@ -787,5 +787,34 @@ mod tests {
         ));
         assert!(account.is_locked());
         assert!(account.secrets.read().key_pair.is_none());
+    }
+
+    #[test]
+    fn unlock_returns_wallet_locked_when_revoked_mid_unlock() {
+        let key = KeyPair::generate().unwrap();
+        let cfg = settings();
+        let params = ScryptParameters {
+            n: 4096,
+            r: 8,
+            p: 1,
+        };
+        let nep2 = key
+            .to_nep2_with_params("pw", cfg.address_version, &params)
+            .unwrap();
+        let mut account =
+            StandardWalletAccount::new_from_encrypted(key.get_script_hash(), nep2, None, cfg);
+        account.set_scrypt_parameters(params);
+        let revoker = account.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b = Arc::clone(&barrier);
+        let t = std::thread::spawn(move || {
+            b.wait();
+            revoker.revoke();
+        });
+        barrier.wait();
+        let res = account.unlock("pw");
+        t.join().unwrap();
+        assert!(matches!(res, Err(WalletError::WalletLocked)));
+        assert!(account.is_locked());
     }
 }

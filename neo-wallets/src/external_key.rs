@@ -205,18 +205,23 @@ impl<B: SigningBackend> WalletAccount for ExternalKeyAccount<B> {
     }
 }
 
+struct AccountIndexInner<B: SigningBackend> {
+    accounts: HashMap<UInt160, Arc<ExternalKeyAccount<B>>>,
+    default: Option<UInt160>,
+}
+
 /// The accounts of an external-key wallet, indexed by script hash, with one
 /// of them marked as the wallet default.
 pub struct AccountIndex<B: SigningBackend> {
-    accounts: RwLock<HashMap<UInt160, Arc<ExternalKeyAccount<B>>>>,
-    default: RwLock<Option<UInt160>>,
+    inner: RwLock<AccountIndexInner<B>>,
 }
 
 impl<B: SigningBackend> std::fmt::Debug for AccountIndex<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.inner.read();
         f.debug_struct("AccountIndex")
-            .field("accounts", &self.accounts.read().len())
-            .field("default", &*self.default.read())
+            .field("accounts", &inner.accounts.len())
+            .field("default", &inner.default)
             .finish()
     }
 }
@@ -224,27 +229,36 @@ impl<B: SigningBackend> std::fmt::Debug for AccountIndex<B> {
 impl<B: SigningBackend> AccountIndex<B> {
     /// Indexes `accounts` and marks `default` as the default account.
     pub fn new(accounts: HashMap<UInt160, Arc<ExternalKeyAccount<B>>>, default: UInt160) -> Self {
-        let index = Self {
-            accounts: RwLock::new(accounts),
-            default: RwLock::new(None),
+        let mut inner = AccountIndexInner {
+            accounts,
+            default: None,
         };
-        index.mark_default(Some(default));
-        index
+        Self::mark_default_locked(&mut inner, Some(default));
+        Self {
+            inner: RwLock::new(inner),
+        }
+    }
+
+    fn mark_default_locked(inner: &mut AccountIndexInner<B>, default: Option<UInt160>) {
+        inner.default = default;
+        for (script_hash, account) in &inner.accounts {
+            account.set_default(Some(*script_hash) == default);
+        }
     }
 
     /// Whether an account with this script hash is indexed.
     pub fn contains(&self, script_hash: &UInt160) -> bool {
-        self.accounts.read().contains_key(script_hash)
+        self.inner.read().accounts.contains_key(script_hash)
     }
 
     /// The account with this script hash, with its concrete backend.
     pub fn account(&self, script_hash: &UInt160) -> Option<Arc<ExternalKeyAccount<B>>> {
-        self.accounts.read().get(script_hash).cloned()
+        self.inner.read().accounts.get(script_hash).cloned()
     }
 
     /// Script hash of the default account, if any.
     pub fn default_hash(&self) -> Option<UInt160> {
-        *self.default.read()
+        self.inner.read().default
     }
 
     /// The account with this script hash.
@@ -255,8 +269,9 @@ impl<B: SigningBackend> AccountIndex<B> {
 
     /// Every indexed account.
     pub fn get_accounts(&self) -> Vec<Arc<dyn WalletAccount>> {
-        self.accounts
+        self.inner
             .read()
+            .accounts
             .values()
             .cloned()
             .map(|account| account as Arc<dyn WalletAccount>)
@@ -265,7 +280,13 @@ impl<B: SigningBackend> AccountIndex<B> {
 
     /// The default account, if any.
     pub fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
-        self.get_account(&self.default_hash()?)
+        let inner = self.inner.read();
+        let default = inner.default?;
+        inner
+            .accounts
+            .get(&default)
+            .cloned()
+            .map(|account| account as Arc<dyn WalletAccount>)
     }
 
     /// Adds `account`, making it the default when `make_default` is set.
@@ -275,28 +296,34 @@ impl<B: SigningBackend> AccountIndex<B> {
         account: Arc<ExternalKeyAccount<B>>,
         make_default: bool,
     ) {
-        self.accounts.write().insert(script_hash, account);
+        let mut inner = self.inner.write();
         if make_default {
-            self.mark_default(Some(script_hash));
+            inner.accounts.insert(script_hash, account);
+            Self::mark_default_locked(&mut inner, Some(script_hash));
+        } else {
+            account.set_default(inner.default == Some(script_hash));
+            inner.accounts.insert(script_hash, account);
         }
     }
 
     /// Removes the account and reports whether it was the default, in which
     /// case the wallet is left without one until [`Self::mark_default`].
     pub fn remove(&self, script_hash: &UInt160) -> bool {
-        if self.accounts.write().remove(script_hash).is_none() {
+        let mut inner = self.inner.write();
+        let Some(removed) = inner.accounts.remove(script_hash) else {
             return false;
-        }
-        let was_default = *self.default.read() == Some(*script_hash);
+        };
+        removed.set_default(false);
+        let was_default = inner.default == Some(*script_hash);
         if was_default {
-            self.mark_default(None);
+            Self::mark_default_locked(&mut inner, None);
         }
         was_default
     }
 
     /// Script hash of an arbitrary indexed account.
     pub fn first_account_hash(&self) -> Option<UInt160> {
-        self.accounts.read().keys().next().copied()
+        self.inner.read().accounts.keys().next().copied()
     }
 
     /// Marks the indexed account `script_hash` as the default.
@@ -305,19 +332,18 @@ impl<B: SigningBackend> AccountIndex<B> {
     ///
     /// Returns [`WalletError::AccountNotFound`] when no such account is indexed.
     pub fn set_default(&self, script_hash: &UInt160) -> WalletResult<()> {
-        if !self.contains(script_hash) {
+        let mut inner = self.inner.write();
+        if !inner.accounts.contains_key(script_hash) {
             return Err(WalletError::AccountNotFound(*script_hash));
         }
-        self.mark_default(Some(*script_hash));
+        Self::mark_default_locked(&mut inner, Some(*script_hash));
         Ok(())
     }
 
     /// Moves the default-account pointer; `None` leaves the wallet defaultless.
     pub fn mark_default(&self, default: Option<UInt160>) {
-        *self.default.write() = default;
-        for (script_hash, account) in self.accounts.read().iter() {
-            account.set_default(Some(*script_hash) == default);
-        }
+        let mut inner = self.inner.write();
+        Self::mark_default_locked(&mut inner, default);
     }
 
     /// Signs `data` with the account `script_hash`.
@@ -370,4 +396,111 @@ fn signature_contract(public_key: &[u8]) -> WalletResult<Contract> {
     let point = ECPoint::new(ECCurve::Secp256r1, public_key.to_vec())
         .map_err(|error| WalletError::SigningFailed(error.to_string()))?;
     Ok(Contract::create_signature_contract(point))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key_pair::KeyPair;
+
+    struct DummyBackend;
+
+    impl SigningBackend for DummyBackend {
+        fn kind(&self) -> &'static str {
+            "DUMMY"
+        }
+
+        fn sign_data(&self, _data: &[u8]) -> WalletResult<Vec<u8>> {
+            Err(WalletError::AccountLocked)
+        }
+
+        fn is_locked(&self) -> bool {
+            false
+        }
+
+        fn lock(&self) {}
+
+        fn unlock(&self, _password: &str) -> WalletResult<bool> {
+            Ok(true)
+        }
+
+        fn verify_password(&self, _password: &str) -> WalletResult<bool> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn account_index_concurrent_default_and_remove_consistent() {
+        let cfg = Arc::new(ProtocolSettings::default());
+        let k1 = KeyPair::generate().unwrap();
+        let k2 = KeyPair::generate().unwrap();
+        let a1 = Arc::new(
+            ExternalKeyAccount::new(
+                DummyBackend,
+                Arc::clone(&cfg),
+                None,
+                &k1.compressed_public_key(),
+                k1.get_script_hash().to_bytes().try_into().unwrap(),
+            )
+            .unwrap(),
+        );
+        let a2 = Arc::new(
+            ExternalKeyAccount::new(
+                DummyBackend,
+                cfg,
+                None,
+                &k2.compressed_public_key(),
+                k2.get_script_hash().to_bytes().try_into().unwrap(),
+            )
+            .unwrap(),
+        );
+        let h1 = a1.script_hash();
+        let h2 = a2.script_hash();
+        let mut map = HashMap::new();
+        map.insert(h1, Arc::clone(&a1));
+        map.insert(h2, Arc::clone(&a2));
+        let index = Arc::new(AccountIndex::new(map, h1));
+
+        for _ in 0..100 {
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let i1 = Arc::clone(&index);
+            let b1 = Arc::clone(&barrier);
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                let _ = i1.set_default(&h2);
+            });
+            let i2 = Arc::clone(&index);
+            let b2 = Arc::clone(&barrier);
+            let acc1 = Arc::clone(&a1);
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                let _ = i2.remove(&h1);
+                i2.insert(h1, acc1, false);
+            });
+            let i3 = Arc::clone(&index);
+            let b3 = Arc::clone(&barrier);
+            let t3 = std::thread::spawn(move || {
+                b3.wait();
+                let _ = i3.set_default(&h1);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            t3.join().unwrap();
+
+            let def = index.default_hash();
+            let flagged: Vec<UInt160> = index
+                .get_accounts()
+                .into_iter()
+                .filter(|a| a.is_default())
+                .map(|a| a.script_hash())
+                .collect();
+            match def {
+                Some(h) => {
+                    assert!(index.contains(&h));
+                    assert_eq!(flagged, vec![h]);
+                }
+                None => assert!(flagged.is_empty()),
+            }
+        }
+    }
 }

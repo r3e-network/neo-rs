@@ -38,6 +38,11 @@ impl Wallet for Nep6Wallet {
         contract: Contract,
         key_pair: Option<KeyPair>,
     ) -> WalletResult<Arc<dyn WalletAccount>> {
+        if !StandardWalletAccount::contract_has_valid_script_hash(&contract) {
+            return Err(WalletError::Other(
+                "contract script hash does not match verification script".to_string(),
+            ));
+        }
         match key_pair {
             Some(key) => {
                 if !self.unlock_state.is_unlocked() {

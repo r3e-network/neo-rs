@@ -1497,10 +1497,23 @@ fn create_account_with_mismatched_contract_rejected() {
     let custom = Contract::create(vec![], vec![0x51, 0x40]);
     assert!(
         wallet
-            .create_account_with_contract(custom, Some(k1))
+            .create_account_with_contract(custom, Some(k1.clone()))
             .is_ok()
     );
     assert!(wallet.verify_password("pw").unwrap());
+
+    let stub = Contract::create_with_hash(
+        neo_primitives::UInt160::from([0x11; 20]),
+        vec![neo_primitives::ContractParameterType::Signature],
+    );
+    assert!(
+        wallet
+            .create_account_with_contract(stub.clone(), Some(k1))
+            .is_err()
+    );
+    assert!(wallet.create_account_with_contract(stub, None).is_err());
+    let saved = wallet.to_json("").unwrap();
+    assert!(Nep6Wallet::from_json(&saved, cfg).is_ok());
 }
 
 #[test]

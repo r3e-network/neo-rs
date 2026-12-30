@@ -173,9 +173,7 @@
     let transferSeq = 0;
     let syncing = false;
 
-    const resetStaleStart = (targetClient) => {
-      staleOpen = false;
-      targetClient.close();
+    const clearStaleUi = () => {
       syncSeq++;
       syncing = false;
       clearInterval(follow);
@@ -184,6 +182,12 @@
       clearTransfer();
       clearChainInfo();
       updateActionButtons();
+    };
+
+    const resetStaleStart = (targetClient) => {
+      staleOpen = false;
+      targetClient.close();
+      clearStaleUi();
     };
 
     const clearTransfer = () => {
@@ -208,7 +212,7 @@
 
     const updateActionButtons = () => {
       const connected = Boolean(client);
-      const started = Boolean(client?.started);
+      const started = Boolean(client?.started) && !staleOpen;
       $("create").disabled = !connected;
       $("import").disabled = !connected;
       $("start").disabled = !connected;
@@ -224,7 +228,10 @@
       account = { ...found, key: $("key").value.trim() };
       $("address").textContent = found.address;
       $("script-hash").textContent = found.scriptHash;
-      $("balance-account").value ||= found.address;
+      if (!$("balance-account").value) {
+        $("balance-account").value = found.address;
+        clearBalance();
+      }
       clearTransfer();
       updateActionButtons();
     };
@@ -315,6 +322,7 @@
             resetStaleStart(targetClient);
           } else if (clientStartDone < clientStartSeq) {
             staleOpen = true;
+            clearStaleUi();
           }
           return;
         }
@@ -340,7 +348,7 @@
 
     const sync = async () => {
       const targetClient = client;
-      if (!targetClient?.started || syncing) return;
+      if (!targetClient?.started || staleOpen || syncing) return;
       const cSeq = connectSeq;
       const sSeq = startSeq;
       const mySyncSeq = ++syncSeq;
@@ -402,15 +410,29 @@
       }
     }));
 
-    const transferRequest = async () => ({
+    const parseValidUntil = async (targetClient) => {
+      const raw = $("valid-until").value.trim();
+      if (raw === "") {
+        return (await targetClient.tip()).index + VALID_FOR_BLOCKS;
+      }
+      if (!/^\d+$/.test(raw)) {
+        throw new Error(`"${raw}" is not a block height`);
+      }
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > 0xffffffff) {
+        throw new Error(`"${raw}" is not a valid block height`);
+      }
+      return parsed;
+    };
+
+    const transferRequest = async (targetClient, targetAccount) => ({
       asset: token("token").scriptHash,
-      sender: account.address,
+      sender: targetAccount.address,
       recipient: $("recipient").value.trim(),
       amount: parseAmount($("amount").value, token("token").decimals),
       systemFee: parseAmount($("system-fee").value || "0", 8),
       networkFee: parseAmount($("network-fee").value || "0", 8),
-      validUntilBlock:
-        Number($("valid-until").value) || (await client.tip()).index + VALID_FOR_BLOCKS,
+      validUntilBlock: await parseValidUntil(targetClient),
     });
 
     $("estimate").addEventListener("click", act(async () => {
@@ -420,6 +442,7 @@
       const sSeq = startSeq;
       const targetClient = client;
       const targetAccount = account;
+      if (!targetClient || !targetAccount) return;
       const isCurrent = () =>
         tSeq === transferSeq &&
         cSeq === connectSeq &&
@@ -427,7 +450,10 @@
         client === targetClient &&
         account === targetAccount;
       try {
-        const fees = await targetClient.estimateFees(await transferRequest(), targetAccount.key);
+        const fees = await targetClient.estimateFees(
+          await transferRequest(targetClient, targetAccount),
+          targetAccount.key,
+        );
         if (!isCurrent()) return;
         $("system-fee").value = formatAmount(fees.systemFee, 8);
         $("network-fee").value = formatAmount(fees.networkFee, 8);
@@ -443,13 +469,18 @@
       const cSeq = connectSeq;
       const sSeq = startSeq;
       const targetClient = client;
+      const targetAccount = account;
+      if (!targetClient || !targetAccount) return;
       const isCurrent = () =>
         tSeq === transferSeq &&
         cSeq === connectSeq &&
         sSeq === startSeq &&
-        client === targetClient;
+        client === targetClient &&
+        account === targetAccount;
       try {
-        const built = await targetClient.buildTransfer(await transferRequest());
+        const built = await targetClient.buildTransfer(
+          await transferRequest(targetClient, targetAccount),
+        );
         if (!isCurrent()) return;
         transfer = built;
         signed = undefined;

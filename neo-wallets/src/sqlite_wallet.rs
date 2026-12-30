@@ -586,6 +586,7 @@ pub struct SqliteWallet {
     encrypted_master_key: Arc<RwLock<Vec<u8>>>,
     scrypt: ScryptParameters,
     conn: Mutex<Connection>,
+    io_lock: Mutex<()>,
     accounts: RwLock<HashMap<UInt160, SqliteWalletAccount>>,
     default_account: RwLock<Option<UInt160>>,
     unlock_state: Arc<UnlockState>,
@@ -671,6 +672,7 @@ impl SqliteWallet {
             encrypted_master_key: Arc::new(RwLock::new(encrypted_master)),
             scrypt,
             conn: Mutex::new(conn),
+            io_lock: Mutex::new(()),
             accounts: RwLock::new(HashMap::new()),
             default_account: RwLock::new(None),
             unlock_state,
@@ -864,6 +866,7 @@ impl SqliteWallet {
             encrypted_master_key,
             scrypt,
             conn: Mutex::new(conn),
+            io_lock: Mutex::new(()),
             accounts: RwLock::new(accounts),
             default_account: RwLock::new(None),
             unlock_state,
@@ -1034,6 +1037,18 @@ impl Wallet for SqliteWallet {
         contract: Contract,
         key_pair: Option<KeyPair>,
     ) -> WalletResult<Arc<dyn WalletAccount>> {
+        if !crate::account::StandardWalletAccount::contract_has_valid_script_hash(&contract) {
+            return Err(WalletError::Other(
+                "contract script hash does not match verification script".to_string(),
+            ));
+        }
+        if let Some(ref key) = key_pair
+            && !crate::account::StandardWalletAccount::contract_accepts_key(&contract, key)
+        {
+            return Err(WalletError::Other(
+                "key does not match signature or multi-signature contract".to_string(),
+            ));
+        }
         let script_hash = contract.script_hash();
         self.persist_account(script_hash, Some(&contract), key_pair.as_ref(), None)
     }
@@ -1088,7 +1103,8 @@ impl Wallet for SqliteWallet {
         )
         .map_err(sqlite_err)?;
         tx.commit().map_err(sqlite_err)?;
-        let removed = self.accounts.write().remove(script_hash);
+        let mut accounts = self.accounts.write();
+        let removed = accounts.remove(script_hash);
         if let Some(ref old) = removed {
             old.revoke();
         }
@@ -1130,14 +1146,11 @@ impl Wallet for SqliteWallet {
     }
 
     fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
-        let default = *self.default_account.read();
-        if let Some(account) = default.and_then(|hash| self.get_account(&hash)) {
-            return Some(account);
-        }
         let accounts = self.accounts.read();
-        accounts
-            .values()
-            .next()
+        let default = *self.default_account.read();
+        default
+            .and_then(|hash| accounts.get(&hash))
+            .or_else(|| accounts.values().next())
             .map(|acc| Arc::new(acc.clone_handle()) as Arc<dyn WalletAccount>)
     }
 
@@ -1193,6 +1206,7 @@ impl Wallet for SqliteWallet {
             ));
         }
 
+        let _io = self.io_lock.lock();
         // Snapshot and decrypt every keyed account before touching destination.
         let snapshot: Vec<SqliteWalletAccount> = self
             .accounts
@@ -1923,5 +1937,115 @@ mod tests {
             .expect("existing db3 must be refused");
         assert!(err.contains("already exists"));
         assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn sqlite_rejects_mismatched_and_stub_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bind.db3");
+        let db_str = db_path.to_str().unwrap();
+        let settings = Arc::new(ProtocolSettings::testnet());
+        let wallet =
+            SqliteWallet::create(db_str, "Pass1!", Arc::clone(&settings), fast_scrypt()).unwrap();
+
+        let k1 = KeyPair::generate().unwrap();
+        let k2 = KeyPair::generate().unwrap();
+        let k3 = KeyPair::generate().unwrap();
+
+        let sig_k2 = Contract::create_signature_contract(k2.get_public_key_point().unwrap());
+        assert!(
+            wallet
+                .create_account_with_contract(sig_k2, Some(k1.clone()))
+                .is_err()
+        );
+
+        let ms_other = Contract::create_multi_sig_contract(
+            1,
+            &[
+                k2.get_public_key_point().unwrap(),
+                k3.get_public_key_point().unwrap(),
+            ],
+        );
+        assert!(
+            wallet
+                .create_account_with_contract(ms_other, Some(k1.clone()))
+                .is_err()
+        );
+
+        let stub = Contract::create_with_hash(
+            UInt160::from([0x22; 20]),
+            vec![ContractParameterType::Signature],
+        );
+        assert!(
+            wallet
+                .create_account_with_contract(stub.clone(), Some(k1.clone()))
+                .is_err()
+        );
+        assert!(wallet.create_account_with_contract(stub, None).is_err());
+
+        let ms_match = Contract::create_multi_sig_contract(
+            1,
+            &[
+                k1.get_public_key_point().unwrap(),
+                k2.get_public_key_point().unwrap(),
+            ],
+        );
+        assert!(
+            wallet
+                .create_account_with_contract(ms_match, Some(k1.clone()))
+                .is_ok()
+        );
+        let custom = Contract::create(vec![], vec![0x51, 0x40]);
+        assert!(
+            wallet
+                .create_account_with_contract(custom, Some(k1))
+                .is_ok()
+        );
+
+        drop(wallet);
+        let reopened = SqliteWallet::open(db_str, "Pass1!", settings).unwrap();
+        assert_eq!(reopened.account_count(), 2);
+    }
+
+    #[test]
+    fn sqlite_concurrent_export_preserves_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.db3");
+        let dst_path = dir.path().join("dst.db3");
+        let settings = Arc::new(ProtocolSettings::testnet());
+        let wallet = Arc::new(
+            SqliteWallet::create(
+                src_path.to_str().unwrap(),
+                "Pass1!",
+                Arc::clone(&settings),
+                fast_scrypt(),
+            )
+            .unwrap(),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut expected = Vec::new();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let k = KeyPair::generate().unwrap();
+            expected.push(k.get_script_hash());
+            let pk = k.private_key().to_vec();
+            let w = Arc::clone(&wallet);
+            let b = Arc::clone(&barrier);
+            let dst = dst_path.to_str().unwrap().to_string();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _ = w.create_account(&pk).unwrap();
+                w.export(&dst, "Pass2!").unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        wallet.export(dst_path.to_str().unwrap(), "Pass2!").unwrap();
+        let reopened = SqliteWallet::open(dst_path.to_str().unwrap(), "Pass2!", settings).unwrap();
+        assert_eq!(reopened.account_count(), expected.len());
+        for hash in expected {
+            assert!(reopened.contains(&hash));
+        }
     }
 }
