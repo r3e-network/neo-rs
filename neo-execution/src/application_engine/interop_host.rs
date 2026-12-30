@@ -1589,6 +1589,7 @@ impl InteropHost for ApplicationEngine {
                     .retain(|hash| self.native_registry.is_native(hash));
                 self.contract_query_results.clear();
                 self.native_blocked_accounts.clear();
+                self.current_contract_id_cache.set(None);
                 self.stateless_burst.invalidate_policy();
                 if owns_snapshot_overlay && let Some(mut snapshot) = snapshot_cache {
                     self.clear_overlay_read_tracking(Arc::as_ptr(&snapshot) as usize);

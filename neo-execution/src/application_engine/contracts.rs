@@ -216,6 +216,7 @@ impl ApplicationEngine {
         self.contracts.insert(hash, Arc::new(contract));
         self.contracts_dirty = true;
         self.native_fee_cache_dirty = true;
+        self.current_contract_id_cache.set(None);
         self.invalidate_contract_metadata_cache(&hash);
         self.invalidate_contract_query_results();
     }
@@ -226,6 +227,7 @@ impl ApplicationEngine {
         self.contracts.remove(hash);
         self.contracts_dirty = true;
         self.native_fee_cache_dirty = true;
+        self.current_contract_id_cache.set(None);
         self.invalidate_contract_metadata_cache(hash);
         self.invalidate_contract_query_results();
     }

@@ -26,6 +26,15 @@ pub enum ReplaceOutcome {
         /// Copy of the inserted item when `!stack_referenced`, else `Null`.
         item_ref: StackItem,
     },
+    /// Target compound is stack-referenced and the displaced slot holds a
+    /// compound item; caller must release `displaced`'s stack reference BEFORE
+    /// writing `item` into the slot (matches NeoVM v3.11.5 `JumpTable.Compound.cs`).
+    DeferredCompound {
+        /// Existing compound item at `index` (still stored in container).
+        displaced: StackItem,
+        /// New item to store after releasing `displaced`.
+        item: StackItem,
+    },
     /// Index was out of range; returns `item` and current length without mutating.
     OutOfRange {
         /// The uninserted item.
@@ -831,6 +840,17 @@ impl Compound {
         }
         inner.ensure_mutable()?;
         let stack_referenced = inner.stack_references != 0;
+        if stack_referenced
+            && matches!(
+                inner.items[index],
+                StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+            )
+        {
+            return Ok(ReplaceOutcome::DeferredCompound {
+                displaced: inner.items[index].clone(),
+                item,
+            });
+        }
         let item_ref = if !stack_referenced && clone_unreferenced_compound {
             item.clone()
         } else {

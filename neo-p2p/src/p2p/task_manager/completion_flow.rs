@@ -218,9 +218,7 @@ impl TaskManager {
             if hash != HEADER_TASK_HASH {
                 self.record_known_hash(hash);
             }
-            if !allow_empty_block_supply {
-                entry.session.available_tasks.remove(&hash);
-            }
+            entry.session.available_tasks.remove(&hash);
             self.release_inv_task(&hash);
         } else {
             entry.session.available_tasks.remove(&hash);
@@ -230,10 +228,6 @@ impl TaskManager {
         }
         // Otherwise the copies the other sessions still wait for are the only
         // way to get the height: a payload dropped here cancels none of them.
-
-        if hash == HEADER_TASK_HASH {
-            entry.session.available_tasks.remove(&hash);
-        }
 
         // A received block keeps its height tracked until it is persisted.
         // Releasing it on receipt made the block look missing, so it was

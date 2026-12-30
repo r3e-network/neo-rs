@@ -570,15 +570,26 @@ export class LightClient {
    * proofs cannot establish a zero balance and are reported as errors.
    */
   async balance(account, token) {
+    const seq = this.#startSeq;
+    const chain = this.#chain;
+    const ensureCurrent = () => {
+      if (seq !== this.#startSeq) {
+        throw new Error("balance superseded by close or start");
+      }
+    };
     const { index } = await this.tip();
+    ensureCurrent();
     const stateRoot = await this.#validatedStateRoot(index);
+    ensureCurrent();
     const key = await this.#balanceKey(account);
+    ensureCurrent();
     const proof = await this.rpc.proof(stateRoot.roothash, token.scriptHash, key);
+    ensureCurrent();
     if (typeof proof !== "string" || !proof.trim()) {
       throw new NeoWebError("state", "The peer returned no proof for this balance.");
     }
     const { balance } = this.neoWeb.request("balance", {
-      chain: this.#chain,
+      chain,
       stateRoot,
       proof,
       contract: token.id ?? token.scriptHash,

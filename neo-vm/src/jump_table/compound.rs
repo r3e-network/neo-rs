@@ -304,6 +304,21 @@ pub(crate) fn set_item_with_host(
                             .track_compound(&StackItem::Array(array.clone()));
                     }
                 }
+                crate::stack_item::compound::ReplaceOutcome::DeferredCompound {
+                    displaced,
+                    item,
+                } => {
+                    let idx = idx_opt.expect("deferred compound has valid index");
+                    engine
+                        .reference_counter()
+                        .remove_stack_reference(&displaced);
+                    array.set(idx, item)?;
+                    if inserts_compound {
+                        engine
+                            .reference_counter()
+                            .track_compound(&StackItem::Array(array.clone()));
+                    }
+                }
                 crate::stack_item::compound::ReplaceOutcome::OutOfRange { item, len } => {
                     engine.reference_counter().remove_stack_reference(&item);
                     let r4 = engine.reference_count();
@@ -354,6 +369,21 @@ pub(crate) fn set_item_with_host(
                             .track_compound(&StackItem::Struct(structure.clone()));
                     }
                 }
+                crate::stack_item::compound::ReplaceOutcome::DeferredCompound {
+                    displaced,
+                    item,
+                } => {
+                    let idx = idx_opt.expect("deferred compound has valid index");
+                    engine
+                        .reference_counter()
+                        .remove_stack_reference(&displaced);
+                    structure.set(idx, item)?;
+                    if inserts_compound {
+                        engine
+                            .reference_counter()
+                            .track_compound(&StackItem::Struct(structure.clone()));
+                    }
+                }
                 crate::stack_item::compound::ReplaceOutcome::OutOfRange { item, len } => {
                     engine.reference_counter().remove_stack_reference(&item);
                     let r4 = engine.reference_count();
@@ -376,17 +406,33 @@ pub(crate) fn set_item_with_host(
                 item,
                 StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
             );
-            let (stack_referenced, replaced, item_ref) =
-                map.set_with_ref_status(key, item, inserts_compound)?;
-            if stack_referenced {
-                let reference_counter = engine.reference_counter();
-                match replaced {
-                    Some(prev) => reference_counter.remove_stack_reference(&prev),
-                    // Map keys are always primitives, so adding one stack reference is a pure count increment.
-                    None => reference_counter.add_stack_reference(&StackItem::Null, 1),
+            match map.set_with_ref_status(key, item, inserts_compound)? {
+                crate::stack_item::map::MapSetOutcome::Updated {
+                    stack_referenced,
+                    replaced,
+                    item_ref,
+                } => {
+                    if stack_referenced {
+                        let reference_counter = engine.reference_counter();
+                        match replaced {
+                            Some(prev) => reference_counter.remove_stack_reference(&prev),
+                            // Map keys are always primitives, so adding one stack reference is a pure count increment.
+                            None => reference_counter.add_stack_reference(&StackItem::Null, 1),
+                        }
+                    } else {
+                        engine.reference_counter().remove_stack_reference(&item_ref);
+                    }
                 }
-            } else {
-                engine.reference_counter().remove_stack_reference(&item_ref);
+                crate::stack_item::map::MapSetOutcome::DeferredCompound {
+                    key,
+                    value,
+                    displaced,
+                } => {
+                    engine
+                        .reference_counter()
+                        .remove_stack_reference(&displaced);
+                    map.set(key, value)?;
+                }
             }
             if inserts_compound {
                 engine
@@ -694,5 +740,95 @@ mod tests {
                 .unwrap();
             assert_eq!(post_engine.execute(), VmState::HALT);
         }
+    }
+
+    #[test]
+    fn cyclic_setitem_matches_v3115_refcount() {
+        // Array: A=[A]; A[0]=9 -> RC=1, RefDelta=3
+        let mut arr_script = ScriptBuilder::new();
+        arr_script
+            .emit_push_int(1)
+            .emit_opcode(OpCode::NEWARRAY)
+            .emit_opcode(OpCode::DUP)
+            .emit_push_int(0)
+            .emit_opcode(OpCode::OVER)
+            .emit_opcode(OpCode::SETITEM)
+            .emit_push_int(0)
+            .emit_push_int(9)
+            .emit_opcode(OpCode::SETITEM)
+            .emit_opcode(OpCode::RET);
+        let mut eng = ExecutionEngine::new(None);
+        eng.load_script(Script::new_relaxed(arr_script.to_array()), -1, 0)
+            .unwrap();
+        assert_eq!(eng.execute(), VmState::HALT);
+        assert_eq!(eng.reference_count(), 1);
+
+        // Map: M={0:M}; M[0]=9 -> RC=1, RefDelta=4
+        let mut map_script = ScriptBuilder::new();
+        map_script
+            .emit_opcode(OpCode::NEWMAP)
+            .emit_opcode(OpCode::DUP)
+            .emit_push_int(0)
+            .emit_opcode(OpCode::OVER)
+            .emit_opcode(OpCode::SETITEM)
+            .emit_push_int(0)
+            .emit_push_int(9)
+            .emit_opcode(OpCode::SETITEM)
+            .emit_opcode(OpCode::RET);
+        let mut eng = ExecutionEngine::new(None);
+        eng.load_script(Script::new_relaxed(map_script.to_array()), -1, 0)
+            .unwrap();
+        assert_eq!(eng.execute(), VmState::HALT);
+        assert_eq!(eng.reference_count(), 1);
+
+        // Indirect Struct cycle: A=[S'], S'=[A] where S' is a clone of S=[A]; S'[0]=9 -> RC=1
+        let mut st_script = ScriptBuilder::new();
+        st_script
+            .emit_push_int(1)
+            .emit_opcode(OpCode::NEWARRAY) // [A]
+            .emit_push_int(1)
+            .emit_opcode(OpCode::NEWSTRUCT) // [A, S]
+            .emit_opcode(OpCode::DUP) // [A, S, S]
+            .emit_push_int(0) // [A, S, S, 0]
+            .emit_push_int(3)
+            .emit_opcode(OpCode::PICK) // [A, S, S, 0, A]
+            .emit_opcode(OpCode::SETITEM) // [A, S]  (S=[A])
+            .emit_opcode(OpCode::OVER) // [A, S, A]
+            .emit_push_int(0) // [A, S, A, 0]
+            .emit_push_int(2)
+            .emit_opcode(OpCode::PICK) // [A, S, A, 0, S]
+            .emit_opcode(OpCode::SETITEM) // [A, S]  (A=[S'], S'=[A])
+            .emit_opcode(OpCode::DROP) // [A]
+            .emit_push_int(0)
+            .emit_opcode(OpCode::PICKITEM) // [S']
+            .emit_push_int(0)
+            .emit_push_int(9)
+            .emit_opcode(OpCode::SETITEM)
+            .emit_opcode(OpCode::RET);
+        let mut eng = ExecutionEngine::new(None);
+        eng.load_script(Script::new_relaxed(st_script.to_array()), -1, 0)
+            .unwrap();
+        assert_eq!(eng.execute(), VmState::HALT);
+        assert_eq!(eng.reference_count(), 1);
+
+        // Repeated cyclic Array overwrite with 1000-element arrays must exceed MaxStackSize (2048).
+        let mut fault_script = ScriptBuilder::new();
+        fault_script.emit_push_int(1).emit_opcode(OpCode::NEWARRAY);
+        for _ in 0..3 {
+            fault_script
+                .emit_opcode(OpCode::DUP)
+                .emit_push_int(0)
+                .emit_opcode(OpCode::OVER)
+                .emit_opcode(OpCode::SETITEM)
+                .emit_push_int(0)
+                .emit_push_int(1000)
+                .emit_opcode(OpCode::NEWARRAY)
+                .emit_opcode(OpCode::SETITEM);
+        }
+        fault_script.emit_opcode(OpCode::RET);
+        let mut eng = ExecutionEngine::new(None);
+        eng.load_script(Script::new_relaxed(fault_script.to_array()), -1, 0)
+            .unwrap();
+        assert_eq!(eng.execute(), VmState::FAULT);
     }
 }

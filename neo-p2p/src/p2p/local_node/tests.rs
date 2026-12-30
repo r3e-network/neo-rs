@@ -516,4 +516,68 @@ mod tests {
 
         assert_eq!(node.outbound_peers(), vec![outbound_addr]);
     }
+
+    #[test]
+    fn unregister_old_session_keeps_replacement_peer() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let network = settings.network;
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let addr: SocketAddr = "203.0.113.55:20333".parse().unwrap();
+
+        let (tx1, _rx1) = mpsc::channel(8);
+        let (rtx1, _rrx1) = mpsc::channel(8);
+        let id1 = crate::p2p::allocate_peer_id();
+        let peer1 = PeerRef::new(id1, tx1, rtx1);
+        let snap1 = RemoteNodeSnapshot {
+            remote_address: addr,
+            remote_port: 20333,
+            listen_tcp_port: 20333,
+            last_block_index: 5000,
+            version: 0,
+            services: 1,
+            timestamp: 100,
+        };
+        let v = VersionPayload::create(network, 0, "/neo:3.11.6".to_string(), vec![]);
+        node.register_remote_node(peer1, snap1, v.clone());
+        node.add_peer(addr, Some(20333), 0, 1, 5000);
+
+        let (tx2, _rx2) = mpsc::channel(8);
+        let (rtx2, _rrx2) = mpsc::channel(8);
+        let id2 = crate::p2p::allocate_peer_id();
+        let peer2 = PeerRef::new(id2, tx2, rtx2);
+        let snap2 = RemoteNodeSnapshot {
+            remote_address: addr,
+            remote_port: 20333,
+            listen_tcp_port: 20333,
+            last_block_index: 10,
+            version: 0,
+            services: 1,
+            timestamp: 200,
+        };
+        node.register_remote_node(peer2, snap2, v);
+        node.add_peer(addr, Some(20333), 0, 1, 10);
+
+        let _ = node.unregister_remote_node(id1);
+        assert_eq!(node.connected_peers_count(), 1);
+        let nodes = node.remote_nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].last_block_index, 10);
+        assert!(nodes[0].timestamp >= 200);
+    }
+
+    #[test]
+    fn remote_node_snapshot_touch_is_monotonic() {
+        let mut snap = RemoteNodeSnapshot {
+            remote_address: "127.0.0.1:20333".parse().unwrap(),
+            remote_port: 20333,
+            listen_tcp_port: 20333,
+            last_block_index: 20,
+            version: 0,
+            services: 1,
+            timestamp: 500,
+        };
+        snap.touch(10, 100);
+        assert_eq!(snap.last_block_index, 20);
+        assert_eq!(snap.timestamp, 500);
+    }
 }

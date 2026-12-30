@@ -181,15 +181,26 @@ pub(super) fn vm_pop_bytes(engine: &mut ExecutionEngine) -> Result<Vec<u8>, Stri
     }
     item.as_bytes().map_err(|e| e.to_string())
 }
+pub(super) fn vm_pop_array_with_kind_and_id(
+    engine: &mut ExecutionEngine,
+) -> Result<(Vec<StackItem>, bool, (usize, neo_vm::StackItemType)), String> {
+    let item = vm_pop(engine)?;
+    match item {
+        StackItem::Array(array) => {
+            let id = (array.id(), neo_vm::StackItemType::Array);
+            Ok((array.into_items(), false, id))
+        }
+        StackItem::Struct(struct_item) => {
+            let id = (struct_item.id(), neo_vm::StackItemType::Struct);
+            Ok((struct_item.into_items(), true, id))
+        }
+        _ => Err("Expected array".to_string()),
+    }
+}
 pub(super) fn vm_pop_array_with_kind(
     engine: &mut ExecutionEngine,
 ) -> Result<(Vec<StackItem>, bool), String> {
-    let item = vm_pop(engine)?;
-    match item {
-        StackItem::Array(array) => Ok((array.into_items(), false)),
-        StackItem::Struct(struct_item) => Ok((struct_item.into_items(), true)),
-        _ => Err("Expected array".to_string()),
-    }
+    vm_pop_array_with_kind_and_id(engine).map(|(items, is_struct, _)| (items, is_struct))
 }
 pub(super) fn vm_pop_array(engine: &mut ExecutionEngine) -> Result<Vec<StackItem>, String> {
     vm_pop_array_with_kind(engine).map(|(items, _)| items)
@@ -227,9 +238,18 @@ impl ApplicationEngine {
     }
     /// Ensures the notification payload size and structure stay within protocol limits.
     pub fn ensure_notification_size(&self, state: &[StackItem]) -> Result<(), String> {
+        self.ensure_notification_size_with_root(state, None)
+    }
+    /// Ensures notification size and cycle limits while tracking the root compound identity.
+    pub fn ensure_notification_size_with_root(
+        &self,
+        state: &[StackItem],
+        root_identity: Option<(usize, neo_vm::StackItemType)>,
+    ) -> Result<(), String> {
         let limits = self.execution_limits();
-        BinarySerializer::check_array_serialized_size(
+        BinarySerializer::check_array_serialized_size_with_root(
             state,
+            root_identity,
             MAX_NOTIFICATION_SIZE,
             limits.max_stack_size as usize,
         )
@@ -804,5 +824,59 @@ mod tests {
         };
         assert!(state.is_read_only());
         assert_eq!(state.len(), 1);
+    }
+
+    #[test]
+    fn cyclic_root_notify_reports_unsupported() {
+        let engine = ApplicationEngine::new(
+            TriggerType::Application,
+            None,
+            Arc::new(neo_storage::persistence::PersistenceDataCache::new(false)),
+            None,
+            ProtocolSettings::default(),
+            10_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .expect("engine");
+        let arr =
+            neo_vm::stack_item::Array::new(vec![StackItem::from_byte_string(vec![0xAA; 508])]);
+        arr.push(StackItem::Array(arr.clone())).unwrap();
+        let items = vec![
+            StackItem::from_byte_string(vec![0xAA; 508]),
+            StackItem::Array(arr.clone()),
+        ];
+        let err = engine
+            .ensure_notification_size_with_root(
+                &items,
+                Some((arr.id(), neo_vm::StackItemType::Array)),
+            )
+            .unwrap_err();
+        assert_eq!(err, "Specified method is not supported.");
+    }
+
+    #[test]
+    fn contract_id_cache_cleared_on_reset_and_cache_update() {
+        let block = Arc::new(neo_protocol::payloads::Block::new());
+        let mut engine = ApplicationEngine::new(
+            TriggerType::OnPersist,
+            None,
+            Arc::new(neo_storage::persistence::PersistenceDataCache::new(false)),
+            Some(neo_protocol::payloads::Block::new()),
+            ProtocolSettings::default(),
+            10_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .expect("engine");
+        let hash = UInt160::from([0x42; 20]);
+        engine.current_contract_id_cache.set(Some((hash, 7)));
+        engine.remove_contract_cache(&hash);
+        assert_eq!(engine.current_contract_id_cache.get(), None);
+
+        engine.current_contract_id_cache.set(Some((hash, 9)));
+        let snapshot = Arc::new(neo_storage::persistence::PersistenceDataCache::new(false));
+        assert!(engine.try_reset_for_next_on_persist(snapshot, block));
+        assert_eq!(engine.current_contract_id_cache.get(), None);
     }
 }

@@ -2741,3 +2741,26 @@ fn concurrent_merge_vacant_delete_keeps_tombstone_visible() {
     done.store(true, Ordering::Relaxed);
     reader.join().unwrap();
 }
+
+#[test]
+fn stage_array_notifies_observer_on_mid_batch_error() {
+    struct LogObserver(parking_lot::Mutex<Vec<StorageKey>>);
+    impl StorageAccessObserver for LogObserver {
+        fn on_read(&self, _key: &StorageKey, _present: bool) {}
+        fn on_write(&self, key: &StorageKey) {
+            self.0.lock().push(key.clone());
+        }
+        fn on_find(&self, _prefix: Option<&StorageKey>, _returned_keys: &[StorageKey]) {}
+    }
+
+    let cache = PersistenceDataCache::new(false);
+    let observer = Arc::new(LogObserver(parking_lot::Mutex::new(Vec::new())));
+    cache.set_access_observer(Some(observer.clone()));
+    let k = StorageKey::new(7, b"dup".to_vec());
+    let err = cache.try_stage_array_with_hints([
+        (k.clone(), item(b"1"), false),
+        (k.clone(), item(b"2"), false),
+    ]);
+    assert!(err.is_err());
+    assert_eq!(*observer.0.lock(), vec![k]);
+}

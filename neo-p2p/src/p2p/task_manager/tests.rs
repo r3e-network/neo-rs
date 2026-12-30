@@ -298,3 +298,60 @@ pub(super) fn stalled_run_sources(
     });
     (peer_ids[0], peer_ids[1], receivers)
 }
+
+#[test]
+fn pipeline_full_clamps_scan_to_peer_height() {
+    let mut manager = TaskManager::new();
+    manager.system = Some(TestContext::shared());
+    manager.last_seen_persisted_index = 1000;
+    let (peer, mut rx, _relay_rx) = make_peer("lagging");
+    let peer_id = insert_session(&mut manager, &peer);
+    manager.with_session_mut(peer_id, |entry, this| {
+        entry.session.last_block_index = 1005;
+        // Fill peer's index_tasks up to BLOCK_INDEX_PEER_PIPELINE so pipeline_full is true.
+        for h in 900..900 + BLOCK_INDEX_PEER_PIPELINE {
+            entry.session.register_index_task(h);
+        }
+        this.request_tasks_entry(entry);
+    });
+    let mut saw_req = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if let crate::p2p::RemoteNodeCommand::Send(msg) = cmd
+            && let crate::p2p::ProtocolMessage::GetBlockByIndex(req) = msg.payload
+        {
+            saw_req = true;
+            let end = req.index_start.saturating_add(req.count.max(0) as u32) - 1;
+            assert!(
+                end <= 1005,
+                "requested past peer last_block_index: start={}, count={}",
+                req.index_start,
+                req.count
+            );
+        }
+    }
+    assert!(saw_req, "expected frontier GetBlockByIndex request");
+}
+
+#[test]
+fn complete_inventory_clears_completing_session_available_tasks() {
+    let mut manager = TaskManager::new();
+    manager.system = Some(TestContext::shared());
+    let (peer, _rx, _relay_rx) = make_peer("deliverer");
+    let peer_id = insert_session(&mut manager, &peer);
+    let block = block_with_index_and_nonce(1, 7);
+    let hash = block_hash(&block);
+    manager.with_session_mut(peer_id, |entry, _| {
+        entry.session.available_tasks.insert(hash);
+        entry.session.register_index_task(1);
+    });
+    assert!(manager.increment_index_task(1));
+    manager.complete_inventory(&peer, hash, Some(Arc::new(block)), Some(1));
+    let remaining = manager
+        .sessions
+        .get(&peer_id)
+        .unwrap()
+        .session
+        .available_tasks
+        .contains(&hash);
+    assert!(!remaining);
+}

@@ -1006,3 +1006,45 @@ fn nep6_round_trip_preserves_deployed_and_parameter_names() {
     assert!(contract3.deployed);
     assert_eq!(contract3.parameters[0].name, "ownerSig");
 }
+
+#[test]
+fn lock_during_unlock_leaves_wallet_locked() {
+    let scrypt = ScryptParameters { n: 256, r: 8, p: 1 };
+    let key = KeyPair::generate().unwrap();
+    let cfg = settings();
+    let nep2 = key
+        .to_nep2_with_params("pw", cfg.address_version, &scrypt)
+        .unwrap();
+    let script = Helper::signature_redeem_script(&key.compressed_public_key());
+    let json = serde_json::json!({
+        "name": "race",
+        "version": "1.0",
+        "scrypt": { "n": scrypt.n, "r": scrypt.r, "p": scrypt.p },
+        "accounts": [{
+            "address": Helper::to_address(&key.get_script_hash(), cfg.address_version),
+            "label": null,
+            "isDefault": true,
+            "lock": false,
+            "key": nep2,
+            "contract": {
+                "script": Base64::encode(&script),
+                "parameters": [{ "name": "sig", "type": "Signature" }],
+                "deployed": false
+            }
+        }]
+    })
+    .to_string();
+    let wallet = Arc::new(Nep6Wallet::from_json(&json, cfg).unwrap());
+    let w1 = Arc::clone(&wallet);
+    let t1 = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let _ = w1.unlock("pw");
+        }
+    });
+    for _ in 0..8 {
+        wallet.lock();
+        assert!(!wallet.unlock_state.is_unlocked());
+        assert!(wallet.stored_password().is_none());
+    }
+    t1.join().unwrap();
+}

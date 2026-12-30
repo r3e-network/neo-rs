@@ -222,6 +222,7 @@ impl ApplicationEngine {
         self.suppress_unobserved_notifications = false;
         self.contract_query_results.clear();
         self.native_blocked_accounts.clear();
+        self.current_contract_id_cache.set(None);
         self.stateless_burst.reset_all();
         self.native_fee_cache_dirty = false;
         self.parsed_contract_scripts.clear();

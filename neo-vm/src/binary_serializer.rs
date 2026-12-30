@@ -1029,6 +1029,18 @@ impl BinarySerializer {
         max_size: usize,
         max_items: usize,
     ) -> Result<(), String> {
+        Self::check_array_serialized_size_with_root(items, None, max_size, max_items)
+    }
+
+    /// Same as [`Self::check_array_serialized_size`], optionally seeding the
+    /// cycle-detection set with the outer compound's identity so self-cyclic
+    /// root arrays fail with a circular-reference error before exceeding size.
+    pub fn check_array_serialized_size_with_root(
+        items: &[StackItem],
+        root_identity: Option<(usize, StackItemType)>,
+        max_size: usize,
+        max_items: usize,
+    ) -> Result<(), String> {
         if max_items == 0 {
             return Err("Too many items".to_string());
         }
@@ -1111,6 +1123,10 @@ impl BinarySerializer {
                 inserted
             }
         };
+
+        if let Some(root_id) = root_identity {
+            mark_seen(root_id);
+        }
 
         let mut stack: Vec<StackItem> = Vec::with_capacity(items.len());
         for elem in items.iter().rev() {

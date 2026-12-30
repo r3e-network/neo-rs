@@ -148,7 +148,7 @@ impl HotKeyCache {
         Self {
             shards: shards.into_boxed_slice(),
             generation: AtomicU64::new(0),
-            populated_generation: AtomicU64::new(u64::MAX),
+            populated_generation: AtomicU64::new(0),
             capacity: shard_capacity * shard_count,
             shard_capacity,
         }
@@ -222,7 +222,7 @@ impl HotKeyCache {
     /// `f` must not re-enter this cache.
     pub fn with_value_bytes<R>(&self, key: &StorageKey, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let target_gen = self.generation.load(Ordering::Acquire);
-        if self.populated_generation.load(Ordering::Acquire) != target_gen {
+        if self.populated_generation.load(Ordering::Acquire) < target_gen.saturating_add(1) {
             return None;
         }
         let shard = &self.shards[self.shard_index(key)];
@@ -281,15 +281,20 @@ impl HotKeyCache {
             guard.lru.clear();
             guard.generation = expected_gen;
         }
+        // Monotonically publish that `expected_gen` may contain entries BEFORE
+        // mutating `guard.lru` or publishing `shard.len`/`shard.generation`,
+        // so concurrent `invalidate()` can never skip this shard early and a
+        // lagging writer can never rewind `populated_generation`.
+        self.populated_generation
+            .fetch_max(expected_gen.saturating_add(1), Ordering::AcqRel);
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
         let prev_len = guard.lru.len();
         let displaced = guard.lru.push(key, item);
         let new_len = guard.lru.len();
         shard.len.store(new_len, Ordering::Release);
         shard.generation.store(expected_gen, Ordering::Release);
-        if self.populated_generation.load(Ordering::Relaxed) != expected_gen {
-            self.populated_generation
-                .store(expected_gen, Ordering::Release);
-        }
         drop(guard);
         if displaced.is_some() && new_len == prev_len {
             shard.evictions.fetch_add(1, Ordering::Relaxed);
@@ -300,7 +305,7 @@ impl HotKeyCache {
     /// Drops a key because the current execution wrote it.
     pub fn invalidate(&self, key: &StorageKey) {
         let target_gen = self.generation.load(Ordering::Acquire);
-        if self.populated_generation.load(Ordering::Acquire) != target_gen {
+        if self.populated_generation.load(Ordering::Acquire) < target_gen.saturating_add(1) {
             return;
         }
         let shard = &self.shards[self.shard_index(key)];
@@ -322,7 +327,6 @@ impl HotKeyCache {
 
     /// Drops every retained entry.
     pub fn clear(&self) {
-        self.populated_generation.store(u64::MAX, Ordering::Release);
         for shard in &self.shards {
             let mut guard = shard.state.write();
             guard.lru.clear();
@@ -497,6 +501,25 @@ mod tests {
 
         assert!(cache.is_empty());
         assert_eq!(cache.stats_snapshot().retained_entries, 0);
+    }
+
+    #[test]
+    fn stale_generation_cannot_disable_invalidate() {
+        let cache = HotKeyCache::new(16, 4);
+        cache.ensure_generation(1);
+        cache.ensure_generation(2);
+        assert!(cache.insert_for_generation(2, key(7), item(0xAA)));
+        assert!(!cache.insert_for_generation(1, key(8), item(0xBB)));
+        assert!(cache.with_value_bytes(&key(7), |b| b == [0xAA]).unwrap());
+        cache.invalidate(&key(7));
+        assert!(cache.get(&key(7)).is_none());
+
+        // Clear + re-insert in same generation must stay invalidatable.
+        assert!(cache.insert_for_generation(2, key(9), item(0xCC)));
+        cache.clear();
+        assert!(cache.insert_for_generation(2, key(9), item(0xDD)));
+        cache.invalidate(&key(9));
+        assert!(cache.get(&key(9)).is_none());
     }
 
     #[test]

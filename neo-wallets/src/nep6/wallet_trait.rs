@@ -331,10 +331,14 @@ impl Wallet for Nep6Wallet {
 
     fn lock(&self) {
         // Revoke secret access first so concurrent account unlocks observe the
-        // locked state before acquiring `self.accounts.write()`.
+        // locked state before acquiring `self.accounts.write()`, then re-clear
+        // under the write lock in case an in-flight `unlock()` or
+        // `change_password()` finished between the two points.
         self.unlock_state.set_unlocked(false);
         self.password.write().0 = None;
         let mut accounts = self.accounts.write();
+        self.unlock_state.set_unlocked(false);
+        self.password.write().0 = None;
         for account in accounts.values_mut() {
             account.inner.lock();
         }

@@ -208,13 +208,16 @@ impl LocalNode {
     /// Updates the last known block height for the specified peer.
     pub fn update_peer_height(&self, remote_address: &SocketAddr, last_block_index: u32) {
         let timestamp = unix_secs();
-        if let Some(peer_id) = self.remote_peer_ids.read().get(remote_address).copied()
+        let peer_id = self.remote_peer_ids.read().get(remote_address).copied();
+        if let Some(peer_id) = peer_id
             && let Some(entry) = self.read_remote_nodes().get(&peer_id)
         {
             entry
                 .last_block_index
                 .fetch_max(last_block_index, Ordering::Relaxed);
-            entry.last_activity_secs.store(timestamp, Ordering::Relaxed);
+            entry
+                .last_activity_secs
+                .fetch_max(timestamp, Ordering::Relaxed);
             return;
         }
         if let Some(snapshot) = self.write_peers().get_mut(remote_address) {
@@ -259,30 +262,22 @@ impl LocalNode {
 
     /// Returns detailed snapshots of connected peers, mirroring the data exposed by C# RemoteNode.
     pub fn remote_nodes(&self) -> Vec<RemoteNodeSnapshot> {
-        let live: HashMap<SocketAddr, (u32, u64)> = self
-            .remote_nodes
-            .read()
-            .values()
-            .map(|entry| {
-                (
-                    entry.snapshot.remote_address,
-                    (
-                        entry.last_block_index.load(Ordering::Relaxed),
-                        entry.last_activity_secs.load(Ordering::Relaxed),
-                    ),
-                )
-            })
-            .collect();
-        self.read_peers()
-            .values()
-            .cloned()
-            .map(|mut snapshot| {
-                if let Some(&(height, ts)) = live.get(&snapshot.remote_address) {
-                    snapshot.touch(height, ts);
-                }
-                snapshot
-            })
-            .collect()
+        let mut live_addrs = HashSet::new();
+        let mut snapshots: Vec<RemoteNodeSnapshot> = {
+            let nodes = self.remote_nodes.read();
+            let mut out = Vec::with_capacity(nodes.len());
+            for entry in nodes.values() {
+                live_addrs.insert(entry.snapshot.remote_address);
+                out.push(entry.live_snapshot());
+            }
+            out
+        };
+        for snapshot in self.read_peers().values() {
+            if !live_addrs.contains(&snapshot.remote_address) {
+                snapshots.push(snapshot.clone());
+            }
+        }
+        snapshots
     }
 
     pub(super) fn remote_entries(&self) -> Vec<Arc<RemoteActorEntry>> {
@@ -674,14 +669,20 @@ impl LocalNode {
         };
 
         if let Some(entry) = entry {
-            {
+            let addr = entry.snapshot.remote_address;
+            let owned_addr = {
                 let mut peer_ids = self.remote_peer_ids.write();
-                if peer_ids.get(&entry.snapshot.remote_address) == Some(&peer_id) {
-                    peer_ids.remove(&entry.snapshot.remote_address);
+                if peer_ids.get(&addr) == Some(&peer_id) {
+                    peer_ids.remove(&addr);
+                    true
+                } else {
+                    false
                 }
+            };
+            if owned_addr {
+                self.remove_peer(&addr);
+                self.clear_pending(&addr);
             }
-            self.remove_peer(&entry.snapshot.remote_address);
-            self.clear_pending(&entry.snapshot.remote_address);
             Some(entry.live_snapshot())
         } else {
             None

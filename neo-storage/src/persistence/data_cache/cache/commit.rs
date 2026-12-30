@@ -742,6 +742,7 @@ impl PersistenceDataCache {
         } else {
             Vec::new()
         };
+        let mut batch_err = None;
         {
             let mut state = self.shared.inner.write();
             state.dictionary.reserve(N);
@@ -753,7 +754,10 @@ impl PersistenceDataCache {
                 } else {
                     Self::apply_add_in_state(&mut state, key, item)
                 };
-                result?;
+                if let Err(err) = result {
+                    batch_err = Some(err);
+                    break;
+                }
                 if let Some(k) = notify_key {
                     written_keys.push(k);
                 }
@@ -767,6 +771,9 @@ impl PersistenceDataCache {
             for key in &written_keys {
                 obs.on_write(key);
             }
+        }
+        if let Some(err) = batch_err {
+            return Err(err);
         }
         Ok(())
     }

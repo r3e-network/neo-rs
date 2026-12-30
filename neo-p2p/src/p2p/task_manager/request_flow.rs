@@ -233,7 +233,7 @@ impl TaskManager {
             let pipeline_full = pipeline_remaining < BLOCK_INDEX_MIN_REQUEST_RUN
                 || !pressure.allows_speculative_prefetch();
             let scan_height = if pipeline_full {
-                span_end.saturating_sub(1)
+                span_end.saturating_sub(1).min(session.last_block_index)
             } else {
                 session.last_block_index
             };

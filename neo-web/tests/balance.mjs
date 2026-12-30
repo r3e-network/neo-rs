@@ -840,3 +840,65 @@ test("page disables sign during send and resets stale sync state on superseded s
   assert.equal(elements.follow.checked, false);
   assert.equal(elements.transaction.textContent, "");
 });
+
+test("balance rejects when close or start interleaves with pending proof", async () => {
+  let resolveProof;
+  let chainSeq = 0;
+  const usedChains = [];
+  const client = new LightClient({
+    request(method, payload) {
+      if (method === "chain_open") return { chain: chainSeq++, index: 5, hash: "0xabc" };
+      if (method === "chain_close") return {};
+      if (method === "chain_tip") return { index: 5 };
+      if (method === "script_hash") return { scriptHash: account };
+      if (method === "balance") {
+        usedChains.push(payload.chain);
+        return { balance: "42" };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  }, {
+    async blockCount() { return 6; },
+    async header() { return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash() { return "0xabc"; },
+    async stateRoot() { return { index: 5, witnesses: [{}], roothash: "root" }; },
+    proof() { return new Promise((resolve) => { resolveProof = resolve; }); },
+  });
+  await client.start(5);
+  const pending = client.balance(account, NATIVE_TOKENS.NEO);
+  await new Promise((r) => setImmediate(r));
+  client.close();
+  resolveProof("AQ==");
+  await assert.rejects(pending, /superseded/);
+  assert.deepEqual(usedChains, []);
+
+  // Restart path: slot 0 reused must not verify old proof against new chain.
+  const reused = new LightClient({
+    request(method, payload) {
+      if (method === "chain_open") return { chain: 0, index: 5, hash: "0xabc" };
+      if (method === "chain_close") return {};
+      if (method === "chain_tip") return { index: 5 };
+      if (method === "script_hash") return { scriptHash: account };
+      if (method === "balance") {
+        usedChains.push(payload.chain);
+        return { balance: "99" };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  }, {
+    async blockCount() { return 6; },
+    async header() { return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash() { return "0xabc"; },
+    async stateRoot() { return { index: 5, witnesses: [{}], roothash: "root" }; },
+    proof() { return new Promise((resolve) => { resolveProof = resolve; }); },
+  });
+  await reused.start(5);
+  const stale = reused.balance(account, NATIVE_TOKENS.NEO);
+  await new Promise((r) => setImmediate(r));
+  await reused.start(5);
+  resolveProof("AQ==");
+  await assert.rejects(stale, /superseded/);
+  assert.deepEqual(usedChains, []);
+});

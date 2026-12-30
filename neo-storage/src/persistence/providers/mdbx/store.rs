@@ -2667,11 +2667,7 @@ pub(crate) fn multi_get_logical_sorted(
                     Ok(val) => out[orig_idx] = Some(val),
                     Err(StorageError::KeyNotFound { .. }) => {}
                     Err(err) => {
-                        tracing::error!(
-                            target: "neo::storage",
-                            error = %err,
-                            "MDBX sorted multi-get decode failed"
-                        );
+                        panic!("fatal MDBX tagged value corruption during sorted multi-get: {err}");
                     }
                 }
             }

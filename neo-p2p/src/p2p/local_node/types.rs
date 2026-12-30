@@ -24,10 +24,10 @@ pub struct RemoteNodeSnapshot {
 }
 
 impl RemoteNodeSnapshot {
-    /// Updates the last block height monotonically and refreshes the timestamp.
+    /// Updates the last block height and timestamp monotonically.
     pub(super) fn touch(&mut self, last_block_index: u32, timestamp: u64) {
         self.last_block_index = self.last_block_index.max(last_block_index);
-        self.timestamp = timestamp;
+        self.timestamp = self.timestamp.max(timestamp);
     }
 }
 

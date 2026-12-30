@@ -300,7 +300,7 @@ impl GlobalNodeCache {
             }
             return;
         }
-        collected.sort_unstable_by_key(|(shard_idx, _, _)| *shard_idx);
+        collected.sort_by_key(|(shard_idx, _, _)| *shard_idx);
         let mut iter = collected.into_iter().peekable();
         while let Some(&(shard_idx, _, _)) = iter.peek() {
             let shard = &self.shards[shard_idx];
@@ -449,4 +449,26 @@ pub fn get_cache_stats() -> (u64, u64, f32) {
 /// Returns current cache entry count  
 pub fn get_cache_count() -> usize {
     GLOBAL_NODE_CACHE.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_batch_preserves_last_write_for_duplicates() {
+        let cache = GlobalNodeCache::with_capacity(std::num::NonZeroUsize::new(64).unwrap());
+        let dup_hash = UInt256::from([0xAA; 32]);
+        let old_node = Arc::new(Node::new_leaf(b"old".to_vec()));
+        let new_node = Arc::new(Node::new_leaf(b"new".to_vec()));
+        let mut items = Vec::with_capacity(40);
+        items.push((dup_hash, Arc::clone(&old_node)));
+        for i in 1..38u8 {
+            items.push((UInt256::from([i; 32]), Arc::new(Node::new_leaf(vec![i]))));
+        }
+        items.push((dup_hash, Arc::clone(&new_node)));
+        cache.put_batch(items);
+        let got = cache.get(&dup_hash).expect("dup hash present");
+        assert!(Arc::ptr_eq(&got, &new_node));
+    }
 }

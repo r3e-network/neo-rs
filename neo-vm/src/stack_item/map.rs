@@ -165,6 +165,30 @@ impl Drop for MapInner {
     }
 }
 
+/// Outcome of a single-lock `set_with_ref_status` mutation.
+#[derive(Debug)]
+pub enum MapSetOutcome {
+    /// Entry was inserted or replaced under the lock.
+    Updated {
+        /// Whether the map is currently stack-referenced.
+        stack_referenced: bool,
+        /// The displaced value, if any.
+        replaced: Option<StackItem>,
+        /// Copy of the inserted value when `!stack_referenced`, else `Null`.
+        item_ref: StackItem,
+    },
+    /// Map is stack-referenced and the existing entry holds a compound item;
+    /// caller must release `displaced`'s stack reference BEFORE mutating.
+    DeferredCompound {
+        /// Entry key.
+        key: StackItem,
+        /// New entry value.
+        value: StackItem,
+        /// Existing compound value (still stored in the map).
+        displaced: StackItem,
+    },
+}
+
 impl Map {
     /// Creates a new map with the specified items.
     ///
@@ -297,34 +321,57 @@ impl Map {
 
     /// Sets the value for the specified key.
     pub fn set(&self, key: StackItem, value: StackItem) -> VmResult<()> {
-        let _ = self.set_with_ref_status(key, value, false)?;
+        let displaced = {
+            let mut inner = self.inner.lock();
+            Self::ensure_mutable(&inner)?;
+            self.validate_key(&key)?;
+            inner.insert_entry(key, value)
+        };
+        drop(displaced);
         Ok(())
     }
 
-    /// Sets `key -> value` under one lock and one lookup, returning
-    /// `(stack_referenced, replaced_value, unreferenced_value_ref)`.
+    /// Sets `key -> value` under one lock and one lookup, deferring mutation
+    /// when a stack-referenced map would displace a compound value.
     #[inline]
     pub fn set_with_ref_status(
         &self,
         key: StackItem,
         value: StackItem,
         clone_unreferenced_compound: bool,
-    ) -> VmResult<(bool, Option<StackItem>, StackItem)> {
+    ) -> VmResult<MapSetOutcome> {
         // A replaced value is dropped after the lock is released.
-        let (stack_referenced, replaced, item_ref) = {
+        let outcome = {
             let mut inner = self.inner.lock();
             Self::ensure_mutable(&inner)?;
             self.validate_key(&key)?;
             let stack_referenced = inner.stack_references != 0;
+            if stack_referenced
+                && let Some(existing) = inner.lookup_value(&key)
+                && matches!(
+                    existing,
+                    StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                )
+            {
+                return Ok(MapSetOutcome::DeferredCompound {
+                    key,
+                    value,
+                    displaced: existing.clone(),
+                });
+            }
             let item_ref = if !stack_referenced && clone_unreferenced_compound {
                 value.clone()
             } else {
                 StackItem::Null
             };
             let replaced = inner.insert_entry(key, value);
-            (stack_referenced, replaced, item_ref)
+            MapSetOutcome::Updated {
+                stack_referenced,
+                replaced,
+                item_ref,
+            }
         };
-        Ok((stack_referenced, replaced, item_ref))
+        Ok(outcome)
     }
 
     /// Removes the value for the specified key, returning `None` if the key is absent.
