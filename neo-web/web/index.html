@@ -379,17 +379,26 @@
     });
 
     $("check").addEventListener("click", act(async () => {
+      const targetClient = client;
+      if (!targetClient) return;
       clearBalance();
       const query = balanceQuery;
+      const cSeq = connectSeq;
+      const sSeq = startSeq;
+      const isCurrent = () =>
+        query === balanceQuery &&
+        cSeq === connectSeq &&
+        sSeq === startSeq &&
+        client === targetClient;
       const name = $("balance-token").value;
       const address = $("balance-account").value.trim();
       try {
-        const { balance, index } = await client.balance(address, NATIVE_TOKENS[name]);
-        if (query !== balanceQuery) return;
+        const { balance, index } = await targetClient.balance(address, NATIVE_TOKENS[name]);
+        if (!isCurrent()) return;
         $("balance").textContent = `${formatAmount(balance, NATIVE_TOKENS[name].decimals)} ${name}`;
         show(`Balance proven at block ${index}.`);
       } catch (error) {
-        if (query === balanceQuery) throw error;
+        if (isCurrent()) throw error;
       }
     }));
 

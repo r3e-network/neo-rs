@@ -9,7 +9,7 @@ use crate::nep2::ScryptParameters;
 use crate::wallet::{Version, Wallet, WalletError, WalletResult};
 use neo_primitives::{UInt160, durable_fs};
 use neo_protocol::ProtocolSettings;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -57,6 +57,8 @@ pub struct Nep6Wallet {
     pub(super) unlock_state: Arc<UnlockState>,
     /// Password used to encrypt persisted key material (never logged).
     pub(super) password: RwLock<WalletPassword>,
+    /// Serializes snapshot + atomic file replace across concurrent `save()`/`export()`.
+    pub(super) io_lock: Mutex<()>,
 }
 
 impl Nep6Wallet {
@@ -85,6 +87,7 @@ impl Nep6Wallet {
             // them; locking it clears this flag again.
             unlock_state: Arc::new(UnlockState::new(true)),
             password: RwLock::new(WalletPassword::default()),
+            io_lock: Mutex::new(()),
         }
     }
 
@@ -154,6 +157,7 @@ impl Nep6Wallet {
             protocol_settings: settings,
             unlock_state,
             password: RwLock::new(WalletPassword(None)),
+            io_lock: Mutex::new(()),
         })
     }
 
@@ -391,7 +395,7 @@ impl Nep6Wallet {
         if let Some((nep2_key, input_pw, true)) = precomputed
             && neo_cryptography::ct_hash_slice_eq(pw.as_bytes(), input_pw.as_bytes())
         {
-            return Ok(Some(nep2_key.to_string()));
+            return Ok(Some(nep2_key.trim().to_string()));
         }
         self.encrypt_for_storage(key_pair, pw).map(Some)
     }

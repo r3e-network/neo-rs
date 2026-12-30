@@ -43,6 +43,11 @@ impl Wallet for Nep6Wallet {
                 if !self.unlock_state.is_unlocked() {
                     return Err(WalletError::WalletLocked);
                 }
+                if !StandardWalletAccount::contract_accepts_key(&contract, &key) {
+                    return Err(WalletError::Other(
+                        "key does not match signature or multi-signature contract".to_string(),
+                    ));
+                }
                 self.insert_unlocked_account(key, false, None, |kp, nep2| {
                     let inner = StandardWalletAccount::new_with_key(
                         kp,
@@ -157,10 +162,13 @@ impl Wallet for Nep6Wallet {
     fn import_nep2(&self, nep2_key: &str, password: &str) -> WalletResult<Arc<dyn WalletAccount>> {
         // Neo v3.11.6 (`NEP6Wallet.Import`, PR #4872): wallet must be unlocked with an active
         // password; always re-encrypt imported keys under the wallet's own password and scrypt.
-        if !self.unlock_state.is_unlocked() {
-            return Err(WalletError::WalletLocked);
+        let nep2_key = nep2_key.trim();
+        {
+            let _accounts = self.accounts.read();
+            if !self.unlock_state.is_unlocked() || self.stored_password().is_none() {
+                return Err(WalletError::WalletLocked);
+            }
         }
-        let _ = self.stored_password().ok_or(WalletError::WalletLocked)?;
         let version = self.protocol_settings.address_version;
         let default_scrypt = crate::ScryptParameters::default();
         let (key_pair, decrypted_with_wallet_scrypt) = if self.scrypt == default_scrypt {
@@ -200,6 +208,7 @@ impl Wallet for Nep6Wallet {
         // unlocked with. Accounts that already carry an encrypted key keep it;
         // transient key material is encrypted here rather than written in the
         // clear. Without any password the write is refused.
+        let _io = self.io_lock.lock();
         let json = self.to_json(password)?;
         Self::write_json_file(path, &json)
     }
@@ -262,10 +271,10 @@ impl Wallet for Nep6Wallet {
     }
 
     fn sign(&self, data: &[u8], script_hash: &UInt160) -> WalletResult<Vec<u8>> {
+        let accounts = self.accounts.read();
         if !self.unlock_state.is_unlocked() {
             return Err(WalletError::WalletLocked);
         }
-        let accounts = self.accounts.read();
         let account = accounts
             .get(script_hash)
             .ok_or(WalletError::AccountNotFound(*script_hash))?;
@@ -312,10 +321,10 @@ impl Wallet for Nep6Wallet {
                 }
             }
         }
-        self.unlock_state.set_unlocked(true);
-        // Keep the password: accounts added later may only hold transient key
-        // material and must be encrypted before they can be persisted.
+        // Store the password before publishing `unlock_state = true` (Release)
+        // so any Acquire observer sees the active password immediately.
         self.remember_password(password);
+        self.unlock_state.set_unlocked(true);
         Ok(true)
     }
 
@@ -350,6 +359,7 @@ impl Wallet for Nep6Wallet {
         let Some(path) = self.path.clone() else {
             return Err(WalletError::Other("wallet has no path".to_string()));
         };
+        let _io = self.io_lock.lock();
         let file = {
             let mut accounts = self.accounts.write();
             let password = self.stored_password();

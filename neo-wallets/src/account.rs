@@ -363,29 +363,19 @@ impl StandardWalletAccount {
         }
     }
 
-    /// Returns whether `key_pair` may unlock this account, allowing custom
-    /// verification contracts bound to `self.script_hash` (matching C# NEP-6).
-    fn key_valid_for_account(&self, key_pair: &KeyPair) -> bool {
-        match self.contract.as_ref() {
-            None => key_pair.get_script_hash() == self.script_hash,
-            Some(contract)
-                if ContractHelper::is_signature_contract(&contract.script)
-                    || ContractHelper::parse_multi_sig_contract(&contract.script).is_some() =>
-            {
-                self.key_matches_account(key_pair)
-            }
-            Some(contract) => contract.script_hash() == self.script_hash,
+    /// Returns whether `contract` accepts `key_pair` (matching signature,
+    /// containing multisig, or any custom non-sig/non-multisig script).
+    pub(crate) fn contract_accepts_key(contract: &Contract, key_pair: &KeyPair) -> bool {
+        if ContractHelper::is_signature_contract(&contract.script)
+            || ContractHelper::parse_multi_sig_contract(&contract.script).is_some()
+        {
+            Self::key_matches_contract(contract, key_pair)
+        } else {
+            true
         }
     }
 
-    /// Returns whether `key_pair` owns this account (or appears in its canonical multisig script).
-    fn key_matches_account(&self, key_pair: &KeyPair) -> bool {
-        if key_pair.get_script_hash() == self.script_hash {
-            return true;
-        }
-        let Some(contract) = self.contract.as_ref() else {
-            return false;
-        };
+    fn key_matches_contract(contract: &Contract, key_pair: &KeyPair) -> bool {
         if ContractHelper::is_signature_contract(&contract.script) {
             return contract.script == key_pair.get_verification_script();
         }
@@ -398,6 +388,28 @@ impl StandardWalletAccount {
         false
     }
 
+    /// Returns whether `key_pair` may unlock this account, allowing custom
+    /// verification contracts bound to `self.script_hash` (matching C# NEP-6).
+    fn key_valid_for_account(&self, key_pair: &KeyPair) -> bool {
+        match self.contract.as_ref() {
+            None => key_pair.get_script_hash() == self.script_hash,
+            Some(contract) => {
+                contract.script_hash() == self.script_hash
+                    && Self::contract_accepts_key(contract, key_pair)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn key_matches_account(&self, key_pair: &KeyPair) -> bool {
+        if key_pair.get_script_hash() == self.script_hash {
+            return true;
+        }
+        self.contract
+            .as_ref()
+            .is_some_and(|contract| Self::key_matches_contract(contract, key_pair))
+    }
+
     /// Installs an already-decrypted key pair onto this account.
     pub(crate) fn install_unlocked_key(&mut self, key_pair: KeyPair) {
         let mut secret = self.secrets.write();
@@ -406,8 +418,8 @@ impl StandardWalletAccount {
     }
 
     /// Fails closed when the owning wallet has been locked or this account was revoked.
-    fn ensure_unlocked(&self) -> WalletResult<()> {
-        if self.unlock_state.is_unlocked() && !self.secrets.read().revoked {
+    fn check_unlocked_secret(&self, secret: &Secret) -> WalletResult<()> {
+        if self.unlock_state.is_unlocked() && !secret.revoked {
             Ok(())
         } else {
             Err(WalletError::WalletLocked)
@@ -453,8 +465,9 @@ impl WalletAccount for StandardWalletAccount {
     fn get_key(&self) -> Option<KeyPair> {
         // Handles outlive the wallet call that produced them: report no key once
         // the wallet is locked even though this copy may still hold one.
-        self.ensure_unlocked().ok()?;
-        self.secrets.read().key_pair.clone()
+        let secret = self.secrets.read();
+        self.check_unlocked_secret(&secret).ok()?;
+        secret.key_pair.clone()
     }
 
     fn contract(&self) -> Option<&Contract> {
@@ -475,12 +488,9 @@ impl WalletAccount for StandardWalletAccount {
     }
 
     fn unlock(&mut self, password: &str) -> WalletResult<bool> {
-        self.ensure_unlocked()?;
         let nep2 = {
             let secret = self.secrets.read();
-            if secret.revoked {
-                return Ok(false);
-            }
+            self.check_unlocked_secret(&secret)?;
             if !secret.is_locked {
                 return Ok(true);
             }
@@ -525,8 +535,8 @@ impl WalletAccount for StandardWalletAccount {
     }
 
     fn export_wif(&self) -> WalletResult<String> {
-        self.ensure_unlocked()?;
         let secret = self.secrets.read();
+        self.check_unlocked_secret(&secret)?;
         match &secret.key_pair {
             Some(key) => Ok(key.to_wif()),
             None => Err(WalletError::AccountLocked),
@@ -534,16 +544,16 @@ impl WalletAccount for StandardWalletAccount {
     }
 
     fn export_nep2(&self, password: &str) -> WalletResult<String> {
-        self.ensure_unlocked()?;
         let secret = self.secrets.read();
+        self.check_unlocked_secret(&secret)?;
         let key = secret.key_pair.as_ref().ok_or(WalletError::AccountLocked)?;
         let version = self.protocol_settings.address_version;
         key.to_nep2_with_params(password, version, &secret.scrypt)
     }
 
     fn create_witness(&self, sign_data: &[u8]) -> WalletResult<Witness> {
-        self.ensure_unlocked()?;
         let secret = self.secrets.read();
+        self.check_unlocked_secret(&secret)?;
         let key = secret.key_pair.as_ref().ok_or(WalletError::AccountLocked)?;
 
         // Fail closed on verification scripts a single key cannot satisfy:

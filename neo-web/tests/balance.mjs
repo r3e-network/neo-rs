@@ -1027,3 +1027,94 @@ test("failed newer start cleans up stale chain opened by superseded start", asyn
   assert.equal(elements.sync.disabled, true);
   assert.ok(closed.includes(0));
 });
+
+test("superseded check does not overwrite failed start error or flash superseded error", async () => {
+  // Trace A: in-flight check superseded by failing LightClient.start.
+  let nextChain = 0;
+  let blockCountCalls = 0;
+  let releaseProof;
+  let rejectStart2;
+  const rpcA = {
+    blockCount() {
+      blockCountCalls++;
+      if (blockCountCalls === 6) {
+        return new Promise((_res, rej) => { rejectStart2 = rej; });
+      }
+      return Promise.resolve(81);
+    },
+    async header() { return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash() { return "0xhash_80"; },
+    async stateRoot() { return { index: 80, witnesses: [{}], roothash: "root" }; },
+    proof() { return new Promise((resolve) => { releaseProof = resolve; }); },
+  };
+  const webA = {
+    request(method) {
+      if (method === "chain_open") return { chain: nextChain++, index: 80, hash: "0xhash_80" };
+      if (method === "chain_close") return {};
+      if (method === "chain_tip") return { index: 80, hash: "0xhash_80" };
+      if (method === "script_hash") return { scriptHash: account };
+      if (method === "balance") return { balance: "42" };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const pageA = loadPage(LightClient, {
+    loadNeoWeb: async () => webA,
+    NeoRpc: class { constructor() { return rpcA; } },
+  });
+  pageA.elements["balance-account"].value = account;
+  pageA.elements["balance-token"].value = "NEO";
+  await pageA.fire("connect", "submit");
+  await pageA.fire("start");
+  const checkA = pageA.fire("check");
+  await new Promise((r) => setImmediate(r));
+  const start2 = pageA.fire("start");
+  await new Promise((r) => setImmediate(r));
+  rejectStart2(new Error("inner rpc boom"));
+  await start2;
+  releaseProof("AQ==");
+  await checkA;
+  assert.equal(pageA.elements.status.textContent, "inner rpc boom");
+  assert.equal(pageA.elements.balance.textContent, "–");
+
+  // Trace B: in-flight check resolves after outer blockCount() failure on start #2.
+  let blockCountB = 0;
+  let releaseProofB;
+  const rpcB = {
+    blockCount() {
+      blockCountB++;
+      if (blockCountB === 5) return Promise.reject(new Error("rpc down"));
+      return Promise.resolve(81);
+    },
+    async header() { return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash() { return "0xhash_80"; },
+    async stateRoot() { return { index: 80, witnesses: [{}], roothash: "root" }; },
+    proof() { return new Promise((resolve) => { releaseProofB = resolve; }); },
+  };
+  const webB = {
+    request(method) {
+      if (method === "chain_open") return { chain: nextChain++, index: 80, hash: "0xhash_80" };
+      if (method === "chain_close") return {};
+      if (method === "chain_tip") return { index: 80, hash: "0xhash_80" };
+      if (method === "script_hash") return { scriptHash: account };
+      if (method === "balance") return { balance: "99" };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const pageB = loadPage(LightClient, {
+    loadNeoWeb: async () => webB,
+    NeoRpc: class { constructor() { return rpcB; } },
+  });
+  pageB.elements["balance-account"].value = account;
+  pageB.elements["balance-token"].value = "NEO";
+  await pageB.fire("connect", "submit");
+  await pageB.fire("start");
+  const checkB = pageB.fire("check");
+  await new Promise((r) => setImmediate(r));
+  await pageB.fire("start");
+  releaseProofB("AQ==");
+  await checkB;
+  assert.equal(pageB.elements.status.textContent, "rpc down");
+  assert.equal(pageB.elements.balance.textContent, "–");
+});

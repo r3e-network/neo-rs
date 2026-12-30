@@ -1401,3 +1401,170 @@ fn locked_account_clears_plaintext_key() {
             .is_none()
     );
 }
+
+#[test]
+fn concurrent_save_preserves_all_accounts() {
+    let scrypt = ScryptParameters { n: 256, r: 8, p: 1 };
+    let cfg = settings();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet.json");
+    let path_str = path.to_str().unwrap().to_string();
+    let base = KeyPair::generate().unwrap();
+    let mut wallet =
+        Nep6Wallet::from_json(&race_wallet_json(&base, "pw", scrypt), cfg.clone()).unwrap();
+    wallet.path = Some(path_str.clone());
+    assert!(wallet.unlock("pw").unwrap());
+    let wallet = Arc::new(wallet);
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut expected = vec![base.get_script_hash()];
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let k1 = KeyPair::generate().unwrap();
+        let k2 = KeyPair::generate().unwrap();
+        expected.push(k1.get_script_hash());
+        expected.push(k2.get_script_hash());
+        let pks = [k1.private_key().to_vec(), k2.private_key().to_vec()];
+        let w = Arc::clone(&wallet);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for pk in pks {
+                let _ = w.create_account(&pk).unwrap();
+                w.save().unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let reopened = Nep6Wallet::open(&path_str, "pw", cfg).unwrap();
+    assert_eq!(reopened.account_count(), expected.len());
+    for hash in expected {
+        assert!(reopened.contains(&hash));
+        assert!(reopened.get_account(&hash).unwrap().get_key().is_some());
+    }
+}
+
+#[test]
+fn create_account_with_mismatched_contract_rejected() {
+    let scrypt = ScryptParameters { n: 256, r: 8, p: 1 };
+    let cfg = settings();
+    let base = KeyPair::generate().unwrap();
+    let wallet =
+        Nep6Wallet::from_json(&race_wallet_json(&base, "pw", scrypt), cfg.clone()).unwrap();
+    assert!(wallet.unlock("pw").unwrap());
+
+    let k1 = KeyPair::generate().unwrap();
+    let k2 = KeyPair::generate().unwrap();
+    let k3 = KeyPair::generate().unwrap();
+
+    let sig_k2 = Contract::create_signature_contract(k2.get_public_key_point().unwrap());
+    assert!(
+        wallet
+            .create_account_with_contract(sig_k2, Some(k1.clone()))
+            .is_err()
+    );
+
+    let ms_other = Contract::create_multi_sig_contract(
+        1,
+        &[
+            k2.get_public_key_point().unwrap(),
+            k3.get_public_key_point().unwrap(),
+        ],
+    );
+    assert!(
+        wallet
+            .create_account_with_contract(ms_other, Some(k1.clone()))
+            .is_err()
+    );
+    assert!(wallet.verify_password("pw").unwrap());
+
+    let ms_match = Contract::create_multi_sig_contract(
+        1,
+        &[
+            k1.get_public_key_point().unwrap(),
+            k2.get_public_key_point().unwrap(),
+        ],
+    );
+    assert!(
+        wallet
+            .create_account_with_contract(ms_match, Some(k1.clone()))
+            .is_ok()
+    );
+
+    let custom = Contract::create(vec![], vec![0x51, 0x40]);
+    assert!(
+        wallet
+            .create_account_with_contract(custom, Some(k1))
+            .is_ok()
+    );
+    assert!(wallet.verify_password("pw").unwrap());
+}
+
+#[test]
+fn import_nep2_trims_whitespace() {
+    let scrypt = ScryptParameters { n: 256, r: 8, p: 1 };
+    let cfg = settings();
+    let base = KeyPair::generate().unwrap();
+    let extra = KeyPair::generate().unwrap();
+    let nep2 = extra
+        .to_nep2_with_params("pw", cfg.address_version, &scrypt)
+        .unwrap();
+    let wallet = Nep6Wallet::from_json(&race_wallet_json(&base, "pw", scrypt), cfg).unwrap();
+    assert!(wallet.unlock("pw").unwrap());
+    let _ = wallet.import_nep2(&format!("  {nep2}\n"), "pw").unwrap();
+
+    let doc: Nep6WalletFile = serde_json::from_str(&wallet.to_json("").unwrap()).unwrap();
+    let stored = doc
+        .accounts
+        .iter()
+        .find_map(|a| a.key.as_deref().filter(|k| *k == nep2))
+        .expect("trimmed nep2 key persisted");
+    assert_eq!(stored, stored.trim());
+}
+
+#[test]
+fn sign_and_export_return_wallet_locked_after_lock() {
+    let scrypt = ScryptParameters { n: 256, r: 8, p: 1 };
+    let cfg = settings();
+    let base = KeyPair::generate().unwrap();
+    let hash = base.get_script_hash();
+    let wallet = Nep6Wallet::from_json(&race_wallet_json(&base, "pw", scrypt), cfg).unwrap();
+    assert!(wallet.unlock("pw").unwrap());
+    let handle = wallet.get_account(&hash).unwrap();
+
+    wallet.lock();
+    assert!(matches!(
+        wallet.sign(b"msg", &hash),
+        Err(WalletError::WalletLocked)
+    ));
+    assert!(matches!(
+        handle.export_wif(),
+        Err(WalletError::WalletLocked)
+    ));
+    assert!(matches!(
+        handle.export_nep2("pw"),
+        Err(WalletError::WalletLocked)
+    ));
+    assert!(matches!(
+        handle.create_witness(b"msg"),
+        Err(WalletError::WalletLocked)
+    ));
+
+    assert!(wallet.unlock("pw").unwrap());
+    assert!(wallet.delete_account(&hash).unwrap());
+    assert!(matches!(
+        handle.export_wif(),
+        Err(WalletError::WalletLocked)
+    ));
+    assert!(matches!(
+        handle.export_nep2("pw"),
+        Err(WalletError::WalletLocked)
+    ));
+    assert!(matches!(
+        handle.create_witness(b"msg"),
+        Err(WalletError::WalletLocked)
+    ));
+}
