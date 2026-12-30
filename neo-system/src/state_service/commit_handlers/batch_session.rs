@@ -429,7 +429,7 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
 
         if let Some(reverse) = staged_reverse {
             if self.handlers.has_flat_history.load(Ordering::Acquire) && root_hash != prev_root {
-                stage_root_height_in_snapshot(self.snapshot, &root_hash, height)?;
+                stage_root_height_raw_in_snapshot(self.snapshot, &root_hash, height)?;
             }
             self.pending_undo_blocks
                 .push((height, prev_root, root_hash, reverse));
@@ -575,7 +575,7 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
 
         if let Some(reverse) = staged_reverse {
             if self.handlers.has_flat_history.load(Ordering::Acquire) && root_hash != prev_root {
-                stage_root_height_in_snapshot(self.snapshot, &root_hash, height)?;
+                stage_root_height_raw_in_snapshot(self.snapshot, &root_hash, height)?;
             }
             self.pending_undo_blocks
                 .push((height, prev_root, root_hash, reverse));

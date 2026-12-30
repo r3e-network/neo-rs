@@ -76,6 +76,7 @@ struct ShardState {
 #[repr(align(64))]
 struct HotKeyShard {
     state: RwLock<ShardState>,
+    generation: AtomicU64,
     len: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -93,6 +94,7 @@ impl HotKeyShard {
                     FastStorageHashBuilder,
                 ),
             }),
+            generation: AtomicU64::new(0),
             len: AtomicUsize::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -168,16 +170,8 @@ impl HotKeyCache {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => return,
                 Err(observed) => current = observed,
-            }
-        }
-        for shard in &self.shards {
-            let mut guard = shard.state.write();
-            if guard.generation < generation {
-                guard.lru.clear();
-                guard.generation = generation;
-                shard.len.store(0, Ordering::Release);
             }
         }
     }
@@ -193,7 +187,9 @@ impl HotKeyCache {
     pub fn get(&self, key: &StorageKey) -> Option<StorageItem> {
         let target_gen = self.generation.load(Ordering::Acquire);
         let shard = &self.shards[self.shard_index(key)];
-        if shard.len.load(Ordering::Acquire) == 0 {
+        if shard.generation.load(Ordering::Acquire) != target_gen
+            || shard.len.load(Ordering::Acquire) == 0
+        {
             shard.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -217,6 +213,43 @@ impl HotKeyCache {
             let _ = guard.lru.get(key);
         }
         Some(item)
+    }
+
+    /// Zero-copy read of a committed item's value bytes under a shared reader lock.
+    ///
+    /// `f` must not re-enter this cache.
+    pub fn with_value_bytes<R>(&self, key: &StorageKey, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let target_gen = self.generation.load(Ordering::Acquire);
+        let shard = &self.shards[self.shard_index(key)];
+        if shard.generation.load(Ordering::Acquire) != target_gen
+            || shard.len.load(Ordering::Acquire) == 0
+        {
+            shard.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let out = {
+            let guard = shard.state.read();
+            if guard.generation != target_gen {
+                None
+            } else {
+                guard
+                    .lru
+                    .peek(key)
+                    .map(|item| f(item.value_bytes().as_ref()))
+            }
+        };
+        let Some(value) = out else {
+            shard.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let prev_hits = shard.hits.fetch_add(1, Ordering::Relaxed);
+        if prev_hits.trailing_zeros() >= 4
+            && let Some(mut guard) = shard.state.try_write()
+            && guard.generation == target_gen
+        {
+            let _ = guard.lru.get(key);
+        }
+        Some(value)
     }
 
     /// Retains a committed item read from backing storage under the cache's
@@ -250,9 +283,8 @@ impl HotKeyCache {
         let prev_len = guard.lru.len();
         let displaced = guard.lru.push(key, item);
         let new_len = guard.lru.len();
-        if new_len != prev_len {
-            shard.len.store(new_len, Ordering::Release);
-        }
+        shard.len.store(new_len, Ordering::Release);
+        shard.generation.store(expected_gen, Ordering::Release);
         drop(guard);
         if displaced.is_some() && new_len == prev_len {
             shard.evictions.fetch_add(1, Ordering::Relaxed);
@@ -262,11 +294,17 @@ impl HotKeyCache {
 
     /// Drops a key because the current execution wrote it.
     pub fn invalidate(&self, key: &StorageKey) {
+        let target_gen = self.generation.load(Ordering::Acquire);
         let shard = &self.shards[self.shard_index(key)];
-        if shard.len.load(Ordering::Acquire) == 0 {
+        if shard.generation.load(Ordering::Acquire) != target_gen
+            || shard.len.load(Ordering::Acquire) == 0
+        {
             return;
         }
         let mut guard = shard.state.write();
+        if guard.generation != target_gen {
+            return;
+        }
         let removed = guard.lru.pop(key);
         if removed.is_some() {
             shard.len.store(guard.lru.len(), Ordering::Release);
@@ -285,17 +323,20 @@ impl HotKeyCache {
 
     /// Number of retained entries.
     pub fn len(&self) -> usize {
+        let target_gen = self.generation.load(Ordering::Acquire);
         self.shards
             .iter()
+            .filter(|s| s.generation.load(Ordering::Acquire) == target_gen)
             .map(|s| s.len.load(Ordering::Acquire))
             .sum()
     }
 
     /// Returns true when no entry is retained.
     pub fn is_empty(&self) -> bool {
-        self.shards
-            .iter()
-            .all(|s| s.len.load(Ordering::Acquire) == 0)
+        let target_gen = self.generation.load(Ordering::Acquire);
+        self.shards.iter().all(|s| {
+            s.generation.load(Ordering::Acquire) != target_gen || s.len.load(Ordering::Acquire) == 0
+        })
     }
 
     /// Effective total entry bound.
@@ -310,6 +351,7 @@ impl HotKeyCache {
 
     /// Returns a snapshot of the cache telemetry.
     pub fn stats_snapshot(&self) -> HotKeyCacheStatsSnapshot {
+        let target_gen = self.generation.load(Ordering::Acquire);
         let mut hits = 0u64;
         let mut misses = 0u64;
         let mut evictions = 0u64;
@@ -321,7 +363,10 @@ impl HotKeyCache {
             evictions = evictions.saturating_add(shard.evictions.load(Ordering::Relaxed));
             invalidations =
                 invalidations.saturating_add(shard.invalidations.load(Ordering::Relaxed));
-            retained_entries = retained_entries.saturating_add(shard.len.load(Ordering::Acquire));
+            if shard.generation.load(Ordering::Acquire) == target_gen {
+                retained_entries =
+                    retained_entries.saturating_add(shard.len.load(Ordering::Acquire));
+            }
         }
         HotKeyCacheStatsSnapshot {
             counters: CacheCountersSnapshot {

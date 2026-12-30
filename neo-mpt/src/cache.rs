@@ -919,18 +919,20 @@ where
             return Ok(Some(cached_arc));
         }
 
-        let bytes = {
+        let mut parsed: Option<MptResult<Node>> = None;
+        let found = {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeRead);
-            store.try_get_node(prefix, hash)?
+            store.with_node_bytes(prefix, hash, &mut |bytes| {
+                let _deser = MptProfileTimer::new(profile, MptProfileStage::NodeDeserialize);
+                let mut reader = MemoryReader::new(bytes);
+                parsed = Some(Node::deserialize(&mut reader).map_err(MptError::from));
+            })?
         };
-        let Some(bytes) = bytes else {
+        if !found {
             return Ok(None);
-        };
-
+        }
         let node = {
-            let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeDeserialize);
-            let mut reader = MemoryReader::new(&bytes);
-            let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+            let node = parsed.expect("visitor ran when found")?;
             if node.node_type == NodeType::HashNode {
                 return Err(MptError::invalid("stored MPT node cannot be a hash node"));
             }

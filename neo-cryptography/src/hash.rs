@@ -320,6 +320,10 @@ impl Crypto {
     /// concatenating them into an intermediate heap buffer.
     #[must_use]
     pub fn hash256_chunks(chunks: &[&[u8]]) -> [u8; 32] {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(digest) = crate::shani::try_hash256_chunks_shani(chunks) {
+            return digest;
+        }
         let mut hasher = Sha256Hasher::new();
         for chunk in chunks {
             hasher.update(chunk);

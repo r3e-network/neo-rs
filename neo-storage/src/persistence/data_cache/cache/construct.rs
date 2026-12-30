@@ -331,10 +331,11 @@ impl PersistenceDataCache {
         match &self.backing {
             Some(StoreBacking::Store(store)) => Some(store.find(prefix, direction).collect()),
             Some(StoreBacking::Snapshot(snapshot)) => {
-                let prefix_bytes = prefix.map(|key| key.as_bytes().into_owned());
+                let prefix_bytes = prefix.map(|key| key.as_bytes());
                 Some(
                     snapshot
-                        .find(prefix_bytes.as_ref(), direction)
+                        .find_all_bytes(prefix_bytes.as_deref(), direction)
+                        .into_iter()
                         .map(|(key, value)| {
                             (StorageKey::from_bytes(&key), StorageItem::from_bytes(value))
                         })

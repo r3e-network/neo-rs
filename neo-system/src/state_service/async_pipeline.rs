@@ -472,6 +472,7 @@ struct StageBWorker {
     node_cache: Option<Arc<GlobalNodeCache>>,
     scratch: MptScratch,
     blocks_since_dehydration: usize,
+    has_measured_warm_root: bool,
     undo_ring: Option<Arc<StateUndoRing>>,
     flat_history: Option<Arc<neo_storage::persistence::providers::static_file::FlatHistoryStore>>,
     on_flat_history_detach: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -491,6 +492,31 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
             .map(StorageItem::into_bytes))
     }
 
+    fn with_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> neo_mpt::MptResult<bool> {
+        let storage_key = TrieNodeStore::namespaced_key(key);
+        Ok(self
+            .snapshot
+            .with_value_bytes_unobserved(&storage_key, |bytes| {
+                visitor(bytes);
+            })
+            .is_some())
+    }
+
+    fn with_node_bytes(
+        &self,
+        prefix: u8,
+        hash: &UInt256,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> neo_mpt::MptResult<bool> {
+        let storage_key = TrieNodeStore::namespaced_node_key(prefix, hash);
+        Ok(self
+            .snapshot
+            .with_value_bytes_unobserved(&storage_key, |bytes| {
+                visitor(bytes);
+            })
+            .is_some())
+    }
+
     fn try_get_node(&self, prefix: u8, hash: &UInt256) -> neo_mpt::MptResult<Option<Vec<u8>>> {
         let storage_key = TrieNodeStore::namespaced_node_key(prefix, hash);
         Ok(self
@@ -506,6 +532,26 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
     ) -> neo_mpt::MptResult<Vec<Option<Vec<u8>>>> {
         if hashes.is_empty() {
             return Ok(Vec::new());
+        }
+        const RAW_NODE_KEY_LEN: usize = 4 + 1 + 1 + 32;
+        let mut flat = Vec::with_capacity(hashes.len() * RAW_NODE_KEY_LEN);
+        for hash in hashes {
+            flat.extend_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+            flat.push(PREFIX_TRIE_NODE);
+            flat.push(prefix);
+            flat.extend_from_slice(hash.as_ref());
+        }
+        let raw_slices: Vec<&[u8]> = flat
+            .as_chunks::<RAW_NODE_KEY_LEN>()
+            .0
+            .iter()
+            .map(<[u8; RAW_NODE_KEY_LEN]>::as_slice)
+            .collect();
+        if let Some(results) = self
+            .snapshot
+            .try_multi_get_raw_uncached_for_state_root(&raw_slices)
+        {
+            return Ok(results);
         }
         let keys: Vec<StorageKey> = hashes
             .iter()
@@ -662,6 +708,7 @@ impl StageBWorker {
             node_cache,
             scratch: MptScratch::new(),
             blocks_since_dehydration: 0,
+            has_measured_warm_root: false,
             undo_ring,
             flat_history,
             on_flat_history_detach,
@@ -767,7 +814,7 @@ impl StageBWorker {
 
             if !chunk.is_empty() {
                 total_replayed = total_replayed.saturating_add(chunk.len());
-                let (h, r, _, _, _) = self.process_batch(&mut chunk)?;
+                let (h, r, _, _) = self.process_batch(&mut chunk)?;
                 last_height = Some(h);
                 last_root = Some(r);
             }
@@ -790,7 +837,7 @@ impl StageBWorker {
     fn process_batch(
         &mut self,
         batch: &mut [AsyncBlockWork],
-    ) -> Result<(u32, UInt256, u64, u64, u64), StateServiceError> {
+    ) -> Result<(u32, UInt256, u64, Option<(u64, u64)>), StateServiceError> {
         debug_assert!(!batch.is_empty());
         // Fail closed on any gap, duplicate, or out-of-order height before mutating state.
         let mut expected = self.expected_next_height;
@@ -871,10 +918,22 @@ impl StageBWorker {
             let empty_hash = Trie::<WorkerTrieStore<'_>>::empty_root_hash();
             let worker_store = Arc::new(WorkerTrieStore { snapshot });
             let mut trie = match self.current_root_node.take() {
-                Some(node) => PathTrie::from_root_node(worker_store, node),
+                Some(node) => {
+                    PathTrie::from_root_node_and_scratch(worker_store, node, &mut self.scratch)
+                }
                 None => match self.current_root {
-                    None => PathTrie::new(worker_store),
-                    Some(r) if r.is_zero() || r == empty_hash => PathTrie::new(worker_store),
+                    None => PathTrie::from_root_node_and_scratch(
+                        worker_store,
+                        Node::new(),
+                        &mut self.scratch,
+                    ),
+                    Some(r) if r.is_zero() || r == empty_hash => {
+                        PathTrie::from_root_node_and_scratch(
+                            worker_store,
+                            Node::new(),
+                            &mut self.scratch,
+                        )
+                    }
                     Some(r) => PathTrie::open_verified(worker_store, r)
                         .map_err(|e| {
                             StateServiceError::new(format!("async path MPT open failed: {e}"))
@@ -902,7 +961,7 @@ impl StageBWorker {
                 } else {
                     trie_mutated = true;
                     let parallel = changes.len() >= 64;
-                    trie.apply_batch(&changes).map_err(|e| {
+                    trie.apply_owned_batch_draining(&mut changes).map_err(|e| {
                         StateServiceError::new(format!("async path MPT batch failed: {e}"))
                     })?;
                     if trie.root().is_empty() {
@@ -940,7 +999,7 @@ impl StageBWorker {
                     StateServiceError::new(format!("async path MPT batch flush failed: {e}"))
                 })?;
             }
-            trie.into_root()
+            trie.into_root_and_scratch(&mut self.scratch)
         } else {
             // Canonical per-block mode: exact StateRoot(h) computed and staged for EVERY block.
             let mut working_root_node = self.current_root_node.take();
@@ -1109,9 +1168,13 @@ impl StageBWorker {
             .blocks_since_dehydration
             .saturating_add(logical_blocks_processed.min(usize::MAX as u64) as usize);
         let mut retained = next_root_node;
-        if self.blocks_since_dehydration >= 64 {
-            self.blocks_since_dehydration = 0;
-            if retained.exceeds_resolved_nodes(ASYNC_NODE_CACHE_CAPACITY) {
+        let warm_stats = if self.blocks_since_dehydration >= 64 || !self.has_measured_warm_root {
+            let check_dehydration = self.blocks_since_dehydration >= 64;
+            if check_dehydration {
+                self.blocks_since_dehydration = 0;
+            }
+            let (mut warm_nodes, mut warm_bytes) = retained.resolved_retention_stats();
+            if check_dehydration && warm_nodes > ASYNC_NODE_CACHE_CAPACITY {
                 if let Some(ref cache) = self.node_cache {
                     let mut collapsed_nodes = Vec::new();
                     retained.dehydrate_beyond_depth_with_visitor(6, &mut |hash, collapsed| {
@@ -1121,9 +1184,15 @@ impl StageBWorker {
                 } else {
                     retained.dehydrate_beyond_depth(6);
                 }
+                let updated = retained.resolved_retention_stats();
+                warm_nodes = updated.0;
+                warm_bytes = updated.1;
             }
-        }
-        let (warm_nodes, warm_bytes) = retained.resolved_retention_stats();
+            self.has_measured_warm_root = true;
+            Some((warm_nodes as u64, warm_bytes as u64))
+        } else {
+            None
+        };
         self.current_root_node = Some(retained);
 
         if let Some(ref state_store) = self.state_store
@@ -1141,8 +1210,7 @@ impl StageBWorker {
             last_root.index,
             last_root.root_hash,
             folded_away,
-            warm_nodes as u64,
-            warm_bytes as u64,
+            warm_stats,
         ))
     }
 
@@ -1203,10 +1271,22 @@ impl StageBWorker {
             Ok((root_hash, next_root))
         } else {
             let mut trie = match root_node {
-                Some(node) => PathTrie::from_root_node(worker_store, node),
+                Some(node) => {
+                    PathTrie::from_root_node_and_scratch(worker_store, node, &mut self.scratch)
+                }
                 None => match previous_root {
-                    None => PathTrie::new(worker_store),
-                    Some(r) if r.is_zero() || r == empty_hash => PathTrie::new(worker_store),
+                    None => PathTrie::from_root_node_and_scratch(
+                        worker_store,
+                        Node::new(),
+                        &mut self.scratch,
+                    ),
+                    Some(r) if r.is_zero() || r == empty_hash => {
+                        PathTrie::from_root_node_and_scratch(
+                            worker_store,
+                            Node::new(),
+                            &mut self.scratch,
+                        )
+                    }
                     Some(r) => PathTrie::open_verified(worker_store, r)
                         .map_err(|e| {
                             StateServiceError::new(format!("async path MPT open failed: {e}"))
@@ -1220,13 +1300,13 @@ impl StageBWorker {
             }
             .with_node_cache(self.node_cache.clone())
             .with_verify_on_load(false);
-            trie.apply_batch(changes)
+            trie.apply_owned_batch_draining(changes)
                 .map_err(|e| StateServiceError::new(format!("async path MPT batch failed: {e}")))?;
             trie.commit().map_err(|e| {
                 StateServiceError::new(format!("async path MPT commit failed: {e}"))
             })?;
             let root_hash = trie.root_hash().unwrap_or(empty_hash);
-            Ok((root_hash, trie.into_root()))
+            Ok((root_hash, trie.into_root_and_scratch(&mut self.scratch)))
         }
     }
 }
@@ -1554,13 +1634,15 @@ impl AsyncStateRootPipeline {
                         None => worker.process_batch(&mut batch),
                     };
                     match batch_result {
-                        Ok((tip_height, tip_root, folded, warm_nodes, warm_bytes)) => {
-                            shared_for_worker
-                                .warm_root_nodes
-                                .store(warm_nodes, Ordering::Relaxed);
-                            shared_for_worker
-                                .warm_root_bytes
-                                .store(warm_bytes, Ordering::Relaxed);
+                        Ok((tip_height, tip_root, folded, warm_stats)) => {
+                            if let Some((warm_nodes, warm_bytes)) = warm_stats {
+                                shared_for_worker
+                                    .warm_root_nodes
+                                    .store(warm_nodes, Ordering::Relaxed);
+                                shared_for_worker
+                                    .warm_root_bytes
+                                    .store(warm_bytes, Ordering::Relaxed);
+                            }
                             shared_for_worker
                                 .queued_blocks
                                 .fetch_sub(batch_len, Ordering::AcqRel);

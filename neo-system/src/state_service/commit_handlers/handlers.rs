@@ -1283,7 +1283,7 @@ impl StateServiceCommitHandlers {
             return Err(err);
         }
         if !self.full_state && !pruned_height_gap && self.has_flat_history.load(Ordering::Acquire) {
-            stage_root_height_in_snapshot(snapshot, &root_hash, height)?;
+            stage_root_height_raw_in_snapshot(snapshot, &root_hash, height)?;
         }
         if let Some(changes) = staged_changes_for_commit {
             *self.pending_changes.lock() = Some(changes);

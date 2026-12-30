@@ -13,7 +13,6 @@ use p256::{
     },
     elliptic_curve::Generate,
 };
-use std::cell::RefCell;
 use zeroize::Zeroizing;
 
 /// ECDSA operations for secp256r1 (P-256, Neo's primary curve).
@@ -130,35 +129,9 @@ impl Secp256r1Crypto {
         Self::verify_uncompressed(message, signature, &uncompressed)
     }
 
-    /// Validates and decompresses a secp256r1 SEC1 public key (using the global
-    /// point cache with a 4-slot lock-free thread-local front cache) to its 65-byte
-    /// uncompressed form.
+    /// Validates and decompresses a secp256r1 SEC1 public key using the
+    /// lock-free 32-slot direct-mapped thread-local and global point caches.
     pub fn decompress_uncompressed(public_key: &[u8]) -> CryptoResult<[u8; 65]> {
-        thread_local! {
-            static LOCAL_DECOMPRESS: RefCell<([Option<([u8; 33], [u8; 65])>; 4], usize)> =
-                const { RefCell::new(([None, None, None, None], 0)) };
-        }
-        if let Ok(comp) = <[u8; 33]>::try_from(public_key) {
-            if let Some(hit) = LOCAL_DECOMPRESS.with(|c| {
-                let borrow = c.borrow();
-                for (k, v) in borrow.0.iter().flatten() {
-                    if *k == comp {
-                        return Some(*v);
-                    }
-                }
-                None
-            }) {
-                return Ok(hit);
-            }
-            let uncomp = crate::ecc::cached_or_decompress_p256_uncompressed(public_key)?;
-            LOCAL_DECOMPRESS.with(|c| {
-                let mut borrow = c.borrow_mut();
-                let idx = borrow.1;
-                borrow.1 = (idx + 1) & 3;
-                borrow.0[idx] = Some((comp, uncomp));
-            });
-            return Ok(uncomp);
-        }
         crate::ecc::cached_or_decompress_p256_uncompressed(public_key)
     }
 

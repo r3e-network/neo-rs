@@ -78,10 +78,76 @@ fn with_path_node_key<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
 /// `resolve_at` call without threading extra arguments across recursion frames.
 struct VerifyGate<'a, S>(&'a S, bool);
 
+enum LeafVal<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl LeafVal<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Borrowed(bytes) => bytes.to_vec(),
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+enum DeleteSink<'a> {
+    Direct(&'a mut HashSet<Vec<u8>>),
+    #[cfg(feature = "parallel")]
+    Deferred {
+        lookup: &'a HashSet<Vec<u8>>,
+        cancelled: &'a mut Vec<Vec<u8>>,
+    },
+}
+
+impl DeleteSink<'_> {
+    #[inline]
+    fn cancel(&mut self, path: &[u8]) {
+        match self {
+            Self::Direct(set) => {
+                if !set.is_empty() {
+                    set.remove(path);
+                }
+            }
+            #[cfg(feature = "parallel")]
+            Self::Deferred { lookup, cancelled } => {
+                if lookup.contains(path) {
+                    cancelled.push(path.to_vec());
+                }
+            }
+        }
+    }
+}
+
 impl<S: MptStoreSnapshot> MptStoreSnapshot for VerifyGate<'_, S> {
     #[inline]
     fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
         self.0.try_get(key)
+    }
+
+    #[inline]
+    fn with_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> MptResult<bool> {
+        self.0.with_bytes(key, visitor)
+    }
+
+    #[inline]
+    fn with_node_bytes(
+        &self,
+        prefix: u8,
+        hash: &UInt256,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> MptResult<bool> {
+        self.0.with_node_bytes(prefix, hash, visitor)
     }
 
     #[inline]
@@ -208,9 +274,10 @@ where
             Self::flush_dirty_node(
                 &mut self.root,
                 &mut cur_path,
-                &mut self.pending_deletes,
+                &mut DeleteSink::Direct(&mut self.pending_deletes),
                 self.profile.as_deref(),
                 &mut self.encoded_writes,
+                true,
             )?
         } else {
             self.root.hash()
@@ -292,17 +359,25 @@ where
         if expected_root.is_zero() {
             return Ok(None);
         }
-        let root_bytes = with_path_node_key(&[], |k| store.try_get(k))?;
-        let Some(bytes) = root_bytes else {
+        let mut parsed: Option<MptResult<Node>> = None;
+        let found = with_path_node_key(&[], |k| {
+            store.with_bytes(k, &mut |bytes| {
+                let mut reader = MemoryReader::new(bytes);
+                parsed = Some((|| {
+                    let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+                    if reader.position() != bytes.len() {
+                        return Err(MptError::invalid(
+                            "stored path MPT root contains trailing bytes",
+                        ));
+                    }
+                    Ok(node)
+                })());
+            })
+        })?;
+        if !found {
             return Ok(None);
-        };
-        let mut reader = MemoryReader::new(&bytes);
-        let mut node = Node::deserialize(&mut reader).map_err(MptError::from)?;
-        if reader.position() != bytes.len() {
-            return Err(MptError::invalid(
-                "stored path MPT root contains trailing bytes",
-            ));
         }
+        let mut node = parsed.expect("visitor ran when found")?;
         if matches!(node.node_type, NodeType::HashNode | NodeType::Empty) {
             return Err(MptError::invalid(
                 "stored path MPT root cannot be a hash or empty node",
@@ -372,7 +447,27 @@ where
             &mut self.root,
             &mut cur_path,
             rem,
-            value,
+            LeafVal::Borrowed(value),
+            0,
+        )
+    }
+
+    /// Inserts or updates `key -> value`, moving `value` directly into the leaf node.
+    pub fn put_owned(&mut self, key: &[u8], value: Vec<u8>) -> MptResult<()> {
+        let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::Update);
+        let mut nibbles_buf = [0u8; MAX_KEY_LENGTH];
+        let rem = encode_lookup_key_into(key, &mut nibbles_buf)?;
+        ensure_value_length(&value)?;
+        let mut cur_path = NibblePathBuf::new();
+        let gate = VerifyGate(self.store.as_ref(), self.verify_on_load);
+        Self::put_at(
+            &gate,
+            self.node_cache.as_deref(),
+            self.profile.as_deref(),
+            &mut self.root,
+            &mut cur_path,
+            rem,
+            LeafVal::Owned(value),
             0,
         )
     }
@@ -403,6 +498,22 @@ where
                 Some(v) => self.put(key, v)?,
                 None => {
                     let _ = self.delete(key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains an owned batch of `(key, Option<value>)` updates without cloning leaf values.
+    pub fn apply_owned_batch_draining(
+        &mut self,
+        changes: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) -> MptResult<()> {
+        for (key, value) in changes.drain(..) {
+            match value {
+                Some(v) => self.put_owned(&key, v)?,
+                None => {
+                    let _ = self.delete(&key)?;
                 }
             }
         }
@@ -449,9 +560,10 @@ where
             let _ = Self::flush_dirty_node(
                 &mut self.root,
                 &mut cur_path,
-                &mut self.pending_deletes,
+                &mut DeleteSink::Direct(&mut self.pending_deletes),
                 self.profile.as_deref(),
                 &mut self.encoded_writes,
+                true,
             )?;
         }
 
@@ -691,12 +803,13 @@ where
 
         let mut results = Vec::new();
         let mut store_path = start_store_path;
+        let mut key_nibbles = resolved_path;
         Self::traverse(
             &gate,
             self.node_cache.as_deref(),
             self.profile.as_deref(),
-            start_node,
-            resolved_path,
+            &start_node,
+            &mut key_nibbles,
             &mut store_path,
             from_path.as_deref().unwrap_or(&[]),
             offset,
@@ -722,22 +835,29 @@ where
                 return Ok((*cached).clone());
             }
         }
-        let bytes = {
+        let mut parsed: Option<MptResult<Node>> = None;
+        let found = {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeRead);
-            with_path_node_key(cur_path, |k| store.try_get(k))?
-        }
-        .ok_or_else(|| MptError::storage("unable to resolve path MPT node"))?;
-        let mut node = {
-            let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeDeserialize);
-            let mut reader = MemoryReader::new(&bytes);
-            let parsed = Node::deserialize(&mut reader).map_err(MptError::from)?;
-            if reader.position() != bytes.len() {
-                return Err(MptError::invalid(
-                    "stored path MPT node contains trailing bytes",
-                ));
-            }
-            parsed
+            with_path_node_key(cur_path, |k| {
+                store.with_bytes(k, &mut |bytes| {
+                    let _deser = MptProfileTimer::new(profile, MptProfileStage::NodeDeserialize);
+                    let mut reader = MemoryReader::new(bytes);
+                    parsed = Some((|| {
+                        let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+                        if reader.position() != bytes.len() {
+                            return Err(MptError::invalid(
+                                "stored path MPT node contains trailing bytes",
+                            ));
+                        }
+                        Ok(node)
+                    })());
+                })
+            })?
         };
+        if !found {
+            return Err(MptError::storage("unable to resolve path MPT node"));
+        }
+        let mut node = parsed.expect("visitor ran when found")?;
         if matches!(node.node_type, NodeType::HashNode | NodeType::Empty) {
             return Err(MptError::invalid(
                 "stored path MPT node cannot be a hash or empty node",
@@ -769,7 +889,7 @@ where
         node: &mut Node,
         cur_path: &mut NibblePathBuf,
         rem: &[u8],
-        value: &[u8],
+        value: LeafVal<'_>,
         depth: usize,
     ) -> MptResult<()> {
         if depth > MAX_MPT_DEPTH {
@@ -777,7 +897,7 @@ where
         }
         match node.node_type {
             NodeType::Empty => {
-                let leaf = Node::new_leaf(value.to_vec());
+                let leaf = Node::new_leaf(value.into_vec());
                 *node = if rem.is_empty() {
                     leaf
                 } else {
@@ -801,8 +921,11 @@ where
             }
             NodeType::LeafNode => {
                 if rem.is_empty() {
-                    if node.value() != value {
-                        node.overwrite_leaf_value_in_place(value);
+                    if node.value() != value.as_slice() {
+                        match value {
+                            LeafVal::Borrowed(bytes) => node.overwrite_leaf_value_in_place(bytes),
+                            LeafVal::Owned(bytes) => node.overwrite_leaf_value_owned(bytes),
+                        }
                     }
                     return Ok(());
                 }
@@ -814,7 +937,7 @@ where
 
                 let mut branch = Node::new_branch();
                 branch.set_child(BRANCH_VALUE_INDEX, old_leaf);
-                let new_leaf = Node::new_leaf(value.to_vec());
+                let new_leaf = Node::new_leaf(value.into_vec());
                 let new_child = if rem.len() == 1 {
                     new_leaf
                 } else {
@@ -867,7 +990,7 @@ where
                     branch.set_child(old_slot, suffix_ext);
                 }
 
-                let new_leaf = Node::new_leaf(value.to_vec());
+                let new_leaf = Node::new_leaf(value.into_vec());
                 if common == rem.len() {
                     branch.set_child(BRANCH_VALUE_INDEX, new_leaf);
                 } else {
@@ -897,7 +1020,7 @@ where
                     if depth + 1 > MAX_MPT_DEPTH {
                         return Err(MptError::invalid("path MPT put depth limit exceeded"));
                     }
-                    let new_leaf = Node::new_leaf(value.to_vec());
+                    let new_leaf = Node::new_leaf(value.into_vec());
                     let new_child = if sub_rem.is_empty() {
                         new_leaf
                     } else {
@@ -1153,9 +1276,10 @@ where
     fn flush_dirty_node(
         node: &mut Node,
         cur_path: &mut NibblePathBuf,
-        pending_deletes: &mut HashSet<Vec<u8>>,
+        pending_deletes: &mut DeleteSink<'_>,
         profile: Option<&MptProfile>,
         encoded_writes: &mut MptEncodedPathNodes,
+        allow_parallel: bool,
     ) -> MptResult<UInt256> {
         if !node.is_dirty() {
             if let Some(hash) = node.cached_hash_mut() {
@@ -1204,6 +1328,7 @@ where
                         pending_deletes,
                         profile,
                         encoded_writes,
+                        allow_parallel,
                     );
                     cur_path.truncate(prev_len);
                     res?
@@ -1239,41 +1364,111 @@ where
                 (hash, val_start)
             }
             NodeType::BranchNode => {
+                #[cfg(feature = "parallel")]
+                let run_parallel = allow_parallel
+                    && Trie::<crate::MemorySnapshot>::count_dirty_nodes_up_to(node, 128) >= 128;
+                #[cfg(not(feature = "parallel"))]
+                let run_parallel = false;
+
                 let Some(children) = node.children_mut() else {
                     return Err(MptError::invalid("branch node payload mismatch"));
                 };
                 let mut child_hashes: [Option<UInt256>; BRANCH_CHILD_COUNT] =
                     [None; BRANCH_CHILD_COUNT];
                 let mut non_empty = 0usize;
-                for (idx, slot) in children.iter_mut().enumerate() {
-                    let slot_hash = if let Some(child_arc) = slot.as_mut() {
-                        if child_arc.is_dirty() {
-                            cur_path.push(idx as u8);
-                            let child = Arc::make_mut(child_arc);
-                            let res = Self::flush_dirty_node(
-                                child,
-                                cur_path,
-                                pending_deletes,
-                                profile,
-                                encoded_writes,
-                            );
-                            cur_path.pop();
-                            Some(res?)
-                        } else if !child_arc.is_empty() {
-                            Some(match child_arc.node_type {
-                                NodeType::HashNode => child_arc.hash(),
-                                _ => child_arc.try_hash_profiled(profile)?,
-                            })
+                #[cfg(feature = "parallel")]
+                if run_parallel {
+                    use rayon::prelude::*;
+                    let base_path = cur_path.as_slice();
+                    let delete_lookup = match pending_deletes {
+                        DeleteSink::Direct(set) => &**set,
+                        DeleteSink::Deferred { lookup, .. } => *lookup,
+                    };
+                    let parts: Vec<
+                        MptResult<(Option<UInt256>, Option<(MptEncodedPathNodes, Vec<Vec<u8>>)>)>,
+                    > = children
+                        .par_iter_mut()
+                        .enumerate()
+                        .map(|(idx, slot)| {
+                            let Some(child_arc) = slot.as_mut() else {
+                                return Ok((None, None));
+                            };
+                            if child_arc.is_dirty() {
+                                let mut child_path = NibblePathBuf::from_slice(base_path);
+                                child_path.push(idx as u8);
+                                let child = Arc::make_mut(child_arc);
+                                let mut child_encoded = MptEncodedPathNodes::new();
+                                let mut cancelled = Vec::new();
+                                let mut sink = DeleteSink::Deferred {
+                                    lookup: delete_lookup,
+                                    cancelled: &mut cancelled,
+                                };
+                                let h = Self::flush_dirty_node(
+                                    child,
+                                    &mut child_path,
+                                    &mut sink,
+                                    profile,
+                                    &mut child_encoded,
+                                    false,
+                                )?;
+                                Ok((Some(h), Some((child_encoded, cancelled))))
+                            } else if !child_arc.is_empty() {
+                                let h = match child_arc.node_type {
+                                    NodeType::HashNode => child_arc.hash(),
+                                    _ => child_arc.try_hash_profiled(profile)?,
+                                };
+                                Ok((Some(h), None))
+                            } else {
+                                Ok((None, None))
+                            }
+                        })
+                        .collect();
+                    for (idx, part) in parts.into_iter().enumerate() {
+                        let (slot_hash, extra) = part?;
+                        if let Some((child_encoded, cancelled)) = extra {
+                            encoded_writes.append(&child_encoded)?;
+                            for path in cancelled {
+                                pending_deletes.cancel(&path);
+                            }
+                        }
+                        if slot_hash.is_some() {
+                            non_empty += 1;
+                        }
+                        child_hashes[idx] = slot_hash;
+                    }
+                }
+                if !run_parallel {
+                    for (idx, slot) in children.iter_mut().enumerate() {
+                        let slot_hash = if let Some(child_arc) = slot.as_mut() {
+                            if child_arc.is_dirty() {
+                                cur_path.push(idx as u8);
+                                let child = Arc::make_mut(child_arc);
+                                let res = Self::flush_dirty_node(
+                                    child,
+                                    cur_path,
+                                    pending_deletes,
+                                    profile,
+                                    encoded_writes,
+                                    allow_parallel,
+                                );
+                                cur_path.pop();
+                                Some(res?)
+                            } else if !child_arc.is_empty() {
+                                Some(match child_arc.node_type {
+                                    NodeType::HashNode => child_arc.hash(),
+                                    _ => child_arc.try_hash_profiled(profile)?,
+                                })
+                            } else {
+                                None
+                            }
                         } else {
                             None
+                        };
+                        if slot_hash.is_some() {
+                            non_empty += 1;
                         }
-                    } else {
-                        None
-                    };
-                    if slot_hash.is_some() {
-                        non_empty += 1;
+                        child_hashes[idx] = slot_hash;
                     }
-                    child_hashes[idx] = slot_hash;
                 }
 
                 let body_len = 1 + non_empty * 33 + (BRANCH_CHILD_COUNT - non_empty);
@@ -1304,9 +1499,7 @@ where
 
         node.set_cached_hash_mut(hash);
         node.clear_dirty();
-        if !pending_deletes.is_empty() {
-            pending_deletes.remove(cur_path.as_slice());
-        }
+        pending_deletes.cancel(cur_path.as_slice());
         {
             let _enc = MptProfileTimer::new(profile, MptProfileStage::NodeEncode);
             encoded_writes.finish_node(val_start, PATH_NODE_KEY_PREFIX, cur_path)?;
@@ -1423,8 +1616,8 @@ where
         store: &T,
         node_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
-        node: Node,
-        key_nibbles: Vec<u8>,
+        node: &Node,
+        key_nibbles: &mut Vec<u8>,
         store_path: &mut NibblePathBuf,
         from: &[u8],
         offset: usize,
@@ -1440,11 +1633,11 @@ where
         }
         match node.node_type {
             NodeType::LeafNode => {
-                if from.len() <= offset && key_nibbles != from {
-                    let key = from_nibbles(&key_nibbles)?;
+                if from.len() <= offset && key_nibbles.as_slice() != from {
+                    let key = from_nibbles(key_nibbles)?;
                     results.push(TrieEntry {
                         key,
-                        value: node.take_value(),
+                        value: node.value().to_vec(),
                     });
                 }
             }
@@ -1456,7 +1649,7 @@ where
                     store,
                     node_cache,
                     profile,
-                    resolved,
+                    &resolved,
                     key_nibbles,
                     store_path,
                     from,
@@ -1483,15 +1676,14 @@ where
                         let Some(child_arc) = child_slot.as_ref() else {
                             continue;
                         };
-                        let mut next_key = key_nibbles.clone();
-                        next_key.push(nibble);
+                        key_nibbles.push(nibble);
                         store_path.push(nibble);
                         let res = Self::traverse(
                             store,
                             node_cache,
                             profile,
-                            child_arc.as_ref().clone(),
-                            next_key,
+                            child_arc.as_ref(),
+                            key_nibbles,
                             store_path,
                             from,
                             next_offset,
@@ -1500,6 +1692,7 @@ where
                             depth + 1,
                         );
                         store_path.pop();
+                        key_nibbles.pop();
                         res?;
                     }
                 } else {
@@ -1509,8 +1702,8 @@ where
                             store,
                             node_cache,
                             profile,
-                            child_arc.as_ref().clone(),
-                            key_nibbles.clone(),
+                            child_arc.as_ref(),
+                            key_nibbles,
                             store_path,
                             from,
                             offset,
@@ -1530,15 +1723,14 @@ where
                             continue;
                         };
                         let nibble = i as u8;
-                        let mut next_key = key_nibbles.clone();
-                        next_key.push(nibble);
+                        key_nibbles.push(nibble);
                         store_path.push(nibble);
                         let res = Self::traverse(
                             store,
                             node_cache,
                             profile,
-                            child_arc.as_ref().clone(),
-                            next_key,
+                            child_arc.as_ref(),
+                            key_nibbles,
                             store_path,
                             from,
                             offset,
@@ -1547,14 +1739,15 @@ where
                             depth + 1,
                         );
                         store_path.pop();
+                        key_nibbles.pop();
                         res?;
                     }
                 }
             }
             NodeType::ExtensionNode => {
                 let ext_key = node.key();
-                let mut next_key = key_nibbles;
-                next_key.extend_from_slice(ext_key);
+                let prev_key_len = key_nibbles.len();
+                key_nibbles.extend_from_slice(ext_key);
                 let prev_len = store_path.len();
                 store_path.extend_from_slice(ext_key);
                 let res = if offset < from.len() && from[offset..].starts_with(ext_key) {
@@ -1563,8 +1756,8 @@ where
                             store,
                             node_cache,
                             profile,
-                            child.as_ref().clone(),
-                            next_key,
+                            child.as_ref(),
+                            key_nibbles,
                             store_path,
                             from,
                             offset + ext_key.len(),
@@ -1582,8 +1775,8 @@ where
                             store,
                             node_cache,
                             profile,
-                            child.as_ref().clone(),
-                            next_key,
+                            child.as_ref(),
+                            key_nibbles,
                             store_path,
                             from,
                             from.len(),
@@ -1598,6 +1791,7 @@ where
                     Ok(())
                 };
                 store_path.truncate(prev_len);
+                key_nibbles.truncate(prev_key_len);
                 res?;
             }
         }

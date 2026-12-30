@@ -484,7 +484,7 @@ impl StaticFileStore {
 
         // Validate sizes and compress eligible payloads before acquiring the
         // writer lock so Zstd work never blocks concurrent readers or rollovers.
-        let mut prepared: Vec<(Cow<'_, [u8]>, u32)> = Vec::with_capacity(payloads.len());
+        let mut total_bytes = 0usize;
         for &payload in payloads {
             if payload.len() > MAX_STATIC_RECORD_BYTES {
                 return Err(StorageError::invalid_operation(format!(
@@ -492,8 +492,54 @@ impl StaticFileStore {
                     payload.len()
                 )));
             }
-            prepared.push(prepare_static_payload(payload));
+            total_bytes = total_bytes.saturating_add(payload.len());
         }
+        let prepared: Vec<(Cow<'_, [u8]>, u32)> =
+            if payloads.len() >= 16 && total_bytes >= 256 * 1024 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(4)
+                    .min(payloads.len() / 8)
+                    .max(1);
+                if workers <= 1 {
+                    payloads
+                        .iter()
+                        .map(|&payload| prepare_static_payload(payload))
+                        .collect()
+                } else {
+                    let chunk_size = payloads.len().div_ceil(workers);
+                    let mut chunks: Vec<Vec<(Cow<'_, [u8]>, u32)>> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = payloads
+                            .chunks(chunk_size)
+                            .map(|slice| {
+                                scope.spawn(move || {
+                                    slice
+                                        .iter()
+                                        .map(|&payload| prepare_static_payload(payload))
+                                        .collect::<Vec<_>>()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join()
+                                    .expect("static payload compression thread panicked")
+                            })
+                            .collect()
+                    });
+                    let mut out = Vec::with_capacity(payloads.len());
+                    for mut chunk in chunks.drain(..) {
+                        out.append(&mut chunk);
+                    }
+                    out
+                }
+            } else {
+                payloads
+                    .iter()
+                    .map(|&payload| prepare_static_payload(payload))
+                    .collect()
+            };
 
         let mut writer = self.writer.lock();
         let initial_head = StaticFileHead {

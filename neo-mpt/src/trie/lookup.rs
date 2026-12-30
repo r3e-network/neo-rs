@@ -230,8 +230,8 @@ where
 
     pub(super) fn traverse(
         cache: &mut MptCache<S>,
-        node: Option<Node>,
-        path: Vec<u8>,
+        node: Option<&Node>,
+        path: &mut Vec<u8>,
         from: &[u8],
         offset: usize,
         max_results: Option<usize>,
@@ -243,8 +243,8 @@ where
     #[allow(clippy::too_many_arguments)]
     fn traverse_inner(
         cache: &mut MptCache<S>,
-        node: Option<Node>,
-        path: Vec<u8>,
+        node: Option<&Node>,
+        path: &mut Vec<u8>,
         from: &[u8],
         offset: usize,
         max_results: Option<usize>,
@@ -262,11 +262,11 @@ where
         };
         match node.node_type {
             NodeType::LeafNode => {
-                if from.len() <= offset && path != from {
-                    let key = Self::from_nibbles(&path)?;
+                if from.len() <= offset && path.as_slice() != from {
+                    let key = Self::from_nibbles(path)?;
                     results.push(TrieEntry {
                         key,
-                        value: node.take_value(),
+                        value: node.value().to_vec(),
                     });
                 }
             }
@@ -282,7 +282,7 @@ where
                 }
                 Self::traverse_inner(
                     cache,
-                    Some(resolved),
+                    Some(&resolved),
                     path,
                     from,
                     offset,
@@ -310,27 +310,26 @@ where
                         let Some(child_arc) = child_slot.as_ref() else {
                             continue;
                         };
-                        let mut new_path = path.clone();
-                        new_path.push(nibble);
-                        let child = child_arc.as_ref().clone();
-                        Self::traverse_inner(
+                        path.push(nibble);
+                        let res = Self::traverse_inner(
                             cache,
-                            Some(child),
-                            new_path,
+                            Some(child_arc.as_ref()),
+                            path,
                             from,
                             next_offset,
                             max_results,
                             results,
                             depth + 1,
-                        )?;
+                        );
+                        path.pop();
+                        res?;
                     }
                 } else {
                     if let Some(child_arc) = children[BRANCH_VALUE_INDEX].as_ref() {
-                        let child = child_arc.as_ref().clone();
                         Self::traverse_inner(
                             cache,
-                            Some(child),
-                            path.clone(),
+                            Some(child_arc.as_ref()),
+                            path,
                             from,
                             offset,
                             max_results,
@@ -346,52 +345,54 @@ where
                         let Some(child_arc) = child_slot.as_ref() else {
                             continue;
                         };
-                        let mut new_path = path.clone();
-                        new_path.push(i as u8);
-                        let child = child_arc.as_ref().clone();
-                        Self::traverse_inner(
+                        path.push(i as u8);
+                        let res = Self::traverse_inner(
                             cache,
-                            Some(child),
-                            new_path,
+                            Some(child_arc.as_ref()),
+                            path,
                             from,
                             offset,
                             max_results,
                             results,
                             depth + 1,
-                        )?;
+                        );
+                        path.pop();
+                        res?;
                     }
                 }
             }
             NodeType::ExtensionNode => {
                 let ext_key = node.key();
-                let mut new_path = path;
-                new_path.extend_from_slice(ext_key);
-                if offset < from.len() && from[offset..].starts_with(ext_key) {
-                    let child = node.next().map(|n| (**n).clone());
+                let prev_len = path.len();
+                path.extend_from_slice(ext_key);
+                let res = if offset < from.len() && from[offset..].starts_with(ext_key) {
                     Self::traverse_inner(
                         cache,
-                        child,
-                        new_path,
+                        node.next().map(Arc::as_ref),
+                        path,
                         from,
                         offset + ext_key.len(),
                         max_results,
                         results,
                         depth + 1,
-                    )?;
+                    )
                 } else if from.len() <= offset || ext_key.cmp(&from[offset..]) == Ordering::Greater
                 {
-                    let child = node.next().map(|n| (**n).clone());
                     Self::traverse_inner(
                         cache,
-                        child,
-                        new_path,
+                        node.next().map(Arc::as_ref),
+                        path,
                         from,
                         from.len(),
                         max_results,
                         results,
                         depth + 1,
-                    )?;
-                }
+                    )
+                } else {
+                    Ok(())
+                };
+                path.truncate(prev_len);
+                res?;
             }
         }
         Ok(())

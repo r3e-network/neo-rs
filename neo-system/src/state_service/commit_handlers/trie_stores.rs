@@ -423,6 +423,57 @@ impl MptStoreSnapshot for BlockTrieNodeStore<'_> {
             .map(neo_storage::StorageItem::into_bytes))
     }
 
+    fn with_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> MptResult<bool> {
+        let storage_key = TrieNodeStore::namespaced_key(key);
+        let mut called = false;
+        let found = self
+            .snapshot
+            .with_value_bytes_unobserved(&storage_key, |bytes| {
+                called = true;
+                visitor(bytes);
+            })
+            .is_some();
+        if found || self.snapshot.has_backing_store() {
+            Ok(called)
+        } else {
+            Ok(self
+                .persisted
+                .store_cache
+                .data_cache()
+                .with_value_bytes_unobserved(&storage_key, |bytes| {
+                    visitor(bytes);
+                })
+                .is_some())
+        }
+    }
+
+    fn with_node_bytes(
+        &self,
+        prefix: u8,
+        hash: &neo_primitives::UInt256,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> MptResult<bool> {
+        let storage_key = TrieNodeStore::namespaced_node_key(prefix, hash);
+        let found = self
+            .snapshot
+            .with_value_bytes_unobserved(&storage_key, |bytes| {
+                visitor(bytes);
+            })
+            .is_some();
+        if found || self.snapshot.has_backing_store() {
+            Ok(found)
+        } else {
+            Ok(self
+                .persisted
+                .store_cache
+                .data_cache()
+                .with_value_bytes_unobserved(&storage_key, |bytes| {
+                    visitor(bytes);
+                })
+                .is_some())
+        }
+    }
+
     fn try_get_node(
         &self,
         prefix: u8,
@@ -564,24 +615,25 @@ impl MptStoreSnapshot for BlockTrieNodeStore<'_> {
         if nodes.is_empty() {
             return Ok(());
         }
-        let mut batch = Vec::with_capacity(nodes.len());
-        for (key, value) in nodes.iter() {
-            batch.push((
-                TrieNodeStore::namespaced_key(key),
-                StorageItem::from_bytes(value.to_vec()),
-            ));
-        }
+        let id_bytes = STATE_ROOT_STORAGE_ID.to_le_bytes();
+        let key_prefix = [
+            id_bytes[0],
+            id_bytes[1],
+            id_bytes[2],
+            id_bytes[3],
+            PREFIX_TRIE_NODE,
+        ];
         self.snapshot
-            .try_update_batch_uncached(batch)
+            .stage_bulk_raw_prefixed_nodes(&key_prefix, nodes.total_bytes(), nodes.iter())
             .map_err(|e| MptError::storage(format!("failed to stage path MPT nodes: {e}")))
     }
 
     fn delete(&self, key: Vec<u8>) -> MptResult<()> {
-        self.delete_storage_key(&TrieNodeStore::namespaced_key(&key))
+        self.delete_storage_key(TrieNodeStore::namespaced_key(&key))
     }
 
     fn delete_node(&self, prefix: u8, hash: &neo_primitives::UInt256) -> MptResult<()> {
-        self.delete_storage_key(&TrieNodeStore::namespaced_node_key(prefix, hash))
+        self.delete_storage_key(TrieNodeStore::namespaced_node_key(prefix, hash))
     }
 
     fn verify_path_node_hash_on_load(&self) -> bool {
@@ -600,12 +652,10 @@ impl BlockTrieNodeStore<'_> {
         result.map_err(|e| MptError::storage(format!("failed to stage MPT node: {e}")))
     }
 
-    fn delete_storage_key(&self, storage_key: &StorageKey) -> MptResult<()> {
-        if self.get_item(storage_key).is_some() {
-            self.snapshot
-                .try_delete_tombstone(storage_key)
-                .map_err(|e| MptError::storage(format!("failed to stage MPT deletion: {e}")))?;
-        }
+    fn delete_storage_key(&self, storage_key: StorageKey) -> MptResult<()> {
+        self.snapshot
+            .delete_unchecked(storage_key)
+            .map_err(|e| MptError::storage(format!("failed to stage MPT deletion: {e}")))?;
         Ok(())
     }
 }

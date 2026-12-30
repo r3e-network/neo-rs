@@ -32,7 +32,7 @@ use core::arch::asm;
 use core::arch::x86_64::*;
 use parking_lot::RwLock;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 const MASK52: u64 = (1u64 << 52) - 1;
@@ -173,14 +173,24 @@ enum IfmaQTable {
 }
 
 const MAX_IFMA_TIER2_KEYS: usize = 64;
-const MAX_IFMA_TIER1_KEYS: usize = 4;
+const MAX_IFMA_TIER1_KEYS: usize = 8;
 const MAX_IFMA_SEEN_KEYS: usize = 2048;
 const TIER1_PROMOTE_HITS: u8 = 4;
+
+/// Outcome of an AVX-IFMA scalar multiplication attempt.
+pub(super) enum IfmaOutcome {
+    Done(JacPoint),
+    InvalidPoint,
+    ColdOneShot(AffPoint),
+    Fallback(Option<AffPoint>),
+}
 
 struct IfmaQCache {
     seen_once: HashSet<[u8; 64]>,
     tier2: HashMap<[u8; 64], Arc<IfmaQTable>>,
+    tier2_order: VecDeque<[u8; 64]>,
     tier1: HashMap<[u8; 64], Arc<IfmaQTable>>,
+    tier1_order: VecDeque<[u8; 64]>,
 }
 
 fn ifma_q_cache() -> &'static RwLock<IfmaQCache> {
@@ -189,43 +199,42 @@ fn ifma_q_cache() -> &'static RwLock<IfmaQCache> {
         RwLock::new(IfmaQCache {
             seen_once: HashSet::with_capacity(64),
             tier2: HashMap::with_capacity(MAX_IFMA_TIER2_KEYS),
+            tier2_order: VecDeque::with_capacity(MAX_IFMA_TIER2_KEYS),
             tier1: HashMap::with_capacity(MAX_IFMA_TIER1_KEYS),
+            tier1_order: VecDeque::with_capacity(MAX_IFMA_TIER1_KEYS),
         })
     })
 }
 
 struct LocalIfmaQCache {
-    slots: [Option<([u8; 64], Arc<IfmaQTable>, u8)>; 4],
-    next_evict: usize,
+    slots: [Option<([u8; 64], Arc<IfmaQTable>, u8)>; 32],
 }
 
 impl LocalIfmaQCache {
     const fn new() -> Self {
         Self {
-            slots: [None, None, None, None],
-            next_evict: 0,
+            slots: [const { None }; 32],
         }
     }
 
     #[inline(always)]
+    fn slot_index(xy: &[u8; 64]) -> usize {
+        (xy[31] as usize) & 31
+    }
+
+    #[inline(always)]
     fn find_slot(&self, xy: &[u8; 64]) -> Option<usize> {
-        for (i, slot) in self.slots.iter().enumerate() {
-            if let Some((k, _, _)) = slot
-                && k == xy
-            {
-                return Some(i);
-            }
+        let idx = Self::slot_index(xy);
+        if let Some((k, _, _)) = &self.slots[idx]
+            && k == xy
+        {
+            return Some(idx);
         }
         None
     }
 
     fn insert(&mut self, xy: [u8; 64], arc: Arc<IfmaQTable>, hits: u8) -> usize {
-        if let Some(idx) = self.find_slot(&xy) {
-            self.slots[idx] = Some((xy, arc, hits));
-            return idx;
-        }
-        let idx = self.next_evict;
-        self.next_evict = (idx + 1) & 3;
+        let idx = Self::slot_index(&xy);
         self.slots[idx] = Some((xy, arc, hits));
         idx
     }
@@ -1216,10 +1225,16 @@ unsafe fn lookup_or_promote_tier2_slow(xy: &[u8; 64], q: AffPoint) -> Option<Arc
     if let Some(t) = w.tier2.get(xy) {
         return Some(Arc::clone(t));
     }
-    if w.tier2.len() >= MAX_IFMA_TIER2_KEYS {
-        w.tier2.clear();
+    while w.tier2.len() >= MAX_IFMA_TIER2_KEYS {
+        if let Some(old) = w.tier2_order.pop_front() {
+            w.tier2.remove(&old);
+        } else {
+            w.tier2.clear();
+            break;
+        }
     }
     w.seen_once.remove(xy);
+    w.tier2_order.push_back(*xy);
     w.tier2.insert(*xy, Arc::clone(&table));
     Some(table)
 }
@@ -1239,10 +1254,15 @@ unsafe fn promote_tier1_slow(xy: &[u8; 64], base: AffPoint) -> Option<Arc<IfmaQT
     if let Some(t) = w.tier1.get(xy) {
         return Some(Arc::clone(t));
     }
-    if w.tier1.len() >= MAX_IFMA_TIER1_KEYS {
-        w.tier1.clear();
+    while w.tier1.len() >= MAX_IFMA_TIER1_KEYS {
+        if let Some(old) = w.tier1_order.pop_front() {
+            w.tier1.remove(&old);
+        } else {
+            w.tier1.clear();
+            break;
+        }
     }
-    w.tier2.remove(xy);
+    w.tier1_order.push_back(*xy);
     w.tier1.insert(*xy, Arc::clone(&table));
     Some(table)
 }
@@ -1250,43 +1270,40 @@ unsafe fn promote_tier1_slow(xy: &[u8; 64], base: AffPoint) -> Option<Arc<IfmaQT
 /// Entry point invoked by `p256_fast::verify_prehash_uncompressed_fast` when
 /// `has_ifma_p256_isa()` is true.
 ///
-/// Returns:
-/// - `Some(JacPoint)` when verified (including `JacPoint::INFINITY` on an
-///   off-curve or out-of-range public key, causing immediate rejection);
-/// - `None` when the key is a 1-shot cold key (`w = 5` wNAF in `p256_fast`),
-///   `u1 == 0 || u2 == 0`, or an exceptional EC lane occurred (scalar fallback).
-///
 /// # Safety
 /// Caller must verify `has_ifma_p256_isa()` is true.
 #[target_feature(enable = "avx2,avxifma,adx,bmi2")]
-pub(super) unsafe fn try_mul_add_ifma(
-    u1: [u64; 4],
-    u2: [u64; 4],
-    xy: &[u8; 64],
-) -> Option<JacPoint> {
+pub(super) unsafe fn try_mul_add_ifma(u1: [u64; 4], u2: [u64; 4], xy: &[u8; 64]) -> IfmaOutcome {
     if is_zero_u256(&u1) || is_zero_u256(&u2) {
-        return None;
+        return IfmaOutcome::Fallback(None);
     }
 
     // SAFETY: Caller guarantees `avx2,avxifma,adx,bmi2`.
     unsafe {
-        LOCAL_IFMA_Q_CACHE.with(|cell| -> Option<JacPoint> {
+        LOCAL_IFMA_Q_CACHE.with(|cell| -> IfmaOutcome {
             // Fast thread-local L1 front-cache lookup (zero RwLock / Arc atomic RMW).
             let mut promote_base: Option<AffPoint> = None;
             {
                 let mut cache = cell.borrow_mut();
-                if let Some(slot_idx) = cache.find_slot(xy) {
-                    let (_, arc, hits) = cache.slots[slot_idx].as_mut()?;
+                if let Some(slot_idx) = cache.find_slot(xy)
+                    && let Some((_, arc, hits)) = cache.slots[slot_idx].as_mut()
+                {
                     match arc.as_ref() {
                         IfmaQTable::Tier1(q_t1) => {
                             let g_t1 = generator_ifma_tier1();
-                            return mul_add_ifma_tier1(u1, u2, g_t1, q_t1);
+                            return match mul_add_ifma_tier1(u1, u2, g_t1, q_t1) {
+                                Some(pt) => IfmaOutcome::Done(pt),
+                                None => IfmaOutcome::Fallback(Some(q_t1.base)),
+                            };
                         }
                         IfmaQTable::Tier2(q_t2) => {
                             *hits = hits.saturating_add(1);
                             if *hits < TIER1_PROMOTE_HITS {
                                 let g_t2 = generator_ifma_tier2();
-                                return mul_add_ifma_tier2(u1, u2, g_t2, q_t2);
+                                return match mul_add_ifma_tier2(u1, u2, g_t2, q_t2) {
+                                    Some(pt) => IfmaOutcome::Done(pt),
+                                    None => IfmaOutcome::Fallback(Some(q_t2.base)),
+                                };
                             }
                             promote_base = Some(q_t2.base);
                         }
@@ -1302,10 +1319,13 @@ pub(super) unsafe fn try_mul_add_ifma(
                         && let IfmaQTable::Tier1(q_t1) = arc.as_ref()
                     {
                         let g_t1 = generator_ifma_tier1();
-                        return mul_add_ifma_tier1(u1, u2, g_t1, q_t1);
+                        return match mul_add_ifma_tier1(u1, u2, g_t1, q_t1) {
+                            Some(pt) => IfmaOutcome::Done(pt),
+                            None => IfmaOutcome::Fallback(Some(base)),
+                        };
                     }
                 }
-                return None;
+                return IfmaOutcome::Fallback(Some(base));
             }
 
             // Thread-local miss: validate coordinate range and NIST P-256 curve equation
@@ -1315,7 +1335,7 @@ pub(super) unsafe fn try_mul_add_ifma(
             if cmp_u256(&qx_raw, &P) != core::cmp::Ordering::Less
                 || cmp_u256(&qy_raw, &P) != core::cmp::Ordering::Less
             {
-                return Some(JacPoint::INFINITY);
+                return IfmaOutcome::InvalidPoint;
             }
             let q = AffPoint {
                 x: fe_to_mont(qx_raw),
@@ -1326,14 +1346,18 @@ pub(super) unsafe fn try_mul_add_ifma(
             let three_x = fe_add(fe_double(q.x), q.x);
             let rhs = fe_add(fe_sub(x3, three_x), Fe(P_B_MONT));
             if y2 != rhs {
-                return Some(JacPoint::INFINITY);
+                return IfmaOutcome::InvalidPoint;
             }
 
-            let arc = lookup_or_promote_tier2_slow(xy, q)?;
+            let Some(arc) = lookup_or_promote_tier2_slow(xy, q) else {
+                return IfmaOutcome::ColdOneShot(q);
+            };
             let mut cache = cell.borrow_mut();
             let slot_idx = cache.insert(*xy, arc, 1);
-            let (_, table_arc, _) = cache.slots[slot_idx].as_ref()?;
-            match table_arc.as_ref() {
+            let Some((_, table_arc, _)) = cache.slots[slot_idx].as_ref() else {
+                return IfmaOutcome::Fallback(Some(q));
+            };
+            let res = match table_arc.as_ref() {
                 IfmaQTable::Tier1(q_t1) => {
                     let g_t1 = generator_ifma_tier1();
                     mul_add_ifma_tier1(u1, u2, g_t1, q_t1)
@@ -1342,6 +1366,10 @@ pub(super) unsafe fn try_mul_add_ifma(
                     let g_t2 = generator_ifma_tier2();
                     mul_add_ifma_tier2(u1, u2, g_t2, q_t2)
                 }
+            };
+            match res {
+                Some(pt) => IfmaOutcome::Done(pt),
+                None => IfmaOutcome::Fallback(Some(q)),
             }
         })
     }

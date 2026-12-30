@@ -453,7 +453,14 @@ impl PersistenceDataCache {
                 };
             }
         }
-        self.with_value_bytes_from_backing(key, f)
+        let mut f = Some(f);
+        if let Some(ref hot) = self.hot_key_cache
+            && let Some(out) =
+                hot.with_value_bytes(key, |bytes| f.take().expect("visitor invoked once")(bytes))
+        {
+            return Some(out);
+        }
+        self.with_value_bytes_from_backing(key, f.expect("visitor unused"))
     }
 
     #[inline]
@@ -583,6 +590,29 @@ impl PersistenceDataCache {
         }
         self.refresh_if_store_changed();
 
+        let has_raw = self
+            .shared
+            .singleton_raw_prefix_mask
+            .load(Ordering::Acquire)
+            != 0
+            || self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) != 0;
+        let dict_non_empty = self.shared.dictionary_non_empty.load(Ordering::Acquire);
+        if !has_raw && !dict_non_empty {
+            let results = if let Some(fetched) = self.backing_multi_get(keys) {
+                fetched
+            } else if let Some(ref parent) = self.commit_parent {
+                parent.try_multi_get_unobserved(keys)
+            } else {
+                vec![None; keys.len()]
+            };
+            if observed && let Some(observer) = self.current_access_observer() {
+                for (key, result) in keys.iter().zip(&results) {
+                    observer.on_read(key, result.is_some());
+                }
+            }
+            return results;
+        }
+
         let mut results = vec![None; keys.len()];
         let mut miss_indices = Vec::new();
         let mut miss_keys = Vec::new();
@@ -590,12 +620,6 @@ impl PersistenceDataCache {
         // Match commit-side precedence: staged raw arenas (`singleton` > `owned` > `bulk`)
         // take priority over `dictionary` entries before falling back to backing store.
         let mut dict_check_indices = Vec::new();
-        let has_raw = self
-            .shared
-            .singleton_raw_prefix_mask
-            .load(Ordering::Acquire)
-            != 0
-            || self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) != 0;
         if has_raw {
             for (idx, key) in keys.iter().enumerate() {
                 if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
@@ -608,7 +632,7 @@ impl PersistenceDataCache {
             dict_check_indices.extend(0..keys.len());
         }
 
-        if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
+        if dict_non_empty {
             let state = self.shared.inner.read();
             for idx in dict_check_indices {
                 let key = &keys[idx];

@@ -153,38 +153,38 @@ fn q_comb_cache() -> &'static RwLock<QCombCache> {
     })
 }
 
-/// Tiny 4-entry thread-local front cache avoiding global `RwLock` and `Arc` atomic
-/// traffic on repeated verifications of active keys (validators, hot wallets).
+/// 32-entry direct-mapped thread-local front cache avoiding global `RwLock` and
+/// `Arc` atomic traffic on repeated verifications of active keys (covers all
+/// 7 CNs + 21 council members without cyclic FIFO thrashing).
 struct LocalQCache {
-    slots: [Option<([u8; 64], Arc<PubkeyCombTable>)>; 4],
-    next_evict: usize,
+    slots: [Option<([u8; 64], Arc<PubkeyCombTable>)>; 32],
 }
 
 impl LocalQCache {
     const fn new() -> Self {
         Self {
-            slots: [None, None, None, None],
-            next_evict: 0,
+            slots: [const { None }; 32],
         }
     }
 
     #[inline(always)]
+    fn slot_index(xy: &[u8; 64]) -> usize {
+        (xy[31] as usize) & 31
+    }
+
+    #[inline(always)]
     fn get_ptr(&self, xy: &[u8; 64]) -> Option<*const PubkeyCombTable> {
-        for slot in &self.slots {
-            if let Some((k, arc)) = slot
-                && k == xy
-            {
-                return Some(Arc::as_ptr(arc));
-            }
+        if let Some((k, arc)) = &self.slots[Self::slot_index(xy)]
+            && k == xy
+        {
+            return Some(Arc::as_ptr(arc));
         }
         None
     }
 
     fn insert(&mut self, xy: [u8; 64], arc: Arc<PubkeyCombTable>) -> *const PubkeyCombTable {
         let ptr = Arc::as_ptr(&arc);
-        let idx = self.next_evict;
-        self.next_evict = (idx + 1) & 3;
-        self.slots[idx] = Some((xy, arc));
+        self.slots[Self::slot_index(&xy)] = Some((xy, arc));
         ptr
     }
 }
@@ -1766,24 +1766,71 @@ pub(crate) unsafe fn verify_prehash_uncompressed_fast(
 
         // Prefer 4-way SIMD AVX-IFMA (`vpmadd52luq`/`vpmadd52huq`) when supported;
         // falls back cleanly on cold 1-shot keys or exceptional EC lanes.
-        let ifma_res = if super::p256_ifma::has_ifma_p256_isa() {
-            super::p256_ifma::try_mul_add_ifma(u1, u2, xy)
+        let validated_q = if super::p256_ifma::has_ifma_p256_isa() {
+            match super::p256_ifma::try_mul_add_ifma(u1, u2, xy) {
+                super::p256_ifma::IfmaOutcome::Done(pt) => {
+                    if pt.is_infinity() {
+                        return Some(false);
+                    }
+                    // Skip the fallback block below using a direct label/variable.
+                    let z2 = fe_sqr(pt.z);
+                    let lhs = fe_mul(fe_to_mont(r), z2);
+                    if lhs == pt.x {
+                        return Some(true);
+                    }
+                    let mut r_plus_n = [0u64; 4];
+                    let mut c = 0u64;
+                    for i in 0..4 {
+                        let (sum, carry) = adc_u64(r[i], N[i], c);
+                        r_plus_n[i] = sum;
+                        c = carry;
+                    }
+                    if c == 0 && cmp_u256(&r_plus_n, &P) == core::cmp::Ordering::Less {
+                        return Some(fe_mul(fe_to_mont(r_plus_n), z2) == pt.x);
+                    }
+                    return Some(false);
+                }
+                super::p256_ifma::IfmaOutcome::InvalidPoint => return Some(false),
+                super::p256_ifma::IfmaOutcome::ColdOneShot(q) => {
+                    let g_table = generator_comb_table();
+                    let res = mul_add_cold_wnaf(u1, u2, g_table, q)?;
+                    if res.is_infinity() {
+                        return Some(false);
+                    }
+                    let z2 = fe_sqr(res.z);
+                    let lhs = fe_mul(fe_to_mont(r), z2);
+                    if lhs == res.x {
+                        return Some(true);
+                    }
+                    let mut r_plus_n = [0u64; 4];
+                    let mut c = 0u64;
+                    for i in 0..4 {
+                        let (sum, carry) = adc_u64(r[i], N[i], c);
+                        r_plus_n[i] = sum;
+                        c = carry;
+                    }
+                    if c == 0 && cmp_u256(&r_plus_n, &P) == core::cmp::Ordering::Less {
+                        return Some(fe_mul(fe_to_mont(r_plus_n), z2) == res.x);
+                    }
+                    return Some(false);
+                }
+                super::p256_ifma::IfmaOutcome::Fallback(q_opt) => q_opt,
+            }
         } else {
             None
         };
 
-        let res = match ifma_res {
-            Some(pt) => pt,
-            None => {
-                let g_table = generator_comb_table();
-                // Thread-local L1 front cache hit avoids RwLock + HashMap + Arc atomic RMW.
-                LOCAL_Q_CACHE.with(|cell| -> Option<JacPoint> {
-                    if let Some(ptr) = cell.borrow().get_ptr(xy) {
-                        // SAFETY: `Arc<PubkeyCombTable>` stays alive inside `cell` for the
-                        // entire duration of this closure; no mutation occurs during the borrow.
-                        let q_ref = &*ptr;
-                        return Some(mul_add_signed_comb(u1, u2, g_table, q_ref));
-                    }
+        let g_table = generator_comb_table();
+        let res = LOCAL_Q_CACHE.with(|cell| -> Option<JacPoint> {
+            if let Some(ptr) = cell.borrow().get_ptr(xy) {
+                // SAFETY: `Arc<PubkeyCombTable>` stays alive inside `cell` for the
+                // entire duration of this closure; no mutation occurs during the borrow.
+                let q_ref = &*ptr;
+                return Some(mul_add_signed_comb(u1, u2, g_table, q_ref));
+            }
+            let q = match validated_q {
+                Some(q) => q,
+                None => {
                     let qx_raw = from_be_bytes_32(&xy[..32]);
                     let qy_raw = from_be_bytes_32(&xy[32..]);
                     if cmp_u256(&qx_raw, &P) != core::cmp::Ordering::Less
@@ -1805,16 +1852,17 @@ pub(crate) unsafe fn verify_prehash_uncompressed_fast(
                     if y2 != rhs {
                         return Some(JacPoint::INFINITY);
                     }
-                    if let Some(q_arc) = lookup_or_promote_q_comb_slow(xy, q) {
-                        let ptr = cell.borrow_mut().insert(*xy, q_arc);
-                        // SAFETY: `Arc` was just inserted into `cell` and remains alive until return.
-                        Some(mul_add_signed_comb(u1, u2, g_table, &*ptr))
-                    } else {
-                        mul_add_cold_wnaf(u1, u2, g_table, q)
-                    }
-                })?
+                    q
+                }
+            };
+            if let Some(q_arc) = lookup_or_promote_q_comb_slow(xy, q) {
+                let ptr = cell.borrow_mut().insert(*xy, q_arc);
+                // SAFETY: `Arc` was just inserted into `cell` and remains alive until return.
+                Some(mul_add_signed_comb(u1, u2, g_table, &*ptr))
+            } else {
+                mul_add_cold_wnaf(u1, u2, g_table, q)
             }
-        };
+        })?;
 
         if res.is_infinity() {
             return Some(false);

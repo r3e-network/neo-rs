@@ -85,13 +85,22 @@ impl Node {
     /// once; the estimate includes owned buffers but not allocator or lock overhead.
     #[must_use]
     pub fn resolved_retention_stats(&self) -> (usize, usize) {
-        let mut visited = HashSet::<*const Self>::new();
-        let mut pending = vec![self];
+        // Defer allocating a deduplication `HashSet` until a shared `Arc` node
+        // is actually encountered (most warm tries are uniquely owned trees).
+        let mut visited: Option<HashSet<*const Self>> = None;
+        let mut pending: Vec<(&Self, bool)> = Vec::with_capacity(64);
+        pending.push((self, false));
         let mut nodes = 0usize;
         let mut bytes = 0usize;
-        while let Some(node) = pending.pop() {
-            if matches!(node.body, NodeBody::Hash(_) | NodeBody::Empty) || !visited.insert(node) {
+        while let Some((node, is_shared)) = pending.pop() {
+            if matches!(node.body, NodeBody::Hash(_) | NodeBody::Empty) {
                 continue;
+            }
+            if is_shared {
+                let set = visited.get_or_insert_with(|| HashSet::with_capacity(64));
+                if !set.insert(node) {
+                    continue;
+                }
             }
             nodes += 1;
             bytes = bytes.saturating_add(mem::size_of::<Self>());
@@ -99,14 +108,16 @@ impl Node {
                 NodeBody::Branch(children) => {
                     bytes = bytes
                         .saturating_add(BRANCH_CHILD_COUNT * mem::size_of::<Option<Arc<Self>>>());
-                    pending.extend(children.iter().flatten().map(Arc::as_ref));
+                    for child in children.iter().flatten() {
+                        pending.push((child.as_ref(), Arc::strong_count(child) > 1));
+                    }
                 }
                 NodeBody::Extension { key, next } => {
                     if key.spilled() {
                         bytes = bytes.saturating_add(key.capacity());
                     }
                     if let Some(next) = next {
-                        pending.push(next.as_ref());
+                        pending.push((next.as_ref(), Arc::strong_count(next) > 1));
                     }
                 }
                 NodeBody::Leaf(value) => {

@@ -95,7 +95,16 @@ impl PersistenceDataCache {
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
 
         if self.has_backing_find() || self.commit_parent.is_some() {
-            let overlays = {
+            let has_raw = (self
+                .shared
+                .singleton_raw_prefix_mask
+                .load(Ordering::Acquire)
+                | self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire))
+                != 0;
+            let dict_non_empty = self.shared.dictionary_non_empty.load(Ordering::Acquire);
+            let overlays = if !has_raw && !dict_non_empty {
+                Vec::new()
+            } else {
                 let mut state = self.shared.inner.write();
                 let InnerState {
                     dictionary,
@@ -490,6 +499,13 @@ impl PersistenceDataCache {
             cur = layer.commit_parent.as_deref();
         }
 
+        let raw_prefix_bytes = key_prefix.map(|prefix| prefix.as_bytes());
+        let raw_matches_prefix = |raw_k: &[u8]| -> bool {
+            match raw_prefix_bytes.as_deref() {
+                None => true,
+                Some(p) => raw_k.starts_with(p),
+            }
+        };
         let raw_arenas_may_match = match key_prefix {
             None => true,
             Some(prefix) => prefix.is_short_raw() || prefix.id == -4 || prefix.id == i32::MIN,
@@ -517,6 +533,99 @@ impl PersistenceDataCache {
             // (preventing root-cache write contention under Block-STM) and return owned clones.
             let is_self = std::ptr::eq(layer, self);
             if is_self {
+                let state = layer.shared.inner.read();
+                let needs_write = state.dictionary.iter().any(|(key, trackable)| {
+                    matches!(
+                        trackable.state,
+                        TrackState::Added | TrackState::Changed | TrackState::None
+                    ) && matches_filters(key)
+                        && !state.live_cells.contains_key(key)
+                });
+                if !needs_write {
+                    let layer_mirrors = layer.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
+                    if !state.dictionary.is_empty() {
+                        for (key, trackable) in &state.dictionary {
+                            if !matches_filters(key) {
+                                continue;
+                            }
+                            match trackable.state {
+                                TrackState::Added | TrackState::Changed | TrackState::None => {
+                                    let cell = state
+                                        .live_cells
+                                        .get(key)
+                                        .expect("checked live_cells above")
+                                        .clone();
+                                    collected.push((
+                                        key.clone(),
+                                        depth,
+                                        seq,
+                                        Some(OverlayStorageItem::Live(cell)),
+                                    ));
+                                    seq += 1;
+                                }
+                                TrackState::Deleted => {
+                                    collected.push((key.clone(), depth, seq, None));
+                                    seq += 1;
+                                }
+                                TrackState::NotFound => {
+                                    if layer_mirrors & Self::overlay_mirror_bit(key.id) != 0 {
+                                        collected.push((key.clone(), depth, seq, None));
+                                        seq += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if raw_arenas_may_match {
+                        for (raw_k, raw_v) in state.bulk_raw_writes.iter() {
+                            if !raw_matches_prefix(raw_k) {
+                                continue;
+                            }
+                            let sk = StorageKey::from_bytes(raw_k);
+                            if matches_filters(&sk) {
+                                collected.push((
+                                    sk,
+                                    depth,
+                                    seq,
+                                    Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
+                                ));
+                                seq += 1;
+                            }
+                        }
+                        for (raw_k, raw_v) in &state.owned_raw_writes {
+                            if !raw_matches_prefix(raw_k) {
+                                continue;
+                            }
+                            let sk = StorageKey::from_bytes(raw_k);
+                            if matches_filters(&sk) {
+                                collected.push((
+                                    sk,
+                                    depth,
+                                    seq,
+                                    Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
+                                ));
+                                seq += 1;
+                            }
+                        }
+                        for (raw_k, raw_v) in &state.singleton_raw_writes {
+                            if !raw_matches_prefix(raw_k) {
+                                continue;
+                            }
+                            let sk = StorageKey::from_bytes(raw_k);
+                            if matches_filters(&sk) {
+                                collected.push((
+                                    sk,
+                                    depth,
+                                    seq,
+                                    Some(OverlayStorageItem::Owned(StorageItem::from_slice(raw_v))),
+                                ));
+                                seq += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                drop(state);
                 let mut state = layer.shared.inner.write();
                 let layer_mirrors = layer.shared.overlay_mirrors_mask.load(Ordering::Relaxed);
                 let InnerState {
@@ -563,6 +672,9 @@ impl PersistenceDataCache {
                 }
                 if raw_arenas_may_match {
                     for (raw_k, raw_v) in bulk_raw_writes.iter() {
+                        if !raw_matches_prefix(raw_k) {
+                            continue;
+                        }
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
                             collected.push((
@@ -575,6 +687,9 @@ impl PersistenceDataCache {
                         }
                     }
                     for (raw_k, raw_v) in owned_raw_writes.iter() {
+                        if !raw_matches_prefix(raw_k) {
+                            continue;
+                        }
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
                             collected.push((
@@ -587,6 +702,9 @@ impl PersistenceDataCache {
                         }
                     }
                     for (raw_k, raw_v) in singleton_raw_writes.iter() {
+                        if !raw_matches_prefix(raw_k) {
+                            continue;
+                        }
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
                             collected.push((
@@ -632,6 +750,9 @@ impl PersistenceDataCache {
                 }
                 if raw_arenas_may_match {
                     for (raw_k, raw_v) in state.bulk_raw_writes.iter() {
+                        if !raw_matches_prefix(raw_k) {
+                            continue;
+                        }
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
                             collected.push((
@@ -644,6 +765,9 @@ impl PersistenceDataCache {
                         }
                     }
                     for (raw_k, raw_v) in &state.owned_raw_writes {
+                        if !raw_matches_prefix(raw_k) {
+                            continue;
+                        }
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
                             collected.push((
@@ -656,6 +780,9 @@ impl PersistenceDataCache {
                         }
                     }
                     for (raw_k, raw_v) in &state.singleton_raw_writes {
+                        if !raw_matches_prefix(raw_k) {
+                            continue;
+                        }
                         let sk = StorageKey::from_bytes(raw_k);
                         if matches_filters(&sk) {
                             collected.push((

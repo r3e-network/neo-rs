@@ -2224,6 +2224,18 @@ impl<'txn> ReadCursor<'txn> {
     }
 
     #[inline]
+    pub(crate) fn set_exact(&mut self, key: &[u8]) -> Option<&[u8]> {
+        self.get_op(
+            mdbx_sys::MDBX_val {
+                iov_len: key.len(),
+                iov_base: key.as_ptr() as *mut c_void,
+            },
+            mdbx_sys::MDBX_SET,
+        )
+        .map(|(_, v)| v)
+    }
+
+    #[inline]
     pub(crate) fn first(&mut self) -> Option<(&[u8], &[u8])> {
         self.get_op(
             mdbx_sys::MDBX_val {
@@ -2631,6 +2643,43 @@ pub(super) fn fetch_range_chunk_inner(
     (merged, all_exhausted && !truncated)
 }
 
+/// Sorted multi-get reusing one `ReadCursor` per touched `DataTable`.
+///
+/// `order` contains `(table, logical_key, orig_idx)` entries sorted by `(table as u8, logical_key)`.
+pub(crate) fn multi_get_logical_sorted(
+    txn: &Transaction<'_, RO, MdbxMapMode>,
+    tables: MdbxTables,
+    static_files: &StaticFileStore,
+    order: &[(DataTable, &[u8], usize)],
+    out: &mut [Option<Vec<u8>>],
+) {
+    let mut i = 0usize;
+    while i < order.len() {
+        let table = order[i].0;
+        let dbi = tables.dbi(table);
+        let mut cursor = ReadCursor::open(txn, dbi);
+        let mut scratch = AlignedU32Key::default();
+        while i < order.len() && order[i].0 == table {
+            let (_, logical_key, orig_idx) = order[i];
+            let phys_key = encode_physical_key(table, logical_key, &mut scratch);
+            if let Some(raw_val) = cursor.set_exact(phys_key) {
+                match with_decoded_tagged_value(raw_val, static_files, <[u8]>::to_vec) {
+                    Ok(val) => out[orig_idx] = Some(val),
+                    Err(StorageError::KeyNotFound { .. }) => {}
+                    Err(err) => {
+                        tracing::error!(
+                            target: "neo::storage",
+                            error = %err,
+                            "MDBX sorted multi-get decode failed"
+                        );
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 /// Lazy chunked cursor iterator over short-lived `MDBX` read-only transactions.
 ///
 /// Opens an `RO` transaction only per chunk refill and drops it immediately so
@@ -2646,6 +2695,7 @@ pub(crate) struct MdbxRangeIter {
     last_yielded_key: Option<Vec<u8>>,
     exhausted: bool,
     initial_pull: bool,
+    next_chunk_limit: usize,
 }
 
 impl MdbxRangeIter {
@@ -2668,6 +2718,7 @@ impl MdbxRangeIter {
             last_yielded_key: None,
             exhausted: false,
             initial_pull: true,
+            next_chunk_limit: 64,
         }
     }
 
@@ -2679,7 +2730,9 @@ impl MdbxRangeIter {
             self.initial_pull = false;
             1
         } else {
-            64
+            let cur = self.next_chunk_limit;
+            self.next_chunk_limit = (cur.saturating_mul(4)).min(1024);
+            cur
         };
         let txn = MdbxStore::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
         let (rows, exhausted) = fetch_range_chunk(

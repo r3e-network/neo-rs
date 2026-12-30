@@ -345,9 +345,135 @@ pub(crate) fn try_hash256_shani(data: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
+/// Computes `SHA256(SHA256(concat(chunks)))` with the intermediate 32-byte digest
+/// kept entirely inside XMM registers (zero FFI, zero heap buffer).
+///
+/// # Safety
+/// Caller must verify `has_shani()` is true before calling.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse4.1,ssse3")]
+pub(crate) unsafe fn hash256_chunks_shani(chunks: &[&[u8]]) -> [u8; 32] {
+    // SAFETY: All pointer reads/writes stay within each chunk or the 64-byte stack buffer.
+    unsafe {
+        let (mut state0, mut state1, shuf_mask) = initial_state();
+        let mut block = [0u8; 64];
+        let mut buf_len = 0usize;
+        let mut total_len = 0u64;
+
+        for &chunk in chunks {
+            total_len = total_len.wrapping_add(chunk.len() as u64);
+            let mut offset = 0usize;
+            if buf_len > 0 {
+                let need = 64 - buf_len;
+                let take = need.min(chunk.len());
+                block[buf_len..buf_len + take].copy_from_slice(&chunk[..take]);
+                buf_len += take;
+                offset = take;
+                if buf_len == 64 {
+                    compress_block(&mut state0, &mut state1, block.as_ptr(), shuf_mask);
+                    buf_len = 0;
+                }
+            }
+            while offset + 64 <= chunk.len() {
+                compress_block(
+                    &mut state0,
+                    &mut state1,
+                    chunk.as_ptr().add(offset),
+                    shuf_mask,
+                );
+                offset += 64;
+            }
+            let rem = chunk.len() - offset;
+            if rem > 0 {
+                block[..rem].copy_from_slice(&chunk[offset..]);
+                buf_len = rem;
+            }
+        }
+
+        block[buf_len] = 0x80;
+        let bit_len = total_len.wrapping_mul(8);
+        if buf_len < 56 {
+            block[buf_len + 1..56].fill(0);
+            block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            compress_block(&mut state0, &mut state1, block.as_ptr(), shuf_mask);
+        } else {
+            block[buf_len + 1..64].fill(0);
+            compress_block(&mut state0, &mut state1, block.as_ptr(), shuf_mask);
+            block = [0u8; 64];
+            block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            compress_block(&mut state0, &mut state1, block.as_ptr(), shuf_mask);
+        }
+
+        let msg0 = _mm_shuffle_epi32(_mm_unpackhi_epi64(state0, state1), 0xB1);
+        let msg1 = _mm_shuffle_epi32(_mm_unpacklo_epi64(state0, state1), 0xB1);
+        let msg2 = _mm_set_epi32(0, 0, 0, 0x8000_0000u32 as i32);
+        let msg3 = _mm_set_epi32(256, 0, 0, 0);
+
+        let (mut out0, mut out1, _) = initial_state();
+        compress_vectors(&mut out0, &mut out1, msg0, msg1, msg2, msg3);
+        store_state(out0, out1, shuf_mask)
+    }
+}
+
+/// Safe runtime-dispatched hardware SHA-NI register-fused `SHA256(SHA256(concat(chunks)))`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn try_hash256_chunks_shani(chunks: &[&[u8]]) -> Option<[u8; 32]> {
+    if has_shani() {
+        // SAFETY: `has_shani()` verified `sha`, `sse4.1`, and `ssse3`.
+        Some(unsafe { hash256_chunks_shani(chunks) })
+    } else {
+        None
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shani_chunks_match_ring_across_boundaries() {
+        if !has_shani() {
+            return;
+        }
+        let pattern: Vec<u8> = (0..300).map(|i| ((i * 53 + 17) & 0xFF) as u8).collect();
+        for len in [
+            0usize, 1, 32, 54, 55, 56, 63, 64, 65, 119, 120, 127, 128, 255, 300,
+        ] {
+            let data = &pattern[..len];
+            let ring_sha = ring::digest::digest(&ring::digest::SHA256, data);
+            let ring_h256 = ring::digest::digest(&ring::digest::SHA256, ring_sha.as_ref());
+            let splits: &[Vec<&[u8]>] = &[
+                vec![],
+                vec![data],
+                vec![&data[..len / 2], &data[len / 2..]],
+                vec![
+                    &data[..len / 3],
+                    &data[len / 3..(2 * len) / 3],
+                    &data[(2 * len) / 3..],
+                ],
+                vec![
+                    &[],
+                    &data[..len.min(5)],
+                    &data[len.min(5)..len.min(64)],
+                    &[],
+                    &data[len.min(64)..],
+                ],
+            ];
+            for (i, chunks) in splits.iter().enumerate() {
+                if i == 0 && len != 0 {
+                    continue;
+                }
+                // SAFETY: `has_shani()` checked above.
+                let fast = unsafe { hash256_chunks_shani(chunks) };
+                assert_eq!(
+                    fast.as_slice(),
+                    ring_h256.as_ref(),
+                    "hash256_chunks mismatch at len={len} split={i}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn shani_matches_ring_across_all_block_boundaries() {

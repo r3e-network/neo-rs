@@ -386,6 +386,16 @@ impl Node {
         }
     }
 
+    /// Replaces a leaf node's stored value with an owned buffer without copying.
+    #[inline]
+    pub(super) fn overwrite_leaf_value_owned(&mut self, new_value: Vec<u8>) {
+        if let NodeBody::Leaf(value) = &mut self.body {
+            *value = new_value;
+            self.reference = 1;
+            self.set_dirty();
+        }
+    }
+
     /// Consumes a leaf node and returns its owned value bytes.
     #[inline]
     #[must_use]

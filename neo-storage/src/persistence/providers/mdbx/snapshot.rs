@@ -469,6 +469,7 @@ struct MdbxBorrowedRangeIter<'a> {
     last_yielded_key: Option<Vec<u8>>,
     exhausted: bool,
     initial_pull: bool,
+    next_chunk_limit: usize,
 }
 
 impl<'a> MdbxBorrowedRangeIter<'a> {
@@ -488,6 +489,7 @@ impl<'a> MdbxBorrowedRangeIter<'a> {
             last_yielded_key: None,
             exhausted: false,
             initial_pull: true,
+            next_chunk_limit: 64,
         }
     }
 
@@ -499,7 +501,9 @@ impl<'a> MdbxBorrowedRangeIter<'a> {
             self.initial_pull = false;
             1
         } else {
-            64
+            let cur = self.next_chunk_limit;
+            self.next_chunk_limit = (cur.saturating_mul(4)).min(1024);
+            cur
         };
         let (rows, exhausted) = if let Some(tx) = self.unpinned_tx.as_ref() {
             fetch_range_chunk(
@@ -754,6 +758,47 @@ impl StoreSnapshot for MdbxSnapshot {
             return Vec::new();
         }
         let has_pending = self.has_pending_changes.load(Ordering::Acquire);
+        if keys.len() >= 16 {
+            let mut out = vec![None; keys.len()];
+            if !has_pending {
+                let mut order: Vec<(DataTable, &[u8], usize)> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &key)| (classify_data_key(key), key, idx))
+                    .collect();
+                order.sort_unstable_by(|a, b| (a.0 as u8, a.1).cmp(&(b.0 as u8, b.1)));
+                self.with_ro_txn(|txn| {
+                    super::store::multi_get_logical_sorted(
+                        txn,
+                        self.tables,
+                        &self.static_files,
+                        &order,
+                        &mut out,
+                    );
+                });
+                return out;
+            }
+            let pending = self.pending_changes.lock();
+            let mut order: Vec<(DataTable, &[u8], usize)> = Vec::with_capacity(keys.len());
+            for (idx, &key) in keys.iter().enumerate() {
+                if let Some(entry) = pending.get(key) {
+                    out[idx] = entry.clone();
+                } else {
+                    order.push((classify_data_key(key), key, idx));
+                }
+            }
+            order.sort_unstable_by(|a, b| (a.0 as u8, a.1).cmp(&(b.0 as u8, b.1)));
+            self.with_ro_txn(|txn| {
+                super::store::multi_get_logical_sorted(
+                    txn,
+                    self.tables,
+                    &self.static_files,
+                    &order,
+                    &mut out,
+                );
+            });
+            return out;
+        }
         if !has_pending {
             return self.with_ro_txn(|txn| {
                 let txn_raw = txn.txn().0;
@@ -776,6 +821,30 @@ impl StoreSnapshot for MdbxSnapshot {
                     get_logical_with_tables(txn_raw, self.tables, key, &self.static_files)
                 })
                 .collect()
+        })
+    }
+
+    fn find_all_bytes(
+        &self,
+        prefix: Option<&[u8]>,
+        direction: SeekDirection,
+    ) -> crate::persistence::store_snapshot::RawScanRows {
+        if self.has_pending_changes.load(Ordering::Acquire) {
+            let owned_prefix = prefix.map(<[u8]>::to_vec);
+            return self.find(owned_prefix.as_ref(), direction).collect();
+        }
+        self.with_ro_txn(|txn| {
+            fetch_range_chunk(
+                txn,
+                self.tables,
+                &self.static_files,
+                prefix,
+                None,
+                direction,
+                None,
+                usize::MAX,
+            )
+            .0
         })
     }
 

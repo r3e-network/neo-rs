@@ -721,7 +721,7 @@ impl PersistenceDataCache {
             return Ok(());
         }
         self.refresh_if_store_changed();
-        if self.has_on_update.load(Ordering::Acquire) || self.hot_key_cache.is_some() {
+        if self.has_on_update.load(Ordering::Acquire) {
             for (key, item, existed) in entries {
                 if existed {
                     self.try_update(key, item)?;
@@ -730,6 +730,11 @@ impl PersistenceDataCache {
                 }
             }
             return Ok(());
+        }
+        if let Some(ref cache) = self.hot_key_cache {
+            for (key, _, _) in &entries {
+                cache.invalidate(key);
+            }
         }
         let observer = self.current_access_observer();
         let mut written_keys = if observer.is_some() {

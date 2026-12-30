@@ -56,7 +56,7 @@ where
     }
 
     /// Counts the dirty nodes reachable from `node`, stopping once `limit` is reached.
-    pub(super) fn count_dirty_nodes_up_to(node: &Node, limit: usize) -> usize {
+    pub(crate) fn count_dirty_nodes_up_to(node: &Node, limit: usize) -> usize {
         if !node.is_dirty() || limit == 0 {
             return 0;
         }

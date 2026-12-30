@@ -135,26 +135,6 @@ pub(crate) fn root_height_key(root_hash: &UInt256) -> StorageKey {
     StorageKey::from_slice(STATE_ROOT_STORAGE_ID, &key)
 }
 
-/// Stages a `root_hash -> height (u32 BE)` index entry inside `snapshot`.
-pub(crate) fn stage_root_height_in_snapshot(
-    snapshot: &PersistenceDataCache,
-    root_hash: &UInt256,
-    height: u32,
-) -> Result<(), StateServiceError> {
-    let key = root_height_key(root_hash);
-    let item = StorageItem::from_bytes(height.to_be_bytes().to_vec());
-    let res = if snapshot.try_get_uncached(&key).is_some() {
-        snapshot.try_update(key, item)
-    } else {
-        snapshot.try_add(key, item)
-    };
-    res.map_err(|e| {
-        StateServiceError::new(format!(
-            "failed to stage root-height index for {root_hash} at height {height}: {e}"
-        ))
-    })
-}
-
 /// Builds the fixed 37-byte raw store key for a `root_hash -> height (u32 BE)` index entry.
 #[inline]
 pub(crate) fn root_height_raw_key(root_hash: &UInt256) -> [u8; 37] {

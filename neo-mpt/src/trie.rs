@@ -255,7 +255,7 @@ where
             ));
         }
 
-        let (resolved_path, start) = Self::seek_node(&mut self.cache, &mut self.root, &path)?;
+        let (mut resolved_path, start) = Self::seek_node(&mut self.cache, &mut self.root, &path)?;
 
         let mut offset = 0;
         if let Some(ref from_vec) = from_path
@@ -279,8 +279,8 @@ where
         let mut results = Vec::new();
         Self::traverse(
             &mut self.cache,
-            start,
-            resolved_path,
+            start.as_ref(),
+            &mut resolved_path,
             from_path.as_deref().unwrap_or(&[]),
             offset,
             max_results,

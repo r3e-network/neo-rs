@@ -55,6 +55,13 @@ pub trait StoreSnapshot:
         keys.iter().map(|key| self.try_get_bytes(key)).collect()
     }
 
+    /// Collects all entries matching `prefix` in `direction`. Backends backed by
+    /// MVCC cursors may hold one transaction/cursor across the entire scan.
+    fn find_all_bytes(&self, prefix: Option<&[u8]>, direction: SeekDirection) -> RawScanRows {
+        let owned_prefix = prefix.map(<[u8]>::to_vec);
+        self.find(owned_prefix.as_ref(), direction).collect()
+    }
+
     /// Returns `true` when batched pre-execution `multi_get` warming reduces I/O
     /// or lock latency (true for disk-backed engines like RocksDB; false for
     /// in-memory maps where prewarming into an overlay dictionary is pure overhead).

@@ -146,8 +146,13 @@ impl GlobalNodeCache {
     }
 
     #[inline]
+    fn shard_index(&self, key: &UInt256) -> usize {
+        (key.as_ref()[0] as usize) & self.shard_mask
+    }
+
+    #[inline]
     fn shard(&self, key: &UInt256) -> &NodeCacheShard {
-        &self.shards[(key.as_ref()[0] as usize) & self.shard_mask]
+        &self.shards[self.shard_index(key)]
     }
 
     /// Gets a cached node by hash, updating hit/miss statistics.
@@ -210,6 +215,52 @@ impl GlobalNodeCache {
             shard.misses.fetch_add(misses, Ordering::Relaxed);
             return results;
         }
+        if keys.len() >= 32 {
+            let mut order: Vec<(usize, usize)> = keys
+                .iter()
+                .enumerate()
+                .map(|(idx, key)| (self.shard_index(key), idx))
+                .collect();
+            order.sort_unstable_by_key(|&(shard_idx, _)| shard_idx);
+            let mut results = vec![None; keys.len()];
+            let mut pos = 0usize;
+            while pos < order.len() {
+                let shard_idx = order[pos].0;
+                let start = pos;
+                while pos < order.len() && order[pos].0 == shard_idx {
+                    pos += 1;
+                }
+                let shard = &self.shards[shard_idx];
+                if shard.len.load(Ordering::Acquire) == 0 {
+                    shard
+                        .misses
+                        .fetch_add((pos - start) as u64, Ordering::Relaxed);
+                    continue;
+                }
+                let mut hits = 0u64;
+                let mut misses = 0u64;
+                let guard = shard.lru.read();
+                for &(_, orig_idx) in &order[start..pos] {
+                    match guard.peek(&keys[orig_idx]) {
+                        Some(node) => {
+                            hits += 1;
+                            results[orig_idx] = Some(Arc::clone(node));
+                        }
+                        None => {
+                            misses += 1;
+                        }
+                    }
+                }
+                drop(guard);
+                if hits != 0 {
+                    shard.hits.fetch_add(hits, Ordering::Relaxed);
+                }
+                if misses != 0 {
+                    shard.misses.fetch_add(misses, Ordering::Relaxed);
+                }
+            }
+            return results;
+        }
         keys.iter().map(|key| self.get(key)).collect()
     }
 
@@ -236,8 +287,29 @@ impl GlobalNodeCache {
             shard.len.store(guard.len(), Ordering::Release);
             return;
         }
-        for (key, value) in items {
-            self.put(key, value);
+        let mut collected: Vec<(usize, UInt256, Arc<Node>)> = items
+            .into_iter()
+            .map(|(key, value)| (self.shard_index(&key), key, value))
+            .collect();
+        if collected.len() < 32 {
+            for (shard_idx, key, value) in collected {
+                let shard = &self.shards[shard_idx];
+                let mut guard = shard.lru.write();
+                guard.push(key, value);
+                shard.len.store(guard.len(), Ordering::Release);
+            }
+            return;
+        }
+        collected.sort_unstable_by_key(|(shard_idx, _, _)| *shard_idx);
+        let mut iter = collected.into_iter().peekable();
+        while let Some(&(shard_idx, _, _)) = iter.peek() {
+            let shard = &self.shards[shard_idx];
+            let mut guard = shard.lru.write();
+            while let Some((cur, key, value)) = iter.next_if(|(s, _, _)| *s == shard_idx) {
+                let _ = cur;
+                guard.push(key, value);
+            }
+            shard.len.store(guard.len(), Ordering::Release);
         }
     }
 
@@ -255,8 +327,62 @@ impl GlobalNodeCache {
 
     /// Batch-removes nodes from their owning shards.
     pub fn remove_batch<'a>(&self, keys: impl IntoIterator<Item = &'a UInt256>) {
-        for key in keys {
-            self.remove(key);
+        if self.shards.len() == 1 {
+            let shard = &self.shards[0];
+            if shard.len.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let mut guard = shard.lru.write();
+            let mut removed = false;
+            for key in keys {
+                if guard.pop(key).is_some() {
+                    removed = true;
+                }
+            }
+            if removed {
+                shard.len.store(guard.len(), Ordering::Release);
+            }
+            return;
+        }
+        let mut collected: Vec<(usize, &UInt256)> = keys
+            .into_iter()
+            .map(|key| (self.shard_index(key), key))
+            .collect();
+        if collected.len() < 32 {
+            for (shard_idx, key) in collected {
+                let shard = &self.shards[shard_idx];
+                if shard.len.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
+                let mut guard = shard.lru.write();
+                if guard.pop(key).is_some() {
+                    shard.len.store(guard.len(), Ordering::Release);
+                }
+            }
+            return;
+        }
+        collected.sort_unstable_by_key(|&(shard_idx, _)| shard_idx);
+        let mut pos = 0usize;
+        while pos < collected.len() {
+            let shard_idx = collected[pos].0;
+            let start = pos;
+            while pos < collected.len() && collected[pos].0 == shard_idx {
+                pos += 1;
+            }
+            let shard = &self.shards[shard_idx];
+            if shard.len.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let mut guard = shard.lru.write();
+            let mut removed = false;
+            for &(_, key) in &collected[start..pos] {
+                if guard.pop(key).is_some() {
+                    removed = true;
+                }
+            }
+            if removed {
+                shard.len.store(guard.len(), Ordering::Release);
+            }
         }
     }
 
