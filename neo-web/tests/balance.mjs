@@ -1187,6 +1187,7 @@ test("staleOpen clears prior chain UI and blocks sync while newer start is in fl
       if (method === "chain_open") return { chain: nextChain++, index: lastHeaderIndex, hash: `0xhash_${lastHeaderIndex}` };
       if (method === "chain_close") return {};
       if (method === "chain_tip") { syncCalls++; return { index: lastHeaderIndex, hash: `0xhash_${lastHeaderIndex}` }; }
+      if (method === "account_import") return { address: "NImported", scriptHash: account };
       throw new Error(`unexpected ${method}`);
     },
   };
@@ -1195,9 +1196,13 @@ test("staleOpen clears prior chain UI and blocks sync while newer start is in fl
     NeoRpc: class { constructor() { return rpc; } },
   });
   await fire("connect", "submit");
+  elements.key.value = "0x" + "11".repeat(32);
+  await fire("import");
   elements.anchor.value = "10";
   await fire("start"); // S0 at 80 (calls 1..4)
   assert.match(elements["anchor-info"].textContent, /block 80/);
+  assert.equal(elements.build.disabled, false);
+  elements.follow.checked = true;
   const callsBeforeRace = syncCalls;
 
   elements.anchor.value = "40";
@@ -1213,6 +1218,8 @@ test("staleOpen clears prior chain UI and blocks sync while newer start is in fl
 
   assert.equal(elements["anchor-info"].textContent, "none");
   assert.equal(elements.sync.disabled, true);
+  assert.equal(elements.follow.disabled, true);
+  assert.equal(elements.follow.checked, false);
   assert.equal(elements.check.disabled, true);
   assert.equal(elements.build.disabled, true);
   await fire("sync");
@@ -1222,6 +1229,145 @@ test("staleOpen clears prior chain UI and blocks sync while newer start is in fl
   await s2;
   assert.match(elements["anchor-info"].textContent, /block 90/);
   assert.equal(elements.sync.disabled, false);
+});
+
+test("anchor rejects negative, fractional, and non-integer values without bumping start", async () => {
+  let blockCountCalls = 0;
+  let releaseStart;
+  const rpc = {
+    blockCount() {
+      blockCountCalls++;
+      if (blockCountCalls === 2) {
+        return new Promise((resolve) => { releaseStart = () => resolve(81); });
+      }
+      return Promise.resolve(81);
+    },
+    async header() { return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    async blockHash() { return "0xhash_80"; },
+  };
+  const web = {
+    request(method) {
+      if (method === "chain_open") return { chain: 0, index: 80, hash: "0xhash_80" };
+      if (method === "chain_close") return {};
+      if (method === "chain_tip") return { index: 80, hash: "0xhash_80" };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const { elements, fire } = loadPage(LightClient, {
+    loadNeoWeb: async () => web,
+    NeoRpc: class { constructor() { return rpc; } },
+  });
+  await fire("connect", "submit");
+  elements.anchor.value = "0";
+  const pendingStart = fire("start");
+  await new Promise((r) => setImmediate(r));
+
+  for (const bad of ["-1", "1.5", "1e3", "abc", "9007199254740993"]) {
+    elements.anchor.value = bad;
+    await fire("start");
+    assert.match(elements.status.textContent, /is not a block offset/);
+  }
+  assert.equal(blockCountCalls, 2);
+
+  releaseStart();
+  await pendingStart;
+  assert.match(elements["anchor-info"].textContent, /block 80/);
+});
+
+test("close failure still clears stale UI and concurrent connect shares loadNeoWeb", async () => {
+  let loadCalls = 0;
+  let releaseFirstLoad;
+  let failLoad = true;
+  let closeThrows = false;
+  let blockCountCalls = 0;
+  let blockHashCalls = 0;
+  let lastHeaderIndex = 0;
+  let releaseS1Hash;
+  let releaseS2Outer;
+  let rejectS2Inner;
+  const rpc = {
+    blockCount() {
+      blockCountCalls++;
+      if (blockCountCalls === 7) {
+        return new Promise((resolve) => { releaseS2Outer = resolve; });
+      }
+      if (blockCountCalls === 8) {
+        return new Promise((_res, rej) => { rejectS2Inner = rej; });
+      }
+      return Promise.resolve(91);
+    },
+    async header(h) { lastHeaderIndex = h; return new Uint8Array(112); },
+    async designatedByRole() { return []; },
+    blockHash(h) {
+      blockHashCalls++;
+      if (blockHashCalls === 2) {
+        return new Promise((resolve) => { releaseS1Hash = () => resolve(`0xhash_${h}`); });
+      }
+      return Promise.resolve(`0xhash_${h}`);
+    },
+  };
+  const web = {
+    request(method) {
+      if (method === "chain_open") return { chain: 0, index: lastHeaderIndex, hash: `0xhash_${lastHeaderIndex}` };
+      if (method === "chain_close") {
+        if (closeThrows) throw new Error("close boom");
+        return {};
+      }
+      if (method === "chain_tip") return { index: lastHeaderIndex, hash: `0xhash_${lastHeaderIndex}` };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const { elements, fire } = loadPage(LightClient, {
+    loadNeoWeb: () => {
+      loadCalls++;
+      if (failLoad) {
+        failLoad = false;
+        return new Promise((_res, rej) => { releaseFirstLoad = () => rej(new Error("wasm failed")); });
+      }
+      if (loadCalls === 2) {
+        return new Promise((resolve) => { releaseFirstLoad = () => resolve(web); });
+      }
+      return Promise.resolve(web);
+    },
+    NeoRpc: class { constructor() { return rpc; } },
+  });
+
+  const failedConnect = fire("connect", "submit");
+  await new Promise((r) => setImmediate(r));
+  releaseFirstLoad();
+  await failedConnect;
+  assert.equal(loadCalls, 1);
+  assert.equal(elements.status.textContent, "wasm failed");
+
+  const c1 = fire("connect", "submit");
+  const c2 = fire("connect", "submit");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(loadCalls, 2);
+  releaseFirstLoad();
+  await Promise.all([c1, c2]);
+
+  elements.anchor.value = "10";
+  await fire("start"); // S0 at 80 (calls 2..5)
+  assert.match(elements["anchor-info"].textContent, /block 80/);
+
+  elements.anchor.value = "40";
+  const s1 = fire("start"); // S1 at 50 (calls 6..7)
+  await new Promise((r) => setImmediate(r));
+  elements.anchor.value = "0";
+  const s2 = fire("start"); // S2 (outer call 8, inner call 9)
+  await new Promise((r) => setImmediate(r));
+  releaseS1Hash();
+  releaseS2Outer(91);
+  await new Promise((r) => setImmediate(r));
+  await s1;
+
+  closeThrows = true;
+  rejectS2Inner(new Error("s2 failed"));
+  await s2;
+  assert.equal(elements["anchor-info"].textContent, "none");
+  assert.equal(elements.sync.disabled, true);
+  assert.equal(elements.status.textContent, "s2 failed");
 });
 
 test("programmatic balance-account fill on import invalidates in-flight check", async () => {

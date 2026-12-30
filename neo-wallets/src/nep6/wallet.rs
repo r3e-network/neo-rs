@@ -296,6 +296,34 @@ impl Nep6Wallet {
         })
     }
 
+    pub(super) fn write_new_json_file(path: &str, json: &str) -> WalletResult<()> {
+        let target_path = Path::new(path);
+        let parent = target_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut handle = options.open(target_path)?;
+        let write_res = (move || -> std::io::Result<()> {
+            std::io::Write::write_all(&mut handle, json.as_bytes())?;
+            handle.sync_all()
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(target_path);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn write_json_file(path: &str, json: &str) -> WalletResult<()> {
         static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

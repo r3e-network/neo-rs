@@ -298,11 +298,21 @@ impl<B: SigningBackend> AccountIndex<B> {
     ) {
         let mut inner = self.inner.write();
         if make_default {
-            inner.accounts.insert(script_hash, account);
+            let old = inner.accounts.insert(script_hash, Arc::clone(&account));
+            if let Some(old) = old
+                && !Arc::ptr_eq(&old, &account)
+            {
+                old.set_default(false);
+            }
             Self::mark_default_locked(&mut inner, Some(script_hash));
         } else {
             account.set_default(inner.default == Some(script_hash));
-            inner.accounts.insert(script_hash, account);
+            let old = inner.accounts.insert(script_hash, Arc::clone(&account));
+            if let Some(old) = old
+                && !Arc::ptr_eq(&old, &account)
+            {
+                old.set_default(false);
+            }
         }
     }
 
@@ -502,5 +512,38 @@ mod tests {
                 None => assert!(flagged.is_empty()),
             }
         }
+    }
+
+    #[test]
+    fn account_index_insert_clears_displaced_default() {
+        let cfg = Arc::new(ProtocolSettings::default());
+        let k1 = KeyPair::generate().unwrap();
+        let h1 = k1.get_script_hash();
+        let pk = k1.compressed_public_key();
+        let pkh: [u8; 20] = h1.to_bytes().try_into().unwrap();
+        let a1 = Arc::new(
+            ExternalKeyAccount::new(DummyBackend, Arc::clone(&cfg), None, &pk, pkh).unwrap(),
+        );
+        let a2 = Arc::new(
+            ExternalKeyAccount::new(DummyBackend, Arc::clone(&cfg), None, &pk, pkh).unwrap(),
+        );
+        let a3 = Arc::new(ExternalKeyAccount::new(DummyBackend, cfg, None, &pk, pkh).unwrap());
+
+        let mut map = HashMap::new();
+        map.insert(h1, Arc::clone(&a1));
+        let index = AccountIndex::new(map, h1);
+        assert!(a1.is_default());
+
+        index.insert(h1, Arc::clone(&a2), false);
+        assert!(!a1.is_default());
+        assert!(a2.is_default());
+
+        index.insert(h1, Arc::clone(&a3), true);
+        assert!(!a2.is_default());
+        assert!(a3.is_default());
+
+        // Re-inserting the same Arc leaves it marked default.
+        index.insert(h1, Arc::clone(&a3), false);
+        assert!(a3.is_default());
     }
 }

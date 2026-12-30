@@ -1,5 +1,5 @@
 use super::wallet::Nep6Wallet;
-use crate::wallet::{Wallet, WalletFactory};
+use crate::wallet::{Wallet, WalletError, WalletFactory};
 use neo_protocol::ProtocolSettings;
 use std::sync::Arc;
 
@@ -31,7 +31,13 @@ impl WalletFactory for Nep6WalletFactory {
         // Retain the password so accounts added to this wallet can be NEP-2
         // encrypted before they are written to disk.
         wallet.remember_password(password);
-        wallet.save().map_err(|e| e.to_string())?;
+        let json = wallet.to_json("").map_err(|e| e.to_string())?;
+        Nep6Wallet::write_new_json_file(path, &json).map_err(|err| match err {
+            WalletError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
+                "The wallet file already exists.".to_string()
+            }
+            other => other.to_string(),
+        })?;
         Ok(Box::new(wallet))
     }
 

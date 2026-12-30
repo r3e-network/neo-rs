@@ -127,6 +127,7 @@
     const VALID_FOR_BLOCKS = 1000;
 
     let neoWeb;
+    let neoWebLoad;
     let client;
     let account;
     let follow;
@@ -186,8 +187,11 @@
 
     const resetStaleStart = (targetClient) => {
       staleOpen = false;
-      targetClient.close();
-      clearStaleUi();
+      try {
+        targetClient.close();
+      } finally {
+        clearStaleUi();
+      }
     };
 
     const clearTransfer = () => {
@@ -249,12 +253,29 @@
       clearBalance();
       clearTransfer();
       clearChainInfo();
-      client?.close();
+      const prevClient = client;
       client = undefined;
       updateActionButtons();
+      try {
+        prevClient?.close();
+      } catch {
+        // Ignore close errors so reconnect can proceed.
+      }
       let nextClient;
       try {
-        neoWeb ??= await loadNeoWeb();
+        if (!neoWeb) {
+          neoWebLoad ??= loadNeoWeb().then(
+            (loaded) => {
+              neoWeb = loaded;
+              return loaded;
+            },
+            (error) => {
+              neoWebLoad = undefined;
+              throw error;
+            },
+          );
+          await neoWebLoad;
+        }
         if (seq !== connectSeq) return;
         nextClient = new LightClient(neoWeb, new NeoRpc($("rpc").value.trim()), $("network").value);
         const height = (await nextClient.rpc.blockCount()) - 1;
@@ -299,14 +320,27 @@
       show("Account imported.");
     }));
 
+    const parseAnchor = () => {
+      const raw = $("anchor").value.trim();
+      if (raw === "") return 0;
+      if (!/^\d+$/.test(raw)) {
+        throw new Error(`"${raw}" is not a block offset`);
+      }
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed)) {
+        throw new Error(`"${raw}" is not a block offset`);
+      }
+      return parsed;
+    };
+
     $("start").addEventListener("click", act(async () => {
       const targetClient = client;
       if (!targetClient) return;
       const cSeq = connectSeq;
+      const back = parseAnchor();
       const sSeq = ++startSeq;
       const isCurrent = () =>
         cSeq === connectSeq && sSeq === startSeq && client === targetClient;
-      const back = Number($("anchor").value) || 0;
       let issued;
       try {
         const height = (await targetClient.rpc.blockCount()) - 1 - back;
@@ -340,7 +374,15 @@
         await sync();
       } catch (error) {
         if (isCurrent()) {
-          if (staleOpen) resetStaleStart(targetClient);
+          if (staleOpen) {
+            try {
+              resetStaleStart(targetClient);
+            } catch {
+              // Preserve the original start error after clearing stale state.
+            }
+          } else if (!targetClient.started) {
+            clearStaleUi();
+          }
           throw error;
         }
       }

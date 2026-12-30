@@ -1581,3 +1581,31 @@ fn sign_and_export_return_wallet_locked_after_lock() {
         Err(WalletError::WalletLocked)
     ));
 }
+
+#[test]
+fn nep6_factory_rejects_concurrent_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("race.json");
+    let path_str = path.to_str().unwrap().to_string();
+    let cfg = settings();
+    let n = 6;
+    let barrier = Arc::new(std::sync::Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|i| {
+            let p = path_str.clone();
+            let c = Arc::clone(&cfg);
+            let b = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                Nep6WalletFactory.create_wallet(&format!("w{i}"), &p, "pw", &c)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let winners: Vec<_> = results.iter().filter(|r| r.is_ok()).collect();
+    assert_eq!(winners.len(), 1);
+    for err in results.into_iter().filter_map(Result::err) {
+        assert!(err.contains("already exists"), "got {err}");
+    }
+    assert!(Nep6Wallet::open(&path_str, "pw", cfg).is_ok());
+}
