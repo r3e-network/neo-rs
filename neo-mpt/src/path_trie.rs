@@ -1273,6 +1273,7 @@ where
         }
     }
 
+    #[cfg_attr(not(feature = "parallel"), allow(clippy::only_used_in_recursion))]
     fn flush_dirty_node(
         node: &mut Node,
         cur_path: &mut NibblePathBuf,

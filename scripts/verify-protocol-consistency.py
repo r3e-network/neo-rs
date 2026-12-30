@@ -23,9 +23,14 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from ops_safety import read_rpc_bytes
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    from ops_safety import read_rpc_bytes
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ops_safety import read_rpc_bytes
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDENS_PATH = (

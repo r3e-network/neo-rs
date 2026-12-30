@@ -6,7 +6,12 @@ import json
 import sys
 import urllib.request
 from pathlib import Path
-from ops_safety import read_rpc_bytes
+
+try:
+    from ops_safety import read_rpc_bytes
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ops_safety import read_rpc_bytes
 
 
 POLICY_VECTORS = {

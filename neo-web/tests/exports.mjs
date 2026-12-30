@@ -49,7 +49,8 @@ if (
 ) {
   throw new Error("Valid amount failed");
 }
-for (const [fn, args] of [
+/** @type {Array<[() => unknown, string]>} */
+const invalidCases = [
   [() => web.formatAmount("100", -1), "formatAmount negative decimals"],
   [() => web.formatAmount("100", 1.5), "formatAmount fractional decimals"],
   [() => web.formatAmount("100", 256), "formatAmount huge decimals"],
@@ -59,7 +60,8 @@ for (const [fn, args] of [
   [() => web.parseAmount(/** @type {any} */ (123), 8), "parseAmount non-string"],
   [() => web.toDatoshi(1e-9), "toDatoshi 1e-9"],
   [() => web.toDatoshi(-1), "toDatoshi -1"],
-]) {
+];
+for (const [fn, args] of invalidCases) {
   let threw = false;
   try {
     fn();
